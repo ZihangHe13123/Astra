@@ -4380,16 +4380,21 @@ def register_computer_tools(
                         if form_region:
                             fresh = await manager.snapshot("target_window", expected_target_binding=before_binding,
                                 subtree_ref=form_region)
-                        goals = verify_choice_goals(before_tree, fresh.payload.get("ax_tree"), observed_actions)
+                        action_tree = fresh.payload.get("ax_tree")
+                        goals = verify_choice_goals(before_tree, action_tree, observed_actions)
+                        action_observation = observe_action_effect(before_tree, action_tree, observed_actions)
+                        refresh_panel = (
+                            takeover_ref is not None and not prepared.present_result
+                            and has_wps_panel_capability(prepared.policy_context or {}, action_tree)
+                        )
                         observation = await snapshot_result(
                             fresh, scope="target_window", action_result=result.result,
-                            action_observation=observe_action_effect(before_tree, fresh.payload.get("ax_tree"), observed_actions),
+                            action_observation=action_observation,
                             before_encoding=None if prepared.present_result else finish_takeover,
                             choice_verification=goals,
                         )
                         defer_verified_presentation(observation, fresh, goals, complete=not checkpoint and
                             _fully_acknowledged_action_batch(result.result, len(normalized)))
-                        return observation
                 except Exception as exc:  # noqa: BLE001 - observation-only retry is safe after acknowledged input
                     observation_error = exc
                     observation_code = (
@@ -4401,6 +4406,29 @@ def register_computer_tools(
                     if attempt < 2:
                         remaining = observation_deadline - asyncio.get_running_loop().time()
                         await asyncio.sleep(min(0.05, max(0, remaining)))
+                else:
+                    if not refresh_panel or not observation.private.get("image_data_urls"):
+                        return observation
+                    # The first capture supplies action evidence. The WPS helper
+                    # can register background panel refs only after returning focus.
+                    try:
+                        async with asyncio.timeout_at(observation_deadline):
+                            refreshed = await manager.snapshot("target_window", expected_target_binding=before_binding)
+                            updated = await snapshot_result(
+                                refreshed, scope="target_window", action_result=result.result,
+                                action_observation=action_observation, choice_verification=goals,
+                            )
+                            if updated.private.get("image_data_urls"):
+                                verified_artifacts.pop(str(fresh.payload["image_artifact"]), None)
+                                return updated
+                    except Exception as exc:  # noqa: BLE001 - retain the verified observation on refresh failure
+                        logger.debug("WPS panel refresh unavailable error_type=%s", type(exc).__name__)
+                    fallback = json.loads(observation.output)
+                    fallback["recovery_hint"] = (
+                        "WPS panel refresh failed. Call computer_snapshot before writing in the background. "
+                        "Do not repeat the action."
+                    )
+                    return replace(observation, output=_json(fallback))
             if sheet_transition == "sheet_parent":
                 observation_code = ComputerErrorCode.TARGET_GONE.value
             elif sheet_transition == "attached_sheet":
