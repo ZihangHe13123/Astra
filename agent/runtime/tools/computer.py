@@ -3008,6 +3008,18 @@ def register_computer_tools(
                         text = _trusted_text(value.get(key), _MAX_AX_STRING)
                         if text:
                             metadata[key] = text
+                    children = value.get("children")
+                    if not (metadata.get("label") or metadata.get("title")) and isinstance(children, list):
+                        text_children = [
+                            child for child in children if isinstance(child, Mapping)
+                            and child.get("role") in {"AXStaticText", "AXTextField"}
+                        ]
+                        if len(text_children) == 1:
+                            for key in ("value", "label", "title"):
+                                display_name = _trusted_text(text_children[0].get(key), 80)
+                                if display_name.strip():
+                                    metadata["display_name"] = display_name
+                                    break
                     raw_actions = value.get("actions")
                     if isinstance(raw_actions, list):
                         metadata["actions"] = [

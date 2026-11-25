@@ -145,9 +145,9 @@
   },
   "computer_act": {
     "sha256": [
-      "e08259845c582f85"
+      "b8e5927ae3139ad3"
     ],
-    "reason": "2026-11-21: default foreground borrowing needs human consent; present_result requests a separate one-shot presentation."
+    "reason": "2026-11-23: Save As intent (save_as_intent on the opening batch; one approval covers eligible panel steps and saving to that exact path), save_new_copy_to on the observed Save button, target_text replacement ranges."
   },
   "computer_apps": {
     "sha256": [

@@ -114,6 +114,14 @@ test("a foreground approval with only an operation names its control", () => {
   assert.ok(view.facts.some((fact) => fact.label === "操作" && fact.value === "双击「Review copies」"));
 });
 
+test("a sidebar navigation approval shows the observed row name", () => {
+  const view = buildApprovalCompactView({
+    ...request("pointer"), kind: "computer_foreground_takeover", tool_name: "computer_act",
+    operation: "click sampleuser",
+  }, { width: 100, expanded: true });
+  assert.ok(view.facts.some((fact) => fact.label === "操作" && fact.value === "点击「sampleuser」"));
+});
+
 test("host filesystem approval explains the boundary and approval scope", () => {
   const hostRequest: ToolApprovalRequest = {
     ...request(""),

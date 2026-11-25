@@ -9774,3 +9774,63 @@ def test_bound_wps_dialog_button_routes_without_borrowing(registry, manager, bac
     assert result["computer_receipt"]["mode"] == expected_mode
     assert len(cards) == 1
     assert sum(name == "takeover_begin" for name, _ in backend.calls) == int(expected_mode == "foreground_takeover")
+
+
+@pytest.mark.parametrize(("children", "expected"), [
+    ([{"role": "AXStaticText", "value": "sampleuser", "label": "Home"}], "click sampleuser"),
+    ([{"role": "AXTextField", "value": "", "label": "Projects", "title": "Folder"}], "click Projects"),
+    ([{"role": "AXStaticText", "title": "A" * 81}], "click " + "A" * 80),
+    ([{"role": "AXStaticText", "value": "Home"}, {"role": "AXTextField", "value": "Work"}], "click"),
+])
+def test_approval_summary_names_unlabeled_rows_from_one_text_child(registry, manager, backend, children, expected):
+    backend.catalog_bundle_id = "com.kingsoft.wpsoffice.mac"
+    backend.catalog_window_title = "Locations"
+    backend.snapshot_ax_tree_override = {
+        "role": "AXWindow",
+        "children": [{"role": "AXRow", "element_ref": "sidebar-row", "children": children}],
+    }
+    register(registry, manager)
+    focus(registry)
+    snapshot = json.loads(run(registry.execute("computer_snapshot", {}))["fresh_output"])
+    cards = []
+
+    async def deny(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    result = run(registry.execute("computer_act", {
+        "snapshot_id": snapshot["snapshot_id"], "actions": [{"type": "click", "element_ref": "sidebar-row"}],
+    }))
+    assert result["code"] == "approval_denied"
+    assert [card["operation"] for card in cards] == [expected]
+
+
+def test_unlabeled_row_display_name_does_not_change_policy(registry, manager, backend, monkeypatch):
+    from agent.runtime.tools import computer as computer_tools
+
+    backend.catalog_bundle_id = "com.kingsoft.wpsoffice.mac"
+    row = {"role": "AXRow", "element_ref": "sidebar-row"}
+    original = computer_tools.classify_computer_batch
+    classifications = []
+
+    def classify(context, *args, **kwargs):
+        decision = original(context, *args, **kwargs)
+        classifications.append((decision.risk.value, decision.reasons))
+        return decision
+
+    monkeypatch.setattr(computer_tools, "classify_computer_batch", classify)
+    register(registry, manager)
+    focus(registry)
+    registry.set_approval_handler(lambda _card: asyncio.sleep(0, result="deny"))
+    for value in ("sampleuser", "Export PDF"):
+        backend.snapshot_ax_tree_override = {
+            "role": "AXWindow",
+            "children": [{**row, "children": [{"role": "AXStaticText", "value": value}]}],
+        }
+        snapshot = json.loads(run(registry.execute("computer_snapshot", {}))["fresh_output"])
+        result = run(registry.execute("computer_act", {
+            "snapshot_id": snapshot["snapshot_id"], "actions": [{"type": "click", "element_ref": "sidebar-row"}],
+        }))
+        assert result["code"] == "approval_denied"
+    assert classifications == [("ordinary", frozenset()), ("ordinary", frozenset())]

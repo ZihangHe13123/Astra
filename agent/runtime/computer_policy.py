@@ -619,7 +619,7 @@ def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any]) -> _
         reasons.add("risk_hint")
     risk = _maximum(risk, hint)
     first_element = elements[0] if elements else {}
-    label = _bounded(first_element.get("label") or first_element.get("title"), 80)
+    label = _bounded(first_element.get("label") or first_element.get("title") or first_element.get("display_name"), 80)
     summary = action_type.replace("_", " ") or "unknown action"
     if action_type == "type":
         text = action.get("text")
