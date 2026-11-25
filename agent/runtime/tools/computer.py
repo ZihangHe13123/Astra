@@ -2541,6 +2541,14 @@ def register_computer_tools(
             elif isinstance(tree.get("standard_save_panel"), Mapping):
                 intent.panel_evidence = True
 
+    def save_as_coordinate_pointer(action: ComputerAction) -> bool:
+        return (
+            action.type in {"click", "double_click", "scroll"}
+            and action.x is not None and action.y is not None
+            and action.element_ref is None and action.target_element_ref is None
+            and action.save_new_copy_to is None
+        )
+
     def save_as_panel_action(
         action: ComputerAction, intent: _SaveAsIntent, panel: Mapping[str, Any], context: Mapping[str, Any],
         tree: Mapping[str, Any],
@@ -2565,6 +2573,25 @@ def register_computer_tools(
             )
         if action.type not in {"click", "double_click", "scroll"} or action.modifiers:
             return False
+        if save_as_coordinate_pointer(action):
+            hits = trusted_action_elements(context, {"type": action.type, "x": action.x, "y": action.y})
+            if not hits:
+                return False
+
+            def hit_area(hit: Mapping[str, Any]) -> float:
+                bounds = hit["bounds"]
+                return float(bounds["width"]) * float(bounds["height"])
+
+            # Coordinate-only hits are ordered by area. A tied non-navigation
+            # control makes the point ambiguous even when a folder is also hit.
+            smallest = hit_area(hits[0])
+            smallest_hits = {id(hit) for hit in hits if hit_area(hit) == smallest}
+            for ref, hit in context["elements"].items():
+                if id(hit) in smallest_hits:
+                    item = save_as_navigation_item(tree, ref)
+                    if item is None or (action.type == "double_click" and not save_as_existing_folder(item, panel)):
+                        return False
+            return True
         reference = action.target_element_ref or action.element_ref
         element = context.get("elements", {}).get(reference) if reference else None
         if reference is None or not isinstance(element, Mapping):
@@ -2606,7 +2633,10 @@ def register_computer_tools(
                 # A prior full observation proves the bound panel, but its
                 # fields and destination are not evidence for this snapshot.
                 panel = {} if intent.panel_evidence else None
-            allowed = (not decision.reasons - SAVE_AS_COVERED_REASONS and isinstance(panel, Mapping) and isinstance(tree, Mapping)
+            covered_reasons = SAVE_AS_COVERED_REASONS
+            if all(save_as_coordinate_pointer(action) for action in prepared.actions):
+                covered_reasons = covered_reasons | {"unreferenced_pointer"}
+            allowed = (not decision.reasons - covered_reasons and isinstance(panel, Mapping) and isinstance(tree, Mapping)
                        and all(save_as_panel_action(action, intent, panel, context, tree) for action in prepared.actions))
         if prepared.present_result:
             revoke_save_as_intent()

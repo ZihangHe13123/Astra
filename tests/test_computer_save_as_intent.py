@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from agent.runtime import approval_time
+from agent.runtime import approval_time, computer_policy
 from tests import test_computer_tools as cu
 from tests.test_computer_wps_replace import body
 
@@ -304,6 +304,66 @@ def test_save_as_covers_panel_navigation(workflow, action):
     panel = bind_panel(children=(sidebar, browser))
     assert not act(panel, action, interaction_mode="background")["error"]
     assert len(cards) == 1
+
+
+@pytest.mark.parametrize("mode", ["background", "foreground_takeover"])
+@pytest.mark.parametrize(("case", "covered"), [
+    ("sidebar", True), ("browser", True), ("folder", True), ("scroll_item", True),
+    ("file", False), ("missing", False), ("new_folder", False), ("blank", False),
+    ("tied_control", False), ("scroll_container", False),
+])
+def test_save_as_coordinates_require_every_smallest_hit_to_be_navigation(workflow, mode, case, covered):
+    _, destination, _, cards, act, open_panel, bind_panel = workflow
+    (destination.parent / "folders").mkdir()
+    (destination.parent / "file.docx").touch()
+    assert not open_panel()["error"]
+    name = {"file": "file.docx", "missing": "absent"}.get(case, "folders")
+    row = folder_row("directory-row", name)
+    container = {
+        "role": "AXOutline" if case == "sidebar" else "AXBrowser", "element_ref": "navigator",
+        "bounds": {"x": 30, "y": 30, "width": 120, "height": 100}, "children": [row],
+    }
+    control = {
+        "role": "AXButton", "element_ref": "new-folder", "title": "新建文件夹",
+        "bounds": row["bounds"] if case == "tied_control" else {"x": 170, "y": 30, "width": 110, "height": 30},
+    }
+    state = bind_panel(children=(container, control))
+    x, y = {"new_folder": (190, 45), "blank": (290, 150), "scroll_container": (140, 100)}.get(case, (50, 50))
+    action = {"type": "click", "x": x, "y": y}
+    if case in {"folder", "file", "missing"}:
+        action["type"] = "double_click"
+    if case in {"scroll_item", "scroll_container"}:
+        action.update(type="scroll", delta_y=2)
+    result = act(state, action, interaction_mode=mode)
+    assert not result["error"], result
+    if covered and mode == "background":
+        assert len(cards) == 1
+    else:
+        assert len(cards) == 2
+        assert cards[-1]["choices"] == (["once", "session", "deny"] if covered else ["once", "deny"])
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["coordinate_only", "mixed_batch"])
+def test_save_as_unreferenced_pointer_reason_is_covered_only_for_coordinate_batches(
+    workflow, registry, monkeypatch, mixed,
+):
+    _, _, _, cards, _, open_panel, bind_panel = workflow
+    # Exercise the additional reason that the classifier emits for bundles
+    # outside the local-editing set, using the same standard panel fixture.
+    monkeypatch.setattr(computer_policy, "_LOCAL_EDITING_BUNDLES",
+                        computer_policy._LOCAL_EDITING_BUNDLES - {"com.kingsoft.wpsoffice.mac"})
+    assert not open_panel()["error"]
+    state = bind_panel(children=({"role": "AXOutline", "children": [folder_row("folder", "Home")]},))
+    actions = [{"type": "click", "x": 50, "y": 50}]
+    if mixed:
+        actions.append({"type": "wait", "duration_ms": 100})
+    result = cu.run(registry.execute("computer_act", {
+        "snapshot_id": state, "actions": actions, "interaction_mode": "background",
+    }))
+    assert not result["error"], result
+    assert len(cards) == (2 if mixed else 1)
+    if mixed:
+        assert cards[-1]["choices"] == ["once", "deny"]
 
 
 @pytest.mark.parametrize("fault", [
