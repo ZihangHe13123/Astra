@@ -60,14 +60,19 @@ def workflow(registry, manager, backend, monkeypatch, tmp_path):
 
     old_apps = backend.apps
 
-    def bind_panel(*, other=False, directory=None, title="另存为"):
+    def bind_panel(*, other=False, directory=None, title="另存为", with_evidence=True, children=()):
         panel = cu._wps_new_copy_panel(directory or target.parent)
         panel["title"] = title
-        panel["observation_capabilities"] += ["focus_consent_v1", "focus_loan_v3"]
+        panel["observation_scope"] = "window"
+        panel["observation_capabilities"] += ["focus_consent_v1", "focus_loan_v3", "subtree_v1"]
         panel["children"].append({"role": "AXButton", "label": "Export PDF", "element_ref": "snapshot-1:export"})
+        panel["children"].extend(children)
+        if not with_evidence:
+            panel.pop("standard_save_panel")
         backend.snapshot_ax_tree_override = panel if not other else {
-            "role": "AXWindow", "title": "Other window",
-            "children": [{"role": "AXTextField", "element_ref": "snapshot-1:name"}],
+            "role": "AXWindow", "title": "Other window", "observation_scope": "window",
+            "observation_capabilities": panel["observation_capabilities"],
+            "children": [{"role": "AXTextField", "element_ref": "snapshot-1:name"}, *children],
         }
         backend.catalog_window_title = title
         backend.catalog_window_identity_ref = "panel"
@@ -92,6 +97,97 @@ def workflow(registry, manager, backend, monkeypatch, tmp_path):
         })))
 
     return source, target, clock, cards, act, open_panel, bind_panel
+
+
+@pytest.fixture
+def observe_native_subtree(backend, registry, monkeypatch):
+    def observe(previous, subtree):
+        native_snapshot = backend.snapshot
+        full = backend.snapshot_ax_tree_override
+
+        async def capture(*args, subtree=None, **kwargs):
+            assert subtree == (previous, ref)
+            backend.snapshot_ax_tree_override = partial_tree
+            try:
+                return await native_snapshot(*args, **kwargs)
+            finally:
+                backend.snapshot_ax_tree_override = full
+
+        ref = subtree["element_ref"]
+        partial_tree = {
+            **subtree, "observation_scope": "native_subtree",
+            "observation_capabilities": full["observation_capabilities"],
+        }
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, "snapshot", capture)
+            return snapshot(cu.run(registry.execute("computer_snapshot", {"subtree_ref": ref})))
+
+    return observe
+
+
+@pytest.mark.parametrize("case", ["known_sidebar", "unproven_sidebar", "filename"])
+def test_save_as_native_subtree_requires_prior_full_panel_evidence(workflow, observe_native_subtree, registry, case):
+    _, target, _, cards, act, open_panel, bind_panel = workflow
+    assert not open_panel()["error"]
+    sidebar = {"role": "AXOutline", "element_ref": "sidebar", "children": [
+        {"role": "AXDisclosureTriangle", "element_ref": "locations"},
+    ]}
+    panel = bind_panel(with_evidence=case != "unproven_sidebar", children=(sidebar,))
+    edit = {"type": "type", "element_ref": "snapshot-1:name", "text": target.name}
+    if case == "filename":
+        name = {"role": "AXTextField", "element_ref": "snapshot-1:name", "value": "copy.docx"}
+        state = observe_native_subtree(panel, name)
+        assert not act(state, edit)["error"]
+        assert len(cards) == 2
+        full = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+        assert not act(full, edit)["error"]
+        assert len(cards) == 2
+    else:
+        state = observe_native_subtree(panel, sidebar)
+        assert not act(state, {"type": "click", "element_ref": "locations"})["error"]
+        assert len(cards) == (1 if case == "known_sidebar" else 2)
+
+
+@pytest.mark.parametrize("case", [
+    "outside_action", "nonwindow_root", "menu", "other_window", "missing_title", "different_catalog_role",
+])
+def test_save_as_native_subtree_exception_stays_in_scope(
+    workflow, observe_native_subtree, backend, registry, monkeypatch, case,
+):
+    from agent.runtime.tools import computer as computer_tools
+
+    _, _, _, cards, act, open_panel, bind_panel = workflow
+    assert not open_panel()["error"]
+    region = {"role": "AXMenu" if case == "menu" else "AXOutline", "element_ref": "region", "children": [
+        {"role": "AXDisclosureTriangle", "element_ref": "locations"},
+        {"role": "AXButton", "title": "新建文件夹", "element_ref": "new-folder"},
+    ]}
+    panel = bind_panel(children=(region,))
+    if case == "nonwindow_root":
+        backend.snapshot_ax_tree_override["role"] = "AXGroup"
+        panel = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    elif case in {"other_window", "missing_title", "different_catalog_role"}:
+        if case == "different_catalog_role":
+            backend.catalog_window_role = "AXDialog"
+        panel = bind_panel(other=case == "other_window", title="" if case == "missing_title" else "另存为",
+                           children=(region,))
+    state = observe_native_subtree(panel, region)
+    classify = computer_tools.classify_computer_batch
+    decisions = []
+
+    def record(*args, **kwargs):
+        decision = classify(*args, **kwargs)
+        decisions.append(decision)
+        return decision
+
+    monkeypatch.setattr(computer_tools, "classify_computer_batch", record)
+    reference = "new-folder" if case == "outside_action" else "locations"
+    assert not act(state, {"type": "click", "element_ref": reference})["error"]
+    assert len(cards) == 2 and cards[-1]["choices"] == ["once", "deny"]
+    assert decisions[0].risk.value == "high_impact"
+    assert "target_metadata_incomplete" in decisions[0].reasons
+    if case == "outside_action":
+        assert decisions[0].reasons == {"target_metadata_incomplete", "keyword_window_title"}
 
 
 def test_approved_save_as_covers_bound_fields_and_guarded_commit(workflow, backend, registry, monkeypatch):

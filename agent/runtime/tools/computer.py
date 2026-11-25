@@ -2498,6 +2498,7 @@ def register_computer_tools(
             revoke_save_as_intent()
             return
         current_window = str(trusted_target.get("window_identity_ref") or "")
+        tree = effect_snapshot[1]
         # _WPS_DESTINATION_MODAL_TITLES also contains export and format prompts.
         # Only Save As itself or positive standard-save-panel evidence can claim this grant.
         candidates = {
@@ -2509,8 +2510,7 @@ def register_computer_tools(
         }
         if (from_snapshot and current_window and current_window not in intent.existing_windows
                 and any(window.get("window_identity_ref") == current_window for window in windows.values())
-                and isinstance(effect_snapshot[1], Mapping)
-                and isinstance(effect_snapshot[1].get("standard_save_panel"), Mapping)):
+                and isinstance(tree, Mapping) and isinstance(tree.get("standard_save_panel"), Mapping)):
             candidates.add(current_window)
         if len(candidates) > 1 or (intent.panel and candidates - {intent.panel}):
             revoke_save_as_intent()
@@ -2526,6 +2526,14 @@ def register_computer_tools(
             revoke_save_as_intent()
             return
         intent.sheet = sheets[0] if sheets else ""
+        if (from_snapshot and intent.panel and current_window == intent.panel
+                and isinstance(tree, Mapping) and tree.get("observation_scope") == "window"):
+            if tree.get("role") != "AXWindow":
+                intent.panel_evidence = False
+                intent.panel_role = ""
+            elif isinstance(tree.get("standard_save_panel"), Mapping):
+                intent.panel_evidence = True
+                intent.panel_role = "AXWindow"
 
     def save_as_panel_action(
         action: ComputerAction, intent: _SaveAsIntent, panel: Mapping[str, Any], context: Mapping[str, Any],
@@ -2579,7 +2587,18 @@ def register_computer_tools(
                        and save_as_sheet_actions(prepared.actions, intent.destination, context.get("elements", {})))
         else:
             panel = tree.get("standard_save_panel") if isinstance(tree, Mapping) else None
-            allowed = (not decision.reasons - SAVE_AS_COVERED_REASONS and isinstance(panel, Mapping)
+            reasons = decision.reasons
+            if isinstance(tree, Mapping) and tree.get("observation_scope") == "native_subtree":
+                # A prior full observation proves the bound panel, but its
+                # fields and destination are not evidence for this snapshot.
+                panel = {} if intent.panel_evidence else None
+                if (window == intent.panel and intent.panel_evidence and intent.panel_role == "AXWindow"
+                        and str(context.get("window_ref") or "").strip() and str(context.get("window_title") or "").strip()
+                        and context.get("window_role", "") == ""
+                        and tree.get("role") not in {"AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"}):
+                    # Only Save As coverage can use the prior window-role proof.
+                    reasons = reasons - {"target_metadata_incomplete"}
+            allowed = (not reasons - SAVE_AS_COVERED_REASONS and isinstance(panel, Mapping)
                        and all(save_as_panel_action(action, intent, panel, context) for action in prepared.actions))
         if prepared.present_result:
             revoke_save_as_intent()

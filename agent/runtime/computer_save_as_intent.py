@@ -59,6 +59,8 @@ class _SaveAsIntent:
     existing_windows: frozenset[str]
     panel: str = ""
     sheet: str = ""
+    panel_evidence: bool = False
+    panel_role: str = ""
 
     def expired(self) -> bool:
         return approval_time.continuous_now() >= self.deadline_ms / 1000
