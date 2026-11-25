@@ -72,7 +72,7 @@ export interface ApprovalCompactViewOptions {
   loanSelected?: boolean;
 }
 
-import { escapeApprovalDisplayText, isUnsafeDisplayCodePoint } from "@astra/ui-core/approval-display";
+import { computerOperationText, escapeApprovalDisplayText, isUnsafeDisplayCodePoint } from "@astra/ui-core/approval-display";
 export { escapeApprovalDisplayText } from "@astra/ui-core/approval-display";
 
 function visibleApprovalText(value: string | undefined): string {
@@ -125,6 +125,7 @@ function takeoverFacts(request: ToolApprovalRequest): ApprovalFactItem[] {
   const application = takeoverArgument(request, "application") || "Selected application";
   const window = takeoverArgument(request, "window") || "Selected window";
   const reason = takeoverArgument(request, "reason") || "Background control is insufficient";
+  const operation = visibleApprovalText(computerOperationText(request.approval_summary || request.operation || ""));
   const actionClasses = takeoverActionClasses(request);
   const saveAs = saveAsIntentFacts(request);
   const expectedEffect = takeoverArgument(request, "expected_effect") || "Temporarily control the selected window";
@@ -132,6 +133,7 @@ function takeoverFacts(request: ToolApprovalRequest): ApprovalFactItem[] {
     { label: "应用", value: application },
     { label: "窗口", value: window },
     { label: "原因", value: reason },
+    ...(operation ? [{ label: "操作", value: operation }] : []),
     { label: "操作类型", value: actionClasses.join(" · ") || "application interaction" },
     { label: "预期影响", value: expectedEffect },
     ...(saveAs ? [] : [{ label: "边界", value: request.choices?.includes("session")

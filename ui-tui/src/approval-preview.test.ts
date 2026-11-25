@@ -67,6 +67,7 @@ test("foreground takeover card shows only the sanitized bounded fragment", () =>
     kind: "computer_foreground_takeover",
     tool_name: "computer_act",
     operation: "opaque-operation-hash",
+    approval_summary: "click Report\x1b; scroll",
     target: "opaque-target-ref",
     reason: "opaque-top-level-reason",
     scope: "opaque-session-scope",
@@ -91,6 +92,7 @@ test("foreground takeover card shows only the sanitized bounded fragment", () =>
   assert.match(rendered, /应用：WPS\\x1b\[31m文档👩🏽‍💻❤️/);
   assert.match(rendered, /窗口：年度报告\\u\{202E\}窗口/);
   assert.match(rendered, /原因：需要\\u\{200D\}\\x00临时前台输入/);
+  assert.match(rendered, /操作：点击「Report\\x1b」；滚动\n操作类型：scroll · click/);
   assert.match(rendered, /操作类型：scroll · click/);
   assert.match(rendered, /预期影响：滚动并选择\\u\{2066\}一段内容/);
   assert.match(rendered, /边界：仅此片段/);
@@ -102,6 +104,14 @@ test("foreground takeover card shows only the sanitized bounded fragment", () =>
   assert.equal(view.detailLines.every((line) => stringWidth(line) <= 80), true);
   const applicationLine = view.detailLines.find((line) => line.startsWith("应用：")) ?? "";
   assert.doesNotMatch(applicationLine, /\\u\{200D\}|\\u\{FE0F\}/);
+});
+
+test("a foreground approval with only an operation names its control", () => {
+  const view = buildApprovalCompactView({
+    ...request("pointer"), kind: "computer_foreground_takeover", tool_name: "computer_act",
+    operation: "double click Review copies",
+  }, { width: 100, expanded: true });
+  assert.ok(view.facts.some((fact) => fact.label === "操作" && fact.value === "双击「Review copies」"));
 });
 
 test("host filesystem approval explains the boundary and approval scope", () => {

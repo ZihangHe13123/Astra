@@ -68,3 +68,12 @@ test("a visible Save As takeover card discloses each exact path field", () => {
   assert.doesNotMatch(redacted, /data-approval-choice="once"/);
   assert.match(redacted, /data-approval-choice="deny"/);
 });
+
+test("foreground and background computer cards display the operation and its control", () => {
+  const takeover = render({ kind: "computer_foreground_takeover", tool_name: "computer_act",
+    approval_summary: "click Review copies\u202e; type text (4 characters)", operation: "click ignored" });
+  assert.match(takeover, /点击「Review copies\\u\{202E\}」；输入 4 个字符/);
+  assert.doesNotMatch(takeover, /click ignored/);
+  const write = render({ kind: "computer_write", tool_name: "computer_act", operation: "scroll Folder list" });
+  assert.match(write, /滚动「Folder list」/);
+});

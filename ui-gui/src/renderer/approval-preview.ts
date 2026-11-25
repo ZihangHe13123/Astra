@@ -1,5 +1,5 @@
 import { saveAsIntentFacts } from "@astra/ui-core/approval-choices";
-import { escapeApprovalDisplayText } from "@astra/ui-core/approval-display";
+import { computerOperationText, escapeApprovalDisplayText } from "@astra/ui-core/approval-display";
 import type { UIEvent } from "@astra/ui-core/session-state";
 
 export const MAX_PREVIEW = 24_000;
@@ -15,6 +15,8 @@ export function approvalPreview(event: UIEvent) {
   const code = typeof args.code === "string" ? args.code : "";
   const command = typeof args.command === "string" ? args.command : "";
   const target = code || command || (event.targets?.length ? event.targets.join("\n") : event.target) || args;
+  const computerCard = event.kind === "computer_foreground_takeover" || event.kind === "computer_write";
+  const operation = event.approval_summary || event.operation;
   const facts = [
     ["风险", ({ read: "只读", write: "写入", execute: "执行", network: "网络访问", destructive: "高风险操作" } as Record<string, string>)[event.risk] || event.risk],
     ["运行位置", event.outside_workspace ? "工作区外宿主机" : event.kind === "host_execution" ? "宿主机" : event.workspace],
@@ -28,7 +30,8 @@ export function approvalPreview(event: UIEvent) {
     title: approvalText(event.approval_title || event.tool_name),
     explanation: approvalText(event.agent_reason || event.approval_question || event.reason),
     explanationLabel: event.agent_reason ? "模型说明" : "系统说明",
-    summary: approvalText(event.approval_summary),
+    summary: approvalText(computerCard && typeof operation === "string"
+      ? computerOperationText(operation) : event.approval_summary),
     targetLabel: code ? "代码预览" : command || event.kind === "host_execution" ? "命令预览" : "目标与参数预览",
     target: approvalText(target),
     facts: [...(saveAsIntentFacts(event) ?? []), ...facts.map(([label, value]) => ({ label, value: approvalText(value) }))],
