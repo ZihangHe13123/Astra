@@ -23,6 +23,7 @@ SAVE_AS_SHEET_REASONS = frozenset({"target_metadata_incomplete", "unreferenced_e
 _NAVIGATION_CONTAINERS = frozenset({"AXBrowser", "AXOutline", "AXList", "AXTable"})
 _NAVIGATION_ITEMS = frozenset({"AXRow", "AXCell", "AXGroup", "AXStaticText", "AXTextField", "AXImage"})
 SAVE_AS_SCROLL_ROLES = _NAVIGATION_CONTAINERS | {"AXScrollArea", "AXColumn"}
+VERIFIED_SAVE_DIRECTORY = frozenset({"chooser_file_url", "selected_browser_path"})
 
 
 _WINDOW_TITLE_NOTE = "（窗口标题，无文件路径）"
@@ -84,13 +85,12 @@ def save_as_navigation_item(tree: Mapping, reference: str) -> Mapping | None:
     return None
 
 
-def save_as_existing_folder(node: Mapping, panel: Mapping) -> bool:
-    if (node.get("enabled") is False
-            or panel.get("directory_status") not in {"chooser_file_url", "selected_browser_path"}):
-        return False
+def save_as_folder_destination(node: Mapping, panel: Mapping) -> Path | None:
+    if node.get("enabled") is False or panel.get("directory_status") not in VERIFIED_SAVE_DIRECTORY:
+        return None
     directory = panel.get("directory")
     if not isinstance(directory, str) or not os.path.isabs(directory):
-        return False
+        return None
 
     def name_of(element: Mapping) -> str:
         return next(
@@ -106,12 +106,13 @@ def save_as_existing_folder(node: Mapping, panel: Mapping) -> bool:
             if isinstance(child, Mapping) and child.get("role") in {"AXTextField", "AXStaticText"}
         ] if isinstance(children, list) else []
         if len(names) != 1:
-            return False
+            return None
         name = name_of(names[0])
     if (not name or name in {".", ".."} or any(char in name for char in ("/", "\\", ":"))
             or any(unicodedata.category(char) == "Cc" for char in name)):
-        return False
-    return (Path(directory) / name).is_dir()
+        return None
+    candidate = Path(directory) / name
+    return candidate if candidate.is_dir() else None
 
 
 def _is_go_to_folder_sheet(tree: Mapping) -> bool:

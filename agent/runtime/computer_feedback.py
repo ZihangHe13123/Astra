@@ -31,6 +31,7 @@ def safe_action_receipt(value):
         "verification_state": {"verified", "unverified"},
         "next_step": NEXT_STEPS.keys(),
         "presentation_status": {"presented", "not_presented", "withdrawn", "unconfirmed"},
+        "navigation_verification": {"verified", "unverified"},
         "replay": {"forbidden"},
     }
     for key, options in enums.items():

@@ -493,7 +493,14 @@ final class InputDispatcher: InputDispatching {
                 _ = try preflightBackgroundAXEntry(entry, expected: record.guardValue)
                 let performance: ActionPerformance
                 do {
-                    if let panel = wpsPanel, panel.handles(entry.source), let current = currentElement {
+                    if entry.backend == .axOpen {
+                        performance = try performer.perform(action) {
+                            do { try validatePanelActivity() }
+                            catch let error as ActionExecutionError {
+                                throw ActionPerformFailure(error: error, inputStarted: false)
+                            }
+                        }
+                    } else if let panel = wpsPanel, panel.handles(entry.source), let current = currentElement {
                         func validate() throws {
                             try validatePanelActivity()
                             if IsSecureEventInputEnabled() { throw ActionExecutionError.secureInputActive }
@@ -954,6 +961,17 @@ final class InputDispatcher: InputDispatching {
             )
         case .doubleClick:
             if let element, element.isSecure { return .unsupported(backend: .pidPointer, actionClass: .doubleClick) }
+            if expected.interactionMode == .background, action.elementRef != nil, action.x == nil, action.y == nil,
+               let element, let axElement = element.element,
+               element.actionNames.completeNames?.contains(kAXOpenAction) == true,
+               let application, syntheticPolicy.registry.allows(application: application, backend: .axOpen, action: .open) {
+                guard element.enabled != false else { throw ActionExecutionError.controlDisabled }
+                return PlannedAction(
+                    resolved: ResolvedAction(source: action, method: .accessibilityOpen,
+                        screenPoint: nil, endScreenPoint: nil, element: axElement, verifiedElement: element),
+                    backend: .axOpen, actionClass: .open
+                )
+            }
             let pointerElement = pointerReference(for: action).flatMap {
                 performer.pointerElement(reference: $0, snapshotID: expected.snapshotID)
             }
@@ -1105,7 +1123,7 @@ final class InputDispatcher: InputDispatching {
                 actionClass: actionClass,
                 intent: .keyChord(chord)
             )
-        case .axPress, .axIncrement, .axDecrement, .axSelectedText, .wait:
+        case .axPress, .axOpen, .axIncrement, .axDecrement, .axSelectedText, .wait:
             return nil
         }
     }
@@ -1135,6 +1153,10 @@ final class InputDispatcher: InputDispatching {
         expected: ActionGuard
     ) throws -> ActionElement? {
         switch entry.backend {
+        case .axOpen:
+            guard entry.actionClass == .open, entry.resolved?.method == .accessibilityOpen
+            else { throw ActionExecutionError.invalidAction }
+            return try preflightFreshAXElement(entry, expected: expected, requiredAction: kAXOpenAction)
         case .axIncrement:
             guard entry.actionClass == .scroll,
                   entry.resolved?.method == .accessibilityIncrement
@@ -1208,6 +1230,8 @@ final class InputDispatcher: InputDispatching {
         validateFocusMutation: () throws -> Void
     ) throws {
         switch entry.backend {
+        case .axOpen:
+            throw ActionExecutionError.invalidAction
         case .axPress:
             guard entry.resolved?.method == .accessibilityPress else {
                 throw ActionExecutionError.invalidAction

@@ -560,8 +560,12 @@ struct ActionNameResults {
     }
 }
 
+// AXOpen is advertised by folder rows but is not named in the public SDK headers.
+let kAXOpenAction = "AXOpen"
+
 enum ResolvedActionMethod: Equatable {
     case accessibilityPress
+    case accessibilityOpen
     case accessibilityIncrement
     case accessibilityDecrement
     case accessibilityText
@@ -1878,6 +1882,15 @@ final class SystemActionPerformer: ActionProviding {
                 throw axMutationFailure(error)
             }
             return ActionPerformance(inputStarted: true)
+        case .accessibilityOpen:
+            guard let element = action.element else {
+                throw ActionPerformFailure(error: .staleSnapshot, inputStarted: false)
+            }
+            try validateMutation()
+            let error = performAXAction(element, kAXOpenAction as CFString)
+            // WPS can enter the directory while returning attributeUnsupported.
+            guard error == .success || error == .attributeUnsupported else { throw axMutationFailure(error) }
+            return ActionPerformance(inputStarted: true, effectVerification: .unverified, observationRequired: true)
         case .accessibilityIncrement:
             guard let element = action.element else {
                 logActionRejected("PERFORM element-nil method=\(action.method)")
@@ -2382,7 +2395,7 @@ final class AXActionEffectVerifier {
                 else { return nil }
                 predicate = .changedValue
             }
-        case .axSelectedText, .pidPointer, .foregroundPointer, .pidKeyboard, .foregroundKeyboard, .wait:
+        case .axOpen, .axSelectedText, .pidPointer, .foregroundPointer, .pidKeyboard, .foregroundKeyboard, .wait:
             return nil
         }
         guard let remainingBudget = remainingEffectBudget(until: deadline),

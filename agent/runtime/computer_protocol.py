@@ -112,7 +112,7 @@ class TakeoverRestoration(str, Enum):
     RESTORE_FAILED = "restore_failed"
 
 
-DISPATCH_ACTION_CLASSES = frozenset({"press", "text", "click", "double_click", "scroll", "drag"})
+DISPATCH_ACTION_CLASSES = frozenset({"press", "text", "click", "double_click", "scroll", "drag", "open"})
 COMPUTER_OPERATIONS = frozenset({
     "status", "apps", "select", "snapshot", "snapshot_subtree", "get_app_state", "plan_actions",
     "takeover_begin", "act", "fragment_stage_commit", "takeover_end", "presentation_apps", "cancel_presentation",
@@ -519,7 +519,7 @@ class DispatchPlanSummary:
             not isinstance(raw_pid_action_classes, list)
             or len(raw_pid_action_classes) > len(DISPATCH_ACTION_CLASSES)
             or not all(
-                isinstance(label, str) and label in DISPATCH_ACTION_CLASSES
+                isinstance(label, str) and label in DISPATCH_ACTION_CLASSES and label != "open"
                 for label in raw_pid_action_classes
             )
             or len(set(raw_pid_action_classes)) != len(raw_pid_action_classes)

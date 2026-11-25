@@ -1391,6 +1391,8 @@ final class ForegroundPlanExecutor {
             }
             let result: PIDTargetedActionResult
             switch entry.backend {
+            case .axOpen:
+                result = stopped(error: .invalidAction)
             case .pidPointer, .foregroundPointer:
                 result = pidExecutor.executePrepared(
                     sourceIndex: entry.sourceIndex,
@@ -1540,6 +1542,8 @@ final class ForegroundPlanExecutor {
         }
         for entry in entries {
             switch entry.backend {
+            case .axOpen:
+                throw ActionExecutionError.invalidAction
             case .axPress:
                 guard entry.actionClass == .press,
                       entry.resolved?.method == .accessibilityPress,
@@ -1724,7 +1728,7 @@ final class ForegroundPlanExecutor {
             requiredAction = kAXIncrementAction as String
         case .axDecrement:
             requiredAction = kAXDecrementAction as String
-        case .axSelectedText, .pidPointer, .foregroundPointer, .pidKeyboard, .foregroundKeyboard, .wait:
+        case .axOpen, .axSelectedText, .pidPointer, .foregroundPointer, .pidKeyboard, .foregroundKeyboard, .wait:
             return
         }
         guard let reference = entry.source.elementRef,

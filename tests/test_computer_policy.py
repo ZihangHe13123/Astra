@@ -1398,3 +1398,36 @@ def test_panel_ax_capability_requires_exact_wps_version_and_is_separate_from_pid
     else:
         with pytest.raises(compatibility.CompatibilityRegistryError, match="WPS panel AX"):
             compatibility.exact_dispatch_compatibility(bundle, version, "wps_panel_ax")
+
+
+@pytest.mark.parametrize(("bundle", "version", "capability", "accepted"), [
+    ("com.kingsoft.wpsoffice.mac", "12.1.26026", {"backend": "ax_open", "enabled_actions": ["open"]}, True),
+    ("com.kingsoft.wpsoffice.mac", "12.1.26026", {"backend": "ax_open"}, False),
+    ("com.kingsoft.wpsoffice.mac", "12.1.26026", {"backend": "ax_open", "enabled_actions": ["open", "open"]}, False),
+    ("com.kingsoft.wpsoffice.mac", "12.1.26026", {"backend": "ax_open", "enabled_actions": ["press"]}, False),
+    ("com.kingsoft.wpsoffice.mac", "12.1.26026",
+     {"backend": "ax_open", "enabled_actions": ["open"], "requires_active": False}, False),
+    ("com.kingsoft.wpsoffice.mac", "12.1.26027", {"backend": "ax_open", "enabled_actions": ["open"]}, False),
+    ("com.example.editor", "12.1.26026", {"backend": "ax_open", "enabled_actions": ["open"]}, False),
+])
+def test_ax_open_compatibility_is_exact_and_independent_of_pid(tmp_path, monkeypatch, bundle, version, capability, accepted):
+    from agent.runtime import macos_computer_compatibility as compatibility
+
+    path = tmp_path / "compatibility.json"
+    path.write_text(json.dumps({"schema_version": 2, "applications": [{
+        "bundle_id": bundle, "app_version": version, "capabilities": [
+            {"backend": "foreground_keyboard", "enabled_actions": ["text"],
+             "allowed_key_chords": ["return"], "allow_text_entry": True},
+            capability,
+            *([{"backend": "wps_panel_ax", "enabled_actions": ["text", "press"]}] if accepted else []),
+        ],
+    }]}))
+    path.chmod(0o600)
+    monkeypatch.setattr(compatibility, "_REGISTRY_PATH", path)
+    if accepted:
+        cell = compatibility.exact_dispatch_compatibility(bundle, version, "ax_open")
+        assert cell is not None and cell.enabled_actions == {"open"}
+        assert not compatibility.enabled_pid_actions(bundle, version)
+    else:
+        with pytest.raises(compatibility.CompatibilityRegistryError):
+            compatibility.exact_dispatch_compatibility(bundle, version, "foreground_keyboard")

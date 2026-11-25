@@ -20,7 +20,7 @@ extension DispatchPlanSummary {
         plannedPIDActionClasses ?? actionClasses.filter { actionClass in
             switch actionClass {
             case .click, .doubleClick, .scroll, .drag: true
-            case .press, .text: false
+            case .press, .open, .text: false
             }
         }
     }

@@ -383,6 +383,44 @@ def test_save_as_covers_panel_navigation(workflow, action):
     assert len(cards) == 1
 
 
+@pytest.mark.parametrize(("observation", "verification"), [
+    ("entered", "verified"), ("unchanged", "unverified"), ("display_name_only", "unverified"),
+])
+def test_covered_background_folder_open_checks_observed_directory(
+    workflow, backend, monkeypatch, observation, verification,
+):
+    _, destination, _, cards, act, open_panel, bind_panel = workflow
+    folder = destination.parent / "copies"
+    folder.mkdir()
+    assert not open_panel()["error"]
+    browser = {"role": "AXBrowser", "children": [{
+        "role": "AXGroup", "element_ref": "directory-row", "enabled": True, "actions": ["AXOpen"],
+        "children": [{"role": "AXTextField", "value": folder.name}],
+    }]}
+    panel = bind_panel(children=(browser,))
+    native_act = backend.act
+
+    async def open_folder(*args, **kwargs):
+        await native_act(*args, **kwargs)
+        save_panel = backend.snapshot_ax_tree_override["standard_save_panel"]
+        if observation != "unchanged":
+            save_panel["directory"] = str(folder)
+        if observation == "display_name_only":
+            save_panel["directory_status"] = "display_name_only"
+        return cu.ComputerActionResult(result={"outcomes": [{
+            "index": 0, "ok": True, "effect_verification": "unverified", "observation_required": True,
+        }], "last_acknowledged_action": 0})
+
+    monkeypatch.setattr(backend, "act", open_folder)
+    backend.plan_action_classes = ("open",)
+    opened = act(panel, {"type": "double_click", "element_ref": "directory-row"})
+    assert not opened["error"], opened
+    assert len(cards) == 1
+    assert opened["computer_receipt"]["mode"] == "background"
+    assert opened["computer_receipt"]["navigation_verification"] == verification
+    assert opened["computer_receipt"]["replay"] == "forbidden"
+
+
 @pytest.mark.parametrize("mode", ["background", "foreground_takeover"])
 @pytest.mark.parametrize(("case", "covered"), [
     ("sidebar", True), ("browser", True), ("folder", True), ("scroll_item", True),

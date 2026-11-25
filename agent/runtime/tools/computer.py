@@ -84,10 +84,11 @@ from ..computer_save_as_intent import (
     SAVE_AS_COVERED_REASONS,
     SAVE_AS_SCROLL_ROLES,
     SAVE_AS_SHEET_REASONS,
+    VERIFIED_SAVE_DIRECTORY,
     _SaveAsIntent,
     _SaveAsSource,
     resolve_save_as_destination,
-    save_as_existing_folder,
+    save_as_folder_destination,
     save_as_navigation_item,
     save_as_sheet_actions,
 )
@@ -601,6 +602,7 @@ class _PreparedComputerAct:
     save_as_opening: tuple[_SaveAsSource, Path] | None = None
     proposed_save_as_intent: _SaveAsIntent | None = None
     covered_save_as_intent: _SaveAsIntent | None = None
+    save_as_navigation_destination: Path | None = None
     save_as_intent_at_approval: _SaveAsIntent | None = None
     proposed_readback: ApprovedCopy | None = None
     readback_epoch: int = -1
@@ -2590,7 +2592,7 @@ def register_computer_tools(
             for ref, hit in context["elements"].items():
                 if id(hit) in smallest_hits:
                     item = save_as_navigation_item(tree, ref)
-                    if item is None or (action.type == "double_click" and not save_as_existing_folder(item, panel)):
+                    if item is None or (action.type == "double_click" and save_as_folder_destination(item, panel) is None):
                         return False
             return True
         reference = action.target_element_ref or action.element_ref
@@ -2608,7 +2610,7 @@ def register_computer_tools(
         if action.type == "scroll":
             return navigation_item is not None
         if action.type == "double_click":
-            return navigation_item is not None and save_as_existing_folder(navigation_item, panel)
+            return navigation_item is not None and save_as_folder_destination(navigation_item, panel) is not None
         if reference in {filename, chooser} or navigation_item is not None:
             return True
         label = str(element.get("label") or element.get("title") or "").strip().casefold()
@@ -5387,6 +5389,14 @@ def register_computer_tools(
                 return None
             if intent is not None and background.risk is not ComputerRisk.OBSERVE:
                 prepared.covered_save_as_intent = intent
+                if (context.get("window_identity_ref") == intent.panel
+                        and plan.action_classes == ("open",) and len(prepared.actions) == 1):
+                    action = prepared.actions[0]
+                    if action.type == "double_click" and action.element_ref and isinstance(raw_tree, Mapping):
+                        row = save_as_navigation_item(raw_tree, action.element_ref)
+                        panel = raw_tree.get("standard_save_panel")
+                        if row is not None and isinstance(panel, Mapping):
+                            prepared.save_as_navigation_destination = save_as_folder_destination(row, panel)
                 if prepared.reserve_new_copy and background.saved_copy_readback:
                     record_copy_readback(prepared, has_wps_panel_capability(prepared.policy_context or {}, raw_tree))
                 return None
@@ -5772,6 +5782,16 @@ def register_computer_tools(
                 )
             full_ack = (not manager.handed_off and prepared.dispatch_attempted
                         and _fully_acknowledged_action_batch(prepared.dispatch_result, len(prepared.actions)))
+            if full_ack and prepared.save_as_navigation_destination is not None:
+                panel = payload.get("standard_save_panel")
+                intent = prepared.covered_save_as_intent
+                moved = (
+                    not result.get("error") and result.get("verified") is True
+                    and intent is not None and trusted_target.get("window_identity_ref") == intent.panel
+                    and isinstance(panel, Mapping) and panel.get("directory_status") in VERIFIED_SAVE_DIRECTORY
+                    and panel.get("directory") == str(prepared.save_as_navigation_destination)
+                )
+                receipt["navigation_verification"] = "verified" if moved else "unverified"
             transition = payload.get("window_transition")
             menu_window_observed = (isinstance(transition, Mapping)
                                     and transition.get("status") == "new_window_observed")

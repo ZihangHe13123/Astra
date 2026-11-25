@@ -3226,7 +3226,9 @@ final class SystemWindowObserver: WindowObserving {
                     error: batch.error.map(NativeCooperativeError.action)
                 )
             }
-            if let panel = consumedSnapshot.wpsPanel, resolvedActions.contains(where: panel.handles) {
+            let panel = consumedSnapshot.wpsPanel
+            if stored.plan.backends.contains(.axOpen)
+                || panel.map({ resolvedActions.contains(where: $0.handles) }) == true {
                 let marker = UInt64.random(in: 1...UInt64.max)
                 let lease = try userActivity.arm(marker: marker, notification: UserActivityPauseSignal())
                 var closed = false
@@ -3234,7 +3236,7 @@ final class SystemWindowObserver: WindowObserving {
                 try userActivity.beginFragment(lease: lease)
                 let batch = try stored.dispatcher.execute(stored.plan, context: stored.context) {
                     try self.userActivity.assertNotPaused(lease: lease)
-                    try panel.validateFront()
+                    try panel?.validateFront()
                 }
                 userActivity.endFragment(lease: lease)
                 let interrupted = try userActivity.disarm(lease: lease)

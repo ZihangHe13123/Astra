@@ -357,9 +357,10 @@ struct PIDInputCompatibilityRegistry {
                   let version = application["app_version"] as? String,
                   validVersion(version),
                   let capabilities = application["capabilities"] as? [Any],
-                  !capabilities.isEmpty,
-                  capabilities.count <= maximumCapabilitiesPerApplication
+                  !capabilities.isEmpty
             else { return nil }
+            let reviewedWPS = bundleIdentifier == "com.kingsoft.wpsoffice.mac" && version == "12.1.26026"
+            guard capabilities.count <= maximumCapabilitiesPerApplication + (reviewedWPS ? 1 : 0) else { return nil }
             let identity = "\(bundleIdentifier)\u{0}\(version)"
             guard identities.insert(identity).inserted else { return nil }
             var backends = Set<String>()
@@ -368,7 +369,7 @@ struct PIDInputCompatibilityRegistry {
                       let backendLabel = capability["backend"] as? String, backends.insert(backendLabel).inserted
                 else { return nil }
                 if backendLabel == "wps_panel_ax" {
-                    guard bundleIdentifier == "com.kingsoft.wpsoffice.mac", version == "12.1.26026",
+                    guard reviewedWPS,
                           Set(capability.keys) == ["backend", "enabled_actions"],
                           let actions = capability["enabled_actions"] as? [String],
                           actions.count == 2, Set(actions) == ["text", "press"] else { return nil }
@@ -379,8 +380,13 @@ struct PIDInputCompatibilityRegistry {
                     continue
                 }
                 guard let backend = DispatchBackend(rawValue: backendLabel),
-                      [.pidPointer, .pidKeyboard, .foregroundKeyboard].contains(backend) else { return nil }
+                      [.pidPointer, .pidKeyboard, .foregroundKeyboard, .axOpen].contains(backend) else { return nil }
                 switch backend {
+                case .axOpen:
+                    guard reviewedWPS, Set(capability.keys) == ["backend", "enabled_actions"],
+                          capability["enabled_actions"] as? [String] == ["open"] else { return nil }
+                    decoded.append(PIDInputCompatibilityCell(bundleIdentifier: bundleIdentifier, version: version,
+                                                             backend: .axOpen, action: .open))
                 case .pidPointer:
                     guard Set(capability.keys).isSubset(of: ["backend", "enabled_actions", "requires_active"]),
                           let actions = decodePointerActions(capability["enabled_actions"]),

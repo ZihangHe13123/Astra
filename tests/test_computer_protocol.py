@@ -63,6 +63,17 @@ def test_robustness_bad_key_has_bounded_supported_forms():
     assert len(message) < 512
 
 
+def test_background_open_is_a_wire_action_class_but_not_a_pid_action():
+    info = {"plan_ref": "plan-open", "interaction_mode": "background", "requires_takeover": False,
+            "reason": "background_ax_only", "action_classes": ["open"], "pid_action_classes": [],
+            "last_acknowledged_action": -1}
+    parsed = computer_protocol.DispatchPlanSummary.from_mapping(info)
+    assert parsed.action_classes == ("open",)
+    assert parsed.to_mapping() == info
+    with pytest.raises(ValueError, match="pid_action_classes"):
+        computer_protocol.DispatchPlanSummary.from_mapping({**info, "pid_action_classes": ["open"]})
+
+
 @pytest.mark.parametrize("flag", [True, False, 1, "true", None])
 def test_focus_loan_wire_only_accepts_explicit_true_on_plain_begin(flag):
     payload = {"snapshot_id": "snap-1", "plan_ref": "plan-1", "continued_loan": flag, "loan_deadline_continuous_ms": 420_000}

@@ -3270,3 +3270,91 @@ private final class FlippingSelectedTextWriter: AXSelectedTextWriting {
     let retry = try dispatcher.plan(actions: actions, context: context)
     #expect(retry.backends == [.foregroundKeyboard])
 }
+
+
+private func wpsFolderDispatcher(
+    app: PIDTargetApplication = PIDTargetApplication(bundleIdentifier: "com.kingsoft.wpsoffice.mac", version: "12.1.26026"),
+    registry: PIDInputCompatibilityRegistry = PIDInputCompatibilityRegistry(bytes: wpsAXOpenRegistryTestData()),
+    actions: @escaping () -> [String] = { ["AXOpen"] },
+    perform: @escaping (AXUIElement, CFString) -> AXError = { _, _ in .failure }
+) -> InputDispatcher {
+    let element = AXUIElementCreateApplication(11)
+    let state = ActionTargetState(pid: 11, windowID: 22, bounds: CGRect(x: 0, y: 0, width: 100, height: 100), axIdentity: 33)
+    let lookup: (String, String) -> ActionElement? = { ref, snapshot in
+        guard ref == "folder", snapshot == "snapshot" else { return nil }
+        return ActionElement(element: element, bounds: CGRect(x: 10, y: 10, width: 35, height: 30),
+                             role: "AXGroup", subrole: nil, actions: actions())
+    }
+    let performer = SystemActionPerformer(state: { state }, lookup: lookup, pointerLookup: lookup, performAXAction: perform)
+    return InputDispatcher(performer: performer, application: app, syntheticPolicy: SyntheticInputPlanningPolicy(
+        pointerCapability: .available, keyboardCapability: .unavailable, registry: registry
+    ))
+}
+
+@Test func eligibleWPSDoubleClickPlansSemanticBackgroundAXOpen() throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    let plan = try wpsFolderDispatcher().plan(actions: [.doubleClick(elementRef: "folder")], context: context)
+    #expect(plan.backends.map(\.rawValue) == ["ax_open"])
+    #expect(plan.actionClasses.map(\.rawValue) == ["open"])
+    #expect(!plan.requiresTakeover)
+    #expect(plan.pidActionClasses.isEmpty && plan.syntheticRequirements.isEmpty)
+}
+
+@Test(arguments: ["missing_action", "other_app", "other_version", "missing_registry", "coordinates", "single_click"])
+func ineligibleWPSFolderActivationRetainsPointerPlan(caseName: String) throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    let app = PIDTargetApplication(
+        bundleIdentifier: caseName == "other_app" ? "com.example.editor" : "com.kingsoft.wpsoffice.mac",
+        version: caseName == "other_version" ? "12.1.26027" : "12.1.26026"
+    )
+    let registry = caseName == "missing_registry"
+        ? PIDInputCompatibilityRegistry() : PIDInputCompatibilityRegistry(bytes: wpsAXOpenRegistryTestData())
+    let dispatcher = wpsFolderDispatcher(app: app, registry: registry, actions: {
+        caseName == "missing_action" ? ["AXPress"] : ["AXOpen"]
+    })
+    let action: NativeAction = switch caseName {
+    case "coordinates": try NativeAction.parse(.object([
+        "type": .string("double_click"), "x": .number(20), "y": .number(20),
+        "target_element_ref": .string("folder"),
+    ]))
+    case "single_click": .click(elementRef: "folder")
+    default: .doubleClick(elementRef: "folder")
+    }
+    let plan = try dispatcher.plan(actions: [action], context: context)
+    #expect(plan.backends == [.pidPointer])
+    #expect(plan.requiresTakeover || plan.cooperativeError != nil)
+}
+
+@Test(arguments: [AXError.success, .attributeUnsupported, .actionUnsupported, .cannotComplete])
+func wpsAXOpenExecutesOnceAndRequiresObservationForAcceptedAXResults(axError: AXError) throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    var calls: [String] = []
+    let dispatcher = wpsFolderDispatcher { _, action in calls.append(action as String); return axError }
+    let plan = try dispatcher.plan(actions: [.doubleClick(elementRef: "folder")], context: context)
+    let result = try dispatcher.execute(plan, context: context, validatePanelActivity: {})
+    #expect(calls == ["AXOpen"])
+    if axError == .success || axError == .attributeUnsupported {
+        #expect(result.error == nil && result.lastAcknowledgedAction == 0)
+        #expect(result.outcomes == [
+            ActionOutcome(index: 0, ok: true, error: nil, effectVerification: .unverified, observationRequired: true)
+        ])
+    } else {
+        let expected: ActionExecutionError = axError == .actionUnsupported ? .accessibilityActionRefused : .unknownOutcome
+        #expect(result.error == expected && result.lastAcknowledgedAction == -1)
+    }
+}
+
+@Test(arguments: [true, false])
+func wpsAXOpenStopsBeforeDispatchWhenActivityOrCurrentActionInvalidatesAuthority(activityChanged: Bool) throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    var allowedActions = ["AXOpen"]
+    var calls = 0
+    let dispatcher = wpsFolderDispatcher(actions: { allowedActions }) { _, _ in calls += 1; return .success }
+    let plan = try dispatcher.plan(actions: [.doubleClick(elementRef: "folder")], context: context)
+    if !activityChanged { allowedActions = [] }
+    let result = try dispatcher.execute(plan, context: context, validatePanelActivity: {
+        if activityChanged { throw ActionExecutionError.observationRequired }
+    })
+    #expect(result.error == (activityChanged ? .observationRequired : .staleSnapshot))
+    #expect(result.lastAcknowledgedAction == -1 && calls == 0)
+}
