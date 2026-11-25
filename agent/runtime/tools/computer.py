@@ -2381,6 +2381,7 @@ def register_computer_tools(
     observation_authority_generation = 0
     trusted_target: dict[str, Any] = {}
     trusted_snapshot: dict[str, Any] = {}
+    observed_window_roles: dict[str, str] = {}
     effect_snapshot: tuple[str, Any] = ("", None)
     published_image_geometry: tuple[str, tuple[float, ...]] = ("", ())
     trusted_wps_directory = ""
@@ -2533,10 +2534,8 @@ def register_computer_tools(
                 and isinstance(tree, Mapping) and tree.get("observation_scope") == "window"):
             if tree.get("role") != "AXWindow":
                 intent.panel_evidence = False
-                intent.panel_role = ""
             elif isinstance(tree.get("standard_save_panel"), Mapping):
                 intent.panel_evidence = True
-                intent.panel_role = "AXWindow"
 
     def save_as_panel_action(
         action: ComputerAction, intent: _SaveAsIntent, panel: Mapping[str, Any], context: Mapping[str, Any],
@@ -2599,18 +2598,11 @@ def register_computer_tools(
                        and save_as_sheet_actions(prepared.actions, intent.destination, context.get("elements", {})))
         else:
             panel = tree.get("standard_save_panel") if isinstance(tree, Mapping) else None
-            reasons = decision.reasons
             if isinstance(tree, Mapping) and tree.get("observation_scope") == "native_subtree":
                 # A prior full observation proves the bound panel, but its
                 # fields and destination are not evidence for this snapshot.
                 panel = {} if intent.panel_evidence else None
-                if (window == intent.panel and intent.panel_evidence and intent.panel_role == "AXWindow"
-                        and str(context.get("window_ref") or "").strip() and str(context.get("window_title") or "").strip()
-                        and context.get("window_role", "") == ""
-                        and tree.get("role") not in {"AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"}):
-                    # Only Save As coverage can use the prior window-role proof.
-                    reasons = reasons - {"target_metadata_incomplete"}
-            allowed = (not reasons - SAVE_AS_COVERED_REASONS and isinstance(panel, Mapping) and isinstance(tree, Mapping)
+            allowed = (not decision.reasons - SAVE_AS_COVERED_REASONS and isinstance(panel, Mapping) and isinstance(tree, Mapping)
                        and all(save_as_panel_action(action, intent, panel, context, tree) for action in prepared.actions))
         if prepared.present_result:
             revoke_save_as_intent()
@@ -3189,8 +3181,25 @@ def register_computer_tools(
         snapshot_target = dict(trusted_target)
         if isinstance(raw_tree, Mapping):
             root_role = _trusted_text(raw_tree.get("role"), 256)
-            if root_role.casefold() == "axwindow":
+            scope = raw_tree.get("observation_scope")
+            identity = str(snapshot_target.get("window_identity_ref") or "")
+            if scope == "window" and identity:
+                if root_role == "AXWindow":
+                    observed_window_roles[identity] = root_role
+                else:
+                    observed_window_roles.pop(identity, None)
+            if scope == "native_subtree":
+                observed_role = observed_window_roles.get(identity)
+                if (
+                    observed_role is not None and snapshot_target.get("window_role") == ""
+                    and str(snapshot_target.get("window_ref") or "").strip()
+                    and str(snapshot_target.get("window_title") or "").strip()
+                    and root_role not in {"AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"}
+                ):
+                    snapshot_target["window_role"] = observed_role
+            elif root_role.casefold() == "axwindow":
                 snapshot_target["window_role"] = root_role
+            if root_role.casefold() == "axwindow":
                 observed_title = _trusted_text(
                     raw_tree.get("title") or raw_tree.get("label"),
                     1_000,
@@ -4749,6 +4758,7 @@ def register_computer_tools(
         observation_authority_generation += 1
         trusted_target.clear()
         trusted_snapshot.clear()
+        observed_window_roles.clear()
         pending_clicks.pending = None
         closed_session_id = manager.session_id
         try:
@@ -5808,6 +5818,7 @@ def register_computer_tools(
         observation_authority_generation += 1
         trusted_target.clear()
         trusted_snapshot.clear()
+        observed_window_roles.clear()
         if isinstance(manager, LocalComputerRuntime):
             manager.end_session(reason)
             return

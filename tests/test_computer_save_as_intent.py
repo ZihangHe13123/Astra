@@ -1,5 +1,6 @@
 """Save As workflow approvals exercised through the Computer Use tool registry."""
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -60,7 +61,8 @@ def workflow(registry, manager, backend, monkeypatch, tmp_path):
 
     old_apps = backend.apps
 
-    def bind_panel(*, other=False, directory=None, title="另存为", with_evidence=True, children=()):
+    def bind_panel(*, other=False, directory=None, title="另存为", with_evidence=True, children=(),
+                   observation_scope="window"):
         panel = cu._wps_new_copy_panel(directory or target.parent)
         panel["title"] = title
         panel["observation_scope"] = "window"
@@ -72,7 +74,7 @@ def workflow(registry, manager, backend, monkeypatch, tmp_path):
         if not with_evidence:
             panel.pop("standard_save_panel")
         backend.snapshot_ax_tree_override = panel if not other else {
-            "role": "AXWindow", "title": "Other window", "observation_scope": "window",
+            "role": "AXWindow", "title": "Other window", "observation_scope": observation_scope,
             "observation_capabilities": panel["observation_capabilities"],
             "children": [{"role": "AXTextField", "element_ref": "snapshot-1:name"}, *children],
         }
@@ -151,9 +153,10 @@ def test_save_as_native_subtree_requires_prior_full_panel_evidence(workflow, obs
 
 
 @pytest.mark.parametrize("case", [
-    "outside_action", "nonwindow_root", "menu", "other_window", "missing_title", "different_catalog_role",
+    "outside_action", "nonwindow_root", "menu", "other_window", "other_window_without_full",
+    "missing_title", "different_catalog_role",
 ])
-def test_save_as_native_subtree_exception_stays_in_scope(
+def test_save_as_native_subtree_roles_do_not_expand_approval(
     workflow, observe_native_subtree, backend, registry, monkeypatch, case,
 ):
     from agent.runtime.tools import computer as computer_tools
@@ -168,11 +171,12 @@ def test_save_as_native_subtree_exception_stays_in_scope(
     if case == "nonwindow_root":
         backend.snapshot_ax_tree_override["role"] = "AXGroup"
         panel = snapshot(cu.run(registry.execute("computer_snapshot", {})))
-    elif case in {"other_window", "missing_title", "different_catalog_role"}:
+    elif case in {"other_window", "other_window_without_full", "missing_title", "different_catalog_role"}:
         if case == "different_catalog_role":
             backend.catalog_window_role = "AXDialog"
-        panel = bind_panel(other=case == "other_window", title="" if case == "missing_title" else "另存为",
-                           children=(region,))
+        panel = bind_panel(other=case.startswith("other_window"),
+                           title="" if case == "missing_title" else "另存为", children=(region,),
+                           observation_scope="" if case == "other_window_without_full" else "window")
     state = observe_native_subtree(panel, region)
     classify = computer_tools.classify_computer_batch
     decisions = []
@@ -185,11 +189,61 @@ def test_save_as_native_subtree_exception_stays_in_scope(
     monkeypatch.setattr(computer_tools, "classify_computer_batch", record)
     reference = "new-folder" if case == "outside_action" else "locations"
     assert not act(state, {"type": "click", "element_ref": reference})["error"]
+    if case == "other_window":
+        assert len(cards) == 2 and cards[-1]["choices"] == ["once", "session", "deny"]
+        assert decisions[0].risk.value == "ordinary" and not decisions[0].reasons
+        return
     assert len(cards) == 2 and cards[-1]["choices"] == ["once", "deny"]
     assert decisions[0].risk.value == "high_impact"
-    assert "target_metadata_incomplete" in decisions[0].reasons
     if case == "outside_action":
-        assert decisions[0].reasons == {"target_metadata_incomplete", "keyword_window_title"}
+        assert decisions[0].reasons == {"keyword_window_title"}
+    else:
+        assert "target_metadata_incomplete" in decisions[0].reasons
+
+
+@pytest.mark.parametrize(("case", "expected_role"), [
+    ("same_window", "AXWindow"), ("no_full_observation", ""), ("nonwindow_root", ""),
+    ("menu", ""), ("missing_title", ""), ("catalog_role", "AXDialog"),
+])
+def test_wps_document_subtree_uses_only_its_own_observed_window_role(
+    observe_native_subtree, registry, manager, backend, monkeypatch, case, expected_role,
+):
+    from agent.runtime.tools import computer as computer_tools
+
+    backend.catalog_bundle_id = "com.kingsoft.wpsoffice.mac"
+    backend.catalog_app_version = "12.1.26026"
+    backend.catalog_window_title = "" if case == "missing_title" else "Document.docx"
+    backend.catalog_window_role = "AXDialog" if case == "catalog_role" else ""
+    region = {"role": "AXMenu" if case == "menu" else "AXToolbar", "element_ref": "ribbon",
+              "children": [{"role": "AXButton", "title": "Bold", "element_ref": "bold"}]}
+    backend.snapshot_ax_tree_override = {
+        "role": "AXWindow", "subrole": "AXStandardWindow", "title": "Document.docx",
+        "observation_capabilities": ["subtree_v1"], "children": [region],
+        **({"observation_scope": "window"} if case != "no_full_observation" else {}),
+    }
+    cu.register(registry, manager)
+    cu.focus(registry)
+    whole = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    if case == "nonwindow_root":
+        backend.snapshot_ax_tree_override = {**backend.snapshot_ax_tree_override, "role": "AXGroup"}
+        whole = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    subtree = observe_native_subtree(whole, region)
+    real_classify = computer_tools.classify_computer_batch
+    classified = []
+
+    def classify(context, *args, **kwargs):
+        decision = real_classify(context, *args, **kwargs)
+        classified.append((context["window_role"], decision.reasons))
+        return decision
+
+    monkeypatch.setattr(computer_tools, "classify_computer_batch", classify)
+    registry.set_approval_handler(lambda _card: asyncio.sleep(0, result="deny"))
+    result = cu.run(registry.execute("computer_act", {
+        "snapshot_id": subtree, "actions": [{"type": "click", "element_ref": "bold"}],
+    }))
+    assert result["code"] == "approval_denied"
+    reasons = frozenset() if expected_role == "AXWindow" else frozenset({"target_metadata_incomplete"})
+    assert classified and all(observed == (expected_role, reasons) for observed in classified)
 
 
 def folder_row(reference, name, *, enabled=True):
