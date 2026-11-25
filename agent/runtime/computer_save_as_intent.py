@@ -114,8 +114,31 @@ def save_as_existing_folder(node: Mapping, panel: Mapping) -> bool:
     return (Path(directory) / name).is_dir()
 
 
+def _is_go_to_folder_sheet(tree: Mapping) -> bool:
+    pending = [tree]
+    fields = 0
+    has_go_prompt = False
+    while pending:
+        node = pending.pop()
+        role = node.get("role")
+        if role == "AXTextField":
+            fields += 1
+        elif role == "AXButton":
+            title = str(node.get("title") or node.get("label") or "").strip().casefold()
+            if title not in {"前往", "go", "取消", "cancel", "关闭", "close"}:
+                return False
+            has_go_prompt |= title in {"前往", "go"}
+        elif role == "AXStaticText":
+            text = str(node.get("value") or node.get("label") or node.get("title") or "").strip().casefold()
+            has_go_prompt |= text in {"前往：", "前往:", "go to the folder:", "go to:"}
+        children = node.get("children")
+        if isinstance(children, list):
+            pending.extend(child for child in children if isinstance(child, Mapping))
+    return fields == 1 and has_go_prompt
+
+
 def save_as_sheet_actions(
-    actions: Sequence[ComputerAction], destination: Path, elements: Mapping[str, Mapping],
+    actions: Sequence[ComputerAction], destination: Path, elements: Mapping[str, Mapping], *, tree: Mapping,
 ) -> bool:
     fields = [ref for ref, node in elements.items() if node.get("role") in {"AXTextField", "AXTextArea", "AXSecureTextField"}]
     field = fields[0] if len(fields) == 1 and elements[fields[0]].get("role") == "AXTextField" else None
@@ -124,10 +147,7 @@ def save_as_sheet_actions(
         if action.type == "wait":
             continue
         if action.type == "keypress" and action.key == "return" and not action.modifiers:
-            if field is None or not any(
-                node.get("role") == "AXButton" and str(node.get("title") or "").strip().casefold() in {"前往", "go"}
-                for node in elements.values()
-            ):
+            if field is None or not _is_go_to_folder_sheet(tree):
                 return False
             continue
         if action.type == "click" and not action.modifiers and action.checked is None:

@@ -493,7 +493,7 @@ def test_approved_save_as_covers_bound_fields_and_guarded_commit(workflow, backe
 @pytest.fixture
 def bind_directory_sheet(backend, registry, monkeypatch):
     def bind(*, parent="panel", role="AXSheet", another_sheet=False, another_field=False, with_press=True, help_text="",
-             observe=True, overwrite_prompt=False):
+             observe=True, overwrite_prompt=False, extra_button="", suggestion_path=None):
         panel_catalog = backend.apps
 
         async def apps():
@@ -517,13 +517,29 @@ def bind_directory_sheet(backend, registry, monkeypatch):
                 {"role": "AXButton", "element_ref": "go", "title": "前往", "actions": ["AXPress"] if with_press else [],
                  "help": help_text, "enabled": True},
                 {"role": "AXButton", "element_ref": "cancel", "title": "Cancel", "actions": ["AXPress"], "enabled": True},
-                {"role": "AXButton", "element_ref": "other", "title": "Options", "actions": ["AXPress"], "enabled": True},
+                *([{"role": "AXButton", "element_ref": "other", "title": extra_button,
+                   "actions": ["AXPress"], "enabled": True}] if extra_button else []),
             ],
         }
         if overwrite_prompt:
             backend.snapshot_ax_tree_override["children"] = [
                 {"role": "AXButton", "element_ref": "replace", "title": "替换", "actions": ["AXPress"]},
                 {"role": "AXButton", "element_ref": "cancel", "title": "取消", "actions": ["AXPress"]},
+            ]
+        if suggestion_path is not None:
+            backend.snapshot_ax_tree_override["children"] = [
+                {"role": "AXButton", "label": "关闭", "actions": ["AXPress"], "element_ref": "close"},
+                {**field, "value": suggestion_path, "actions": ["AXShowMenu", "AXConfirm"]},
+                {"role": "AXScrollArea", "children": [{"role": "AXTable", "children": [
+                    {"role": "AXRow", "children": [{"role": "AXCell", "children": [
+                        {"role": "AXStaticText", "value": "前往："},
+                    ]}]},
+                    {"role": "AXRow", "children": [{"role": "AXCell", "children": [
+                        {"role": "AXList", "label": "路径", "children": [
+                            {"role": "AXStaticText", "value": "Directory Fixture", "actions": ["AXOpen", "AXShowMenu"]},
+                        ]},
+                    ]}]},
+                ]}]},
             ]
         monkeypatch.setattr(backend, "apps", apps)
         if not observe:
@@ -581,6 +597,7 @@ def test_save_as_sheet_refusals_return_to_ordinary_approval(workflow, bind_direc
         role="AXWindow" if fault == "wrong_role" else "AXSheet",
         another_sheet=fault == "two_sheets", another_field=fault == "two_fields",
         with_press=fault != "no_axpress", help_text="Export PDF" if fault == "element_keyword" else "",
+        extra_button="Options" if fault == "other_button" else "",
     )
     text = {"type": "type", "replace": True, "element_ref": "directory",
             "text": str(target.parent.parent if fault == "other_directory" else target.parent)}
@@ -597,6 +614,26 @@ def test_save_as_sheet_refusals_return_to_ordinary_approval(workflow, bind_direc
     assert len(cards) == 2 and cards[-1]["choices"] == ["once", "deny"]
     assert not act(bind_panel(), {"type": "type", "element_ref": "snapshot-1:name", "text": target.name})["error"]
     assert len(cards) == (3 if fault == "two_sheets" else 2)
+
+
+def test_save_as_sheet_with_inline_suggestions_covers_return(workflow, bind_directory_sheet):
+    _, target, _, cards, act, open_panel, bind_panel = workflow
+    assert not open_panel()["error"]
+    bind_panel()
+    state = bind_directory_sheet(suggestion_path=str(target.parent))
+    result = act(state, {"type": "keypress", "key": "return"}, interaction_mode="background")
+    assert not result["error"], result
+    assert len(cards) == 1
+
+
+def test_save_as_sheet_with_unexpected_button_does_not_cover_return(workflow, bind_directory_sheet):
+    _, _, _, cards, act, open_panel, bind_panel = workflow
+    assert not open_panel()["error"]
+    bind_panel()
+    state = bind_directory_sheet(extra_button="创建")
+    result = act(state, {"type": "keypress", "key": "return"}, interaction_mode="foreground_takeover")
+    assert not result["error"], result
+    assert len(cards) == 2 and cards[-1]["choices"] == ["once", "deny"]
 
 
 def test_save_as_sheet_overwrite_return_needs_its_own_card(workflow, bind_directory_sheet):

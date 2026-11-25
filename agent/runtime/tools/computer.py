@@ -2628,7 +2628,7 @@ def register_computer_tools(
         if window == intent.sheet:
             allowed = (not decision.reasons - SAVE_AS_SHEET_REASONS and isinstance(tree, Mapping)
                        and tree.get("role") == "AXSheet"
-                       and save_as_sheet_actions(prepared.actions, intent.destination, context.get("elements", {})))
+                       and save_as_sheet_actions(prepared.actions, intent.destination, context.get("elements", {}), tree=tree))
         else:
             panel = tree.get("standard_save_panel") if isinstance(tree, Mapping) else None
             if isinstance(tree, Mapping) and tree.get("observation_scope") == "native_subtree":
