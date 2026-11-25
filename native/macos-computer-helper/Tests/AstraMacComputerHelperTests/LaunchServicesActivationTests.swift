@@ -23,6 +23,61 @@ import Testing
     #expect(exactApplicationVersion(bundleURL: nil) == nil)
 }
 
+private enum PIDBundleCase: CaseIterable {
+    case valid, outsideApp, executableMismatch, processExited
+}
+
+@Test(arguments: PIDBundleCase.allCases)
+private func pidTargetApplicationRecoversOnlyALiveExactBundleExecutable(_ scenario: PIDBundleCase) throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("astra-pid-\(UUID().uuidString)")
+    let contents = root.appendingPathComponent("Fixture.app/Contents")
+    let macOS = contents.appendingPathComponent("MacOS")
+    try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let plist = [
+        "CFBundleIdentifier": "dev.astra.pid-fixture",
+        "CFBundleExecutable": "Fixture",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "8.1.2",
+    ]
+    try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        .write(to: contents.appendingPathComponent("Info.plist"))
+    let executable: URL = switch scenario {
+    case .outsideApp: root.appendingPathComponent("Fixture")
+    case .executableMismatch: macOS.appendingPathComponent("Other")
+    case .valid, .processExited: macOS.appendingPathComponent("Fixture")
+    }
+    try Data().write(to: executable)
+
+    let pid: pid_t = 42
+    var failures: [String] = []
+    var fallbackSources = 0
+    let application = SystemWindowObserver.pidTargetApplication(
+        pid: pid,
+        onUnavailable: { failures.append($0) },
+        onProcIdentity: { fallbackSources += 1 },
+        runningApplication: { queried in
+            #expect(queried == pid)
+            return nil
+        },
+        processExecutable: { queried in
+            #expect(queried == pid)
+            return executable
+        },
+        processIsAlive: { queried in
+            #expect(queried == pid)
+            return scenario != .processExited
+        }
+    )
+    if scenario == .valid {
+        #expect(application == PIDTargetApplication(bundleIdentifier: "dev.astra.pid-fixture", version: "8.1.2"))
+        #expect(failures.isEmpty && fallbackSources == 1)
+    } else {
+        #expect(application == nil)
+        #expect(failures == ["running_application_missing"] && fallbackSources == 0)
+    }
+}
+
 @Test func foregroundActivationUsesExactBundlePathAndVerifiesResult() throws {
     let target = activationTarget()
     let runtime = ActivationRuntimeSpy(

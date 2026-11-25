@@ -1298,22 +1298,26 @@ final class SystemWindowObserver: WindowObserving {
             let previous = self.cooperativePlans[planRef]
             self.pruneCooperativeFragmentDraftsLocked(now: now)
             let planCount = self.cooperativePlans.count
-            let diagnose: (String) -> Void = { reason in
+            let diagnose: (String) -> Void = { detail in
                 let pid = previous.map { String($0.context.guardValue.pid) } ?? "unknown"
                 let age = previous.map { String(Int(max(0, now - $0.createdAt) * 1_000)) } ?? "unknown"
                 self.planDiag(
-                    "TAKEOVER-TAKE-PLAN reason=\(reason) pid=\(pid) planRef=\(planRef.prefix(8)) plans=\(planCount) age_ms=\(age)"
+                    "TAKEOVER-TAKE-PLAN \(detail) pid=\(pid) planRef=\(planRef.prefix(8)) plans=\(planCount) age_ms=\(age)"
                 )
             }
             guard let stored = self.cooperativePlans.removeValue(forKey: planRef) else {
-                diagnose(previous == nil ? "plan_missing" : "plan_pruned")
+                diagnose(previous == nil ? "reason=plan_missing" : "reason=plan_pruned")
                 return nil
             }
             guard let target = stored.snapshotContext.target else {
-                diagnose("snapshot_target_missing")
+                diagnose("reason=snapshot_target_missing")
                 return nil
             }
-            guard let application = self.pidTargetApplication(pid: target.pid, onUnavailable: diagnose) else {
+            guard let application = Self.pidTargetApplication(
+                pid: target.pid,
+                onUnavailable: { diagnose("reason=\($0)") },
+                onProcIdentity: { diagnose("identity_source=proc_pidpath") }
+            ) else {
                 return nil
             }
             return ForegroundTakeoverPlanAuthority(
@@ -2581,7 +2585,7 @@ final class SystemWindowObserver: WindowObserving {
             },
             register: { authority, prepared in
                 let panel: WPSPanelSnapshot?
-                if let application = self.pidTargetApplication(pid: target.pid),
+                if let application = Self.pidTargetApplication(pid: target.pid),
                    self.pidCompatibility.allows(application: application, backend: .axSelectedText, action: .text),
                    self.pidCompatibility.allows(application: application, backend: .axPress, action: .press) {
                     panel = WPSPanelSnapshot.capture(tree: prepared.tree, target: target,
@@ -2971,7 +2975,7 @@ final class SystemWindowObserver: WindowObserving {
         let performer = makeActionPerformer(target: target, snapshotContext: snapshotContext)
         let dispatcher = InputDispatcher(
             performer: performer,
-            application: pidTargetApplication(pid: target.pid),
+            application: Self.pidTargetApplication(pid: target.pid),
             syntheticPolicy: SyntheticInputPlanningPolicy(
                 pointerCapability: pidPointerCapability,
                 keyboardCapability: foregroundKeyboardCapability,
@@ -3314,7 +3318,7 @@ final class SystemWindowObserver: WindowObserving {
                 (try? validator.revalidate(expected: expected, point: nil)) != nil
             }
         )
-        let application = pidTargetApplication(pid: target.pid)
+        let application = Self.pidTargetApplication(pid: target.pid)
         guard let application else {
             throw ActionExecutionError.targetGone
         }
@@ -3939,30 +3943,68 @@ final class SystemWindowObserver: WindowObserving {
         return CooperativeActionResult(batch: batch, error: result.error.map(NativeCooperativeError.action))
     }
 
-    private func pidTargetApplication(
+    static func pidTargetApplication(
         pid: pid_t,
-        onUnavailable: ((String) -> Void)? = nil
+        onUnavailable: ((String) -> Void)? = nil,
+        onProcIdentity: (() -> Void)? = nil,
+        runningApplication: (pid_t) -> NSRunningApplication? = { NSRunningApplication(processIdentifier: $0) },
+        processExecutable: (pid_t) -> URL? = processExecutableURL,
+        processIsAlive: (pid_t) -> Bool = { Darwin.kill($0, 0) == 0 || errno == EPERM }
     ) -> PIDTargetApplication? {
-        guard let application = NSRunningApplication(processIdentifier: pid) else {
-            onUnavailable?("running_application_missing")
+        func fallback(_ originalFailure: String) -> PIDTargetApplication? {
+            if pid > 0, let executable = processExecutable(pid),
+               let identity = bundleIdentity(forExecutable: executable), processIsAlive(pid) {
+                onProcIdentity?()
+                return identity
+            }
+            onUnavailable?(originalFailure)
             return nil
+        }
+
+        guard let application = runningApplication(pid) else {
+            return fallback("running_application_missing")
         }
         guard !application.isTerminated else {
             onUnavailable?("running_application_terminated")
             return nil
         }
         guard let identifier = application.bundleIdentifier, !identifier.isEmpty else {
-            onUnavailable?("bundle_identifier_missing")
-            return nil
+            return fallback("bundle_identifier_missing")
         }
         guard let bundleURL = application.bundleURL else {
-            onUnavailable?("bundle_url_missing")
-            return nil
+            return fallback("bundle_url_missing")
         }
         guard let version = exactApplicationVersion(bundleURL: bundleURL) else {
             onUnavailable?("exact_application_version_missing")
             return nil
         }
+        return PIDTargetApplication(bundleIdentifier: identifier, version: version)
+    }
+
+    private static func processExecutableURL(pid: pid_t) -> URL? {
+        // PROC_PIDPATHINFO_MAXSIZE is a C arithmetic macro that Swift does not import.
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let count = buffer.withUnsafeMutableBytes { bytes in
+            proc_pidpath(pid, bytes.baseAddress, UInt32(bytes.count))
+        }
+        guard count > 0, let path = String(validatingCString: buffer), path.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
+    private static func bundleIdentity(forExecutable executable: URL) -> PIDTargetApplication? {
+        guard executable.isFileURL else { return nil }
+        let executable = executable.standardizedFileURL
+        let macOS = executable.deletingLastPathComponent()
+        let contents = macOS.deletingLastPathComponent()
+        let bundleURL = contents.deletingLastPathComponent()
+        // An ordinary app executable must sit directly inside the nearest app
+        // bundle's Contents/MacOS directory, with the manifest's exact name.
+        guard macOS.lastPathComponent == "MacOS", contents.lastPathComponent == "Contents",
+              bundleURL.pathExtension.lowercased() == "app", let bundle = Bundle(url: bundleURL),
+              let declaredExecutable = bundle.object(forInfoDictionaryKey: "CFBundleExecutable") as? String,
+              declaredExecutable == executable.lastPathComponent,
+              let identifier = bundle.bundleIdentifier, !identifier.isEmpty,
+              let version = exactApplicationVersion(bundleURL: bundleURL) else { return nil }
         return PIDTargetApplication(bundleIdentifier: identifier, version: version)
     }
 
