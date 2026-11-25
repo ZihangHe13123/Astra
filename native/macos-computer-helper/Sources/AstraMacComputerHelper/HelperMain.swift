@@ -205,10 +205,12 @@ func runHelperLoop(
     handle: (String) -> HelperResponse,
     write: (HelperResponse) throws -> Void,
     cleanup: () -> Void,
+    refresh: () throws -> Void = KeyboardInputSourceReadGate.refreshNotifications,
     terminalCleanupStarted: () -> Bool = { false },
     report: (String) -> Void
 ) -> Int32 {
     defer { cleanup() }
+    var reportedRefreshFailure = false
     do {
         while let input = try next() {
             // SIGTERM can race a blocking read or an in-flight batch. Never
@@ -218,6 +220,16 @@ func runHelperLoop(
             switch input {
             case let .line(data):
                 if let request = String(data: data, encoding: .utf8) {
+                    if Thread.isMainThread {
+                        do { try refresh() }
+                        catch {
+                            if !reportedRefreshFailure {
+                                reportedRefreshFailure = true
+                                report("failed to refresh helper run loop: \(error)")
+                            }
+                        }
+                        if terminalCleanupStarted() { return 128 + SIGTERM }
+                    }
                     response = handle(request)
                 } else {
                     response = Dispatcher.invalidRequest(message: "request must be valid UTF-8")

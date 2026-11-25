@@ -33,7 +33,7 @@ final class KeyboardInputSourceReadGate {
 
     private enum RefreshError: Error { case unavailable }
 
-    private static func refreshNotifications() throws {
+    static func refreshNotifications() throws {
         // No sleep/wait or input delivery. TIS's process cache is invalidated
         // by distributed notifications delivered on the main default run loop.
         switch CFRunLoopRunInMode(.defaultMode, 0, false) {
