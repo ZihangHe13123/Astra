@@ -55,14 +55,16 @@ def workflow(registry, manager, backend, monkeypatch, tmp_path):
     def act(state, action, **args):
         return cu.run(registry.execute("computer_act", {"snapshot_id": state, "actions": [action], **args}))
 
-    def open_panel(path=target, *, opens_dialog=True):
-        return act(initial, {"type": "click", "element_ref": "snapshot-1:open"},
-                   opens_dialog=opens_dialog, save_as_intent=str(path))
+    def open_panel(path=target, *, opens_dialog=True, shortcut=False):
+        action = ({"type": "keypress", "key": "s", "modifiers": ["command", "shift"]}
+                  if shortcut else {"type": "click", "element_ref": "snapshot-1:open"})
+        return act(initial, action, opens_dialog=opens_dialog, save_as_intent=str(path),
+                   **({"interaction_mode": "foreground_takeover"} if shortcut else {}))
 
     old_apps = backend.apps
 
     def bind_panel(*, other=False, directory=None, title="另存为", with_evidence=True, children=(),
-                   observation_scope="window"):
+                   observation_scope="window", observe=True):
         panel = cu._wps_new_copy_panel(directory or target.parent)
         panel["title"] = title
         panel["observation_scope"] = "window"
@@ -88,19 +90,53 @@ def workflow(registry, manager, backend, monkeypatch, tmp_path):
             current["windows"] = [panel_window, {
                 **panel_window, "title": source.name, "window_ref": "source-ref",
                 "window_identity_ref": "source", "document_path": str(source),
-            }, {
-                **panel_window, "title": "Other window", "window_ref": "other-ref",
-                "window_identity_ref": "other",
             }]
+            if observe:
+                current["windows"].append({
+                    **panel_window, "title": "Other window", "window_ref": "other-ref",
+                    "window_identity_ref": "other",
+                })
             return cu.ComputerAppCatalog(catalog.generation, (current,))
 
         monkeypatch.setattr(backend, "apps", apps)
+        if not observe:
+            return None
         cu.run(registry.execute("computer_apps", {}))
         return snapshot(cu.run(registry.execute("computer_get_app_state", {
             "app_ref": "app-1", "window_ref": "other-ref" if other else "window-1",
         })))
 
     return source, target, clock, cards, act, open_panel, bind_panel
+
+
+def test_save_as_shortcut_acknowledges_new_window_and_covers_filename(workflow, backend, registry, monkeypatch):
+    _, target, _, cards, act, open_panel, bind_panel = workflow
+    native_act = backend.act
+
+    async def press_shortcut(target, snapshot_id, actions, **kwargs):
+        result = await native_act(target, snapshot_id, actions, **kwargs)
+        if actions[0].key != "s":
+            return result
+        bind_panel(observe=False)
+        return cu.ComputerActionResult(result={"last_acknowledged_action": 0, "outcomes": [{
+            "index": 0, "ok": True, "effect_verification": "unverified", "observation_required": True,
+            "key_transition": "new_window",
+        }]})
+
+    monkeypatch.setattr(backend, "act", press_shortcut)
+    opened = open_panel(shortcut=True)
+    assert len(cards) == 1
+    assert opened["code"] == "post_action_observation_pending", opened
+    assert opened.get("committed_no_replay") is True, opened["details"]
+    assert opened["computer_receipt"]["dispatch_state"] == "acknowledged"
+    assert opened["details"]["action_result"]["outcomes"][0]["key_transition"] == "new_window"
+    transition = opened["details"]["window_transition"]
+    assert transition["status"] == "new_window_observed"
+    observe = transition["next_observation"]
+    panel = snapshot(cu.run(registry.execute(observe["tool"], observe["arguments"])))
+    edited = act(panel, {"type": "type", "element_ref": "snapshot-1:name", "text": target.name})
+    assert not edited["error"], edited
+    assert len(cards) == 1
 
 
 @pytest.fixture

@@ -809,6 +809,9 @@ class KeyboardFailureDiagnostics:
         }
 
 
+KEY_TRANSITIONS = frozenset({"sheet_parent", "attached_sheet", "new_window"})
+
+
 @dataclass(frozen=True)
 class ComputerActionOutcome:
     index: int
@@ -817,13 +820,15 @@ class ComputerActionOutcome:
     effect_verification: ActionEffectVerification | None = None
     input_diagnostics: KeyboardFailureDiagnostics | None = None
     observation_required: bool = False
+    key_transition: str | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any], *, expected_index: int) -> ComputerActionOutcome:
         _require_object(value, "action outcome")
         _reject_unknown_fields(
             value,
-            {"index", "ok", "error_code", "effect_verification", "input_diagnostics", "observation_required"},
+            {"index", "ok", "error_code", "effect_verification", "input_diagnostics", "observation_required",
+             "key_transition"},
             "action outcome",
         )
         if "index" not in value or "ok" not in value:
@@ -839,6 +844,12 @@ class ComputerActionOutcome:
         if "observation_required" in value and (observation_required is not True or not ok):
             raise ValueError("observation checkpoint requires a successful outcome and literal true")
         raw_effect = value.get("effect_verification")
+        key_transition = value.get("key_transition")
+        if "key_transition" in value and (
+            not isinstance(key_transition, str) or key_transition not in KEY_TRANSITIONS
+            or not ok or raw_effect != "unverified" or observation_required is not True
+        ):
+            raise ValueError("key_transition requires a known transition and an unverified successful checkpoint")
         input_diagnostics = None
         if "input_diagnostics" in value:
             if ok:
@@ -876,6 +887,7 @@ class ComputerActionOutcome:
             effect_verification=effect_verification,
             input_diagnostics=input_diagnostics,
             observation_required=observation_required,
+            key_transition=key_transition,
         )
 
     def to_mapping(self) -> dict[str, Any]:
@@ -888,6 +900,8 @@ class ComputerActionOutcome:
             value["input_diagnostics"] = self.input_diagnostics.to_mapping()
         if self.observation_required:
             value["observation_required"] = True
+        if self.key_transition is not None:
+            value["key_transition"] = self.key_transition
         return value
 
 

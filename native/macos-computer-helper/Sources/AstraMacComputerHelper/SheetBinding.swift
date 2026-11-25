@@ -111,6 +111,42 @@ func sheetOpeningWitness(for target: AXUIElement, pid: pid_t) -> (() -> Bool)? {
         attachedRoot: { attachedSheetRoot($0, pid: pid) }, directParent: observedAXParent)
 }
 
+/// A focus change can acknowledge a key only if the original target survives
+/// and the focused window's CG identity was absent before key down.
+func windowOpeningWitness<Element>(
+    target: Element, pid: pid_t,
+    windowID: @escaping (Element) -> CGWindowID?,
+    applicationWindowIDs: () -> Set<CGWindowID>?,
+    frontmostPID: @escaping () -> pid_t?,
+    focusedWindow: @escaping () -> Element?,
+    isOwnedWindow: @escaping (Element) -> Bool
+) -> (() -> Bool)? {
+    guard let targetID = windowID(target), let previousIDs = applicationWindowIDs() else { return nil }
+    return {
+        guard frontmostPID() == pid, windowID(target) == targetID,
+              let focused = focusedWindow(), isOwnedWindow(focused),
+              let focusedID = windowID(focused), focusedID != targetID,
+              !previousIDs.contains(focusedID)
+        else { return false }
+        return frontmostPID() == pid
+    }
+}
+
+func windowOpeningWitness(for target: AXUIElement, pid: pid_t) -> (() -> Bool)? {
+    windowOpeningWitness(target: target, pid: pid, windowID: observedAXWindowID,
+        applicationWindowIDs: {
+            let app = AXUIElementCreateApplication(pid)
+            guard let windows = completeAXElementArray(app, attribute: kAXWindowsAttribute, maximum: 64)
+            else { return nil }
+            let ids = windows.compactMap(observedAXBackingWindowID)
+            return ids.count == windows.count ? Set(ids) : nil
+        }, frontmostPID: liveFrontmostPID, focusedWindow: { observedEffectiveFocusedWindow(pid: pid) },
+        isOwnedWindow: { window in
+            let role = AXNodeReader.stringAttribute(window, kAXRoleAttribute)
+            return role.status == .complete && role.value == kAXWindowRole
+        })
+}
+
 private func observedEffectiveFocusedWindow(pid: pid_t) -> AXUIElement? {
     let (error, value) = observationAXAttribute(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute)
     guard error == .success, let focused = decodeAXElement(value), observedAXPID(focused) == pid

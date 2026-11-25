@@ -984,6 +984,36 @@ def test_act_result_preserves_only_known_per_action_effect_verification():
     ]
 
 
+@pytest.mark.parametrize("transition", ["sheet_parent", "attached_sheet", "new_window"])
+def test_key_transition_round_trips_as_acknowledged_observation(transition):
+    outcome = {
+        "index": 0, "ok": True, "effect_verification": "unverified",
+        "observation_required": True, "key_transition": transition,
+    }
+    result = computer_protocol.ComputerActResult.from_mapping(
+        {"outcomes": [outcome], "last_acknowledged_action": 0},
+        action_count=1, response_ok=True, response_error=None,
+        interaction_mode=computer_protocol.ComputerInteractionMode.FOREGROUND_TAKEOVER,
+    )
+    assert result.to_mapping()["outcomes"] == [outcome]
+
+
+@pytest.mark.parametrize("outcome", [
+    {"ok": True, "observation_required": True, "effect_verification": "unverified", "key_transition": "popup"},
+    {"ok": True, "observation_required": True, "effect_verification": "unverified", "key_transition": None},
+    {"ok": True, "observation_required": True, "effect_verification": "unverified", "key_transition": []},
+    {"ok": True, "observation_required": True, "effect_verification": "verified", "key_transition": "new_window"},
+    {"ok": True, "observation_required": True, "effect_verification": "noop", "key_transition": "new_window"},
+    {"ok": True, "observation_required": True, "key_transition": "new_window"},
+    {"ok": True, "effect_verification": "unverified", "key_transition": "new_window"},
+    {"ok": True, "observation_required": False, "effect_verification": "unverified", "key_transition": "new_window"},
+    {"ok": False, "error_code": "unknown_outcome", "key_transition": "new_window"},
+])
+def test_invalid_key_transition_is_rejected(outcome):
+    with pytest.raises(ValueError):
+        computer_protocol.ComputerActionOutcome.from_mapping({"index": 0, **outcome}, expected_index=0)
+
+
 @pytest.mark.parametrize("effect", ["changed", "VERIFIED", "", 1, True, None])
 def test_act_result_rejects_unknown_or_untyped_effect_verification(effect):
     with pytest.raises(ValueError, match="effect_verification"):

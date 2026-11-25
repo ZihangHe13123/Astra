@@ -644,6 +644,13 @@ struct ActionPerformance {
     let inputStarted: Bool
     var effectVerification: ActionEffectVerification? = nil
     var observationRequired: Bool = false
+    var keyTransition: KeyTransition? = nil
+}
+
+enum KeyTransition: String {
+    case sheetParent = "sheet_parent"
+    case attachedSheet = "attached_sheet"
+    case newWindow = "new_window"
 }
 
 struct ActionPerformFailure: Error {
@@ -802,6 +809,7 @@ struct ActionOutcome: Equatable {
     let effectVerification: ActionEffectVerification?
     let inputDiagnostics: KeyboardFailureDiagnostics?
     let observationRequired: Bool
+    let keyTransition: KeyTransition?
 
     init(
         index: Int,
@@ -809,7 +817,8 @@ struct ActionOutcome: Equatable {
         error: ActionExecutionError?,
         effectVerification: ActionEffectVerification? = nil,
         inputDiagnostics: KeyboardFailureDiagnostics? = nil,
-        observationRequired: Bool = false
+        observationRequired: Bool = false,
+        keyTransition: KeyTransition? = nil
     ) {
         self.index = index
         self.ok = ok
@@ -817,6 +826,7 @@ struct ActionOutcome: Equatable {
         self.effectVerification = effectVerification
         self.inputDiagnostics = inputDiagnostics
         self.observationRequired = observationRequired
+        self.keyTransition = keyTransition
     }
 
     func asJSON() -> JSONValue {
@@ -831,6 +841,7 @@ struct ActionOutcome: Equatable {
         }
         if let inputDiagnostics { fields["input_diagnostics"] = inputDiagnostics.asJSON() }
         if observationRequired { fields["observation_required"] = .bool(true) }
+        if let keyTransition { fields["key_transition"] = .string(keyTransition.rawValue) }
         return .object(fields)
     }
 }

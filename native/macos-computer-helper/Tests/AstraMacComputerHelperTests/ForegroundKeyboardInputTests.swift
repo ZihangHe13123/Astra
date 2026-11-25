@@ -1180,6 +1180,7 @@ func attachedSheetKeyReleaseRequiresTheRecordedParent(scenario: String) throws {
         #expect(result.outcomes.first?.ok == true)
         #expect(result.outcomes.first?.effectVerification == .unverified)
         #expect(result.outcomes.first?.observationRequired == true)
+        #expect(encodedKeyTransition(result.outcomes.first) == .string("sheet_parent"))
     } else {
         #expect(result.error == .unknownOutcome)
         #expect(result.lastAcknowledgedAction == -1)
@@ -1238,6 +1239,7 @@ func keyReleaseOpeningAnAttachedSheetRequiresTheOriginalWindow(scenario: String)
         #expect(result.outcomes.first?.ok == true)
         #expect(result.outcomes.first?.effectVerification == (scenario == "attached" ? .unverified : nil))
         #expect(result.outcomes.first?.observationRequired == (scenario == "attached"))
+        #expect(encodedKeyTransition(result.outcomes.first) == (scenario == "attached" ? .string("attached_sheet") : nil))
     } else {
         #expect(result.error == .unknownOutcome)
         #expect(result.lastAcknowledgedAction == -1)
@@ -1245,6 +1247,70 @@ func keyReleaseOpeningAnAttachedSheetRequiresTheOriginalWindow(scenario: String)
         #expect(result.cooperativeError == (scenario == "userActivity" ? .userActivityPaused : nil))
         if scenario == "text" { #expect(captures == 0) }
     }
+}
+
+@Test(arguments: ["newWindow", "existingWindow", "sheet", "otherOwner", "otherApplication",
+                  "targetGone", "changedTargetID", "unknownInventory", "secureInput", "userActivity"])
+func keyReleaseOpeningANewWindowRequiresANewOwnedWindow(scenario: String) throws {
+    var frontmostPID: pid_t = 11
+    var focused = "target"
+    var targetID: CGWindowID? = 55
+    var inventory: Set<CGWindowID>? = scenario == "unknownInventory" ? nil : [55, 56]
+    let fixture = KeyboardExecutorFixture(
+        keyChords: [ApprovedKeyChord(rawValue: "command+shift+s")!],
+        keyTransitionFocus: { _ in throw ActionExecutionError.targetNotFrontmost },
+        captureWindowOpening: {
+            windowOpeningWitness(target: "target", pid: 11,
+                windowID: { element in
+                    if element == "target" { return targetID }
+                    return element == "existing" ? 56 : 57
+                },
+                applicationWindowIDs: { inventory },
+                frontmostPID: { frontmostPID }, focusedWindow: { focused },
+                isOwnedWindow: { element in element != "sheet" && element != "unowned" })
+        }
+    )
+    let secureInput = fixture.secureInput
+    let activity = fixture.activity
+    fixture.poster.afterPost = { call in
+        guard call == 1 else { return }
+        // The inventory is sampled before down. Reading it here would include the new window.
+        inventory?.insert(57)
+        focused = switch scenario {
+        case "existingWindow": "existing"
+        case "sheet": "sheet"
+        case "otherOwner": "unowned"
+        default: "new"
+        }
+        if scenario == "otherApplication" { frontmostPID = 12 }
+        if scenario == "targetGone" { targetID = nil }
+        if scenario == "changedTargetID" { targetID = 58 }
+        if scenario == "secureInput" { secureInput.enabled = true }
+        if scenario == "userActivity" { activity.paused = true }
+    }
+    let plan = try fixture.executor.preflight(expected: fixture.guardValue, application: fixture.application,
+        marker: fixture.lease.marker, entries: [keyboardEntry(.keypress(key: "s", modifiers: ["command", "shift"]))])
+    let result = fixture.executor.executePrepared(sourceIndex: 0, from: plan,
+        expected: fixture.guardValue, lease: fixture.lease)
+    #expect(fixture.poster.events.count == 2)
+    if scenario == "newWindow" {
+        #expect(result.error == nil)
+        #expect(result.lastAcknowledgedAction == 0)
+        #expect(result.outcomes.first?.ok == true)
+        #expect(result.outcomes.first?.effectVerification == .unverified)
+        #expect(result.outcomes.first?.observationRequired == true)
+        #expect(encodedKeyTransition(result.outcomes.first) == .string("new_window"))
+    } else {
+        #expect(result.error == .unknownOutcome)
+        #expect(result.lastAcknowledgedAction == -1)
+        #expect(encodedKeyTransition(result.outcomes.first) == nil)
+        #expect(result.cooperativeError == (scenario == "userActivity" ? .userActivityPaused : nil))
+    }
+}
+
+private func encodedKeyTransition(_ outcome: ActionOutcome?) -> JSONValue? {
+    guard case let .object(fields) = outcome?.asJSON() else { return nil }
+    return fields["key_transition"]
 }
 
 private final class KeyboardExecutorFixture {
@@ -1282,6 +1348,7 @@ private final class KeyboardExecutorFixture {
         keyTransitionFocus: ForegroundKeyboardExecutor.KeyTransitionFocusLookup? = nil,
         captureSheetDismissal: (() -> (() -> Bool)?)? = nil,
         captureSheetOpening: (() -> (() -> Bool)?)? = nil,
+        captureWindowOpening: (() -> (() -> Bool)?)? = nil,
         experimentalUnicodeChunkGraphemes: Int = 1
     ) {
         self.activity = activity
@@ -1329,6 +1396,7 @@ private final class KeyboardExecutorFixture {
             keyTransitionFocus: keyTransitionFocus,
             captureSheetDismissal: captureSheetDismissal,
             captureSheetOpening: captureSheetOpening,
+            captureWindowOpening: captureWindowOpening,
             now: {
                 if !clock.isEmpty { last = clock.removeFirst() }
                 defer { last += clockStep }

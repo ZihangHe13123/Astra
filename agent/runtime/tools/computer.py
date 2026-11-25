@@ -55,6 +55,7 @@ from ..computer_policy import (
 )
 from ..computer_protocol import (
     ALLOWED_MODIFIERS,
+    KEY_TRANSITIONS,
     MAX_ACTIONS,
     MAX_COORDINATE_MAGNITUDE,
     MAX_DURATION_MS,
@@ -1934,6 +1935,9 @@ def _safe_action_metadata(value: Mapping[str, object] | None) -> dict[str, Any]:
                     item["input_diagnostics"] = diagnostics.to_mapping()
             if ok is True and raw.get("observation_required") is True:
                 item["observation_required"] = True
+                transition = raw.get("key_transition")
+                if effect == "unverified" and isinstance(transition, str) and transition in KEY_TRANSITIONS:
+                    item["key_transition"] = transition
             if item:
                 outcomes.append(item)
         safe["outcomes"] = outcomes
@@ -3992,7 +3996,9 @@ def register_computer_tools(
                 presentation_generation = observation_authority_generation
                 prepared.finish_presentation = finish_takeover
 
-        async def recover_window_transition(deadline: float, *, action_result=None, covering: bool = False):
+        async def recover_window_transition(
+            deadline: float, *, action_result=None, covering: bool = False, new_window: bool = False,
+        ):
             nonlocal recovery_catalog_attempted, offered_transition
             if not before_identity:
                 return None
@@ -4049,6 +4055,8 @@ def register_computer_tools(
                         expected_sheet_transition = prepared.acknowledged_sheet_transition
                         if expected_sheet_transition is not None and reason != expected_sheet_transition:
                             return {k: v for k, v in recovered.items() if k != "next_observation"}
+                        if new_window and recovered.get("status") != "new_window_observed":
+                            return {k: v for k, v in recovered.items() if k != "next_observation"}
                         arguments = _next_transition_observation({"window_transition": recovered})
                         if arguments is None:
                             return recovered
@@ -4065,6 +4073,8 @@ def register_computer_tools(
                             return recovered
                         if user_action_delivered and before_tree is not None and recovered.get("status") == "new_window_observed":
                             offered_transition = (before_identity, next_identity)
+                        if new_window:
+                            return recovered
                         same_window = reason == "exact_previous_target" and next_identity == before_identity and not covering
                         related = reason in {"attached_sheet", "focused_document_dialog", "sheet_parent",
                                              "dialog_document", "observed_origin"}
@@ -4365,30 +4375,35 @@ def register_computer_tools(
                 assert isinstance(acknowledged, int) and not isinstance(acknowledged, bool)
                 observed_actions = normalized[:acknowledged + 1]
             action = prepared.actions[0]
+            new_window = False
             if (
                 result.ok and prepared.mode is ComputerInteractionMode.FOREGROUND_TAKEOVER
                 and len(prepared.actions) == 1 and action.type == "keypress"
                 and before_identity
                 and _fully_acknowledged_action_batch(result.result, 1)
-                and (prepared.dispatch_result or {}).get("outcomes") == [{
-                    "index": 0, "ok": True, "effect_verification": "unverified", "observation_required": True,
-                }]
             ):
-                role = before_target.get("window_role")
-                parent = before_target.get("parent_window_identity_ref")
-                if role == "AXSheet" and parent and action.key in {"return", "escape"} and not action.modifiers:
-                    prepared.acknowledged_sheet_transition = "sheet_parent"
-                elif role != "AXSheet" and not parent:
-                    # The opening witness requires the original target to be
-                    # both the direct parent and the attached sheet's root.
-                    prepared.acknowledged_sheet_transition = "attached_sheet"
+                outcome = (prepared.dispatch_result or {})["outcomes"][0]
+                transition = outcome.get("key_transition")
+                if transition == "new_window":
+                    new_window = True
+                elif transition == "sheet_parent" or transition == "attached_sheet":
+                    prepared.acknowledged_sheet_transition = transition
+                elif outcome == {
+                    "index": 0, "ok": True, "effect_verification": "unverified", "observation_required": True,
+                }:
+                    # Older helpers encoded both sheet witnesses as the same checkpoint.
+                    role = before_target.get("window_role")
+                    parent = before_target.get("parent_window_identity_ref")
+                    if role == "AXSheet" and parent and action.key in {"return", "escape"} and not action.modifiers:
+                        prepared.acknowledged_sheet_transition = "sheet_parent"
+                    elif role != "AXSheet" and not parent:
+                        prepared.acknowledged_sheet_transition = "attached_sheet"
             sheet_transition = prepared.acknowledged_sheet_transition
             observation_error: Exception | None = None
             pending_clicks.remember(before_binding, before_tree, normalized, result.result)
             observation_deadline = asyncio.get_running_loop().time() + _POST_ACTION_OBSERVATION_TIMEOUT_SECONDS
-            # Go straight to the catalog when the helper proved focus crossed
-            # the sheet boundary. The old window is no longer the key target.
-            for attempt in range(0 if sheet_transition else 3):
+            # A witnessed window transition needs the catalog for the successor.
+            for attempt in range(0 if sheet_transition or new_window else 3):
                 if asyncio.get_running_loop().time() >= observation_deadline:
                     observation_error = TimeoutError()
                     break
@@ -4452,7 +4467,7 @@ def register_computer_tools(
                     return replace(observation, output=_json(fallback))
             if sheet_transition == "sheet_parent":
                 observation_code = ComputerErrorCode.TARGET_GONE.value
-            elif sheet_transition == "attached_sheet":
+            elif sheet_transition == "attached_sheet" or new_window:
                 observation_code = ComputerErrorCode.TARGET_NOT_FRONTMOST.value
             else:
                 assert observation_error is not None
@@ -4539,9 +4554,10 @@ def register_computer_tools(
                 return failure
             recovery = (
                 await recover_window_transition(
-                    observation_deadline, action_result=result.result, covering=sheet_transition == "attached_sheet",
+                    observation_deadline, action_result=result.result,
+                    covering=sheet_transition == "attached_sheet" or new_window, new_window=new_window,
                 )
-                if sheet_transition or observation_code in {"target_gone", "stale_target"} else None
+                if sheet_transition or new_window or observation_code in {"target_gone", "stale_target"} else None
             )
             if isinstance(recovery, ToolPrivateResult):
                 return recovery

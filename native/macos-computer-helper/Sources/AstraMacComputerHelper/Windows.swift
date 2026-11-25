@@ -3899,6 +3899,9 @@ final class SystemWindowObserver: WindowObserving {
             } : nil,
             captureSheetOpening: entries.count == 1 ? {
                 target.axElement.flatMap { sheetOpeningWitness(for: $0, pid: target.pid) }
+            } : nil,
+            captureWindowOpening: entries.count == 1 ? {
+                target.axElement.flatMap { windowOpeningWitness(for: $0, pid: target.pid) }
             } : nil
         )
         let result = ForegroundPlanExecutor(

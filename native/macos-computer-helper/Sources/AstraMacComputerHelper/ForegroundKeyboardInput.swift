@@ -200,6 +200,7 @@ final class ForegroundKeyboardExecutor {
     private let keyTransitionFocus: KeyTransitionFocusLookup?
     private let captureSheetDismissal: (() -> (() -> Bool)?)?
     private let captureSheetOpening: (() -> (() -> Bool)?)?
+    private let captureWindowOpening: (() -> (() -> Bool)?)?
     private let now: () -> TimeInterval
     private let actionTimeout: TimeInterval
     private let experimentalUnicodeChunkGraphemes: Int
@@ -217,6 +218,7 @@ final class ForegroundKeyboardExecutor {
         keyTransitionFocus: KeyTransitionFocusLookup? = nil,
         captureSheetDismissal: (() -> (() -> Bool)?)? = nil,
         captureSheetOpening: (() -> (() -> Bool)?)? = nil,
+        captureWindowOpening: (() -> (() -> Bool)?)? = nil,
         now: @escaping () -> TimeInterval = ForegroundLoanClock.now,
         actionTimeout: TimeInterval = 10,
         experimentalUnicodeChunkGraphemes: Int = 8
@@ -233,6 +235,7 @@ final class ForegroundKeyboardExecutor {
         self.keyTransitionFocus = keyTransitionFocus
         self.captureSheetDismissal = captureSheetDismissal
         self.captureSheetOpening = captureSheetOpening
+        self.captureWindowOpening = captureWindowOpening
         self.now = now
         self.actionTimeout = actionTimeout
         self.experimentalUnicodeChunkGraphemes = min(8, max(1, experimentalUnicodeChunkGraphemes))
@@ -318,6 +321,7 @@ final class ForegroundKeyboardExecutor {
         do {
             var observationRequired = false
             var effect: ActionEffectVerification?
+            var keyTransition: KeyTransition?
             switch action.payload {
             case let .key(down, up):
                 let foreground = expected.interactionMode == .foregroundTakeover
@@ -334,10 +338,12 @@ final class ForegroundKeyboardExecutor {
                     proveBoundField: batchInputStarted,
                     beforeKeyDown: validateSave,
                     captureSheetDismissal: plainDismissalKey ? captureSheetDismissal : nil,
-                    captureSheetOpening: foreground ? captureSheetOpening : nil
+                    captureSheetOpening: foreground ? captureSheetOpening : nil,
+                    captureWindowOpening: foreground ? captureWindowOpening : nil
                 )
                 observationRequired = performance.observationRequired
                 effect = performance.effectVerification
+                keyTransition = performance.keyTransition
             case let .text(characters):
                 var inputStarted = false
                 for units in characters {
@@ -394,7 +400,7 @@ final class ForegroundKeyboardExecutor {
             }
             return PIDTargetedActionResult(
                 outcomes: [ActionOutcome(index: sourceIndex, ok: true, error: nil,
-                    effectVerification: effect, observationRequired: observationRequired)],
+                    effectVerification: effect, observationRequired: observationRequired, keyTransition: keyTransition)],
                 lastAcknowledgedAction: sourceIndex,
                 error: nil,
                 cooperativeError: nil
@@ -535,7 +541,8 @@ final class ForegroundKeyboardExecutor {
         beforeKeyDown: (() throws -> Void)? = nil,
         validateComposition: (() throws -> Void)? = nil,
         captureSheetDismissal: (() -> (() -> Bool)?)? = nil,
-        captureSheetOpening: (() -> (() -> Bool)?)? = nil
+        captureSheetOpening: (() -> (() -> Bool)?)? = nil,
+        captureWindowOpening: (() -> (() -> Bool)?)? = nil
     ) throws -> ActionPerformance {
         let token = UUID()
         let scope: HeldInputScope
@@ -546,9 +553,10 @@ final class ForegroundKeyboardExecutor {
         }
         var inputStarted = false
         var focusChanged = false
-        var sheetTransition = false
+        var keyTransition: KeyTransition?
         var confirmsSheetDismissal: (() -> Bool)?
         var confirmsSheetOpening: (() -> Bool)?
+        var confirmsWindowOpening: (() -> Bool)?
         var stage: KeyboardFailureStage = .beforeKeyDown
         do {
             try activity.performPIDEvent(
@@ -560,6 +568,7 @@ final class ForegroundKeyboardExecutor {
                     try beforeKeyDown?()
                     confirmsSheetDismissal = captureSheetDismissal?()
                     confirmsSheetOpening = captureSheetOpening?()
+                    confirmsWindowOpening = captureWindowOpening?()
                     focusChanged = try self.validateEvent(
                         action: action,
                         application: application,
@@ -607,17 +616,24 @@ final class ForegroundKeyboardExecutor {
                         focusChanged = focusChanged || afterReleaseChanged
                     } catch let error as ActionExecutionError
                         where error == .targetNotFrontmost || error == .targetGone || error == .staleSnapshot {
-                        guard confirmsSheetDismissal?() == true || confirmsSheetOpening?() == true else { throw error }
+                        if confirmsSheetDismissal?() == true {
+                            keyTransition = .sheetParent
+                        } else if confirmsSheetOpening?() == true {
+                            keyTransition = .attachedSheet
+                        } else if confirmsWindowOpening?() == true {
+                            keyTransition = .newWindow
+                        } else {
+                            throw error
+                        }
                         guard !self.secureInput.isSecureInputEnabled() else { throw ActionExecutionError.secureInputActive }
-                        sheetTransition = true
                         focusChanged = true
                     }
                     guard self.now() <= deadline else { throw ActionExecutionError.actionTimeout }
                 },
                 mutation: {}
             )
-            return ActionPerformance(inputStarted: true, effectVerification: sheetTransition ? .unverified : nil,
-                observationRequired: focusChanged)
+            return ActionPerformance(inputStarted: true, effectVerification: keyTransition == nil ? nil : .unverified,
+                observationRequired: focusChanged, keyTransition: keyTransition)
         } catch is UserActivityMonitoringError {
             throw KeyboardPauseFailure(
                 inputStarted: inputStarted,
