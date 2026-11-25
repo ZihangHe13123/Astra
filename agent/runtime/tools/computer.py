@@ -81,10 +81,13 @@ from ..computer_routing import computer_route_advice
 from ..computer_save_as_intent import (
     SAVE_AS_BOUNDARY,
     SAVE_AS_COVERED_REASONS,
+    SAVE_AS_SCROLL_ROLES,
     SAVE_AS_SHEET_REASONS,
     _SaveAsIntent,
     _SaveAsSource,
     resolve_save_as_destination,
+    save_as_existing_folder,
+    save_as_navigation_item,
     save_as_sheet_actions,
 )
 from ..computer_saved_document import ApprovedCopy, ReplacementProof, is_document_save, paragraph_changes
@@ -2537,6 +2540,7 @@ def register_computer_tools(
 
     def save_as_panel_action(
         action: ComputerAction, intent: _SaveAsIntent, panel: Mapping[str, Any], context: Mapping[str, Any],
+        tree: Mapping[str, Any],
     ) -> bool:
         # Title-only risk does not identify an allowed effect: NSSavePanel can
         # contain application-specific buttons for cloud save or creating folders.
@@ -2556,22 +2560,30 @@ def register_computer_tools(
                 or (action.key == "a" and modifiers == {"command"} and bool(filename) and reference == filename)
                 or (action.key == "g" and modifiers == {"command", "shift"})
             )
-        if action.type != "click" or action.modifiers or not action.element_ref:
+        if action.type not in {"click", "double_click", "scroll"} or action.modifiers:
             return False
-        if action.element_ref in {filename, chooser}:
+        reference = action.target_element_ref or action.element_ref
+        element = context.get("elements", {}).get(reference) if reference else None
+        if reference is None or not isinstance(element, Mapping):
+            return False
+        if action.x is not None:
+            hits = trusted_action_elements(context, {"type": action.type, "x": action.x, "y": action.y})
+            if action.target_element_ref is None or not any(hit is element for hit in hits):
+                return False
+        role = element.get("role")
+        if action.type == "scroll" and role in SAVE_AS_SCROLL_ROLES:
             return True
-        matches = trusted_action_elements(context, action.to_mapping())
-        if len(matches) != 1:
-            return False
-        element = matches[0]
+        navigation_item = save_as_navigation_item(tree, reference)
+        if action.type == "scroll":
+            return navigation_item is not None
+        if action.type == "double_click":
+            return navigation_item is not None and save_as_existing_folder(navigation_item, panel)
+        if reference in {filename, chooser} or navigation_item is not None:
+            return True
         label = str(element.get("label") or element.get("title") or "").strip().casefold()
-        if element.get("role") == "AXDisclosureTriangle":
+        if role == "AXDisclosureTriangle":
             return True
-        if element.get("role") == "AXButton" and label in {"取消", "cancel", "返回", "前进", "back", "forward"}:
-            return True
-        path = element.get("path")
-        return (element.get("role") in {"AXRow", "AXCell", "AXTextField"} and isinstance(path, str)
-                and os.path.isabs(path) and Path(path).is_dir())
+        return role == "AXButton" and label in {"取消", "cancel", "返回", "前进", "back", "forward"}
 
     def save_as_scope_for(prepared: _PreparedComputerAct, decision: ComputerPolicyDecision) -> _SaveAsIntent | None:
         intent = current_save_as_intent()
@@ -2598,8 +2610,8 @@ def register_computer_tools(
                         and tree.get("role") not in {"AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"}):
                     # Only Save As coverage can use the prior window-role proof.
                     reasons = reasons - {"target_metadata_incomplete"}
-            allowed = (not reasons - SAVE_AS_COVERED_REASONS and isinstance(panel, Mapping)
-                       and all(save_as_panel_action(action, intent, panel, context) for action in prepared.actions))
+            allowed = (not reasons - SAVE_AS_COVERED_REASONS and isinstance(panel, Mapping) and isinstance(tree, Mapping)
+                       and all(save_as_panel_action(action, intent, panel, context, tree) for action in prepared.actions))
         if prepared.present_result:
             revoke_save_as_intent()
             return None

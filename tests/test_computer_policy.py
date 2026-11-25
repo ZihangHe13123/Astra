@@ -434,6 +434,30 @@ def test_coordinate_pointer_approval_cannot_launder_child_risk_through_broad_tar
     assert decision.risk.value == "high_impact"
 
 
+@pytest.mark.parametrize("title, label, reason", [
+    ("另存为", "copies", "keyword_window_title"),
+    ("Document", "发送", "keyword_element"),
+    ("另存为", "发送", "keyword_element"),
+])
+def test_coordinate_risk_reason_separates_the_window_title_from_its_controls(title, label, reason):
+    from agent.runtime.computer_policy import classify_computer_batch, trusted_action_elements
+
+    elements = {
+        "window": {"role": "AXWindow", "title": title, "bounds": {"x": 0, "y": 0, "width": 100, "height": 100}},
+        "control": {"role": "AXRow" if label == "copies" else "AXButton", "label": label,
+                    "bounds": {"x": 10, "y": 10, "width": 40, "height": 20}},
+        "icon": {"role": "AXImage", "bounds": {"x": 12, "y": 12, "width": 16, "height": 16}},
+    }
+    trusted = context("com.kingsoft.wpsoffice.mac", title=title, elements=elements)
+    action = {"type": "click", "x": 15, "y": 15, "target_element_ref": "icon"}
+    hits = trusted_action_elements(trusted, action)
+    assert any(hit is elements["window"] for hit in hits)
+    assert any(hit is elements["control"] for hit in hits)
+    decision = classify_computer_batch(trusted, [action])
+    assert decision.risk.value == "high_impact"
+    assert decision.reasons == {reason}
+
+
 def test_scopes_are_bound_to_session_bundle_window_and_exact_high_impact_batch():
     from agent.runtime.computer_policy import classify_computer_batch
 

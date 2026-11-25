@@ -6,6 +6,7 @@ import ctypes
 import os
 import struct
 import sys
+import unicodedata
 from pathlib import Path
 
 from . import approval_time
@@ -19,6 +20,9 @@ SAVE_AS_BOUNDARY = (
 )
 SAVE_AS_COVERED_REASONS = frozenset({"keyword_window_title", "unreferenced_enter", "save_new_copy_to"})
 SAVE_AS_SHEET_REASONS = frozenset({"target_metadata_incomplete", "unreferenced_enter", "keyword_window_title"})
+_NAVIGATION_CONTAINERS = frozenset({"AXBrowser", "AXOutline", "AXList", "AXTable"})
+_NAVIGATION_ITEMS = frozenset({"AXRow", "AXCell", "AXGroup", "AXStaticText", "AXTextField", "AXImage"})
+SAVE_AS_SCROLL_ROLES = _NAVIGATION_CONTAINERS | {"AXScrollArea", "AXColumn"}
 
 
 _WINDOW_TITLE_NOTE = "（窗口标题，无文件路径）"
@@ -64,6 +68,51 @@ class _SaveAsIntent:
 
     def expired(self) -> bool:
         return approval_time.continuous_now() >= self.deadline_ms / 1000
+
+
+def save_as_navigation_item(tree: Mapping, reference: str) -> Mapping | None:
+    """Resolve a navigation item only through ancestors in this snapshot."""
+    pending = [(tree, False)]
+    while pending:
+        node, inside_container = pending.pop()
+        role = node.get("role")
+        if node.get("element_ref") == reference:
+            return node if inside_container and role in _NAVIGATION_ITEMS else None
+        children = node.get("children")
+        if isinstance(children, list):
+            inside = inside_container or role in _NAVIGATION_CONTAINERS
+            pending.extend((child, inside) for child in reversed(children) if isinstance(child, Mapping))
+    return None
+
+
+def save_as_existing_folder(node: Mapping, panel: Mapping) -> bool:
+    if (node.get("enabled") is False
+            or panel.get("directory_status") not in {"chooser_file_url", "selected_browser_path"}):
+        return False
+    directory = panel.get("directory")
+    if not isinstance(directory, str) or not os.path.isabs(directory):
+        return False
+
+    def name_of(element: Mapping) -> str:
+        return next(
+            (value for key in ("label", "title", "value") if isinstance(value := element.get(key), str) and value),
+            "",
+        )
+
+    name = name_of(node)
+    if not name:
+        children = node.get("children")
+        names = [
+            child for child in children
+            if isinstance(child, Mapping) and child.get("role") in {"AXTextField", "AXStaticText"}
+        ] if isinstance(children, list) else []
+        if len(names) != 1:
+            return False
+        name = name_of(names[0])
+    if (not name or name in {".", ".."} or any(char in name for char in ("/", "\\", ":"))
+            or any(unicodedata.category(char) == "Cc" for char in name)):
+        return False
+    return (Path(directory) / name).is_dir()
 
 
 def save_as_sheet_actions(

@@ -599,7 +599,11 @@ def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any]) -> _
     if _matches(_HIGH_IMPACT_PATTERNS, semantics):
         title = context.get("window_title")
         title_hit = isinstance(title, str) and _matches(_HIGH_IMPACT_PATTERNS, _bounded(title, 512))
-        other_fields = _trusted_semantics(context, elements, include_window_title=False)
+        other_elements = tuple(
+            node for node in elements
+            if not (node.get("role") in {"AXWindow", "AXSheet"} and node.get("title") == title)
+        )
+        other_fields = _trusted_semantics(context, other_elements, include_window_title=False)
         if title_hit and not _matches(_HIGH_IMPACT_PATTERNS, other_fields):
             reasons.add("keyword_window_title")
         else:

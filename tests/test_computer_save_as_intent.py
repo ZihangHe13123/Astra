@@ -64,6 +64,8 @@ def workflow(registry, manager, backend, monkeypatch, tmp_path):
         panel = cu._wps_new_copy_panel(directory or target.parent)
         panel["title"] = title
         panel["observation_scope"] = "window"
+        panel["element_ref"] = "panel-root"
+        panel["bounds"] = {"x": 0, "y": 0, "width": 300, "height": 200}
         panel["observation_capabilities"] += ["focus_consent_v1", "focus_loan_v3", "subtree_v1"]
         panel["children"].append({"role": "AXButton", "label": "Export PDF", "element_ref": "snapshot-1:export"})
         panel["children"].extend(children)
@@ -188,6 +190,111 @@ def test_save_as_native_subtree_exception_stays_in_scope(
     assert "target_metadata_incomplete" in decisions[0].reasons
     if case == "outside_action":
         assert decisions[0].reasons == {"target_metadata_incomplete", "keyword_window_title"}
+
+
+def folder_row(reference, name, *, enabled=True):
+    bounds = {"x": 40, "y": 40, "width": 80, "height": 24}
+    return {"role": "AXRow", "element_ref": reference, "enabled": enabled, "bounds": bounds,
+            "children": [{"role": "AXTextField", "element_ref": f"{reference}:name", "value": name, "bounds": bounds}]}
+
+
+@pytest.mark.parametrize("action", [
+    {"type": "click", "element_ref": "sidebar-row"},
+    {"type": "click", "element_ref": "folder"},
+    {"type": "scroll", "element_ref": "browser", "delta_x": 2},
+    {"type": "double_click", "element_ref": "folder"},
+    {"type": "double_click", "x": 50, "y": 50, "target_element_ref": "folder"},
+], ids=["sidebar", "browser", "scroll", "double_ref", "double_point"])
+def test_save_as_covers_panel_navigation(workflow, action):
+    _, destination, _, cards, act, open_panel, bind_panel = workflow
+    (destination.parent / "copies").mkdir()
+    assert not open_panel()["error"]
+    sidebar = {"role": "AXOutline", "element_ref": "sidebar", "children": [folder_row("sidebar-row", "Local")]}
+    browser = {"role": "AXBrowser", "element_ref": "browser", "children": [folder_row("folder", "copies")]}
+    panel = bind_panel(children=(sidebar, browser))
+    assert not act(panel, action, interaction_mode="background")["error"]
+    assert len(cards) == 1
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "regular_file", "slash", "disabled", "unproven_directory", "point_outside",
+    "new_folder", "view", "cloud",
+])
+def test_save_as_uncovered_navigation_still_needs_approval(workflow, backend, fault):
+    _, destination, _, cards, act, open_panel, bind_panel = workflow
+    base = destination.parent
+    (base / "copies").mkdir()
+    (base / "regular.docx").touch()
+    assert not open_panel()["error"]
+    name = {"missing": "absent", "regular_file": "regular.docx", "slash": "copies/.."}.get(fault, "copies")
+    browser = {"role": "AXBrowser", "element_ref": "browser", "children": [
+        folder_row("folder", name, enabled=fault != "disabled"),
+    ]}
+    control = {"role": "AXButton", "element_ref": "button", "title": {
+        "new_folder": "新建文件夹", "view": "列表视图", "cloud": "保存至云文档",
+    }.get(fault, "Other")}
+    state = bind_panel(children=(browser, control))
+    if fault == "unproven_directory":
+        backend.snapshot_ax_tree_override["standard_save_panel"]["directory_status"] = "unverified"
+    action = {"type": "double_click", "element_ref": "folder"}
+    if fault == "point_outside":
+        action = {"type": "double_click", "x": 1, "y": 1, "target_element_ref": "folder"}
+    elif fault in {"new_folder", "view", "cloud"}:
+        action = {"type": "click", "element_ref": "button"}
+    assert not act(state, action, interaction_mode="foreground_takeover")["error"]
+    assert len(cards) == 2
+    assert cards[-1]["choices"] == ["once", "deny"]
+
+
+@pytest.mark.parametrize("use_subtree", [False, True], ids=["full", "native_subtree"])
+def test_wps_november_25_pointer_save_as_takes_two_cards(workflow, observe_native_subtree, backend, registry, monkeypatch,
+                                                       use_subtree):
+    source, initial, _, cards, act, open_panel, bind_panel = workflow
+    paragraphs = ["WPS Save As pointer replay"]
+    body(source, paragraphs)
+    original = source.read_bytes()
+    destination = initial.parent / "handover" / "reports" / "copies" / initial.name
+    destination.parent.mkdir(parents=True)
+
+    async def answer(card):
+        cards.append(card)
+        return "session" if len(cards) == 2 and "session" in card["choices"] else "once"
+
+    registry.set_approval_handler(answer)
+    assert not open_panel(destination)["error"]
+    sidebar = {"role": "AXOutline", "element_ref": "sidebar", "children": [folder_row("home", "Local")]}
+    state = bind_panel(children=(sidebar,))
+    if use_subtree:
+        state = observe_native_subtree(state, sidebar)
+    assert not act(state, {"type": "click", "element_ref": "home"}, interaction_mode="foreground_takeover")["error"]
+    assert cards[-1]["choices"] == ["once", "session", "deny"]
+    for directory, name in [(initial.parent, "handover"), (initial.parent / "handover", "reports")]:
+        browser = {"role": "AXBrowser", "element_ref": "browser", "children": [folder_row("folder", name)]}
+        state = bind_panel(directory=directory, children=(browser,))
+        assert not act(state, {"type": "click", "element_ref": "folder"}, interaction_mode="background")["error"]
+    browser = {"role": "AXBrowser", "element_ref": "browser", "children": [folder_row("copies", "copies")]}
+    state = bind_panel(directory=destination.parent.parent, children=(browser,))
+    scrolled = act(state, {"type": "scroll", "element_ref": "browser", "delta_x": 2}, interaction_mode="foreground_takeover")
+    double_click = {"type": "double_click", "x": 50, "y": 50, "target_element_ref": "copies"}
+    assert not act(snapshot(scrolled), double_click, interaction_mode="foreground_takeover")["error"]
+    state = bind_panel(directory=destination.parent)
+    edited = act(state, {"type": "type", "element_ref": "snapshot-1:name", "text": destination.name})
+    native_act = backend.act
+
+    async def commit(*args, **kwargs):
+        receipt = await native_act(*args, **kwargs)
+        body(destination, paragraphs)
+        return receipt
+
+    monkeypatch.setattr(backend, "act", commit)
+    saved = act(snapshot(edited), {"type": "click", "element_ref": "snapshot-1:save", "save_new_copy_to": str(destination)})
+    assert not saved["error"], saved
+    assert [card["kind"] for card in cards] == ["computer_foreground_takeover"] * 2
+    assert [card["choices"] for card in cards] == [["once", "deny"], ["once", "session", "deny"]]
+    with ZipFile(destination) as copy, ZipFile(source) as source_file:
+        assert copy.testzip() is None
+        assert copy.read("word/document.xml") == source_file.read("word/document.xml")
+    assert source.read_bytes() == original
 
 
 def test_approved_save_as_covers_bound_fields_and_guarded_commit(workflow, backend, registry, monkeypatch):
