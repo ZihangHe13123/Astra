@@ -105,6 +105,23 @@ _HIGH_IMPACT_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in 
     r"发送|提交|上传|导出|分享|共享|删除|废纸篓|移到废纸篓|覆盖|另存为|保存副本|安装|卸载|移动|复制|重命名",
 ))
 
+_PERMISSION_GRANT_PATTERNS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    r"授予.{0,8}(访问|权限)",
+    r"授权",
+    r"允许.{0,6}(访问|控制|使用|录制|打开|运行)",
+    r"始终允许|总是允许",
+    r"^允许(?:一次)?$",
+    r"信任",
+    r"\bgrant(\s+access)?\b",
+    r"\b(always\s+)?allow\b",
+    r"\btrust\b",
+))
+_PERMISSION_REFUSAL_PREFIX = re.compile(r"^(?:don['’]t\b|do\s+not\b|never\b|deny\b|不|拒绝|禁止)", re.IGNORECASE)
+_PERMISSION_GRANT_BOUNDARY = (
+    "Only this permission grant. You must confirm it yourself; YOLO, window loans, "
+    "background leases, Save As approval and earlier approvals do not cover it."
+)
+
 _PROTOCOL_ACTION_KEYS = frozenset({
     "type",
     "x",
@@ -151,6 +168,7 @@ class ComputerPolicyDecision:
     action_classes: tuple[str, ...] = ()
     new_copy_destination: str = ""
     saved_copy_readback: bool = False
+    human_only: bool = False
 
 
 class ComputerApprovalRequest(TimedApprovalRequest):
@@ -425,6 +443,8 @@ def _matches(patterns: tuple[re.Pattern[str], ...], text: str) -> bool:
 def trusted_action_elements(
     context: Mapping[str, Any],
     action: Mapping[str, Any],
+    *,
+    smallest_hit_only: bool = False,
 ) -> tuple[Mapping[str, Any], ...]:
     if context.get("metadata_trusted") is not True:
         return ()
@@ -478,6 +498,9 @@ def trusted_action_elements(
             continue
         if x <= raw_x <= x + width and y <= raw_y <= y + height:
             hits.append((width * height, raw_element))
+    if smallest_hit_only and hits:
+        smallest = min(area for area, _ in hits)
+        hits = [(area, element) for area, element in hits if area == smallest]
     ordered = list(declared)
     for _area, element in sorted(hits, key=lambda item: item[0]):
         if all(element is not existing for existing in ordered):
@@ -531,6 +554,37 @@ def _action_modifiers(action: Mapping[str, Any]) -> frozenset[str]:
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         return frozenset()
     return frozenset(str(value).casefold() for value in raw)
+
+
+def _is_permission_grant_control(element: Mapping[str, Any]) -> bool:
+    if element.get("role") in {"AXWindow", "AXSheet", "AXApplication"}:
+        return False
+    for field in ("label", "title", "help"):
+        text = _bounded(element.get(field), 512).strip()
+        if not _PERMISSION_REFUSAL_PREFIX.match(text) and _matches(_PERMISSION_GRANT_PATTERNS, text):
+            return True
+    return False
+
+
+def _is_permission_grant(context: Mapping[str, Any], action: Mapping[str, Any], action_type: str, key: str) -> bool:
+    elements = context.get("elements")
+    if context.get("metadata_trusted") is not True or not isinstance(elements, Mapping):
+        return False
+    # A declared reference is the control even when the action also supplies a point.
+    for field in ("target_element_ref", "element_ref"):
+        ref = action.get(field)
+        if isinstance(ref, str):
+            target = elements.get(ref)
+            return isinstance(target, Mapping) and _is_permission_grant_control(target)
+    index = action.get("element_index")
+    if type(index) is int:
+        indexed = [node for node in elements.values() if isinstance(node, Mapping) and node.get("index") == index]
+        return len(indexed) == 1 and _is_permission_grant_control(indexed[0])
+    if action_type == "keypress" and key in {"return", "enter", "space", " ", "\r", "\n"}:
+        return any(isinstance(node, Mapping) and node.get("role") == "AXButton" and _is_permission_grant_control(node)
+                   for node in elements.values())
+    hits = trusted_action_elements(context, {"x": action.get("x"), "y": action.get("y")}, smallest_hit_only=True)
+    return any(_is_permission_grant_control(hit) for hit in hits)
 
 
 def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any]) -> _ActionAssessment:
@@ -592,6 +646,7 @@ def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any]) -> _
             ("command_side_effect", command_side_effect),
             ("finder_text_or_drag", bundle in _FINDER_BUNDLES and action_type in {"type", "drag"}),
             ("unreferenced_pointer", unreferenced_pointer),
+            ("permission_grant", _is_permission_grant(context, action, action_type, key)),
             ("unknown_action", not (pointer_action or keyboard_action or action_type == "scroll")),
         )
         if applies
@@ -726,6 +781,7 @@ def classify_computer_batch(
         action_classes = tuple(raw_action_classes)
     risk = max((item.risk for item in assessments), key=_RISK_RANK.__getitem__)
     reasons = frozenset(reason for assessment in assessments for reason in assessment.reasons)
+    human_only = "permission_grant" in reasons
     session = _bounded(context.get("session_id"), 128) or "unknown-session"
     bundle = _bounded(context.get("bundle_id"), 256) or "unknown-bundle"
     application = _safe_ui_label(
@@ -795,6 +851,7 @@ def classify_computer_batch(
             known_path=known_path,
             batch_hash=batch_hash,
             handoff_required=True,
+            human_only=human_only,
             interaction_mode=interaction_mode,
             requires_takeover=requires_takeover,
             interaction_reason=interaction_reason,
@@ -841,9 +898,11 @@ def classify_computer_batch(
         choices=("once", "deny"),
         operation=summaries,
         target=target,
-        reason="This batch may cause an external, destructive, or otherwise high-impact effect.",
+        reason=("This batch may grant access or permissions." if human_only else
+                "This batch may cause an external, destructive, or otherwise high-impact effect."),
         effect="The selected application may send, save, export, delete, execute, or change protected state.",
-        boundary="Only this exact action batch against the current trusted application, window, and snapshot.",
+        boundary=(_PERMISSION_GRANT_BOUNDARY if human_only else
+                  "Only this exact action batch against the current trusted application, window, and snapshot."),
         question=f"Allow this high-impact action batch in {application}?",
         application=application,
         window=window,
@@ -853,6 +912,7 @@ def classify_computer_batch(
         requires_takeover=requires_takeover,
         interaction_reason=interaction_reason,
         action_classes=action_classes,
+        human_only=human_only,
     )
 
 
@@ -890,7 +950,8 @@ def build_computer_approval(decision: ComputerPolicyDecision, *, present_result:
         title = "Show the result and leave the application in front"
         question = f"{risk_question.rstrip('?')} and leave {application} in front to show the result?"
         effect += " After successful input and observation, leave the target window in front."
-        boundary = "Only this exact batch and presentation. No permission for later foreground actions."
+        if not decision.human_only:
+            boundary = "Only this exact batch and presentation. No permission for later foreground actions."
         choices = ["once", "deny"]
     request = {
         "kind": kind,
@@ -911,6 +972,8 @@ def build_computer_approval(decision: ComputerPolicyDecision, *, present_result:
         "approval_question": question,
         "choices": choices,
     }
+    if decision.human_only:
+        request["human_only"] = True
     if window:
         request["arguments"]["window"] = window
     if decision.new_copy_destination:
@@ -940,7 +1003,8 @@ def permission_request(
         decision.risk is ComputerRisk.OBSERVE and not foreground
     ):
         return None
-    if (not foreground or foreground_loan and not present_result) and decision.scope in approvals.approved_scopes:
+    if (not decision.human_only and (not foreground or foreground_loan and not present_result)
+            and decision.scope in approvals.approved_scopes):
         return None
     return ComputerApprovalRequest(
         build_computer_approval(decision, present_result=present_result),
@@ -962,7 +1026,7 @@ def permission_grant(
     }
     if decision in allowed:
         effective = decision
-    elif decision == "session" and "session" not in allowed and "once" in allowed:
+    elif decision == "session" and not request.get("human_only") and "session" not in allowed and "once" in allowed:
         # High-impact batches deliberately collapse an over-broad frontend
         # session response to their declared exact-call boundary.
         effective = "once"
@@ -973,7 +1037,8 @@ def permission_grant(
     scope = getattr(request, "private_scope", "")
     if not scope:
         raise ValueError("approval request is missing its private Computer Use scope")
-    if effective == "once" and (request.get("kind") == "computer_foreground_takeover" or scope.startswith("computer-write:")):
+    if effective == "once" and (request.get("human_only") or request.get("kind") == "computer_foreground_takeover"
+                                or scope.startswith("computer-write:")):
         # The sealed prepared call owns this authorization. Never publish a
         # temporary app scope that a concurrent call could reuse as a session.
         return None

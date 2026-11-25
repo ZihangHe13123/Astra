@@ -2357,7 +2357,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
     const plainCtrl = key.ctrl && !key.meta && !key.shift;
     if (plainCtrl && input === "y") {
       // These cards require a specific human decision even while their first paint is pending.
-      if (inputFenced || needsApprovalDisclosure(approvalQueue.requests[0]) || needsApprovalDisclosure(pendingApproval)) return;
+      const first = approvalQueue.requests[0];
+      if (inputFenced || first?.human_only || pendingApproval?.human_only
+          || needsApprovalDisclosure(first) || needsApprovalDisclosure(pendingApproval)) return;
       send({ type: "command", cmd: "/yolo" });
       return;
     }

@@ -2616,6 +2616,8 @@ def register_computer_tools(
         return role == "AXButton" and label in {"取消", "cancel", "返回", "前进", "back", "forward"}
 
     def save_as_scope_for(prepared: _PreparedComputerAct, decision: ComputerPolicyDecision) -> _SaveAsIntent | None:
+        if "permission_grant" in decision.reasons:
+            return None
         intent = current_save_as_intent()
         window = str(trusted_target.get("window_identity_ref") or "")
         if (intent is None or not intent.panel or not window or window not in {intent.panel, intent.sheet}
@@ -2683,6 +2685,8 @@ def register_computer_tools(
     def save_as_foreground_decision(
         prepared: _PreparedComputerAct, decision: ComputerPolicyDecision, intent: _SaveAsIntent | None,
     ) -> ComputerPolicyDecision:
+        if "permission_grant" in decision.reasons:
+            return decision
         if prepared.save_as_opening is not None:
             return replace(decision, risk=ComputerRisk.HIGH_IMPACT,
                            scope=f"computer-write-batch:{manager.session_id}:{decision.batch_hash}",
@@ -5377,7 +5381,8 @@ def register_computer_tools(
                                      boundary="Only this exact background action batch in the current window.")
                 prepared.decision = background
             request = permission_request(approvals, background)
-            if request is None and lease is not None and background.risk is ComputerRisk.ORDINARY and lease.scope == background.scope:
+            if (request is None and "permission_grant" not in background.reasons
+                    and lease is not None and background.risk is ComputerRisk.ORDINARY and lease.scope == background.scope):
                 prepared.covered_write_lease = lease
             if isinstance(request, ComputerApprovalRequest):
                 request.private_call_id = call_id
@@ -5442,7 +5447,8 @@ def register_computer_tools(
             ),
         )
         loan = current_loan()
-        covered = can_continue and loan is not None and loan.scope == decision.scope and decision.risk is ComputerRisk.ORDINARY
+        covered = (can_continue and "permission_grant" not in decision.reasons
+                   and loan is not None and loan.scope == decision.scope and decision.risk is ComputerRisk.ORDINARY)
         if loan is not None and loan.window != loan_window():
             covered = covered and intent is not None and "focus_loan_sheet_v1" in capabilities
         request = permission_request(approvals, decision, foreground_loan=covered, present_result=present_result)

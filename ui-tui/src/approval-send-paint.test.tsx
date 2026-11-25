@@ -229,3 +229,24 @@ test("Save As offers no hidden mode-toggle shortcut", async () => {
     await h.key("n"); assert.deepEqual(h.answers, ["deny"]);
   });
 });
+
+for (const kind of ["computer_write", "computer_foreground_takeover"]) {
+  test(`the ${kind} permission grant paints the manual boundary and only once or deny`, async () => {
+    const boundary = "Only this permission grant. You must confirm it yourself; YOLO, window loans, "
+      + "background leases, Save As approval and earlier approvals do not cover it.";
+    await withApproval(190, 36, {
+      tool_name: "computer_act", kind, operation: "click Grant access",
+      human_only: true, yolo_bypass_allowed: false, choices: ["once", "deny"], approval_boundary: boundary,
+    }, async h => {
+      assert.ok(h.frame().includes(boundary), h.frame());
+      assert.match(h.frame(), /允许一次/);
+      assert.match(h.frame(), /拒绝/);
+      assert.doesNotMatch(h.frame(), /\[Ctrl\+Y\]|\[A\]|借用此窗口|\[L\]/);
+      await h.key("\x19");
+      assert.ok(!h.commands.includes("/yolo"));
+      assert.deepEqual(h.answers, []);
+      await h.key("n");
+      assert.deepEqual(h.answers, ["deny"]);
+    });
+  });
+}

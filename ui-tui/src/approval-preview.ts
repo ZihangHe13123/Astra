@@ -136,7 +136,8 @@ function takeoverFacts(request: ToolApprovalRequest): ApprovalFactItem[] {
     ...(operation ? [{ label: "操作", value: operation }] : []),
     { label: "操作类型", value: actionClasses.join(" · ") || "application interaction" },
     { label: "预期影响", value: expectedEffect },
-    ...(saveAs ? [] : [{ label: "边界", value: request.choices?.includes("session")
+    ...(saveAs ? [] : [{ label: "边界", value: request.human_only && request.approval_boundary
+      ? displayText(request.approval_boundary) : request.choices?.includes("session")
       ? "借用此窗口，最多 2 分钟；每批归还焦点，你接手即停。高影响操作另行确认。"
       : request.arguments?.present_result === true ? "仅此片段，完成后将结果保留在前台" : "仅此片段，完成后归还焦点" }]),
   ];
@@ -501,7 +502,7 @@ export function approvalChoiceHint(
   const draft = "draft" in request;
   const onceHint = draft ? "[Y/回车] 发送"
     : isComputerTakeoverRequest(request) ? (loanSelected ? "[英文 Y] 允许一次" : "[回车] 允许一次（英文 Y 也可）")
-    : "[Y/回车] 仅本次允许";
+    : request.human_only ? "[Y/回车] 允许一次" : "[Y/回车] 仅本次允许";
   const sessionLabel = isComputerTakeoverRequest(request)
     ? windowLoan
     : request.kind === "computer_write" ? approvalChoiceLabel("session", request)

@@ -235,6 +235,8 @@ export type PyEvent =
       preview?: string;
       arguments?: Record<string, unknown>;
       choices?: ("once" | "task" | "session" | "always" | "deny")[];
+      /** A person's decision is required for this exact call. */
+      human_only?: boolean;
       /** pay, send, delete or publish: asked per call, offered once and deny only. */
       consequential?: string;
       /** What a send would put out, shown as is; the card then reads 发送 / 丢弃. */

@@ -77,3 +77,15 @@ test("foreground and background computer cards display the operation and its con
   const write = render({ kind: "computer_write", tool_name: "computer_act", operation: "scroll Folder list" });
   assert.match(write, /滚动「Folder list」/);
 });
+
+test("permission grants show the manual boundary and exactly the once/deny buttons", () => {
+  const boundary = "Only this permission grant. You must confirm it yourself; YOLO, window loans, "
+    + "background leases, Save As approval and earlier approvals do not cover it.";
+  for (const kind of ["computer_write", "computer_foreground_takeover"]) {
+    const html = render({ tool_name: "computer_act", kind, human_only: true, yolo_bypass_allowed: false,
+      approval_summary: "click Grant access", choices: ["once", "deny"], approval_boundary: boundary });
+    assert.ok(html.includes(boundary));
+    assert.deepEqual([...html.matchAll(/data-approval-choice="([^"]+)"[^>]*>([^<]+)<\/button>/g)]
+      .map(match => [match[1], match[2]]), [["once", "允许一次"], ["deny", "拒绝"]]);
+  }
+});
