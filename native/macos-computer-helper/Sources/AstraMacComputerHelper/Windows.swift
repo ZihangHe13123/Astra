@@ -1294,12 +1294,28 @@ final class SystemWindowObserver: WindowObserving {
         },
         takePlan: { [weak self] planRef in
             guard let self else { return nil }
-            self.pruneCooperativeFragmentDraftsLocked(now: self.cooperativePlanClock())
-            guard
-                  let stored = self.cooperativePlans.removeValue(forKey: planRef),
-                  let target = stored.snapshotContext.target,
-                  let application = self.pidTargetApplication(pid: target.pid)
-            else { return nil }
+            let now = self.cooperativePlanClock()
+            let previous = self.cooperativePlans[planRef]
+            self.pruneCooperativeFragmentDraftsLocked(now: now)
+            let planCount = self.cooperativePlans.count
+            let diagnose: (String) -> Void = { reason in
+                let pid = previous.map { String($0.context.guardValue.pid) } ?? "unknown"
+                let age = previous.map { String(Int(max(0, now - $0.createdAt) * 1_000)) } ?? "unknown"
+                self.planDiag(
+                    "TAKEOVER-TAKE-PLAN reason=\(reason) pid=\(pid) planRef=\(planRef.prefix(8)) plans=\(planCount) age_ms=\(age)"
+                )
+            }
+            guard let stored = self.cooperativePlans.removeValue(forKey: planRef) else {
+                diagnose(previous == nil ? "plan_missing" : "plan_pruned")
+                return nil
+            }
+            guard let target = stored.snapshotContext.target else {
+                diagnose("snapshot_target_missing")
+                return nil
+            }
+            guard let application = self.pidTargetApplication(pid: target.pid, onUnavailable: diagnose) else {
+                return nil
+            }
             return ForegroundTakeoverPlanAuthority(
                 target: target,
                 guardValue: stored.context.guardValue,
@@ -3026,6 +3042,7 @@ final class SystemWindowObserver: WindowObserving {
                     actions: actions,
                     snapshotContext: snapshotContext,
                     fragmentRequest: fragment,
+                    createdAt: planTime,
                     fragmentDraftExpiresAt: fragment == nil
                         ? nil
                         : planTime + InputDispatcher.fragmentDraftLifetime,
@@ -3922,13 +3939,30 @@ final class SystemWindowObserver: WindowObserving {
         return CooperativeActionResult(batch: batch, error: result.error.map(NativeCooperativeError.action))
     }
 
-    private func pidTargetApplication(pid: pid_t) -> PIDTargetApplication? {
-        guard let application = NSRunningApplication(processIdentifier: pid),
-              !application.isTerminated,
-              let identifier = application.bundleIdentifier,
-              !identifier.isEmpty,
-              let version = exactApplicationVersion(bundleURL: application.bundleURL)
-        else { return nil }
+    private func pidTargetApplication(
+        pid: pid_t,
+        onUnavailable: ((String) -> Void)? = nil
+    ) -> PIDTargetApplication? {
+        guard let application = NSRunningApplication(processIdentifier: pid) else {
+            onUnavailable?("running_application_missing")
+            return nil
+        }
+        guard !application.isTerminated else {
+            onUnavailable?("running_application_terminated")
+            return nil
+        }
+        guard let identifier = application.bundleIdentifier, !identifier.isEmpty else {
+            onUnavailable?("bundle_identifier_missing")
+            return nil
+        }
+        guard let bundleURL = application.bundleURL else {
+            onUnavailable?("bundle_url_missing")
+            return nil
+        }
+        guard let version = exactApplicationVersion(bundleURL: bundleURL) else {
+            onUnavailable?("exact_application_version_missing")
+            return nil
+        }
         return PIDTargetApplication(bundleIdentifier: identifier, version: version)
     }
 
@@ -4525,6 +4559,7 @@ private struct StoredCooperativePlan {
     let actions: [NativeAction]
     let snapshotContext: SnapshotActionContext
     let fragmentRequest: ForegroundFragmentPlanRequest?
+    let createdAt: TimeInterval
     let fragmentDraftExpiresAt: TimeInterval?
     let sequence: UInt64
 }
