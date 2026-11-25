@@ -65,7 +65,10 @@ def workflow(registry, manager, backend, monkeypatch, tmp_path):
         panel["title"] = title
         panel["observation_capabilities"] += ["focus_consent_v1", "focus_loan_v3"]
         panel["children"].append({"role": "AXButton", "label": "Export PDF", "element_ref": "snapshot-1:export"})
-        backend.snapshot_ax_tree_override = panel
+        backend.snapshot_ax_tree_override = panel if not other else {
+            "role": "AXWindow", "title": "Other window",
+            "children": [{"role": "AXTextField", "element_ref": "snapshot-1:name"}],
+        }
         backend.catalog_window_title = title
         backend.catalog_window_identity_ref = "panel"
 
@@ -137,7 +140,7 @@ def test_approved_save_as_covers_bound_fields_and_guarded_commit(workflow, backe
 @pytest.fixture
 def bind_directory_sheet(backend, registry, monkeypatch):
     def bind(*, parent="panel", role="AXSheet", another_sheet=False, another_field=False, with_press=True, help_text="",
-             observe=True):
+             observe=True, overwrite_prompt=False):
         panel_catalog = backend.apps
 
         async def apps():
@@ -164,6 +167,11 @@ def bind_directory_sheet(backend, registry, monkeypatch):
                 {"role": "AXButton", "element_ref": "other", "title": "Options", "actions": ["AXPress"], "enabled": True},
             ],
         }
+        if overwrite_prompt:
+            backend.snapshot_ax_tree_override["children"] = [
+                {"role": "AXButton", "element_ref": "replace", "title": "替换", "actions": ["AXPress"]},
+                {"role": "AXButton", "element_ref": "cancel", "title": "取消", "actions": ["AXPress"]},
+            ]
         monkeypatch.setattr(backend, "apps", apps)
         if not observe:
             return None
@@ -235,7 +243,18 @@ def test_save_as_sheet_refusals_return_to_ordinary_approval(workflow, bind_direc
     assert not result["error"], result
     assert len(cards) == 2 and cards[-1]["choices"] == ["once", "deny"]
     assert not act(bind_panel(), {"type": "type", "element_ref": "snapshot-1:name", "text": target.name})["error"]
-    assert len(cards) == 3
+    assert len(cards) == (3 if fault == "two_sheets" else 2)
+
+
+def test_save_as_sheet_overwrite_return_needs_its_own_card(workflow, bind_directory_sheet):
+    _, target, _, cards, act, open_panel, bind_panel = workflow
+    assert not open_panel()["error"]
+    bind_panel()
+    state = bind_directory_sheet(overwrite_prompt=True)
+    assert not act(state, {"type": "keypress", "key": "return"}, interaction_mode="foreground_takeover")["error"]
+    assert len(cards) == 2 and cards[-1]["choices"] == ["once", "deny"]
+    assert not act(bind_panel(), {"type": "type", "element_ref": "snapshot-1:name", "text": target.name})["error"]
+    assert len(cards) == 2
 
 
 @pytest.mark.parametrize(("path_syntax", "deferred_read", "early_sheet"), [
@@ -425,15 +444,40 @@ def test_save_as_intent_scope_boundaries(workflow, backend, scenario):
     else:
         assert not result["error"], result
         assert len(cards) == 2
-        assert cards[-1]["choices"] == (["once", "session", "deny"] if scenario == "foreground" else ["once", "deny"])
+        assert cards[-1]["choices"] == (
+            ["once", "session", "deny"] if scenario in {"foreground", "different_window"} else ["once", "deny"]
+        )
     if scenario not in {"foreground", "different_window"}:
         state = bind_panel()
         assert not act(state, {"type": "type", "element_ref": "snapshot-1:name", "text": target.name})["error"]
-        assert len(cards) == (2 if scenario == "different_path" else 3)
+        assert len(cards) == (2 if scenario in {"different_path", "keyword_element"} else 3)
     if scenario == "different_window":
         state = bind_panel()
         assert not act(state, {"type": "type", "element_ref": "snapshot-1:name", "text": target.name})["error"]
-        assert len(cards) == 3
+        assert len(cards) == 2
+
+
+@pytest.mark.parametrize("decision", ["deny", "grant_failed"])
+def test_ungranted_save_as_panel_approval_revokes_the_intent(workflow, registry, decision):
+    _, target, _, cards, act, open_panel, bind_panel = workflow
+    assert not open_panel()["error"]
+    panel = bind_panel()
+
+    async def answer(card):
+        cards.append(card)
+        if len(cards) == 2:
+            if decision == "deny":
+                return "deny"
+            # An observation can consume the prepared call while consent is pending.
+            assert not (await registry.execute("computer_apps", {}))["error"]
+        return "once"
+
+    registry.set_approval_handler(answer)
+    result = act(panel, {"type": "click", "element_ref": "snapshot-1:export"})
+    assert result["error"], result
+    assert len(cards) == 2
+    assert not act(bind_panel(), {"type": "type", "element_ref": "snapshot-1:name", "text": target.name})["error"]
+    assert len(cards) == 3
 
 
 @pytest.mark.parametrize("scenario,code", [
@@ -575,7 +619,7 @@ def test_save_as_intent_does_not_survive_panel_identity_changes(workflow, backen
         assert not cu.run(registry.execute("computer_resume", {"app_ref": "app-1", "window_ref": "window-1"}))["error"]
     state = bind_panel()
     assert not act(state, {"type": "type", "element_ref": "snapshot-1:name", "text": target.name})["error"]
-    assert len(cards) == 2
+    assert len(cards) == (1 if cutoff == "focus_switch" else 2)
 
 
 def test_save_as_intent_does_not_authorize_cloud_save(workflow, backend, registry):
@@ -599,20 +643,28 @@ def test_save_as_intent_rejects_nonlocal_directory_before_approval(workflow, mon
     assert cards == []
 
 
-@pytest.mark.parametrize("fault", ["native_failure", "unguarded_return", "unguarded_click"])
+@pytest.mark.parametrize("fault", ["native_failure", "unguarded_return", "unguarded_click", "covered_commit"])
 def test_save_as_stops_after_failure_or_unverified_submit(workflow, backend, monkeypatch, fault):
     _, target, _, cards, act, open_panel, bind_panel = workflow
     assert not open_panel()["error"]
     state = bind_panel()
     edit = {"type": "type", "element_ref": "snapshot-1:name", "text": target.name}
-    if fault == "native_failure":
-        async def fail_before_input(*_args, **_kwargs):
+    if fault in {"native_failure", "covered_commit"}:
+        native_act = backend.act
+
+        async def fail_action(*args, **kwargs):
+            if fault == "covered_commit":
+                await native_act(*args, **kwargs)
+                raise cu.ComputerSessionError("unknown_outcome")
             raise cu.ComputerSessionError("stale_snapshot")
 
         with monkeypatch.context() as boundary:
-            boundary.setattr(backend, "act", fail_before_input)
-            result = act(state, edit)
-        assert result["code"] == "stale_snapshot"
+            boundary.setattr(backend, "act", fail_action)
+            if fault == "covered_commit":
+                result = act(state, {"type": "click", "element_ref": "snapshot-1:save", "save_new_copy_to": str(target)})
+            else:
+                result = act(state, edit)
+        assert result["code"] == ("unknown_outcome" if fault == "covered_commit" else "stale_snapshot")
     else:
         action = (
             {"type": "keypress", "key": "return"} if fault == "unguarded_return"
@@ -623,4 +675,4 @@ def test_save_as_stops_after_failure_or_unverified_submit(workflow, backend, mon
     assert len(cards) == 1
     state = bind_panel()
     assert not act(state, edit)["error"]
-    assert len(cards) == 2
+    assert len(cards) == (1 if fault == "native_failure" else 2)

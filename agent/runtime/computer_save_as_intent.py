@@ -15,7 +15,7 @@ from .computer_protocol import ComputerAction
 SAVE_AS_BOUNDARY = (
     "Approval covers eligible steps in this Save As panel and its attached folder chooser for this exact path. "
     "Foreground control can still require permission. Save checks the folder and name and never overwrites. "
-    "Ends when the panel closes, after 5 minutes, on any mismatch, or on an error."
+    "Ends when the panel closes, after 5 minutes, when another Save As panel appears, or when you decline a step in it."
 )
 SAVE_AS_COVERED_REASONS = frozenset({"keyword_window_title", "unreferenced_enter", "save_new_copy_to"})
 SAVE_AS_SHEET_REASONS = frozenset({"target_metadata_incomplete", "unreferenced_enter", "keyword_window_title"})
@@ -71,7 +71,14 @@ def save_as_sheet_actions(
     field = fields[0] if len(fields) == 1 and elements[fields[0]].get("role") == "AXTextField" else None
     remaining = iter(actions)
     for action in remaining:
-        if action.type == "wait" or action.type == "keypress" and action.key == "return" and not action.modifiers:
+        if action.type == "wait":
+            continue
+        if action.type == "keypress" and action.key == "return" and not action.modifiers:
+            if field is None or not any(
+                node.get("role") == "AXButton" and str(node.get("title") or "").strip().casefold() in {"前往", "go"}
+                for node in elements.values()
+            ):
+                return False
             continue
         if action.type == "click" and not action.modifiers and action.checked is None:
             candidates = [

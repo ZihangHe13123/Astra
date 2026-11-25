@@ -596,6 +596,7 @@ class _PreparedComputerAct:
     save_as_opening: tuple[_SaveAsSource, Path] | None = None
     proposed_save_as_intent: _SaveAsIntent | None = None
     covered_save_as_intent: _SaveAsIntent | None = None
+    save_as_intent_at_approval: _SaveAsIntent | None = None
     proposed_readback: ApprovedCopy | None = None
     readback_epoch: int = -1
     text_readback_offer: ApprovedCopy | None = None
@@ -2525,8 +2526,6 @@ def register_computer_tools(
             revoke_save_as_intent()
             return
         intent.sheet = sheets[0] if sheets else ""
-        if from_snapshot and current_window not in {intent.source_window, intent.panel, intent.sheet}:
-            revoke_save_as_intent()
 
     def save_as_panel_action(
         action: ComputerAction, intent: _SaveAsIntent, panel: Mapping[str, Any], context: Mapping[str, Any],
@@ -2582,10 +2581,10 @@ def register_computer_tools(
             panel = tree.get("standard_save_panel") if isinstance(tree, Mapping) else None
             allowed = (not decision.reasons - SAVE_AS_COVERED_REASONS and isinstance(panel, Mapping)
                        and all(save_as_panel_action(action, intent, panel, context) for action in prepared.actions))
-        if prepared.present_result or not allowed:
+        if prepared.present_result:
             revoke_save_as_intent()
             return None
-        return intent
+        return intent if allowed else None
 
     def observed_save_as_source(context: Mapping[str, Any], tree: Any) -> _SaveAsSource | None:
         is_document = (isinstance(tree, Mapping) and tree.get("role") == "AXWindow"
@@ -2853,7 +2852,7 @@ def register_computer_tools(
         settle_saved_copies()
         reconcile_save_as_panel()
 
-    def remember_target(app_ref: str, window_ref: str, *, observing: bool = True) -> None:
+    def remember_target(app_ref: str, window_ref: str) -> None:
         nonlocal observation_authority_generation, offered_transition
         nonlocal trusted_wps_destination, trusted_wps_directory
         nonlocal trusted_wps_filename, trusted_wps_document_title
@@ -2864,11 +2863,6 @@ def register_computer_tools(
         selected = trusted_catalog.get(app_ref)
         window = selected.get("windows", {}).get(window_ref) if selected is not None else None
         identity = window.get("window_identity_ref") if isinstance(window, Mapping) else None
-        intent = current_save_as_intent()
-        if intent is not None and identity not in {intent.source_window, intent.panel, intent.sheet} and (
-            not observing or intent.panel or window not in relevant_save_as_windows(intent).values()
-        ):
-            revoke_save_as_intent()
         if not identity:
             observed_route.clear()
         elif identity in observed_route:
@@ -3641,7 +3635,7 @@ def register_computer_tools(
             )
         try:
             target = await manager.select(app_ref, window_ref)
-            remember_target(target.app_ref, target.window_ref, observing=False)
+            remember_target(target.app_ref, target.window_ref)
             return _json({
                 "success": True,
                 "session_id": manager.session_id,
@@ -5335,6 +5329,12 @@ def register_computer_tools(
         return request
 
     def _attach_action_disclosures(request: ComputerApprovalRequest, prepared: _PreparedComputerAct) -> None:
+        intent = current_save_as_intent()
+        window = (prepared.policy_context or {}).get("window_identity_ref")
+        if intent is not None and window and window in {intent.panel, intent.sheet}:
+            prepared.save_as_intent_at_approval = intent
+            # A concurrent observation may clear the plan before consent is applied.
+            act_receipt_states[request.private_call_id] = prepared
         if prepared.save_as_opening is not None:
             source, destination = prepared.save_as_opening
             request["arguments"]["save_as_intent"] = {
@@ -5494,12 +5494,12 @@ def register_computer_tools(
                                  and has_wps_panel_capability(prepared.policy_context or {}, effect_snapshot[1])
                                  and prepared.snapshot_id == effect_snapshot[0])
         if prepared.mode is ComputerInteractionMode.FOREGROUND_TAKEOVER:
-            prepared.approved = True
             authorized_acts.add(call_id)
             if deadline_ms is not None:
                 prepared.new_loan = _ForegroundLoan(
                     prepared.decision.scope, current_grant_space(), loan_window(), deadline_ms,
                 )
+        prepared.approved = True
         return cleanup
 
     completed_observations: set[str] = set()
@@ -5663,10 +5663,9 @@ def register_computer_tools(
                             g.get("status") == "not_satisfied" for g in results)
                         result["details"] = {"choice_status": "not_satisfied" if mismatched else "unknown"}
         if result.get("error"):
-            if not continuing_save_as and prepared is not None and (
-                (prepared.covered_save_as_intent is not None and save_as_intent is prepared.covered_save_as_intent)
-                or (prepared.failure is not None and save_as_intent is not None
-                    and trusted_target.get("window_identity_ref") in {save_as_intent.panel, save_as_intent.sheet})
+            if (prepared is not None and prepared.reserve_new_copy and prepared.dispatch_attempted
+                    and prepared.covered_save_as_intent is not None
+                    and save_as_intent is prepared.covered_save_as_intent
             ):
                 revoke_save_as_intent()
             if prepared is None or write_lease is prepared.write_lease_at_entry or write_lease is prepared.covered_write_lease:
@@ -5689,8 +5688,9 @@ def register_computer_tools(
                 if write_lease is prepared.write_lease_at_entry or write_lease is prepared.covered_write_lease:
                     revoke_write_lease()
                 finish_save_intent(prepared)
-                if prepared.covered_save_as_intent is not None and current_save_as_intent() is prepared.covered_save_as_intent:
-                    revoke_save_as_intent()
+            if (prepared is not None and not prepared.approved and prepared.save_as_intent_at_approval is not None
+                    and current_save_as_intent() is prepared.save_as_intent_at_approval):
+                revoke_save_as_intent()
             if call_id not in completed_acts and call_id in authorized_acts:
                 clear_write_grants()
             elif call_id not in completed_acts and prepared is not None and prepared.loan_at_entry is foreground_loan:
