@@ -2589,7 +2589,7 @@ final class SystemWindowObserver: WindowObserving {
                    self.pidCompatibility.allows(application: application, backend: .axSelectedText, action: .text),
                    self.pidCompatibility.allows(application: application, backend: .axPress, action: .press) {
                     panel = WPSPanelSnapshot.capture(tree: prepared.tree, target: target,
-                            front: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                            frontmostPID: liveFrontmostPID)
                 } else { panel = nil }
                 snapshotReferences.register(
                     snapshotID: snapshotID,
@@ -3234,7 +3234,7 @@ final class SystemWindowObserver: WindowObserving {
                 try userActivity.beginFragment(lease: lease)
                 let batch = try stored.dispatcher.execute(stored.plan, context: stored.context) {
                     try self.userActivity.assertNotPaused(lease: lease)
-                    try panel.validateFront(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                    try panel.validateFront()
                 }
                 userActivity.endFragment(lease: lease)
                 let interrupted = try userActivity.disarm(lease: lease)

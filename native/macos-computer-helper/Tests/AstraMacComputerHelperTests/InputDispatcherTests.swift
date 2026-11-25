@@ -2646,7 +2646,7 @@ private final class InputDispatcherSyntheticPosterSpy: SyntheticInputPosting {
     let target = WindowTarget(appRef: "app", windowRef: "dialog", pid: pid, windowID: context.guardValue.windowID,
                               bounds: context.guardValue.bounds, title: "New Folder", axElement: window)
     let panel = try #require(WPSPanelSnapshot.capture(
-        tree: SerializedAXTree(root: root, nodeCount: 2, jsonByteCount: 200), target: target, front: pid + 10,
+        tree: SerializedAXTree(root: root, nodeCount: 2, jsonByteCount: 200), target: target, frontmostPID: { pid + 10 },
         identifier: { _ in nil }, readValue: { _ in "" }, isModal: { CFEqual($0, window) }
     ))
     let reference = name.elementRef.wireValue

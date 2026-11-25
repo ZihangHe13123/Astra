@@ -673,7 +673,7 @@ final class InputDispatcher: InputDispatching {
         for entry in record.entries where entry.backend == .axSelectedText {
             guard let target = entry.resolved?.verifiedElement else { throw ActionExecutionError.staleSnapshot }
             if let panel = wpsPanel, panel.handles(entry.source) {
-                try panel.validateFront(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                try panel.validateFront()
                 try panel.validate(entry.source, current: target)
                 continue
             }
@@ -695,7 +695,7 @@ final class InputDispatcher: InputDispatching {
         let element = action.elementRef.flatMap { performer.element(reference: $0, snapshotID: expected.snapshotID) }
         if action.elementRef != nil, element == nil { throw ActionExecutionError.staleSnapshot }
         if let panel = wpsPanel, panel.handles(action) {
-            try panel.validateFront(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+            try panel.validateFront()
             guard let element, let ax = element.element, action.modifiers.isEmpty, action.checked == nil
             else { throw ActionExecutionError.observationRequired }
             try panel.validate(action, current: element)

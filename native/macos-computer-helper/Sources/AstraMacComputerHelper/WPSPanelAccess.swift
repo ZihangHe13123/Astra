@@ -107,14 +107,15 @@ struct WPSPanelSnapshot {
     let pid: pid_t
     let originalFront: pid_t
     let window: AXUIElement
+    private let frontmostPID: () -> pid_t?
     fileprivate var controls: [String: WPSPanelControl] = [:]
     fileprivate var uniqueFields = Set<WPSPanelField>()
 
-    static func capture(tree: SerializedAXTree, target: WindowTarget, front: pid_t?,
+    static func capture(tree: SerializedAXTree, target: WindowTarget, frontmostPID: @escaping () -> pid_t?,
                         identifier: (AXUIElement) -> String? = { wpsString($0, kAXIdentifierAttribute) },
                         readValue: (AXUIElement) -> String? = wpsValue,
                         isModal: (AXUIElement) -> Bool = { AXNodeReader.boolAttribute($0, kAXModalAttribute) == true }) -> Self? {
-        guard let front, front > 0, front != target.pid, let root = tree.root.sourceElement,
+        guard let front = frontmostPID(), front > 0, front != target.pid, let root = tree.root.sourceElement,
               let selected = target.axElement, CFEqual(root, selected),
               tree.root.role == "AXWindow" || tree.root.role == "AXSheet" else { return nil }
         let save = identifier(root) == "save-panel"
@@ -122,7 +123,7 @@ struct WPSPanelSnapshot {
         let find = ["查找和替换", "查找与替换", "find & replace", "find and replace"].contains(title)
         guard save || find || (tree.root.subrole == "AXDialog" && isModal(root))
         else { return nil }
-        var result = Self(pid: target.pid, originalFront: front, window: root)
+        var result = Self(pid: target.pid, originalFront: front, window: root, frontmostPID: frontmostPID)
         var occurrences: [WPSPanelField: Int] = [:]
         func visit(_ node: SerializedAXNode, ancestors: [SerializedAXNode], edges: [WPSPanelPath.Edge]) {
             guard let element = node.sourceElement else { return }
@@ -192,7 +193,8 @@ struct WPSPanelSnapshot {
         }
     }
 
-    func validateFront(_ current: pid_t?) throws {
+    func validateFront() throws {
+        let current = frontmostPID()
         guard current == originalFront && current != pid else { throw ActionExecutionError.staleSnapshot }
     }
 
