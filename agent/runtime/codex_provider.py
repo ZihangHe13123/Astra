@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import ssl
 import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import replace
@@ -14,11 +15,24 @@ from .codex_wire import OutputStream, ToolStream, completed_response, input_item
 from .llm import (LLMIdleTimeout, LLMResponseError, _RequestBudget, _RequestCapTimeout,
                   _StreamReadTiming, _messages_for_capabilities)
 from .network import active_proxy_for_url
-from .provider_errors import transport_error_diagnostics
+from .provider_errors import tls_failure_reason, transport_error_diagnostics
 from .token_estimator import estimate_messages_tokens
 from .tool_preparation import with_tool_preparation
 
 logger = logging.getLogger(__name__)
+
+_TRANSIENT_TLS_ERRORS = frozenset({"bad_record_mac", "unexpected_tls_eof"})
+
+
+async def _request_credentials(client, budget: _RequestBudget, *, rejected_token: str = "") -> dict:
+    # A lost refresh response may already have consumed the rotating token.
+    # Keep credential requests outside the model request replay policy.
+    try:
+        return await budget.run(lambda: codex_auth.credentials(client=client, rejected_token=rejected_token), cap=30)
+    except (httpx.RequestError, ssl.SSLError, _RequestCapTimeout) as exc:
+        logger.warning("codex credential transport failed tls_reason=%s diagnostics=%s",
+                       tls_failure_reason(exc), json.dumps(transport_error_diagnostics(exc), sort_keys=True))
+        raise codex_auth.CodexAuthError("Codex could not complete the credential refresh. Try again later.") from None
 
 
 async def _close_transport(resource, *, request_key: str, component: str, response=None) -> None:
@@ -113,7 +127,7 @@ class CodexProvider:
             while True:
                 yield {"type": "_tool_preparation_reset"}
                 budget.begin_attempt()
-                data = await budget.run(lambda: codex_auth.credentials(client=client), cap=30)
+                data = await _request_credentials(client, budget)
                 body = self._body(messages, tools, tool_choice, data["account_id"], omit_tool_choice)
                 response = None
                 visible = False
@@ -126,8 +140,8 @@ class CodexProvider:
                         if response.status_code != 401 or auth_attempt:
                             break
                         await _close_transport(response, request_key=request_key, component="response", response=response)
-                        data = await budget.run(lambda rejected=data["access_token"]: codex_auth.credentials(client=client,
-                            rejected_token=rejected), cap=30)
+                        response = None
+                        data = await _request_credentials(client, budget, rejected_token=data["access_token"])
                         body = self._body(messages, tools, tool_choice, data["account_id"], omit_tool_choice)
                     assert response is not None
                     if response.status_code != 200:
@@ -231,14 +245,20 @@ class CodexProvider:
                                 logger.info("codex stream recovered request=%s attempts=%s", request_key, budget.attempts)
                             yield {"type": "tool_calls" if calls else "done", "calls": calls, **result}
                             return
-                except (_RequestCapTimeout, httpx.RequestError, LLMResponseError) as exc:
+                except (_RequestCapTimeout, httpx.RequestError, ssl.SSLError, LLMResponseError) as exc:
                     # Only the pending model request is replayed. No executable
                     # tool call leaves this provider before response.completed
                     # and full batch validation, even if argument previews were
                     # already shown. Semantic/validation failures stay terminal.
-                    transient = not isinstance(exc, LLMResponseError) or exc.code == "stream_closed"
+                    details = transport_error_diagnostics(exc, response=response)
+                    tls_reason = tls_failure_reason(exc) if isinstance(exc, (httpx.RequestError, ssl.SSLError)) else None
+                    if tls_reason is not None:
+                        details["tls_reason"] = tls_reason
+                        transient = tls_reason in _TRANSIENT_TLS_ERRORS
+                    else:
+                        transient = not isinstance(exc, LLMResponseError) or exc.code == "stream_closed"
                     retry = transient and budget.can_attempt()
-                    diagnostics = json.dumps(transport_error_diagnostics(exc, response=response), sort_keys=True)
+                    diagnostics = json.dumps(details, sort_keys=True)
                     logger.log(logging.WARNING if retry else logging.ERROR,
                         "codex stream failed request=%s attempt=%s/%s retrying=%s visible=%s "
                         "read_wait_seconds=%.3f idle_wait_seconds=%.3f last_chunk_kind=%s diagnostics=%s",
@@ -250,7 +270,11 @@ class CodexProvider:
                                                  f"Diagnostics: {diagnostics}") from exc
                         if transient:
                             raise LLMResponseError("stream_closed", "Codex connection failed; partial calls were discarded. "
-                                                   f"Diagnostics: {diagnostics}") from exc
+                                                   f"Diagnostics: {diagnostics}") from (None if tls_reason else exc)
+                        if tls_reason == "certificate_verify_failed":
+                            raise CodexRequestError("Codex TLS certificate verification failed.") from None
+                        if tls_reason:
+                            raise CodexRequestError("Codex could not establish a secure TLS connection.") from None
                         raise
                 finally:
                     if response is not None:
