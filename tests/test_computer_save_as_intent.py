@@ -139,6 +139,83 @@ def test_save_as_shortcut_acknowledges_new_window_and_covers_filename(workflow, 
     assert len(cards) == 1
 
 
+def observe_save_as_menu(backend, registry):
+    tree = backend.snapshot_ax_tree_override
+    tree["observation_capabilities"].append("wps_panel_ax_value_v1")
+    tree["children"][0]["actions"] = ["AXPress"]
+    return snapshot(cu.run(registry.execute("computer_snapshot", {})))
+
+
+@pytest.mark.parametrize(("mode", "yolo"), [("auto", False), ("background", False), ("auto", True)])
+def test_wps_save_as_menu_is_background_and_approval_covers_its_panel(workflow, backend, registry, monkeypatch, mode, yolo):
+    source, target, _, cards, act, _, bind_panel = workflow
+    state = observe_save_as_menu(backend, registry)
+    native_act = backend.act
+
+    async def open_dialog(*args, **kwargs):
+        result = await native_act(*args, **kwargs)
+        if args[2][0].element_ref == "snapshot-1:open":
+            bind_panel(observe=False)
+        return result
+
+    monkeypatch.setattr(backend, "act", open_dialog)
+    registry.yolo = yolo
+    opened = act(state, {"type": "click", "element_ref": "snapshot-1:open"},
+                 opens_dialog=True, save_as_intent=str(target), interaction_mode=mode)
+    assert opened["computer_receipt"]["mode"] == "background", opened
+    assert opened.get("committed_no_replay") is True, opened
+    assert not any(operation == "takeover_begin" for operation, _ in backend.calls)
+    if not yolo:
+        assert len(cards) == 1
+        assert cards[0]["kind"] == "computer_write"
+        assert cards[0]["choices"] == ["once", "deny"]
+        assert cards[0]["arguments"]["save_as_intent"] == {
+            "source": str(source), "directory": str(target.parent), "filename": target.name,
+        }
+        assert "this exact path" in cards[0]["approval_boundary"]
+    transition = opened["details"]["window_transition"]
+    assert transition["status"] == "new_window_observed"
+    observe = transition["next_observation"]
+    panel = snapshot(cu.run(registry.execute(observe["tool"], observe["arguments"])))
+    # Turn YOLO off for the second call so it cannot hide a missing Save As grant.
+    registry.yolo = False
+    assert not act(panel, {"type": "type", "element_ref": "snapshot-1:name", "text": target.name})["error"]
+    assert len(cards) == (0 if yolo else 1)
+
+
+def test_wps_background_save_as_requires_observing_the_new_window(workflow, backend, registry):
+    _, target, _, cards, act, _, bind_panel = workflow
+    state = observe_save_as_menu(backend, registry)
+    acted = act(state, {"type": "click", "element_ref": "snapshot-1:open"},
+                opens_dialog=True, save_as_intent=str(target))
+    assert acted["computer_receipt"]["dispatch_state"] == "acknowledged"
+    assert not acted.get("committed_no_replay")
+    panel = bind_panel()
+    assert not act(panel, {"type": "type", "text": target.name, "element_ref": "snapshot-1:name"})["error"]
+    assert len(cards) == 2
+
+
+@pytest.mark.parametrize("case", ["button", "coordinates", "non_wps", "missing_press", "explicit_foreground"])
+def test_open_dialog_without_wps_background_menu_opener_still_plans_foreground(workflow, backend, registry, case):
+    _, _, _, _, act, _, _ = workflow
+    menu = backend.snapshot_ax_tree_override["children"][0]
+    if case == "button":
+        menu["role"] = "AXButton"
+    if case == "non_wps":
+        backend.catalog_bundle_id = "com.apple.TextEdit"
+        cu.focus(registry)
+    state = observe_save_as_menu(backend, registry)
+    if case == "missing_press":
+        menu.pop("actions")
+        state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    action = ({"type": "click", "x": 20, "y": 20} if case == "coordinates"
+              else {"type": "click", "element_ref": "snapshot-1:open"})
+    acted = act(state, action, opens_dialog=True,
+                interaction_mode="foreground_takeover" if case == "explicit_foreground" else "auto")
+    assert not acted["error"], acted
+    assert acted["computer_receipt"]["mode"] == "foreground_takeover"
+
+
 @pytest.fixture
 def observe_native_subtree(backend, registry, monkeypatch):
     def observe(previous, subtree):

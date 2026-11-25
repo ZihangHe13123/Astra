@@ -214,6 +214,16 @@ test("Save As needs its exact three fields painted on the foreground card", asyn
   });
 });
 
+test("background Save As paints all path fields before accepting a one-shot answer", async () => {
+  await withApproval(120, 36, {...saveAsRequest, kind: "computer_write"}, async h => {
+    for (const text of ["源文档：/tmp/source note.docx", "保存到：/tmp/folder  with space", "文件名：checked.docx",
+      saveAsRequest.approval_boundary]) assert.ok(h.frame().includes(text), text);
+    await h.overwrite("checked.docx"); await h.key("\r"); assert.deepEqual(h.answers, []);
+    await h.restoreWithBlockedWriter(); await h.ack();
+    await h.key("\r"); assert.deepEqual(h.answers, ["once"]);
+  });
+});
+
 test("Save As clipped by the terminal can be refused without granting it", async () => {
   await withApproval(34, 9, saveAsRequest, async h => {
     await h.key("\r"); assert.deepEqual(h.answers, []);

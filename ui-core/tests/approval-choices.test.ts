@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvalChoiceLabel, approvalChoices, consequenceNote } from "../src/approval-choices.js";
+import { approvalChoiceLabel, approvalChoices, consequenceNote, saveAsIntentFacts } from "../src/approval-choices.js";
 
 test("a card shows what it offers, and an old request keeps its three answers", () => {
   assert.deepEqual(approvalChoices({ choices: ["once", "task", "session", "always", "deny"] }), ["once", "task", "session", "always", "deny"]);
@@ -50,4 +50,16 @@ test("a Save As intent is single-use and an incomplete disclosure cannot be appr
   for (const value of [null, { ...args, filename: "" }, { ...args, truncated: true }, { filename: "Copy.docx" }]) {
     assert.deepEqual(approvalChoices({ ...card, arguments: { save_as_intent: value } }), ["deny"]);
   }
+});
+
+test("background Save As has the same exact path disclosure and once-or-deny choices", () => {
+  const saveAs = { source: "/local/Original.docx", directory: "/local", filename: "Copy.docx" };
+  const card = { kind: "computer_write", choices: ["once", "session", "deny"], arguments: { save_as_intent: saveAs } };
+  assert.deepEqual(saveAsIntentFacts(card), [
+    { label: "源文档", value: saveAs.source },
+    { label: "保存到", value: saveAs.directory },
+    { label: "文件名", value: saveAs.filename },
+  ]);
+  assert.deepEqual(approvalChoices(card), ["once", "deny"]);
+  assert.deepEqual(approvalChoices({ ...card, arguments: { save_as_intent: { ...saveAs, filename: "" } } }), ["deny"]);
 });

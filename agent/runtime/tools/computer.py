@@ -578,6 +578,7 @@ class _PreparedComputerAct:
     failure: ToolFailure | None = None
     approved: bool = False
     present_result: bool = False
+    background_menu_opener: bool = False
     focus_consent: Mapping[str, int] | None = None
     loan_at_entry: _ForegroundLoan | None = None
     write_lease_at_entry: _BackgroundWriteLease | None = None
@@ -2682,7 +2683,7 @@ def register_computer_tools(
                 and str(matches[0].get("title") or matches[0].get("label") or "")
                 .rstrip(".… ").casefold() in {"另存为", "save as"})
 
-    def save_as_foreground_decision(
+    def save_as_decision(
         prepared: _PreparedComputerAct, decision: ComputerPolicyDecision, intent: _SaveAsIntent | None,
     ) -> ComputerPolicyDecision:
         if "permission_grant" in decision.reasons:
@@ -2691,7 +2692,8 @@ def register_computer_tools(
             return replace(decision, risk=ComputerRisk.HIGH_IMPACT,
                            scope=f"computer-write-batch:{manager.session_id}:{decision.batch_hash}",
                            choices=("once", "deny"), boundary=SAVE_AS_BOUNDARY)
-        if intent is None or decision.risk is not ComputerRisk.HIGH_IMPACT:
+        if (decision.interaction_mode is not ComputerInteractionMode.FOREGROUND_TAKEOVER
+                or intent is None or decision.risk is not ComputerRisk.HIGH_IMPACT):
             return decision
         return replace(decision, risk=ComputerRisk.ORDINARY,
                        scope=f"computer-foreground:{manager.session_id}:{trusted_target.get('bundle_id', '')}",
@@ -4409,7 +4411,8 @@ def register_computer_tools(
                 assert isinstance(acknowledged, int) and not isinstance(acknowledged, bool)
                 observed_actions = normalized[:acknowledged + 1]
             action = prepared.actions[0]
-            new_window = False
+            new_window = (prepared.background_menu_opener and result.ok
+                          and _fully_acknowledged_action_batch(result.result, 1))
             if (
                 result.ok and prepared.mode is ComputerInteractionMode.FOREGROUND_TAKEOVER
                 and len(prepared.actions) == 1 and action.type == "keypress"
@@ -5054,17 +5057,27 @@ def register_computer_tools(
         actions = tuple(ComputerAction.from_mapping(action) for action in raw_actions)
         raw_tree = _LAST_PUBLISHED_AX_TREES.get(str(manager.session_id or ""))
         capabilities = observation_capabilities(raw_tree)
+        context = current_policy_context(snapshot_id)
+        menu_opener = False
+        if opens_dialog and requested_mode in {"auto", "background"} and len(actions) == 1:
+            action = actions[0]
+            if (action.type == "click" and action.element_ref and action.x is None and action.y is None
+                    and has_wps_panel_capability(context, raw_tree)):
+                menu_opener = any(
+                    node.get("role") == "AXMenuItem" and "AXPress" in (node.get("actions") or ())
+                    for node in trusted_action_elements(context, action.to_mapping())
+                )
         wps_panel_operation = ""
         if ("wps_panel_ax_value_v1" in capabilities and trusted_snapshot.get("snapshot_id") == snapshot_id
                 and trusted_target.get("bundle_id") == "com.kingsoft.wpsoffice.mac"):
-            wps_panel_operation = wps_panel_action_kind(actions, current_policy_context(snapshot_id), raw_tree)
+            wps_panel_operation = wps_panel_action_kind(actions, context, raw_tree)
         # A historical model may mark a bound WPS dialog button opens_dialog
         # when it only advances, closes, or acknowledges the observed panel.
         panel_press = wps_panel_operation in {
             "save_copy", "find_next", "find_previous", "replace_once", "dismiss_find", "dismiss_search_notice",
         }
-        needs_foreground = (opens_dialog and not panel_press) or present_result
-        automatic = (requested_mode == "auto" and not needs_foreground and not panel_press
+        needs_foreground = (opens_dialog and not panel_press and not menu_opener) or present_result
+        automatic = (requested_mode == "auto" and not needs_foreground and not panel_press and not menu_opener
                      and wps_panel_operation != "field_write" and "auto_takeover_v1" in capabilities)
         mode = (
             ComputerInteractionMode.FOREGROUND_TAKEOVER if needs_foreground else ComputerInteractionMode.BACKGROUND
@@ -5075,6 +5088,7 @@ def register_computer_tools(
             actions=actions,
             raw_actions=tuple(dict(action) for action in raw_actions),
             present_result=present_result,
+            background_menu_opener=menu_opener and mode is ComputerInteractionMode.BACKGROUND,
             loan_at_entry=foreground_loan, write_lease_at_entry=write_lease,
         )
         prepared_acts[call_id] = prepared
@@ -5103,13 +5117,13 @@ def register_computer_tools(
         if present_result and "focus_presentation_v2" not in observation_capabilities(raw_tree):
             prepared.failure = _failure("unsupported_operation", "Showing a result requires an updated macOS helper that can confirm presentation. No input was dispatched.", retryable=False)
             return None
-        context = current_policy_context(snapshot_id)
         opening_path = args.get("save_as_intent")
         if opening_path is not None:
             revoke_save_as_intent()
             source = observed_save_as_source(context, raw_tree)
             destination, path_failure = resolve_save_as_destination(str(opening_path), source)
-            if (not opens_dialog or mode is not ComputerInteractionMode.FOREGROUND_TAKEOVER or present_result
+            if (not opens_dialog or (mode is not ComputerInteractionMode.FOREGROUND_TAKEOVER and not menu_opener)
+                    or present_result
                     or any(action.save_new_copy_to is not None for action in prepared.actions)):
                 path_failure = "invalid_arguments"
             elif not path_failure and not is_save_as_opener(prepared.actions, context):
@@ -5356,6 +5370,7 @@ def register_computer_tools(
                 interaction_mode=ComputerInteractionMode.BACKGROUND,
             ),
         )
+        background = save_as_decision(prepared, background, None)
         prepared.plan = plan
         if background.risk in {ComputerRisk.PROHIBITED, ComputerRisk.HIGH_IMPACT}:
             revoke_write_lease()
@@ -5423,7 +5438,7 @@ def register_computer_tools(
             prepared.raw_actions,
             interaction_plan=plan,
         )
-        decision = save_as_foreground_decision(prepared, decision, intent)
+        decision = save_as_decision(prepared, decision, intent)
         prepared.covered_save_as_intent = intent
         capabilities = observation_capabilities(raw_tree)
         if "focus_consent_v1" not in capabilities:
@@ -5553,14 +5568,14 @@ def register_computer_tools(
             allowed = save_as_scope_for(prepared, current)
             if allowed is not covered:
                 raise ValueError("Save As approval expired or its panel changed before consent")
-            scoped = save_as_foreground_decision(prepared, classify_computer_batch(
+            scoped = save_as_decision(prepared, classify_computer_batch(
                 current_policy_context(prepared.snapshot_id), prepared.raw_actions, interaction_plan=prepared.plan,
             ), covered)
             if scoped.risk is not prepared.decision.risk or scoped.scope != prepared.decision.scope:
                 raise ValueError("Save As approval scope changed")
+        decided_at = getattr(request, "private_decided_at", None)
         if prepared.mode is ComputerInteractionMode.FOREGROUND_TAKEOVER:
             revoke_loan()  # An unrelated freshly authorized batch is not a continuation.
-            decided_at = getattr(request, "private_decided_at", None)
             pid = getattr(request, "private_frontmost_pid", None)
             if (type(pid) is not int or not 0 < pid < 2**31
                     or not isinstance(decided_at, (float, int)) or isinstance(decided_at, bool)
@@ -5570,31 +5585,38 @@ def register_computer_tools(
             # Round down: uncertainty at the timestamp boundary must never mask intervening input.
             decided_us = int(decided_at * 1_000_000)
             prepared.focus_consent = {"frontmost_pid": pid, "decided_at_continuous_us": decided_us}
-            if prepared.save_as_opening is not None:
-                source, destination = prepared.save_as_opening
-                shown = {"source": source.disclosure, "directory": str(destination.parent), "filename": destination.name}
-                if decision != "once" or request.get("arguments", {}).get("save_as_intent") != shown:
-                    raise ValueError("Save As needs the exact one-shot approval for the displayed path")
-                if source.from_window_title and observed_save_as_source(
-                    current_policy_context(prepared.snapshot_id), effect_snapshot[1]
-                ) != source:
-                    raise ValueError("The Save As document window changed while approval was pending")
-                verified, problem = resolve_save_as_destination(str(destination), source)
-                if verified != destination:
-                    prepared.failure = _failure(problem, "The new-copy destination changed while approval was pending.")
-                    return None
-                source_window = str(trusted_target.get("window_identity_ref") or "")
-                windows = trusted_catalog.get(str(trusted_target.get("app_ref") or ""), {}).get("windows", {})
-                prepared.proposed_save_as_intent = _SaveAsIntent(
-                    manager.session_id, current_grant_space(), source_window, source, destination,
-                    decided_us // 1000 + 300_000,
-                    frozenset(w["window_identity_ref"] for w in windows.values() if w["window_identity_ref"]),
-                )
             if decision == "session" and "session" in request["choices"]:
                 deadline_ms = focus_loan_deadline_cap_ms(decided_us)
                 if not loan_window() or approval_time.continuous_now() >= deadline_ms / 1000:
                     prepared.failure = _failure("approval_required", "The foreground decision expired or its window changed. Ask again.", retryable=True)
                     return None
+        if prepared.save_as_opening is not None:
+            now = approval_time.continuous_now()
+            if decided_at is None:
+                decided_at = now
+            if (not isinstance(decided_at, (float, int)) or isinstance(decided_at, bool)
+                    or not 1e-6 <= decided_at <= now or not decided_at * 1_000_000 < 2**53):
+                prepared.failure = _failure("approval_required", "The Save As approval could not be bound to this decision.")
+                return None
+            source, destination = prepared.save_as_opening
+            shown = {"source": source.disclosure, "directory": str(destination.parent), "filename": destination.name}
+            if decision != "once" or request.get("arguments", {}).get("save_as_intent") != shown:
+                raise ValueError("Save As needs the exact one-shot approval for the displayed path")
+            if source.from_window_title and observed_save_as_source(
+                current_policy_context(prepared.snapshot_id), effect_snapshot[1]
+            ) != source:
+                raise ValueError("The Save As document window changed while approval was pending")
+            verified, problem = resolve_save_as_destination(str(destination), source)
+            if verified != destination:
+                prepared.failure = _failure(problem, "The new-copy destination changed while approval was pending.")
+                return None
+            source_window = str(trusted_target.get("window_identity_ref") or "")
+            windows = trusted_catalog.get(str(trusted_target.get("app_ref") or ""), {}).get("windows", {})
+            prepared.proposed_save_as_intent = _SaveAsIntent(
+                manager.session_id, current_grant_space(), source_window, source, destination,
+                int(decided_at * 1_000_000) // 1000 + 300_000,
+                frozenset(w["window_identity_ref"] for w in windows.values() if w["window_identity_ref"]),
+            )
         background_session = (prepared.mode is ComputerInteractionMode.BACKGROUND and prepared.decision.risk is ComputerRisk.ORDINARY
                               and decision == "session" and "session" in request["choices"])
         write_deadline = None
@@ -5750,9 +5772,12 @@ def register_computer_tools(
                 )
             full_ack = (not manager.handed_off and prepared.dispatch_attempted
                         and _fully_acknowledged_action_batch(prepared.dispatch_result, len(prepared.actions)))
-            if prepared.proposed_save_as_intent is not None and full_ack and (
-                not result.get("error") or result.get("committed_no_replay")
-            ):
+            transition = payload.get("window_transition")
+            menu_window_observed = (isinstance(transition, Mapping)
+                                    and transition.get("status") == "new_window_observed")
+            if (prepared.proposed_save_as_intent is not None and full_ack
+                    and (not result.get("error") or result.get("committed_no_replay"))
+                    and (not prepared.background_menu_opener or menu_window_observed)):
                 save_as_intent = prepared.proposed_save_as_intent
                 reconcile_save_as_panel(from_snapshot=bool(trusted_target.get("window_identity_ref")))
             if prepared.covered_save_as_intent is not None and full_ack and prepared.reserve_new_copy:

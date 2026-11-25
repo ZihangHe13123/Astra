@@ -69,6 +69,17 @@ test("a visible Save As takeover card discloses each exact path field", () => {
   assert.match(redacted, /data-approval-choice="deny"/);
 });
 
+test("a background Save As card displays the source, directory, and filename before approval", () => {
+  const intent = {source: "/tmp/source note.docx", directory: "/tmp/folder  with space", filename: "copy.docx"};
+  const card = {kind: "computer_write", tool_name: "computer_act", choices: ["once", "session", "deny"],
+    arguments: {save_as_intent: intent}};
+  const html = render(card);
+  for (const [label, value] of [["源文档", intent.source], ["保存到", intent.directory], ["文件名", intent.filename]]) {
+    assert.ok(html.includes(`<dt>${label}</dt><dd>${value}</dd>`));
+  }
+  assert.deepEqual([...html.matchAll(/data-approval-choice="([^"]+)"/g)].map(m => m[1]), ["once", "deny"]);
+});
+
 test("foreground and background computer cards display the operation and its control", () => {
   const takeover = render({ kind: "computer_foreground_takeover", tool_name: "computer_act",
     approval_summary: "click Review copies\u202e; type text (4 characters)", operation: "click ignored" });
