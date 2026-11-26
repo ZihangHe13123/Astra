@@ -4257,7 +4257,7 @@ final class SystemWindowObserver: WindowObserving {
             else { return nil }
         }
         let subrole = AXNodeReader.stringAttribute(element, kAXSubroleAttribute)
-        return ActionElement(
+        var current = ActionElement(
             element: element,
             identityToken: "ax:\(CFHash(element))",
             bounds: localBounds,
@@ -4267,6 +4267,16 @@ final class SystemWindowObserver: WindowObserving {
             actionNames: AXNodeReader.actionNameResults(element),
             saveRowPath: snapshotElement.saveRowPath
         )
+        if let path = current.saveRowPath, path.kind == "directory",
+           Self.pidTargetApplication(pid: target.pid)?.bundleIdentifier == "com.apple.finder" {
+            let live = AXNodeReader.liveSaveRowPath(element, finderList: path.finderListFilename != nil)
+            if !path.matchesDirectory(live) {
+                current.saveRowPath = nil
+            } else if current.actionNames.completeNames?.contains(kAXOpenAction as String) == false {
+                current.directoryOpenChild = live?.finderListFilename ?? AXNodeReader.finderColumnFilename(element, directory: path)
+            }
+        }
+        return current
     }
 
     private func systemCatalogWindows() throws -> [CatalogSCWindow] {

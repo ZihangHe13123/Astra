@@ -3275,7 +3275,7 @@ private final class FlippingSelectedTextWriter: AXSelectedTextWriting {
 private func wpsFolderDispatcher(
     app: PIDTargetApplication = PIDTargetApplication(bundleIdentifier: "com.kingsoft.wpsoffice.mac", version: "12.1.26026"),
     registry: PIDInputCompatibilityRegistry = PIDInputCompatibilityRegistry(bytes: wpsAXOpenRegistryTestData()),
-    path: SaveRowPath? = nil,
+    path: SaveRowPath? = nil, finderChild: AXUIElement? = nil,
     actions: @escaping () -> [String] = { ["AXOpen"] },
     perform: @escaping (AXUIElement, CFString) -> AXError = { _, _ in .failure }
 ) -> InputDispatcher {
@@ -3286,6 +3286,7 @@ private func wpsFolderDispatcher(
         var item = ActionElement(element: element, bounds: CGRect(x: 10, y: 10, width: 35, height: 30),
                              role: "AXGroup", subrole: nil, actions: actions())
         item.saveRowPath = path
+        item.directoryOpenChild = finderChild
         return item
     }
     let performer = SystemActionPerformer(state: { state }, lookup: lookup, pointerLookup: lookup, performAXAction: perform)
@@ -3386,4 +3387,24 @@ func standardSaveBrowserRowCanOpenAnUnprofiledAppsObservedDirectory(kind: String
     let result = try dispatcher.execute(plan, context: context, validatePanelActivity: {})
     #expect(result.error == .staleSnapshot && result.lastAcknowledgedAction == -1)
     #expect(calls == 0)
+}
+
+@Test(arguments: ["list", "column", "file", "package", "twoCandidates", "deeper", "changedURL", "otherApp"])
+func finderFolderActivationRequiresTheCurrentLocalDirectoryAndReceiver(_ fixture: String) throws {
+    let file = AXUIElementCreateApplication(51)
+    let recorded = SaveRowPath(path: "/private/tmp/one", kind: "directory", finderListFilename: file)
+    var live: SaveRowPath? = recorded
+    if fixture == "changedURL" { live = SaveRowPath(path: "/private/tmp/two", kind: "directory", finderListFilename: file) }
+    if ["twoCandidates", "deeper"].contains(fixture) { live = nil }
+    if ["file", "package"].contains(fixture) { live = SaveRowPath(path: recorded.path, kind: "file", finderListFilename: file) }
+    let matches = recorded.matchesDirectory(live)
+    let direct = fixture == "column"
+    let app = PIDTargetApplication(bundleIdentifier: fixture == "otherApp" ? "com.example.editor" : "com.apple.finder", version: "1")
+    let planner = wpsFolderDispatcher(app: app, registry: PIDInputCompatibilityRegistry(),
+                                      path: matches ? recorded : nil, finderChild: matches && !direct ? file : nil,
+                                      actions: { direct ? ["AXOpen"] : [] })
+    let plan = try planner.plan(actions: [.doubleClick(elementRef: "folder")],
+                                context: DispatchContext(guardValue: inputDispatcherBackgroundGuard()))
+    #expect(plan.backends == (["list", "column"].contains(fixture) ? [.axOpen] : [.pidPointer]))
+    if ["list", "column"].contains(fixture) { #expect(!plan.requiresTakeover && plan.pidActionClasses.isEmpty) }
 }

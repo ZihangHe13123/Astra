@@ -460,6 +460,7 @@ struct ActionElement {
     let enabled: Bool?
     let actionNames: ActionNameResults
     var saveRowPath: SaveRowPath?
+    var directoryOpenChild: AXUIElement?
 
     init(
         element: AXUIElement?,
@@ -582,6 +583,18 @@ enum ResolvedActionMethod: Equatable {
 enum PointerButton: Equatable {
     case left
     case right
+}
+
+func currentDirectoryOpenReceiver(
+    row: AXUIElement, path: SaveRowPath, filename: AXUIElement?,
+    readPath: (AXUIElement, Bool) -> SaveRowPath? = AXNodeReader.liveSaveRowPath,
+    columnFilename: (AXUIElement, SaveRowPath) -> AXUIElement? = AXNodeReader.finderColumnFilename
+) -> AXUIElement? {
+    let live = readPath(row, path.finderListFilename != nil)
+    guard path.matchesDirectory(live) else { return nil }
+    guard let filename else { return row }
+    guard let field = live?.finderListFilename ?? columnFilename(row, path), CFEqual(field, filename) else { return nil }
+    return field
 }
 
 struct ResolvedAction {
@@ -1888,14 +1901,14 @@ final class SystemActionPerformer: ActionProviding {
             guard let element = action.element else {
                 throw ActionPerformFailure(error: .staleSnapshot, inputStarted: false)
             }
+            let receiver: AXUIElement
+            if let path = action.verifiedElement?.saveRowPath, path.kind == "directory" {
+                guard let bound = currentDirectoryOpenReceiver(row: element, path: path, filename: action.effectElement)
+                else { throw ActionPerformFailure(error: .staleSnapshot, inputStarted: false) }
+                receiver = bound
+            } else { receiver = element }
             try validateMutation()
-            if let row = action.verifiedElement, let path = row.saveRowPath, path.kind == "directory" {
-                guard let source = row.element, let live = AXNodeReader.liveSaveRowPath(source),
-                      live.kind == "directory", live.path == path.path else {
-                    throw ActionPerformFailure(error: .staleSnapshot, inputStarted: false)
-                }
-            }
-            let error = performAXAction(element, kAXOpenAction as CFString)
+            let error = performAXAction(receiver, kAXOpenAction as CFString)
             // WPS can enter the directory while returning attributeUnsupported.
             guard error == .success || error == .attributeUnsupported else { throw axMutationFailure(error) }
             return ActionPerformance(inputStarted: true, effectVerification: .unverified, observationRequired: true)

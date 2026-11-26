@@ -963,13 +963,15 @@ final class InputDispatcher: InputDispatching {
             if let element, element.isSecure { return .unsupported(backend: .pidPointer, actionClass: .doubleClick) }
             if expected.interactionMode == .background, action.elementRef != nil, action.x == nil, action.y == nil,
                let element, let axElement = element.element,
-               element.actionNames.completeNames?.contains(kAXOpenAction) == true,
+               (element.actionNames.completeNames?.contains(kAXOpenAction) == true
+                    || (application?.bundleIdentifier == "com.apple.finder" && element.directoryOpenChild != nil)),
                element.saveRowPath?.kind == "directory" ||
                     application.map({ syntheticPolicy.registry.allows(application: $0, backend: .axOpen, action: .open) }) == true {
                 guard element.enabled != false else { throw ActionExecutionError.controlDisabled }
                 return PlannedAction(
                     resolved: ResolvedAction(source: action, method: .accessibilityOpen,
-                        screenPoint: nil, endScreenPoint: nil, element: axElement, verifiedElement: element),
+                        screenPoint: nil, endScreenPoint: nil, element: axElement, verifiedElement: element,
+                        effectElement: element.actionNames.completeNames?.contains(kAXOpenAction) == true ? nil : element.directoryOpenChild),
                     backend: .axOpen, actionClass: .open
                 )
             }
@@ -1157,6 +1159,11 @@ final class InputDispatcher: InputDispatching {
         case .axOpen:
             guard entry.actionClass == .open, entry.resolved?.method == .accessibilityOpen
             else { throw ActionExecutionError.invalidAction }
+            if let field = entry.resolved?.effectElement {
+                let current = try preflightFreshAXElement(entry, expected: expected, requiredAction: nil)
+                guard let receiver = current.directoryOpenChild, CFEqual(receiver, field) else { throw ActionExecutionError.staleSnapshot }
+                return current
+            }
             return try preflightFreshAXElement(entry, expected: expected, requiredAction: kAXOpenAction)
         case .axIncrement:
             guard entry.actionClass == .scroll,

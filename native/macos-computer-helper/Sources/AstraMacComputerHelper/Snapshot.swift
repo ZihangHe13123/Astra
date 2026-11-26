@@ -1,3 +1,4 @@
+import AppKit
 @preconcurrency import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -1589,16 +1590,19 @@ func insertingFocusedBranch<Element>(
 struct SaveBrowserAncestry {
     var insideBrowser = false
     var parentIsList = false
+    var isFinder = false
+    var parentIsFinderTable = false
 
     func below(_ role: String) -> Self {
-        Self(insideBrowser: insideBrowser || role == kAXBrowserRole, parentIsList: role == kAXListRole)
+        Self(insideBrowser: insideBrowser || role == kAXBrowserRole, parentIsList: role == kAXListRole,
+             isFinder: isFinder, parentIsFinderTable: isFinder && [kAXOutlineRole, kAXTableRole].contains(role))
     }
 
-    static func above(_ root: AXUIElement) -> Self {
+    static func above(_ root: AXUIElement, isFinder: Bool = false) -> Self {
+        var ancestry = Self(isFinder: isFinder)
         var node = root
         var owner: pid_t = 0
-        guard AXUIElementGetPid(root, &owner) == .success else { return Self() }
-        var parentIsList = false
+        guard AXUIElementGetPid(root, &owner) == .success else { return ancestry }
         for depth in 0..<32 {
             guard let parent = observedAXParent(node), !CFEqual(parent, node) else { break }
             var pid: pid_t = 0
@@ -1606,18 +1610,28 @@ struct SaveBrowserAncestry {
             let role = AXNodeReader.stringAttribute(parent, kAXRoleAttribute)
             guard role.status == .complete, let name = role.value,
                   name != kAXWindowRole, name != kAXSheetRole, name != kAXApplicationRole else { break }
-            if depth == 0 { parentIsList = name == kAXListRole }
-            if name == kAXBrowserRole { return Self(insideBrowser: true, parentIsList: parentIsList) }
+            if depth == 0 { ancestry = ancestry.below(name) }
+            if name == kAXBrowserRole { ancestry.insideBrowser = true; break }
             node = parent
         }
-        return Self()
+        return ancestry
     }
 }
 
 enum AXNodeReader {
-    static func liveSaveRowPath(_ row: AXUIElement) -> SaveRowPath? {
-        saveBrowserRowPath(SystemAXNodeAttributeProvider(element: row, recoverFocusedBranch: false))
+    static func liveSaveRowPath(_ row: AXUIElement, finderList: Bool = false) -> SaveRowPath? {
+        let provider = SystemAXNodeAttributeProvider(element: row, recoverFocusedBranch: false)
+        return finderList ? finderListRowPath(provider) : saveBrowserRowPath(provider)
     }
+    static func finderColumnFilename(_ row: AXUIElement, directory: SaveRowPath) -> AXUIElement? {
+        guard let children = completeAXElementArray(row, attribute: kAXChildrenAttribute, maximum: maximumAXNodes) else { return nil }
+        let fields = children.filter { stringAttribute($0, kAXRoleAttribute).value == kAXTextFieldRole }
+        guard fields.count == 1, let field = fields.first,
+              actionNameResults(field).completeNames?.contains(kAXOpenAction as String) == true,
+              let live = liveSaveRowPath(field), directory.matchesDirectory(live) else { return nil }
+        return field
+    }
+
     static func read(
         root: AXUIElement,
         windowBounds: CGRect,
@@ -1628,11 +1642,12 @@ enum AXNodeReader {
     ) -> AXNode {
         let restore = budget?.install()
         defer { restore?() }
+        let finder = observedAXPID(root).flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier } == "com.apple.finder"
         let tree = read(
             provider: SystemAXNodeAttributeProvider(element: root, recoverFocusedBranch: recoverFocusedBranch),
             windowBounds: windowBounds,
             maximumDepth: maximumDepth,
-            browser: subtree ? .above(root) : .init(),
+            browser: subtree ? .above(root, isFinder: finder) : .init(isFinder: finder),
             budget: budget
         )
         PopupAXDiagnostics.recordIfNeeded(root: root, tree: tree, windowBounds: windowBounds)
@@ -1752,7 +1767,11 @@ enum AXNodeReader {
         // can consume the soft budget. Publish partial evidence, not a complete
         // empty tree; do not expose a reference obtained past the deadline.
         let isFileRow = browser.insideBrowser && browser.parentIsList && ["AXGroup", "AXRow", "AXCell"].contains(role)
-        let path = isFileRow && !secure && state.budget?.available != false ? saveBrowserRowPath(provider) : nil
+        var path: SaveRowPath?
+        if !secure && state.budget?.available != false {
+            if isFileRow { path = saveBrowserRowPath(provider) }
+            else if browser.parentIsFinderTable && role == kAXRowRole { path = finderListRowPath(provider) }
+        }
         let contentExpired = state.budget?.available == false
         var node = AXNode(
             role: role,

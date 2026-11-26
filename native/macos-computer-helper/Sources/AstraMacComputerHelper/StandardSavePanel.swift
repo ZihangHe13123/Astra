@@ -148,6 +148,16 @@ private func localItemURL(_ e: AXUIElement) -> SaveBrowserItem? {
 struct SaveRowPath {
     let path: String
     let kind: String
+    var finderListFilename: AXUIElement? = nil
+
+    func matchesDirectory(_ live: Self?) -> Bool {
+        guard kind == "directory", let live, live.kind == kind, live.path == path else { return false }
+        switch (finderListFilename, live.finderListFilename) {
+        case (nil, nil): return true
+        case let (recorded?, observed?): return CFEqual(recorded, observed)
+        default: return false
+        }
+    }
 }
 
 func saveRowProperties(_ url: URL) -> (directory: Bool, package: Bool, local: Bool)? {
@@ -176,6 +186,30 @@ func saveBrowserRowPath(_ row: any AXNodeAttributeProvider) -> SaveRowPath? {
           !item.resolved.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
     else { return nil }
     return SaveRowPath(path: item.resolved.path, kind: properties.directory && !properties.package ? "directory" : "file")
+}
+
+/// Finder list and table rows expose their filename in one of their immediate cells.
+func finderListRowPath(_ row: any AXNodeAttributeProvider) -> SaveRowPath? {
+    let cells = row.children(remaining: maximumAXNodes + 1)
+    guard cells.count <= maximumAXNodes else { return nil }
+    var result: (field: any AXNodeAttributeProvider, path: String, kind: String)?
+    for cell in cells where cell.stringValue(for: kAXRoleAttribute).value == "AXCell" {
+        let contents = cell.children(remaining: maximumAXNodes + 1)
+        guard contents.count <= maximumAXNodes else { return nil }
+        for field in contents where field.stringValue(for: kAXRoleAttribute).value == kAXTextFieldRole {
+            guard let url = field.fileURL(), url.isFileURL,
+                  url.host == nil || url.host == "" || url.host == "localhost" else { continue }
+            guard let item = localItemURL(url), let properties = row.fileProperties(item.resolved) else { return nil }
+            guard properties.local else { continue }
+            guard result == nil else { return nil }
+            let kind = properties.directory && !properties.package ? "directory" : "file"
+            result = (field, item.resolved.path, kind)
+        }
+    }
+    guard let result, let filename = result.field.sourceElement(),
+          result.field.actions().contains(where: { $0.status == .complete && $0.value == kAXOpenAction })
+    else { return nil }
+    return SaveRowPath(path: result.path, kind: result.kind, finderListFilename: filename)
 }
 
 private func columnSelection(_ column: AXUIElement) -> SaveBrowserSelection? {
