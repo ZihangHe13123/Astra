@@ -5,6 +5,7 @@ import json
 import pytest
 
 from agent.runtime import approval_time
+from agent.runtime.computer_wps_panel import search_finished_button
 from agent.runtime.tools.grants import grant_space
 from tests import test_computer_tools as cu
 
@@ -289,6 +290,41 @@ def search_notice():
     }
 
 
+def native_search_notice(message):
+    """WPS 12.1.26026 search alerts, in their observed AX child order."""
+    tree = search_notice()
+    ok = tree["children"][1]
+    tree["children"] = [
+        {"role": "AXImage"},
+        {"role": "AXStaticText", "value": message},
+        {"role": "AXGroup", "children": [ok]},
+        {"role": "AXButton", "subrole": "AXCloseButton", "enabled": True, "actions": ["AXPress"]},
+        {"role": "AXButton", "subrole": "AXZoomButton", "enabled": False, "actions": ["AXPress", "AXShowMenu"],
+         "children": [{"role": "AXGroup"}]},
+        {"role": "AXButton", "subrole": "AXMinimizeButton", "enabled": False, "actions": ["AXPress"]},
+        {"role": "AXStaticText", "value": ""},
+    ]
+    return tree
+
+
+@pytest.mark.parametrize("message", ["已完成对文档的搜索。", "无法找到您所查找的内容。", "无法找到您所查找的内容"])
+def test_native_search_notice_requires_a_complete_tree_and_only_unlabelled_window_buttons(message):
+    context = {"metadata_trusted": True, "bundle_id": "com.kingsoft.wpsoffice.mac", "app_version": "12.1.26026"}
+    assert search_finished_button(context, native_search_notice(message)) == "notice-ok"
+    for invalid in ({"subrole": ""}, {"value": "1"}, {"label": "操作"}):
+        tree = native_search_notice(message)
+        tree["children"][3].update(invalid)
+        assert not search_finished_button(context, tree)
+    for extra_role in ("AXTextField", "AXCheckBox"):
+        tree = native_search_notice(message)
+        tree["children"].append({"role": extra_role})
+        assert not search_finished_button(context, tree)
+    for scope in ("native_subtree", ""):
+        tree = native_search_notice(message)
+        tree["observation_scope"] = scope
+        assert not search_finished_button(context, tree)
+
+
 def click_ref(registry, state, reference):
     return cu.run(
         registry.execute(
@@ -302,30 +338,49 @@ def click_ref(registry, state, reference):
     )
 
 
-@pytest.mark.parametrize("scenario", ["exact", "other_message", "second_new_window"])
+@pytest.mark.parametrize(
+    "scenario, message, lease, owner_key",
+    [
+        ("exact", "", True, ""),
+        ("other_message", "", True, ""),
+        ("second_new_window", "", True, ""),
+        *[(scenario, message, lease, "focused_dialog_document_identity_ref")
+          for message in ("已完成对文档的搜索。", "无法找到您所查找的内容。")
+          for scenario, lease in (("exact", True), ("exact", False))],
+        ("exact", "已完成对文档的搜索。", True, "parent_window_identity_ref"),
+        *[(scenario, "已完成对文档的搜索。", True, "focused_dialog_document_identity_ref")
+          for scenario in ("bad_subrole", "second_title", "extra_message", "unknown_owner", "second_new_window", "outside_find")],
+    ],
+)
 def test_unique_search_notice_round_trip_uses_original_lease_and_deadline(
-    registry, manager, backend, monkeypatch, scenario
+    registry, manager, backend, monkeypatch, scenario, message, lease, owner_key
 ):
     clock = [1000.0]
     monkeypatch.setattr(approval_time, "continuous_now", lambda: clock[0])
     backend.catalog_bundle_id = "com.kingsoft.wpsoffice.mac"
     backend.catalog_app_version = "12.1.26026"
-    backend.catalog_window_title = "查找和替换"
-    backend.snapshot_ax_tree_override = search_dialog()
+    origin = search_dialog()
+    if scenario == "outside_find":
+        origin["title"] = "另一个窗口"
+    backend.catalog_window_title = origin["title"]
+    backend.snapshot_ax_tree_override = origin
     native_apps, native_act, native_snapshot = backend.apps, backend.act, backend.snapshot
     stage = "initial"
     cards = []
 
     async def answer(card):
         cards.append(card)
-        return "session" if "session" in card["choices"] else "once"
+        return "session" if lease and "session" in card["choices"] else "once"
 
     async def apps():
         catalog = await native_apps()
         windows = catalog.apps[0]["windows"]
         windows[1]["window_identity_ref"] = "unchanged-second-fixture"
+        windows[1]["bindable"] = True
         if stage == "notice":
             windows.append({**windows[0], "window_ref": "notice-ref", "window_identity_ref": "notice-id", "title": ""})
+            if owner_key:
+                windows[-1][owner_key] = "missing-owner" if scenario == "unknown_owner" else "unchanged-second-fixture"
             if scenario == "second_new_window":
                 windows.append(
                     {**windows[0], "window_ref": "another-ref", "window_identity_ref": "another-id", "title": ""}
@@ -340,10 +395,16 @@ def test_unique_search_notice_round_trip_uses_original_lease_and_deadline(
         if stage == "notice" and target.window_ref != "notice-ref":
             raise cu.ComputerSessionError("overlay_blocked")
         if stage == "closed" and target.window_ref == "notice-ref":
-            raise cu.ComputerSessionError("target_gone")
-        tree = search_notice() if target.window_ref == "notice-ref" else search_dialog()
+            raise cu.ComputerSessionError("ax_window_unmatched" if message else "target_gone")
+        tree = (native_search_notice(message) if message else search_notice()) if target.window_ref == "notice-ref" else origin
         if target.window_ref == "notice-ref" and scenario == "other_message":
             tree["children"][0]["value"] = "是否覆盖？"
+        if target.window_ref == "notice-ref" and scenario == "bad_subrole":
+            tree["children"][3]["subrole"] = "AXUnknown"
+        if target.window_ref == "notice-ref" and scenario == "second_title":
+            tree["children"][3]["title"] = "取消"
+        if target.window_ref == "notice-ref" and scenario == "extra_message":
+            tree["children"][-1]["value"] = "另一段文字"
         backend.snapshot_ax_tree_override = tree
         return await native_snapshot(target, *args, **kwargs)
 
@@ -364,12 +425,17 @@ def test_unique_search_notice_round_trip_uses_original_lease_and_deadline(
     cu.focus(registry)
     state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
     state = snapshot(click_ref(registry, state, "next"))
-    assert "search-finished notice" in cards[0]["approval_boundary"]
+    if scenario != "outside_find":
+        assert "search-finished notice" in cards[0]["approval_boundary"]
     stage = "armed"
     clock[0] += 110
     arrived = click_ref(registry, state, "next")
     if scenario != "exact":
         assert arrived["error"] and arrived["computer_receipt"]["dispatch_state"] == "acknowledged"
+        if message and scenario != "second_new_window":
+            transition = arrived["details"]["window_transition"]
+            assert transition["observation_reason"] == "sheet_belongs_to_other_window"
+            assert "next_observation" not in transition
         assert manager.target is None
         stage = "closed"
         state = snapshot(
@@ -380,12 +446,16 @@ def test_unique_search_notice_round_trip_uses_original_lease_and_deadline(
     state = snapshot(arrived)
     assert json.loads(arrived["fresh_output"])["window_transition"]["status"] == "new_window_observed"
     assert arrived["computer_receipt"]["dispatch_state"] == "acknowledged"
+    cards_before_ok = len(cards)
     state = snapshot(click_ref(registry, state, "notice-ok"))
+    assert len(cards) == cards_before_ok + (0 if lease else 1)
+    if not lease:
+        assert cards[-1]["choices"] == ["once", "session", "deny"]
     assert manager.target.window_ref == "window-1"
     state = snapshot(click_ref(registry, state, "next"))
-    assert len(cards) == 1
+    assert len(cards) == (1 if lease else 4)
     clock[0] += 11
-    assert not click_ref(registry, state, "next")["error"] and len(cards) == 2
+    assert not click_ref(registry, state, "next")["error"] and len(cards) == (2 if lease else 5)
 
 
 @pytest.mark.parametrize(

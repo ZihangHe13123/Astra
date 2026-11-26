@@ -2426,6 +2426,9 @@ def register_computer_tools(
     write_lease: _BackgroundWriteLease | None = None
     # Bound only after observing a full acknowledged transition from the lease owner.
     write_lease_notice: tuple[str, ...] = ()
+    # Native WPS declares the document as the notice's owner, but confirmation
+    # returns to the Find dialog that actually opened it.
+    search_notice_route: tuple[str, str] | None = None
 
     def loan_window() -> tuple[str, ...]:
         if not trusted_target.get("metadata_trusted"):
@@ -2931,7 +2934,7 @@ def register_computer_tools(
         reconcile_save_as_panel()
 
     def remember_target(app_ref: str, window_ref: str) -> None:
-        nonlocal observation_authority_generation, offered_transition, write_lease_notice
+        nonlocal observation_authority_generation, offered_transition, write_lease_notice, search_notice_route
         nonlocal trusted_wps_destination, trusted_wps_directory
         nonlocal trusted_wps_filename, trusted_wps_document_title
         nonlocal pending_wps_modal_target
@@ -2941,6 +2944,8 @@ def register_computer_tools(
         selected = trusted_catalog.get(app_ref)
         window = selected.get("windows", {}).get(window_ref) if selected is not None else None
         identity = window.get("window_identity_ref") if isinstance(window, Mapping) else None
+        if search_notice_route and search_notice_route[1] != identity:
+            search_notice_route = None
         if not identity:
             observed_route.clear()
         elif identity in observed_route:
@@ -3931,6 +3936,12 @@ def register_computer_tools(
         before_windows = trusted_catalog.get(str(before_target.get("app_ref") or ""), {}).get("windows", {})
         before_identity = before_windows.get(before_target.get("window_ref"), {}).get("window_identity_ref", "")
         before_identities = {w.get("window_identity_ref") for w in before_windows.values() if w.get("window_identity_ref")}
+        find_origin = None
+        if (search_notice_route and search_notice_route[1] == before_identity
+                and len(prepared.actions) == 1 and prepared.actions[0].type == "click"
+                and prepared.actions[0].element_ref
+                and prepared.actions[0].element_ref == search_finished_button(before_target, before_tree)):
+            find_origin = search_notice_route[0]
         before_authority = observation_authority_generation
         before_binding = manager.snapshot_target_binding
         if manager.handed_off:
@@ -4058,8 +4069,9 @@ def register_computer_tools(
 
         async def recover_window_transition(
             deadline: float, *, action_result=None, covering: bool = False, new_window: bool = False,
+            require_closed_notice: bool = False,
         ):
-            nonlocal recovery_catalog_attempted, offered_transition, write_lease_notice
+            nonlocal recovery_catalog_attempted, offered_transition, write_lease_notice, search_notice_route
             if not before_identity:
                 return None
             try:
@@ -4080,6 +4092,7 @@ def register_computer_tools(
                         # not grant observation or replay an uncertain input.
                         user_action_delivered = may_reobserve and any(a.type != "wait" for a in prepared.actions)
                         recovered = None
+                        catalog_apps = []
                         closed_identity_confirmed = False
                         for attempt in range(2):
                             if manager.handed_off:
@@ -4089,12 +4102,14 @@ def register_computer_tools(
                             if not isinstance(catalog_result, str):
                                 return None
                             closed_identity_confirmed |= before_identity in manager.confirmed_absent_window_identity_refs
+                            catalog_apps = json.loads(catalog_result).get("apps", [])
+                            returning_to_find = find_origin if user_action_delivered and closed_identity_confirmed else None
                             recovered = window_transition(
-                                json.loads(catalog_result).get("apps", []),
+                                catalog_apps,
                                 before_target.get("bundle_id"), before_identity, before_identities,
-                                parent_identity=before_target.get("parent_window_identity_ref"),
-                                dialog_document=before_target.get("focused_dialog_document_identity_ref"),
-                                observed_origin=(
+                                parent_identity=None if returning_to_find else before_target.get("parent_window_identity_ref"),
+                                dialog_document=None if returning_to_find else before_target.get("focused_dialog_document_identity_ref"),
+                                observed_origin=returning_to_find or (
                                     observed_route[-2] if len(observed_route) >= 2 and observed_route[-1] == before_identity
                                     and closed_identity_confirmed else None
                                 ),
@@ -4106,18 +4121,29 @@ def register_computer_tools(
                                                  and recovered.get("observation_reason") == "exact_previous_target")
                             waiting_for_sheet = (prepared.acknowledged_sheet_transition is not None
                                                  and recovered.get("status") == "target_still_present")
-                            if attempt == 1 or not (unmatched or waiting_for_popup or waiting_for_sheet):
+                            if attempt == 1 or not (unmatched or waiting_for_popup or waiting_for_sheet
+                                                    or require_closed_notice and not closed_identity_confirmed):
                                 break
                             await asyncio.sleep(0.1)
                         if recovered is None:
                             return None
+                        if require_closed_notice and (not closed_identity_confirmed
+                                                     or recovered.get("observation_reason") != "observed_origin"):
+                            return None
                         reason = recovered.get("observation_reason")
+                        search_probe = None
+                        if (reason == "sheet_belongs_to_other_window" and user_action_delivered and keep_ref is None
+                                and wps_find_dialog(before_target, before_tree)):
+                            possible = window_transition(catalog_apps, before_target.get("bundle_id"),
+                                                         before_identity, before_identities, probe_search_notice=True)
+                            if possible.get("observation_reason") == "wps_search_notice":
+                                search_probe = possible
                         expected_sheet_transition = prepared.acknowledged_sheet_transition
                         if expected_sheet_transition is not None and reason != expected_sheet_transition:
                             return {k: v for k, v in recovered.items() if k != "next_observation"}
                         if new_window and recovered.get("status") != "new_window_observed":
                             return {k: v for k, v in recovered.items() if k != "next_observation"}
-                        arguments = _next_transition_observation({"window_transition": recovered})
+                        arguments = _next_transition_observation({"window_transition": search_probe or recovered})
                         if arguments is None:
                             return recovered
                         next_context = app_state_policy_context(arguments["app_ref"], arguments["window_ref"])
@@ -4131,7 +4157,8 @@ def register_computer_tools(
                         next_identity = next_context.get("window_identity_ref")
                         if not isinstance(next_identity, str) or not next_identity:
                             return recovered
-                        if user_action_delivered and before_tree is not None and recovered.get("status") == "new_window_observed":
+                        if (search_probe is None and user_action_delivered and before_tree is not None
+                                and recovered.get("status") == "new_window_observed"):
                             offered_transition = (before_identity, next_identity)
                         same_window = reason == "exact_previous_target" and next_identity == before_identity and not covering
                         related = reason in {"attached_sheet", "focused_document_dialog", "sheet_parent",
@@ -4144,7 +4171,7 @@ def register_computer_tools(
                             fresh_windows = trusted_catalog.get(arguments["app_ref"], {}).get("windows", {}).values()
                             new_ids = [win["window_identity_ref"] for win in fresh_windows
                                        if win["window_identity_ref"] not in before_identities]
-                            notice_candidate = new_ids == [next_identity]
+                            notice_candidate = search_probe is not None or new_ids == [next_identity]
                         if not (ordinary_recovery or notice_candidate):
                             return recovered
                         # Only the default target-window observation can be folded into this
@@ -4170,13 +4197,15 @@ def register_computer_tools(
                             )
                             if authority_generation != observation_authority_generation:
                                 return None
-                            if (notice_candidate and write_lease is not None and write_lease.window[-1] == before_identity
-                                    and write_lease is prepared.covered_write_lease and not write_lease.expired()
-                                    and wps_find_dialog(before_target, before_tree)
+                            if (notice_candidate and wps_find_dialog(before_target, before_tree)
                                     and search_finished_button(next_context, state.snapshot.payload.get("ax_tree"))):
-                                write_lease_notice = (*write_lease.window[:-1], next_identity)
+                                search_notice_route = (before_identity, next_identity)
+                                offered_transition = search_notice_route
+                                if (write_lease is not None and write_lease.window[-1] == before_identity
+                                        and write_lease is prepared.covered_write_lease and not write_lease.expired()):
+                                    write_lease_notice = (*write_lease.window[:-1], next_identity)
                             remember_target(state.target.app_ref, state.target.window_ref)
-                            observed = {k: v for k, v in recovered.items() if k != "next_observation"}
+                            observed = {k: v for k, v in (search_probe or recovered).items() if k != "next_observation"}
                             observed["observation_status"] = "observed"
                             goals = (verify_choice_goals(before_tree, state.snapshot.payload.get("ax_tree"), normalized)
                                      if same_window else None)
@@ -4476,6 +4505,7 @@ def register_computer_tools(
                         prepared.acknowledged_sheet_transition = "attached_sheet"
             sheet_transition = prepared.acknowledged_sheet_transition
             observation_error: Exception | None = None
+            raw_observation_code = None
             pending_clicks.remember(before_binding, before_tree, normalized, result.result)
             observation_deadline = asyncio.get_running_loop().time() + _POST_ACTION_OBSERVATION_TIMEOUT_SECONDS
             # A witnessed window transition needs the catalog for the successor.
@@ -4509,11 +4539,11 @@ def register_computer_tools(
                             _fully_acknowledged_action_batch(result.result, len(normalized)))
                 except Exception as exc:  # noqa: BLE001 - observation-only retry is safe after acknowledged input
                     observation_error = exc
-                    observation_code = (
+                    raw_observation_code = (
                         exc.error.code.value if isinstance(exc, HelperApplicationError)
                         else exc.code if isinstance(exc, ComputerSessionError) else None
                     )
-                    if observation_code not in {"helper_failed", "snapshot_failed", "observation_timeout"}:
+                    if raw_observation_code not in {"helper_failed", "snapshot_failed", "observation_timeout"}:
                         break
                     if attempt < 2:
                         remaining = observation_deadline - asyncio.get_running_loop().time()
@@ -4628,12 +4658,17 @@ def register_computer_tools(
                     return _blocked_observation(observation_error, str(before_target.get("app_ref") or ""),
                                                 str(before_target.get("window_ref") or ""), failure=failure)
                 return failure
+            # A just-closed native notice can briefly retain a CG surface after
+            # its AX window disappears. Only a catalog-confirmed disappearance
+            # can return authority to its previously observed Find window.
+            unmatched_notice = bool(acknowledged and find_origin and raw_observation_code == "ax_window_unmatched")
             recovery = (
                 await recover_window_transition(
                     observation_deadline, action_result=result.result,
                     covering=sheet_transition == "attached_sheet" or new_window, new_window=new_window,
+                    require_closed_notice=unmatched_notice,
                 )
-                if sheet_transition or new_window or observation_code in {"target_gone", "stale_target"} else None
+                if sheet_transition or new_window or unmatched_notice or observation_code in {"target_gone", "stale_target"} else None
             )
             if isinstance(recovery, ToolPrivateResult):
                 return recovery
