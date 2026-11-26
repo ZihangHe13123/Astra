@@ -505,3 +505,30 @@ def test_unverified_quota_fails_preparation_and_removes_owned_resources(engine, 
         assert tree(project) == before
 
     asyncio.run(check())
+
+
+def test_remote_engine_is_rejected_before_contact(monkeypatch):
+    from agent.sandbox import strict_docker
+
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.setenv("DOCKER_HOST", "tcp://unused.invalid:2376")
+
+    async def unexpected_contact(*args, **kwargs):
+        raise AssertionError("unexpected Docker connection")
+
+    monkeypatch.setattr(strict_docker, "docker", unexpected_contact)
+    with pytest.raises(strict_docker.EngineError, match="local Docker"):
+        asyncio.run(strict_docker.engine_id())
+
+
+def test_shared_control_directory_is_refused(project, tmp_path):
+    if os.name != "posix":
+        pytest.skip("POSIX permission contract")
+    directory = tmp_path / "authority" / "sandbox-transactions"
+    directory.mkdir(parents=True)
+    directory.chmod(0o755)
+    try:
+        with pytest.raises(PermissionError, match="private"):
+            Transaction.list_owned(project, "local-cli")
+    finally:
+        directory.chmod(0o700)

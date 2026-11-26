@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -102,6 +103,11 @@ async def checked(*args: str, data: bytes = b"", limit: int = OUTPUT_LIMIT) -> b
 
 
 async def engine_id() -> str:
+    endpoint = os.getenv("DOCKER_HOST", "").strip()
+    if not endpoint or os.getenv("DOCKER_CONTEXT", "").strip():
+        endpoint = (await checked("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")).decode()
+    if not endpoint.startswith("unix:///"):
+        raise EngineError("strict tasks require a local Docker Unix socket")
     raw = (await checked("info", "--format", "{{.OSType}} {{.ID}}")).decode().split()
     if len(raw) != 2 or raw[0] != "linux":
         raise EngineError("strict transactions require a Linux Docker engine")

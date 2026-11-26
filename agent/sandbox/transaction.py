@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -43,6 +44,14 @@ def _storage(source: Path) -> Path:
 
 def _read(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _private_directory(path: Path) -> None:
+    if os.name != "posix":
+        raise ValueError("strict control storage currently requires POSIX ownership checks")
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise PermissionError("strict control directory must be owned by the current user and private")
 
 
 def _sync_directory(path: Path) -> None:
@@ -88,6 +97,7 @@ class Transaction:
         identity = uuid.uuid4().hex
         txn = cls(storage / identity, identity)
         storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private_directory(storage)
         txn.root.mkdir(mode=0o700)
         _sync_directory(storage)
         with txn.lock():
@@ -149,6 +159,8 @@ class Transaction:
             raise ValueError("invalid transaction identifier")
         source = source.resolve()
         txn = cls(_storage(source) / identity, identity)
+        _private_directory(txn.root.parent)
+        _private_directory(txn.root)
         record = _read(txn.root / "state.json")
         if record["id"] != identity or record["owner"] != digest(owner) or record["source"] != str(source):
             raise PermissionError("transaction belongs to another workspace or session")
@@ -163,6 +175,7 @@ class Transaction:
         root = _storage(source)
         rows = []
         if root.exists():
+            _private_directory(root)
             for path in root.iterdir():
                 if not re.fullmatch("[0-9a-f]{32}", path.name):
                     continue
