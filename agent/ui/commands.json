@@ -954,6 +954,12 @@
         "description": "show the active execution backend",
         "completion": "/sandbox status",
         "submitValue": "/sandbox status"
+      },
+      {
+        "command": "strict",
+        "description": "show the dedicated strict-task CLI and current chat backend",
+        "completion": "/sandbox strict",
+        "submitValue": "/sandbox strict"
       }
     ]
   },

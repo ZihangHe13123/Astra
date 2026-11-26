@@ -2534,6 +2534,9 @@ class ReActAgent(AgentBase):
         *,
         occurrence_id: str,
     ) -> tuple[object, object, dict | None] | None:
+        if getattr(self._sandbox, "remote_workspace", False) is True:
+            # A filename printed by a guest process is text, never a host image attachment.
+            return None
         payload = event.get("_request_local_image_attachment")
         request_local_attachment = isinstance(payload, dict)
         if event.get("error") and not request_local_attachment:
@@ -3150,7 +3153,7 @@ class ReActAgent(AgentBase):
             return safety_failure
         mutation_intent = self._source_mutation_intent(name, args)
         tracking_before: dict[str, str] | None = None
-        if mutation_intent["mode"] == "track":
+        if mutation_intent["mode"] == "track" and getattr(self._sandbox, "remote_workspace", False) is not True:
             # A process_id returned before completion cannot be diffed safely.
             # Keep approved source-mutating commands in the foreground so the
             # second snapshot always observes their final worktree state.
@@ -5621,6 +5624,9 @@ class ReActAgent(AgentBase):
 
     def _begin_turn_changes(self, msg: Msg):
         """Begin the turn ledger; returns (store, scope_cm) or (None, None)."""
+        if getattr(self._sandbox, "remote_workspace", False) is True:
+            # A remote sandbox owns its own diff. Guest paths do not identify host files.
+            return None, None
         store = self._current_turn_change_store()
         self._turn_changes_ready = None
         if store is None:

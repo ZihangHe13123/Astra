@@ -9,6 +9,8 @@ if sys.version_info < (3, 11):
 # -I/-S management probes and bootstrap interpreters must still import the
 # package beside this file, never an unrelated checkout in the caller's cwd.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+if sys.argv[1:2] == ["sandbox"]:
+    sys.dont_write_bytecode = True
 
 from agent.launcher.cli import main
 

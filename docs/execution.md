@@ -92,6 +92,30 @@ compatibility on both WSL and native hosts.
 
 ## Host filesystem access
 
+### Isolated coding tasks
+
+From the project directory, `astra sandbox start` starts a separate strict task. Pass the current working files you authorize it to read. Copy the returned transaction ID into the following commands in place of `ID`. The source launcher also accepts these commands as `python /path/to/astra.py sandbox ...`.
+
+```sh
+astra sandbox start --image astra-sandbox:agent-system-dev src/example.py tests/test_example.py
+astra sandbox ask ID "Update the selected example and run its tests"
+astra sandbox call ID execute_shell '{"command":"python -m pytest -q -p no:cacheprovider"}'
+astra sandbox review ID
+astra sandbox discard ID
+```
+
+`ask` runs a fresh Astra model turn with the configured provider and the selected task copy. Each turn shares the task's files. `call`, `review`, `status`, `list` and `discard` run without a model. The dedicated registry exposes `read_file`, literal `search_files`, `write_file`, exact-match `edit_file`, `execute_python` and foreground POSIX `execute_shell`. The chat command `/sandbox strict` displays these entry instructions and the current chat backend. Regular chat requests continue to use the backend shown by `/sandbox status`.
+
+Use a trusted, preinstalled Linux Python image. The default is `python:3.12-slim`. The development image adds pytest. Strict tasks pin the local image ID, run non-root with networking disabled and give each foreground call a fresh container attached to the task's private tmpfs. The workspace is limited to 32 MiB and 1,024 inodes. The worker has 256 MiB memory, one CPU, 64 PIDs, 16 MiB scratch space and 64 KiB retained per output stream. The command deadline defaults to 30 seconds and can be set at start with `--timeout` (1–120 seconds). Each task accepts up to 128 calls. A missing engine, image or required mount option stops the operation.
+
+Select up to 256 individual ordinary files, at most 1 MiB per file and 8 MiB total. The input is the current file content, including selected uncommitted or untracked files. Admission rejects links, special files, hidden paths and recognized credential filenames. Review the contents of explicitly selected files before using a remote model. Directory inputs, native Windows source admission, background jobs, host sidecars, browser, MCP, delegates and Git metadata are outside this profile. Source admission currently requires POSIX no-follow directory handles.
+
+Review freezes the candidate and releases the Docker resources. The report covers regular-file paths, contents and permission bits. Text previews have a shared size budget; large and binary files have size and digest summaries. Empty directories and directory metadata are outside the file manifest. The task has no source writeback operation. Discard deletes baseline and candidate bytes and keeps host receipts, bounded command output and any task conversation for inspection. Host control lives under `ASTRA_HOME/sandbox-transactions`, or in the per-user Astra data directory if the checkout would otherwise contain it.
+
+After interruption run `astra sandbox list` from the same project, then `status ID` and `discard ID`. A lost controller or restarted workspace holder produces an uncertain outcome. Repeating a call with an existing receipt cannot replay it. A reviewed task is immutable and repeated discard is safe. The design and the measured baseline are recorded in the [transaction design](design/sandbox-transactions.md) and internal evaluation baseline (unpublished).
+
+### Ordinary chat execution
+
 Python and shell execution use Docker isolation by default. Use `/sandbox` to
 inspect the active backend, `/sandbox off` for guarded host execution (needed
 for commands such as `wsl.exe`), and `/sandbox on` to return to Docker. The

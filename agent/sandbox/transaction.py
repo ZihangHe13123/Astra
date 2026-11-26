@@ -1,0 +1,372 @@
+"""Owner-scoped strict tasks. A task can freeze or discard its copy; no source write API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import time
+import uuid
+from pathlib import Path
+
+from agent.launcher.common import write_json
+from agent.launcher.installation import user_home
+from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
+from agent.runtime.tool_execution import ExecutionFailure, ExecutionResult
+from agent.runtime.tools.policy import ToolPolicy
+from agent.runtime.tools.registry import ToolDef, ToolRegistry
+from agent.sandbox.strict_docker import POLICY, EngineError, StrictDocker, engine_id, local_image
+from agent.sandbox.strict_files import MAX_FILES, capture_selected, changes, digest, manifest
+
+TOOLS = {
+    "read_file": ("read", "Read UTF-8 text from the task copy.", ("path",)),
+    "search_files": ("read", "Find a literal string in the task copy.", ("pattern",)),
+    "write_file": ("write", "Write one UTF-8 file in the task copy.", ("path", "content")),
+    "edit_file": ("write", "Replace one unique text match in the task copy.", ("path", "old", "new")),
+    "execute_python": ("execute", "Run foreground Python in the task workspace.", ("code",)),
+    "execute_shell": ("execute", "Run foreground POSIX shell in the task workspace.", ("command",)),
+}
+INTERRUPTIBLE = {"preparing", "executing", "freezing", "discarding"}
+
+
+def _storage(source: Path) -> Path:
+    configured = os.environ.get("ASTRA_HOME")
+    base = Path(configured).expanduser() if configured else user_home()
+    root = (base / "sandbox-transactions").resolve()
+    if root.is_relative_to(source):
+        root = (user_home() / "sandbox-transactions").resolve()
+    if root.is_relative_to(source) or source.is_relative_to(root):
+        raise ValueError("strict control storage and source workspace must be separate directories")
+    return root
+
+
+def _read(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _sync_directory(path: Path) -> None:
+    handle = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def _policy_settings(policy: ToolPolicy) -> dict:
+    return {"mode": policy.mode, "allowed": sorted(policy.allowed_tools), "denied": sorted(policy.denied_tools)}
+
+
+class Transaction:
+    # ReAct keeps local bookkeeping outside the source and uses the independently
+    # frozen volume for changes. Model-supplied paths never name host artifacts.
+    remote_workspace = True
+
+    @property
+    def workdir(self) -> str:
+        return str(self.root)
+
+    def __init__(self, root: Path, identity: str):
+        self.root = root
+        self.id = identity
+
+    @classmethod
+    async def start(
+        cls, source: Path, paths: list[str], *, owner: str, image: str = "python:3.12-slim", timeout: int = 30
+    ) -> Transaction:
+        if not owner or not 1 <= timeout <= 120 or not 1 <= len(paths) <= MAX_FILES:
+            raise ValueError("select at least one ordinary input and a timeout between 1 and 120 seconds")
+        source = source.resolve(strict=True)
+        storage = _storage(source)
+        info = source.stat()
+        identities = {}
+        files = capture_selected(source, paths, identities=identities)
+        if not os.path.samestat(info, source.stat()):
+            raise ValueError("source root changed during admission")
+        engine = await engine_id()
+        image_id = await local_image(image)
+        identity = uuid.uuid4().hex
+        txn = cls(storage / identity, identity)
+        storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+        txn.root.mkdir(mode=0o700)
+        _sync_directory(storage)
+        with txn.lock():
+            base = manifest(files)
+            permissions = _policy_settings(ToolPolicy.from_env())
+            record = {
+                "version": 1,
+                "id": identity,
+                "owner": digest(owner),
+                "source": str(source),
+                "source_identity": [info.st_dev, info.st_ino],
+                "file_identities": identities,
+                "admitted": sorted(paths),
+                "baseline_digest": digest(base),
+                "baseline_manifest": base,
+                "state": "preparing",
+                "image_id": image_id,
+                "engine": engine,
+                "timeout": timeout,
+                "admission": {
+                    "authority": "explicit user file selection",
+                    "scope": "isolated task execution",
+                    "source_writeback": False,
+                },
+                "tool_policy": permissions,
+                "policy_digest": digest(
+                    {
+                        "policy": POLICY,
+                        "tools": sorted(TOOLS),
+                        "timeout": timeout,
+                        "tool_policy": permissions,
+                        "admitted": sorted(paths),
+                    }
+                ),
+                "created_at": time.time(),
+                "receipts": [],
+                "cleanup": "pending",
+            }
+            txn.save(record)
+            backend = txn.backend(record)
+            try:
+                write_json(txn.root / "baseline.json", files)
+                record["holder"] = await backend.setup(files)
+                await backend.ready(record["holder"])
+                record["state"] = "active"
+                txn.save(record)
+            except BaseException as exc:
+                await txn._cleanup_failure(record, backend)
+                if record["cleanup"] == "verified":
+                    record["state"] = "failed"
+                txn.save(record)
+                exc.add_note(f"strict transaction {identity}")
+                raise
+        return txn
+
+    @classmethod
+    def open(cls, source: Path, identity: str, *, owner: str) -> Transaction:
+        if not re.fullmatch("[0-9a-f]{32}", identity):
+            raise ValueError("invalid transaction identifier")
+        source = source.resolve()
+        txn = cls(_storage(source) / identity, identity)
+        record = _read(txn.root / "state.json")
+        if record["id"] != identity or record["owner"] != digest(owner) or record["source"] != str(source):
+            raise PermissionError("transaction belongs to another workspace or session")
+        return txn
+
+    def lock(self):
+        return InstanceLock(self.root / "owner.lock")
+
+    @classmethod
+    def list_owned(cls, source: Path, owner: str) -> list[dict]:
+        source = source.resolve()
+        root = _storage(source)
+        rows = []
+        if root.exists():
+            for path in root.iterdir():
+                if not re.fullmatch("[0-9a-f]{32}", path.name):
+                    continue
+                try:
+                    txn = cls.open(source, path.name, owner=owner)
+                except (PermissionError, FileNotFoundError):
+                    continue
+                try:
+                    state = txn.status()["state"]
+                except InstanceAlreadyRunning:
+                    state = "busy"
+                rows.append({"id": txn.id, "state": state})
+        return sorted(rows, key=lambda row: row["id"])
+
+    def save(self, record: dict):
+        write_json(self.root / "state.json", record)
+        # Publish the intent durably before dispatching a Docker side effect.
+        _sync_directory(self.root)
+
+    def read_state(self) -> dict:
+        # Called under the kernel lease. An in-flight state without its owner is uncertain.
+        record = _read(self.root / "state.json")
+        if record["state"] in INTERRUPTIBLE:
+            record.update(state="unknown", cleanup="unverified")
+            if record["receipts"] and record["receipts"][-1]["status"] == "started":
+                record["receipts"][-1]["status"] = "unknown"
+            self.save(record)
+        return record
+
+    def status(self) -> dict:
+        with self.lock():
+            return self.read_state()
+
+    async def observe(self) -> dict:
+        with self.lock():
+            record = self.read_state()
+            if record["state"] == "active":
+                try:
+                    await self.backend(record).ready(record["holder"])
+                except (OSError, RuntimeError, TimeoutError) as exc:
+                    record.update(state="unknown", cleanup="unverified", observation=str(exc)[:1000])
+                    self.save(record)
+            return record
+
+    def backend(self, record: dict) -> StrictDocker:
+        return StrictDocker(self.id, record["image_id"], record["engine"])
+
+    async def _cleanup_failure(self, record: dict, backend: StrictDocker):
+        record.update(state="unknown", cleanup="unverified")
+        try:
+            await backend.clean()
+        except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
+            record["cleanup_error"] = str(exc)[:1000]
+        else:
+            record["cleanup"] = "verified"
+
+    async def invoke(self, name: str, args: dict, call_id: str):
+        with self.lock():
+            record = self.read_state()
+            if record["state"] != "active" or name not in TOOLS:
+                raise ValueError("operation requires an active strict transaction")
+            if len(record["receipts"]) >= 128:
+                raise ValueError("strict task call budget exhausted")
+            if any(r["call_id"] == call_id for r in record["receipts"]):
+                raise ValueError("this task call already has an execution receipt")
+            backend = self.backend(record)
+            receipt = {
+                "call_id": call_id,
+                "tool": name,
+                "status": "started",
+                "started_at": time.time(),
+                "arguments_digest": digest(args),
+                "transaction_id": self.id,
+                "image_id": record["image_id"],
+                "policy_digest": record["policy_digest"],
+            }
+            record["receipts"].append(receipt)
+            record["state"] = "executing"
+            self.save(record)
+            started = time.monotonic()
+            try:
+                await backend.ready(record["holder"])
+                result = await backend.run(name, args, record["timeout"])
+                await backend.ready(record["holder"])
+                ref = f"call-{len(record['receipts']):03d}.json"
+                write_json(self.root / ref, {"stdout": result["output"], "stderr": result["error"]})
+                receipt.update(
+                    status=result["status"],
+                    exit_code=result["exit_code"],
+                    output_ref=ref,
+                    output_truncated=result.get("output_truncated", False),
+                    output_digest=digest([result["output"], result["error"]]),
+                    oom_killed=result.get("oom_killed", False),
+                    cleanup="verified",
+                )
+                record["state"] = "active"
+            except BaseException as exc:
+                receipt["status"] = "cancelled" if isinstance(exc, asyncio.CancelledError) else "unknown"
+                await self._cleanup_failure(record, backend)
+                receipt["cleanup"] = record["cleanup"]
+                raise
+            finally:
+                receipt["duration_ms"] = round((time.monotonic() - started) * 1000)
+                self.save(record)
+        text = result["output"]
+        if result["error"]:
+            text += "\n" + result["error"]
+        if result.get("output_truncated"):
+            text += "\n[output limit reached]"
+        if result["exit_code"] != 0:
+            raise ExecutionFailure(text or f"process exit {result['exit_code']}", result)
+        return ExecutionResult(text, result)
+
+    def registry(self) -> ToolRegistry:
+        tools = ToolRegistry(artifact_dir=self.root / "tool-results")
+        if _policy_settings(tools.policy) != self.status()["tool_policy"]:
+            raise ValueError("tool policy changed; start a new strict task under the current policy")
+        tools.disclosure = "full"
+
+        def bind(tool_name: str):
+            async def run(_permission_call_id: str = "", **arguments):
+                return await self.invoke(tool_name, arguments, _permission_call_id)
+
+            return run
+
+        for name, (risk, description, fields) in TOOLS.items():
+            schema = {
+                "type": "object",
+                "properties": {f: {"type": "string"} for f in fields},
+                "required": list(fields),
+                "additionalProperties": False,
+            }
+            tools.register(
+                ToolDef(
+                    name=name,
+                    description=description,
+                    parameters=schema,
+                    fn=bind(name),
+                    group="code" if risk == "execute" else "files",
+                    risk=risk,
+                    sandboxed=True,
+                    timeout=None,
+                    cache_results=False,
+                    strict_schema=True,
+                    approval="on_risk" if risk != "read" else "never",
+                )
+            )
+        return tools
+
+    async def review(self) -> dict:
+        with self.lock():
+            record = self.read_state()
+            if record["state"] == "reviewed":
+                return _read(self.root / "review.json")
+            if record["state"] != "active":
+                raise ValueError(f"cannot review transaction in state {record['state']}")
+            record["state"] = "freezing"
+            self.save(record)
+            backend = self.backend(record)
+            try:
+                await backend.ready(record["holder"])
+                candidate = json.loads(await backend.helper(record["holder"]["id"], "snapshot"))
+                final = manifest(candidate)
+                baseline = _read(self.root / "baseline.json")
+                if digest(manifest(baseline)) != record["baseline_digest"]:
+                    raise EngineError("stored baseline failed verification")
+                report = {
+                    "id": self.id,
+                    "state": "reviewed",
+                    "baseline_digest": record["baseline_digest"],
+                    "candidate_digest": digest(final),
+                    "policy_digest": record["policy_digest"],
+                    "scope": "regular file paths, bytes and permission bits",
+                    "changes": changes(baseline, candidate),
+                    "cleanup": "verified",
+                }
+                write_json(self.root / "candidate.json", candidate)
+                await backend.clean()
+                write_json(self.root / "review.json", report)
+                record.update(state="reviewed", candidate_digest=report["candidate_digest"], cleanup="verified")
+                self.save(record)
+                return report
+            except BaseException:
+                await self._cleanup_failure(record, backend)
+                self.save(record)
+                raise
+
+    async def discard(self) -> dict:
+        with self.lock():
+            record = self.read_state()
+            if record["state"] == "discarded":
+                return record
+            needs_cleanup = record["cleanup"] != "verified"
+            record["state"] = "discarding"
+            self.save(record)
+            try:
+                if needs_cleanup:
+                    await self.backend(record).clean()
+                for filename in ("baseline.json", "candidate.json", "review.json"):
+                    (self.root / filename).unlink(missing_ok=True)
+                record.update(state="discarded", cleanup="verified")
+            except BaseException:
+                record.update(state="unknown", cleanup="unverified")
+                raise
+            finally:
+                self.save(record)
+            return record
