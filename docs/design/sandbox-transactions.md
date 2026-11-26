@@ -20,7 +20,7 @@ The host serializes commands under the task lease. At review it verifies the wor
 
 ### Host writeback in Phase 1B
 
-The opt-in Phase 1B implementation and acceptance contract are described in [human-approved writeback](sandbox-writeback.md). A separate human approval must bind the owner, transaction, policy, baseline, exact candidate digest, paths and operations. Immediately before writing, the host must recheck the source identity, candidate and current file identities and content. Per-file replacement and a durable write-ahead journal will support reconciliation of interrupted multi-file changes. Mixed or uncertain outcomes require observation before another action. Phase 1A has no apply command, host replay or writeback grant.
+The opt-in Phase 1B implementation and acceptance contract are described in [human-approved writeback](sandbox-writeback.md). A separate human approval must bind the owner, transaction, policy, baseline, exact candidate digest, paths and operations. Immediately before writing, the host must recheck the source identity, candidate and current file identities and content. Per-file replacement and a durable write-ahead journal support reconciliation of interrupted multi-file changes. Mixed or uncertain outcomes require observation before another action. Phase 1A has no apply command, host replay or writeback grant.
 
 ## Acceptance
 
