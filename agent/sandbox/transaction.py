@@ -1,4 +1,4 @@
-"""Owner-scoped strict tasks. A task can freeze or discard its copy; no source write API."""
+"""Owner-scoped strict tasks, with optional host-only approval of a frozen candidate."""
 
 from __future__ import annotations
 
@@ -81,7 +81,15 @@ class Transaction:
 
     @classmethod
     async def start(
-        cls, source: Path, paths: list[str], *, owner: str, image: str = "python:3.12-slim", timeout: int = 30
+        cls,
+        source: Path,
+        paths: list[str],
+        *,
+        owner: str,
+        image: str = "python:3.12-slim",
+        timeout: int = 30,
+        allow_writeback: bool = False,
+        new_paths: list[str] | None = None,
     ) -> Transaction:
         if not owner or not 1 <= timeout <= 120 or not 1 <= len(paths) <= MAX_FILES:
             raise ValueError("select at least one ordinary input and a timeout between 1 and 120 seconds")
@@ -90,6 +98,13 @@ class Transaction:
         info = source.stat()
         identities = {}
         files = capture_selected(source, paths, identities=identities)
+        if new_paths and not allow_writeback:
+            raise ValueError("--new requires explicit --allow-writeback")
+        capability = None
+        if allow_writeback:
+            from .writeback import admission
+
+            capability = admission(source, identities, new_paths or [])
         if not os.path.samestat(info, source.stat()):
             raise ValueError("source root changed during admission")
         engine = await engine_id()
@@ -136,6 +151,10 @@ class Transaction:
                 "receipts": [],
                 "cleanup": "pending",
             }
+            if capability is not None:
+                record.update(version=2, writeback_capability=capability)
+                record["admission"]["may_request_writeback"] = True
+                record["policy_digest"] = digest([record["policy_digest"], capability])
             txn.save(record)
             backend = txn.backend(record)
             try:
@@ -198,7 +217,13 @@ class Transaction:
     def read_state(self) -> dict:
         # Called under the kernel lease. An in-flight state without its owner is uncertain.
         record = _read(self.root / "state.json")
-        if record["state"] in INTERRUPTIBLE:
+        if record["state"] in {"discarding", "unknown"} and record.get("writeback", {}).get("releasing_unpublished"):
+            record["state"] = "writeback_not_applied"
+            self.save(record)
+        elif record["state"] in {"applying", "restoring_originals"}:
+            record["state"] = "writeback_unknown"
+            self.save(record)
+        elif record["state"] in INTERRUPTIBLE:
             record.update(state="unknown", cleanup="unverified")
             if record["receipts"] and record["receipts"][-1]["status"] == "started":
                 record["receipts"][-1]["status"] = "unknown"
@@ -366,6 +391,14 @@ class Transaction:
     async def discard(self) -> dict:
         with self.lock():
             record = self.read_state()
+            if record["state"] == "applied":
+                return record
+            if record.get("writeback") and record["state"] not in {"writeback_not_applied", "discarded"}:
+                raise ValueError("source writeback is unresolved; use reconcile before disposing of evidence")
+            if record["state"] == "writeback_not_applied":
+                from .writeback import release_unpublished
+
+                release_unpublished(self, record)
             if record["state"] == "discarded":
                 return record
             needs_cleanup = record["cleanup"] != "verified"

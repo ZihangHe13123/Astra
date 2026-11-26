@@ -18,9 +18,9 @@ A Linux Docker engine and a preinstalled trusted image are required. A transacti
 
 The host serializes commands under the task lease. At review it verifies the worker has exited, collects bounded regular-file bytes from the quiescent volume through the trusted holder, computes the manifest and candidate digest, and removes its Docker resources. Candidate data and terminal output are untrusted. The host derives execution and cleanup status independently. A lost connection, incomplete command or interrupted snapshot keeps an observable uncertain outcome. Discard removes only owned resources, clears private file copies and retains receipt metadata. The source has no mutation path in this release.
 
-### Reserved for Phase 1B
+### Host writeback in Phase 1B
 
-A later human approval must bind the owner, transaction, policy, baseline, exact candidate digest, paths and operations. Immediately before writing, the host must recheck the source identity, candidate and current file identities and content. Per-file replacement and a durable write-ahead journal will support reconciliation of interrupted multi-file changes. Mixed or uncertain outcomes require observation before another action. Phase 1A has no apply command, host replay or writeback grant.
+The opt-in Phase 1B implementation and acceptance contract are described in [human-approved writeback](sandbox-writeback.md). A separate human approval must bind the owner, transaction, policy, baseline, exact candidate digest, paths and operations. Immediately before writing, the host must recheck the source identity, candidate and current file identities and content. Per-file replacement and a durable write-ahead journal will support reconciliation of interrupted multi-file changes. Mixed or uncertain outcomes require observation before another action. Phase 1A has no apply command, host replay or writeback grant.
 
 ## Acceptance
 

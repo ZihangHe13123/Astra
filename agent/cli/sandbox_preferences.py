@@ -50,7 +50,7 @@ def execute_sandbox_command(router: SandboxRouter, args: list[str]) -> tuple[str
     action = args[0].lower() if args else "status"
     if action == "strict":
         help_text = ("Strict tasks run in a dedicated CLI workspace. From your project directory run "
-                "'astra sandbox start FILE ...', then use the returned ID with ask, call, review or discard. "
+                "'astra sandbox start FILE ...', then use the ID with ask, call, review or discard. Add --allow-writeback at start to request a later operator-approved writeback. "
                 f"This chat uses {router.description}.")
         return ("", help_text) if len(args) > 1 else (help_text, "")
     if action in {"status", "show"}:

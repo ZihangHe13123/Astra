@@ -110,9 +110,37 @@ Use a local Docker Unix socket and a trusted, preinstalled Linux Python image wi
 
 Select up to 256 individual ordinary files, at most 1 MiB per file and 8 MiB total. The input is the current file content, including selected uncommitted or untracked files. Admission rejects links, special files, hidden paths and recognized credential filenames. Review the contents of explicitly selected files before using a remote model. Directory inputs, native Windows source admission, background jobs, host sidecars, browser, MCP, delegates and Git metadata are outside this profile. Source admission currently requires POSIX no-follow directory handles.
 
-Review freezes the candidate and releases the Docker resources. The report covers regular-file paths, contents and permission bits. Text previews have a shared size budget; large and binary files have size and digest summaries. Empty directories and directory metadata are outside the file manifest. The task has no source writeback operation. Discard deletes baseline and candidate bytes and keeps host receipts, bounded command output and any task conversation for inspection. Host control lives under `ASTRA_HOME/sandbox-transactions`, or in the per-user Astra data directory if the checkout would otherwise contain it.
+Review freezes the candidate and releases the Docker resources. The report covers regular-file paths, contents and permission bits. Text previews have a shared size budget; large and binary files have size and digest summaries. Empty directories and directory metadata are outside the file manifest. A default task or a task created before writeback support has discard-only authority. Discard deletes baseline and candidate bytes and keeps host receipts, bounded command output and any task conversation for inspection. Host control lives under `ASTRA_HOME/sandbox-transactions`, or in the per-user Astra data directory if the checkout would otherwise contain it.
 
 After interruption run `astra sandbox list` from the same project, then `status ID` and `discard ID`. A lost controller or restarted workspace holder produces an uncertain outcome. Repeating a call with an existing receipt cannot replay it. A reviewed task is immutable and repeated discard is safe. The design and the measured baseline are recorded in the [transaction design](design/sandbox-transactions.md) and internal evaluation baseline (unpublished).
+
+### Approving a source writeback
+
+Enable writeback when opening a new task. List each new destination with `--new` while the path is absent. Existing inputs and declared outputs must have ordinary names under existing directories. The following example freezes three candidate changes and authorizes the two paths named in the plan. Substitute the actual transaction ID and approval digest.
+
+~~~sh
+astra sandbox start --allow-writeback --new note.txt calc.py keep.txt
+astra sandbox ask ID "Update the calculator, its note and keep.txt"
+astra sandbox review ID
+astra sandbox plan ID calc.py note.txt
+astra sandbox apply ID APPROVAL_DIGEST
+~~~
+
+The host prints the selected changes and takes an explicit response from the controlling terminal. File hashes, modes, transaction, source, policy and the selected operations are bound together. A fresh plan supersedes its predecessor. A refusal revokes the displayed plan. A binary or truncated change first returns a bounded summary. Repeat the plan with --full to inspect its exact frozen bytes in base64 and obtain an approval digest. The terminal confirmation repeats the selected hashes and modes. These commands are available to the operator outside the model's tool registry.
+
+Writeback requires macOS or Linux with verified exclusive rename support and private recovery storage on the same filesystem as every destination. The operator must own the ordinary single-link files. The controller also checks source-side ignore rules, parent identities, existing file identities, bytes and modes. A destination that appeared after admission is a conflict. Newly created files in directories with file-inheritable ACLs or Linux mandatory-access labels require manual handling. Existing files retain their group and supported access metadata. Special flags and capability-bearing Linux replacements are unsupported.
+
+A replacement moves the original to a private recovery slot and briefly leaves the source name vacant. Each move refuses an occupied destination. The batch can be partially visible to other processes. An editor that holds an old writable descriptor can still write to the retained original inode. The receipt identifies its recovery slot. Processes with independent host-account or terminal control are trusted; the terminal challenge protects the strict task boundary.
+
+After a lost connection or a stopped controller, inspect the transaction from the same project.
+
+~~~sh
+astra sandbox status ID
+astra sandbox reconcile ID
+astra sandbox restore-missing ID APPROVAL_DIGEST
+~~~
+
+Reconciliation observes each path and its recovery slots. An unresolved or mixed result from `reconcile` or `restore-missing` has CLI exit code 3. `restore-missing` takes fresh terminal confirmation and can return a verified reserved original only to a still-empty path. A newer editor file is preserved. Inspect mixed results before starting any new work. Repeat application of a completed approval returns its historical receipt. Discard never reverts an applied change. Completed and unresolved journals retain their original files in the private recovery directory printed by the CLI.
 
 ### Ordinary chat execution
 

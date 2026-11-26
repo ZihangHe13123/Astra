@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import secrets
 import sys
 import uuid
 from pathlib import Path
@@ -15,7 +16,8 @@ from agent.sandbox.transaction import TOOLS, Transaction
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="astra sandbox", description="Work on a private Docker copy, review it, then discard it."
+        prog="astra sandbox",
+        description="Work on a private Docker copy, review or discard it, and explicitly approve eligible writebacks.",
     )
     sub = p.add_subparsers(dest="action", required=True)
     sub.add_parser("list", help="find this owner's transactions for the current project after an interruption")
@@ -23,9 +25,24 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument("files", nargs="+", help="ordinary paths relative to the project")
     start.add_argument("--image", default="python:3.12-slim", help="trusted, preinstalled Linux Python image")
     start.add_argument("--timeout", type=int, default=30, help="foreground command timeout, 1–120 seconds")
-    for action in ("call", "ask", "status", "review", "discard"):
+    start.add_argument("--allow-writeback", action="store_true", help="enable a later separate host approval")
+    start.add_argument(
+        "--new",
+        dest="new_paths",
+        action="append",
+        metavar="PATH",
+        help="declare one absent output under an existing directory",
+    )
+    for action in ("call", "ask", "status", "review", "discard", "plan", "apply", "reconcile", "restore-missing"):
         child = sub.add_parser(action)
         child.add_argument("id")
+        if action == "plan":
+            child.add_argument("paths", nargs="+", help="exact selection of changed files")
+            child.add_argument(
+                "--full", action="store_true", help="include exact bytes for binary or incomplete previews"
+            )
+        if action in {"apply", "restore-missing"}:
+            child.add_argument("approval_digest")
         if action == "call":
             child.add_argument("tool", choices=tuple(TOOLS))
             child.add_argument("arguments", help="JSON object with the tool's string arguments")
@@ -89,9 +106,29 @@ async def dispatch(args, source: Path, owner: str) -> dict:
     if args.action == "list":
         return {"transactions": Transaction.list_owned(source, owner)}
     if args.action == "start":
-        txn = await Transaction.start(source, args.files, owner=owner, image=args.image, timeout=args.timeout)
-        return {"id": txn.id, "state": "active", "admitted": txn.status()["admitted"]}
+        txn = await Transaction.start(
+            source,
+            args.files,
+            owner=owner,
+            image=args.image,
+            timeout=args.timeout,
+            allow_writeback=args.allow_writeback,
+            new_paths=args.new_paths,
+        )
+        result = {"id": txn.id, "state": "active", "admitted": txn.status()["admitted"]}
+        if args.allow_writeback:
+            result.update(may_request_writeback=True, declared_new=sorted(args.new_paths or []))
+        return result
     txn = Transaction.open(source, args.id, owner=owner)
+    if args.action in {"plan", "apply", "reconcile", "restore-missing"}:
+        from agent.sandbox import writeback
+
+        if args.action == "plan":
+            return writeback.plan(txn, args.paths, full=args.full)
+        if args.action == "reconcile":
+            return writeback.reconcile(txn)
+        operation = writeback.apply if args.action == "apply" else writeback.restore_missing
+        return operation(txn, args.approval_digest, confirm_on_terminal)
     if args.action == "call":
         values = json.loads(args.arguments)
         if not isinstance(values, dict):
@@ -107,17 +144,32 @@ async def dispatch(args, source: Path, owner: str) -> dict:
     return await txn.observe()
 
 
+def confirm_on_terminal(action: str, review: dict) -> bool:
+    if not sys.stdin.isatty():
+        raise PermissionError("writeback approval requires the operator's controlling terminal")
+    phrase = f"{action.upper()} {secrets.token_hex(4)}"
+    with open("/dev/tty", "w", encoding="utf-8") as display, open("/dev/tty", encoding="utf-8") as keyboard:
+        print(json.dumps(review, ensure_ascii=True, indent=2), file=display)
+        print(f"To {action} exactly these files, type {phrase}", file=display, flush=True)
+        return keyboard.readline(100).rstrip("\r\n") == phrase
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     source = Path(os.environ.get("ASTRA_WORKSPACE") or Path.cwd())
     try:
-        if args.action in {"start", "call", "ask"}:
+        if args.action in {"start", "call", "ask", "plan", "apply", "restore-missing"}:
             from agent.cli.environment import load_project_env
 
             load_project_env(Path(__file__).resolve().parents[2])
         result = asyncio.run(dispatch(args, source, "local-cli"))
         # JSON quoting protects the terminal from control sequences in task output/filenames.
         print(json.dumps(result, ensure_ascii=True, indent=2))
+        if args.action in {"reconcile", "restore-missing"} and result.get("state") in {
+            "writeback_unknown",
+            "writeback_partial",
+        }:
+            return 3
         return int(bool(result.get("error")))
     except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
         print(json.dumps({"error": str(exc), "notes": getattr(exc, "__notes__", [])}), file=sys.stderr)
