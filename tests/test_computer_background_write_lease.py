@@ -11,7 +11,7 @@ from tests import test_computer_tools as cu
 backend, manager, registry = cu.backend, cu.manager, cu.registry
 BOUNDARY = (
     "Allow once, or allow ordinary background edits in this window for up to 2 minutes. "
-    "Ends when the window changes, someone takes over, a high-impact action is requested, or an action fails."
+    "Ends when the window changes, someone takes over, a high-impact action is requested, or a failed action may have sent input."
 )
 
 
@@ -111,9 +111,9 @@ def test_background_session_is_a_bounded_write_lease(registry, manager, backend,
         assert not click(registry, state)["error"] and len(requests) == 2
     elif scenario == "failed_act":
         failed = click(registry, "stale-but-well-formed")
-        assert failed["error"]
+        assert failed["error"] and failed["computer_receipt"]["dispatch_state"] == "not_dispatched"
         state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
-        assert not click(registry, state)["error"] and len(requests) == 2
+        assert not click(registry, state)["error"] and len(requests) == 1
     elif scenario == "other_conversation":
         with grant_space("channel:other"):
             assert not click(registry, state)["error"]
@@ -219,3 +219,224 @@ def test_requesting_higher_authority_releases_existing_background_lease(registry
     assert click(registry, state).get("code") == "approval_denied"
     assert sum(x["kind"] == "computer_write" for x in prompts) == 2
     assert sum(name == "act" for name, _ in backend.calls) == 1
+
+
+@pytest.mark.parametrize("dispatch", ["acknowledged", "partial", "unknown"])
+def test_failure_after_possible_dispatch_still_ends_write_lease(registry, manager, backend, monkeypatch, dispatch):
+    cards = []
+
+    async def answer(card):
+        cards.append(card)
+        return "session"
+
+    cu.register(registry, manager)
+    registry.set_approval_handler(answer)
+    cu.focus(registry)
+    state = snapshot(click(registry, snapshot(cu.run(registry.execute("computer_snapshot", {})))))
+    native = backend.act_result
+
+    async def unavailable(*_args, **_kwargs):
+        raise cu.ComputerSessionError("snapshot_failed")
+
+    count = 2 if dispatch == "partial" else 1
+    backend.act_result = cu.ComputerActionResult(
+        result={
+            "outcomes": [] if dispatch == "unknown" else [{"index": 0, "ok": True}],
+            "last_acknowledged_action": -1 if dispatch == "unknown" else 0,
+        }
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(backend, "snapshot", unavailable)
+        failed = cu.run(
+            registry.execute(
+                "computer_act",
+                {
+                    "snapshot_id": state,
+                    "interaction_mode": "background",
+                    "actions": [{"type": "click", "element_ref": f"{state}:1"}] * count,
+                },
+            )
+        )
+    assert failed["error"] and failed["computer_receipt"]["dispatch_state"] == dispatch
+    backend.act_result = native
+    state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    assert not click(registry, state)["error"] and len(cards) == 2
+
+
+def search_dialog():
+    return {
+        "role": "AXWindow",
+        "subrole": "AXDialog",
+        "title": "查找和替换",
+        "observation_scope": "window",
+        "observation_capabilities": ["wps_panel_ax_value_v1"],
+        "children": [
+            {"role": "AXButton", "title": "下一处", "enabled": True, "actions": ["AXPress"], "element_ref": "next"},
+        ],
+    }
+
+
+def search_notice():
+    return {
+        "role": "AXWindow",
+        "subrole": "AXDialog",
+        "observation_scope": "window",
+        "observation_capabilities": ["wps_panel_ax_value_v1"],
+        "children": [
+            {"role": "AXStaticText", "value": "已完成对文档的搜索。"},
+            {"role": "AXButton", "title": "确定", "enabled": True, "actions": ["AXPress"], "element_ref": "notice-ok"},
+        ],
+    }
+
+
+def click_ref(registry, state, reference):
+    return cu.run(
+        registry.execute(
+            "computer_act",
+            {
+                "snapshot_id": state,
+                "interaction_mode": "background",
+                "actions": [{"type": "click", "element_ref": reference}],
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize("scenario", ["exact", "other_message", "second_new_window"])
+def test_unique_search_notice_round_trip_uses_original_lease_and_deadline(
+    registry, manager, backend, monkeypatch, scenario
+):
+    clock = [1000.0]
+    monkeypatch.setattr(approval_time, "continuous_now", lambda: clock[0])
+    backend.catalog_bundle_id = "com.kingsoft.wpsoffice.mac"
+    backend.catalog_app_version = "12.1.26026"
+    backend.catalog_window_title = "查找和替换"
+    backend.snapshot_ax_tree_override = search_dialog()
+    native_apps, native_act, native_snapshot = backend.apps, backend.act, backend.snapshot
+    stage = "initial"
+    cards = []
+
+    async def answer(card):
+        cards.append(card)
+        return "session" if "session" in card["choices"] else "once"
+
+    async def apps():
+        catalog = await native_apps()
+        windows = catalog.apps[0]["windows"]
+        windows[1]["window_identity_ref"] = "unchanged-second-fixture"
+        if stage == "notice":
+            windows.append({**windows[0], "window_ref": "notice-ref", "window_identity_ref": "notice-id", "title": ""})
+            if scenario == "second_new_window":
+                windows.append(
+                    {**windows[0], "window_ref": "another-ref", "window_identity_ref": "another-id", "title": ""}
+                )
+        return cu.ComputerAppCatalog(
+            catalog.generation,
+            catalog.apps,
+            confirmed_absent_window_identity_refs=("notice-id",) if stage == "closed" else (),
+        )
+
+    async def capture(target, *args, **kwargs):
+        if stage == "notice" and target.window_ref != "notice-ref":
+            raise cu.ComputerSessionError("overlay_blocked")
+        if stage == "closed" and target.window_ref == "notice-ref":
+            raise cu.ComputerSessionError("target_gone")
+        tree = search_notice() if target.window_ref == "notice-ref" else search_dialog()
+        if target.window_ref == "notice-ref" and scenario == "other_message":
+            tree["children"][0]["value"] = "是否覆盖？"
+        backend.snapshot_ax_tree_override = tree
+        return await native_snapshot(target, *args, **kwargs)
+
+    async def perform(*args, **kwargs):
+        nonlocal stage
+        result = await native_act(*args, **kwargs)
+        if stage == "armed":
+            stage = "notice"
+        elif stage == "notice" and args[2][0].element_ref == "notice-ok":
+            stage = "closed"
+        return result
+
+    monkeypatch.setattr(backend, "apps", apps)
+    monkeypatch.setattr(backend, "snapshot", capture)
+    monkeypatch.setattr(backend, "act", perform)
+    cu.register(registry, manager)
+    registry.set_approval_handler(answer)
+    cu.focus(registry)
+    state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    state = snapshot(click_ref(registry, state, "next"))
+    assert "search-finished notice" in cards[0]["approval_boundary"]
+    stage = "armed"
+    clock[0] += 110
+    arrived = click_ref(registry, state, "next")
+    if scenario != "exact":
+        assert arrived["error"] and arrived["computer_receipt"]["dispatch_state"] == "acknowledged"
+        assert manager.target is None
+        stage = "closed"
+        state = snapshot(
+            cu.run(registry.execute("computer_get_app_state", {"app_ref": "app-1", "window_ref": "window-1"}))
+        )
+        assert not click_ref(registry, state, "next")["error"] and len(cards) == 2
+        return
+    state = snapshot(arrived)
+    assert json.loads(arrived["fresh_output"])["window_transition"]["status"] == "new_window_observed"
+    assert arrived["computer_receipt"]["dispatch_state"] == "acknowledged"
+    state = snapshot(click_ref(registry, state, "notice-ok"))
+    assert manager.target.window_ref == "window-1"
+    state = snapshot(click_ref(registry, state, "next"))
+    assert len(cards) == 1
+    clock[0] += 11
+    assert not click_ref(registry, state, "next")["error"] and len(cards) == 2
+
+
+@pytest.mark.parametrize(
+    ("variant", "ordinary"),
+    [
+        ("notice", True),
+        ("two_messages", False),
+        ("two_buttons", False),
+        ("different_text", False),
+        ("different_role", False),
+        ("different_version", False),
+        ("truncated", False),
+        ("two_actions", False),
+    ],
+)
+def test_only_exact_search_notice_button_is_ordinary(registry, manager, backend, variant, ordinary):
+    backend.catalog_bundle_id = "com.kingsoft.wpsoffice.mac"
+    backend.catalog_app_version = "12.1.26026" if variant != "different_version" else "12.1.0"
+    backend.catalog_window_title = ""
+    tree = search_notice()
+    if variant == "two_messages":
+        tree["children"].append({"role": "AXStaticText", "value": "另一项操作"})
+    if variant == "two_buttons":
+        tree["children"].append({"role": "AXButton", "title": "取消", "element_ref": "cancel"})
+    if variant == "different_text":
+        tree["children"][0]["value"] = "是否继续？"
+    if variant == "different_role":
+        tree["subrole"] = "AXStandardWindow"
+    if variant == "truncated":
+        tree["children_truncated"] = True
+    backend.snapshot_ax_tree_override = tree
+    cu.register(registry, manager)
+    cards = []
+
+    async def deny(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    cu.focus(registry)
+    state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    action = {"type": "click", "element_ref": "notice-ok"}
+    result = cu.run(
+        registry.execute(
+            "computer_act",
+            {
+                "snapshot_id": state,
+                "interaction_mode": "background",
+                "actions": [action] * (2 if variant == "two_actions" else 1),
+            },
+        )
+    )
+    assert result["code"] == "approval_denied" and len(cards) == 1
+    assert cards[0]["choices"] == (["once", "session", "deny"] if ordinary else ["once", "deny"])

@@ -125,6 +125,41 @@ def has_wps_panel_capability(context: Mapping, tree) -> bool:
     )
 
 
+def wps_find_dialog(context: Mapping, tree) -> bool:
+    return (context.get("metadata_trusted") is True and context.get("bundle_id") == BUNDLE
+            and context.get("app_version") == VERSION and isinstance(tree, Mapping)
+            and tree.get("role") == "AXWindow" and tree.get("subrole") == "AXDialog"
+            and _name(tree) in _FIND_TITLES)
+
+
+def search_finished_button(context: Mapping, tree) -> str:
+    """Only a complete, untitled WPS notice with exactly one message and one button."""
+    if (context.get("metadata_trusted") is not True or context.get("bundle_id") != BUNDLE
+            or context.get("app_version") != VERSION or context.get("window_title")
+            or not isinstance(tree, Mapping) or tree.get("role") != "AXWindow" or tree.get("subrole") != "AXDialog"
+            or tree.get("title") or tree.get("label") or tree.get("observation_scope") == "native_subtree"):
+        return ""
+    messages, buttons = [], []
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        # The helper appends the application's menu bar to full-window observations.
+        # Its controls are not children of the native dialog.
+        pending.extend(child for child in _children(node) if node is not tree or child.get("role") != "AXMenuBar")
+        if node.get("children_truncated") or node.get("truncated"):
+            return ""
+        if node.get("role") == "AXStaticText":
+            messages.append(str(node.get("value") or node.get("title") or node.get("label") or "").strip().casefold())
+        elif node.get("role") == "AXButton":
+            buttons.append(node)
+    if len(messages) != 1 or messages[0] not in _SEARCH_FINISHED or len(buttons) != 1:
+        return ""
+    button = buttons[0]
+    title = str(button.get("title") or button.get("label") or "").strip().casefold()
+    ref = button.get("element_ref")
+    return ref if title in {"确定", "好", "ok"} and isinstance(ref, str) else ""
+
+
 def addresses_single_replace(action: ComputerAction, context: Mapping, tree) -> bool:
     """A coordinate or double-click on Replace cannot evade the one-action guard."""
     if (

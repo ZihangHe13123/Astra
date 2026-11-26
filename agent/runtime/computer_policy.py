@@ -587,7 +587,7 @@ def _is_permission_grant(context: Mapping[str, Any], action: Mapping[str, Any], 
     return any(_is_permission_grant_control(hit) for hit in hits)
 
 
-def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any]) -> _ActionAssessment:
+def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any], *, single_action: bool) -> _ActionAssessment:
     action_type = str(action.get("type") or "").strip().lower()
     hint = _hint_risk(action)
     if action_type == "wait":
@@ -610,9 +610,13 @@ def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any]) -> _
         in {"<truncated>", "<invalid>", "<redacted>"}
         for element in elements
     )
+    notice_button = context.get("wps_search_finished_button")
+    dismisses_notice = (single_action and bool(notice_button) and action_type == "click"
+                        and action.get("element_ref") == notice_button and not action.get("modifiers")
+                        and action.get("x") is None and action.get("y") is None)
     target_metadata_incomplete = trusted and (
         not str(context.get("window_ref") or "").strip()
-        or not str(context.get("window_title") or "").strip()
+        or (not str(context.get("window_title") or "").strip() and not dismisses_notice)
         or str(context.get("window_role") or "").strip().casefold() != "axwindow"
     )
     modifiers = _action_modifiers(action)
@@ -736,7 +740,7 @@ def classify_computer_batch(
     if any(not isinstance(action, Mapping) for action in actions):
         raise TypeError("each computer action must be an object")
 
-    assessments = [_classify_action(context, action) for action in actions]
+    assessments = [_classify_action(context, action, single_action=len(actions) == 1) for action in actions]
     inferred_classes = {
         "keypress": "press",
         "type": "text",
@@ -877,7 +881,10 @@ def classify_computer_batch(
                 "after each batch unless you have changed focus."
                 if interaction_mode is ComputerInteractionMode.FOREGROUND_TAKEOVER
                 else "Allow once, or allow ordinary background edits in this window for up to 2 minutes. "
-                     "Ends when the window changes, someone takes over, a high-impact action is requested, or an action fails."
+                     "Ends when the window changes, someone takes over, a high-impact action is requested, "
+                     "or a failed action may have sent input."
+                     + (" The OK button in this window's search-finished notice is also covered."
+                        if context.get("wps_find_dialog") is True else "")
             ),
             question=f"Allow these ordinary actions in {application}?",
             application=application,

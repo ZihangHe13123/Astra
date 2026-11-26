@@ -623,6 +623,7 @@ class ComputerSessionManager:
         recovery_window_identity_ref: str | None = None,
         expected_focused_dialog_document_identity_ref: str | None = None,
         presentation_ref: str | None = None,
+        accept_recovery_snapshot: Callable[[ComputerSnapshot], bool] | None = None,
     ) -> ComputerVerifiedAppState:
         """Verify and commit one exact target from the latest successful catalog."""
         async with self._lock:
@@ -855,6 +856,11 @@ class ComputerSessionManager:
                 raise
 
             self._current_snapshot_artifacts = dict(authorities)
+            # A speculative read of a unique popup may prove the wrong dialog.
+            # Discard the verified artifacts without publishing a new target or input refs.
+            if accept_recovery_snapshot is not None and not accept_recovery_snapshot(snapshot):
+                self._invalidate_cooperative_state()
+                raise ComputerSessionError("recovery_window_unmatched")
             self._target = requested_target
             self._target_identity = identity
             self._target_window_identity_ref = self._window_identity_ref_from_catalog(

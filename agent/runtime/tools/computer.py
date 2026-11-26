@@ -93,7 +93,10 @@ from ..computer_save_as_intent import (
     save_as_sheet_actions,
 )
 from ..computer_saved_document import ApprovedCopy, ReplacementProof, is_document_save, paragraph_changes
-from ..computer_wps_panel import addresses_single_replace, find_fields, has_wps_panel_capability, wps_panel_action_kind
+from ..computer_wps_panel import (
+    BUNDLE as WPS_BUNDLE, VERSION as WPS_VERSION, addresses_single_replace,
+    find_fields, has_wps_panel_capability, search_finished_button, wps_find_dialog, wps_panel_action_kind,
+)
 from ..computer_text import contains_credentials
 from ..macos_computer import HelperApplicationError, HelperTransportError
 from ..macos_computer_compatibility import (
@@ -1279,6 +1282,7 @@ class LocalComputerRuntime:
         recovery_window_identity_ref: str | None = None,
         expected_focused_dialog_document_identity_ref: str | None = None,
         presentation_ref: str | None = None,
+        accept_recovery_snapshot: Callable[[ComputerSnapshot], bool] | None = None,
     ) -> ComputerVerifiedAppState:
         self._helper_started = True
         return await (await self._ensure_manager()).get_app_state(
@@ -1290,6 +1294,7 @@ class LocalComputerRuntime:
             recovery_window_identity_ref=recovery_window_identity_ref,
             expected_focused_dialog_document_identity_ref=expected_focused_dialog_document_identity_ref,
             presentation_ref=presentation_ref,
+            **({"accept_recovery_snapshot": accept_recovery_snapshot} if accept_recovery_snapshot is not None else {}),
         )
 
     async def invalidate_app_state_attempt_authority(self) -> None:
@@ -2419,6 +2424,8 @@ def register_computer_tools(
     resume_publication_owner: str | None = None
     foreground_loan: _ForegroundLoan | None = None
     write_lease: _BackgroundWriteLease | None = None
+    # Bound only after observing a full acknowledged transition from the lease owner.
+    write_lease_notice: tuple[str, ...] = ()
 
     def loan_window() -> tuple[str, ...]:
         if not trusted_target.get("metadata_trusted"):
@@ -2442,13 +2449,15 @@ def register_computer_tools(
         })
 
     def revoke_write_lease() -> None:
-        nonlocal write_lease
+        nonlocal write_lease, write_lease_notice
+        write_lease_notice = ()
         write_lease = None
         discard_unleased_write_scopes()
 
     def current_write_lease() -> _BackgroundWriteLease | None:
         if write_lease is not None and (
-            write_lease.window != write_window() or write_lease.expired()
+            (write_lease.window != write_window() and not (write_lease_notice and write_lease_notice == write_window()))
+            or write_lease.expired()
             or write_lease.grant_space != current_grant_space() or write_lease.scope not in approvals.approved_scopes
         ):
             revoke_write_lease()
@@ -2922,7 +2931,7 @@ def register_computer_tools(
         reconcile_save_as_panel()
 
     def remember_target(app_ref: str, window_ref: str) -> None:
-        nonlocal observation_authority_generation, offered_transition
+        nonlocal observation_authority_generation, offered_transition, write_lease_notice
         nonlocal trusted_wps_destination, trusted_wps_directory
         nonlocal trusted_wps_filename, trusted_wps_document_title
         nonlocal pending_wps_modal_target
@@ -3007,11 +3016,15 @@ def register_computer_tools(
                 "app_ref": app_ref,
                 "window_ref": window_ref,
             })
+        selected_write_window = write_window()
+        if write_lease is not None and selected_write_window == write_lease.window:
+            write_lease_notice = ()
         if previous != (app_ref, window_ref):
             # Catalog refresh discards opaque refs; reselecting the same stable
             # window is an observation, selecting a different identity revokes.
             clear_write_grants(preserve_foreground_session=True, preserve_write_lease=(
-                write_lease is not None and write_lease.window == write_window()
+                write_lease is not None and bool(selected_write_window)
+                and selected_write_window in {write_lease.window, write_lease_notice}
             ))
         current_write_lease()
         current_loan()  # Selecting another target ends the loan, even if we switch back.
@@ -3271,9 +3284,14 @@ def register_computer_tools(
                     # sheet or dialog.  Bind policy and approval copy to the
                     # helper-observed AXWindow that actions actually target.
                     snapshot_target["window_title"] = observed_title
+        notice_button = search_finished_button(snapshot_target, raw_tree)
+        if write_lease_notice and write_window() == write_lease_notice and not notice_button:
+            revoke_write_lease()
         trusted_snapshot.clear()
         trusted_snapshot.update({
             **snapshot_target,
+            "wps_search_finished_button": notice_button,
+            "wps_find_dialog": wps_find_dialog(snapshot_target, raw_tree),
             "session_id": manager.session_id,
             "snapshot_id": snapshot.snapshot_id,
             "elements": elements,
@@ -4041,7 +4059,7 @@ def register_computer_tools(
         async def recover_window_transition(
             deadline: float, *, action_result=None, covering: bool = False, new_window: bool = False,
         ):
-            nonlocal recovery_catalog_attempted, offered_transition
+            nonlocal recovery_catalog_attempted, offered_transition, write_lease_notice
             if not before_identity:
                 return None
             try:
@@ -4115,12 +4133,19 @@ def register_computer_tools(
                             return recovered
                         if user_action_delivered and before_tree is not None and recovered.get("status") == "new_window_observed":
                             offered_transition = (before_identity, next_identity)
-                        if new_window:
-                            return recovered
                         same_window = reason == "exact_previous_target" and next_identity == before_identity and not covering
                         related = reason in {"attached_sheet", "focused_document_dialog", "sheet_parent",
                                              "dialog_document", "observed_origin"}
-                        if not same_window and (not related or keep_ref is not None or not user_action_delivered):
+                        ordinary_recovery = not new_window and (same_window or (related and keep_ref is None and user_action_delivered))
+                        notice_candidate = False
+                        if (user_action_delivered and keep_ref is None and recovered.get("status") == "new_window_observed"
+                                and next_context.get("metadata_trusted") is True and next_context.get("bundle_id") == WPS_BUNDLE
+                                and next_context.get("app_version") == WPS_VERSION and not next_context.get("window_title")):
+                            fresh_windows = trusted_catalog.get(arguments["app_ref"], {}).get("windows", {}).values()
+                            new_ids = [win["window_identity_ref"] for win in fresh_windows
+                                       if win["window_identity_ref"] not in before_identities]
+                            notice_candidate = new_ids == [next_identity]
+                        if not (ordinary_recovery or notice_candidate):
                             return recovered
                         # Only the default target-window observation can be folded into this
                         # receipt. A future policy that requires consent gets the normal recipe.
@@ -4139,9 +4164,17 @@ def register_computer_tools(
                                     before_identity if reason == "focused_document_dialog" else None
                                 ),
                                 presentation_ref=keep_ref,
+                                accept_recovery_snapshot=None if ordinary_recovery else lambda snap: bool(
+                                    search_finished_button(next_context, snap.payload.get("ax_tree"))
+                                ),
                             )
                             if authority_generation != observation_authority_generation:
                                 return None
+                            if (notice_candidate and write_lease is not None and write_lease.window[-1] == before_identity
+                                    and write_lease is prepared.covered_write_lease and not write_lease.expired()
+                                    and wps_find_dialog(before_target, before_tree)
+                                    and search_finished_button(next_context, state.snapshot.payload.get("ax_tree"))):
+                                write_lease_notice = (*write_lease.window[:-1], next_identity)
                             remember_target(state.target.app_ref, state.target.window_ref)
                             observed = {k: v for k, v in recovered.items() if k != "next_observation"}
                             observed["observation_status"] = "observed"
@@ -5853,10 +5886,13 @@ def register_computer_tools(
                     and save_as_intent is prepared.covered_save_as_intent
             ):
                 revoke_save_as_intent()
-            if prepared is None or write_lease is prepared.write_lease_at_entry or write_lease is prepared.covered_write_lease:
+            audit = result.get("computer_receipt")
+            undispatched = isinstance(audit, Mapping) and audit.get("dispatch_state") == "not_dispatched"
+            if not undispatched and (prepared is None or write_lease is prepared.write_lease_at_entry
+                                     or write_lease is prepared.covered_write_lease):
                 revoke_write_lease()
             if call_id in authorized_acts:
-                clear_write_grants(preserve_foreground_session=continuing_save_as)
+                clear_write_grants(preserve_foreground_session=continuing_save_as, preserve_write_lease=undispatched)
             elif prepared is not None and prepared.failure is not None and prepared.loan_at_entry is foreground_loan:
                 revoke_loan()
         completed_acts.add(call_id)
