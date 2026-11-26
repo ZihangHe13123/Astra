@@ -13,6 +13,8 @@ from agent.sandbox.transaction import Transaction
 
 
 def test_undeclared_host_file_is_never_a_new_destination(tmp_path):
+    if os.name != "posix":
+        pytest.skip("strict source admission uses POSIX directory handles")
     source = tmp_path / "project"
     source.mkdir()
     (source / "chosen.txt").write_text("chosen")

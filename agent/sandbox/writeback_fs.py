@@ -248,7 +248,7 @@ def _copy_metadata(src: int, dst: int):
 
 def new_file_gid(parent_fd: int) -> int:
     _check_new_parent(parent_fd)
-    if sys.platform.startswith("linux") and any(k.startswith("security.") for k in os.listxattr(parent_fd)):
+    if sys.platform == "linux" and any(k.startswith("security.") for k in os.listxattr(parent_fd)):
         raise ValueError("new files in a mandatory-access-labelled directory require manual application")
     parent = os.fstat(parent_fd)
     return parent.st_gid if sys.platform == "darwin" or parent.st_mode & stat.S_ISGID else os.getegid()

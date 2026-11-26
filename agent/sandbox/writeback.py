@@ -6,6 +6,7 @@ import contextlib
 import os
 import re
 import secrets
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -33,6 +34,8 @@ UNRESOLVED = {"applying", "writeback_unknown", "writeback_partial", "restoring_o
 
 
 def admission(source: Path, identities: dict, outputs: list[str]) -> dict:
+    if sys.platform not in {"darwin", "linux"}:
+        raise ValueError("host writeback requires macOS or Linux exclusive rename support")
     names = [*identities, *outputs]
     if len(names) > MAX_FILES or len({p.casefold() for p in names}) != len(names):
         raise ValueError("writeback inputs and new destinations must be unique and within the file limit")
@@ -365,7 +368,12 @@ def _entry_observation(record, entry, fd):
         original = named(fd, entry["original_slot"])
         prepared = named(fd, entry["candidate_slot"])
         before, after = entry["before"], entry["after"]
-        backup_ok = before is not None and matches(fd, entry["original_slot"], before, entry["original_id"])
+        backup_ok = (
+            before is not None
+            and original is not None
+            and original.st_mtime_ns == record["writeback_capability"]["original_mtimes"][entry["path"]]
+            and matches(fd, entry["original_slot"], before, entry["original_id"])
+        )
         stage_ok = after is None or (
             prepared is not None and matches(fd, entry["candidate_slot"], after, entry["staged_id"])
         )
