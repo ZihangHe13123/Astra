@@ -55,6 +55,7 @@ struct AXNode {
     let sourceElement: AXUIElement?
     let childrenTruncated: Bool
     var saveRowPath: SaveRowPath?
+    var omittedChildren: Int?
 
     init(
         role: String,
@@ -104,6 +105,7 @@ struct SerializedAXNode {
     let sourceElement: AXUIElement?
     var childrenTruncated: Bool = false
     var saveRowPath: SaveRowPath?
+    var omittedChildren: Int?
 
     func asJSON() -> JSONValue {
         var result: [String: JSONValue] = [
@@ -134,6 +136,7 @@ struct SerializedAXNode {
         if let focused { result["focused"] = .bool(focused) }
         if !actions.isEmpty { result["actions"] = .array(actions.map(JSONValue.string)) }
         if !children.isEmpty { result["children"] = .array(children.map { $0.asJSON() }) }
+        if let omittedChildren { result["omitted_children"] = .number(Double(omittedChildren)) }
         if childrenTruncated { result["children_truncated"] = .bool(true) }
         return .object(result)
     }
@@ -423,7 +426,8 @@ enum AXSerializer {
                 children: children,
                 sourceElement: node.sourceElement,
                 childrenTruncated: node.childrenTruncated || children.count < node.children.count,
-                saveRowPath: node.saveRowPath
+                saveRowPath: node.saveRowPath,
+                omittedChildren: node.omittedChildren
             ), used)
         }
 
@@ -1476,6 +1480,7 @@ protocol AXNodeAttributeProvider: AnyObject {
     func actions() -> [BoundedAXStringResult]
     func children(remaining: Int) -> [any AXNodeAttributeProvider]
     func sourceElement() -> AXUIElement?
+    func visibleColumnChildren(remaining: Int) -> (children: [any AXNodeAttributeProvider], omitted: Int)?
     func fileURL() -> URL?
     func fileProperties(_ url: URL) -> (directory: Bool, package: Bool, local: Bool)?
     /// Whether the last `children(remaining:)` left out children that are off screen.
@@ -1483,9 +1488,28 @@ protocol AXNodeAttributeProvider: AnyObject {
 }
 
 extension AXNodeAttributeProvider {
+    func visibleColumnChildren(remaining: Int) -> (children: [any AXNodeAttributeProvider], omitted: Int)? { nil }
     func fileURL() -> URL? { nil }
     func fileProperties(_ url: URL) -> (directory: Bool, package: Bool, local: Bool)? { saveRowProperties(url) }
     var omittedOffscreenChildren: Bool { false }
+}
+
+/// The order of AXVisibleChildren / AXSelectedChildren is not an ordering proof.
+/// Use pages of AXChildren references to order their union without reading hidden rows.
+func orderedSaveColumnRows<Element: Hashable>(
+    count: Int, visible: [Element], selected: [Element], children: (Range<Int>) -> [Element]?
+) -> [Element]? {
+    guard count > 60 else { return nil }
+    var wanted = Set(visible).union(selected)
+    var result: [Element] = []
+    var index = 0
+    while !wanted.isEmpty && index < count {
+        let end = index + min(128, count - index)
+        guard let page = children(index..<end), page.count == end - index else { return nil }
+        for row in page where wanted.remove(row) != nil { result.append(row) }
+        index = end
+    }
+    return wanted.isEmpty ? result : nil
 }
 
 /// A table's children with its off-screen rows left out, in their original order. Nothing is
@@ -1686,10 +1710,14 @@ enum AXNodeReader {
         let elementBounds = state.budget?.available != false ? provider.bounds() : .zero
         state.visited += 1
         var children: [AXNode] = []
+        var omittedChildren: Int?
         var childrenTruncated = depth + 1 >= maximumDepth || state.visited >= maximumAXNodes || state.budget?.available == false
         if !childrenTruncated {
             let remaining = maximumAXNodes - state.visited
-            for child in provider.children(remaining: remaining).prefix(remaining) {
+            let column = browser.insideBrowser && role == kAXListRole ? provider.visibleColumnChildren(remaining: remaining) : nil
+            omittedChildren = column?.omitted
+            let visible = column?.children ?? provider.children(remaining: remaining)
+            for child in visible.prefix(remaining) {
                 guard state.visited < maximumAXNodes, state.budget?.available != false else { childrenTruncated = true; break }
                 children.append(read(
                     provider: child,
@@ -1700,7 +1728,7 @@ enum AXNodeReader {
                     state: &state
                 ))
             }
-            if provider.omittedOffscreenChildren { childrenTruncated = true }
+            if provider.omittedOffscreenChildren || (omittedChildren ?? 0) > 0 { childrenTruncated = true }
         }
         let label = state.take(provider.stringValue(for: kAXDescriptionAttribute)).value
         let title = state.take(provider.stringValue(for: kAXTitleAttribute)).value
@@ -1736,6 +1764,7 @@ enum AXNodeReader {
             sourceElement: contentExpired ? nil : sourceElement,
             childrenTruncated: childrenTruncated || contentExpired
         )
+        node.omittedChildren = omittedChildren
         if !contentExpired { node.saveRowPath = path }
         return node
     }
@@ -2003,6 +2032,33 @@ private final class SystemAXNodeAttributeProvider: AXNodeAttributeProvider {
             }) : complete
         return ordered.map { SystemAXNodeAttributeProvider(element: $0, inSheet: sheet,
             sheetFocusedPath: sheet ? focusedPath : nil) }
+    }
+
+    func visibleColumnChildren(remaining: Int) -> (children: [any AXNodeAttributeProvider], omitted: Int)? {
+        var count = 0
+        guard observationAXCall(element: element, fallback: AXError.cannotComplete, {
+            AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count)
+        }) == .success, count > 60 else { return nil }
+
+        func references(_ raw: CFTypeRef?) -> [AXUIElement]? {
+            guard let array = raw as? NSArray else { return nil }
+            let refs = array.compactMap { decodeAXElement($0 as CFTypeRef) }
+            return refs.count == array.count ? refs : nil
+        }
+        let (visStatus, vis) = observationAXAttribute(element, "AXVisibleChildren")
+        let (selStatus, sel) = observationAXAttribute(element, kAXSelectedChildrenAttribute)
+        guard visStatus == .success, selStatus == .success, let visible = references(vis), let selected = references(sel),
+              let ordered = orderedSaveColumnRows(count: count, visible: visible, selected: selected, children: { range in
+                  var raw: CFArray?
+                  let status = observationAXCall(element: element, fallback: AXError.cannotComplete) {
+                      AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, range.lowerBound, range.count, &raw)
+                  }
+                  return status == .success ? references(raw) : nil
+              }) else { return nil }
+        let children = ordered.prefix(remaining).map {
+            SystemAXNodeAttributeProvider(element: $0, inSheet: inSheet, sheetFocusedPath: sheetFocusedPath)
+        }
+        return (children, count - ordered.count)
     }
 
     /// Tables and outlines list every row, on screen or not (live Activity Monitor: 584 rows, 19 on
