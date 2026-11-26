@@ -20,8 +20,10 @@ from .writeback_fs import (
     Destination,
     check_ignores,
     destination,
+    file_metadata,
     identity,
     matches,
+    mount_identity,
     named,
     new_file_gid,
     prepare_file,
@@ -144,10 +146,10 @@ def _claims(txn: Transaction, record: dict, paths: list[str], nonce: str, *, inc
     return claims, view, after
 
 
-def _expected(record: dict, row: dict, dest: Destination, device: int):
+def _expected(record: dict, row: dict, dest: Destination, storage_mount: tuple[int, ...]):
     dest.verify()
     path = row["path"]
-    if os.fstat(dest.fd).st_dev != device:
+    if mount_identity(dest.fd) != storage_mount:
         raise ValueError("writeback requires private recovery storage on the destination filesystem")
     if row["before"] is None:
         if named(dest.fd, dest.name) is not None:
@@ -161,22 +163,33 @@ def _expected(record: dict, row: dict, dest: Destination, device: int):
         info = named(dest.fd, dest.name)
         if info is None or info.st_uid != os.geteuid() or getattr(info, "st_flags", 0):
             raise Conflict(f"source has a different owner or special file flags: {path}")
+        if sys.platform == "linux":
+            handle = os.open(dest.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dest.fd)
+            try:
+                if mount_identity(handle) != storage_mount:
+                    raise Conflict(f"source file is on a separate mount: {path}")
+            finally:
+                os.close(handle)
 
 
 def _preflight(txn: Transaction, record: dict, ops: list[dict]):
     source = Path(record["source"])
+    handle = os.open(txn.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        storage_mount = mount_identity(handle)
+        for row in ops:
+            with destination(source, row["path"], record["writeback_capability"]["parents"]) as dest:
+                _expected(record, row, dest, storage_mount)
+    finally:
+        os.close(handle)
     check_ignores(source, [row["path"] for row in ops], txn.root)
-    device = txn.root.stat().st_dev
-    for row in ops:
-        with destination(source, row["path"], record["writeback_capability"]["parents"]) as dest:
-            _expected(record, row, dest, device)
 
 
 def plan(txn: Transaction, paths: list[str], *, full: bool = False) -> dict:
     with txn.lock():
         record = txn.read_state()
         _capability(record)
-        if record["state"] != "reviewed" or record.get("writeback"):
+        if record["state"] != "reviewed" or record.get("writeback") is not None:
             raise ValueError("plan requires an unapplied, frozen review")
         claims, view, _ = _claims(txn, record, paths, secrets.token_hex(16), include_bytes=full)
         _preflight(txn, record, claims["operations"])
@@ -206,14 +219,16 @@ def _view(claims, token, rows):
     }
 
 
-def _verified_plan(txn: Transaction, record: dict, token: str):
+def _verified_plan(txn: Transaction, record: dict, token: str, *, include_bytes: bool = False):
     _capability(record)
     saved = record.get("writeback_plan", {})
-    if record["state"] != "reviewed" or saved.get("approval_digest") != token:
+    if record["state"] != "reviewed" or record.get("writeback") is not None or saved.get("approval_digest") != token:
         raise ValueError("approval plan is missing, superseded or already consumed")
     try:
         original = saved["claims"]
-        claims, view, after = _claims(txn, record, [r["path"] for r in original["operations"]], original["nonce"])
+        claims, view, after = _claims(
+            txn, record, [r["path"] for r in original["operations"]], original["nonce"], include_bytes=include_bytes
+        )
         if claims != original or digest(claims) != token:
             raise Conflict("approval does not match the frozen candidate and source scope")
         _preflight(txn, record, claims["operations"])
@@ -238,7 +253,14 @@ def _slots(txn: Transaction, journal: dict) -> Path:
 
 def _prepared_digest(journal: dict) -> str:
     staged = [[e["path"], e["original_id"], e.get("staged_id"), e.get("staged_gid")] for e in journal["entries"]]
-    return digest([journal["approval_digest"], journal["storage_identity"], staged])
+    bound = [journal["approval_digest"], journal["storage_identity"], staged]
+    if journal["version"] == 2:
+        bound.extend([
+            journal["authority"],
+            journal["approved_at"],
+            [[e.get("original_metadata"), e.get("staged_metadata")] for e in journal["entries"]],
+        ])
+    return digest(bound)
 
 
 def _checked_journal(record: dict) -> dict:
@@ -250,7 +272,8 @@ def _checked_journal(record: dict) -> dict:
         entries = journal["entries"]
         ops = [{k: e[k] for k in ("path", "operation", "before", "after")} for e in entries]
         bound = (
-            journal["version"] == 1
+            journal["version"] in (1, 2)
+            and journal["authority"] == "host operator confirmation"
             and type(journal["prepared"]) is bool
             and entries
             and digest(claims) == saved["approval_digest"] == journal["approval_digest"]
@@ -273,7 +296,9 @@ def _checked_journal(record: dict) -> dict:
             raise ValueError
         if journal["prepared"] and _prepared_digest(journal) != journal["prepared_digest"]:
             raise ValueError
-        if record["state"] == "applied" and digest(journal["receipt"]) != journal["receipt_digest"]:
+        if not journal["prepared"] and "prepared_digest" in journal:
+            raise ValueError
+        if ("receipt" in journal or "receipt_digest" in journal) != (record["state"] == "applied"):
             raise ValueError
         for i, e in enumerate(entries):
             relative_name(e["path"], source=True)
@@ -287,6 +312,10 @@ def _checked_journal(record: dict) -> dict:
             if journal["prepared"] and e["after"] is not None:
                 if len(e["staged_id"]) != 2 or not all(type(n) is int for n in e["staged_id"]):
                     raise ValueError
+            if journal["prepared"] and journal["version"] == 2:
+                for side, field in (("before", "original_metadata"), ("after", "staged_metadata")):
+                    if e[side] is not None and not re.fullmatch("[0-9a-f]{64}", e[field]):
+                        raise ValueError
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise Conflict("writeback journal failed its approval binding; recovery evidence retained") from exc
     return journal
@@ -310,15 +339,27 @@ def _mark(txn, record, entry, step):
     txn.save(record)
 
 
+def _original_matches(txn, record, entry, directory, name):
+    info = named(directory, name)
+    return (
+        info is not None
+        and info.st_mtime_ns == record["writeback_capability"]["original_mtimes"][entry["path"]]
+        and matches(
+            directory, name, entry["before"], entry["original_id"], metadata=entry.get("original_metadata"), private=txn.root
+        )
+    )
+
+
+def _candidate_matches(txn, entry, directory, name):
+    return matches(
+        directory, name, entry["after"], entry["staged_id"], metadata=entry.get("staged_metadata"), private=txn.root
+    )
+
+
 def _verify_reserved(txn, record, entry, fd, dest):
     slot = entry["original_slot"]
-    info = named(fd, slot)
     try:
-        unchanged = (
-            info is not None
-            and info.st_mtime_ns == record["writeback_capability"]["original_mtimes"][entry["path"]]
-            and matches(fd, slot, entry["before"], entry["original_id"])
-        )
+        unchanged = _original_matches(txn, record, entry, fd, slot)
     except (OSError, ValueError):
         unchanged = False
     if not unchanged:
@@ -333,14 +374,15 @@ def _verify_reserved(txn, record, entry, fd, dest):
 def _publish_entry(txn, record, entry, fd):
     source = Path(record["source"])
     path = entry["path"]
-    _policy(record, [path])
-    check_ignores(source, [path], txn.root)
     with destination(source, path, record["writeback_capability"]["parents"]) as dest:
-        _expected(record, entry, dest, os.fstat(fd).st_dev)
-        if entry["after"] is not None and not matches(fd, entry["candidate_slot"], entry["after"], entry["staged_id"]):
+        storage_mount = mount_identity(fd)
+        _expected(record, entry, dest, storage_mount)
+        if entry["after"] is not None and not _candidate_matches(txn, entry, fd, entry["candidate_slot"]):
             raise Conflict(f"private candidate changed before publication: {path}")
         if entry["before"] is not None:
             _mark(txn, record, entry, "reserving")
+            _policy(record, [path])
+            check_ignores(source, [path], txn.root)
             dest.verify()
             sync_move(dest.fd, dest.name, fd, entry["original_slot"])
             dest.verify()
@@ -350,33 +392,35 @@ def _publish_entry(txn, record, entry, fd):
             dest.verify()
             if entry["before"] is not None:
                 _verify_reserved(txn, record, entry, fd, dest)
-            if not matches(fd, entry["candidate_slot"], entry["after"], entry["staged_id"]):
+            try:
+                if not _candidate_matches(txn, entry, fd, entry["candidate_slot"]):
+                    raise Conflict(f"private candidate changed before publication: {path}")
+                if entry["before"] is None:
+                    _expected(record, entry, dest, storage_mount)
+                _policy(record, [path])
+                check_ignores(source, [path], txn.root)
+                dest.verify()
+            except (ValueError, OSError):
                 if entry["before"] is not None:
                     _mark(txn, record, entry, "returning_original")
                     dest.verify()
                     sync_move(fd, entry["original_slot"], dest.fd, dest.name)
-                raise Conflict(f"private candidate changed before publication: {path}")
-            dest.verify()
+                raise
             sync_move(fd, entry["candidate_slot"], dest.fd, dest.name)
         dest.verify()
         _mark(txn, record, entry, "published")
 
 
-def _entry_observation(record, entry, fd):
+def _entry_observation(txn, record, entry, fd):
     with destination(Path(record["source"]), entry["path"], record["writeback_capability"]["parents"]) as dest:
         target = named(dest.fd, dest.name)
         original = named(fd, entry["original_slot"])
         prepared = named(fd, entry["candidate_slot"])
         before, after = entry["before"], entry["after"]
-        backup_ok = (
-            before is not None
-            and original is not None
-            and original.st_mtime_ns == record["writeback_capability"]["original_mtimes"][entry["path"]]
-            and matches(fd, entry["original_slot"], before, entry["original_id"])
+        backup_ok = before is not None and original is not None and _original_matches(
+            txn, record, entry, fd, entry["original_slot"]
         )
-        stage_ok = after is None or (
-            prepared is not None and matches(fd, entry["candidate_slot"], after, entry["staged_id"])
-        )
+        stage_ok = after is None or (prepared is not None and _candidate_matches(txn, entry, fd, entry["candidate_slot"]))
         if original is not None and not backup_ok:
             outcome = "changed_recovery_copy"
         elif after is None and backup_ok and target is None:
@@ -385,7 +429,7 @@ def _entry_observation(record, entry, fd):
             after is not None
             and prepared is None
             and (before is None or backup_ok)
-            and matches(dest.fd, dest.name, after, entry["staged_id"])
+            and _candidate_matches(txn, entry, dest.fd, dest.name)
         ):
             outcome = "applied"
         elif backup_ok and after is not None and target is None and stage_ok:
@@ -395,7 +439,7 @@ def _entry_observation(record, entry, fd):
             and original is None
             and (
                 (before is None and target is None)
-                or (before is not None and matches(dest.fd, dest.name, before, entry["original_id"]))
+                or (before is not None and _original_matches(txn, record, entry, dest.fd, dest.name))
             )
         ):
             outcome = "untouched"
@@ -410,16 +454,16 @@ def _entry_observation(record, entry, fd):
 
 
 def _observe(txn: Transaction, record: dict) -> dict:
-    journal = _checked_journal(record)
     if record["state"] == "applied":
-        return journal["receipt"]
+        return checked_receipt(txn, record)
+    journal = _checked_journal(record)
     observations = {}
     if journal["prepared"]:
         try:
             with _slots_fd(txn, journal) as fd:
                 for entry in journal["entries"]:
                     try:
-                        outcome = _entry_observation(record, entry, fd)
+                        outcome = _entry_observation(txn, record, entry, fd)
                     except (OSError, ValueError):
                         outcome = "unverified"
                     observations[entry["path"]] = outcome
@@ -439,7 +483,17 @@ def _observe(txn: Transaction, record: dict) -> dict:
         state = "writeback_unknown"
     record["state"] = state
     journal["observations"] = observations
-    result = {
+    result = _report(txn, record, journal, state, observations)
+    if state == "applied":
+        journal["receipt"] = {**result, "verified_at": time.time()}
+        journal["receipt_digest"] = digest(journal["receipt"])
+        result = journal["receipt"]
+    txn.save(record)
+    return result
+
+
+def _report(txn, record, journal, state, observations):
+    return {
         "id": txn.id,
         "state": state,
         "approval_digest": journal["approval_digest"],
@@ -452,29 +506,43 @@ def _observe(txn: Transaction, record: dict) -> dict:
         "original_slots": {e["path"]: e["original_slot"] for e in journal["entries"] if e["before"] is not None},
         "recovery_directory": str(_slots(txn, journal)),
     }
-    if state == "applied":
-        journal["receipt"] = {**result, "verified_at": time.time()}
-        journal["receipt_digest"] = digest(journal["receipt"])
-        result = journal["receipt"]
-    txn.save(record)
-    return result
 
 
-def _existing_receipt(record: dict, token: str):
-    if record["state"] == "applied":
-        journal = _checked_journal(record)
-        if token != journal["approval_digest"]:
-            raise ValueError("this task was applied with a different approval")
-        return journal["receipt"]
-    return None
+def checked_receipt(txn: Transaction, record: dict) -> dict:
+    journal = _checked_journal(record)
+    try:
+        observations = {entry["path"]: "applied" for entry in journal["entries"]}
+        receipt = journal["receipt"]
+        expected = _report(txn, record, journal, "applied", observations)
+        if (
+            record["state"] != "applied"
+            or not journal["prepared"]
+            or observations != journal["observations"]
+            or type(receipt["verified_at"]) not in (float, int)
+            or receipt != {**expected, "verified_at": receipt["verified_at"]}
+            or digest(receipt) != journal["receipt_digest"]
+        ):
+            raise ValueError
+    except (KeyError, TypeError, ValueError) as exc:
+        raise Conflict("historical writeback receipt does not match the approved journal") from exc
+    return receipt
+
+
+def _existing_receipt(txn: Transaction, record: dict, token: str):
+    if record["state"] != "applied":
+        return None
+    receipt = checked_receipt(txn, record)
+    if token != receipt["approval_digest"]:
+        raise ValueError("this task was applied with a different approval")
+    return receipt
 
 
 def apply(txn: Transaction, token: str, confirm: Confirmation) -> dict:
     with txn.lock():
         record = txn.read_state()
-        if receipt := _existing_receipt(record, token):
+        if receipt := _existing_receipt(txn, record, token):
             return receipt
-        claims, view, _ = _verified_plan(txn, record, token)
+        claims, view, _ = _verified_plan(txn, record, token, include_bytes=True)
     if not confirm("apply", _view(claims, token, view)):
         with txn.lock():
             record = txn.read_state()
@@ -484,7 +552,7 @@ def apply(txn: Transaction, token: str, confirm: Confirmation) -> dict:
         raise PermissionError("operator declined; approval revoked")
     with txn.lock():
         record = txn.read_state()
-        if receipt := _existing_receipt(record, token):
+        if receipt := _existing_receipt(txn, record, token):
             return receipt
         with _source_lock(txn, record):
             claims, _, after = _verified_plan(txn, record, token)
@@ -499,7 +567,7 @@ def apply(txn: Transaction, token: str, confirm: Confirmation) -> dict:
                 for i, op in enumerate(claims["operations"])
             ]
             journal = {
-                "version": 1,
+                "version": 2,
                 "approval_digest": token,
                 "authority": "host operator confirmation",
                 "approved_at": time.time(),
@@ -513,13 +581,19 @@ def apply(txn: Transaction, token: str, confirm: Confirmation) -> dict:
                 root.mkdir(mode=0o700)
                 _sync_directory(txn.root)
                 journal["storage_identity"] = identity(root.lstat())
+                txn.save(record)
                 with _slots_fd(txn, journal) as fd:
                     probe_exclusive(fd)
+                    storage_mount = mount_identity(fd)
                     for entry in entries:
                         with destination(
                             Path(record["source"]), entry["path"], record["writeback_capability"]["parents"]
                         ) as dest:
-                            _expected(record, entry, dest, os.fstat(fd).st_dev)
+                            _expected(record, entry, dest, storage_mount)
+                            if entry["before"] is not None:
+                                entry["original_metadata"] = file_metadata(
+                                    dest.fd, dest.name, entry["original_id"], txn.root, check_ctime=True
+                                )
                             if entry["after"] is not None:
                                 entry["staged_id"] = prepare_file(
                                     fd, entry["candidate_slot"], after[entry["path"]], dest, entry["original_id"]
@@ -527,11 +601,13 @@ def apply(txn: Transaction, token: str, confirm: Confirmation) -> dict:
                                 entry["staged_gid"] = os.stat(
                                     entry["candidate_slot"], dir_fd=fd, follow_symlinks=False
                                 ).st_gid
-                                if not matches(fd, entry["candidate_slot"], entry["after"], entry["staged_id"]):
+                                entry["staged_metadata"] = file_metadata(
+                                    fd, entry["candidate_slot"], entry["staged_id"], txn.root
+                                )
+                                if not _candidate_matches(txn, entry, fd, entry["candidate_slot"]):
                                     raise ValueError("prepared file failed independent verification")
                     os.fsync(fd)
-                    journal["prepared_digest"] = _prepared_digest(journal)
-                    journal["prepared"] = True
+                    journal.update(prepared=True, prepared_digest=_prepared_digest(journal))
                     txn.save(record)
                     _preflight(txn, record, entries)
                     for entry in entries:
@@ -560,7 +636,7 @@ def reconcile(txn: Transaction) -> dict:
         if record["writeback"].get("releasing_unpublished"):
             raise ValueError("discard is in progress; repeat discard to finish releasing private files")
         if record["state"] == "applied":
-            return _checked_journal(record)["receipt"]
+            return checked_receipt(txn, record)
         with _source_lock(txn, record):
             return _observe(txn, record)
 
@@ -588,6 +664,13 @@ def release_unpublished(txn: Transaction, record: dict):
             names = set(os.listdir(directory))
             if names - candidates:
                 raise Conflict("private storage contains recovery evidence; nothing removed")
+            if journal["version"] == 2 and names and "storage_identity" not in journal:
+                raise Conflict("private storage ownership was not recorded; evidence retained")
+            if journal["prepared"]:
+                for entry in journal["entries"]:
+                    name = entry["candidate_slot"]
+                    if name in names and not _candidate_matches(txn, entry, directory, name):
+                        raise Conflict("remaining staged file changed during discard; recovery evidence retained")
             journal["releasing_unpublished"] = True
             txn.save(record)
             for name in sorted(names):
@@ -613,6 +696,7 @@ def restore_missing(txn: Transaction, token: str, confirm: Confirmation) -> dict
             if current["observations"] != observed["observations"] or current["approval_digest"] != token:
                 raise Conflict("recovery observations changed before confirmation")
             _policy(record, paths)
+            check_ignores(Path(record["source"]), paths, txn.root)
             journal = record["writeback"]
             record["state"] = "restoring_originals"
             txn.save(record)
@@ -624,9 +708,11 @@ def restore_missing(txn: Transaction, token: str, confirm: Confirmation) -> dict
                         with destination(
                             Path(record["source"]), entry["path"], record["writeback_capability"]["parents"]
                         ) as dest:
-                            if not matches(fd, entry["original_slot"], entry["before"], entry["original_id"]):
-                                raise Conflict("saved original changed")
                             _mark(txn, record, entry, "restoring_original")
+                            if not _original_matches(txn, record, entry, fd, entry["original_slot"]):
+                                raise Conflict("saved original changed")
+                            _policy(record, [entry["path"]])
+                            check_ignores(Path(record["source"]), [entry["path"]], txn.root)
                             dest.verify()
                             sync_move(fd, entry["original_slot"], dest.fd, dest.name)
                             dest.verify()

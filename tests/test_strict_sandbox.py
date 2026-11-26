@@ -240,13 +240,25 @@ def _raw_state(txn):
     return json.loads((txn.root / "state.json").read_text())
 
 
-def test_live_cancellation_leaves_source_intact(engine, project):
+def test_live_cancellation_leaves_source_intact(engine, project, monkeypatch):
     from agent.runtime.instance_lock import InstanceAlreadyRunning
+    from agent.sandbox.strict_docker import StrictDocker
 
     before = tree(project)
 
     async def check():
         txn = await Transaction.start(project, ["tracked.txt"], owner="test")
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+        real_clean = StrictDocker.clean
+
+        async def clean(self, *, worker_only=False):
+            if not worker_only:
+                cleaning.set()
+                await release.wait()
+            await real_clean(self, worker_only=worker_only)
+
+        monkeypatch.setattr(StrictDocker, "clean", clean)
         try:
             call = asyncio.create_task(
                 txn.registry().execute("execute_shell", {"command": "echo staged > tracked.txt; sleep 30"})
@@ -255,6 +267,13 @@ def test_live_cancellation_leaves_source_intact(engine, project):
             with pytest.raises(InstanceAlreadyRunning):
                 await txn.review()
             call.cancel()
+            await asyncio.wait_for(cleaning.wait(), timeout=10)
+            call.cancel()
+            await asyncio.sleep(0)
+            assert not call.done()
+            with pytest.raises(InstanceAlreadyRunning):
+                txn.status()
+            release.set()
             with pytest.raises(asyncio.CancelledError):
                 await call
             record = txn.status()
@@ -262,6 +281,7 @@ def test_live_cancellation_leaves_source_intact(engine, project):
             assert record["receipts"][-1]["status"] == "cancelled"
             assert (await txn.registry().execute("execute_shell", {"command": "pwd"}))["error"]
         finally:
+            release.set()
             await txn.discard()
         assert tree(project) == before
 
@@ -325,8 +345,13 @@ def test_scripted_agent_only_sees_transaction_tools_and_private_files(engine, pr
             self.schemas.append({t["function"]["name"] for t in kwargs.get("tools") or []})
             self.outputs = [m["content"] for m in messages if m["role"] == "tool"]
             steps = [
-                ("write_file", {"path": "answer.txt", "content": "private-42"}),
+                ("delegate_task", {}),
+                ("read_file", {"path": "tracked.txt"}),
+                ("write_file", {"path": "answer.txt", "content": "private-40"}),
+                ("edit_file", {"path": "answer.txt", "old": "40", "new": "42"}),
+                ("search_files", {"pattern": "private-42"}),
                 ("execute_python", {"code": "print(open('answer.txt').read())"}),
+                ("execute_shell", {"command": "cat answer.txt"}),
             ]
             if self.calls == len(steps):
                 yield {"type": "done", "content": "finished", "usage": None}
@@ -350,7 +375,15 @@ def test_scripted_agent_only_sees_transaction_tools_and_private_files(engine, pr
             assert result["answer"] == "finished" and any("private-42" in str(v) for v in model.outputs)
             assert model.schemas[0] == set(txn.registry().tool_names)
             assert all(s == model.schemas[0] for s in model.schemas)
-            assert [r["tool"] for r in txn.status()["receipts"]] == ["write_file", "execute_python"]
+            assert any("ToolDisabled" in str(v) for v in model.outputs)
+            assert [r["tool"] for r in txn.status()["receipts"]] == [
+                "read_file",
+                "write_file",
+                "edit_file",
+                "search_files",
+                "execute_python",
+                "execute_shell",
+            ]
             assert [c["path"] for c in (await txn.review())["changes"]] == ["answer.txt"]
         finally:
             await txn.discard()
@@ -464,6 +497,8 @@ def test_task_policy_and_worker_identity_are_checked_again(engine, project, monk
             repeated = await tools.execute("read_file", {"path": "tracked.txt"}, call_id="once")
             assert repeated["error"] and len(txn.status()["receipts"]) == 1
             monkeypatch.delenv("AGENT_TOOL_DENY")
+            assert (await tools.execute("read_file", {"path": "tracked.txt"}))["error"]
+            assert len(txn.status()["receipts"]) == 1
             with pytest.raises(ValueError, match="policy changed"):
                 txn.registry()
             # Remove only this synthetic task's holder. A subsequent observation must see the lost volume lifetime.
@@ -478,7 +513,8 @@ def test_task_policy_and_worker_identity_are_checked_again(engine, project, monk
     asyncio.run(check())
 
 
-def test_unverified_quota_fails_preparation_and_removes_owned_resources(engine, project, monkeypatch):
+@pytest.mark.parametrize(("field", "kind"), [("workspace_bytes", "filesystem"), ("pids", "process")])
+def test_unverified_quota_fails_preparation_and_removes_owned_resources(engine, project, monkeypatch, field, kind):
     from agent.sandbox.strict_docker import EngineError, StrictDocker
 
     before = tree(project)
@@ -488,13 +524,13 @@ def test_unverified_quota_fails_preparation_and_removes_owned_resources(engine, 
         raw = await original(self, holder, action, data)
         if action == "seed":
             measured = json.loads(raw)
-            measured["workspace_bytes"] = 0
+            measured[field] = 0
             return json.dumps(measured).encode()
         return raw
 
     async def check():
         monkeypatch.setattr(StrictDocker, "helper", unsupported)
-        with pytest.raises(EngineError, match="filesystem limits"):
+        with pytest.raises(EngineError, match=kind + " limits"):
             await Transaction.start(project, ["tracked.txt"], owner="fixture")
         rows = Transaction.list_owned(project, "fixture")
         assert len(rows) == 1 and rows[0]["state"] == "failed"
@@ -532,3 +568,266 @@ def test_shared_control_directory_is_refused(project, tmp_path):
             Transaction.list_owned(project, "local-cli")
     finally:
         directory.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX control directory contract")
+def test_control_storage_rejects_link_and_replaceable_parent(project, tmp_path):
+    home = tmp_path / "authority"
+    home.mkdir(mode=0o700)
+    elsewhere = tmp_path / "other-private-directory"
+    elsewhere.mkdir(mode=0o700)
+    storage = home / "sandbox-transactions"
+    storage.symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(PermissionError, match="private"):
+        Transaction.list_owned(project, "local-cli")
+    assert list(elsewhere.iterdir()) == []
+    storage.unlink()
+    storage.mkdir(mode=0o700)
+    home.chmod(0o777)
+    try:
+        with pytest.raises(PermissionError, match="untrusted parent"):
+            Transaction.list_owned(project, "local-cli")
+    finally:
+        home.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="strict host storage requires POSIX admission")
+def test_case_aliases_keep_control_storage_and_host_programs_outside_the_project(project, tmp_path, monkeypatch):
+    from agent.sandbox import transaction
+    from agent.sandbox.strict_docker import host_search_dirs
+    from agent.sandbox.strict_files import within_directory
+
+    alias = project.with_name(project.name.upper())
+    if not alias.exists() or not alias.samefile(project):
+        pytest.skip("requires a case-insensitive filesystem")
+    fallback = tmp_path / "owner-home"
+    monkeypatch.setattr(transaction, "user_home", lambda: fallback)
+    monkeypatch.setenv("ASTRA_HOME", str(alias / "state"))
+    assert transaction._storage(project) == fallback / "sandbox-transactions"
+    external = tmp_path / "installed-bin"
+    external.mkdir()
+    (project / "linked-bin").symlink_to(external, target_is_directory=True)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(alias / "linked-bin"), str(external)]))
+    assert within_directory(alias / "future" / "control", project)
+    assert host_search_dirs(project) == [str(external)]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS extended ACL contract")
+def test_control_storage_rejects_grant_independent_of_mode_bits(project, tmp_path):
+    storage = tmp_path / "authority" / "sandbox-transactions"
+    storage.mkdir(mode=0o700, parents=True)
+    subprocess.run(["/bin/chmod", "+a", "everyone allow search", str(storage)], check=True)
+    try:
+        assert storage.stat().st_mode & 0o077 == 0
+        with pytest.raises(PermissionError, match="ACL grants"):
+            Transaction.list_owned(project, "local-cli")
+    finally:
+        subprocess.run(["/bin/chmod", "-N", str(storage)], check=True)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix Docker CLI contract")
+def test_docker_executable_and_search_path_exclude_the_source(project, tmp_path, monkeypatch):
+    from agent.sandbox.strict_docker import _docker_command
+
+    source_bin = project / "bin"
+    alias_bin = tmp_path / "aliased-client"
+    installed_bin = tmp_path / "installed-client"
+    for folder in (source_bin, alias_bin, installed_bin):
+        folder.mkdir()
+    local = source_bin / "docker"
+    installed = tmp_path / "installed-docker"
+    for file in (local, installed):
+        file.touch(mode=0o700)
+    (alias_bin / "docker").symlink_to(local)
+    (installed_bin / "docker").symlink_to(installed)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(source_bin), str(alias_bin), str(installed_bin)]))
+    executable, env = _docker_command(project)
+    assert executable == str(installed.resolve())
+    assert "." not in os.get_exec_path(env) and str(source_bin) not in os.get_exec_path(env)
+    with monkeypatch.context() as changed:
+        changed.setenv("DOCKER_CONFIG", str(project / "configuration"))
+        with pytest.raises(PermissionError, match="configuration outside"):
+            _docker_command(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(source_bin), str(alias_bin)]))
+    with pytest.raises(FileNotFoundError, match="outside the source workspace"):
+        _docker_command(project)
+
+
+def test_live_tools_and_cleanup_keep_the_admitted_docker_endpoint(engine, project, tmp_path, monkeypatch):
+    before = tree(project)
+
+    async def check():
+        txn = await Transaction.start(project, ["tracked.txt"], owner="fixture")
+        try:
+            assert txn.status()["engine_endpoint"].startswith("unix:///")
+            with monkeypatch.context() as changed:
+                changed.setenv("DOCKER_CONTEXT", "astra-absent-fixture-context")
+                changed.setenv("DOCKER_HOST", "unix://" + str(tmp_path / "absent-fixture.sock"))
+                result = await txn.registry().execute("read_file", {"path": "tracked.txt"})
+                assert result["output"] == "uncommitted\n"
+                assert (await txn.discard())["cleanup"] == "verified"
+        finally:
+            await txn.discard()
+        assert not await txn.backend(txn.status()).containers()
+        assert tree(project) == before
+
+    asyncio.run(check())
+
+
+def test_legacy_active_task_verifies_original_daemon_before_recovery(engine, project, monkeypatch):
+    from agent.sandbox import strict_docker
+
+    async def check():
+        txn = await Transaction.start(project, ["tracked.txt"], owner="fixture")
+        try:
+            with txn.lock():
+                state = txn.read_state()
+                endpoint = state.pop("engine_endpoint")
+                state["holder"]["measured_limits"].pop("cpu_quota")
+                txn.save(state)
+            with monkeypatch.context() as changed:
+
+                async def other_local_daemon(source=None):
+                    return endpoint, "different-fixture-engine"
+
+                changed.setattr(strict_docker, "engine_id", other_local_daemon)
+                with pytest.raises(strict_docker.EngineError, match="different Docker engine"):
+                    await txn.backend(state).clean()
+            assert (await txn.registry().execute("read_file", {"path": "tracked.txt"}))["output"] == "uncommitted\n"
+            assert txn.status()["holder"]["measured_limits"]["cpu_quota"] > 0
+        finally:
+            assert (await txn.discard())["cleanup"] == "verified"
+        assert not await txn.backend(txn.status()).containers()
+
+    asyncio.run(check())
+
+
+def test_worker_with_unverified_profile_never_starts(engine, project, monkeypatch):
+    from agent.sandbox import strict_docker
+
+    async def check():
+        txn = await Transaction.start(project, ["tracked.txt"], owner="fixture")
+        starts = []
+        original_inspect, original_docker = strict_docker.StrictDocker.inspect, strict_docker.docker
+
+        async def incomplete_profile(self, identity):
+            info = await original_inspect(self, identity)
+            if info["Name"] == "/" + self.prefix + "-run":
+                info["HostConfig"]["PidsLimit"] = 0
+            return info
+
+        async def record_start(*args, **kwargs):
+            if "-ai" in args:
+                starts.append(args)
+            return await original_docker(*args, **kwargs)
+
+        monkeypatch.setattr(strict_docker.StrictDocker, "inspect", incomplete_profile)
+        monkeypatch.setattr(strict_docker, "docker", record_start)
+        try:
+            result = await txn.registry().execute("read_file", {"path": "tracked.txt"})
+            assert "strict execution profile" in result["error"] and starts == []
+            assert txn.status()["state"] == "unknown" and txn.status()["cleanup"] == "verified"
+        finally:
+            await txn.discard()
+        assert not await txn.backend(txn.status()).containers()
+
+    asyncio.run(check())
+
+
+def test_invalid_input_preserves_earlier_work_and_accepts_bounded_utf8(engine, project):
+    from agent.sandbox.strict_docker import INPUT_LIMIT
+
+    content = "🧭" * 200_000
+
+    async def check():
+        txn = await Transaction.start(project, ["tracked.txt"], owner="fixture")
+        try:
+            tools = txn.registry()
+            saved = await tools.execute("write_file", {"path": "notes.txt", "content": content})
+            assert not saved["error"]
+            rejected = await tools.execute("execute_python", {"code": " " * (INPUT_LIMIT + 1)})
+            assert "input exceeds" in rejected["error"]
+            state = txn.status()
+            assert state["state"] == "active" and [r["tool"] for r in state["receipts"]] == ["write_file"]
+            review = await txn.review()
+            assert [(row["path"], row["after"]["sha256"]) for row in review["changes"]] == [
+                ("notes.txt", hashlib.sha256(content.encode()).hexdigest())
+            ]
+        finally:
+            await txn.discard()
+
+    asyncio.run(check())
+
+
+def test_unavailable_admission_handles_stop_before_engine_contact(project, monkeypatch):
+    from agent.sandbox import transaction
+
+    async def unexpected_contact(*args, **kwargs):
+        raise AssertionError("unsupported host attempted to contact Docker")
+
+    before = tree(project)
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+    monkeypatch.setattr(transaction, "engine_id", unexpected_contact)
+    with pytest.raises(ValueError, match="POSIX"):
+        asyncio.run(Transaction.start(project, ["tracked.txt"], owner="fixture"))
+    assert tree(project) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="strict local model transport requires POSIX admission")
+def test_strict_model_cli_uses_an_installed_program_and_task_owned_process_paths(project, tmp_path, monkeypatch):
+    from agent.cli.strict_sandbox import _task_client
+    from agent.runtime import claude_code_provider as transport
+    from agent.runtime.llm import LLMClient, LLMConfig
+
+    source_bin, installed_bin, conversation = project / "bin", tmp_path / "installed", tmp_path / "conversation"
+    for path in (source_bin, installed_bin, conversation):
+        path.mkdir()
+    for path in (source_bin, installed_bin):
+        (path / "claude").touch(mode=0o700)
+    monkeypatch.delenv(transport.COMMAND_ENV, raising=False)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(source_bin), str(installed_bin)]))
+    config_dir = tmp_path / "model-config"
+    config_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    client = LLMClient(LLMConfig(model="sonnet", provider="claude-code"))
+    strict = _task_client(client, project, conversation)
+    assert client.provider.command is None and strict.provider.command == str(installed_bin / "claude")
+    assert os.get_exec_path() == [str(source_bin), str(installed_bin)]
+    process_calls = []
+
+    async def record_request(command, *args, **kwargs):
+        env = kwargs["env"]
+        system_file = Path(args[args.index("--system-prompt-file") + 1])
+        bridge = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["astra"]
+        assert command == str(installed_bin / "claude")
+        assert Path(kwargs["cwd"]) == Path(env["TMPDIR"]) == conversation / "model-workdir"
+        assert Path(env["CLAUDE_CONFIG_DIR"]) == config_dir
+        assert system_file.is_file() and system_file.is_relative_to(conversation)
+        assert bridge["command"] == sys.executable and bridge["args"][:2] == ["-I", "-S"]
+        assert Path(bridge["args"][2]) == Path(transport.__file__).with_name("claude_code_tool_bridge.py").resolve()
+        assert Path(bridge["args"][3]).is_relative_to(conversation)
+        assert os.get_exec_path(env) == [str(installed_bin)]
+        process_calls.append(command)
+        raise OSError("synthetic transport stopping before launch")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record_request)
+
+    async def check():
+        messages = [{"role": "user", "content": "A synthetic request."}]
+        tools = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
+        with pytest.raises(OSError, match="synthetic transport"):
+            async for _ in strict.provider.chat_stream(messages, tools):
+                pass
+        with pytest.raises(OSError, match="synthetic transport"):
+            await strict.provider.chat_limited(messages, tools, max_tokens=256)
+
+    asyncio.run(check())
+    assert process_calls == [str(installed_bin / "claude")] * 2
+    monkeypatch.setenv(transport.COMMAND_ENV, str(source_bin / "claude"))
+    with pytest.raises(PermissionError, match="outside the source"):
+        _task_client(client, project, conversation)
+    monkeypatch.delenv(transport.COMMAND_ENV)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(project / "configuration"))
+    with pytest.raises(PermissionError, match="configuration outside"):
+        _task_client(client, project, conversation)
+    assert process_calls == [str(installed_bin / "claude")] * 2

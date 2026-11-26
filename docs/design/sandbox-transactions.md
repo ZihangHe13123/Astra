@@ -2,7 +2,7 @@
 
 ## Phase 0 and Phase 1A
 
-The development baseline is d2579fbfc. Phase 0 records the existing execution boundaries, deterministic evals, the direct-Docker comparison and the SWE-bench round-independence blocker. Phase 1A ends at frozen review and discard. The owner decides whether to start Phase 1B after seeing the live Docker evidence.
+The development baseline is d2579fbfc. Phase 0 records the existing execution boundaries, deterministic evals, the direct-Docker comparison and the SWE-bench round-independence blocker. Phase 1A ends at frozen review and discard. Phase 1B provides a separately enabled host writeback capability.
 
 A human opens one explicitly scoped coding task and selects its input files. A dedicated task registry exposes foreground shell/Python and ordinary file read, write, edit and search. Every call works on the same private workspace. The existing conversation, regular Docker/host selection, Minimal Bash, background supervisor, workers, scheduled jobs, browser, MCP and Computer Use retain their own contracts. The strict task has no registrations for these surfaces. Persistent grants and worktree membership cannot enlarge its mount set.
 
@@ -16,7 +16,7 @@ A Linux Docker engine and a preinstalled trusted image are required. A transacti
 
 ### Freeze and discard
 
-The host serializes commands under the task lease. At review it verifies the worker has exited, collects bounded regular-file bytes from the quiescent volume through the trusted holder, computes the manifest and candidate digest, and removes its Docker resources. Candidate data and terminal output are untrusted. The host derives execution and cleanup status independently. A lost connection, incomplete command or interrupted snapshot keeps an observable uncertain outcome. Discard removes only owned resources, clears private file copies and retains receipt metadata. The source has no mutation path in this release.
+The host serializes commands under the task lease. At review it verifies the worker has exited, collects bounded regular-file bytes from the quiescent volume through the trusted holder, computes the manifest and candidate digest, and removes its Docker resources. Candidate data and terminal output are untrusted. The host derives execution and cleanup status independently. A lost connection, incomplete command or interrupted snapshot keeps an observable uncertain outcome. Discard on an ordinary strict task removes owned resources, clears private file copies and retains receipt metadata.
 
 ### Host writeback in Phase 1B
 

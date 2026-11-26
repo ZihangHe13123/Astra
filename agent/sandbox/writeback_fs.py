@@ -10,6 +10,7 @@ import hashlib
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,8 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from .strict_files import MAX_FILE, File, _read_at, relative_name
+from .strict_files import MAX_FILE, File, _read_at, digest, relative_name
+from .transaction import check_trusted_directory
 
 
 class Conflict(ValueError):
@@ -33,6 +35,57 @@ def named(directory: int, name: str) -> os.stat_result | None:
         return os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
         return None
+
+
+def mount_identity(fd: int) -> tuple[int, ...]:
+    device = os.fstat(fd).st_dev
+    if sys.platform == "linux":
+        # Separate bind mounts can report the same device but reject a rename between them.
+        for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+            if line.startswith("mnt_id:"):
+                return device, int(line.partition(":")[2])
+        raise Conflict("cannot verify the Linux mount of a writeback file or directory")
+    return (device,)
+
+
+def _linux_file_flags(fd: int, *, directory: bool = False):
+    import fcntl
+
+    # FS_IOC_GETFLAGS is _IOR('f', 1, long). These Linux architectures use the other
+    # read-direction bit. The kernel returns the inode flags as a native unsigned int.
+    arch = os.uname().machine.lower()
+    alternate = arch.startswith(("alpha", "mips", "ppc", "powerpc", "sparc", "parisc", "hppa"))
+    size = ctypes.sizeof(ctypes.c_long)
+    request = (0x40000000 if alternate else 0x80000000) | (size << 16) | 0x6601
+    try:
+        result = fcntl.ioctl(fd, request, bytes(size))
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTTY, errno.EOPNOTSUPP):
+            raise
+        return
+    flags = struct.unpack_from("=I", result)[0]
+    # Extent, inline-data and huge-file bits describe storage layout. Directory indexing,
+    # dirsync, topdir and casefold describe the directory itself.
+    ordinary = 0x00080000 | 0x10000000 | 0x00040000
+    if directory:
+        ordinary |= 0x00001000 | 0x00010000 | 0x00020000 | 0x40000000
+    if flags & ~ordinary:
+        raise ValueError("files with special Linux inode flags require manual application")
+
+
+def _linux_birth_time(fd: int) -> tuple[int, int]:
+    query = getattr(ctypes.CDLL(None, use_errno=True), "statx", None)
+    if query is None:
+        raise ValueError("writeback requires Linux statx to verify inode creation time")
+    data = ctypes.create_string_buffer(256)  # Linux UAPI struct statx
+    query.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+    query.restype = ctypes.c_int
+    if query(fd, b"", 0x1000, 0x0800, data):  # AT_EMPTY_PATH, STATX_BTIME
+        raise OSError(ctypes.get_errno(), "cannot verify Linux inode creation time")
+    if not struct.unpack_from("=I", data)[0] & 0x0800:
+        raise ValueError("this filesystem does not expose inode creation time for writeback recovery")
+    # In the fixed ABI stx_btime starts at 0x50, with seconds then nanoseconds.
+    return struct.unpack_from("=qI", data, 0x50)
 
 
 @dataclass
@@ -64,20 +117,28 @@ def destination(source: Path, path: str, parents: dict, *, learn: bool = False) 
 
         def verify():
             try:
-                root_id = identity(os.fstat(root))
+                for ancestor in reversed(source.parents):
+                    check_trusted_directory(ancestor, ancestor.lstat())
+                root_info = os.fstat(root)
+                root_id = identity(root_info)
                 if learn:
                     parents.setdefault("", root_id)
                 if root_id != parents.get("") or identity(source.lstat()) != root_id:
                     raise Conflict("source root identity changed")
+                check_trusted_directory(source, root_info)
                 for parent, part, child, key in chain:
-                    child_id = identity(os.fstat(child))
+                    child_info = os.fstat(child)
+                    child_id = identity(child_info)
                     if learn:
                         parents.setdefault(key, child_id)
                     entry = named(parent, part)
                     if entry is None or identity(entry) != child_id or child_id != parents.get(key):
                         raise Conflict(f"source parent identity changed for {path}")
+                    check_trusted_directory(source / key, child_info)
                     if named(child, ".git") is not None:
                         raise Conflict("nested Git workspace is outside the approved source")
+            except PermissionError as exc:
+                raise Conflict(f"untrusted source parent for {path}: {exc}") from exc
             except OSError as exc:
                 raise Conflict(f"source path changed for {path}") from exc
 
@@ -85,7 +146,42 @@ def destination(source: Path, path: str, parents: dict, *, learn: bool = False) 
         yield Destination(current, parts[-1], verify)
 
 
-def matches(directory: int, name: str, expected: dict, file_id: list[int], *, check_ctime: bool = False) -> bool:
+def file_metadata(directory: int, name: str, file_id: list[int], private: Path, *, check_ctime: bool = False) -> str:
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory), "rb") as stream:
+        fd = stream.fileno()
+        info = os.fstat(fd)
+        if (
+            identity(info) != file_id[:2]
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or (check_ctime and info.st_ctime_ns != file_id[2])
+        ):
+            raise Conflict("file identity changed while checking ownership and access metadata")
+        if sys.platform == "darwin":
+            birth = info.st_birthtime
+            # Apple's AppleDouble encoder includes the ACL, xattrs, Finder info and resource fork.
+            # Stream the encoded metadata so a large resource fork does not become a Python buffer.
+            with tempfile.TemporaryFile(dir=private) as packed:
+                _darwin_copy(fd, packed.fileno(), 1 | 4 | (1 << 22))  # ACL | XATTR | PACK
+                packed.seek(0)
+                attributes = hashlib.file_digest(packed, "sha256").hexdigest()
+        else:
+            _linux_file_flags(fd)
+            birth = _linux_birth_time(fd)
+            keys = sorted(os.listxattr(fd))
+            if "security.capability" in keys:
+                raise ValueError("capability-bearing files require manual application")
+            attributes = digest([[key, hashlib.sha256(os.getxattr(fd, key)).hexdigest()] for key in keys])
+        if info.st_ctime_ns != os.fstat(fd).st_ctime_ns:
+            raise Conflict("file metadata changed while it was being checked")
+        # Creation time distinguishes a newly allocated file if the filesystem recycles the inode.
+        return digest([birth, info.st_uid, info.st_gid, getattr(info, "st_flags", 0), attributes])
+
+
+def matches(
+    directory: int, name: str, expected: dict, file_id: list[int], *, check_ctime: bool = False,
+    metadata: str | None = None, private: Path | None = None,
+) -> bool:
     info = named(directory, name)
     if (
         info is None
@@ -96,6 +192,8 @@ def matches(directory: int, name: str, expected: dict, file_id: list[int], *, ch
     ):
         return False
     data = _read_at(directory, name, MAX_FILE)
+    if metadata is not None and (private is None or file_metadata(directory, name, file_id, private) != metadata):
+        return False
     after = named(directory, name)
     return (
         after is not None
@@ -222,18 +320,23 @@ def _check_new_parent(fd: int):
                 libc.acl_free(acl)
         elif ctypes.get_errno() != errno.ENOENT:
             raise ValueError("cannot verify destination directory ACL")
-    elif "system.posix_acl_default" in os.listxattr(fd):
-        raise ValueError("new files in a directory with a default ACL require manual application")
+    else:
+        _linux_file_flags(fd, directory=True)
+        if "system.posix_acl_default" in os.listxattr(fd):
+            raise ValueError("new files in a directory with a default ACL require manual application")
+
+
+def _darwin_copy(src: int, dst: int, flags: int):
+    copy = ctypes.CDLL(None, use_errno=True).fcopyfile
+    copy.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    copy.restype = ctypes.c_int
+    if copy(src, dst, None, flags):
+        raise OSError(ctypes.get_errno(), "cannot read or preserve file ACL and extended attributes")
 
 
 def _copy_metadata(src: int, dst: int):
     if sys.platform == "darwin":
-        copy = ctypes.CDLL(None, use_errno=True).fcopyfile
-        copy.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-        copy.restype = ctypes.c_int
-        if copy(src, dst, None, 1 | 4):  # COPYFILE_ACL | COPYFILE_XATTR
-            code = ctypes.get_errno()
-            raise OSError(code, "cannot preserve file ACL or extended attributes")
+        _darwin_copy(src, dst, 1 | 4)  # COPYFILE_ACL | COPYFILE_XATTR
     else:
         source_attrs = set(os.listxattr(src))
         if "security.capability" in source_attrs:

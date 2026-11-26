@@ -16,6 +16,10 @@ Build publishable files in private storage on the same filesystem. Persist appro
 
 A successful receipt is immutable and repeating its approval has no further effect. Reconciliation only observes the namespace, staged files and saved originals. It distinguishes completed, untouched, reserved and mixed outcomes using identities as well as content. Where an interrupted replacement reserved an original but did not publish the candidate, a fresh human confirmation may restore that exact original into a still-empty path. Discard must not destroy unresolved recovery evidence.
 
+Source directories and their ancestors must be controlled by the operator or the operating system. Writeback checks ownership, writable parent modes and supported ACLs, including sticky temporary directories. Directory handles bind an operation to the directory object that was approved. A separate process with the same account can also move the whole parent directory while a filesystem call is in progress. Ancestry is checked before and after that call. A disagreement leaves an uncertain result and retained recovery evidence. Keep the project's directory tree in place while approving a writeback.
+
+On Linux, writeback also checks mount IDs, supported inode flags and file creation time. Separate mounts of the same device may reject a cross-mount rename. Filesystems without the recovery identity evidence required for a new journal stop before source publication. A completed receipt and an older prepared journal keep their recorded recovery semantics.
+
 ## Acceptance
 
 S06 exercises exact approval, selective application and denial through the real launcher, a local Linux Docker task and a scripted operator terminal. S07 exercises concurrent editor saves, same-name unselected files, changed path identities, invalidated policy, changed candidate and superseded approvals. S08 interrupts real host processes before and after filesystem publication, reconciles without replay, verifies evidence retention and repeats a completed approval. All writeback targets used for engineering acceptance are disposable local projects.

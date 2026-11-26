@@ -43,10 +43,10 @@ def frozen(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     workspace = {}
 
-    async def engine():
-        return "fixture-engine"
+    async def engine(_source=None):
+        return "unix:///fixture-docker.sock", "fixture-engine"
 
-    async def image(_):
+    async def image(_name, _endpoint, _source=None):
         return "fixture-image"
 
     async def setup(self, files):
@@ -262,7 +262,12 @@ def test_summary_only_review_expands_complete_binary_bytes(frozen):
 
     assert not p["changes"][0]["preview_complete"]
     assert base64.b64decode(p["changes"][0]["after_bytes"]) == data
-    assert writeback.apply(txn, p["approval_digest"], lambda *_: True)["state"] == "applied"
+
+    def confirm(action, review):
+        assert action == "apply" and review == p
+        return True
+
+    assert writeback.apply(txn, p["approval_digest"], confirm)["state"] == "applied"
     assert (source / "a.txt").read_bytes() == data
 
 
@@ -475,6 +480,56 @@ def test_existing_user_extended_attribute_survives(frozen):
     assert get() == "important"
 
 
+def change_editor_attribute(path):
+    import subprocess, sys
+
+    if sys.platform == "darwin":
+        subprocess.run(["xattr", "-w", "com.example.astra-editor", "updated", str(path)], check=True)
+    else:
+        os.setxattr(path, "user.astra-editor", b"updated")
+
+
+def test_editor_metadata_save_during_reservation_keeps_the_edited_original(frozen, monkeypatch):
+    source, make = frozen
+    path = source / "a.txt"
+    txn = make({"a.txt": b"candidate"})
+    original = path.stat()
+    token = writeback.plan(txn, ["a.txt"])["approval_digest"]
+    move = writeback.sync_move
+
+    def editor_save(src, old, dst, new):
+        if new == "original-000":
+            change_editor_attribute(path)
+        move(src, old, dst, new)
+
+    monkeypatch.setattr(writeback, "sync_move", editor_save)
+    with pytest.raises(ValueError, match="changed during reservation"):
+        writeback.apply(txn, token, lambda *_: True)
+    assert os.path.samestat(original, path.stat()) and path.read_text() == "base a.txt"
+    assert writeback.reconcile(txn)["observations"] == {"a.txt": "diverged"}
+
+
+def test_recovery_checks_saved_metadata_and_current_ignore_rules(frozen):
+    source, make = frozen
+    txn = make({"a.txt": b"after"})
+    token = writeback.plan(txn, ["a.txt"])["approval_digest"]
+    crash_publish(txn, source, token, "original-000")
+    observed = writeback.reconcile(txn)
+    assert observed["observations"] == {"a.txt": "reserved"}
+    original = Path(observed["recovery_directory"]) / "original-000"
+    ignore = source / ".gitignore"
+    ignore.write_text("a.txt\n")
+    with pytest.raises(ValueError, match="ignored"):
+        writeback.restore_missing(txn, token, lambda *_: True)
+    assert original.read_text() == "base a.txt" and not (source / "a.txt").exists()
+    ignore.unlink()
+    change_editor_attribute(original)
+    assert writeback.reconcile(txn)["observations"] == {"a.txt": "changed_recovery_copy"}
+    with pytest.raises(ValueError, match="no matching reserved originals"):
+        writeback.restore_missing(txn, token, lambda *_: True)
+    assert original.exists() and not (source / "a.txt").exists()
+
+
 def test_not_applied_may_be_discarded_without_reopening_reconciliation(frozen):
     source, make = frozen
     txn = make({"a.txt": b"candidate"})
@@ -485,6 +540,69 @@ def test_not_applied_may_be_discarded_without_reopening_reconciliation(frozen):
     with pytest.raises(ValueError, match="discarded"):
         writeback.reconcile(txn)
     assert txn.status()["state"] == "discarded"
+
+
+@pytest.mark.parametrize("edit_remaining", [False, True])
+def test_second_interruption_during_discard_checks_remaining_private_files(frozen, edit_remaining):
+    import subprocess, sys
+
+    source, make = frozen
+    txn = make({"a.txt": b"new A", "b.txt": b"new B"})
+    token = writeback.plan(txn, ["a.txt", "b.txt"])["approval_digest"]
+    crash_publish(txn, source, token, "original-000", before=True)
+    observation = writeback.reconcile(txn)
+    assert observation["state"] == "writeback_not_applied"
+    script = """
+import asyncio, os, sys
+from pathlib import Path
+from agent.sandbox.transaction import Transaction
+txn = Transaction.open(Path(sys.argv[1]), sys.argv[2], owner="local-cli")
+unlink = os.unlink
+def stop_after_first_release(path, *args, **kwargs):
+    unlink(path, *args, **kwargs)
+    if path == "candidate-000":
+        os._exit(79)
+os.unlink = stop_after_first_release
+asyncio.run(txn.discard())
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(source), txn.id],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode == 79, (proc.stdout, proc.stderr)
+    storage = Path(observation["recovery_directory"])
+    remaining = storage / "candidate-001"
+    assert not (storage / "candidate-000").exists() and remaining.read_bytes() == b"new B"
+    if edit_remaining:
+        remaining.write_text("operator's retained evidence")
+        with pytest.raises(ValueError, match="remaining staged file changed"):
+            asyncio.run(txn.discard())
+        assert remaining.read_text() == "operator's retained evidence"
+    else:
+        assert asyncio.run(txn.discard())["state"] == "discarded" and not storage.exists()
+    assert (source / "a.txt").read_text() == "base a.txt" and (source / "b.txt").read_text() == "base b.txt"
+
+
+def test_existing_version_one_prepared_journal_can_restore_its_original(frozen):
+    from agent.sandbox.strict_files import digest
+
+    source, make = frozen
+    txn = make({"a.txt": b"after"})
+    token = writeback.plan(txn, ["a.txt"])["approval_digest"]
+    crash_publish(txn, source, token, "original-000")
+    record = txn.status()
+    journal = record["writeback"]
+    journal["version"] = 1
+    staged = []
+    for entry in journal["entries"]:
+        entry.pop("original_metadata", None)
+        entry.pop("staged_metadata", None)
+        staged.append([entry["path"], entry["original_id"], entry.get("staged_id"), entry.get("staged_gid")])
+    journal["prepared_digest"] = digest([token, journal["storage_identity"], staged])
+    txn.save(record)
+    assert writeback.reconcile(txn)["observations"] == {"a.txt": "reserved"}
+    assert writeback.restore_missing(txn, token, lambda *_: True)["state"] == "writeback_not_applied"
+    assert (source / "a.txt").read_text() == "base a.txt"
 
 
 def test_unavailable_exclusive_publish_fails_before_source_mutation(frozen, monkeypatch):
@@ -544,6 +662,62 @@ def test_parent_only_access_control_does_not_prevent_new_file(frozen):
         subprocess.run(["chmod", "-N", str(evidence)], check=True)
 
 
+@pytest.mark.parametrize("scope", ["above project", "target parent"])
+def test_other_accounts_cannot_control_a_writeback_parent(frozen, scope):
+    import stat
+
+    source, make = frozen
+    txn = make({"a.txt": b"first", "sub/b.txt": b"second"}, inputs=["a.txt", "sub/b.txt"])
+    token = writeback.plan(txn, ["a.txt", "sub/b.txt"])["approval_digest"]
+    parent = source.parent if scope == "above project" else source / "sub"
+    original_mode = stat.S_IMODE(parent.stat().st_mode)
+
+    def share_parent(*_):
+        parent.chmod(0o777)
+        return True
+
+    try:
+        with pytest.raises((ValueError, PermissionError), match="untrusted"):
+            writeback.apply(txn, token, share_parent)
+    finally:
+        parent.chmod(original_mode)
+    assert (source / "a.txt").read_text() == "base a.txt" and (source / "sub/b.txt").read_text() == "base sub/b.txt"
+    assert txn.status().get("writeback") is None
+
+
+def test_trusted_owned_child_of_sticky_shared_directory_can_be_applied(frozen):
+    source, make = frozen
+    shared = source / "shared"
+    shared.mkdir()
+    shared.chmod(0o1777)
+    txn = make({"shared/mine/a.txt": b"approved"}, inputs=["shared/mine/a.txt"])
+    token = writeback.plan(txn, ["shared/mine/a.txt"])["approval_digest"]
+    assert writeback.apply(txn, token, lambda *_: True)["state"] == "applied"
+    assert (shared / "mine/a.txt").read_bytes() == b"approved"
+
+
+def test_darwin_writeable_parent_acl_invalidates_approval(frozen):
+    import subprocess, sys
+
+    if sys.platform != "darwin":
+        pytest.skip("macOS ACL fixture")
+    source, make = frozen
+    txn = make({"sub/a.txt": b"approved"}, inputs=["sub/a.txt"])
+    token = writeback.plan(txn, ["sub/a.txt"])["approval_digest"]
+    directory = source / "sub"
+
+    def share_directory(*_):
+        subprocess.run(["chmod", "+a", "everyone allow delete_child", str(directory)], check=True)
+        return True
+
+    try:
+        with pytest.raises(ValueError, match="untrusted source parent"):
+            writeback.apply(txn, token, share_directory)
+    finally:
+        subprocess.run(["chmod", "-N", str(directory)], check=True)
+    assert (directory / "a.txt").read_text() == "base sub/a.txt"
+
+
 def test_inheritable_directory_acl_is_not_silently_dropped(frozen):
     import subprocess, sys
 
@@ -578,6 +752,55 @@ def test_cross_filesystem_storage_refuses_writeback(frozen, monkeypatch):
         with pytest.raises(ValueError, match="destination filesystem"):
             writeback.plan(txn, ["a.txt"])
         assert (source / "a.txt").read_text() == "base a.txt"
+
+
+def test_same_device_different_mount_is_rejected_before_the_first_write(frozen, monkeypatch):
+    source, make = frozen
+    txn = make({"a.txt": b"first", "sub/b.txt": b"second"}, inputs=["a.txt", "sub/b.txt"])
+    token = writeback.plan(txn, ["a.txt", "sub/b.txt"])["approval_digest"]
+    sub = (source / "sub").stat()
+
+    def remount_during_confirmation(*_):
+        # Keep the underlying inode and device while modelling a second Linux mount of the directory.
+        def mount_of(fd):
+            info = os.fstat(fd)
+            return info.st_dev, 2 if os.path.samestat(info, sub) else 1
+
+        monkeypatch.setattr(writeback, "mount_identity", mount_of)
+        return True
+
+    with pytest.raises(ValueError, match="destination filesystem"):
+        writeback.apply(txn, token, remount_during_confirmation)
+    assert (source / "a.txt").read_text() == "base a.txt"
+    assert (source / "sub/b.txt").read_text() == "base sub/b.txt"
+    assert txn.status().get("writeback") is None
+
+
+def test_linux_nodump_file_is_not_replaced_with_an_unflagged_candidate(frozen):
+    import sys
+
+    if sys.platform != "linux" or os.uname().machine not in ("x86_64", "aarch64"):
+        pytest.skip("requires a Linux filesystem with user-settable inode flags")
+    import errno, fcntl, struct
+
+    source, make = frozen
+    flagged = source / "b.txt"
+    flagged.write_text("baseline with nodump")
+    with flagged.open("rb") as stream:
+        flags = fcntl.ioctl(stream, 0x80086601, bytes(8))
+        nodump = struct.unpack_from("=I", flags)[0] | 0x40
+        try:
+            fcntl.ioctl(stream, 0x40086602, struct.pack("=II", nodump, 0))
+        except OSError as exc:
+            if exc.errno in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EPERM):
+                pytest.skip("inode flag is unavailable on this fixture")
+            raise
+    txn = make({"a.txt": b"first", "b.txt": b"second"})
+    token = writeback.plan(txn, ["a.txt", "b.txt"])["approval_digest"]
+    with pytest.raises(ValueError, match="special Linux inode flags"):
+        writeback.apply(txn, token, lambda *_: True)
+    assert writeback.reconcile(txn)["state"] == "writeback_not_applied"
+    assert (source / "a.txt").read_text() == "base a.txt" and flagged.read_text() == "baseline with nodump"
 
 
 def test_open_editor_descriptor_retains_its_inode_after_publication(frozen):
@@ -818,7 +1041,10 @@ def test_live_docker_interrupted_reservation_and_operator_restore(tmp_path, monk
     assert asyncio.run(txn.discard())["state"] == "discarded"
 
 
-def test_historical_receipt_corruption_does_not_trigger_reexecution(frozen):
+@pytest.mark.parametrize("recomputed_checksum", [False, True])
+def test_historical_receipt_corruption_does_not_trigger_reexecution(frozen, recomputed_checksum):
+    from agent.sandbox.strict_files import digest
+
     source, make = frozen
     txn = make({"a.txt": b"approved"})
     token = writeback.plan(txn, ["a.txt"])["approval_digest"]
@@ -826,7 +1052,25 @@ def test_historical_receipt_corruption_does_not_trigger_reexecution(frozen):
     (source / "a.txt").write_text("user save")
     record = txn.status()
     record["writeback"]["receipt"]["observations"] = {"b.txt": "applied"}
+    if recomputed_checksum:
+        record["writeback"]["receipt_digest"] = digest(record["writeback"]["receipt"])
     txn.save(record)
     with pytest.raises(ValueError, match="journal"):
         writeback.apply(txn, token, lambda *_: True)
     assert (source / "a.txt").read_text() == "user save"
+
+
+def test_completed_journal_cannot_reopen_an_approval_if_state_is_inconsistent(frozen):
+    source, make = frozen
+    txn = make({"output.txt": b"approved"}, new=["output.txt"])
+    token = writeback.plan(txn, ["output.txt"])["approval_digest"]
+    receipt = writeback.apply(txn, token, lambda *_: True)
+    (source / "output.txt").unlink()
+    record = txn.status()
+    record["state"] = "reviewed"
+    txn.save(record)
+    with pytest.raises(ValueError):
+        writeback.apply(txn, token, lambda *_: pytest.fail("an existing journal cannot ask for approval again"))
+    with pytest.raises(ValueError, match="journal"):
+        writeback.reconcile(txn)
+    assert txn.status()["writeback"]["receipt"] == receipt and not (source / "output.txt").exists()

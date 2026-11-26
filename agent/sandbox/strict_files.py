@@ -30,6 +30,27 @@ class File(TypedDict):
 Snapshot = dict[str, File]
 
 
+def within_directory(path: Path, directory: Path) -> bool:
+    """Recognize both a project-controlled name and a target reached through filesystem aliases."""
+    absolute = Path(os.path.abspath(path))
+    resolved = absolute.resolve()
+    if absolute.is_relative_to(directory) or resolved.is_relative_to(directory):
+        return True
+    try:
+        root = directory.stat()
+    except FileNotFoundError:
+        return False
+    # realpath does not canonicalize spelling on case-insensitive APFS. Checking the
+    # original ancestors also covers a link situated in the project that points out of it.
+    for ancestor in dict.fromkeys((absolute, *absolute.parents, resolved, *resolved.parents)):
+        try:
+            if os.path.samestat(root, ancestor.stat()):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+    return False
+
+
 def relative_name(value: str, *, source: bool = False) -> str:
     parts = value.split("/")
     if (
@@ -71,11 +92,19 @@ def relative_name(value: str, *, source: bool = False) -> str:
 
 
 def _read_at(directory: int, name: str, remaining: int) -> File:
+    selected = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    if not stat.S_ISREG(selected.st_mode) or selected.st_nlink != 1 or stat.S_IMODE(selected.st_mode) & ~0o777:
+        raise ValueError("only ordinary, unlinked files with standard permissions are supported")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     with os.fdopen(os.open(name, flags, dir_fd=directory), "rb") as stream:
         initial = os.fstat(stream.fileno())
-        if not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1 or stat.S_IMODE(initial.st_mode) & ~0o777:
-            raise ValueError("only ordinary, unlinked files with standard permissions are supported")
+        if (
+            not os.path.samestat(selected, initial)
+            or selected.st_ctime_ns != initial.st_ctime_ns
+            or selected.st_mode != initial.st_mode
+            or initial.st_nlink != 1
+        ):
+            raise ValueError("file changed before capture")
         limit = min(MAX_FILE, remaining)
         if initial.st_size > limit:
             raise ValueError("snapshot byte limit exceeded")
@@ -86,14 +115,22 @@ def _read_at(directory: int, name: str, remaining: int) -> File:
             len(data) != initial.st_size
             or initial.st_mtime_ns != end.st_mtime_ns
             or initial.st_ctime_ns != end.st_ctime_ns
+            or initial.st_mode != end.st_mode
+            or end.st_nlink != 1
             or not os.path.samestat(end, named)
+            or end.st_ctime_ns != named.st_ctime_ns
         ):
             raise ValueError("file changed during capture")
         return {"data": base64.b64encode(data).decode("ascii"), "mode": stat.S_IMODE(initial.st_mode)}
 
 
 def capture_selected(root: Path, names: list[str], *, identities: dict | None = None) -> Snapshot:
-    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+    if not (
+        hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+        and {os.open, os.stat} <= os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+    ):
         raise ValueError("strict snapshot admission requires POSIX no-follow directory handles")
     if len(names) > MAX_FILES:
         raise ValueError("too many input files")
@@ -278,11 +315,43 @@ def _file_tool(root: Path, action: str, args: dict) -> str:
     return f"wrote {len(data)} bytes"
 
 
+def _process_limits() -> dict[str, int]:
+    # Read the kernel's cgroup controls in the trusted idle container. A daemon can accept
+    # resource flags with warnings when a host has disabled a required controller.
+    root = Path("/sys/fs/cgroup")
+
+    def number(path: Path) -> int:
+        return int(path.read_text(encoding="ascii").strip())
+
+    try:
+        if (root / "cgroup.controllers").is_file():
+            quota, period = map(int, (root / "cpu.max").read_text(encoding="ascii").split())
+            memory = number(root / "memory.max")
+            swap = number(root / "memory.swap.max")
+            pids = number(root / "pids.max")
+        else:
+            groups = {}
+            for line in Path("/proc/self/cgroup").read_text(encoding="ascii").splitlines():
+                _, controllers, path = line.split(":", 2)
+                for controller in controllers.split(","):
+                    groups[controller] = root / controller / path.lstrip("/")
+            quota = number(groups["cpu"] / "cpu.cfs_quota_us")
+            period = number(groups["cpu"] / "cpu.cfs_period_us")
+            memory = number(groups["memory"] / "memory.limit_in_bytes")
+            swap = number(groups["memory"] / "memory.memsw.limit_in_bytes") - memory
+            pids = number(groups["pids"] / "pids.max")
+    except (OSError, ValueError, KeyError) as exc:
+        raise ValueError("strict process limits could not be verified on this engine") from exc
+    return {"memory_bytes": memory, "swap_bytes": swap, "pids": pids, "cpu_quota": quota, "cpu_period": period}
+
+
 def main() -> None:
     action = sys.argv[1]
     root = Path("/workspace")
     if action == "snapshot":
         print(json.dumps(capture_tree(root), ensure_ascii=True))
+    elif action == "limits":
+        print(json.dumps(_process_limits()))
     elif action == "seed":
         files = json.load(sys.stdin)
         manifest(files)
@@ -297,6 +366,7 @@ def main() -> None:
         print(
             json.dumps(
                 {
+                    **_process_limits(),
                     "workspace_bytes": work.f_frsize * work.f_blocks,
                     "workspace_inodes": work.f_files,
                     "scratch_bytes": scratch.f_frsize * scratch.f_blocks,

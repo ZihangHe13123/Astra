@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import errno
 import json
 import os
 import re
 import stat
+import sys
 import time
 import uuid
+from functools import cache
 from pathlib import Path
 
 from agent.launcher.common import write_json
@@ -17,8 +21,8 @@ from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
 from agent.runtime.tool_execution import ExecutionFailure, ExecutionResult
 from agent.runtime.tools.policy import ToolPolicy
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
-from agent.sandbox.strict_docker import POLICY, EngineError, StrictDocker, engine_id, local_image
-from agent.sandbox.strict_files import MAX_FILES, capture_selected, changes, digest, manifest
+from agent.sandbox.strict_docker import POLICY, EngineError, StrictDocker, call_input, engine_id, local_image
+from agent.sandbox.strict_files import MAX_FILES, capture_selected, changes, digest, manifest, within_directory
 
 TOOLS = {
     "read_file": ("read", "Read UTF-8 text from the task copy.", ("path",)),
@@ -34,16 +38,64 @@ INTERRUPTIBLE = {"preparing", "executing", "freezing", "discarding"}
 def _storage(source: Path) -> Path:
     configured = os.environ.get("ASTRA_HOME")
     base = Path(configured).expanduser() if configured else user_home()
-    root = (base / "sandbox-transactions").resolve()
-    if root.is_relative_to(source):
-        root = (user_home() / "sandbox-transactions").resolve()
-    if root.is_relative_to(source) or source.is_relative_to(root):
+    # Keep the control directory itself as a named entry for no-follow validation.
+    root = base.resolve() / "sandbox-transactions"
+    if within_directory(base, source) or (not root.is_symlink() and within_directory(root, source)):
+        root = user_home().resolve() / "sandbox-transactions"
+    if within_directory(root, source) or within_directory(source, root):
         raise ValueError("strict control storage and source workspace must be separate directories")
+    _check_control_path(root)
     return root
 
 
 def _read(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+@cache
+def _darwin_acl():
+    libc = ctypes.CDLL(None, use_errno=True)
+    ptr = ctypes.c_void_p
+    libc.acl_get_file.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    libc.acl_get_file.restype = ptr
+    libc.acl_get_entry.argtypes = [ptr, ctypes.c_int, ctypes.POINTER(ptr)]
+    libc.acl_get_tag_type.argtypes = [ptr, ctypes.POINTER(ctypes.c_int)]
+    libc.acl_get_permset.argtypes = [ptr, ctypes.POINTER(ptr)]
+    libc.acl_get_perm_np.argtypes = [ptr, ctypes.c_int]
+    libc.acl_free.argtypes = [ptr]
+    return libc
+
+
+def _check_acl(path: Path, *, private: bool) -> None:
+    # Linux access ACLs are bounded by the group-class mode bits. Darwin's
+    # extended ACLs can grant access independently of the mode, including 0700.
+    if sys.platform != "darwin":
+        return
+    libc = _darwin_acl()
+    acl = libc.acl_get_file(os.fsencode(path), 0x100)  # ACL_TYPE_EXTENDED
+    if not acl:
+        if ctypes.get_errno() == errno.ENOENT:
+            return
+        raise PermissionError("cannot verify strict control directory ACL")
+    try:
+        entry, perms, tag = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_int()
+        which = 0  # ACL_FIRST_ENTRY
+        while libc.acl_get_entry(acl, which, ctypes.byref(entry)) == 0:
+            which = -1  # ACL_NEXT_ENTRY
+            if libc.acl_get_tag_type(entry, ctypes.byref(tag)) != 0:
+                raise PermissionError("cannot verify strict control directory ACL entry")
+            if tag.value != 1:  # ACL_EXTENDED_ALLOW
+                continue
+            if libc.acl_get_permset(entry, ctypes.byref(perms)) != 0:
+                raise PermissionError("cannot verify strict control directory ACL permissions")
+            # add file/subdirectory, delete/delete-child, write attributes/xattrs/security, take ownership.
+            mutable = (2, 4, 5, 6, 8, 10, 12, 13)
+            if private or any(libc.acl_get_perm_np(perms, 1 << bit) != 0 for bit in mutable):
+                raise PermissionError("strict control directory has unsupported ACL grants")
+        if ctypes.get_errno() != errno.EINVAL:
+            raise PermissionError("cannot enumerate strict control directory ACL")
+    finally:
+        libc.acl_free(acl)
 
 
 def _private_directory(path: Path) -> None:
@@ -52,6 +104,40 @@ def _private_directory(path: Path) -> None:
     info = path.stat(follow_symlinks=False)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise PermissionError("strict control directory must be owned by the current user and private")
+    _check_acl(path, private=True)
+
+
+def check_trusted_directory(path: Path, info: os.stat_result) -> None:
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid not in {0, os.geteuid()}
+        or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX)
+    ):
+        raise PermissionError("strict filesystem path has an untrusted parent directory")
+    _check_acl(path, private=False)
+
+
+def _check_control_path(root: Path, *, create: bool = False) -> None:
+    if os.name != "posix":
+        raise ValueError("strict control storage currently requires POSIX ownership checks")
+    # A private leaf can still be renamed by someone who controls its parent.
+    # Starting at the filesystem root, require trusted ownership before using
+    # each next name. A sticky shared directory protects its trusted-owned child.
+    for path in (*reversed(root.parents), root):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if not create:
+                return
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            info = path.lstat()
+        if path == root:
+            _private_directory(path)
+        else:
+            check_trusted_directory(path, info)
 
 
 def _sync_directory(path: Path) -> None:
@@ -107,13 +193,13 @@ class Transaction:
             capability = admission(source, identities, new_paths or [])
         if not os.path.samestat(info, source.stat()):
             raise ValueError("source root changed during admission")
-        engine = await engine_id()
-        image_id = await local_image(image)
+        endpoint, engine = await engine_id(source)
+        image_id = await local_image(image, endpoint, source)
         identity = uuid.uuid4().hex
         txn = cls(storage / identity, identity)
-        storage.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _private_directory(storage)
+        _check_control_path(storage, create=True)
         txn.root.mkdir(mode=0o700)
+        _private_directory(txn.root)
         _sync_directory(storage)
         with txn.lock():
             base = manifest(files)
@@ -131,6 +217,7 @@ class Transaction:
                 "state": "preparing",
                 "image_id": image_id,
                 "engine": engine,
+                "engine_endpoint": endpoint,
                 "timeout": timeout,
                 "admission": {
                     "authority": "explicit user file selection",
@@ -240,18 +327,28 @@ class Transaction:
             if record["state"] == "active":
                 try:
                     await self.backend(record).ready(record["holder"])
-                except (OSError, RuntimeError, TimeoutError) as exc:
+                except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
                     record.update(state="unknown", cleanup="unverified", observation=str(exc)[:1000])
                     self.save(record)
             return record
 
     def backend(self, record: dict) -> StrictDocker:
-        return StrictDocker(self.id, record["image_id"], record["engine"])
+        return StrictDocker(
+            self.id, record["image_id"], record["engine"], record.get("engine_endpoint"), Path(record["source"])
+        )
 
     async def _cleanup_failure(self, record: dict, backend: StrictDocker):
         record.update(state="unknown", cleanup="unverified")
+        # Retain the lease through cleanup even if the outer model or CLI cancels again.
+        cleanup = asyncio.create_task(backend.clean())
         try:
-            await backend.clean()
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    if cleanup.cancelled():
+                        raise
+            cleanup.result()
         except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
             record["cleanup_error"] = str(exc)[:1000]
         else:
@@ -262,10 +359,13 @@ class Transaction:
             record = self.read_state()
             if record["state"] != "active" or name not in TOOLS:
                 raise ValueError("operation requires an active strict transaction")
+            if _policy_settings(ToolPolicy.from_env()) != record["tool_policy"]:
+                raise ValueError("tool policy changed; start a new strict task under the current policy")
             if len(record["receipts"]) >= 128:
                 raise ValueError("strict task call budget exhausted")
             if any(r["call_id"] == call_id for r in record["receipts"]):
                 raise ValueError("this task call already has an execution receipt")
+            data = call_input(name, args)
             backend = self.backend(record)
             receipt = {
                 "call_id": call_id,
@@ -283,7 +383,7 @@ class Transaction:
             started = time.monotonic()
             try:
                 await backend.ready(record["holder"])
-                result = await backend.run(name, args, record["timeout"])
+                result = await backend.run(name, data, record["timeout"])
                 await backend.ready(record["holder"])
                 ref = f"call-{len(record['receipts']):03d}.json"
                 write_json(self.root / ref, {"stdout": result["output"], "stderr": result["error"]})
@@ -392,6 +492,9 @@ class Transaction:
         with self.lock():
             record = self.read_state()
             if record["state"] == "applied":
+                from .writeback import checked_receipt
+
+                checked_receipt(self, record)
                 return record
             if record.get("writeback") and record["state"] not in {"writeback_not_applied", "discarded"}:
                 raise ValueError("source writeback is unresolved; use reconcile before disposing of evidence")

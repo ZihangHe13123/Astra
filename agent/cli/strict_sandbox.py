@@ -63,15 +63,54 @@ def configured_client(selected: str | None):
     return client_for(entry)
 
 
+def _task_client(client, source: Path, conversation: Path):
+    from agent.runtime.claude_code_provider import COMMAND_ENV, ClaudeCodeProvider, claude_command
+    from agent.runtime.llm import LLMClient
+    from agent.sandbox.strict_docker import host_search_dirs
+    from agent.sandbox.strict_files import within_directory
+
+    provider = getattr(client, "provider", None)
+    if not isinstance(provider, ClaudeCodeProvider):
+        return client
+    source = source.resolve()
+    if within_directory(conversation, source):
+        raise PermissionError("strict model workspace must be outside the source")
+    search_path = os.pathsep.join(host_search_dirs(source))
+    command = provider.command or claude_command(search_path=search_path)
+    if not command:
+        raise ValueError("strict task requires the installed Claude Code CLI for this model")
+    executable = Path(command).resolve()
+    if within_directory(Path(command), source):
+        raise PermissionError(f"strict tasks require {COMMAND_ENV} to name a Claude Code CLI outside the source")
+    configured = os.getenv("CLAUDE_CONFIG_DIR", "").strip()
+    credentials = Path(configured).expanduser() if configured else Path.home() / ".claude"
+    if within_directory(credentials, source):
+        raise PermissionError("strict tasks require the Claude Code configuration outside the source")
+    work = conversation / "model-workdir"
+    work.mkdir(mode=0o700)
+    return LLMClient(
+        client.config,
+        provider=ClaudeCodeProvider(
+            client.config,
+            command=str(executable),
+            private_workspace=str(work),
+            search_path=search_path,
+            config_directory=str(credentials.resolve()) if configured else None,
+        ),
+    )
+
+
 async def ask(txn: Transaction, prompt: str, client) -> dict:
     from agent.core.msg import ContentBlock, Msg
     from agent.runtime.react import ReActAgent
 
-    if txn.status()["state"] != "active":
+    state = txn.status()
+    if state["state"] != "active":
         raise ValueError("ask requires an active strict task")
     # Each model turn gets its own canonical history. Only the task's file copy is shared.
     root = txn.root / "conversations" / uuid.uuid4().hex
     root.mkdir(mode=0o700, parents=True)
+    client = _task_client(client, Path(state["source"]), root)
     registry = txn.registry()
     agent = ReActAgent(
         "strict-coding",
