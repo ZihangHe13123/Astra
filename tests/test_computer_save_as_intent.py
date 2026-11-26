@@ -64,9 +64,13 @@ def workflow(registry, manager, backend, monkeypatch, tmp_path):
     old_apps = backend.apps
 
     def bind_panel(*, other=False, directory=None, title="另存为", with_evidence=True, children=(),
-                   observation_scope="window", observe=True):
+                   observation_scope="window", observe=True, native_sheet_parent=None):
         panel = cu._wps_new_copy_panel(directory or target.parent)
         panel["title"] = title
+        if native_sheet_parent is not None:
+            panel.update(role="AXSheet", subrole="AXDialog")
+            panel["observation_capabilities"] += ["standard_save_panel_background_v1", "save_row_path_v1", "replace_text_v1"]
+            panel["children"][2]["actions"] = ["AXPress"]
         panel["observation_scope"] = "window"
         panel["element_ref"] = "panel-root"
         panel["bounds"] = {"x": 0, "y": 0, "width": 300, "height": 200}
@@ -87,6 +91,8 @@ def workflow(registry, manager, backend, monkeypatch, tmp_path):
             catalog = await old_apps()
             current = dict(catalog.apps[0])
             panel_window = current["windows"][0]
+            if native_sheet_parent is not None:
+                panel_window = {**panel_window, "role": "AXSheet", "parent_window_identity_ref": native_sheet_parent}
             current["windows"] = [panel_window, {
                 **panel_window, "title": source.name, "window_ref": "source-ref",
                 "window_identity_ref": "source", "document_path": str(source),
@@ -144,6 +150,40 @@ def observe_save_as_menu(backend, registry):
     tree["observation_capabilities"].append("wps_panel_ax_value_v1")
     tree["children"][0]["actions"] = ["AXPress"]
     return snapshot(cu.run(registry.execute("computer_snapshot", {})))
+
+
+@pytest.mark.parametrize(("label", "key_mode", "opener"), [
+    ("保存为…", "click", True), ("存储为...", "click", True),
+    ("保存为…", "matches", True), ("保存为…", "different", False),
+    ("保存为…", "absent", False), ("保存为…", "ambiguous", False),
+])
+def test_observed_non_wps_save_as_menu_shortcut(workflow, backend, registry, label, key_mode, opener):
+    _, target, _, cards, act, _, _ = workflow
+    backend.catalog_bundle_id = "com.apple.TextEdit"
+    cu.focus(registry)
+    tree = backend.snapshot_ax_tree_override
+    tree["observation_capabilities"].append("menu_key_equivalent_v1")
+    item = tree["children"][0]
+    item.update(title=label, enabled=key_mode == "click")
+    if key_mode != "absent":
+        item["key_equivalent"] = {"key": "s", "modifiers": ["command", "option", "shift"]}
+    if key_mode == "ambiguous":
+        tree["children"].append({**item, "element_ref": "second-save-as"})
+    state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    action = ({"type": "click", "element_ref": item["element_ref"]} if key_mode == "click" else
+              {"type": "keypress", "key": "s", "modifiers": ["command", "shift"] + ([] if key_mode == "different" else ["option"])})
+
+    async def deny(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    result = act(state, action, opens_dialog=True, save_as_intent=str(target))
+    if opener:
+        assert result["code"] == "approval_denied" and len(cards) == 1
+        assert cards[0]["arguments"]["save_as_intent"]["filename"] == target.name
+    else:
+        assert result["code"] == "invalid_arguments" and not cards
 
 
 @pytest.mark.parametrize(("mode", "yolo"), [("auto", False), ("background", False), ("auto", True)])
@@ -1241,3 +1281,105 @@ def test_bound_save_row_uses_its_own_local_url(
         assert receipt["navigation_verification"] == ("unverified" if case == "unchanged" else "verified")
     else:
         assert cards[-1]["choices"] == ["once", "deny"]
+
+
+@pytest.mark.parametrize(("operation", "covered"), [
+    ("folder", True), ("filename", True), ("save", True), ("cancel", True),
+    ("keyword_element", False), ("foreign_parent", False), ("missing_title", False),
+    ("foreground", False), ("synthetic", False), ("unreferenced_return", False),
+])
+def test_native_save_sheet_approval_only_covers_its_owned_background_controls(
+    workflow, backend, registry, operation, covered,
+):
+    _, target, _, cards, act, _, bind_panel = workflow
+    backend.catalog_bundle_id = "com.apple.TextEdit"
+    cu.focus(registry)
+    before = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    opening = act(before, {"type": "click", "element_ref": "snapshot-1:open"},
+                  opens_dialog=True, save_as_intent=str(target))
+    assert not opening["error"], opening
+    assert len(cards) == 1 and cards[0]["kind"] == "computer_foreground_takeover"
+    folder = target.parent / "child"
+    folder.mkdir()
+    row = {"role": "AXGroup", "element_ref": "folder", "enabled": True, "actions": ["AXOpen"],
+           "local_kind": "directory", "local_path": str(folder), "children": [
+               {"role": "AXTextField", "value": folder.name},
+           ]}
+    browser = {"role": "AXBrowser", "children": [{"role": "AXList", "children": [row]}]}
+    cancel = {"role": "AXButton", "title": "取消", "element_ref": "cancel", "actions": ["AXPress"]}
+    panel = bind_panel(title="" if operation == "missing_title" else "保存",
+                       native_sheet_parent="other" if operation == "foreign_parent" else "source",
+                       children=(browser, cancel))
+    tree = backend.snapshot_ax_tree_override
+    action = {"type": "type", "text": target.name, "element_ref": "snapshot-1:name", "replace": True}
+    backend.plan_action_classes = ("text",)
+    if operation == "folder":
+        action = {"type": "double_click", "element_ref": "folder"}
+        backend.plan_action_classes = ("open",)
+    elif operation in {"save", "cancel", "unreferenced_return"}:
+        action = ({"type": "click", "element_ref": "snapshot-1:save", "save_new_copy_to": str(target)}
+                  if operation == "save" else {"type": "click", "element_ref": "cancel"})
+        if operation == "unreferenced_return":
+            action = {"type": "keypress", "key": "return", "save_new_copy_to": str(target)}
+        backend.plan_action_classes = ("press",)
+    elif operation == "keyword_element":
+        tree["children"][0]["help"] = "Export"
+        panel = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    elif operation == "synthetic":
+        backend.plan_pid_action_classes = ("text",)
+    result = act(panel, action, interaction_mode="foreground_takeover" if operation == "foreground" else "background")
+    assert not result["error"], result
+    assert len(cards) == (1 if covered else 2), (operation, cards)
+    if not covered:
+        assert cards[-1]["choices"] == ["once", "deny"]
+
+
+@pytest.mark.parametrize(("window_ref", "title", "role", "matches"), [
+    ("sheet-ref", "保存", "AXSheet", True), ("", "保存", "AXSheet", False),
+    (" ", "保存", "AXSheet", False), ("sheet-ref", "", "AXSheet", False),
+    ("sheet-ref", "保存", "AXDialog", False),
+])
+def test_only_the_bound_native_sheet_role_can_explain_incomplete_metadata(window_ref, title, role, matches):
+    from agent.runtime.tools import computer
+
+    context = {"window_ref": window_ref, "window_title": title, "window_role": role,
+               "parent_window_identity_ref": "source"}
+    assert computer._attached_save_panel_identity(context, "source") is matches
+
+
+def test_observed_save_as_shortcut_commits_only_the_new_sheet_attached_to_its_document(
+    workflow, backend, registry, monkeypatch,
+):
+    _, target, _, cards, act, _, bind_panel = workflow
+    backend.catalog_bundle_id = "com.apple.TextEdit"
+    cu.focus(registry)
+    tree = backend.snapshot_ax_tree_override
+    tree["observation_capabilities"].append("menu_key_equivalent_v1")
+    tree["children"][0].update(title="保存为…", enabled=False,
+                               key_equivalent={"key": "s", "modifiers": ["command", "shift", "option"]})
+    doc = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    native = backend.act
+
+    async def deliver(window, snapshot_id, actions, **kwargs):
+        result = await native(window, snapshot_id, actions, **kwargs)
+        if actions[0].key != "s":
+            return result
+        bind_panel(observe=False, title="保存", native_sheet_parent="source")
+        return cu.ComputerActionResult(result={"last_acknowledged_action": 0, "outcomes": [{
+            "index": 0, "ok": True, "effect_verification": "unverified", "observation_required": True,
+            "key_transition": "attached_sheet",
+        }]})
+
+    monkeypatch.setattr(backend, "act", deliver)
+    opened = act(doc, {"type": "keypress", "key": "s", "modifiers": ["option", "shift", "command"]},
+                 opens_dialog=True, save_as_intent=str(target))
+    assert opened.get("committed_no_replay") is True, opened
+    assert opened["computer_receipt"]["dispatch_state"] == "acknowledged"
+    transition = opened["details"]["window_transition"]
+    assert transition["status"] == "new_window_observed" and transition["observation_reason"] == "attached_sheet"
+    view = transition["next_observation"]
+    sheet = snapshot(cu.run(registry.execute(view["tool"], view["arguments"])))
+    backend.plan_action_classes = ("text",)
+    edited = act(sheet, {"type": "type", "element_ref": "snapshot-1:name", "text": target.name, "replace": True})
+    assert not edited["error"], edited
+    assert len(cards) == 1

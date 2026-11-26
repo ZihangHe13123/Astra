@@ -459,6 +459,7 @@ struct ActionElement {
     let subroleResult: BoundedAXStringResult
     let enabled: Bool?
     let actionNames: ActionNameResults
+    var saveRowPath: SaveRowPath?
 
     init(
         element: AXUIElement?,
@@ -467,7 +468,7 @@ struct ActionElement {
         roleResult: BoundedAXStringResult,
         subroleResult: BoundedAXStringResult,
         enabled: Bool?,
-        actionNames: ActionNameResults
+        actionNames: ActionNameResults, saveRowPath: SaveRowPath? = nil
     ) {
         self.element = element
         self.identityToken = identityToken
@@ -476,6 +477,7 @@ struct ActionElement {
         self.subroleResult = subroleResult
         self.enabled = enabled
         self.actionNames = actionNames
+        self.saveRowPath = saveRowPath
     }
 
     init(element: AXUIElement?, bounds: CGRect, role: String, subrole: String?, enabled: Bool? = true, actions: [String]) {
@@ -1887,6 +1889,12 @@ final class SystemActionPerformer: ActionProviding {
                 throw ActionPerformFailure(error: .staleSnapshot, inputStarted: false)
             }
             try validateMutation()
+            if let row = action.verifiedElement, let path = row.saveRowPath, path.kind == "directory" {
+                guard let source = row.element, let live = AXNodeReader.liveSaveRowPath(source),
+                      live.kind == "directory", live.path == path.path else {
+                    throw ActionPerformFailure(error: .staleSnapshot, inputStarted: false)
+                }
+            }
             let error = performAXAction(element, kAXOpenAction as CFString)
             // WPS can enter the directory while returning attributeUnsupported.
             guard error == .success || error == .attributeUnsupported else { throw axMutationFailure(error) }

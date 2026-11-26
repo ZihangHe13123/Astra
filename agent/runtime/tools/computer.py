@@ -640,6 +640,41 @@ def _observed_save_panel_destination(panel: Mapping[str, Any], elements: Mapping
     return directory, filename
 
 
+def _attached_save_panel_identity(context: Mapping[str, Any], source_window: str) -> bool:
+    return bool(context.get("window_role") == "AXSheet"
+                and str(context.get("window_ref") or "").strip()
+                and str(context.get("window_title") or "").strip()
+                and source_window and context.get("parent_window_identity_ref") == source_window)
+
+
+def _system_save_panel_batch(
+    actions: tuple[ComputerAction, ...], action_classes: tuple[str, ...],
+    context: Mapping[str, Any], tree: Mapping[str, Any], panel: Mapping[str, Any],
+) -> bool:
+    """Match only the background AX operations demonstrated on a native Save As sheet."""
+    classes = set()
+    for action in actions:
+        if not action.element_ref or action.x is not None or action.y is not None or action.modifiers:
+            return False
+        item = context.get("elements", {}).get(action.element_ref, {})
+        if action.type == "double_click":
+            row = save_as_navigation_item(tree, action.element_ref)
+            if (not row or row.get("local_kind") != "directory" or not row.get("local_path")
+                    or "AXOpen" not in item.get("actions", ())):
+                return False
+            classes.add("open")
+        elif action.type == "type" and action.replace and action.element_ref == panel.get("filename_element_ref"):
+            classes.add("text")
+        elif action.type == "click" and item.get("role") == "AXButton" and "AXPress" in item.get("actions", ()):
+            save = action.save_new_copy_to is not None and action.element_ref == panel.get("commit_element_ref")
+            if not save and str(item.get("title") or item.get("label") or "").strip().casefold() not in {"取消", "cancel"}:
+                return False
+            classes.add("press")
+        else:
+            return False
+    return bool(classes) and classes == set(action_classes)
+
+
 def _save_panel_commit(action: ComputerAction, panel: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
     commit = panel.get("commit_element_ref")
     if action.type in {"click", "double_click"}:
@@ -2536,7 +2571,9 @@ def register_computer_tools(
         if (from_snapshot and current_window and current_window not in intent.existing_windows
                 and any(window.get("window_identity_ref") == current_window for window in windows.values())
                 and isinstance(tree, Mapping) and isinstance(tree.get("standard_save_panel"), Mapping)):
-            candidates.add(current_window)
+            if (tree.get("role") != "AXSheet"
+                    or trusted_target.get("parent_window_identity_ref") == intent.source_window):
+                candidates.add(current_window)
         if len(candidates) > 1 or (intent.panel and candidates - {intent.panel}):
             revoke_save_as_intent()
             return
@@ -2553,7 +2590,9 @@ def register_computer_tools(
         intent.sheet = sheets[0] if sheets else ""
         if (from_snapshot and intent.panel and current_window == intent.panel
                 and isinstance(tree, Mapping) and tree.get("observation_scope") == "window"):
-            if tree.get("role") != "AXWindow":
+            attached_panel = (tree.get("role") == "AXSheet"
+                              and trusted_target.get("parent_window_identity_ref") == intent.source_window)
+            if tree.get("role") != "AXWindow" and not attached_panel:
                 intent.panel_evidence = False
             elif isinstance(tree.get("standard_save_panel"), Mapping):
                 intent.panel_evidence = True
@@ -2657,6 +2696,17 @@ def register_computer_tools(
                 # fields and destination are not evidence for this snapshot.
                 panel = {} if intent.panel_evidence else None
             covered_reasons = SAVE_AS_COVERED_REASONS
+            if (isinstance(tree, Mapping) and isinstance(panel, Mapping) and intent.panel_evidence
+                    and tree.get("observation_scope") in {"window", "native_subtree"}
+                    and _attached_save_panel_identity(context, intent.source_window)
+                    and "standard_save_panel_background_v1" in observation_capabilities(tree)
+                    and prepared.mode is ComputerInteractionMode.BACKGROUND and prepared.plan is not None
+                    and not prepared.plan.requires_takeover
+                    and prepared.plan.interaction_mode is ComputerInteractionMode.BACKGROUND):
+                covered_reasons = covered_reasons | {"target_metadata_incomplete"}
+                if (not prepared.plan.pid_action_classes
+                        and _system_save_panel_batch(prepared.actions, prepared.plan.action_classes, context, tree, panel)):
+                    covered_reasons = covered_reasons | {"unprofiled_bundle"}
             if all(save_as_coordinate_pointer(action) for action in prepared.actions):
                 covered_reasons = covered_reasons | {"unreferenced_pointer"}
             allowed = (not decision.reasons - covered_reasons and isinstance(panel, Mapping) and isinstance(tree, Mapping)
@@ -2692,16 +2742,24 @@ def register_computer_tools(
     def is_save_as_opener(actions: tuple[ComputerAction, ...], context: Mapping[str, Any]) -> bool:
         if len(actions) != 1:
             return False
+        def named(item):
+            return (isinstance(item, Mapping) and item.get("role") == "AXMenuItem" and
+                    str(item.get("title") or item.get("label") or "").rstrip(".… ").casefold()
+                    in {"另存为", "save as", "保存为", "存储为"})
+
         action = actions[0]
         if action.type == "keypress":
+            if context.get("observed_menu_keys") is True:
+                equivalents = [entry["key_equivalent"] for entry in context.get("elements", {}).values()
+                               if named(entry) and entry.get("key_equivalent")]
+                return (len(equivalents) == 1 and equivalents[0]["key"] == action.key
+                        and set(equivalents[0]["modifiers"]) == set(action.modifiers or ()))
             return (context.get("bundle_id") == "com.kingsoft.wpsoffice.mac"
                     and context.get("app_version") == "12.1.26026" and action.key == "s" and set(action.modifiers or ()) == {"command", "shift"})
         if action.type != "click" or not action.element_ref or action.modifiers:
             return False
         matches = trusted_action_elements(context, action.to_mapping())
-        return (len(matches) == 1 and matches[0].get("role") == "AXMenuItem"
-                and str(matches[0].get("title") or matches[0].get("label") or "")
-                .rstrip(".… ").casefold() in {"另存为", "save as"})
+        return len(matches) == 1 and named(matches[0])
 
     def save_as_decision(
         prepared: _PreparedComputerAct, decision: ComputerPolicyDecision, intent: _SaveAsIntent | None,
@@ -3057,6 +3115,7 @@ def register_computer_tools(
         focused_value = ""
         remaining = _MAX_AX_NODES
         raw_tree = snapshot.payload.get("ax_tree", {})
+        observed_menu_keys = "menu_key_equivalent_v1" in observation_capabilities(raw_tree)
         max_depth = 64 if observation_capabilities(raw_tree) else _default_ax_depth(raw_tree)
 
         def visit(value: Any, depth: int = 0) -> None:
@@ -3075,6 +3134,14 @@ def register_computer_tools(
                         text = _trusted_text(value.get(key), _MAX_AX_STRING)
                         if text:
                             metadata[key] = text
+                    if observed_menu_keys and metadata.get("role") == "AXMenuItem":
+                        shortcut = value.get("key_equivalent")
+                        if isinstance(shortcut, Mapping):
+                            key, mods = shortcut.get("key"), shortcut.get("modifiers")
+                            if (isinstance(key, str) and 0 < len(key) <= 32 and isinstance(mods, list)
+                                    and all(isinstance(mod, str) and mod in {"command", "shift", "option", "control"}
+                                            for mod in mods) and len(mods) == len(set(mods))):
+                                metadata["key_equivalent"] = {"key": key, "modifiers": tuple(mods)}
                     children = value.get("children")
                     if not (metadata.get("label") or metadata.get("title")) and isinstance(children, list):
                         text_children = [
@@ -3310,6 +3377,7 @@ def register_computer_tools(
                 and any(w.get("binding_reason") == "covered_by_save_panel_overwrite"
                         and w.get("window_identity_ref") == snapshot_target.get("parent_window_identity_ref")
                         for w in trusted_catalog.get(str(snapshot_target.get("app_ref") or ""), {}).get("windows", {}).values())),
+            "observed_menu_keys": observed_menu_keys,
             "wps_find_dialog": wps_find_dialog(snapshot_target, raw_tree),
             "session_id": manager.session_id,
             "snapshot_id": snapshot.snapshot_id,
@@ -4168,6 +4236,11 @@ def register_computer_tools(
                             return {k: v for k, v in recovered.items() if k != "next_observation"}
                         if not may_reobserve:
                             return recovered
+                        if new_window and expected_sheet_transition == "attached_sheet":
+                            new_bindable = [w for w in recovered["windows"] if w.get("bindable") is True
+                                            and w.get("window_identity_ref") not in before_identities]
+                            if len(new_bindable) != 1:
+                                return {k: v for k, v in recovered.items() if k != "next_observation"}
                         next_identity = next_context.get("window_identity_ref")
                         if not isinstance(next_identity, str) or not next_identity:
                             return recovered
@@ -4503,7 +4576,12 @@ def register_computer_tools(
             ):
                 outcome = (prepared.dispatch_result or {})["outcomes"][0]
                 transition = outcome.get("key_transition")
-                if transition == "new_window":
+                if (prepared.save_as_opening is not None and before_target.get("bundle_id") != WPS_BUNDLE
+                        and transition in {None, "attached_sheet"}):
+                    # The catalog must confirm a unique sheet belonging to this document.
+                    new_window = True
+                    prepared.acknowledged_sheet_transition = "attached_sheet"
+                elif transition == "new_window":
                     new_window = True
                 elif transition == "sheet_parent" or transition == "attached_sheet":
                     prepared.acknowledged_sheet_transition = transition

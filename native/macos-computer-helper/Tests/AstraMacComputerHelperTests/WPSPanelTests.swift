@@ -116,3 +116,34 @@ private func node(_ index: Int, _ role: String, title: String? = nil, value: Str
         #expect(!registry.allows(application: app, backend: .axSelectedText, action: .text))
     }
 }
+
+@Test func nativeFilenamePathRetainsTheUniqueRawChildIndexAcrossFilteredSnapshots() throws {
+    let root = AXUIElementCreateApplication(91), group = AXUIElementCreateApplication(92)
+    let omitted = AXUIElementCreateApplication(93), field = AXUIElementCreateApplication(94)
+    let projected = WPSPanelPath(edges: [
+        .init(parent: root, index: 0, child: group), .init(parent: group, index: 3, child: field)
+    ])
+    let raw: (AXUIElement) -> [AXUIElement]? = { CFEqual($0, root) ? [group] : [omitted, field] }
+    let captured = try #require(projected.capturingNativeIndices(children: raw))
+    #expect(captured.matches(children: raw))
+    #expect(!captured.matches { CFEqual($0, root) ? [group] : [field, omitted] })
+    #expect(projected.capturingNativeIndices { CFEqual($0, root) ? [group] : [field, field] } == nil)
+    #expect(projected.capturingNativeIndices { CFEqual($0, root) ? [group] : [omitted] } == nil)
+}
+
+@Test func nativeMenuShortcutRetainsOnlyObservedKeysAndModifiers() throws {
+    let item = AXUIElementCreateApplication(44)
+    func shortcut(_ char: String?, code: Int? = nil, flags: Int?) -> MenuKeyEquivalent? {
+        let attributes: [String: Any?] = ["AXMenuItemCmdChar": char, "AXMenuItemCmdVirtualKey": code,
+                                          "AXMenuItemCmdModifiers": flags]
+        return MenuKeyEquivalent.observe(item) { _, key in
+            guard let attribute = attributes[key] ?? nil else { return (.noValue, nil) }
+            return (.success, attribute as CFTypeRef)
+        }
+    }
+    #expect(shortcut("S", flags: 3) == MenuKeyEquivalent(key: "s", modifiers: ["command", "shift", "option"]))
+    #expect(shortcut(nil, code: 36, flags: 12) == MenuKeyEquivalent(key: "return", modifiers: ["control"]))
+    #expect(shortcut("s", flags: nil) == nil)
+    #expect(shortcut("", code: nil, flags: 0) == nil)
+    #expect(shortcut("s", flags: 16) == nil)
+}

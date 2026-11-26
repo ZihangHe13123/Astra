@@ -3275,6 +3275,7 @@ private final class FlippingSelectedTextWriter: AXSelectedTextWriting {
 private func wpsFolderDispatcher(
     app: PIDTargetApplication = PIDTargetApplication(bundleIdentifier: "com.kingsoft.wpsoffice.mac", version: "12.1.26026"),
     registry: PIDInputCompatibilityRegistry = PIDInputCompatibilityRegistry(bytes: wpsAXOpenRegistryTestData()),
+    path: SaveRowPath? = nil,
     actions: @escaping () -> [String] = { ["AXOpen"] },
     perform: @escaping (AXUIElement, CFString) -> AXError = { _, _ in .failure }
 ) -> InputDispatcher {
@@ -3282,8 +3283,10 @@ private func wpsFolderDispatcher(
     let state = ActionTargetState(pid: 11, windowID: 22, bounds: CGRect(x: 0, y: 0, width: 100, height: 100), axIdentity: 33)
     let lookup: (String, String) -> ActionElement? = { ref, snapshot in
         guard ref == "folder", snapshot == "snapshot" else { return nil }
-        return ActionElement(element: element, bounds: CGRect(x: 10, y: 10, width: 35, height: 30),
+        var item = ActionElement(element: element, bounds: CGRect(x: 10, y: 10, width: 35, height: 30),
                              role: "AXGroup", subrole: nil, actions: actions())
+        item.saveRowPath = path
+        return item
     }
     let performer = SystemActionPerformer(state: { state }, lookup: lookup, pointerLookup: lookup, performAXAction: perform)
     return InputDispatcher(performer: performer, application: app, syntheticPolicy: SyntheticInputPlanningPolicy(
@@ -3357,4 +3360,30 @@ func wpsAXOpenStopsBeforeDispatchWhenActivityOrCurrentActionInvalidatesAuthority
     })
     #expect(result.error == (activityChanged ? .observationRequired : .staleSnapshot))
     #expect(result.lastAcknowledgedAction == -1 && calls == 0)
+}
+
+@Test(arguments: ["directory", "file", "absent"])
+func standardSaveBrowserRowCanOpenAnUnprofiledAppsObservedDirectory(kind: String) throws {
+    let path = kind == "absent" ? nil : SaveRowPath(path: "/private/tmp/Test", kind: kind)
+    let planner = wpsFolderDispatcher(app: PIDTargetApplication(bundleIdentifier: "com.apple.TextEdit", version: "1"),
+                                      registry: PIDInputCompatibilityRegistry(), path: path)
+    let plan = try planner.plan(actions: [.doubleClick(elementRef: "folder")],
+                                context: DispatchContext(guardValue: inputDispatcherBackgroundGuard()))
+    #expect(plan.backends == (kind == "directory" ? [.axOpen] : [.pidPointer]))
+    if kind == "directory" {
+        #expect(!plan.requiresTakeover && plan.pidActionClasses.isEmpty)
+    }
+}
+
+@Test func aDirectoryRowWithNoLongerReadableURLStopsBeforeBackgroundDispatch() throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    var calls = 0
+    let dispatcher = wpsFolderDispatcher(path: SaveRowPath(path: "/private/tmp/Test", kind: "directory")) { _, _ in
+        calls += 1
+        return .success
+    }
+    let plan = try dispatcher.plan(actions: [.doubleClick(elementRef: "folder")], context: context)
+    let result = try dispatcher.execute(plan, context: context, validatePanelActivity: {})
+    #expect(result.error == .staleSnapshot && result.lastAcknowledgedAction == -1)
+    #expect(calls == 0)
 }

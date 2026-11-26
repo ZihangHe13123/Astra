@@ -55,6 +55,7 @@ struct AXNode {
     let sourceElement: AXUIElement?
     let childrenTruncated: Bool
     var saveRowPath: SaveRowPath?
+    var keyEquivalent: MenuKeyEquivalent?
     var omittedChildren: Int?
 
     init(
@@ -105,6 +106,7 @@ struct SerializedAXNode {
     let sourceElement: AXUIElement?
     var childrenTruncated: Bool = false
     var saveRowPath: SaveRowPath?
+    var keyEquivalent: MenuKeyEquivalent?
     var omittedChildren: Int?
 
     func asJSON() -> JSONValue {
@@ -118,6 +120,7 @@ struct SerializedAXNode {
             result["local_path"] = .string(saveRowPath.path)
             result["local_kind"] = .string(saveRowPath.kind)
         }
+        if let keyEquivalent { result["key_equivalent"] = keyEquivalent.json }
         if let subrole { result["subrole"] = .string(subrole) }
         if let label { result["label"] = .string(label) }
         if let title { result["title"] = .string(title) }
@@ -191,7 +194,8 @@ struct SerializedAXTree {
             subrole: node.subrole,
             enabled: node.enabled,
             actions: node.actions,
-            childReferences: node.children.map(\.elementRef.wireValue)
+            childReferences: node.children.map(\.elementRef.wireValue),
+            saveRowPath: node.saveRowPath
         )
         for child in node.children { collect(child, into: &values) }
     }
@@ -241,6 +245,7 @@ struct SnapshotElement {
     let enabled: Bool?
     let actions: [String]
     let childReferences: [String]
+    let saveRowPath: SaveRowPath?
 
     init(
         element: AXUIElement?,
@@ -249,7 +254,7 @@ struct SnapshotElement {
         subrole: String? = nil,
         enabled: Bool? = nil,
         actions: [String] = [],
-        childReferences: [String] = []
+        childReferences: [String] = [], saveRowPath: SaveRowPath? = nil
     ) {
         self.element = element
         self.bounds = bounds
@@ -258,6 +263,7 @@ struct SnapshotElement {
         self.enabled = enabled
         self.actions = actions
         self.childReferences = childReferences
+        self.saveRowPath = saveRowPath
     }
 }
 
@@ -427,6 +433,7 @@ enum AXSerializer {
                 sourceElement: node.sourceElement,
                 childrenTruncated: node.childrenTruncated || children.count < node.children.count,
                 saveRowPath: node.saveRowPath,
+                keyEquivalent: node.keyEquivalent,
                 omittedChildren: node.omittedChildren
             ), used)
         }
@@ -1608,6 +1615,9 @@ struct SaveBrowserAncestry {
 }
 
 enum AXNodeReader {
+    static func liveSaveRowPath(_ row: AXUIElement) -> SaveRowPath? {
+        saveBrowserRowPath(SystemAXNodeAttributeProvider(element: row, recoverFocusedBranch: false))
+    }
     static func read(
         root: AXUIElement,
         windowBounds: CGRect,
@@ -1766,6 +1776,9 @@ enum AXNodeReader {
         )
         node.omittedChildren = omittedChildren
         if !contentExpired { node.saveRowPath = path }
+        if !contentExpired, role == "AXMenuItem", let sourceElement {
+            node.keyEquivalent = MenuKeyEquivalent.observe(sourceElement)
+        }
         return node
     }
 

@@ -10,7 +10,7 @@ func snapshotAXTreeJSON(_ tree: SerializedAXTree, subtree: Bool, standardSavePan
         .string("wps_panel_ax_value_v1"), .string("save_panel_destination_v1"), .string("subtree_v1"), .string("checked_click_v1"), .string("auto_takeover_v1"),
         .string("replace_text_v1"), .string("replace_text_range_v1"), .string("focus_loan_v3"), .string("focus_loan_sheet_v1"),
         .string("focus_presentation_v2"), .string("focus_consent_v1"), .string("key_transition_v1"), .string("save_row_path_v1"),
-        .string("save_panel_overwrite_v1"),
+        .string("save_panel_overwrite_v1"), .string("menu_key_equivalent_v1"), .string("standard_save_panel_background_v1"),
     ])
     if let standardSavePanel, !subtree { fields["standard_save_panel"] = standardSavePanel }
     if let savePanelOverwrite { fields["save_panel_overwrite"] = savePanelOverwrite }

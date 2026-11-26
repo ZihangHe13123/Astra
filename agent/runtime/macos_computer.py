@@ -1268,7 +1268,7 @@ class MacComputerBackend:
             raise HelperTransportError("helper response request_id did not match request")
         if not self._observed_system_panel_routes and response.ok and response.snapshot is not None:
             capabilities = observation_capabilities(response.snapshot.payload.get("ax_tree"))
-            self._observed_system_panel_routes = "save_panel_overwrite_v1" in capabilities
+            self._observed_system_panel_routes = bool({"save_panel_overwrite_v1", "standard_save_panel_background_v1"}.intersection(capabilities))
         return response
 
     @staticmethod

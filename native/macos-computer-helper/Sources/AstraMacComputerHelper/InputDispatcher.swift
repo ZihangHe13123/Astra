@@ -964,7 +964,8 @@ final class InputDispatcher: InputDispatching {
             if expected.interactionMode == .background, action.elementRef != nil, action.x == nil, action.y == nil,
                let element, let axElement = element.element,
                element.actionNames.completeNames?.contains(kAXOpenAction) == true,
-               let application, syntheticPolicy.registry.allows(application: application, backend: .axOpen, action: .open) {
+               element.saveRowPath?.kind == "directory" ||
+                    application.map({ syntheticPolicy.registry.allows(application: $0, backend: .axOpen, action: .open) }) == true {
                 guard element.enabled != false else { throw ActionExecutionError.controlDisabled }
                 return PlannedAction(
                     resolved: ResolvedAction(source: action, method: .accessibilityOpen,

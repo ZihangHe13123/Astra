@@ -244,6 +244,12 @@ func completeObservedAXWindows(_ app: AXUIElement, knownSavePanels: [AXUIElement
         let role = AXNodeReader.stringAttribute($0, kAXRoleAttribute)
         return role.status == .complete && role.value == kAXWindowRole
     }
+    if let focusedWindow = decodeAXElement(observationAXAttribute(app, kAXFocusedWindowAttribute).1),
+       !result.contains(where: { CFEqual($0, focusedWindow) }),
+       let parent = observedAXParent(focusedWindow), parents.contains(where: { CFEqual($0, parent) }),
+       exactSeparateSheetSurface(focusedWindow, parent: parent, pid: owner) {
+        result.append(focusedWindow)
+    }
     let sheets = observedFocusedSheetChain(parents: parents, focused: focused, owner: owner,
                                           maximumSheets: maximumObservedWindows - windows.count)
     for sheet in sheets where !nestedInSaveSheet(sheet) {
@@ -268,7 +274,7 @@ func observedFocusedSheetChain(parents: [AXUIElement], focused: AXUIElement, own
             guard let outer = AXNodeReader.frameAttribute(window),
                   let inner = AXNodeReader.frameAttribute(child) else { return false }
             return trustedFocusedWindow(expectedIdentity: 1, targetBounds: outer,
-                focusedIdentity: 2, focusedBounds: inner)
+                focusedIdentity: 2, focusedBounds: inner) || exactSeparateSheetSurface(child, parent: window, pid: owner)
         })
 }
 

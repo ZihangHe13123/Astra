@@ -2627,6 +2627,9 @@ final class SystemWindowObserver: WindowObserving {
                    self.pidCompatibility.allows(application: application, backend: .axPress, action: .press) {
                     panel = WPSPanelSnapshot.capture(tree: prepared.tree, target: target,
                             frontmostPID: liveFrontmostPID)
+                } else if prepared.savePanel != nil {
+                    panel = WPSPanelSnapshot.capture(tree: prepared.tree, target: target,
+                        frontmostPID: liveFrontmostPID, onlyStandardFilename: true)
                 } else { panel = nil }
                 snapshotReferences.register(
                     snapshotID: snapshotID,
@@ -4261,7 +4264,8 @@ final class SystemWindowObserver: WindowObserving {
             roleResult: role,
             subroleResult: subrole,
             enabled: actionTextAreaEnabled(element),
-            actionNames: AXNodeReader.actionNameResults(element)
+            actionNames: AXNodeReader.actionNameResults(element),
+            saveRowPath: snapshotElement.saveRowPath
         )
     }
 
