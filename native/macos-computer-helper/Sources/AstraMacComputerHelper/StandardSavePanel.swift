@@ -87,6 +87,7 @@ private func panelElements(_ e: AXUIElement, _ key: String, limit: Int) -> [AXUI
 struct SaveBrowserItem: Hashable {
     let original: URL
     let resolved: URL
+    var rowDisplayName: String? = nil
 }
 
 enum SaveBrowserSelection: Equatable {
@@ -118,8 +119,9 @@ func provenSaveBrowserDirectory(_ columns: [SaveBrowserSelection], popupLabel: S
         guard case let .directory(parent) = branch[branch.count - 2],
               parent.original.path != folder.original.path, folder.original.deletingLastPathComponent().path == parent.original.path
         else { return nil }
-    } else if folder.original.path != "/" { return nil }
-    guard popupLabel == folder.original.lastPathComponent || popupLabel == displayName(folder.original) else { return nil }
+    } else if folder.original.path != "/" && folder.original.deletingLastPathComponent().path != "/" { return nil }
+    guard popupLabel == folder.original.lastPathComponent || popupLabel == displayName(folder.original)
+            || popupLabel == folder.rowDisplayName else { return nil }
     return folder.resolved.path
 }
 
@@ -190,17 +192,31 @@ private func columnSelection(_ column: AXUIElement) -> SaveBrowserSelection? {
     guard selected.count == 1 else { return nil }
     // In NSSavePanel column view the selected row may be a group with the file URL
     // on its text child. Do not examine siblings, sidebar pins or generic file-list items.
-    var candidates = [selected[0]]
-    if panelRole(selected[0]) == kAXGroupRole as String {
-        guard let children = panelElements(selected[0], kAXChildrenAttribute, limit: 12) else { return nil }
-        candidates += children.filter { panelRole($0) == kAXTextFieldRole as String }
+    let row = selected[0]
+    let fields = panelElements(row, kAXChildrenAttribute, limit: 12)?.filter { panelRole($0) == kAXTextFieldRole as String }
+    var candidates = [row]
+    if panelRole(row) == kAXGroupRole as String {
+        guard let fields else { return nil }
+        candidates += fields
     }
     let items = Set(candidates.compactMap(localItemURL))
     if items.isEmpty { return .selectedVirtualItem }
-    guard items.count == 1, let item = items.first else { return nil }
+    guard items.count == 1, var item = items.first else { return nil }
     guard let props = try? item.resolved.resourceValues(forKeys: [.isDirectoryKey, .volumeIsLocalKey]),
           props.volumeIsLocal == true, let directory = props.isDirectory else { return .selectedVirtualItem }
-    return directory ? .directory(item) : .file(item)
+    guard directory else { return .file(item) }
+    var nameSources = [row]
+    if let fields, fields.count == 1 { nameSources += fields }
+    for element in nameSources {
+        for attribute in [kAXValueAttribute as String, kAXTitleAttribute as String] {
+            let text = AXNodeReader.stringAttribute(element, attribute)
+            if text.status == .complete, let label = savePanelLeafName(text.value) {
+                item.rowDisplayName = label
+                return .directory(item)
+            }
+        }
+    }
+    return .directory(item)
 }
 
 private func folderFromBrowser(_ browser: AXUIElement, popupLabel: String?, budget: AXObservationBudget) -> String? {

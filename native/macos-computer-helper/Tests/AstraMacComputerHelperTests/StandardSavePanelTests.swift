@@ -7,6 +7,24 @@ private func directSaveBrowserItem(_ url: URL) -> SaveBrowserItem {
     SaveBrowserItem(original: url, resolved: url)
 }
 
+@Test func standardSavePanelFirstStartupFolderAndLocalizedBrowserRow() {
+    let users = URL(fileURLWithPath: "/Users", isDirectory: true)
+    let parent = users.appendingPathComponent("fixture", isDirectory: true)
+    let desktop = parent.appendingPathComponent("Desktop", isDirectory: true)
+    func item(_ url: URL, _ label: String) -> SaveBrowserSelection {
+        .directory(SaveBrowserItem(original: url, resolved: url, rowDisplayName: label))
+    }
+    func prove(_ branch: [SaveBrowserSelection], _ popup: String) -> String? {
+        provenSaveBrowserDirectory(branch + [.empty], popupLabel: popup, displayName: { $0.lastPathComponent })
+    }
+    #expect(prove([item(users, "用户")], "Users") == users.path)
+    #expect(prove([item(users, "用户")], "用户") == users.path)
+    #expect(prove([item(parent, "fixture"), item(desktop, "桌面")], "桌面") == desktop.path)
+    #expect(prove([item(parent, "fixture"), item(desktop, "桌面")], "下载") == nil)
+    let other = URL(fileURLWithPath: "/Volumes/Other/First", isDirectory: true)
+    #expect(prove([item(other, "First")], "First") == nil)
+}
+
 @Test func standardSavePanelNamesExactFieldsAndTreatsFolderLabelsAsUnverified() {
     let fname = StandardSavePanelField(identifier: "saveAsNameTextField", role: "AXTextField", reference: "filename",
         value: "local-note.docx", directoryPath: nil)
