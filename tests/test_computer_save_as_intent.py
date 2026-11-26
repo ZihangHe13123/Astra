@@ -1181,3 +1181,63 @@ def test_save_as_stops_after_failure_or_unverified_submit(workflow, backend, mon
     state = bind_panel()
     assert not act(state, edit)["error"]
     assert len(cards) == (1 if fault == "native_failure" else 2)
+
+
+@pytest.mark.parametrize(("case", "covered"), [
+    ("subtree", True), ("localized", True), ("ancestor", True), ("sibling", True),
+    ("file", False), ("missing", False), ("no_evidence", False), ("legacy_subtree", False),
+    ("unchanged", True),
+])
+def test_bound_save_row_uses_its_own_local_url(
+    workflow, registry, backend, observe_native_subtree, monkeypatch, case, covered,
+):
+    _, destination, _, cards, act, open_panel, bind_panel = workflow
+    parent = destination.parent
+    current = parent / "current"
+    current.mkdir()
+    folder = parent if case == "ancestor" else parent / "neighbor"
+    if folder != parent and case != "missing":
+        if case == "file":
+            folder.touch()
+        else:
+            folder.mkdir()
+    # A same-named folder in the current directory must not mask a file or stale row URL.
+    label = "用户" if case == "localized" else "row label"
+    (current / label).mkdir()
+    assert not open_panel()["error"]
+    row = {"role": "AXGroup", "element_ref": "row", "enabled": True, "actions": ["AXOpen"],
+           "children": [{"role": "AXTextField", "value": label}]}
+    if case != "no_evidence":
+        row.update(local_path=str(folder), local_kind="file" if case == "file" else "directory")
+    browser = {"role": "AXBrowser", "element_ref": "browser", "children": [
+        {"role": "AXList", "element_ref": "left-column", "children": [row]},
+        {"role": "AXList", "element_ref": "right-column", "children": []},
+    ]}
+    state = bind_panel(directory=current, children=(browser,))
+    tree = backend.snapshot_ax_tree_override
+    if case != "legacy_subtree":
+        tree["observation_capabilities"].append("save_row_path_v1")
+    state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    if case in {"subtree", "ancestor", "sibling", "no_evidence", "legacy_subtree", "unchanged"}:
+        state = observe_native_subtree(state, browser)
+
+    native_act = backend.act
+    async def acknowledge(*args, **kwargs):
+        await native_act(*args, **kwargs)
+        if case != "unchanged":
+            tree["standard_save_panel"]["directory"] = str(folder)
+        return cu.ComputerActionResult(result={"outcomes": [{
+            "index": 0, "ok": True, "effect_verification": "unverified", "observation_required": True,
+        }], "last_acknowledged_action": 0})
+
+    backend.plan_action_classes = ("open",)
+    monkeypatch.setattr(backend, "act", acknowledge)
+    outcome = act(state, {"type": "double_click", "element_ref": "row"}, interaction_mode="background")
+    assert not outcome["error"], outcome
+    receipt = outcome["computer_receipt"]
+    assert receipt["mode"] == "background"
+    assert len(cards) == (1 if covered else 2)
+    if covered:
+        assert receipt["navigation_verification"] == ("unverified" if case == "unchanged" else "verified")
+    else:
+        assert cards[-1]["choices"] == ["once", "deny"]

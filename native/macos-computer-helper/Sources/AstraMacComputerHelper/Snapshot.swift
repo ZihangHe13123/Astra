@@ -54,6 +54,7 @@ struct AXNode {
     let children: [AXNode]
     let sourceElement: AXUIElement?
     let childrenTruncated: Bool
+    var saveRowPath: SaveRowPath?
 
     init(
         role: String,
@@ -102,6 +103,7 @@ struct SerializedAXNode {
     let children: [SerializedAXNode]
     let sourceElement: AXUIElement?
     var childrenTruncated: Bool = false
+    var saveRowPath: SaveRowPath?
 
     func asJSON() -> JSONValue {
         var result: [String: JSONValue] = [
@@ -110,6 +112,10 @@ struct SerializedAXNode {
             "bounds": CGRectJSON.encode(bounds),
             "element_ref": .string(elementRef.wireValue),
         ]
+        if let saveRowPath {
+            result["local_path"] = .string(saveRowPath.path)
+            result["local_kind"] = .string(saveRowPath.kind)
+        }
         if let subrole { result["subrole"] = .string(subrole) }
         if let label { result["label"] = .string(label) }
         if let title { result["title"] = .string(title) }
@@ -416,7 +422,8 @@ enum AXSerializer {
                 elementRef: ElementReference(snapshotID: snapshotID, ordinal: ordinal),
                 children: children,
                 sourceElement: node.sourceElement,
-                childrenTruncated: node.childrenTruncated || children.count < node.children.count
+                childrenTruncated: node.childrenTruncated || children.count < node.children.count,
+                saveRowPath: node.saveRowPath
             ), used)
         }
 
@@ -1469,11 +1476,15 @@ protocol AXNodeAttributeProvider: AnyObject {
     func actions() -> [BoundedAXStringResult]
     func children(remaining: Int) -> [any AXNodeAttributeProvider]
     func sourceElement() -> AXUIElement?
+    func fileURL() -> URL?
+    func fileProperties(_ url: URL) -> (directory: Bool, package: Bool, local: Bool)?
     /// Whether the last `children(remaining:)` left out children that are off screen.
     var omittedOffscreenChildren: Bool { get }
 }
 
 extension AXNodeAttributeProvider {
+    func fileURL() -> URL? { nil }
+    func fileProperties(_ url: URL) -> (directory: Bool, package: Bool, local: Bool)? { saveRowProperties(url) }
     var omittedOffscreenChildren: Bool { false }
 }
 
@@ -1542,12 +1553,43 @@ func insertingFocusedBranch<Element>(
     return [branch] + children
 }
 
+/// Column ancestry is carried down a whole tree. For a subtree, seed it once
+/// from the native parent chain so that starting at a list or row gives the same facts.
+struct SaveBrowserAncestry {
+    var insideBrowser = false
+    var parentIsList = false
+
+    func below(_ role: String) -> Self {
+        Self(insideBrowser: insideBrowser || role == kAXBrowserRole, parentIsList: role == kAXListRole)
+    }
+
+    static func above(_ root: AXUIElement) -> Self {
+        var node = root
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(root, &owner) == .success else { return Self() }
+        var parentIsList = false
+        for depth in 0..<32 {
+            guard let parent = observedAXParent(node), !CFEqual(parent, node) else { break }
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(parent, &pid) == .success, pid == owner else { break }
+            let role = AXNodeReader.stringAttribute(parent, kAXRoleAttribute)
+            guard role.status == .complete, let name = role.value,
+                  name != kAXWindowRole, name != kAXSheetRole, name != kAXApplicationRole else { break }
+            if depth == 0 { parentIsList = name == kAXListRole }
+            if name == kAXBrowserRole { return Self(insideBrowser: true, parentIsList: parentIsList) }
+            node = parent
+        }
+        return Self()
+    }
+}
+
 enum AXNodeReader {
     static func read(
         root: AXUIElement,
         windowBounds: CGRect,
         maximumDepth: Int = maximumAXDepth,
         recoverFocusedBranch: Bool = false,
+        subtree: Bool = false,
         budget: AXObservationBudget? = nil
     ) -> AXNode {
         let restore = budget?.install()
@@ -1556,6 +1598,7 @@ enum AXNodeReader {
             provider: SystemAXNodeAttributeProvider(element: root, recoverFocusedBranch: recoverFocusedBranch),
             windowBounds: windowBounds,
             maximumDepth: maximumDepth,
+            browser: subtree ? .above(root) : .init(),
             budget: budget
         )
         PopupAXDiagnostics.recordIfNeeded(root: root, tree: tree, windowBounds: windowBounds)
@@ -1566,6 +1609,7 @@ enum AXNodeReader {
         provider: any AXNodeAttributeProvider,
         windowBounds: CGRect,
         maximumDepth: Int = maximumAXDepth,
+        browser: SaveBrowserAncestry = .init(),
         budget: AXObservationBudget? = nil
     ) -> AXNode {
         let restore = budget?.install()
@@ -1576,6 +1620,7 @@ enum AXNodeReader {
             windowBounds: windowBounds,
             depth: 0,
             maximumDepth: max(1, min(maximumDepth, maximumAXTraversalDepth)),
+            browser: browser,
             state: &state
         )
     }
@@ -1622,6 +1667,7 @@ enum AXNodeReader {
         windowBounds: CGRect,
         depth: Int,
         maximumDepth: Int,
+        browser: SaveBrowserAncestry,
         state: inout ReadState
     ) -> AXNode {
         // Read role/subrole before the value. AX secure fields frequently use
@@ -1650,6 +1696,7 @@ enum AXNodeReader {
                     windowBounds: windowBounds,
                     depth: depth + 1,
                     maximumDepth: maximumDepth,
+                    browser: browser.below(role),
                     state: &state
                 ))
             }
@@ -1666,8 +1713,10 @@ enum AXNodeReader {
         // Any accessor, including empty children or the final source lookup,
         // can consume the soft budget. Publish partial evidence, not a complete
         // empty tree; do not expose a reference obtained past the deadline.
+        let isFileRow = browser.insideBrowser && browser.parentIsList && ["AXGroup", "AXRow", "AXCell"].contains(role)
+        let path = isFileRow && !secure && state.budget?.available != false ? saveBrowserRowPath(provider) : nil
         let contentExpired = state.budget?.available == false
-        return AXNode(
+        var node = AXNode(
             role: role,
             subrole: subrole,
             label: label,
@@ -1687,6 +1736,8 @@ enum AXNodeReader {
             sourceElement: contentExpired ? nil : sourceElement,
             childrenTruncated: childrenTruncated || contentExpired
         )
+        if !contentExpired { node.saveRowPath = path }
+        return node
     }
 
     static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> BoundedAXStringResult {
@@ -1990,6 +2041,11 @@ private final class SystemAXNodeAttributeProvider: AXNodeAttributeProvider {
                 let (error, value) = observationAXAttribute(node, kAXParentAttribute)
                 return error == .success ? decodeAXElement(value) : nil
             })
+    }
+
+    func fileURL() -> URL? {
+        let (status, raw) = observationAXAttribute(element, kAXURLAttribute)
+        return status == .success ? raw as? URL : nil
     }
 
     func sourceElement() -> AXUIElement? { element }

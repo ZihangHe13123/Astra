@@ -128,15 +128,52 @@ private func panelRole(_ e: AXUIElement) -> String? {
     return read.status == .complete ? read.value : nil
 }
 
-private func localItemURL(_ e: AXUIElement) -> SaveBrowserItem? {
-    let (status, raw) = observationAXAttribute(e, kAXURLAttribute)
-    guard status == .success, let url = raw as? URL, url.isFileURL,
+private func localItemURL(_ url: URL?) -> SaveBrowserItem? {
+    guard let url, url.isFileURL,
           url.host == nil || url.host == "" || url.host == "localhost",
           url.path.hasPrefix("/"), url.path.utf8.count <= 4096, url.query == nil, url.fragment == nil,
           !url.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
           let resolved = canonicalSaveItem(url)
     else { return nil }
     return SaveBrowserItem(original: URL(fileURLWithPath: url.path), resolved: resolved)
+}
+
+private func localItemURL(_ e: AXUIElement) -> SaveBrowserItem? {
+    let (status, raw) = observationAXAttribute(e, kAXURLAttribute)
+    return status == .success ? localItemURL(raw as? URL) : nil
+}
+
+struct SaveRowPath {
+    let path: String
+    let kind: String
+}
+
+func saveRowProperties(_ url: URL) -> (directory: Bool, package: Bool, local: Bool)? {
+    guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .volumeIsLocalKey]),
+          let directory = values.isDirectory, let package = values.isPackage, let local = values.volumeIsLocal
+    else { return nil }
+    return (directory, package, local)
+}
+
+func saveBrowserRowPath(_ row: any AXNodeAttributeProvider) -> SaveRowPath? {
+    let url: URL?
+    if let rowURL = row.fileURL() {
+        url = rowURL
+    } else {
+        // A bounded read must distinguish a unique text child from a truncated list.
+        let children = row.children(remaining: maximumAXNodes + 1)
+        guard children.count <= maximumAXNodes else { return nil }
+        let fields = children.filter {
+            let role = $0.stringValue(for: kAXRoleAttribute)
+            return role.status == .complete && role.value == kAXTextFieldRole
+        }
+        guard fields.count == 1 else { return nil }
+        url = fields[0].fileURL()
+    }
+    guard let item = localItemURL(url), let properties = row.fileProperties(item.resolved), properties.local,
+          !item.resolved.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    else { return nil }
+    return SaveRowPath(path: item.resolved.path, kind: properties.directory && !properties.package ? "directory" : "file")
 }
 
 private func columnSelection(_ column: AXUIElement) -> SaveBrowserSelection? {

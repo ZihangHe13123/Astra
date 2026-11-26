@@ -2319,6 +2319,7 @@ final class SystemWindowObserver: WindowObserving {
                         rootIsExpectedWindow: CFEqual(serializationRoot, expectedAfter)
                     ),
                     recoverFocusedBranch: subtree == nil && CFEqual(serializationRoot, expectedAfter),
+                    subtree: subtree != nil,
                     budget: contentBudget
                 ) }
                 try budget.check()

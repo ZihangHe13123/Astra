@@ -85,8 +85,19 @@ def save_as_navigation_item(tree: Mapping, reference: str) -> Mapping | None:
     return None
 
 
-def save_as_folder_destination(node: Mapping, panel: Mapping) -> Path | None:
-    if node.get("enabled") is False or panel.get("directory_status") not in VERIFIED_SAVE_DIRECTORY:
+def save_as_folder_destination(node: Mapping, panel: Mapping, *, use_row_path: bool = False) -> Path | None:
+    if node.get("enabled") is False:
+        return None
+    if use_row_path and "local_path" in node:
+        raw = node["local_path"]
+        if node.get("local_kind") != "directory" or not isinstance(raw, str) or not raw.isprintable():
+            return None
+        path = Path(raw)
+        try:
+            return path if path.is_absolute() and path.is_dir() else None
+        except (OSError, ValueError):
+            return None
+    if panel.get("directory_status") not in VERIFIED_SAVE_DIRECTORY:
         return None
     directory = panel.get("directory")
     if not isinstance(directory, str) or not os.path.isabs(directory):

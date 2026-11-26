@@ -2610,7 +2610,11 @@ def register_computer_tools(
         if action.type == "scroll":
             return navigation_item is not None
         if action.type == "double_click":
-            return navigation_item is not None and save_as_folder_destination(navigation_item, panel) is not None
+            use_row_path = (action.element_ref is not None and action.x is None and action.y is None
+                            and "save_row_path_v1" in observation_capabilities(tree))
+            return navigation_item is not None and save_as_folder_destination(
+                navigation_item, panel, use_row_path=use_row_path,
+            ) is not None
         if reference in {filename, chooser} or navigation_item is not None:
             return True
         label = str(element.get("label") or element.get("title") or "").strip().casefold()
@@ -5377,6 +5381,17 @@ def register_computer_tools(
         if background.risk in {ComputerRisk.PROHIBITED, ComputerRisk.HIGH_IMPACT}:
             revoke_write_lease()
         intent = save_as_scope_for(prepared, background)
+        if (intent is not None and context.get("window_identity_ref") == intent.panel
+                and len(prepared.actions) == 1 and isinstance(raw_tree, Mapping)):
+            action = prepared.actions[0]
+            if action.type == "double_click" and action.element_ref and action.x is None and action.y is None:
+                row = save_as_navigation_item(raw_tree, action.element_ref)
+                use_row_path = "save_row_path_v1" in observation_capabilities(raw_tree)
+                if row is not None and (plan.action_classes == ("open",) or (use_row_path and "local_path" in row)):
+                    panel = raw_tree.get("standard_save_panel")
+                    prepared.save_as_navigation_destination = save_as_folder_destination(
+                        row, panel if isinstance(panel, Mapping) else {}, use_row_path=use_row_path,
+                    )
         if background.handoff_required:
             prepared.decision = background
             return None
@@ -5389,14 +5404,6 @@ def register_computer_tools(
                 return None
             if intent is not None and background.risk is not ComputerRisk.OBSERVE:
                 prepared.covered_save_as_intent = intent
-                if (context.get("window_identity_ref") == intent.panel
-                        and plan.action_classes == ("open",) and len(prepared.actions) == 1):
-                    action = prepared.actions[0]
-                    if action.type == "double_click" and action.element_ref and isinstance(raw_tree, Mapping):
-                        row = save_as_navigation_item(raw_tree, action.element_ref)
-                        panel = raw_tree.get("standard_save_panel")
-                        if row is not None and isinstance(panel, Mapping):
-                            prepared.save_as_navigation_destination = save_as_folder_destination(row, panel)
                 if prepared.reserve_new_copy and background.saved_copy_readback:
                     record_copy_readback(prepared, has_wps_panel_capability(prepared.policy_context or {}, raw_tree))
                 return None
