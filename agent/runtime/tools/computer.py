@@ -651,6 +651,8 @@ def _save_panel_commit(action: ComputerAction, panel: Mapping[str, Any], context
         return any(hit is button for hit in trusted_action_elements(context, action.to_mapping()))
     if action.type != "keypress" or action.key != "return" or action.modifiers:
         return False
+    if action.save_new_copy_to is None and (context.get("save_panel_overwrite") or {}).get("default_is_replace") is True:
+        return False
     target = action.element_ref or context.get("focused_element_ref")
     return bool(action.save_new_copy_to or (target and target in (commit, panel.get("filename_element_ref"))))
 
@@ -2918,6 +2920,7 @@ def register_computer_tools(
                         "focused_dialog_document_identity_ref": _trusted_text(raw_window.get("focused_dialog_document_identity_ref"), 256),
                         "window_title": _trusted_text(raw_window.get("title"), 1_000),
                         "window_role": _trusted_text(raw_window.get("role"), 256),
+                        "binding_reason": _trusted_text(raw_window.get("binding_reason"), 128),
                         "known_path": _approval_safe_path(
                             raw_window.get("document_path")
                             or raw_window.get("file_path")
@@ -3290,12 +3293,23 @@ def register_computer_tools(
                     # helper-observed AXWindow that actions actually target.
                     snapshot_target["window_title"] = observed_title
         notice_button = search_finished_button(snapshot_target, raw_tree)
+        overwrite = (raw_tree.get("save_panel_overwrite")
+                     if "save_panel_overwrite_v1" in observation_capabilities(raw_tree) else None)
+        if not (isinstance(overwrite, Mapping) and isinstance(overwrite.get("replace_ref"), str)
+                and type(overwrite.get("default_is_replace")) is bool
+                and elements.get(overwrite["replace_ref"], {}).get("role") == "AXButton"):
+            overwrite = None
         if write_lease_notice and write_window() == write_lease_notice and not notice_button:
             revoke_write_lease()
         trusted_snapshot.clear()
         trusted_snapshot.update({
             **snapshot_target,
             "wps_search_finished_button": notice_button,
+            "save_panel_overwrite": overwrite,
+            "nested_overwrite_panel": bool(overwrite and snapshot_target.get("window_role") == "AXSheet"
+                and any(w.get("binding_reason") == "covered_by_save_panel_overwrite"
+                        and w.get("window_identity_ref") == snapshot_target.get("parent_window_identity_ref")
+                        for w in trusted_catalog.get(str(snapshot_target.get("app_ref") or ""), {}).get("windows", {}).values())),
             "wps_find_dialog": wps_find_dialog(snapshot_target, raw_tree),
             "session_id": manager.session_id,
             "snapshot_id": snapshot.snapshot_id,
@@ -5226,9 +5240,10 @@ def register_computer_tools(
                     prepared.failure = _failure("save_destination_mismatch", "The requested save path differs from the approved new copy.")
                     return None
             panel = raw_tree.get("standard_save_panel") if isinstance(raw_tree, Mapping) else None
+            overwrite_default = (context.get("save_panel_overwrite") or {}).get("default_is_replace") is True
             if requested is None and (
                 isinstance(panel, Mapping) and any(_save_panel_commit(a, panel, context) for a in prepared.actions)
-                or any(a.type == "keypress" and a.key == "return" and not a.modifiers for a in prepared.actions)
+                or not overwrite_default and any(a.type == "keypress" and a.key == "return" and not a.modifiers for a in prepared.actions)
             ):
                 # Return can commit this dialog. It may not inherit approval without an exact save path.
                 revoke_save_as_intent()

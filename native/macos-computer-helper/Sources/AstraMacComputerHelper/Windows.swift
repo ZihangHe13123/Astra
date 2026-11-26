@@ -190,6 +190,7 @@ struct CatalogWindowIdentityKey: Hashable {
 struct CatalogWindowIdentityRecord {
     let element: AXUIElement
     let reference: String
+    var standardSaveSheet = false
 }
 
 func catalogWindowJSON(
@@ -1505,6 +1506,7 @@ final class SystemWindowObserver: WindowObserving {
         var localTargets: [String: WindowTarget] = [:]
         var localWindowIdentities: [CatalogWindowIdentityKey: [CatalogWindowIdentityRecord]] = [:]
         var sheetParents: [String: (CatalogWindowIdentityKey, AXUIElement)] = [:]
+        var overwriteSheets = Set<String>()
         var usedWindowIdentityReferences: Set<String> = []
         var grouped: [pid_t: (
             appRef: String,
@@ -1547,16 +1549,31 @@ final class SystemWindowObserver: WindowObserving {
             )
             let accessibilityTrusted = permissions.accessibilityTrusted
             try budget.check()
-            let axWindow: AXUIElement?
+            var axWindow: AXUIElement?
             var bindingReason: String?
+            var coveredSavePanel = false
+            var overwriteParent: (element: AXUIElement, windowID: CGWindowID)?
             if accessibilityTrusted {
                 if let catalogAXWindowMatcher {
                     axWindow = catalogAXWindowMatcher(AXUIElementCreateApplication(window.pid), target)
                 } else {
                     let inventory = inventories.value(for: window.pid) {
-                        catalogAXWindows?(window.pid) ?? catalogAXWindowRecords(pid: window.pid)
+                        if let catalogAXWindows { return catalogAXWindows(window.pid) }
+                        let panels = previousIdentities.filter { $0.key.pid == window.pid }.values
+                            .flatMap { $0 }.filter(\.standardSaveSheet).map(\.element)
+                        return catalogAXWindowRecords(pid: window.pid, knownSavePanels: panels)
                     }
                     axWindow = matchingCatalogAXWindow(target: target, records: inventory) { bindingReason = $0 }
+                    if let matched = axWindow, let record = inventory.first(where: { CFEqual($0.element, matched) }),
+                       record.coveredSavePanel || record.overwriteParent != nil {
+                        if record.windowID == window.windowID && record.bounds == window.bounds {
+                            coveredSavePanel = record.coveredSavePanel
+                            overwriteParent = record.overwriteParent
+                        } else {
+                            axWindow = nil
+                            bindingReason = "window_bounds_mismatch"
+                        }
+                    }
                 }
             } else { axWindow = nil }
             let documentPath: String?
@@ -1586,10 +1603,17 @@ final class SystemWindowObserver: WindowObserving {
                 let token = reusable ?? opaqueReference(prefix: "identity")
                 usedWindowIdentityReferences.insert(token)
                 localWindowIdentities[key, default: []].append(
-                    CatalogWindowIdentityRecord(element: axWindow, reference: token)
+                    CatalogWindowIdentityRecord(element: axWindow, reference: token,
+                        standardSaveSheet: coveredSavePanel || (AXNodeReader.stringAttribute(axWindow, kAXRoleAttribute).value == kAXSheetRole
+                            && isStandardSavePanelRoot(axWindow)))
                 )
                 windowIdentityRef = token
-                if AXNodeReader.stringAttribute(axWindow, kAXRoleAttribute).value == kAXSheetRole,
+                if let parent = overwriteParent {
+                    overwriteSheets.insert(windowRef)
+                    let key = CatalogWindowIdentityKey(pid: window.pid, windowID: parent.windowID,
+                                                       axIdentity: catalogAXIdentityHash(parent.element))
+                    sheetParents[windowRef] = (key, parent.element)
+                } else if !coveredSavePanel, AXNodeReader.stringAttribute(axWindow, kAXRoleAttribute).value == kAXSheetRole,
                    attachedSheetRoot(axWindow, pid: window.pid) != nil,
                    let parent = observedAXParent(axWindow), let parentID = observedAXWindowID(parent) {
                     let key = CatalogWindowIdentityKey(pid: window.pid, windowID: parentID,
@@ -1608,6 +1632,14 @@ final class SystemWindowObserver: WindowObserving {
                 exactAXWindowFound: axWindow != nil,
                 windowIdentityRef: windowIdentityRef
             )
+            if coveredSavePanel {
+                windowValues["bindable"] = .bool(false)
+                windowValues["binding_status"] = .string("ax_window_unmatched")
+                windowValues["binding_reason"] = .string("covered_by_save_panel_overwrite")
+                values.windows.append(.object(windowValues))
+                grouped[window.pid] = values
+                continue  // Retain the original identity but publish no actionable target.
+            }
             if let bindingReason { windowValues["binding_reason"] = .string(bindingReason) }
             var catalogTarget = target
             if let axWindow {
@@ -1653,7 +1685,9 @@ final class SystemWindowObserver: WindowObserving {
                 "name": .string(bounded(value.name)),
                 "bundle_id": value.bundleID.map { .string(bounded($0)) } ?? .null,
                 "app_version": value.appVersion.map { .string(bounded($0)) } ?? .null,
-                "windows": .array(relatedWindows),
+                "windows": .array(completeOverwriteCatalogPairs(relatedWindows, overwriteSheets: overwriteSheets) {
+                    localTargets.removeValue(forKey: $0)
+                }),
             ])
         }.sorted { lhs, rhs in
             appName(lhs) < appName(rhs)
@@ -2370,12 +2404,13 @@ final class SystemWindowObserver: WindowObserving {
                 let savePanel = subtree == nil ? standardSavePanelObservation(
                     tree: tree, window: serializationRoot, budget: contentBudget
                 ) : nil
+                let overwrite = savePanelOverwriteObservation(tree: tree, pid: target.pid, budget: contentBudget)
                 metrics.recordContentBudget(contentBudget)
                 try budget.check()
                 if let subtree, !axSubtreeBelongsToWindow(subtree, window: expectedAfter, pid: target.pid) {
                     throw WindowObservationError.staleTarget
                 }
-                return (tree: tree, detail: detail, defaultButton: defaultButton, savePanel: savePanel)
+                return (tree: tree, detail: detail, defaultButton: defaultButton, savePanel: savePanel, overwrite: overwrite)
             } catch let error as WindowObservationError {
                 if !budget.available { throw WindowObservationError.observationTimedOut }
                 throw error
@@ -2401,7 +2436,8 @@ final class SystemWindowObserver: WindowObserving {
                     ]),
                     "backing_scale": .number(Double(backingScale)),
                     "capture_bounds": CGRectJSON.encode(captureBounds),
-                    "ax_tree": snapshotAXTreeJSON(prepared.tree, subtree: subtree != nil, standardSavePanel: prepared.savePanel),
+                    "ax_tree": snapshotAXTreeJSON(prepared.tree, subtree: subtree != nil, standardSavePanel: prepared.savePanel,
+                                                  savePanelOverwrite: prepared.overwrite),
                     "has_default_button": .bool(prepared.defaultButton.hasDefaultButton),
                 ]
                 if let elementRef = prepared.defaultButton.elementRef {

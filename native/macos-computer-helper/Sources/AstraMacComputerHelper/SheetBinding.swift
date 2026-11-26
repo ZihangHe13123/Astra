@@ -201,10 +201,40 @@ func retryingTransientRead<Value>(
 }
 
 func completeObservedAXWindows(_ app: AXUIElement) -> [AXUIElement]? {
-    guard let windows = retryingTransientRead({
+    completeObservedAXWindows(app, nestedOverwrite: { _, _ in })
+}
+
+func completeObservedAXWindows(_ app: AXUIElement, knownSavePanels: [AXUIElement] = [],
+                               nestedOverwrite: (AXUIElement, AXUIElement) -> Void) -> [AXUIElement]? {
+    guard var windows = retryingTransientRead({
         completeAXElementArray(app, attribute: kAXWindowsAttribute, maximum: maximumObservedWindows)
     }) else { return nil }
     guard windows.count < maximumObservedWindows, let owner = observedAXPID(app) else { return windows }
+    let nativeFocus = decodeAXElement(observationAXAttribute(app, kAXFocusedWindowAttribute).1)
+    var candidates = Set([nativeFocus].compactMap { $0 })
+    // Retained panels are lookup hints only. Re-prove process, native parent,
+    // surface identity and the alert content even if keyboard focus moved away.
+    for panel in knownSavePanels where observedAXPID(panel) == owner && isStandardSavePanelRoot(panel) {
+        for child in completeAXElementArray(panel, attribute: kAXChildrenAttribute, maximum: 192) ?? []
+            where AXNodeReader.stringAttribute(child, kAXRoleAttribute).value == kAXSheetRole {
+            candidates.insert(child)
+        }
+    }
+    let confirmed = candidates.compactMap { child in
+        nestedOverwritePanel(for: child, pid: owner, documents: windows).map { (child, $0) }
+    }
+    if confirmed.count == 1, let (child, panel) = confirmed.first, windows.count <= maximumObservedWindows - 2 {
+        nestedOverwrite(child, panel)
+        return windows.filter { !CFEqual($0, child) && !CFEqual($0, panel) } + [panel, child]
+    }
+    // A failed nested overwrite proof cannot fall through to a generic sheet match.
+    func nestedInSaveSheet(_ item: AXUIElement) -> Bool {
+        guard AXNodeReader.stringAttribute(item, kAXRoleAttribute).value == kAXSheetRole,
+              let parent = observedAXParent(item), AXNodeReader.stringAttribute(parent, kAXRoleAttribute).value == kAXSheetRole
+        else { return false }
+        return isStandardSavePanelRoot(parent)
+    }
+    windows.removeAll(where: nestedInSaveSheet)
     let (error, value) = observationAXAttribute(app, kAXFocusedUIElementAttribute)
     guard error == .success, let focused = decodeAXElement(value) else { return windows }
     var result = windows
@@ -216,7 +246,7 @@ func completeObservedAXWindows(_ app: AXUIElement) -> [AXUIElement]? {
     }
     let sheets = observedFocusedSheetChain(parents: parents, focused: focused, owner: owner,
                                           maximumSheets: maximumObservedWindows - windows.count)
-    for sheet in sheets {
+    for sheet in sheets where !nestedInSaveSheet(sheet) {
         if !result.contains(where: { CFEqual($0, sheet) }) { result.append(sheet) }
     }
     return result

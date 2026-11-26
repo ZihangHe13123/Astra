@@ -236,15 +236,19 @@ struct LiveSavePanel {
     var evidence: JSONValue { standardSavePanelFields(fields, complete: true) }
 }
 
+func isStandardSavePanelRoot(_ root: AXUIElement,
+                             read: (AXUIElement, String) -> (AXError, CFTypeRef?) = observationAXAttribute) -> Bool {
+    guard read(root, "AXIdentifier").1 as? String == "save-panel" else { return false }
+    let role = read(root, "AXRole").1 as? String
+    return role == "AXSheet" || (role == "AXWindow" && read(root, "AXSubrole").1 as? String == "AXDialog")
+}
+
 func readStandardSavePanel(_ root: AXUIElement, budget: AXObservationBudget,
                           reference: (AXUIElement) -> String? = { _ in nil }) -> LiveSavePanel? {
     guard budget.available else { return nil }
     let restore = budget.install()
     defer { restore() }
-    let role = panelRole(root)
-    guard role == kAXSheetRole as String || (role == kAXWindowRole as String &&
-              AXNodeReader.stringAttribute(root, kAXSubroleAttribute).value == kAXDialogSubrole as String),
-          AXNodeReader.stringAttribute(root, kAXIdentifierAttribute).value == "save-panel" else { return nil }
+    guard isStandardSavePanelRoot(root) else { return nil }
     let containers: Set<String> = ["AXGroup", "AXSplitGroup", "AXScrollArea", "AXToolbar", "AXBox"]
     var next = [root], fields: [StandardSavePanelField] = [], browsers: [AXUIElement] = [], commits: [AXUIElement] = []
     var nameFields: [AXUIElement] = []
