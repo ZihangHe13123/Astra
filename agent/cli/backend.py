@@ -1265,6 +1265,7 @@ async def _main(startup_started: float):
             finally:
                 approval_resolutions.pop(request_id, None)
 
+        outcome.resolving = True
         approval_resolutions[request_id] = asyncio.create_task(resolve(), name="approval-resolution")
         return True
 
@@ -1299,11 +1300,17 @@ async def _main(startup_started: float):
             raise ApprovalError("approval_storage_error") from exc
         finally:
             creating_approvals.discard(request_id)
-        outcome = ChatApprovalOutcome()
+        weixin = channel_name == "weixin"
+        outcome = ChatApprovalOutcome(finished=asyncio.get_running_loop().create_future() if weixin else None)
+
+        def start_channel_clock(cutoff: float) -> None:
+            if request_id in pending_tool_approvals:
+                approval_deadlines[request_id] = cutoff
+
         try:
             pending_tool_approvals[request_id] = future, outcome
             approval_offers[request_id] = tuple(choices)
-            if timeout_seconds is not None:
+            if timeout_seconds is not None and not weixin:
                 approval_deadlines[request_id] = asyncio.get_running_loop().time() + timeout_seconds
             if request.get("kind") == "computer_foreground_takeover":
                 pending_foreground_approvals.add(request_id)
@@ -1329,7 +1336,8 @@ async def _main(startup_started: float):
                 return await await_chat_approval(
                     manager.approver(channel_name) if manager is not None else None, active_channel_message.get(),
                     request, future, lambda choice: resolve_tool_approval(request_id, choice, source=channel_name),
-                    deadline=approval_deadlines[request_id], timeout=channel_approvals.APPROVAL_SECONDS, outcome=outcome,
+                    deadline=approval_deadlines.get(request_id), on_delivered=start_channel_clock if weixin else None,
+                    timeout=channel_approvals.APPROVAL_SECONDS, outcome=outcome,
                     expire=lambda: resolve_tool_approval(request_id, "", human=False, expired=True, source="timer"),
                     resolve_delivery=lambda choice, identity: resolve_tool_approval(
                         request_id, choice, source=channel_name, delivery_id=identity),
@@ -1349,6 +1357,8 @@ async def _main(startup_started: float):
                     logger.exception("approval inbox cancel failed request_id=%s", request_id)
             raise
         finally:
+            if outcome.finished is not None:
+                outcome.finished.set_result(None)
             approval_deadlines.pop(request_id, None)
             approval_offers.pop(request_id, None)
             pending_tool_approvals.pop(request_id, None)

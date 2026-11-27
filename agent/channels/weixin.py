@@ -792,6 +792,14 @@ def typing_pause(text: str) -> float:
 
 
 @dataclass
+class _WeixinApprovalQueue:
+    # Dict order is registration order. The head owns the wire until its presentation ends.
+    cards: dict[ChatApproval, asyncio.Event] = field(default_factory=dict)
+    notices: asyncio.Lock = field(default_factory=asyncio.Lock)
+    announced: int = 0
+
+
+@dataclass
 class _WeixinOffer:
     """A delivery window for one card. Closing it releases the waiting turn and its message."""
 
@@ -800,8 +808,9 @@ class _WeixinOffer:
     send_after: int | None
     reject_late: Callable[[str, str], None] | None
     outcome: ChatApprovalOutcome
+    code: str
     delivered_second: int | None = None
-    code: str = ""
+    attempted: bool = False
 
     def sent_before(self, second: int) -> bool:
         return (self.delivered_second is not None and self.delivered_second < second
@@ -871,6 +880,7 @@ class WeixinAdapter(ChannelAdapter):
         self._tickets: dict[str, tuple[str, float]] = {}
         # Approvals waiting for the person's 同意/拒绝, by sender, and chats whose "typing…" is paused meanwhile.
         self._approvals: dict[str, _WeixinOffer] = {}
+        self._approval_queues: dict[str, _WeixinApprovalQueue] = {}
         # All delivery addresses still identify numbered replies and replies received during the next card.
         self._approval_history: deque[tuple[float, _WeixinOffer]] = deque(maxlen=_SEEN_LIMIT)
         self._poll_second: int | None = None
@@ -1279,32 +1289,90 @@ class WeixinAdapter(ChannelAdapter):
     def approval_prompt_limit(self) -> int:
         return self.config.max_output_chars
 
+    def _dequeue_approval(self, sender: str, owner: ChatApproval) -> None:
+        queue = self._approval_queues.get(sender)
+        if queue is None or owner not in queue.cards:
+            return
+        was_head = next(iter(queue.cards)) is owner
+        queue.cards.pop(owner).set()
+        if was_head:
+            queue.announced = 0
+            while queue.cards:
+                candidate, ready = next(iter(queue.cards.items()))
+                ready.set()
+                if candidate.can_present:
+                    break
+                del queue.cards[candidate]
+        if not queue.cards:
+            del self._approval_queues[sender]
+
+    async def _announce_approval_queue(self, sender: str, queue: _WeixinApprovalQueue) -> None:
+        async with queue.notices:
+            active = self._approvals.get(sender)
+            if self._approval_queues.get(sender) is not queue or active is None or active.owner is None:
+                return
+            head = active.owner
+            if (not head.delivered or not head.can_present or self._account is None
+                    or active.peer != (self._account.account_id, sender)):
+                return
+            count = sum(1 for card in queue.cards if card is not head and card.can_present)
+            if count != queue.announced:
+                queue.announced = count
+                if count:
+                    await self._approval_notice(sender, f"后面还有 {count} 张待批")
+
     async def ask_approval(self, message: ChannelMessage, prompt: str, answer: ChatApproval) -> bool:
-        """Reserve before any I/O. A competing request stays desktop-only, never queued."""
+        """Queue in arrival order. Only the current, unanswered head can send a prompt."""
         sender = message.sender_id
-        if not sender or message is not answer.message or answer.closed or sender in self._approvals:
+        if not sender or message is not answer.message or not answer.can_present:
             return False
         account, client = self._account, self._client
         if account is None or client is None:
             raise WeixinError("the WeChat channel is not online")
-        offer = _WeixinOffer((account.account_id, sender), answer, self._poll_second, answer.reject_late, answer.outcome)
+        queue = self._approval_queues.setdefault(sender, _WeixinApprovalQueue())
+        if answer in queue.cards:
+            return False
+        ready = queue.cards[answer] = asyncio.Event()
+        if len(queue.cards) > 1:
+            try:
+                await self._announce_approval_queue(sender, queue)
+                await ready.wait()
+            except asyncio.CancelledError:
+                self._dequeue_approval(sender, answer)
+                raise
+        if (not answer.can_present or self._account is not account or self._client is not client
+                or next(iter(queue.cards), None) is not answer):
+            self._dequeue_approval(sender, answer)
+            return False
+
+        offer = _WeixinOffer((account.account_id, sender), answer, self._poll_second, answer.reject_late,
+                             answer.outcome, answer.code)
         self._approvals[sender] = offer
         self._typing_paused.add(sender)
         await self._typing(sender, _TYPING_STOP)
-        # A preceding typing/config receipt may give a newer lower bound even
-        # when consecutive tools ask for cards inside the same inbound turn.
+        if not answer.can_present or self._account is not account or self._client is not client:
+            return False
+        # Sample the send bounds at promotion, never at queue registration.
         if isinstance(client, IlinkClient) and client.server_second is not None:
             offer.send_after = max(offer.send_after or 0, client.server_second)
+        offer.attempted = True
         offer.delivered_second = await self._send_piece(client, account, sender, prompt)
-        answer.delivered = True
+        answer.mark_delivered()
+        await self._announce_approval_queue(sender, queue)
         return True
 
     async def end_approval(self, owner: ChatApproval, notice: str = "") -> None:
         sender = owner.message.sender_id
-        offer = self._approvals.get(sender)
-        if offer is None or offer.owner is not owner or owner.ending:
+        if owner.ending:
             return
         owner.closed = owner.ending = True
+        offer = self._approvals.get(sender)
+        if offer is None or offer.owner is not owner:
+            self._dequeue_approval(sender, owner)
+            queue = self._approval_queues.get(sender)
+            if queue is not None:
+                await self._announce_approval_queue(sender, queue)
+            return
         closed_at = time.monotonic()
         try:
             account, client = self._account, self._client
@@ -1315,7 +1383,15 @@ class WeixinAdapter(ChannelAdapter):
             del self._approvals[sender]
             self._typing_paused.discard(sender)
             offer.owner = None
-            self._approval_history.append((closed_at, offer))
+            if offer.attempted:
+                self._approval_history.append((closed_at, offer))
+            finished = owner.outcome.finished
+            if owner.delivered and finished is not None and not finished.done():
+                # A vote at the deadline may still be committing. Keep its FIFO
+                # position, without blocking backend cancellation or receipt delivery.
+                finished.add_done_callback(lambda _: self._dequeue_approval(sender, owner))
+            else:
+                self._dequeue_approval(sender, owner)
 
     def _recent_offers(self, peer: tuple[str, str]) -> list[_WeixinOffer]:
         cutoff = time.monotonic() - _LATE_APPROVAL_SECONDS
@@ -1392,14 +1468,18 @@ class WeixinAdapter(ChannelAdapter):
                 if owner.delivered and owner(decision, identity) is not False:
                     logger.info("weixin approval answered in the chat: %s", decision)
                 return True
+            if (owner is None and not target.outcome.state and not target.outcome.resolving
+                    and target.outcome.finished is not None and not target.outcome.finished.done()):
+                # A lost send acknowledgement can leave a numbered card visible on the phone
+                # and still pending on the desktop. It has no verified WeChat voting window.
+                await self._approval_notice(sender, "这张审批尚未确认送达微信，请在桌面查看并作答。")
+                return True
             if target.reject_late:
                 target.reject_late(decision, identity)
         if (target is not None or active is None or active.owner is None or active.owner.closed
                 or self._approvals.get(sender) is not active):
             await self._approval_notice(sender, "这张审批已经结束，需要重新请求。")
         elif active.owner.delivered:
-            if not active.code:
-                active.code = secrets.token_hex(6)
             await self._approval_notice(sender, "无法确定答复对应哪张审批。请核对当前卡片后重新回复原选项，"
                                                f"并在末尾加上 #{active.code}。")
         else:

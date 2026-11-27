@@ -1,11 +1,8 @@
-"""Approving a tool call from the chat that asked for it, the way Hermes Agent does.
+"""Collect a tool decision from the person whose chat requested it.
 
-A channel turn that needs an approval sends the request to the person whose message started
-the turn and waits for their answer: 同意 runs it once, 拒绝 does not. Only that person can
-answer, only while a request waits, and only with a message that is nothing but a short yes or
-no. The channel checks the delivery window or requests a card-specific reply. If time runs out,
-the request expires and the person is told it did not run. A desktop window showing the same
-request can still answer first.
+WeChat presents one numbered card at a time to each sender. Its reply deadline
+starts when iLink accepts the card. A desktop showing the same pending request
+can answer even while the card is queued for WeChat.
 """
 
 from __future__ import annotations
@@ -13,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -59,6 +57,10 @@ class ChatApprovalOutcome:
     """The inbox terminal state, also available after the channel releases the waiting turn."""
 
     state: str = ""
+    resolving: bool = False
+    # The host releases the next WeChat presentation after the pending request
+    # has finished its persistence/cancellation path, even if voting closed earlier.
+    finished: asyncio.Future[None] | None = None
 
     @property
     def unanswered(self) -> bool:
@@ -78,6 +80,20 @@ class ChatApproval:
     resolve_delivery: Callable[[str, str], object] | None = None
     reject_late: Callable[[str, str], None] | None = None
     outcome: ChatApprovalOutcome = field(default_factory=ChatApprovalOutcome)
+    code: str = field(default_factory=lambda: secrets.token_hex(6))
+    withdrawn: Callable[[], bool] | None = None
+    on_delivery: Callable[[], None] | None = None
+
+    @property
+    def can_present(self) -> bool:
+        return not (self.closed or self.outcome.resolving or self.outcome.state
+                    or (self.withdrawn and self.withdrawn()))
+
+    def mark_delivered(self) -> None:
+        if not self.delivered:
+            self.delivered = True
+            if self.on_delivery is not None:
+                self.on_delivery()
 
     def __call__(self, choice: str, delivery_id: str = "") -> object:
         if self.closed:
@@ -106,24 +122,27 @@ def approval_reply(text: str) -> str | None:
     return None
 
 
-def approval_prompt(request: Mapping[str, Any], timeout: float) -> str:
+def approval_prompt(request: Mapping[str, Any], timeout: float, *, reply_code: str = "") -> str:
     """What the person reads: the action, its target with credentials hidden, and how to answer."""
-    return _chat_offer(request, timeout, private=True, limit=_CHAT_PROMPT_BYTES)[0]
+    return _chat_offer(request, timeout, private=True, limit=_CHAT_PROMPT_BYTES, reply_code=reply_code)[0]
 
 
-def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, limit: int) -> tuple[str, bool]:
+def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, limit: int,
+                reply_code: str = "") -> tuple[str, bool]:
+    footer = f"\n卡号 #{reply_code}" if reply_code else ""
+    desktop_draft = _DESKTOP_DRAFT + footer
     draft = request.get("draft")
     if "draft" in request:
         if (not private or request.get("risk") == "secret" or not isinstance(draft, Mapping)
                 or not complete_approval_draft(draft)):
-            return _DESKTOP_DRAFT, False
+            return desktop_draft, False
         for key in DRAFT_TEXT_FIELDS:
             if key not in draft:
                 continue
             text = draft[key]
             if (len(text) > (_DRAFT_CHARS if key == "text" else 500) or hide_credentials(text) != text
                     or any(not c.isprintable() and not (c == "\n" and key == "text") for c in text)):
-                return _DESKTOP_DRAFT, False
+                return desktop_draft, False
     title = str(request.get("approval_title") or request.get("operation") or f"使用工具 {request.get('tool_name') or ''}")
     target = hide_credentials(str(request.get("target") or "")).strip()
     if len(target) > _TARGET_CHARS:
@@ -150,7 +169,7 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
         else ["once", "deny"]
     if draft is not None:
         if "once" not in choices:
-            return _DESKTOP_DRAFT, False
+            return desktop_draft, False
         choices = ["once", "deny"]
     session_reply = "“本会话”这个对话里都允许"
     if request.get("kind") == "computer_foreground_takeover":
@@ -168,15 +187,15 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
         ("deny", "“丢弃”不发" if draft is not None else "“拒绝”取消"),
     ) if choice in choices]
     lines.append(f"回复{'，'.join(replies)}；{minutes} 分钟内没回复就不执行。")
-    prompt = "\n".join(lines)
+    prompt = "\n".join(lines) + footer
     if draft is not None:
         if len(prompt) > limit or len(prompt) > _CHAT_PROMPT_BYTES:
-            return _DESKTOP_DRAFT, False
+            return desktop_draft, False
         try:
             if len(prompt.encode("utf-8")) > _CHAT_PROMPT_BYTES:
-                return _DESKTOP_DRAFT, False
+                return desktop_draft, False
         except UnicodeEncodeError:
-            return _DESKTOP_DRAFT, False
+            return desktop_draft, False
     return prompt, True
 
 
@@ -189,6 +208,7 @@ async def await_chat_approval(
     *,
     timeout: float = APPROVAL_SECONDS,
     deadline: float | None = None,
+    on_delivered: Callable[[float], None] | None = None,
     expire: Callable[[], bool] | None = None,
     outcome: ChatApprovalOutcome | None = None,
     resolve_delivery: Callable[[str, str], object] | None = None,
@@ -196,8 +216,22 @@ async def await_chat_approval(
 ) -> str:
     """Wait for a human decision, with a distinct host-only deadline outcome."""
     loop = asyncio.get_running_loop()
-    if deadline is None:
+    wait_for_delivery = deadline is None and (
+        on_delivered is not None or (message is not None and message.channel == "weixin"))
+    if deadline is None and not wait_for_delivery:
         deadline = loop.time() + timeout
+    delivery: asyncio.Future[float] = loop.create_future()
+    caller = asyncio.current_task()
+
+    def withdrawn() -> bool:
+        return decision.done() or (caller is not None and caller.cancelling() > 0)
+
+    def start_reply_clock() -> None:
+        if deadline is None and not delivery.done() and not decision.done():
+            cutoff = loop.time() + timeout
+            if on_delivered is not None:
+                on_delivered(cutoff)
+            delivery.set_result(cutoff)
     notice = ""
     finished = asyncio.Event()
     sending = True
@@ -216,7 +250,9 @@ async def await_chat_approval(
             return resolve(choice)
 
         registration = owner = ChatApproval(message, answer, resolve_delivery=answer, reject_late=reject_late,
-                                           outcome=outcome or ChatApprovalOutcome())
+                                           outcome=outcome or ChatApprovalOutcome(finished=loop.create_future()),
+                                           withdrawn=withdrawn, on_delivery=start_reply_clock)
+        reply_code = registration.code if message.channel == "weixin" else ""
 
         async def present() -> None:
             nonlocal sending, can_send
@@ -225,14 +261,16 @@ async def await_chat_approval(
                     if has_draft:
                         private = not message.is_group and bool(message.sender_id) and message.sender_id == message.conversation_id
                         prompt, can_send = _chat_offer(request, timeout, private=private,
-                            limit=getattr(approver, "approval_prompt_limit", _CHAT_PROMPT_BYTES))
+                            limit=getattr(approver, "approval_prompt_limit", _CHAT_PROMPT_BYTES), reply_code=reply_code)
                     else:
-                        prompt = approval_prompt(request, timeout)
-                    registration.delivered = await approver.ask_approval(message, prompt, registration) is not False
+                        prompt = approval_prompt(request, timeout, reply_code=reply_code)
+                    if await approver.ask_approval(message, prompt, registration) is not False:
+                        registration.mark_delivered()
                 except Exception:
                     logger.exception("could not ask for approval in the %s chat", message.channel)
                 sending = False
-                await finished.wait()
+                if registration.delivered or not wait_for_delivery:
+                    await finished.wait()
             finally:
                 # If a cancelled send is still unwinding, *it* keeps its slot. A later
                 # request must not receive a reply to that late prompt or clear its listener.
@@ -254,9 +292,13 @@ async def await_chat_approval(
                 presentation.cancel()
 
     try:
-        while not decision.done() and (remaining := deadline - loop.time()) > 0:
+        if deadline is None:
+            await asyncio.wait({decision, delivery}, return_when=asyncio.FIRST_COMPLETED)
+            if delivery.done():
+                deadline = delivery.result()
+        while deadline is not None and not decision.done() and (remaining := deadline - loop.time()) > 0:
             await asyncio.wait({decision}, timeout=remaining)
-        if not decision.done():
+        if deadline is not None and not decision.done():
             # Timeout competes for the same decision as chat and desktop. If a
             # reply already won, its receipt may still be waiting on persistence.
             if expire is None:
@@ -282,5 +324,7 @@ async def await_chat_approval(
         raise
     finally:
         close_presentation()
+        if owner is not None and outcome is None and owner.outcome.finished is not None:
+            owner.outcome.finished.set_result(None)
         if presentation is not None:
             await asyncio.wait({presentation}, timeout=min(timeout, _CLEANUP_SECONDS))

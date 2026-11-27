@@ -500,6 +500,10 @@ class _ApprovalOpenAIHandler(BaseHTTPRequestHandler):
                 "path": str(self.server.target_path),
                 "content": self.server.target_content,
             })
+            calls = getattr(self.server, "approval_calls", None) or [{
+                "index": 0, "id": getattr(self.server, "call_id", "call-write-approval"), "type": "function",
+                "function": {"name": "write_file", "arguments": arguments},
+            }]
             self._sse([
                 {
                     **base,
@@ -507,12 +511,7 @@ class _ApprovalOpenAIHandler(BaseHTTPRequestHandler):
                         "index": 0,
                         "delta": {
                             "role": "assistant",
-                            "tool_calls": [{
-                                "index": 0,
-                                "id": getattr(self.server, "call_id", "call-write-approval"),
-                                "type": "function",
-                                "function": {"name": "write_file", "arguments": arguments},
-                            }],
+                            "tool_calls": calls,
                         },
                         "finish_reason": None,
                     }],

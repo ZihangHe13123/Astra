@@ -1637,10 +1637,9 @@ def test_competing_chat_approvals_never_replace_or_close_a_blocked_sender(first_
         ask = channel.ask_approval
 
         async def observed_ask(message, prompt, answer):
-            result = await ask(message, prompt, answer)
             if "SECOND" in prompt:
                 second_checked.set()
-            return result
+            return await ask(message, prompt, answer)
 
         channel.ask_approval = observed_ask
         message = ChannelMessage("weixin", OWNER, OWNER, "same turn")
@@ -1678,18 +1677,22 @@ def test_chat_approval_releases_only_its_own_registration_on_blocked_delivery(fi
     from agent.channels.approvals import await_chat_approval
 
     async def scenario():
-        entered = asyncio.Event()
+        entered, allow_delivery = asyncio.Event(), asyncio.Event()
 
         async def send(_client, _account, _sender, prompt):
             if "BLOCKED" in prompt:
                 entered.set()
-                await asyncio.Future()
+                await allow_delivery.wait()
 
         channel = _inert_approval_adapter(send)
         decision = asyncio.get_running_loop().create_future()
         task = asyncio.create_task(await_chat_approval(channel, ChannelMessage("weixin", OWNER, OWNER, "fixture"),
             {"approval_title": "BLOCKED"}, decision, decision.set_result, timeout=0.05 if finish == "timeout" else 2))
         await asyncio.wait_for(entered.wait(), 0.5)
+        if finish == "timeout":
+            await asyncio.sleep(0.08)
+            assert not decision.done() and not task.done()
+            allow_delivery.set()
         if finish == "desktop":
             decision.set_result("once")
         if finish == "cancel":
@@ -1806,34 +1809,31 @@ def test_no_answer_in_time_expires_the_person_hears_about_it_and_keys_stay_hidde
     assert "没有执行" in notice
 
 
-def test_an_approval_whose_request_could_not_be_sent_still_ends_and_answers_after_the_limit():
+def test_failed_weixin_delivery_leaves_desktop_decision_open_without_expiry():
     from agent.channels.approvals import await_chat_approval
 
-    calls: list[str] = []
-
-    class Chat:
-        async def ask_approval(self, message, prompt, answer):
-            calls.append("ask")
-            raise WeixinError("WeChat will not take a reply until this person writes to the bot again")
-
-        async def end_approval(self, message, notice=""):
-            calls.append(f"end:{bool(notice)}")
-
     async def scenario():
+        cleaned = asyncio.Event()
+        notices = []
+
+        class Chat:
+            async def ask_approval(self, _message, _prompt, _answer):
+                raise WeixinError("fixture send failed")
+
+            async def end_approval(self, _owner, notice=""):
+                notices.append(notice)
+                cleaned.set()
+
         decision = asyncio.get_running_loop().create_future()
+        task = asyncio.create_task(await_chat_approval(Chat(), ChannelMessage("weixin", OWNER, OWNER, "查一下"),
+            {"target": "ls"}, decision, decision.set_result, timeout=0.04))
+        await asyncio.wait_for(cleaned.wait(), 0.5)
+        await asyncio.sleep(0.06)
+        assert not task.done() and not decision.done() and notices == [""]
+        decision.set_result("deny")
+        assert await task == "deny"
 
-        def resolve(value):
-            if not decision.done():
-                decision.set_result(value)
-            return True
-
-        return await await_chat_approval(Chat(), ChannelMessage("weixin", OWNER, OWNER, "查一下"),
-                                         {"target": "ls"}, decision, resolve, timeout=0.05)
-
-    with pytest.raises(ApprovalError) as caught:
-        asyncio.run(scenario())
-    assert caught.value.code == "approval_timeout"
-    assert calls == ["ask", "end:True"]
+    asyncio.run(scenario())
 
 
 def test_wechat_conversations_use_the_wechat_version_of_the_persona_and_keep_it(tmp_path, monkeypatch):
@@ -2161,5 +2161,41 @@ def test_missing_ilink_response_clock_requires_a_card_bound_answer(ilink, tmp_pa
             await channel.end_approval(a)
         finally:
             await channel.stop()
+
+    asyncio.run(scenario())
+
+
+def test_weixin_queue_fifo_and_counts_are_private_to_each_sender():
+    from agent.channels.approvals import ChatApproval
+
+    async def scenario():
+        sent = []
+
+        async def send(_client, _account, sender, text):
+            sent.append((sender, text))
+
+        channel = _inert_approval_adapter(send)
+        owner_msg = ChannelMessage("weixin", OWNER, OWNER, "")
+        other_msg = ChannelMessage("weixin", STRANGER, STRANGER, "")
+        a, b, c = (ChatApproval(owner_msg, lambda _: True) for _ in range(3))
+        other = ChatApproval(other_msg, lambda _: True)
+        assert await channel.ask_approval(owner_msg, "A", a)
+        offer_b = asyncio.create_task(channel.ask_approval(owner_msg, "B", b))
+        await until(lambda: (OWNER, "后面还有 1 张待批") in sent, "one queued")
+        offer_c = asyncio.create_task(channel.ask_approval(owner_msg, "C", c))
+        await until(lambda: (OWNER, "后面还有 2 张待批") in sent, "two queued")
+        assert await asyncio.wait_for(channel.ask_approval(other_msg, "X", other), 1)
+        assert [text for peer, text in sent if peer == STRANGER] == ["X"]
+        assert not offer_b.done() and not offer_c.done()
+
+        await channel.end_approval(a)
+        assert await asyncio.wait_for(offer_b, 1) and not offer_c.done()
+        await channel.end_approval(b)
+        assert await asyncio.wait_for(offer_c, 1)
+        await channel.end_approval(c)
+        await channel.end_approval(other)
+        assert [text for peer, text in sent if peer == OWNER] == [
+            "A", "后面还有 1 张待批", "后面还有 2 张待批", "B", "后面还有 1 张待批", "C"]
+        assert not channel._approval_queues and not channel._approvals
 
     asyncio.run(scenario())

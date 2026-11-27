@@ -69,7 +69,7 @@ GrantLedger.remember = observed_grant
 call_under_test = ContextVar("fixture_call_id")
 register = ToolRegistry.register
 def observe(registry, tool, **kwargs):
-    if tool.name == 'write_file':
+    if tool.name == 'write_file' or (os.environ.get('TEST_PARALLEL_READS') and tool.name in {'read_file', 'search_text'}):
         original = tool.fn
         async def write(*args, **kwargs):
             with sqlite3.connect(os.environ['ASTRA_APPROVAL_DB']) as db:
@@ -88,8 +88,8 @@ async def observe_result(registry, name, *args, **kwargs):
         result = await execute(registry, name, *args, **kwargs)
     finally:
         call_under_test.reset(token)
-    if name == 'write_file':
-        backend._send({'type': 'fixture_registry_result', **{k: result.get(k) for k in ('code', 'error_type', 'error')}})
+    if name == 'write_file' or (os.environ.get('TEST_PARALLEL_READS') and name in {'read_file', 'search_text'}):
+        backend._send({'type': 'fixture_registry_result', 'call_id': kwargs.get('call_id'), **{k: result.get(k) for k in ('code', 'error_type', 'error')}})
     return result
 ToolRegistry.execute = observe_result
 approvals.APPROVAL_SECONDS = float(os.environ.get('TEST_APPROVAL_SECONDS', '300'))
@@ -105,7 +105,7 @@ def _send(proc, data):
 
 @contextmanager
 def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=False,
-                    storage_unavailable=False, surface="tui"):
+                    storage_unavailable=False, surface="tui", parallel_reads=False):
     state = root / "state"
     workspace = root / "project"
     workspace.mkdir()
@@ -122,6 +122,20 @@ def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=
     ilink = FakeIlink() if channel else None
     env = {"ASTRA_HOME": str(state), "TEST_APPROVAL_TRACE": str(trace), "AGENT_TOOL_POLICY": "locked",
            "TEST_APPROVAL_GRANTS": str(grants), "ASTRA_UI_SURFACE": surface}
+    if parallel_reads:
+        env["TEST_PARALLEL_READS"] = "1"
+        read_target = root / "queue-read.txt"
+        read_target.write_text("read fixture")
+        search_target = root / "queue-search"
+        search_target.mkdir()
+        (search_target / "sample.txt").write_text("search fixture")
+        server.approval_calls = [
+            {"index": i, "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+            for i, (call_id, name, args) in enumerate([
+                ("queue-read", "read_file", {"path": str(read_target)}),
+                ("queue-search", "search_text", {"pattern": "fixture", "path": str(search_target)}),
+            ])
+        ]
     proc = None
     if deferred_check:
         env["TEST_APPROVAL_DEFERRED_CHECK"] = str(root / "before-commit")
@@ -576,3 +590,54 @@ def test_old_and_new_backends_share_inbox_without_releasing_orphaned_call(tmp_pa
             assert row(run) == before and not invocations(run) and not run.grants.exists()
         finally:
             _stop_protocol_backend(proc)
+
+
+@pytest.mark.parametrize("desktop_answers_follower", [False, True])
+def test_parallel_read_calls_share_a_weixin_approval_queue(tmp_path, desktop_answers_follower):
+    with running_backend(tmp_path, channel=True, channel_timeout=20, surface="gui", parallel_reads=True) as run:
+        other = run.wait(lambda e: e.get("type") == "tool_approval_request")
+        cards = {e["call_id"]: e["request_id"] for e in (run.card, other)}
+        assert set(cards) == {"queue-read", "queue-search"}
+        wait_chat(run, lambda texts: any("后面还有 1 张待批" in t for t in texts), timeout=3)
+        prompts = lambda: [s for s in run.ilink.replies_to(OWNER) if s.startswith("需要你批准")]
+        first_prompt, = prompts()
+        first_code = re.search(r"卡号 (#[0-9a-f]{12})", first_prompt).group(1)
+        first, = [call for call in cards if call in first_prompt]
+        second, = [call for call in cards if call != first]
+        inbox = ApprovalInbox(run.db)
+        assert all(inbox.get(rid).state == "pending" for rid in cards.values())
+        assert not invocations(run)
+
+        if desktop_answers_follower:
+            _send(run.proc, {"type": "tool_approval_response", "request_id": cards[second], "decision": "once"})
+            result = tool_result(run)
+            assert result["call_id"] == second and not result["error"]
+            assert inbox.get(cards[second]).decision_source == "gui" and inbox.get(cards[first]).state == "pending"
+        # An unnumbered answer composed for the first card is held in transit.
+        old = run.ilink.text_message("同意", message_id="delayed-for-first")
+        run.ilink.inbound.put(run.ilink.text_message("同意", message_id="first-yes"))
+        result = tool_result(run)
+        assert result["call_id"] == first and not result["error"]
+        if not desktop_answers_follower:
+            wait_chat(run, lambda texts: len(prompts()) == 2)
+            assert second in prompts()[1] and inbox.get(cards[second]).state == "pending"
+            second_code = re.search(r"卡号 (#[0-9a-f]{12})", prompts()[1]).group(1)
+            assert second_code != first_code
+            run.ilink.inbound.put(old)
+            run.wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == cards[first])
+            assert invocations(run) == [[cards[first], "approved", "once"]]
+            ambiguous = run.ilink.text_message("同意", message_id="undated")
+            del ambiguous["create_time_ms"]
+            run.ilink.inbound.put(ambiguous)
+            wait_chat(run, lambda texts: any("重新回复" in t and "#" in t for t in texts))
+            code = re.search(r"#[0-9a-f]{12}\b", run.ilink.replies_to(OWNER)[-1]).group()
+            assert code == second_code and inbox.get(cards[second]).state == "pending"
+            run.ilink.inbound.put(run.ilink.text_message(f"同意 {code}", message_id="second-yes"))
+            result = tool_result(run)
+            assert result["call_id"] == second and not result["error"]
+            assert inbox.get(cards[second]).decision_source == "weixin"
+
+        wait_chat(run, lambda texts: "saved" in texts)
+        assert len(prompts()) == (1 if desktop_answers_follower else 2)
+        assert sorted(invocations(run)) == sorted([[rid, "approved", "once"] for rid in cards.values()])
+        assert not run.grants.exists()
