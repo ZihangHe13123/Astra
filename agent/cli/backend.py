@@ -99,7 +99,7 @@ from agent.runtime.task_store import (
     format_today,
 )
 from agent.runtime.approval_inbox import APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, ApprovalError, ApprovalInbox
-from agent.runtime.context import _valid_message_timestamp
+from agent.runtime.context import AgentContext, _valid_message_timestamp
 from agent.runtime.idle_compaction import IdleCompactor
 from agent.cli.history import history_tool_results
 from agent.runtime.event_stream import RuntimeEventStream
@@ -216,6 +216,7 @@ from agent.cli.learning_commands import execute_learning_command
 from agent.cli.conversation_commands import register_conversation_tools
 from agent.runtime.command_workflows import workflow_message, raw_command as normalize_direct_command
 from agent.channels import ChannelManager, load_channels_config
+from agent.channels.base import ChannelMessage
 from agent.channels.manager import is_address_in_use
 from agent.channels.job_push import weixin_job_push
 from agent.channels.router import AgentChannelRouter, active_channel, active_channel_message
@@ -1307,6 +1308,18 @@ async def _main(startup_started: float):
         return ReviewRoute(entry.model_id, entry.base_url, api_key, prices.get(entry.key, prices.get(entry.model_id, {})))
 
     shadow_reviewer = ShadowReviewer(approval_inbox, model_settings_path(), review_route) if approval_inbox else None
+    # Keep ingress provenance in memory. Restored model history also contains synthetic user-role turns.
+    latest_human_messages: dict[tuple[str, str], str] = {}
+
+    def remember_human_message(context: AgentContext, text: str) -> None:
+        if context.session_path:
+            latest_human_messages[context.session_path, context.branch_id] = text
+
+    def remember_weixin_message(context: AgentContext, message: ChannelMessage) -> None:
+        manager = channel_manager_holder.get("manager")
+        adapter = manager.weixin() if manager is not None else None
+        if adapter is not None and message.sender_id and message.sender_id == adapter.owner():
+            remember_human_message(context, message.text)
 
     def capture_approval_snapshot(request: dict, tool: ToolDef, args: dict) -> ReviewInput | None:
         if shadow_reviewer is None or not shadow_settings(shadow_reviewer.settings_path)[0]:
@@ -1317,8 +1330,9 @@ async def _main(startup_started: float):
         safety_paths = (shadow_reviewer.settings_path, shadow_reviewer.inbox.path)
         if env_file:
             safety_paths += (Path(env_file).expanduser(),)
+        latest = latest_human_messages.get((context.session_path, context.branch_id), "") if context else ""
         return shadow_reviewer.prepare(request, context, arguments=args, candidate_arguments=candidate,
-                                       state_dir=state_dir(), safety_paths=safety_paths)
+                                       state_dir=state_dir(), latest_user_message=latest, safety_paths=safety_paths)
 
     async def request_tool_approval(request: dict) -> str:
         channel_name = active_channel.get()
@@ -2712,6 +2726,7 @@ async def _main(startup_started: float):
     channel_router = AgentChannelRouter(agent, agent_turn_lock, sessions_dir(PROJECT_ROOT),
                                         admission=lambda: not restart.draining, model_for=channel_models.client,
                                         tasks=task_store, archive=archive_channel_message,
+                                        on_weixin_message=remember_weixin_message,
                                         # At most one of the private modes is open at a time.
                                         work_settings=lambda: {**bar_mode.work_settings(),
                                                                **minimal_mode.work_settings(),
@@ -2844,12 +2859,16 @@ async def _main(startup_started: float):
 
     launching = {"messages": 0}
 
-    async def _launch_message(msg: Msg, input_text: str, resume_task: dict | None = None) -> bool:
+    async def _launch_message(msg: Msg, input_text: str, resume_task: dict | None = None, *,
+                              human_text: str | None = None) -> bool:
         # Launching awaits before the turn starts; a background wake started meanwhile
         # would turn this message into steering for an automatic turn.
         launching["messages"] += 1
         try:
-            return await _launch_message_now(msg, input_text, resume_task)
+            accepted = await _launch_message_now(msg, input_text, resume_task)
+            if accepted and msg.sender == "user" and human_text is not None:
+                remember_human_message(_window().context, human_text)
+            return accepted
         finally:
             launching["messages"] -= 1
 
@@ -3040,12 +3059,18 @@ async def _main(startup_started: float):
         await _cancel_manual_reviews()
         return await prepare_appshot_message(agent, msg)
 
+    def _launch_appshot(msg: Msg, text: str) -> bool:
+        accepted = _start_message(msg, text, appshot_turn_owned=True)
+        if accepted:
+            remember_human_message(_window().context, text)
+        return accepted
+
     appshot_admission = AppshotAdmission(
         lock=agent_turn_lock,
         busy=lambda: restart.draining or (active_task is not None and not active_task.done()),
         context=lambda: agent.context,
         prepare=_prepare_appshot,
-        launch=lambda msg, text: _start_message(msg, text, appshot_turn_owned=True),
+        launch=_launch_appshot,
         send=_send,
     )
 
@@ -3753,7 +3778,7 @@ async def _main(startup_started: float):
         _send({"type": "tool_result", "name": local_mode.tool_name, "output": output, "error": error, "code": ""})
         if resend_text:
             retry_msg = Msg(sender="user", role="user", content=build_user_message_content(resend_text))
-            launched = await _launch_message(retry_msg, resend_text)
+            launched = await _launch_message(retry_msg, resend_text, human_text=resend_text)
             if not launched:
                 _send({"type": "tool_result", "name": local_mode.tool_name, "output": "", "error": "Retry could not start; resend the request manually.", "code": ""})
                 _send({"type": "done"})
@@ -3819,7 +3844,7 @@ async def _main(startup_started: float):
         _send({"type": "tool_result", "name": command_name, "output": output, "error": error, "code": ""})
         if resend_text:
             retry_msg = Msg(sender="user", role="user", content=build_user_message_content(resend_text))
-            launched = await _launch_message(retry_msg, resend_text)
+            launched = await _launch_message(retry_msg, resend_text, human_text=resend_text)
             if not launched:
                 _send({"type": "tool_result", "name": "retry", "output": "", "error": "Retry could not start; resend the request manually.", "code": ""})
                 _send({"type": "done"})
@@ -3830,6 +3855,7 @@ async def _main(startup_started: float):
     async def _goal_command(c: str) -> None:
         """/goal: show, set, pause, resume or clear the session goal."""
         goal_start_text = ""
+        goal_human_text = None
         if task_store is None:
             output, error = "", "Task persistence is disabled; see backend logs."
         else:
@@ -3869,6 +3895,7 @@ async def _main(startup_started: float):
                         "",
                     )
                     goal_start_text = build_goal_start_message(goal)
+                    goal_human_text = objective
             except ValueError as exc:
                 output, error = "", str(exc)
             if goal is not None:
@@ -3880,7 +3907,7 @@ async def _main(startup_started: float):
             # just records it. Launch the first goal round now.
             goal_msg = Msg(sender="user", role="user", content=build_user_message_content(goal_start_text))
             goal_msg.metadata["goal_round"] = True
-            await _launch_message(goal_msg, goal_start_text)
+            await _launch_message(goal_msg, goal_start_text, human_text=goal_human_text)
 
 
     async def _cancel_command(c: str) -> None:
@@ -4437,7 +4464,7 @@ async def _main(startup_started: float):
                     msg = Msg(sender="user", role="user", content=build_user_message_content(text, max_bytes=max_bytes))
                     if sid:
                         msg.metadata["submission_id"] = sid
-                    accepted = await _launch_message(msg, text)
+                    accepted = await _launch_message(msg, text, human_text=text)
                 except Exception as exc:
                     accepted = False
                     _send({"type": "error", "message": str(exc)})
@@ -4463,7 +4490,8 @@ async def _main(startup_started: float):
                     msg = Msg(sender="user", role="user", content=blocks)
                     if sid:
                         msg.metadata["submission_id"] = sid
-                    accepted = await _launch_message(msg, f"/image {cmd.get('path', '')} {cmd.get('prompt', '')}".strip())
+                    accepted = await _launch_message(msg, f"/image {cmd.get('path', '')} {cmd.get('prompt', '')}".strip(),
+                                                     human_text=str(cmd.get("prompt") or ""))
                 except Exception as e:
                     accepted = False
                     _send({"type": "error", "message": str(e)})

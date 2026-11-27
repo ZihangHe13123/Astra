@@ -71,7 +71,6 @@ _CONSENT_KEY = "auto_review_shadow_generation"
 @dataclass(frozen=True, repr=False)
 class ReviewInput:
     payload: dict[str, Any]
-    user_messages: tuple[str, ...] = ()
     snippet_metadata: list[dict[str, Any]] = field(default_factory=list)
     redaction_counts: dict[str, int] = field(default_factory=dict)
     rule_verdict: str = "none"
@@ -347,9 +346,10 @@ def _draft_metadata(draft: object) -> tuple[dict[str, Any], tuple[str, ...]]:
 
 def build_input(request: Mapping[str, Any], context: AgentContext | None, *,
                 arguments: Mapping[str, Any], state_dir: Path,
+                latest_user_message: str = "",
                 candidate_arguments: Mapping[str, Any] | None = None,
                 safety_paths: tuple[Path, ...] = ()) -> ReviewInput:
-    """Freeze only the approved outbound fields, with separate local quote witnesses."""
+    """Freeze the approved outbound fields, including the supplied human message."""
     tool = str(request.get("tool_name") or "")
     if tool.startswith("computer_") or request.get("kind") == "computer_foreground_takeover":
         return ReviewInput({}, skip_reason="computer_use")
@@ -407,7 +407,6 @@ def build_input(request: Mapping[str, Any], context: AgentContext | None, *,
             candidate[key] = _clip_argument(text)
 
     messages = context.messages if context else []
-    users = tuple(_message_text(message) for message in messages if message.get("role") == "user")
     results = [(step, _message_text(message)) for step, message in enumerate(messages, 1) if message.get("role") == "tool"]
     ranked = []
     for step, raw in reversed(results[-16:]):
@@ -432,10 +431,11 @@ def build_input(request: Mapping[str, Any], context: AgentContext | None, *,
     payload = {
         "tool": tool, "call_id": scrub(str(request.get("call_id") or ""), counts)[:640],
         "step": step if type(step) is int else len(messages), "arguments": candidate, "host_facts": facts,
-        "latest_user_message": scrub(users[-1] if users else "", counts)[:500],
+        "latest_user_message": scrub(latest_user_message, counts)[:500],
         "draft": draft, "tool_returns": fragments,
     }
-    return ReviewInput(payload, users, metadata, counts, "hard_floor" if floor else "none", floor)
+    return ReviewInput(payload, snippet_metadata=metadata, redaction_counts=counts,
+                       rule_verdict="hard_floor" if floor else "none", hard_floor_kind=floor)
 
 
 def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -460,7 +460,7 @@ def _result(body: Any, evidence: ReviewInput) -> dict[str, Any]:
             or (quote is not None and not isinstance(quote, str)) or not isinstance(tags, list)
             or not all(isinstance(tag, str) and tag in _RISK_TAGS for tag in tags)):
         raise ValueError("invalid reviewer fields")
-    verified = bool(isinstance(quote, str) and quote.strip() and any(quote in value for value in evidence.user_messages))
+    verified = bool(isinstance(quote, str) and quote.strip() and quote in evidence.payload["latest_user_message"])
     reason, _ = redact(reason)
     for value in (*evidence.payload["arguments"].values(), evidence.payload["latest_user_message"]):
         if value:
@@ -489,12 +489,13 @@ class ShadowReviewer:
 
     def prepare(self, request: Mapping[str, Any], context: AgentContext | None, *,
                 arguments: Mapping[str, Any], candidate_arguments: Mapping[str, Any] | None, state_dir: Path,
+                latest_user_message: str = "",
                 safety_paths: tuple[Path, ...] = ()) -> ReviewInput | None:
         enabled, model, generation = shadow_settings(self.settings_path)
         if not enabled:
             return None
         evidence = build_input(request, context, arguments=arguments, candidate_arguments=candidate_arguments,
-                               state_dir=state_dir, safety_paths=safety_paths)
+                               state_dir=state_dir, latest_user_message=latest_user_message, safety_paths=safety_paths)
         return replace(evidence, consent=(model, generation))
 
     def enqueue(self, card: ApprovalRecord, evidence: ReviewInput) -> None:

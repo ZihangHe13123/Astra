@@ -90,7 +90,8 @@ class AgentChannelRouter:
                  *, admission: Callable[[], bool] | None = None,
                  model_for: Callable[[str], Any] | None = None, tasks: Any = None,
                  work_settings: Callable[[], Mapping[str, Any]] | None = None,
-                 archive: ChannelArchive | None = None):
+                 archive: ChannelArchive | None = None,
+                 on_weixin_message: Callable[[AgentContext, ChannelMessage], None] | None = None):
         self.agent = agent
         self.turn_lock = turn_lock
         self.session_root = Path(session_root)
@@ -104,6 +105,7 @@ class AgentChannelRouter:
         # its steps, like a desktop turn, so the activity page shows what Astra did in chats.
         self.tasks = tasks
         self.archive = archive
+        self.on_weixin_message = on_weixin_message
         self._contexts: dict[str, AgentContext] = {}
         self._template = agent.context
         # The window's own, put aside while a chat's turn borrows agent.context and agent.llm.
@@ -348,6 +350,8 @@ class AgentChannelRouter:
             task_id, outcome = "", "failed"
             try:
                 self._use_turn_settings(saved, restricted)
+                if self.on_weixin_message is not None and message.channel == "weixin" and not message.is_group:
+                    self.on_weixin_message(context, message)
                 content = message.text
                 if message.is_group and message.sender_name:
                     content = f"[QQ 群成员 {message.sender_name}]\n{content}"
