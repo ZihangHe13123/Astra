@@ -536,7 +536,9 @@ class Transaction:
             # Inspect the recorded state without changing interrupted states or their receipts.
             state = _read(self.root / "state.json")["state"]
             if state == "applied" and not include_originals:
-                raise ValueError("写回保留了原件供回滚，确认不再需要后加 --include-originals")
+                raise ValueError(
+                    "the writeback kept the originals for rollback; add --include-originals once they are no longer needed"
+                )
             if state not in {"discarded", "applied"}:
                 raise ValueError(f"cannot purge a strict task in state {state}; discard or reconcile it first")
             retired = self.root.with_name(f".{self.id}.purging-{uuid.uuid4().hex}")
@@ -545,6 +547,6 @@ class Transaction:
                 shutil.rmtree(retired)
             except OSError as exc:
                 raise RuntimeError(f"failed to remove renamed transaction directory {retired}: {exc}") from exc
-            return {"id": self.id, "state": state, "result": "已删除"}
+            return {"id": self.id, "state": state, "result": "deleted"}
         finally:
             lease.release()

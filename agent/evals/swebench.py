@@ -88,27 +88,14 @@ def instance_workspace(instance: dict[str, Any], work_root: Path) -> Path:
 
 
 def clone_and_checkout(instance: dict[str, Any], work_root: Path, *, force: bool = False) -> Path:
-    workspace = instance_workspace(instance, work_root)
-    if force and workspace.exists():
-        shutil.rmtree(workspace, ignore_errors=True)
-    if not (workspace / ".git").exists():
-        workspace.parent.mkdir(parents=True, exist_ok=True)
-        clone_error = ""
-        for attempt, command in enumerate((
-            ["git", "clone", "--filter=blob:none", f"https://github.com/{instance['repo']}.git", str(workspace)],
-            ["git", "clone", f"https://github.com/{instance['repo']}.git", str(workspace)],
-        ), start=1):
-            clone = _run(command, cwd=work_root, timeout=1200.0)
-            if clone.returncode == 0:
-                break
-            clone_error = clone.stderr.strip()
-            shutil.rmtree(workspace, ignore_errors=True)
-            if attempt == 2:
-                raise RuntimeError(
-                    f"clone failed for {instance['instance_id']}: {clone_error[-2000:]}"
-                )
-    base_commit = str(instance["base_commit"])
     instance_id = instance["instance_id"]
+    root = work_root.resolve()
+    workspace = instance_workspace(instance, root)
+    if workspace.is_symlink():
+        raise RuntimeError(f"checkout refused for {instance_id}: workspace is a symbolic link")
+    workspace = workspace.resolve()
+    if workspace == root or workspace.parent != root:
+        raise RuntimeError(f"checkout refused for {instance_id}: workspace must be a direct child of the evaluation root")
 
     def git(*args: str) -> str:
         try:
@@ -122,6 +109,29 @@ def clone_and_checkout(instance: dict[str, Any], work_root: Path, *, force: bool
             raise RuntimeError(f"git {args[0]} failed for {instance_id}: {result.stderr.strip()[-2000:]}")
         return result.stdout
 
+    def verify_repository_root() -> None:
+        if Path(git("rev-parse", "--show-toplevel").strip()) != workspace:
+            raise RuntimeError(f"checkout refused for {instance_id}: workspace is not its own Git repository root")
+
+    if workspace.exists():
+        verify_repository_root()
+        if force:
+            shutil.rmtree(workspace, ignore_errors=True)
+    if not (workspace / ".git").exists():
+        root.mkdir(parents=True, exist_ok=True)
+        for attempt, command in enumerate((
+            ["git", "clone", "--filter=blob:none", f"https://github.com/{instance['repo']}.git", str(workspace)],
+            ["git", "clone", f"https://github.com/{instance['repo']}.git", str(workspace)],
+        ), start=1):
+            clone = _run(command, cwd=root, timeout=1200.0)
+            if clone.returncode == 0:
+                break
+            shutil.rmtree(workspace, ignore_errors=True)
+            if attempt == 2:
+                raise RuntimeError(f"clone failed for {instance_id}: {clone.stderr.strip()[-2000:]}")
+        verify_repository_root()
+
+    base_commit = str(instance["base_commit"])
     git("checkout", "--detach", "--force", base_commit)
     git("reset", "--hard", base_commit)
     git("clean", "-ffdx")

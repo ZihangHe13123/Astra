@@ -160,7 +160,7 @@ def test_purge_discarded_removes_all_host_evidence(frozen, monkeypatch, capsys):
     assert "purge" not in TOOLS
     assert Transaction.list_owned(source, "local-cli") == [{"id": txn.id, "state": "discarded"}]
     assert _purge_attempt(source, txn, monkeypatch, capsys) == (
-        0, {"id": txn.id, "state": "discarded", "result": "已删除"},
+        0, {"id": txn.id, "state": "discarded", "result": "deleted"},
     )
     assert not txn.root.exists() and not Transaction.list_owned(source, "local-cli")
     with pytest.raises(FileNotFoundError):
@@ -188,10 +188,12 @@ def test_purge_applied_requires_explicit_originals_opt_in(frozen, monkeypatch, c
     original = Path(applied["recovery_directory"]) / "original-000"
 
     code, error = _purge_attempt(source, txn, monkeypatch, capsys)
-    assert code == 1 and "--include-originals" in error["error"]
+    assert code == 1 and error["error"] == (
+        "the writeback kept the originals for rollback; add --include-originals once they are no longer needed"
+    )
     assert original.read_bytes() == b"base a.txt"
     assert _purge_attempt(source, txn, monkeypatch, capsys, "--include-originals") == (
-        0, {"id": txn.id, "state": "applied", "result": "已删除"},
+        0, {"id": txn.id, "state": "applied", "result": "deleted"},
     )
     assert not txn.root.exists() and not original.exists()
     assert (source / "a.txt").read_bytes() == b"published"

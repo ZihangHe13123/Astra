@@ -97,6 +97,70 @@ def test_reused_checkout_starts_at_the_clean_base_commit(tmp_path):
     assert (workspace / "test_sample.py").is_file()
 
 
+@pytest.fixture
+def checkout_git_calls(monkeypatch):
+    calls = []
+    run = swebench._run
+
+    def read_only_git(command, **kwargs):
+        calls.append(command)
+        if command != ["git", "rev-parse", "--show-toplevel"]:
+            raise AssertionError(f"unexpected Git command for rejected checkout: {command[:2]}")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(swebench, "_run", read_only_git)
+    return calls
+
+
+def test_checkout_refuses_linked_workspace(tmp_path, checkout_git_calls):
+    repo = _make_repo(tmp_path)
+    tracked = repo / "base.txt"
+    tracked.write_bytes(b"preserve edited bytes\n")
+    instance = _passing_instance("unused")
+    workspace = swebench.instance_workspace(instance, tmp_path)
+    workspace.symlink_to(repo, target_is_directory=True)
+
+    with pytest.raises(RuntimeError):
+        swebench.clone_and_checkout(instance, tmp_path)
+
+    assert checkout_git_calls == []
+    assert workspace.is_symlink() and tracked.read_bytes() == b"preserve edited bytes\n"
+
+
+def test_checkout_refuses_parent_instance_identifier(tmp_path, checkout_git_calls):
+    repo = _make_repo(tmp_path)
+    work_root = repo / "rounds"
+    work_root.mkdir()
+    sentinel = work_root / "keep.txt"
+    sentinel.write_bytes(b"preserve outer workspace\n")
+    instance = _passing_instance("unused") | {"instance_id": ".."}
+
+    with pytest.raises(RuntimeError):
+        swebench.clone_and_checkout(instance, work_root)
+
+    assert checkout_git_calls == []
+    assert (repo / "base.txt").read_bytes() == b"base\n"
+    assert sentinel.read_bytes() == b"preserve outer workspace\n"
+
+
+def test_checkout_refuses_directory_owned_by_an_outer_repository(tmp_path, checkout_git_calls):
+    repo = _make_repo(tmp_path)
+    work_root = repo / "rounds"
+    instance = _passing_instance("unused")
+    workspace = swebench.instance_workspace(instance, work_root)
+    workspace.mkdir(parents=True)
+    leftover = workspace / "keep.txt"
+    leftover.write_bytes(b"preserve nested data\n")
+
+    with pytest.raises(RuntimeError):
+        swebench.clone_and_checkout(instance, work_root)
+
+    assert checkout_git_calls == [["git", "rev-parse", "--show-toplevel"]]
+    assert not (workspace / ".git").exists()
+    assert leftover.read_bytes() == b"preserve nested data\n"
+    assert (repo / "base.txt").read_bytes() == b"base\n"
+
+
 def test_apply_test_patch_rejects_content_already_committed_to_base(tmp_path):
     repo = _make_repo(tmp_path)
     instance = _passing_instance("")
