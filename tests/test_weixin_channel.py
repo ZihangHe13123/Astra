@@ -1617,6 +1617,39 @@ def _inert_approval_adapter(send):
     return channel
 
 
+def test_bare_approval_logs_timing_and_route_without_message_or_tokens(tmp_path, caplog):
+    from agent.channels.approvals import ChatApproval
+
+    async def scenario():
+        async def send(*_args):
+            pass
+
+        channel = _inert_approval_adapter(send)
+        channel.store = WeixinStore(tmp_path / "weixin")
+        message = {"from_user_id": OWNER, "context_token": "fixture-private-token", "create_time_ms": 1800000001000,
+                   "item_list": [{"type": 1, "text_item": {"text": "同意"}}]}
+        assert not await channel._answered_approval({**message, "message_id": "no-card"})
+        choices = []
+        owner = ChatApproval(ChannelMessage("weixin", OWNER, OWNER, "fixture"), choices.append)
+        assert await channel.ask_approval(owner.message, "审批", owner)
+        assert await channel._answered_approval({**message, "message_id": "needs-code",
+                                               "create_time_ms": "fixture-invalid-time"})
+        assert await channel._answered_approval({**message, "message_id": "accepted"})
+        assert choices == ["once"]
+        await channel.end_approval(owner)
+
+    with caplog.at_level("INFO", logger="agent.channels.weixin"):
+        asyncio.run(scenario())
+    messages = [e.getMessage() for e in caplog.records if e.name == "agent.channels.weixin"]
+    assert len(messages) == 3
+    for event, branch in zip(messages, ("no_card_chat", "requires_code", "accepted"), strict=True):
+        assert f"branch={branch}" in event
+        assert all(secret not in event for secret in ("同意", "once", "fixture-private-token", "fixture-invalid-time", OWNER))
+    assert "create_time_ms=None" in messages[1]
+    assert all(field in messages[2] for field in ("poll_date_second=1800000002", "create_time_ms=1800000001000",
+                                                  "delivered_second=1800000000", "send_after=1800000000"))
+
+
 @pytest.mark.parametrize(("first_draft", "second_draft"), [(True, False), (False, True), (True, True)])
 def test_competing_chat_approvals_never_replace_or_close_a_blocked_sender(first_draft, second_draft):
     from agent.channels.approvals import await_chat_approval

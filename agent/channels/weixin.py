@@ -1469,18 +1469,31 @@ class WeixinAdapter(ChannelAdapter):
         active = self._approvals.get(sender)
         if active and active.peer != peer:
             active = None
+        poll_second = self._poll_second
+        stamp = message.get("create_time_ms")
+        delivered_second = active.delivered_second if active is not None else None
+        send_after = active.send_after if active is not None else None
+
+        def routed(handled: bool, branch: str) -> bool:
+            if not tagged:
+                logger.info(
+                    "weixin bare approval poll_date_second=%s create_time_ms=%s delivered_second=%s send_after=%s branch=%s",
+                    poll_second, stamp if type(stamp) is int else None, delivered_second, send_after, branch,
+                )
+            return handled
+
         recent = self._recent_offers(peer)
         if (not tagged and active is not None and active.outcome.human_reply_pending
                 and not active.outcome.state):
-            return False
+            return routed(False, "human_commit_chat")
         # A human vote owns the decision as soon as the host accepts it, even while SQLite is busy.
         if active is not None and (active.outcome.human_reply_pending or active.outcome.state
                                    or (active.owner is not None and active.owner.ending)):
             recent.insert(0, active)
             active = None
         if active is None and not recent and not tagged:
-            return False
-        second = _reply_second(message, self._poll_second)
+            return routed(False, "no_card_chat")
+        second = _reply_second(message, poll_second)
         target = None
         if tagged:
             code = tagged[2].lower()
@@ -1493,46 +1506,52 @@ class WeixinAdapter(ChannelAdapter):
             if target is None and len(recent) == 1 and second is None:
                 target = recent[0]
             if not (target or recent[0]).accepts_late_word(second, received_at):
-                return False  # Let the ordinary chat worker claim the message ID.
+                return routed(False, "closed_card_chat")
         elif second is not None and active.sent_before(second):
             target = active
         elif second is not None and active.send_after is not None and second < active.send_after:
             target = _previous_offer(recent, second)
             if recent and not (target or recent[0]).accepts_late_word(second, received_at):
-                return False
+                return routed(False, "previous_card_chat")
 
         identity = str(message.get("message_id") or "")
         if identity in self._seen:
-            return True
+            return routed(True, "duplicate")
         # Persisting the reply token can yield to desktop resolution and registration of a new card.
         await self._remember_token(sender, message)
         addressed = target or active or (recent[0] if recent else None)
         if not tagged and addressed is not None and (
                 addressed.failed or (addressed.outcome.human_reply_pending and not addressed.outcome.state)
                 or (addressed.outcome.state and not addressed.accepts_late_word(second, received_at))):
-            return False  # Leave the delivery ID unclaimed for the normal chat worker.
+            return routed(False, "card_changed_chat")
         if self._seen_before(identity):
-            return True
+            return routed(True, "duplicate")
         if target is not None:
             owner = target.owner
             if (target is active and owner is not None and not owner.closed and not target.outcome.state
                     and self._approvals.get(sender) is target):
-                if owner.delivered and owner(decision, identity) is not False:
-                    logger.info("weixin approval answered in the chat: %s", decision)
-                return True
+                if owner.delivered:
+                    accepted = owner(decision, identity) is not False
+                    return routed(True, "accepted" if accepted else "vote_rejected")
+                return routed(True, "delivery_pending")
             if target.failed and not target.outcome.state and not target.outcome.resolving:
                 await self._approval_notice(sender, "这张审批尚未确认送达微信，请在桌面查看并作答。")
-                return True
+                return routed(True, "unconfirmed_delivery")
             if target.reject_late:
                 target.reject_late(decision, identity)
         if (target is not None or active is None or active.owner is None or active.owner.closed
                 or self._approvals.get(sender) is not active):
-            await self._approval_notice(sender, "这张审批已经结束，需要重新请求。")
+            notice = "这张审批已经结束，需要重新请求。"
+            branch = "closed_card"
         elif active.owner.delivered:
-            await self._approval_notice(sender, "无法确定答复对应哪张审批。请核对当前卡片后重新回复原选项，"
-                                               f"并在末尾加上 #{active.code}。空格可省略，支持全角＃和大小写字母。")
+            notice = ("无法确定答复对应哪张审批。请核对当前卡片后重新回复原选项，"
+                      f"并在末尾加上 #{active.code}。空格可省略，支持全角＃和大小写字母。")
+            branch = "requires_code"
         else:
-            await self._approval_notice(sender, "当前审批无法接收这条答复，请等审批卡送达后重新回复。")
+            notice = "当前审批无法接收这条答复，请等审批卡送达后重新回复。"
+            branch = "delivery_pending"
+        routed(True, branch)
+        await self._approval_notice(sender, notice)
         return True
 
     async def _remember_token(self, sender: str, message: dict) -> None:
