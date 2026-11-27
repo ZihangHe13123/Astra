@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from agent.runtime.computer_save_as_intent import valid_save_as_source_disclosure
-from agent.runtime.paths import state_path
+from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
+from agent.runtime.paths import sessions_dir, state_path
+from agent.runtime.session_store import SessionStore
 from agent.runtime.sqlite_wal import enable_wal
 from agent.runtime.tools.consequence import DRAFT_TEXT_FIELDS, draft_approval_choices
 
+import hashlib
 import json
+import logging
+import re
 import os
 import sqlite3
 import threading
@@ -19,8 +24,25 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
+
+class ApprovalError(Exception):
+    """A broker outcome that must reach the agent before either permission gate grants."""
+
+    messages = {
+        "approval_timeout": "用户在时限内未回复，并非拒绝，不要自动重试，等用户回来再问",
+        "approval_already_closed": "这张审批已经结束，需要重新请求",
+        "approval_storage_error": "审批记录未能确认，本次调用未执行",
+    }
+
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(self.messages[code])
+
+
 PENDING_APPROVAL_STATES = frozenset({"pending"})
-TERMINAL_APPROVAL_STATES = frozenset({"approved", "denied", "cancelled", "orphaned"})
+TERMINAL_APPROVAL_STATES = frozenset({"approved", "denied", "cancelled", "orphaned", "timed_out"})
 APPROVAL_DECISIONS = frozenset({"once", "task", "session", "always", "deny"})
 # A card offers "always" once the same request was approved this often, on this many days, and never refused.
 RULE_APPROVALS = 5
@@ -217,6 +239,13 @@ class ApprovalRecord:
     # Choices on the live backend card. Replay uses only the redacted request.
     offered_choices: tuple[str, ...] | None = None
 
+    owner_instance_id: str | None = None
+    owner_file_id: str | None = None
+    decision_source: str | None = None
+    timeout_seconds: float | None = None
+    audit_session: str | None = None
+    audit_branch: str | None = None
+
     def public(self) -> dict[str, Any]:
         return {
             "request_id": self.request_id,
@@ -240,6 +269,9 @@ class ApprovalInbox:
         self.path = Path(path) if path is not None else approval_db_path()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self.owner_id = uuid.uuid4().hex
+        self._owners = self.path.resolve().with_name(f".{self.path.name}.owners")
+        self._owner_lock: InstanceLock | None = None
         self._initialize()
 
     @contextmanager
@@ -279,6 +311,46 @@ class ApprovalInbox:
                 """
             )
 
+            # A legacy writer uses an explicit column list. Leave each existing row untouched.
+            additions = {"owner_instance_id": "TEXT", "owner_file_id": "TEXT", "decision_source": "TEXT",
+                         "timeout_seconds": "REAL", "audit_session": "TEXT", "audit_branch": "TEXT"}
+            if not additions.keys() <= {col["name"] for col in db.execute("PRAGMA table_info(approval_requests)")}:
+                db.execute("BEGIN IMMEDIATE")
+                present = {col["name"] for col in db.execute("PRAGMA table_info(approval_requests)")}
+                for name, sql_type in additions.items():
+                    if name not in present:
+                        db.execute(f"ALTER TABLE approval_requests ADD COLUMN {name} {sql_type}")
+
+    def _lease(self) -> InstanceLock:
+        if self._owner_lock is None:
+            lock = InstanceLock(self._owners / f"{self.owner_id}.lock")
+            lock.acquire(marker=self.owner_id)
+            self._owner_lock = lock
+        return self._owner_lock
+
+    def close(self) -> None:
+        with self._lock:
+            if self._owner_lock is not None:
+                lease, self._owner_lock = self._owner_lock, None
+                try:
+                    self._release_lease(lease, self.owner_id)
+                finally:
+                    # A later caller cannot take over an abandoned waiter by reusing this instance.
+                    self.owner_id = uuid.uuid4().hex
+
+    def _release_lease(self, lease: InstanceLock, owner: str) -> None:
+        try:
+            with self._connection() as db:
+                pending = db.execute("SELECT 1 FROM approval_requests WHERE owner_instance_id=? "
+                                     "AND state='pending' LIMIT 1", (owner,)).fetchone()
+        finally:
+            lease.release()
+        if pending is None:
+            try:
+                lease.path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("Could not remove retired approval lease", exc_info=True)
+
     @staticmethod
     def _record(row: sqlite3.Row) -> ApprovalRecord:
         request = json.loads(row["request_json"])
@@ -296,6 +368,9 @@ class ApprovalInbox:
             updated_at=str(row["updated_at"]),
             resolved_at=str(row["resolved_at"]) if row["resolved_at"] else None,
             offered_choices=tuple(offered_choices) if offered_choices is not None else None,
+            owner_instance_id=row["owner_instance_id"], owner_file_id=row["owner_file_id"],
+            decision_source=row["decision_source"], timeout_seconds=row["timeout_seconds"],
+            audit_session=row["audit_session"], audit_branch=row["audit_branch"],
         )
 
     def create(
@@ -308,6 +383,10 @@ class ApprovalInbox:
         surface: str = "tui",
         channel: str = "",
         offered_choices: list[str] | None = None,
+        timeout_seconds: float | None = None,
+        session_path: str = "",
+        branch_id: str = "main",
+        require_new: bool = False,
     ) -> ApprovalRecord:
         resolved_id = str(request_id or request.get("request_id") or uuid.uuid4().hex)
         stored = safe_approval_request(request)
@@ -317,28 +396,26 @@ class ApprovalInbox:
             ))
         payload = json.dumps(stored, ensure_ascii=False, separators=(",", ":"))
         now = _now()
+        audit_session = None
+        if session_path:
+            location = Path(session_path).resolve()
+            if location.is_relative_to(root := sessions_dir().resolve()):
+                audit_session = str(location.relative_to(root))
         with self._lock, self._connection() as db:
-            db.execute(
+            lease = self._lease()
+            inserted = db.execute(
                 """INSERT OR IGNORE INTO approval_requests
-                   (request_id, session_id, task_id, surface, channel, state,
-                    request_json, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
-                (
-                    resolved_id,
-                    str(session_id),
-                    str(task_id),
-                    str(surface),
-                    str(channel),
-                    payload,
-                    now,
-                    now,
-                ),
+                   (request_id, session_id, task_id, surface, channel, state, request_json, created_at, updated_at,
+                    owner_instance_id, owner_file_id, timeout_seconds, audit_session, audit_branch)
+                   VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (resolved_id, str(session_id), str(task_id), str(surface), str(channel), payload, now, now,
+                 self.owner_id, lease.file_identity(), timeout_seconds, audit_session, branch_id),
             )
-            row = db.execute(
-                "SELECT * FROM approval_requests WHERE request_id=?",
-                (resolved_id,),
-            ).fetchone()
-        assert row is not None
+            row = db.execute("SELECT * FROM approval_requests WHERE request_id=?", (resolved_id,)).fetchone()
+            assert row is not None
+            if require_new and inserted.rowcount != 1:
+                raise ApprovalError("approval_already_closed" if row["state"] in TERMINAL_APPROVAL_STATES
+                                    else "approval_storage_error")
         return self._record(row)
 
     def get(self, request_id: str) -> ApprovalRecord | None:
@@ -368,27 +445,14 @@ class ApprovalInbox:
                 ).fetchall()
         return [self._record(row) for row in rows]
 
-    def resolve(self, request_id: str, decision: str) -> ApprovalRecord | None:
-        normalized = str(decision).lower()
-        if normalized not in APPROVAL_DECISIONS:
-            normalized = "deny"
-        state = "denied" if normalized == "deny" else "approved"
-        now = _now()
+    def resolve(self, request_id: str, decision: str, *, source: str = "", timeout: bool = False) -> ApprovalRecord | None:
+        normalized = decision if decision in APPROVAL_DECISIONS else "deny"
+        state = "timed_out" if timeout else ("denied" if normalized == "deny" else "approved")
         with self._lock, self._connection() as db:
-            cursor = db.execute(
-                """UPDATE approval_requests
-                   SET state=?, decision=?, updated_at=?, resolved_at=?
-                   WHERE request_id=? AND state='pending'""",
-                (state, normalized, now, now, str(request_id)),
-            )
-            if cursor.rowcount != 1:
+            if self._owner_lock is None:
                 return None
-            row = db.execute(
-                "SELECT * FROM approval_requests WHERE request_id=?",
-                (str(request_id),),
-            ).fetchone()
-        assert row is not None
-        return self._record(row)
+            return self._transition_pending(db, request_id, self.owner_id, self._owner_lock.file_identity(),
+                                            state, "" if timeout else normalized, "timer" if timeout else source)
 
     def rule_eligible(self, grant_key: str) -> bool:
         """Whether the person approved this kind of request often enough, on separate days, and never refused it."""
@@ -405,47 +469,97 @@ class ApprovalInbox:
         return len(rows) >= RULE_APPROVALS and len({row["day"] for row in rows}) >= RULE_DAYS
 
     def cancel(self, request_id: str) -> ApprovalRecord | None:
-        return self._transition_pending(request_id, "cancelled")
+        with self._lock, self._connection() as db:
+            if self._owner_lock is None:
+                return None
+            return self._transition_pending(db, request_id, self.owner_id, self._owner_lock.file_identity(),
+                                            "cancelled", "", "backend")
 
     def recover_orphaned(self, *, session_id: str | None = None) -> list[ApprovalRecord]:
-        """Mark approvals whose waiting coroutine belonged to an old process."""
-        now = _now()
-        with self._lock, self._connection() as db:
+        """A session selects candidates. Only the original, released kernel lease proves abandonment."""
+        with self._connection() as db:
             rows = db.execute(
-                "SELECT request_id FROM approval_requests WHERE state='pending'"
+                "SELECT request_id,owner_instance_id,owner_file_id FROM approval_requests WHERE state='pending'"
                 + (" AND session_id=?" if session_id is not None else ""),
                 (session_id,) if session_id is not None else (),
             ).fetchall()
-            request_ids = [str(row["request_id"]) for row in rows]
-            if request_ids:
-                db.execute(
-                    """UPDATE approval_requests
-                       SET state='orphaned', updated_at=?, resolved_at=?
-                       WHERE state='pending'""" + (" AND session_id=?" if session_id is not None else ""),
-                    (now, now, session_id) if session_id is not None else (now, now),
-                )
-        return [
-            record
-            for request_id in request_ids
-            if (record := self.get(request_id)) is not None
-        ]
+        recovered = []
+        for row in rows:
+            owner, identity = row["owner_instance_id"], row["owner_file_id"]
+            if not identity or not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{32}", owner):
+                logger.info("approval_recovery_deferred request_id=%s reason=unknown_owner", row["request_id"])
+                continue
+            lease = InstanceLock(self._owners / f"{owner}.lock")
+            try:
+                lease.acquire(existing=True)
+            except InstanceAlreadyRunning:
+                continue
+            except OSError as exc:
+                logger.warning("approval_recovery_deferred request_id=%s reason=%s", row["request_id"], type(exc).__name__)
+                continue
+            try:
+                if lease.file_identity() != identity:
+                    logger.warning("approval_recovery_deferred request_id=%s reason=lease_replaced", row["request_id"])
+                    continue
+                with self._connection() as db:
+                    changed = self._transition_pending(db, row["request_id"], owner, identity, "orphaned", "", "recovery")
+                if changed is not None:
+                    recovered.append(changed)
+                    self._release_lease(lease, owner)
+            except OSError:
+                logger.warning("Could not verify approval lease for %s", row["request_id"])
+            finally:
+                lease.release()
+        return recovered
 
-    def _transition_pending(self, request_id: str, state: str) -> ApprovalRecord | None:
-        if state not in TERMINAL_APPROVAL_STATES:
-            raise ValueError(f"invalid approval state: {state}")
+    def _transition_pending(self, db: sqlite3.Connection, request_id: str, owner: str, identity: str,
+                            state: str, decision: str, source: str) -> ApprovalRecord | None:
         now = _now()
-        with self._lock, self._connection() as db:
-            cursor = db.execute(
-                """UPDATE approval_requests
-                   SET state=?, updated_at=?, resolved_at=?
-                   WHERE request_id=? AND state='pending'""",
-                (state, now, now, str(request_id)),
-            )
-            if cursor.rowcount != 1:
-                return None
-            row = db.execute(
-                "SELECT * FROM approval_requests WHERE request_id=?",
-                (str(request_id),),
-            ).fetchone()
+        changed = db.execute(
+            """UPDATE approval_requests SET state=?,decision=?,decision_source=?,updated_at=?,resolved_at=?
+               WHERE request_id=? AND owner_instance_id=? AND owner_file_id=? AND state='pending'""",
+            (state, decision, source, now, now, request_id, owner, identity),
+        )
+        if changed.rowcount != 1:
+            return None
+        row = db.execute("SELECT * FROM approval_requests WHERE request_id=?", (request_id,)).fetchone()
         assert row is not None
         return self._record(row)
+
+    def audit_late_response(self, request_id: str, choice: str, source: str, received_at: float,
+                            delivery_id: str = "") -> ApprovalRecord | None:
+        """Record a rejected receipt in the originating branch, including after its runtime exited."""
+        if len(delivery_id) > 200:
+            delivery_id = "sha256:" + hashlib.sha256(delivery_id.encode()).hexdigest()
+        with self._lock, self._connection() as db:
+            # Serialize only rare late receipts, including deduplication across backend instances.
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM approval_requests WHERE request_id=?", (request_id,)).fetchone()
+            if row is None or row["state"] not in TERMINAL_APPROVAL_STATES:
+                return None
+            record = self._record(row)
+            root = sessions_dir().resolve()
+            relative = record.audit_session or f"{record.session_id}.json"
+            path = (root / relative).resolve()
+            if not record.session_id or not path.is_relative_to(root) or path.suffix != ".json":
+                return record
+            store = SessionStore(path, branch_id=record.audit_branch or "main")
+            if delivery_id and store.approval_audit_path.is_file():
+                with store.approval_audit_path.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        try:
+                            entry = json.loads(line)
+                        except ValueError:
+                            continue
+                        if (isinstance(entry, dict) and entry.get("type") == "approval_late_response_rejected"
+                                and entry.get("request_id") == request_id and entry.get("source") == source
+                                and entry.get("delivery_id") == delivery_id):
+                            return record
+            event = {"type": "approval_late_response_rejected", "request_id": request_id,
+                     "call_id": record.request.get("call_id", ""), "tool_name": record.request.get("tool_name", ""),
+                     "source": source, "attempted_choice": choice if choice in APPROVAL_DECISIONS else "invalid",
+                     "received_at": received_at, "state": record.state}
+            if delivery_id:
+                event["delivery_id"] = delivery_id
+            store.append_approval_audit(event)
+            return record

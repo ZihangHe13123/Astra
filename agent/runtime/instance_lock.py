@@ -24,13 +24,14 @@ class InstanceLock:
         self.path = Path(path)
         self._file: BinaryIO | None = None
 
-    def acquire(self) -> None:
+    def acquire(self, *, existing: bool = False, marker: str = "") -> None:
         if self._file is not None:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not existing:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         # No buffered or seed writes before ownership: Windows byte locks may
         # cover an empty file while its owner is replacing the PID metadata.
-        handle = self.path.open("a+b", buffering=0)
+        handle = self.path.open("r+b" if existing else "a+b", buffering=0)
         try:
             handle.seek(0)
             try:
@@ -48,10 +49,11 @@ class InstanceLock:
                     raise InstanceAlreadyRunning(f"another instance owns {self.path}") from exc
                 raise
 
-            handle.seek(0)
-            handle.truncate()
-            handle.write(f"{os.getpid()}\n".encode("ascii"))
-            handle.flush()
+            if not existing:
+                handle.seek(0)
+                handle.truncate()
+                handle.write((marker or str(os.getpid())).encode("ascii") + b"\n")
+                handle.flush()
         except BaseException as exc:
             # Closing also releases a lock already acquired before metadata
             # failed. Keep that original error if close itself reports failure.
@@ -61,6 +63,17 @@ class InstanceLock:
                 exc.add_note(f"Closing instance lock also failed: {close_error}")
             raise
         self._file = handle
+
+    def file_identity(self) -> str:
+        """Check the same locked handle and registration marker, even on filesystems that recycle inodes."""
+        if self._file is None:
+            raise RuntimeError("Instance lock is not held")
+        stat = os.fstat(self._file.fileno())
+        if not stat.st_ino:
+            raise OSError("Filesystem does not provide a stable file identity")
+        self._file.seek(0)
+        marker = self._file.read(128).hex()
+        return f"{stat.st_dev}:{stat.st_ino}:{marker}"
 
     def release(self) -> None:
         handle = self._file
