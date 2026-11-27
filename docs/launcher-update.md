@@ -220,6 +220,12 @@ the updater does not convert them into ordinary staged files or silently drop th
 There is no automatic stash, reset of local commits, or branch switch. Shared or
 symlinked generated environments are not mutated by another worktree.
 
+Before upgrading the approval backend, stop every old backend sharing its approval database.
+Use the desktop’s stop-and-quit option if tasks are active, then exit any terminal clients and
+standalone backends. Check the launcher’s `running` list with `astra version` and confirm
+manually started processes have exited. When an older backend restores a session it can mark
+a newer backend’s pending card as orphaned, requiring a fresh approval request.
+
 Close interactive Astra sessions before applying an update. New launcher/backend
 processes hold process-lifetime leases; source setup/update uses a separate
 installation lock to prevent simultaneous startup or another update. The updater

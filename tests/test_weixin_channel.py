@@ -2031,6 +2031,18 @@ def test_wire_creation_time_and_card_bound_retry(ilink, tmp_path):
             ilink.inbound.put(bound)
             await until(lambda: choices == ["once", "once"], "explicit fresh code approves C once")
             await channel.end_approval(c)
+
+            # Replay the fuller capture as a standalone text: remove its quotation
+            # and give the envelope a fresh delivery id/time. Keep the older item
+            # and update timestamps, neither of which should decide this card.
+            d = ChatApproval(message, choices.append)
+            assert await channel.ask_approval(message, "审批 D", d)
+            stamp = ilink.text_message("同意")["create_time_ms"]
+            standalone = {**quoted, "message_id": 9000000000000000103, "create_time_ms": stamp,
+                          "item_list": [{k: v for k, v in quoted["item_list"][0].items() if k != "ref_msg"}]}
+            ilink.inbound.put(standalone)
+            await until(lambda: choices == ["once", "once", "once"], "outer creation time in captured envelope")
+            await channel.end_approval(d)
             assert turns == ["同意"]
         finally:
             await channel.stop()
