@@ -33,9 +33,13 @@ def parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="declare one absent output under an existing directory",
     )
-    for action in ("call", "ask", "status", "review", "discard", "plan", "apply", "reconcile", "restore-missing"):
+    for action in ("call", "ask", "status", "review", "discard", "purge", "plan", "apply", "reconcile", "restore-missing"):
         child = sub.add_parser(action)
         child.add_argument("id")
+        if action == "purge":
+            child.add_argument(
+                "--include-originals", action="store_true", help="also remove the originals retained after writeback"
+            )
         if action == "plan":
             child.add_argument("paths", nargs="+", help="exact selection of changed files")
             child.add_argument(
@@ -180,6 +184,8 @@ async def dispatch(args, source: Path, owner: str) -> dict:
     if args.action == "discard":
         record = await txn.discard()
         return {"id": txn.id, "state": record["state"], "cleanup": record["cleanup"]}
+    if args.action == "purge":
+        return txn.purge(source, include_originals=args.include_originals)
     return await txn.observe()
 
 

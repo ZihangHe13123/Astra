@@ -102,9 +102,10 @@ astra sandbox ask ID "Update the selected example and run its tests"
 astra sandbox call ID execute_shell '{"command":"python -m pytest -q -p no:cacheprovider"}'
 astra sandbox review ID
 astra sandbox discard ID
+astra sandbox purge ID
 ```
 
-`ask` runs a fresh Astra model turn with the configured provider and the selected task copy. Each turn shares the task's files. `call`, `review`, `status`, `list` and `discard` run without a model. The dedicated registry exposes `read_file`, literal `search_files`, `write_file`, exact-match `edit_file`, `execute_python` and foreground POSIX `execute_shell`. The chat command `/sandbox strict` displays these entry instructions and the current chat backend. Regular chat requests continue to use the backend shown by `/sandbox status`.
+`ask` runs a fresh Astra model turn with the configured provider and the selected task copy. Each turn shares the task's files. `call`, `review`, `status`, `list`, `discard` and `purge` run without a model. The dedicated registry exposes `read_file`, literal `search_files`, `write_file`, exact-match `edit_file`, `execute_python` and foreground POSIX `execute_shell`. The chat command `/sandbox strict` displays these entry instructions and the current chat backend. Regular chat requests continue to use the backend shown by `/sandbox status`.
 
 Use a local Docker Unix socket and a trusted, preinstalled Linux Python image with GNU timeout. The default is `python:3.12-slim`. The development image adds pytest. Strict tasks pin the local image ID, run non-root with networking disabled and give each foreground call a fresh container attached to the task's private tmpfs. The workspace is limited to 32 MiB and 1,024 inodes. The worker has 256 MiB memory, one CPU, 64 PIDs, 16 MiB scratch space and 64 KiB retained per output stream. If the controller disappears, an independent deadline in the worker ends its processes. The command deadline defaults to 30 seconds and can be set at start with `--timeout` (1–120 seconds). Each task accepts up to 128 calls. A missing engine, image or required mount option stops the operation.
 
@@ -113,6 +114,8 @@ Select up to 256 individual ordinary files, at most 1 MiB per file and 8 MiB tot
 The host pins the local Docker socket and daemon identity for each new task and checks the actual container profile. Admission verifies the effective memory, swap, CPU and PID controls in the trusted holder. A missing or unverifiable required control stops startup. An oversized tool input is rejected before dispatch so earlier edits in the copy can still be reviewed.
 
 Review freezes the candidate and releases the Docker resources. The report covers regular-file paths, contents and permission bits. Text previews have a shared size budget; large and binary files have size and digest summaries. Empty directories and directory metadata are outside the file manifest. A default task or a task created before writeback support has discard-only authority. Discard deletes baseline and candidate bytes and keeps host receipts, bounded command output and any task conversation for inspection. Host control lives under `ASTRA_HOME/sandbox-transactions`, or in the per-user Astra data directory if the checkout would otherwise contain it.
+
+`purge ID` removes a discarded task's full host directory, including receipts, command output and conversations. For an applied task, use `purge ID --include-originals` only after deciding that you no longer need the saved originals for rollback. Busy tasks and tasks in other states require discard or reconciliation before purge. If recursive removal fails after the directory is renamed, the command exits with an error and reports the remaining path.
 
 After interruption run `astra sandbox list` from the same project, then `status ID` and `discard ID`. A lost controller or restarted workspace holder produces an uncertain outcome. Repeating a call with an existing receipt cannot replay it. A reviewed task is immutable and repeated discard is safe. The design and the measured baseline are recorded in the [transaction design](design/sandbox-transactions.md) and internal evaluation baseline (unpublished).
 

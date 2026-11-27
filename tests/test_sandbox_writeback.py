@@ -3,10 +3,12 @@
 import asyncio
 import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
 
+from agent.cli import strict_sandbox
 from agent.sandbox import writeback
 from agent.sandbox.strict_files import capture_selected
 from agent.sandbox.transaction import Transaction
@@ -136,6 +138,121 @@ def test_exact_delete_and_mode_only(frozen):
     result = writeback.apply(txn, p["approval_digest"], lambda *_: True)
     assert result["state"] == "applied" and not (source / "a.txt").exists()
     assert (source / "b.txt").read_text() == "base b.txt" and (source / "b.txt").stat().st_mode & 0o777 == 0o700
+
+
+def _purge_attempt(source, txn, monkeypatch, capsys, *options):
+    monkeypatch.setenv("ASTRA_WORKSPACE", str(source))
+    code = strict_sandbox.main(["purge", txn.id, *options])
+    output = capsys.readouterr()
+    return code, json.loads(output.out if code == 0 else output.err)
+
+
+def test_purge_discarded_removes_all_host_evidence(frozen, monkeypatch, capsys):
+    from agent.sandbox.transaction import TOOLS
+
+    source, make = frozen
+    txn = make({"a.txt": b"change"})
+    assert asyncio.run(txn.discard())["state"] == "discarded"
+    (txn.root / "call-001.json").write_text("private receipts", encoding="utf-8")
+    turns = txn.root / "conversations"
+    turns.mkdir()
+    (turns / "turn.jsonl").write_text("private turns", encoding="utf-8")
+    assert "purge" not in TOOLS
+    assert Transaction.list_owned(source, "local-cli") == [{"id": txn.id, "state": "discarded"}]
+    assert _purge_attempt(source, txn, monkeypatch, capsys) == (
+        0, {"id": txn.id, "state": "discarded", "result": "已删除"},
+    )
+    assert not txn.root.exists() and not Transaction.list_owned(source, "local-cli")
+    with pytest.raises(FileNotFoundError):
+        Transaction.open(source, txn.id, owner="local-cli")
+
+
+@pytest.mark.parametrize("state", ["reviewed", "active", "unknown"])
+def test_purge_refuses_unresolved_task_without_changing_evidence(frozen, monkeypatch, capsys, state):
+    source, make = frozen
+    txn = make({"a.txt": b"change"})
+    record = txn.status()
+    record["state"] = state
+    txn.save(record)
+    before = {path.name: path.read_bytes() for path in txn.root.iterdir()}
+    code, error = _purge_attempt(source, txn, monkeypatch, capsys, "--include-originals")
+    assert code == 1 and "discard" in error["error"] and "reconcile" in error["error"]
+    assert {path.name: path.read_bytes() for path in txn.root.iterdir()} == before
+
+
+def test_purge_applied_requires_explicit_originals_opt_in(frozen, monkeypatch, capsys):
+    source, make = frozen
+    txn = make({"a.txt": b"published"})
+    plan = writeback.plan(txn, ["a.txt"])
+    applied = writeback.apply(txn, plan["approval_digest"], lambda *_: True)
+    original = Path(applied["recovery_directory"]) / "original-000"
+
+    code, error = _purge_attempt(source, txn, monkeypatch, capsys)
+    assert code == 1 and "--include-originals" in error["error"]
+    assert original.read_bytes() == b"base a.txt"
+    assert _purge_attempt(source, txn, monkeypatch, capsys, "--include-originals") == (
+        0, {"id": txn.id, "state": "applied", "result": "已删除"},
+    )
+    assert not txn.root.exists() and not original.exists()
+    assert (source / "a.txt").read_bytes() == b"published"
+
+
+@pytest.mark.parametrize("mismatch", ["owner", "source"])
+def test_purge_requires_matching_workspace_and_owner(frozen, tmp_path, mismatch):
+    source, make = frozen
+    txn = make({"a.txt": b"change"})
+    asyncio.run(txn.discard())
+    other = tmp_path / "other-project"
+    other.mkdir()
+    args = strict_sandbox.parser().parse_args(["purge", txn.id])
+    with pytest.raises(PermissionError):
+        asyncio.run(strict_sandbox.dispatch(
+            args, other if mismatch == "source" else source,
+            "other-owner" if mismatch == "owner" else "local-cli",
+        ))
+    assert txn.status()["state"] == "discarded"
+
+
+def test_purge_refuses_symlinked_task_directory(frozen, monkeypatch, capsys):
+    source, make = frozen
+    txn = make({"a.txt": b"change"})
+    asyncio.run(txn.discard())
+    saved = txn.root.with_name("saved-original")
+    txn.root.rename(saved)
+    txn.root.symlink_to(saved, target_is_directory=True)
+    before = (saved / "state.json").read_bytes()
+    code, _ = _purge_attempt(source, txn, monkeypatch, capsys)
+    assert code == 1 and txn.root.is_symlink() and (saved / "state.json").read_bytes() == before
+
+
+def test_purge_refuses_task_with_a_live_owner_lock(frozen, monkeypatch, capsys):
+    source, make = frozen
+    txn = make({"a.txt": b"change"})
+    asyncio.run(txn.discard())
+    with txn.lock():
+        code, error = _purge_attempt(source, txn, monkeypatch, capsys)
+        assert code == 1 and "discard" in error["error"] and "reconcile" in error["error"]
+    assert txn.status()["state"] == "discarded"
+
+
+def test_purge_reports_renamed_path_on_removal_failure(frozen, monkeypatch, capsys):
+    source, make = frozen
+    txn = make({"a.txt": b"change"})
+    asyncio.run(txn.discard())
+    attempted = []
+
+    def fail_removal(path, *_args, **_kwargs):
+        attempted.append(Path(path))
+        raise PermissionError("fixture prevents recursive removal")
+
+    monkeypatch.setenv("ASTRA_WORKSPACE", str(source))
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", fail_removal)
+        code, error = _purge_attempt(source, txn, monkeypatch, capsys)
+    renamed, = attempted
+    assert code == 1 and str(renamed) in error["error"] and renamed.is_dir()
+    assert renamed.parent == txn.root.parent and renamed.name.startswith(f".{txn.id}.purging-")
+    assert not txn.root.exists() and not Transaction.list_owned(source, "local-cli")
 
 
 def test_discard_only_legacy_task_never_acquires_writeback(frozen):

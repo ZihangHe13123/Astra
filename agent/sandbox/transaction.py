@@ -8,6 +8,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import stat
 import sys
 import time
@@ -519,3 +520,30 @@ class Transaction:
             finally:
                 self.save(record)
             return record
+
+    def purge(self, source: Path, *, include_originals: bool = False) -> dict:
+        if not re.fullmatch("[0-9a-f]{32}", self.id) or self.root != _storage(source.resolve()) / self.id:
+            raise PermissionError("invalid strict task directory for purge")
+        _private_directory(self.root)
+        lease = self.lock()
+        try:
+            lease.acquire(existing=True)
+        except InstanceAlreadyRunning as exc:
+            raise RuntimeError("strict task is busy; discard or reconcile it first") from exc
+        try:
+            _private_directory(self.root)
+            # Inspect the recorded state without changing interrupted states or their receipts.
+            state = _read(self.root / "state.json")["state"]
+            if state == "applied" and not include_originals:
+                raise ValueError("写回保留了原件供回滚，确认不再需要后加 --include-originals")
+            if state not in {"discarded", "applied"}:
+                raise ValueError(f"cannot purge a strict task in state {state}; discard or reconcile it first")
+            retired = self.root.with_name(f".{self.id}.purging-{uuid.uuid4().hex}")
+            self.root.rename(retired)
+            try:
+                shutil.rmtree(retired)
+            except OSError as exc:
+                raise RuntimeError(f"failed to remove renamed transaction directory {retired}: {exc}") from exc
+            return {"id": self.id, "state": state, "result": "已删除"}
+        finally:
+            lease.release()
