@@ -1596,6 +1596,9 @@ def test_chat_draft_must_fit_and_reach_only_the_requester_before_approval(case, 
 
 
 def _inert_approval_adapter(send):
+    from email.utils import formatdate
+    from agent.channels.weixin import _IlinkResponse
+
     async def handle(_message, _reply):
         return ""
 
@@ -1611,7 +1614,7 @@ def _inert_approval_adapter(send):
     async def deliver(*args):
         await send(*args)
         channel._poll_second = 1800000002
-        return 1800000000
+        return _IlinkResponse({"ret": 0}, formatdate(1800000000, usegmt=True))
 
     channel._typing, channel._send_piece = no_typing, deliver
     return channel
@@ -1647,7 +1650,55 @@ def test_bare_approval_logs_timing_and_route_without_message_or_tokens(tmp_path,
         assert all(secret not in event for secret in ("同意", "once", "fixture-private-token", "fixture-invalid-time", OWNER))
     assert "create_time_ms=None" in messages[1]
     assert all(field in messages[2] for field in ("poll_date_second=1800000002", "create_time_ms=1800000001000",
-                                                  "delivered_second=1800000000", "send_after=1800000000"))
+                                                  "delivered_second=1800000000", "send_after=1800000000",
+                                                  "send_after_source=registration_poll_date",
+                                                  "reply_upper_ok=True", "delivered_before_reply=True",
+                                                  "send_after_le_delivered=True"))
+
+
+def test_bare_approval_log_captures_disagreeing_ilink_clocks(tmp_path, caplog):
+    from agent.channels.approvals import ChatApproval
+
+    async def scenario(fake):
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(fake, store)
+        turns, choices = [], []
+
+        async def handle(message, _reply):
+            turns.append(message.text)
+            return ""
+
+        channel = adapter(fake, store, handle)
+        await channel.start()
+        try:
+            fake.inbound.put(fake.text_message("开始"))
+            await until(lambda: turns == ["开始"], "first poll delivered")
+            fake.clock_ms += 3_000  # The pre-send typing request will report a newer Date.
+            originated = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+            owner = ChatApproval(originated, choices.append)
+            assert await channel.ask_approval(originated, "审批", owner)
+            fake.inbound.put(fake.text_message("同意", context_token="fixture-private-token"))
+            await until(lambda: choices == ["once"], "bare reply accepted past both clocks")
+            await channel.end_approval(owner)
+        finally:
+            await channel.stop()
+
+    first_host_ms = int(time.time() * 1000)
+    fake = FakeIlink(send_date_skew_seconds=-2)
+    try:
+        with caplog.at_level("INFO", logger="agent.channels.weixin"):
+            asyncio.run(scenario(fake))
+    finally:
+        fake.close()
+    last_host_ms = int(time.time() * 1000)
+    log, = [record.getMessage() for record in caplog.records if record.getMessage().startswith("weixin bare approval ")]
+    fields = dict(field.split("=", 1) for field in log.split()[3:])
+    assert fields["branch"] == "accepted" and fields["send_after_source"] == "pre_send_client_server_second"
+    assert fields["reply_upper_ok"] == fields["delivered_before_reply"] == "True"
+    assert fields["send_after_le_delivered"] == "False"
+    for endpoint in ("getupdates", "sendmessage"):
+        assert first_host_ms <= int(fields[f"{endpoint}_started_ms"]) <= int(fields[f"{endpoint}_returned_ms"]) <= last_host_ms
+    assert "fixture-private-token" not in log and "同意" not in log
 
 
 @pytest.mark.parametrize(("first_draft", "second_draft"), [(True, False), (False, True), (True, True)])
@@ -2317,7 +2368,9 @@ def test_late_window_uses_first_new_message_in_the_same_chat_and_composition_tim
 
 @pytest.mark.parametrize("stamp", [None, 1800000002000], ids=["missing", "same-second"])
 def test_late_cutoff_uses_poll_arrival_when_server_seconds_cannot_order_messages(stamp):
+    from email.utils import formatdate
     from agent.channels.approvals import ChatApproval
+    from agent.channels.weixin import _IlinkResponse
 
     async def scenario():
         late = []
@@ -2330,7 +2383,7 @@ def test_late_cutoff_uses_poll_arrival_when_server_seconds_cannot_order_messages
         card.outcome.state = "orphaned"
         await channel.end_approval(card)
         async def later_send(*args):
-            return 1800000002
+            return _IlinkResponse({"ret": 0}, formatdate(1800000002, usegmt=True))
         channel._send_piece = later_send
         first_poll = time.monotonic()
         await channel.send_text(OWNER, "新回复")

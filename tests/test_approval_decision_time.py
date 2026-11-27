@@ -823,8 +823,9 @@ def test_unconfirmed_numbered_reply_leaves_the_desktop_card_pending(tmp_path):
             channel._poll_second = 1800000002  # B's lower bound is newer than the held chat message.
             fail.set()
             await _until_queue(lambda: "B" in ns["approval_deadlines"])
+            # This word was written before both of B's observed send clocks.
             assert not await channel._answered_approval({"from_user_id": OWNER, "message_id": "before-B",
-                "create_time_ms": 1800000001000, "item_list": [{"type": 1, "text_item": {"text": "好的"}}]})
+                "create_time_ms": 1799999999000, "item_list": [{"type": 1, "text_item": {"text": "好的"}}]})
             assert inbox.get("B").state == "pending" and "before-B" not in channel._seen
             assert ns["resolve_tool_approval"]("B", "once") and await b == "once"
             assert not a.done() and "A" in ns["approval_deadlines"] and inbox.get("A").state == "pending"

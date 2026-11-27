@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -66,6 +67,7 @@ _APP_ID = "bot"
 _CHANNEL_VERSION = "2.2.0"
 _APP_CLIENT_VERSION = (2 << 16) | (2 << 8) | 0
 _LONG_POLL_MS = 35_000
+_POLL_CLOCK_SKEW_SECONDS = 2
 _API_SECONDS = 15.0
 _SESSION_EXPIRED = -14
 _RATE_LIMITED = -2
@@ -268,11 +270,19 @@ class WeixinStore:
         self._write("context-tokens.json", dict(tokens))
 
 
+@dataclass(frozen=True)
+class _IlinkTiming:
+    started_ms: int
+    returned_ms: int
+    elapsed_seconds: float
+
+
 class _IlinkResponse(dict):
     """Keep the HTTP server clock separate from fields supplied in the JSON body."""
 
-    def __init__(self, data: dict, date: str) -> None:
+    def __init__(self, data: dict, date: str, timing: _IlinkTiming | None = None) -> None:
         super().__init__(data)
+        self.timing = timing
         self.server_second: int | None = None
         try:
             parsed = parsedate_to_datetime(date)
@@ -329,9 +339,13 @@ class IlinkClient:
     async def _post(self, account: WeixinAccount, endpoint: str, payload: dict, timeout: float = _API_SECONDS) -> dict:
         body = json.dumps({**payload, "base_info": {"channel_version": _CHANNEL_VERSION}},
                           ensure_ascii=False, separators=(",", ":"))
+        started_ms = time.time_ns() // 1_000_000
+        started_at = time.monotonic()
         response = await self._http.post(f"{account.base_url.rstrip('/')}/{endpoint}", content=body.encode("utf-8"),
                                          headers=self._headers(account.token), timeout=timeout)
-        reply = _IlinkResponse(self._decode(response, endpoint), response.headers.get("Date", ""))
+        elapsed = time.monotonic() - started_at
+        timing = _IlinkTiming(started_ms, time.time_ns() // 1_000_000, elapsed)
+        reply = _IlinkResponse(self._decode(response, endpoint), response.headers.get("Date", ""), timing)
         self.server_second = reply.server_second
         return reply
 
@@ -810,6 +824,9 @@ class _WeixinOffer:
     outcome: ChatApprovalOutcome
     code: str
     delivered_second: int | None = None
+    send_after_source: str | None = None
+    sendmessage_started_ms: int | None = None
+    sendmessage_returned_ms: int | None = None
     attempted: bool = False
     failed: bool = False
     # Server second and local receipt time of the first subsequent conversation message.
@@ -827,15 +844,19 @@ class _WeixinOffer:
 
     def sent_before(self, second: int) -> bool:
         return (self.delivered_second is not None and self.delivered_second < second
-                and (self.send_after is None or self.send_after <= self.delivered_second))
+                and (self.send_after is None or self.send_after < second))
+
+    def reply_precedes_send(self, second: int) -> bool:
+        return (self.send_after is not None and second < self.send_after
+                and (self.delivered_second is None or second < self.delivered_second))
 
 
-def _reply_second(message: dict, received_second: int | None) -> int | None:
-    stamp = message.get("create_time_ms")
-    if type(stamp) is not int or stamp < 10**12 or received_second is None:
+def _reply_second(written_second: int | None, received_second: int | None, poll_elapsed: float) -> int | None:
+    if written_second is None or received_second is None:
         return None
-    second = stamp // 1000
-    return second if second <= received_second else None
+    # A Date can mark the beginning of the poll. Round up for its whole-second precision.
+    upper = received_second + math.ceil(poll_elapsed) + _POLL_CLOCK_SKEW_SECONDS
+    return written_second if written_second <= upper else None
 
 
 def _previous_offer(recent: list[_WeixinOffer], second: int | None) -> _WeixinOffer | None:
@@ -844,7 +865,7 @@ def _previous_offer(recent: list[_WeixinOffer], second: int | None) -> _WeixinOf
         for offer in recent:
             if offer.sent_before(second):
                 return offer
-            if offer.send_after is None or second >= offer.send_after:
+            if not offer.reply_precedes_send(second):
                 break
     return None
 
@@ -897,6 +918,7 @@ class WeixinAdapter(ChannelAdapter):
         # All delivery addresses still identify numbered replies and replies received during the next card.
         self._approval_history: deque[tuple[float, _WeixinOffer]] = deque(maxlen=_SEEN_LIMIT)
         self._poll_second: int | None = None
+        self._poll_timing: _IlinkTiming | None = None
         self._typing_paused: set[str] = set()
 
     @property
@@ -1110,6 +1132,7 @@ class WeixinAdapter(ChannelAdapter):
                 if isinstance(suggested, int) and suggested > 0:
                     timeout_ms = suggested
                 self._poll_second = _server_second(response)
+                self._poll_timing = response.timing if isinstance(response, _IlinkResponse) else None
                 received_at = time.monotonic()
                 taken = [{"message": message, "started": False} for message in response.get("msgs") or []
                          # An answer to a waiting approval cannot queue behind the turn that waits for it.
@@ -1362,16 +1385,26 @@ class WeixinAdapter(ChannelAdapter):
 
         offer = _WeixinOffer((account.account_id, sender), answer, self._poll_second, answer.reject_late,
                              answer.outcome, answer.code)
+        if offer.send_after is not None:
+            offer.send_after_source = "registration_poll_date"
         self._approvals[sender] = offer
         self._typing_paused.add(sender)
         try:
             await self._typing(sender, _TYPING_STOP)
             if not answer.can_present or not self.running or self._account is not account or self._client is not client:
                 return False
-            if isinstance(client, IlinkClient) and client.server_second is not None:
-                offer.send_after = max(offer.send_after or 0, client.server_second)
+            before_send = client.server_second if isinstance(client, IlinkClient) else None
+            if before_send is not None and (offer.send_after is None or before_send > offer.send_after):
+                offer.send_after = before_send
+                offer.send_after_source = "pre_send_client_server_second"
             offer.attempted = True
-            offer.delivered_second = await self._send_piece(client, account, sender, prompt)
+            offer.sendmessage_started_ms = time.time_ns() // 1_000_000
+            receipt = await self._send_piece(client, account, sender, prompt)
+            timing = receipt.timing if isinstance(receipt, _IlinkResponse) else None
+            if timing is not None:
+                offer.sendmessage_started_ms = timing.started_ms
+            offer.sendmessage_returned_ms = timing.returned_ms if timing is not None else time.time_ns() // 1_000_000
+            offer.delivered_second = _server_second(receipt)
             answer.mark_delivered()
             self._note_conversation_message(offer.peer, offer.delivered_second)
         finally:
@@ -1470,15 +1503,32 @@ class WeixinAdapter(ChannelAdapter):
         if active and active.peer != peer:
             active = None
         poll_second = self._poll_second
+        poll_timing = self._poll_timing
         stamp = message.get("create_time_ms")
-        delivered_second = active.delivered_second if active is not None else None
+        written_second = stamp // 1000 if type(stamp) is int and stamp >= 10**12 else None
+        poll_elapsed = poll_timing.elapsed_seconds if poll_timing is not None else 0.0
+        second = _reply_second(written_second, poll_second, poll_elapsed)
+        delivered = active.delivered_second if active is not None else None
         send_after = active.send_after if active is not None else None
+        send_source = active.send_after_source if active is not None else None
+        send_started = active.sendmessage_started_ms if active is not None else None
+        send_returned = active.sendmessage_returned_ms if active is not None else None
 
         def routed(handled: bool, branch: str) -> bool:
             if not tagged:
                 logger.info(
-                    "weixin bare approval poll_date_second=%s create_time_ms=%s delivered_second=%s send_after=%s branch=%s",
-                    poll_second, stamp if type(stamp) is int else None, delivered_second, send_after, branch,
+                    "weixin bare approval poll_date_second=%s create_time_ms=%s getupdates_started_ms=%s "
+                    "getupdates_returned_ms=%s getupdates_elapsed_ms=%s delivered_second=%s send_after=%s "
+                    "send_after_source=%s sendmessage_started_ms=%s sendmessage_returned_ms=%s "
+                    "reply_upper_ok=%s delivered_before_reply=%s send_after_le_delivered=%s branch=%s",
+                    poll_second, stamp if type(stamp) is int else None,
+                    poll_timing.started_ms if poll_timing is not None else None,
+                    poll_timing.returned_ms if poll_timing is not None else None,
+                    round(poll_elapsed * 1000) if poll_timing is not None else None, delivered, send_after,
+                    send_source, send_started, send_returned,
+                    (second is not None) if written_second is not None and poll_second is not None else None,
+                    delivered < written_second if delivered is not None and written_second is not None else None,
+                    send_after <= delivered if send_after is not None and delivered is not None else None, branch,
                 )
             return handled
 
@@ -1493,7 +1543,6 @@ class WeixinAdapter(ChannelAdapter):
             active = None
         if active is None and not recent and not tagged:
             return routed(False, "no_card_chat")
-        second = _reply_second(message, poll_second)
         target = None
         if tagged:
             code = tagged[2].lower()
@@ -1509,7 +1558,7 @@ class WeixinAdapter(ChannelAdapter):
                 return routed(False, "closed_card_chat")
         elif second is not None and active.sent_before(second):
             target = active
-        elif second is not None and active.send_after is not None and second < active.send_after:
+        elif second is not None and active.reply_precedes_send(second):
             target = _previous_offer(recent, second)
             if recent and not (target or recent[0]).accepts_late_word(second, received_at):
                 return routed(False, "previous_card_chat")
@@ -1817,8 +1866,8 @@ class WeixinAdapter(ChannelAdapter):
         for index, piece in enumerate(pieces):
             if index:
                 await asyncio.sleep(self._pause(piece))
-            second = await self._send_piece(client, account, to, piece)
-            self._note_conversation_message((account.account_id, to), second)
+            receipt = await self._send_piece(client, account, to, piece)
+            self._note_conversation_message((account.account_id, to), _server_second(receipt))
 
     async def send_job_text(self, to: str, text: str, store: JobStore, run_id: str) -> None:
         account, client = self._account, self._client
@@ -1833,8 +1882,8 @@ class WeixinAdapter(ChannelAdapter):
             if not await asyncio.to_thread(store.reserve_piece, run_id, plan, index, to):
                 continue
             try:
-                second = await self._send_piece(client, account, to, piece)
-                self._note_conversation_message((account.account_id, to), second)
+                receipt = await self._send_piece(client, account, to, piece)
+                self._note_conversation_message((account.account_id, to), _server_second(receipt))
             except (WeixinRejected, httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):
                 await asyncio.to_thread(store.settle_piece, run_id, index, False, to)
                 raise
@@ -1879,16 +1928,16 @@ class WeixinAdapter(ChannelAdapter):
             raise TimeoutError("WeChat did not confirm the file message") from exc
         return {"status": "sent", "kind": {_MEDIA_IMAGE: "image", _MEDIA_VIDEO: "video"}.get(media, "file")}
 
-    async def _send_piece(self, client: IlinkClient, account: WeixinAccount, to: str, piece: str) -> int | None:
+    async def _send_piece(self, client: IlinkClient, account: WeixinAccount, to: str, piece: str) -> dict:
         return await self._send_items(client, account, to, [{"type": _ITEM_TEXT, "text_item": {"text": piece}}])
 
-    async def _send_items(self, client: IlinkClient, account: WeixinAccount, to: str, items: list[dict]) -> int | None:
+    async def _send_items(self, client: IlinkClient, account: WeixinAccount, to: str, items: list[dict]) -> dict:
         token = self._tokens.get(to, "")
         for attempt in range(_SEND_ATTEMPTS):
             response = await client.send_items(account, to, items, token)
             code = response.get("errcode") or response.get("ret") or 0
             if not code:
-                return _server_second(response)
+                return response
             note = str(response.get("errmsg") or response.get("msg") or "").lower()
             if code == _SESSION_EXPIRED and token:
                 # A stale reply token: WeChat still takes the message without it.

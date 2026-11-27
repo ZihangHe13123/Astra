@@ -20,7 +20,8 @@ LOGIN_LINK = "https://liteapp.weixin.qq.com/q/fixture?qrcode=code-1"
 class FakeIlink:
     """Scripted iLink: login states, a queue of inbound messages, recorded replies."""
 
-    def __init__(self, *, drop_first_approval_ack: bool = False) -> None:
+    def __init__(self, *, drop_first_approval_ack: bool = False, poll_date_at_start: bool = False,
+                 date_skew_seconds: int = 0, send_date_skew_seconds: int | None = None) -> None:
         self.login_states = ["wait", "scaned", "confirmed"]
         self.inbound: queue.Queue[dict] = queue.Queue()
         self.update_answers: queue.Queue[dict] = queue.Queue()
@@ -28,6 +29,8 @@ class FakeIlink:
         self.sent: list[dict] = []
         self.send_results: list[tuple[dict, int]] = []
         self.polls: list[dict] = []
+        self.poll_receipts: dict[str, tuple[int, int]] = {}
+        self.pause_next_poll: tuple[threading.Event, threading.Event] | None = None
         self.headers: list[dict] = []
         self.media: dict[str, bytes] = {}
         self.media_requests: list[str] = []
@@ -57,7 +60,19 @@ class FakeIlink:
                     super().send_header(keyword, value)
 
             def date_time_string(self, timestamp=None):
-                return super().date_time_string(fake.clock_ms / 1000)
+                clock_ms = fake.clock_ms
+                is_poll = self.path == "/ilink/bot/getupdates"
+                if is_poll and poll_date_at_start:
+                    clock_ms = self.poll_started_ms
+                skew = (send_date_skew_seconds if self.path == "/ilink/bot/sendmessage"
+                        and send_date_skew_seconds is not None else date_skew_seconds)
+                second = clock_ms // 1000 + skew
+                stamp = super().date_time_string(second)
+                if is_poll:
+                    self.poll_date_second = second
+                    weekday, day, month, year, time_gmt = stamp.split(" ", 4)
+                    return f"{weekday} {day}-{month}-{year} {time_gmt}"
+                return stamp
 
             def log_message(self, *_args):
                 return
@@ -65,6 +80,10 @@ class FakeIlink:
             def _json(self, payload: dict) -> None:
                 body = json.dumps(payload).encode()
                 self.send_response(200)
+                if self.path == "/ilink/bot/getupdates":
+                    for message in payload.get("msgs", ()):
+                        fake.poll_receipts[str(message.get("message_id"))] = (self.poll_started_ms // 1000,
+                                                                             self.poll_date_second)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -120,7 +139,13 @@ class FakeIlink:
                 payload = json.loads(body or b"{}")
                 fake.headers.append(dict(self.headers))
                 if self.path == "/ilink/bot/getupdates":
+                    self.poll_started_ms = fake.clock_ms
                     fake.polls.append(payload)
+                    if fake.pause_next_poll is not None:
+                        started, respond = fake.pause_next_poll
+                        fake.pause_next_poll = None
+                        started.set()
+                        respond.wait(5)
                     try:
                         self._json(fake.update_answers.get_nowait())
                         return
@@ -182,9 +207,10 @@ class FakeIlink:
         with self._sync:
             return len(self._log)
 
-    def text_message(self, text: str, *, sender: str = OWNER, message_id: str = "", context_token: str = "ctx-1") -> dict:
+    def text_message(self, text: str, *, sender: str = OWNER, message_id: str = "", context_token: str = "ctx-1",
+                     advance_ms: int = 2000) -> dict:
         # A human reply falls in a later server-clock second without slowing down the test.
-        self.clock_ms += 2000
+        self.clock_ms += advance_ms
         return {"create_time_ms": self.clock_ms, "from_user_id": sender, "to_user_id": BOT_ID, "message_id": message_id or f"m-{next(self._message_ids)}",
                 "context_token": context_token, "item_list": [{"type": 1, "text_item": {"text": text}}]}
 

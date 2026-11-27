@@ -105,7 +105,8 @@ def _send(proc, data):
 
 @contextmanager
 def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=False,
-                    storage_unavailable=False, surface="tui", parallel_reads=False, drop_first_approval_ack=False):
+                    storage_unavailable=False, surface="tui", parallel_reads=False, drop_first_approval_ack=False,
+                    ilink_options=None):
     state = root / "state"
     workspace = root / "project"
     workspace.mkdir()
@@ -119,7 +120,7 @@ def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=
     server.target_path = workspace / "fixture.txt"
     server.target_content = "allowed only after commit"
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    ilink = FakeIlink(drop_first_approval_ack=drop_first_approval_ack) if channel else None
+    ilink = FakeIlink(drop_first_approval_ack=drop_first_approval_ack, **(ilink_options or {})) if channel else None
     env = {"ASTRA_HOME": str(state), "TEST_APPROVAL_TRACE": str(trace), "AGENT_TOOL_POLICY": "locked",
            "TEST_APPROVAL_GRANTS": str(grants), "ASTRA_UI_SURFACE": surface}
     if parallel_reads:
@@ -396,6 +397,96 @@ def wait_chat(run, predicate, timeout=8):
         time.sleep(0.01)
 
 
+@pytest.mark.parametrize("date_at_start", [True, False], ids=["request-start", "response"])
+@pytest.mark.parametrize("skew", [-2, 0, 2], ids=["minus-2s", "no-skew", "plus-2s"])
+def test_bare_consent_to_delivered_card_with_long_poll_clock_skew(tmp_path, date_at_start, skew):
+    with running_backend(tmp_path, channel=True, channel_timeout=15,
+                         ilink_options={"poll_date_at_start": date_at_start, "date_skew_seconds": skew}) as run:
+        run.wait(lambda event: event.get("type") == "fixture_offer_delivered")
+        started, respond = threading.Event(), threading.Event()
+        run.ilink.pause_next_poll = started, respond
+        try:
+            assert started.wait(4), "the HTTP request must already be in flight"
+            # Let the actual HTTP poll run before composing the message. Virtual
+            # server time advances by the same number of whole seconds.
+            time.sleep(3.2)
+            run.ilink.clock_ms += 1_000
+            message = run.ilink.text_message("同意", message_id="bare-consent")
+            run.ilink.inbound.put(message)
+        finally:
+            respond.set()
+
+        wait_chat(run, lambda texts: "saved" in texts or any("无法确定答复" in text for text in texts))
+        request_second, date_second = run.ilink.poll_receipts["bare-consent"]
+        written_second = message["create_time_ms"] // 1000
+        assert written_second - request_second == 3
+        assert date_second == (request_second if date_at_start else written_second) + skew
+        assert not any("无法确定答复" in text for text in run.ilink.replies_to(OWNER))
+        assert not tool_result(run)["error"]
+        record = ApprovalInbox(run.db).get(run.rid)
+        assert (record.state, record.decision, record.decision_source) == ("approved", "once", "weixin")
+        assert invocations(run) == [[run.rid, "approved", "once"]] and run.target.is_file()
+        assert not run.grants.exists()
+
+
+@pytest.mark.parametrize("send_skew", [-2, 2], ids=["sendmessage-behind", "sendmessage-ahead"])
+def test_weixin_bare_consent_is_after_both_server_clocks(tmp_path, send_skew):
+    with running_backend(tmp_path, channel=True, channel_timeout=12,
+                         ilink_options={"send_date_skew_seconds": send_skew}) as run:
+        run.wait(lambda event: event.get("type") == "fixture_offer_delivered")
+        # The first reply falls between the poll/typing Date and the send Date,
+        # so there is no safe ordering under either direction of clock skew.
+        between = run.ilink.text_message("同意", message_id="between-send-clocks")
+        between["create_time_ms"] += (send_skew // 2 - 2) * 1000
+        run.ilink.inbound.put(between)
+        wait_chat(run, lambda texts: any("无法确定答复" in text for text in texts))
+        assert row(run) == ("pending", "", None) and not invocations(run)
+
+        run.ilink.inbound.put(run.ilink.text_message("同意", message_id="after-both-clocks"))
+        assert not tool_result(run)["error"]
+        assert row(run)[:2] == ("approved", "once")
+        assert invocations(run) == [[run.rid, "approved", "once"]] and not run.grants.exists()
+
+
+@pytest.mark.parametrize("message_skew", [-2, 2], ids=["message-behind", "message-ahead"])
+def test_weixin_bare_consent_with_message_clock_skew_then_normal_chat(tmp_path, message_skew):
+    with running_backend(tmp_path, channel=True, channel_timeout=12) as run:
+        run.wait(lambda event: event.get("type") == "fixture_offer_delivered")
+        run.ilink.clock_ms += 4_000
+        consent = run.ilink.text_message("同意", message_id="skewed-consent")
+        consent["create_time_ms"] += message_skew * 1000
+        followup = run.ilink.text_message("好的", message_id="normal-chat", advance_ms=100)
+        followup["create_time_ms"] += message_skew * 1000
+        run.ilink.update_answers.put({"ret": 0, "msgs": [consent, followup], "get_updates_buf": f"cursor-{run.ilink._cursor}"})
+        wait_chat(run, lambda texts: texts.count("saved") == 2 or any("无法确定答复" in text for text in texts))
+        texts = run.ilink.replies_to(OWNER)
+        assert texts.count("saved") == 2
+        assert not any("无法确定答复" in text or "这张审批已经结束" in text for text in texts)
+        record = ApprovalInbox(run.db).get(run.rid)
+        assert (record.state, record.decision, record.decision_source) == ("approved", "once", "weixin")
+        assert invocations(run) == [[run.rid, "approved", "once"]] and run.server.call_number == 3
+        assert not any(e["type"] == "approval_late_response_rejected" for e in approval_audit(run, record.session_id))
+
+
+def test_lower_bound_rejects_bare_consent_written_before_the_card(tmp_path):
+    with running_backend(tmp_path, channel=True, channel_timeout=12,
+                         ilink_options={"poll_date_at_start": True, "date_skew_seconds": -2}) as run:
+        run.wait(lambda event: event.get("type") == "fixture_offer_delivered")
+        old_message = run.ilink.text_message("同意", message_id="before-card")
+        old_message["create_time_ms"] -= 10_000
+        run.ilink.inbound.put(old_message)
+        wait_chat(run, lambda texts: any("无法确定答复" in text for text in texts))
+        assert row(run) == ("pending", "", None) and not invocations(run) and not run.grants.exists()
+        future_message = run.ilink.text_message("同意", message_id="beyond-actual-poll")
+        future_message["create_time_ms"] += 20_000
+        run.ilink.inbound.put(future_message)
+        wait_chat(run, lambda texts: sum("无法确定答复" in text for text in texts) == 2)
+        assert row(run) == ("pending", "", None) and not invocations(run) and not run.grants.exists()
+        run.ilink.inbound.put(run.ilink.text_message("同意", message_id="after-card", advance_ms=1000))
+        assert not tool_result(run)["error"]
+        assert row(run)[:2] == ("approved", "once") and invocations(run) == [[run.rid, "approved", "once"]]
+
+
 def test_lost_weixin_http_ack_expires_without_executing_or_resending(tmp_path):
     with running_backend(tmp_path, channel=True, drop_first_approval_ack=True, channel_timeout=1) as run:
         wait_chat(run, lambda texts: any(text.startswith("需要你批准") for text in texts))
@@ -561,8 +652,10 @@ def test_timeout_notice_itself_keeps_late_window_until_a_chat_reply(tmp_path):
 
 
 @pytest.mark.parametrize("first_outcome", ["timeout", "deny"])
-def test_delayed_weixin_reply_is_audited_on_original_card(tmp_path, first_outcome):
-    with running_backend(tmp_path, channel=True, channel_timeout=3) as run:
+@pytest.mark.parametrize("send_skew", [0, -2])
+def test_delayed_weixin_reply_is_audited_on_original_card(tmp_path, first_outcome, send_skew):
+    with running_backend(tmp_path, channel=True, channel_timeout=3,
+                         ilink_options={"send_date_skew_seconds": send_skew}) as run:
         run.wait(lambda e: e.get("type") == "fixture_offer_delivered" and e["message_id"] == "req")
         first = run.rid
         # The user composed this during A. The transport holds it until B is visible.
