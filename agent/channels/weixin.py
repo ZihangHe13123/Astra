@@ -84,6 +84,7 @@ _CDN_HOSTS = frozenset({
 })
 _SEEN_LIMIT = 512
 _LATE_APPROVAL_SECONDS = 300.0
+_APPROVAL_CODE_RESERVE_SECONDS = 86_400
 _APPROVAL_CODE_COUNT = 10_000
 _SEND_ATTEMPTS = 4
 # How often a backend that polls checks whether the desktop's channel host wants the channel,
@@ -1341,7 +1342,7 @@ class WeixinAdapter(ChannelAdapter):
         sender = message.sender_id
         account = self._account
         peer = (account.account_id if account is not None else "", sender)
-        cutoff = time.monotonic() - _LATE_APPROVAL_SECONDS
+        cutoff = time.monotonic() - _APPROVAL_CODE_RESERVE_SECONDS
         while self._retired_approval_codes and self._retired_approval_codes[0][0] <= cutoff:
             self._retired_approval_codes.popleft()
         used = {code for _, recipient, code in self._retired_approval_codes if recipient == peer}

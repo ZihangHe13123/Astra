@@ -2401,6 +2401,34 @@ def test_four_digit_codes_avoid_queued_and_recent_collisions(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_four_digit_code_is_reserved_for_a_day_after_the_offer_ends(monkeypatch):
+    from agent.channels import weixin
+    from agent.channels.approvals import ChatApproval
+
+    monkeypatch.setattr(weixin.secrets, "randbelow", lambda _: 7)
+
+    async def send(*_args):
+        pass
+
+    channel = _inert_approval_adapter(send)
+    origin = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+
+    async def complete():
+        card = ChatApproval(origin, lambda _choice: None)
+        assert await channel.ask_approval(origin, "审批", card)
+        await channel.end_approval(card)
+        return card.code
+
+    original = asyncio.run(complete())
+    closed_by = time.monotonic()
+    monkeypatch.setattr(weixin.time, "monotonic", lambda: closed_by + 301)
+    after_five_minutes = channel.allocate_approval_code(origin)
+    monkeypatch.setattr(weixin.time, "monotonic", lambda: closed_by + 86_401)
+    after_one_day = channel.allocate_approval_code(origin)
+    assert original == after_one_day == "0007"
+    assert after_five_minutes == "0008"
+
+
 @pytest.mark.parametrize("message_kind", ["reply", "next_card", "scheduled"])
 def test_late_window_uses_first_new_message_in_the_same_chat_and_composition_time(ilink, tmp_path, message_kind):
     from unittest.mock import Mock
