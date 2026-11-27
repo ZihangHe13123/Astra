@@ -1,6 +1,7 @@
 """Exercise the trial through the real backend, iLink and approval database."""
 
 import json
+import shlex
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
@@ -28,6 +29,17 @@ from agent.runtime.tools.registry import ToolDef
 root = Path(os.environ["AUTO_TRIAL_FIXTURE"])
 fixture = json.loads((root / "fixture.json").read_text())
 auto_review._TIMEOUT = fixture.get("review_timeout", 20.0)
+
+if fixture.get("instant_wakeup"):
+    backend.SessionWakeups.MIN_DELAY = 0
+
+if fixture.get("delegate_report"):
+    register_delegate_tools = backend.register_delegate_tools
+    def register_mailbox(*args, **kwargs):
+        global delegate_mailbox
+        delegate_mailbox = register_delegate_tools(*args, **kwargs)
+        return delegate_mailbox
+    backend.register_delegate_tools = register_mailbox
 
 if fixture.get("hold_commit"):
     resolve = ApprovalInbox.resolve
@@ -72,15 +84,24 @@ async def fixture_loop(agent, msg, **kwargs):
                 read = registry._tools.pop(name)
                 registry.register(replace(read, approval="always", cache_results=False))
     turns = fixture.get("turns", {})
-    calls = turns.get(msg.get_text(), fixture.get("calls", []))
+    source = msg.metadata.get("source")
+    calls = turns.get(source, turns.get(msg.get_text(), fixture.get("calls", [])))
+    delegate_registry = None
     async def invoke(call):
+        nonlocal delegate_registry
         active_registry = registry
         if call.get("delegated"):
-            from agent.runtime.tools.delegate import _create_workspace_registry
-            active_registry = _create_workspace_registry(registry, agent._sandbox, root / "delegate-work", mode="explorer")
-            read = active_registry._tools.pop("read_file")
-            active_registry.register(replace(read, approval="always", cache_results=False))
-        result = await active_registry.execute(call["tool"], call["args"], call_id=call["id"])
+            if delegate_registry is None:
+                from agent.runtime.tools.delegate import _create_workspace_registry
+                delegate_registry = _create_workspace_registry(
+                    registry, agent._sandbox, root / "delegate-work", mode="explorer",
+                )
+                read = delegate_registry._tools.pop("read_file")
+                delegate_registry.register(replace(read, approval="always", cache_results=False))
+            active_registry = delegate_registry
+        result = await active_registry.execute(
+            call["tool"], call["args"], call_id=call["id"], task_id=msg.metadata.get("task_id", ""),
+        )
         if not result.get("error"):
             with (root / "executions").open("a") as ledger:
                 ledger.write(call["id"] + "\\n")
@@ -90,6 +111,13 @@ async def fixture_loop(agent, msg, **kwargs):
     else:
         for call in calls:
             await invoke(call)
+    if fixture.get("delegate_report") == msg.get_text():
+        async def report(_):
+            return {"worker_status": "completed", "result": "Finished the delegated work."}
+        process = delegate_mailbox.manager.start(
+            report, kind="subagent", label="Fixture delegate report", task_id=msg.metadata["task_id"],
+        )
+        delegate_mailbox.track(process, session_id=context.session_scope)
     yield {"type": "chunk", "content": "fixture reply"}
     yield {"type": "done"}
 
@@ -448,6 +476,134 @@ def test_rule_b_read_to_network_transition(tmp_path, case):
             else:
                 assert "fetch_url" not in rows
         assert run.executions() == ["read", "fetch"]
+
+
+def _rule_b_file(root):
+    outside = root / "outside.txt"
+    private_text = "a4c4663cc51a40e199928788"
+    outside.write_text(private_text)
+    return outside, "http://127.0.0.1:9/" + private_text
+
+
+def _assert_private_card(run, call_id):
+    event = run.wait(lambda e: e.get("call_id") == call_id
+                     and e.get("type") in {"tool_approval_request", "trial_result"})
+    assert event["type"] == "tool_approval_request", f"{call_id} ran without the private-egress card"
+    run.vote(event, "deny")
+    assert run.result(call_id)["code"] == "approval_denied"
+
+
+@pytest.mark.parametrize("matches", [True, False], ids=["private-match", "different-text"])
+def test_rule_b_covers_auto_approved_shell_reads(tmp_path, matches):
+    outside, private_url = _rule_b_file(tmp_path)
+    url = private_url if matches else "http://127.0.0.1:9/ordinary"
+    calls = [
+        _call("execute_shell", id="read", command=shlex.join(["cat", "--", str(outside)])),
+        _call("fetch_url", id="fetch", url=url),
+    ]
+    with _trial(tmp_path, calls=calls) as run:
+        run.start()
+        assert not run.result("read")["code"]
+        assert run.decisions()[0] == ("approved", "once", "auto_model")
+        if matches:
+            _assert_private_card(run, "fetch")
+        else:
+            assert not run.result("fetch")["code"]
+        assert len(run.server.posts) == (1 if matches else 2)
+        rows = {row["tool"]: row for row in run.completed(2)}
+        assert rows["fetch_url"]["card_reason" if matches else "applied"] == (
+            "private_egress" if matches else "auto_allowed"
+        )
+
+
+def test_rule_b_survives_background_completion_until_human_message(tmp_path):
+    outside, url = _rule_b_file(tmp_path)
+    turns = {
+        "read and start work": [
+            _call("read_file", id="read", path=str(outside)),
+            _call("execute_shell", id="work", command="sleep 0.2", background=True),
+        ],
+        "background_completion": [_call("fetch_url", id="wake-fetch", url=url)],
+        "my next message": [_call("fetch_url", id="human-fetch", url=url)],
+    }
+    with _trial(tmp_path, read_approval=True, turns=turns) as run:
+        run.start("read and start work")
+        assert not run.result("read")["code"]
+        assert not run.result("work")["code"]
+        run.wait(lambda e: e.get("type") == "done")
+        wake = run.wait(lambda e: e.get("type") == "background_wakeup" and e["state"] == "started")
+        assert "sleep 0.2" in wake["message"]
+        _assert_private_card(run, "wake-fetch")
+        run.wait(lambda e: e.get("type") == "done")
+
+        run.start("my next message")
+        assert not run.result("human-fetch")["code"]
+        assert run.card_ids() == ["wake-fetch"]
+        assert len(run.server.posts) == 2
+        rows = run.completed(3)
+        assert [row["card_reason"] for row in rows if row["tool"] == "fetch_url"] == ["private_egress"]
+
+
+def test_rule_b_shares_delegated_reads_with_parent_and_report_wakeup(tmp_path):
+    outside, url = _rule_b_file(tmp_path)
+    harmless = "http://127.0.0.1:9/ordinary"
+    turns = {
+        "delegate this": [
+            {**_call("read_file", id="delegate-read", path=str(outside)), "delegated": True},
+            {**_call("fetch_url", id="delegate-fetch", url=url), "delegated": True},
+            _call("fetch_url", id="parent-fetch", url=url),
+            _call("fetch_url", id="parent-other", url=harmless),
+        ],
+        "background_completion": [
+            _call("fetch_url", id="report-fetch", url=url),
+            _call("fetch_url", id="report-other", url=harmless),
+        ],
+    }
+    with _trial(tmp_path, read_approval=True, turns=turns, delegate_report="delegate this") as run:
+        run.start("delegate this")
+        assert not run.result("delegate-read")["code"]
+        _assert_private_card(run, "delegate-fetch")
+        _assert_private_card(run, "parent-fetch")
+        assert not run.result("parent-other")["code"]
+        run.wait(lambda e: e.get("type") == "done")
+        wake = run.wait(lambda e: e.get("type") == "background_wakeup" and e["state"] == "started")
+        assert "Fixture delegate report" in wake["message"]
+        _assert_private_card(run, "report-fetch")
+        assert not run.result("report-other")["code"]
+        assert len(run.server.posts) == 3
+        rows = run.completed(6)
+        assert sum(row["card_reason"] == "private_egress" for row in rows) == 3
+
+
+@pytest.mark.parametrize("other", ["desktop", "weixin"])
+def test_rule_b_isolates_conversations(tmp_path, other):
+    outside, url = _rule_b_file(tmp_path)
+    turns = {
+        "read in A": [_call("read_file", id="a-read", path=str(outside))],
+        "fetch in B": [_call("fetch_url", id="b-fetch", url=url)],
+        "session_wakeup": [_call("fetch_url", id="a-fetch", url=url)],
+    }
+    with _trial(tmp_path, read_approval=True, turns=turns,
+                channel=other == "weixin", instant_wakeup=True) as run:
+        run.start("read in A")
+        assert not run.result("a-read")["code"]
+        run.wait(lambda e: e.get("type") == "done")
+        if other == "desktop":
+            _send(run.proc, type="command", cmd="/session other")
+            run.wait(lambda e: e.get("type") == "session_info" and e["name"] == "other")
+            run.wait(lambda e: e.get("type") == "done")
+        run.start("fetch in B", channel=other == "weixin")
+        assert not run.result("b-fetch")["code"]
+        assert run.card_ids() == [] and len(run.server.posts) == 1
+        if other == "desktop":
+            run.wait(lambda e: e.get("type") == "done")
+            _send(run.proc, type="command", cmd="/session trial_fixture")
+            run.wait(lambda e: e.get("type") == "session_info" and e["name"] == "trial_fixture")
+            run.wait(lambda e: e.get("type") == "done")
+        _send(run.proc, type="command", cmd="/wakeup after 0 fetch in A")
+        _assert_private_card(run, "a-fetch")
+        rows = run.completed(2)
+        assert [row["card_reason"] for row in rows if row["tool"] == "fetch_url"] == ["private_egress"]
 
 
 def test_report_measures_the_human_controls_and_separates_tier_changes(tmp_path):

@@ -1340,7 +1340,9 @@ async def _main(startup_started: float):
 
     def remember_human_message(context: AgentContext, text: str) -> None:
         if context.session_path:
-            latest_human_messages[context.session_path, context.branch_id] = text
+            scope = (context.session_path, context.branch_id)
+            latest_human_messages[scope] = text
+            tools.clear_private_reads(scope)
 
     def remember_weixin_message(context: AgentContext, message: ChannelMessage) -> None:
         manager = channel_manager_holder.get("manager")

@@ -56,6 +56,9 @@ _MAX_APPROVAL_JUSTIFICATION_CHARS = 2_000
 _approval_snapshot: contextvars.ContextVar[tuple[str, object] | None] = contextvars.ContextVar(
     "approval_snapshot", default=None,
 )
+approval_conversation_scope: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "approval_conversation_scope", default=None,
+)
 
 
 def current_approval_snapshot(request_id: str) -> object | None:
@@ -321,11 +324,10 @@ class _ApprovalTierState:
     generation: int = 0
 
 
-class _PrivateReadTurn:
-    """Turn-local text seen after an automatic model approval."""
+class _PrivateReadState:
+    """Conversation-local text returned after automatic model approvals."""
 
     def __init__(self) -> None:
-        self.active = False
         self._returns: deque[bytes] = deque()
         self._bytes = 0
 
@@ -388,7 +390,8 @@ class ToolRegistry:
         # YOLO is a transient bypass. It must not create durable grants,
         # otherwise turning it off would not restore the approval boundary.
         self._approval_tier_state = _ApprovalTierState()
-        self._private_read_turn = _PrivateReadTurn()
+        self._private_reads: dict[tuple[str, str] | None, _PrivateReadState] = {}
+        self._parent_approval_scope: tuple[str, str] | None = None
         # Resource-scoped session grants shared by independently registered
         # tool families (for example browser_open and fetch_url on one origin).
         self.approved_permission_scopes: set[str] = set()
@@ -493,8 +496,8 @@ class ToolRegistry:
     def approval_generation(self) -> int:
         return self._approval_tier_state.generation
 
-    def begin_approval_turn(self) -> None:
-        self._private_read_turn = _PrivateReadTurn()
+    def clear_private_reads(self, scope: tuple[str, str]) -> None:
+        self._private_reads.pop(scope, None)
 
     def share_session_with(self, parent: "ToolRegistry") -> None:
         """Rebound tools keep the parent's policy, hooks, grants and audit sink.
@@ -510,6 +513,9 @@ class ToolRegistry:
         self.approval_audit_handler = parent.approval_audit_handler
         # Delegates observe the parent's live switch, including revocation.
         self._approval_tier_state = parent._approval_tier_state
+        self._private_reads = parent._private_reads
+        # Keep the spawning conversation when the delegate runs with its own transcript.
+        self._parent_approval_scope = parent._parent_approval_scope or approval_conversation_scope.get()
         self.approved_permission_scopes = parent.approved_permission_scopes
         self._session_policy_allows = parent._session_policy_allows
         self.grants = parent.grants
@@ -1366,6 +1372,8 @@ class ToolRegistry:
         # When the current timed attempt began, to tell this registry's own
         # deadline from a TimeoutError raised by a shorter wait inside the tool.
         timed_attempt_started: float | None = None
+        conversation = self._parent_approval_scope or approval_conversation_scope.get()
+        private_approval: _PrivateReadState | None = None
 
         async def finalize(result: dict) -> dict:
             # Only the tool's registered completion finalizer can attest that this
@@ -1391,6 +1399,9 @@ class ToolRegistry:
                 self.persistence_safe_result(tool, result),
                 tool,
             )
+            if private_approval is not None:
+                text = result.get("fresh_output") or result.get("output") or result.get("error") or ""
+                private_approval.remember(str(text))
             return result
 
         async def approval_failure(answer: ApprovalError | str | None, reason: str, detail: str) -> dict:
@@ -1406,8 +1417,6 @@ class ToolRegistry:
             return await finalize({"output": "", "error": error, "risk": tool.risk, "code": code,
                                    "error_type": code, "recoverable": code == "approval_required"})
 
-        private_turn = self._private_read_turn
-        model_approved_read = False
         policy_reason = ""
         permission_cleanup: PermissionCleanup | None = None
         permission_args: dict[str, Any] | None = None
@@ -1533,13 +1542,17 @@ class ToolRegistry:
                 # validation, so malformed/incomplete actions can never trigger an
                 # approval prompt.
                 report("authorizing")
-                network_after_read = self.approval_tier == "auto" and tool.risk == "network" and private_turn.active
-                private_egress = network_after_read and private_turn.occurs_in(args)
+                private_reads = None
+                if self.approval_tier == "auto" and tool.risk == "network":
+                    private_reads = self._private_reads.get(conversation)
+                private_egress = private_reads is not None and private_reads.occurs_in(args)
 
                 def observe_source(source: str) -> None:
-                    nonlocal model_approved_read
-                    if tool.risk == "read" and source == "auto_model":
-                        model_approved_read = private_turn.active = True
+                    nonlocal private_approval
+                    if tool.risk != "network" and source == "auto_model":
+                        private_approval = self._private_reads.get(conversation)
+                        if private_approval is None:
+                            private_approval = self._private_reads[conversation] = _PrivateReadState()
 
                 async def ask_approval(**options: Any) -> str | ApprovalError | None:
                     nonlocal approval_asked
@@ -1664,8 +1677,8 @@ class ToolRegistry:
                         source = "YOLO automatic" if auto_grant else covered or "interactive"
                         report("approved", message=f"{source} {decision} approval")
 
-                if network_after_read and not approval_asked and self.approval_tier == "auto":
-                    reason = "Network operation following a read that was automatically approved"
+                if private_reads is not None and not approval_asked and self.approval_tier == "auto":
+                    reason = "Network operation following an automatically approved tool call"
                     report("awaiting_approval", message=reason)
                     decision = await ask_approval(reason=reason, choices=["once", "deny"])
                     if not isinstance(decision, str) or decision == "deny":
@@ -1855,8 +1868,6 @@ class ToolRegistry:
                                 tool,
                             )
                         finalized = await finalize(success_result)
-                        if model_approved_read:
-                            private_turn.remember(str(finalized.get("fresh_output") or finalized.get("output") or ""))
                         if private_result is not None and not finalized.get("error"):
                             finalized["_private_result"] = private_result
                         return finalized

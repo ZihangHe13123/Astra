@@ -68,7 +68,7 @@ from .prompts import DEFAULT_SYSTEM_PROMPT, persona_generation_overrides
 from .query_profiler import PROVIDER_PHASES_KEY, QueryProfiler
 from .tool_failure import ToolFailure
 from .tools.disclosure import CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools
-from .tools.registry import ApprovalTier, ToolRegistry
+from .tools.registry import ApprovalTier, ToolRegistry, approval_conversation_scope
 from .tracing import TraceContext, trace_span
 from .vision_policy import VisionPreprocessPolicy
 
@@ -5767,8 +5767,8 @@ class ReActAgent(AgentBase):
 
     async def reply_stream(self, msg: Msg):
         """流式回复，yield 事件供 CLI 渲染"""
-        self.tools.begin_approval_turn()
         turn_store, turn_scope_cm = self._begin_turn_changes(msg)
+        approval_scope = approval_conversation_scope.set((self.context.session_path, self.context.branch_id))
         try:
             source = self._run_react_loop(msg, emit_events=True)
             react_events = budgeted_events(source, getattr(self, "turn_timeout_seconds", 0.0))
@@ -5860,6 +5860,7 @@ class ReActAgent(AgentBase):
             }
             yield {"type": "done", "request_id": msg.metadata.get("request_id") or msg.id}
         finally:
+            approval_conversation_scope.reset(approval_scope)
             self._end_turn_changes(turn_store, turn_scope_cm)
 
     async def reply(self, msg: Msg) -> Optional[Msg]:
@@ -5871,6 +5872,7 @@ class ReActAgent(AgentBase):
         turn_store, turn_scope_cm = self._begin_turn_changes(msg)
         source = self._run_react_loop(msg, emit_events=False)
         react_events = budgeted_events(source, getattr(self, "turn_timeout_seconds", 0.0))
+        approval_scope = approval_conversation_scope.set((self.context.session_path, self.context.branch_id))
         try:
             async for event in react_events:
                 if event["type"] == "done":
@@ -5899,10 +5901,13 @@ class ReActAgent(AgentBase):
             raise
         finally:
             try:
-                await react_events.aclose()
+                try:
+                    await react_events.aclose()
+                finally:
+                    await source.aclose()
             finally:
-                await source.aclose()
-            self._end_turn_changes(turn_store, turn_scope_cm)
+                approval_conversation_scope.reset(approval_scope)
+                self._end_turn_changes(turn_store, turn_scope_cm)
 
         return Msg(sender=self.name, role="assistant",
                    content=[ContentBlock.text(last_text or "(no response)")],
