@@ -4,10 +4,11 @@ import asyncio
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import time
-from collections import OrderedDict
+from pathlib import Path
 
 import pytest
 from agent.runtime.approval_inbox import ApprovalError
@@ -16,7 +17,7 @@ from weixin_fixture import BOT_TOKEN, LOGIN_LINK, OWNER, STRANGER, FakeIlink
 from agent.channels.base import ChannelMessage
 from agent.channels.config import WeixinConfig
 from agent.channels.router import AgentChannelRouter
-from agent.channels.weixin import CHAT_STYLE, IlinkClient, WeixinAdapter, WeixinError, WeixinStore, chat_bubbles, qr_login
+from agent.channels.weixin import CHAT_STYLE, IlinkClient, WeixinAccount, WeixinAdapter, WeixinError, WeixinStore, chat_bubbles, qr_login
 from agent.runtime.context import AgentContext
 
 
@@ -1571,7 +1572,7 @@ def test_chat_draft_must_fit_and_reach_only_the_requester_before_approval(case, 
         task = asyncio.create_task(await_chat_approval(Chat(), message, {
             "choices": ["once", "deny"], "consequential": "send", "draft": envelope,
             "risk": "secret" if case == "secret" else "write",
-        }, decision, settle, timeout=1))
+        }, decision, settle, timeout=1, resolve_delivery=lambda choice, _identity: settle(choice)))
         await asyncio.wait_for(ready.wait(), 1)
         prompt, answer = captured[0]
         assert "NEVER-ECHO" not in prompt
@@ -1579,12 +1580,12 @@ def test_chat_draft_must_fit_and_reach_only_the_requester_before_approval(case, 
             for label, key in [("发给", "to"), ("抄送", "cc"), ("密送", "bcc"), ("主题", "subject"), ("通过", "via")]:
                 assert f"{label}：{envelope[key]}" in prompt
             assert envelope["text"] in prompt and "“发送”发出" in prompt
-            assert answer("session") is False
-            assert answer("once")
+            assert answer("session", "wire-reply") is False
+            assert answer("once", "wire-reply")
         else:
             if case != "unsent":
                 assert "blind-private" not in prompt and "“发送”发出" not in prompt
-            assert answer("once") is False and not decision.done()
+            assert answer("once", "wire-reply") is False and not decision.done()
             if case == "body-over":
                 settle("once")  # A complete desktop disclosure can still win.
             else:
@@ -1595,16 +1596,23 @@ def test_chat_draft_must_fit_and_reach_only_the_requester_before_approval(case, 
 
 
 def _inert_approval_adapter(send):
-    channel = object.__new__(WeixinAdapter)
-    channel.config = WeixinConfig()
-    channel._account, channel._client = object(), object()
-    channel._approvals, channel._tokens = {}, {}
-    channel._typing_paused, channel._seen = set(), OrderedDict()
+    async def handle(_message, _reply):
+        return ""
+
+    channel = WeixinAdapter(WeixinConfig(), handle)
+    channel._account = WeixinAccount("bot", "", "", OWNER)
+    channel._client = object()
+    channel._poll_second = 1800000000
 
     async def no_typing(*args):
         pass
 
-    channel._typing, channel._send_piece = no_typing, send
+    async def deliver(*args):
+        await send(*args)
+        channel._poll_second = 1800000002
+        return 1800000000
+
+    channel._typing, channel._send_piece = no_typing, deliver
     return channel
 
 
@@ -1652,7 +1660,7 @@ def test_competing_chat_approvals_never_replace_or_close_a_blocked_sender(first_
             assert len(attempts) == 1 and delivered == [] and OWNER in channel._typing_paused
             release.set()
             await asyncio.wait_for(owner_delivered.wait(), 0.5)
-            assert await channel._answered_approval({"from_user_id": OWNER, "message_id": "deny-first",
+            assert await channel._answered_approval({"from_user_id": OWNER, "message_id": "deny-first", "create_time_ms": 1800000001000,
                                                     "item_list": [{"type": 1, "text_item": {"text": "拒绝"}}]})
             assert await a == "deny" and first.result() == "deny"
             assert channel._approvals == {} and not channel._typing_paused
@@ -1719,16 +1727,16 @@ def test_stale_chat_denial_and_cleanup_do_not_touch_next_registration():
         a, b = ChatApproval(message, answers.append), ChatApproval(message, answers.append)
         assert await channel.ask_approval(message, "A", a)
         stale = asyncio.create_task(channel._answered_approval({"from_user_id": OWNER, "message_id": "old",
-            "item_list": [{"type": 1, "text_item": {"text": "拒绝"}}]}))
+            "create_time_ms": 1800000001000, "item_list": [{"type": 1, "text_item": {"text": "拒绝"}}]}))
         await asyncio.wait_for(started.wait(), 0.5)
         await channel.end_approval(a)
         assert await channel.ask_approval(message, "B", b)
         await channel.end_approval(a, "stale notice")
         release.set()
-        assert await stale and not answers and channel._approvals[OWNER] is b
+        assert await stale and not answers and channel._approvals[OWNER].owner is b
         await channel.end_approval(b)
         assert not await channel.ask_approval(message, "stale prompt", a)
-        assert sent == ["A", "B"] and not channel._typing_paused
+        assert sent[:2] == ["A", "B"] and "这张审批已经结束" in sent[2] and not channel._typing_paused
 
     asyncio.run(scenario())
 
@@ -1737,7 +1745,10 @@ def test_weixin_rejected_chat_answer_keeps_listening_for_denial():
     from agent.channels.approvals import ChatApproval
 
     # Only the pending-answer lookup is exercised, with no iLink client/transport.
-    adapter = object.__new__(WeixinAdapter)
+    async def send(*_args):
+        pass
+
+    adapter = _inert_approval_adapter(send)
     seen = []
 
     def answer(choice):
@@ -1745,13 +1756,12 @@ def test_weixin_rejected_chat_answer_keeps_listening_for_denial():
         return choice == "deny"
 
     owner = ChatApproval(ChannelMessage("weixin", OWNER, OWNER, "fixture"), answer, delivered=True)
-    adapter._approvals = {OWNER: owner}
-    adapter._seen = OrderedDict()
-    adapter._tokens = {}
+    assert asyncio.run(adapter.ask_approval(owner.message, "审批", owner))
     for index, text in enumerate(("发送", "丢弃")):
-        message = {"from_user_id": OWNER, "message_id": str(index), "item_list": [{"type": 1, "text_item": {"text": text}}]}
+        message = {"from_user_id": OWNER, "message_id": str(index), "create_time_ms": 1800000001000,
+                   "item_list": [{"type": 1, "text_item": {"text": text}}]}
         assert asyncio.run(adapter._answered_approval(message))
-    assert seen == ["once", "deny"] and owner.closed and adapter._approvals[OWNER] is owner
+    assert seen == ["once", "deny"] and owner.closed and adapter._approvals[OWNER].owner is owner
 
 
 def test_no_answer_in_time_expires_the_person_hears_about_it_and_keys_stay_hidden():
@@ -1958,3 +1968,144 @@ def test_a_turn_in_progress_is_answered_before_the_channel_is_handed_over(ilink,
 
     asyncio.run(scenario())
     assert answered == [("terminal", "一个长任务"), ("host", "下一条")], "each message answered once"
+
+
+def test_wire_creation_time_and_card_bound_retry(ilink, tmp_path):
+    from agent.channels.approvals import ChatApproval
+
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+        turns, choices = [], []
+
+        async def handle(message, _reply):
+            turns.append(message.text)
+            return ""
+
+        channel = adapter(ilink, store, handle)
+        await channel.start()
+        await until(lambda: channel.running, "online")
+        try:
+            fixture = Path(__file__).with_name("fixtures") / "weixin-getupdates-text.json"
+            plain, quoted = json.loads(fixture.read_text())["msgs"]
+            ilink.clock_ms = 1800000000100
+            message = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+            a = ChatApproval(message, choices.append)
+            assert await channel.ask_approval(message, "审批 A", a)
+            ilink.clock_ms += 4000
+            ilink.inbound.put({**plain, "group_id": "fixture-room", "message_id": 91})
+            ilink.inbound.put(quoted)
+            await until(lambda: turns == ["同意"], "quoted text stays a conversation turn")
+            ilink.inbound.put(plain)
+            await until(lambda: choices == ["once"], "unquoted wire-shaped reply routes by creation time")
+            await channel.end_approval(a)
+            b = ChatApproval(message, choices.append)
+            assert await channel.ask_approval(message, "审批 B", b)
+            for index, stamp in enumerate((None, "1800000008000", 1800000004, True, ilink.clock_ms, ilink.clock_ms + 90000)):
+                reply = ilink.text_message("本会话", message_id=f"ambiguous-{index}")
+                if stamp is None:
+                    del reply["create_time_ms"]
+                else:
+                    reply["create_time_ms"] = stamp
+                # Newer item/update times are never authority for the outer bare word.
+                reply.update(update_time_ms=ilink.clock_ms)
+                reply["item_list"][0]["create_time_ms"] = ilink.clock_ms
+                ilink.inbound.put(reply)
+                await until(lambda expected=index + 1: sum("重新回复" in t for t in ilink.replies_to(OWNER)) == expected,
+                            "ambiguous reply stays pending and gets a retry instruction")
+            assert choices == ["once"] and not b.closed
+            code = re.search(r"#[0-9a-f]{12}\b", ilink.replies_to(OWNER)[-1]).group()
+            await channel.end_approval(b)
+            c = ChatApproval(message, choices.append)
+            assert await channel.ask_approval(message, "审批 C", c)
+            ilink.inbound.put(ilink.text_message(f"同意 {code}"))
+            await until(lambda: any("这张审批已经结束" in text for text in ilink.replies_to(OWNER)), "old card code refused")
+            missing_time = ilink.text_message("同意")
+            del missing_time["create_time_ms"]
+            ilink.inbound.put(missing_time)
+            await until(lambda: "重新回复" in ilink.replies_to(OWNER)[-1], "retry for C")
+            current = re.search(r"#[0-9a-f]{12}\b", ilink.replies_to(OWNER)[-1]).group()
+            assert current != code and choices == ["once"]
+            bound = ilink.text_message(f"同意 {current}")
+            del bound["create_time_ms"]
+            ilink.inbound.put(bound)
+            await until(lambda: choices == ["once", "once"], "explicit fresh code approves C once")
+            await channel.end_approval(c)
+            assert turns == ["同意"]
+        finally:
+            await channel.stop()
+
+    asyncio.run(scenario())
+
+
+def test_recently_closed_word_has_bounded_audit_window(ilink, tmp_path, monkeypatch):
+    from agent.channels import weixin
+    from agent.channels.approvals import ChatApproval
+    monkeypatch.setattr(weixin, "_LATE_APPROVAL_SECONDS", 0.6, raising=False)
+
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+        turns, late = [], []
+
+        async def handle(message, _reply):
+            turns.append(message.text)
+            return ""
+
+        channel = adapter(ilink, store, handle)
+        await channel.start()
+        await until(lambda: channel.running, "online")
+        try:
+            msg = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+            a = ChatApproval(msg, lambda _: pytest.fail("closed card cannot resolve"),
+                             reject_late=lambda decision, identity: late.append((decision, identity)))
+            assert await channel.ask_approval(msg, "审批 A", a)
+            await channel.end_approval(a)
+            reply = ilink.text_message("同意", message_id="delayed")
+            ilink.inbound.put(reply)
+            ilink.inbound.put(reply)
+            await until(lambda: any("这张审批已经结束" in text for text in ilink.replies_to(OWNER)), "closed notice")
+            assert turns == [] and late == [("once", "delayed")]
+            ilink.inbound.put(ilink.text_message("同意这个方案"))
+            await until(lambda: turns == ["同意这个方案"], "normal messages during grace")
+            await asyncio.sleep(0.65)
+            ilink.inbound.put(ilink.text_message("好的"))
+            await until(lambda: turns == ["同意这个方案", "好的"], "plain conversation after grace")
+            assert len(late) == 1 and sum("这张审批已经结束" in text for text in ilink.replies_to(OWNER)) == 1
+        finally:
+            await channel.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("missing_on", ["getupdates", "sendmessage"])
+def test_missing_ilink_response_clock_requires_a_card_bound_answer(ilink, tmp_path, missing_on):
+    from agent.channels.approvals import ChatApproval
+
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+        choices = []
+
+        async def handle(_message, _reply):
+            pytest.fail("an approval reply must not become a model turn")
+
+        channel = adapter(ilink, store, handle)
+        ilink.omit_date_for.add(f"/ilink/bot/{missing_on}")
+        await channel.start()
+        await until(lambda: channel.running, "online")
+        try:
+            msg = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+            a = ChatApproval(msg, choices.append)
+            assert await channel.ask_approval(msg, "审批", a)
+            ilink.inbound.put(ilink.text_message("同意"))
+            await until(lambda: any("重新回复" in text for text in ilink.replies_to(OWNER)), "clock unavailable")
+            assert not a.closed and choices == []
+            code = re.search(r"#[0-9a-f]{12}\b", ilink.replies_to(OWNER)[-1]).group()
+            ilink.inbound.put(ilink.text_message(f"同意 {code}"))
+            await until(lambda: choices == ["once"], "card-bound fresh approval")
+            await channel.end_approval(a)
+        finally:
+            await channel.stop()
+
+    asyncio.run(scenario())

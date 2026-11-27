@@ -37,6 +37,9 @@ class FakeIlink:
         # Message ids from a counter: Windows' monotonic clock (Python 3.11) ticks every 15.6 ms, so ids
         # made from it repeat for messages put back to back, and the adapter drops repeats.
         self._message_ids = itertools.count(1)
+        self.clock_ms = int(time.time()) * 1000
+        self.omit_date_for: set[str] = set()
+        self.hold_approval_ack: threading.Event | None = None
         # Answers the CDN gives uploads before taking one: (status, headers, body).
         self.upload_failures: list[tuple[int, dict[str, str], bytes]] = []
         self.upload_attempts = 0
@@ -47,6 +50,13 @@ class FakeIlink:
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
+            def send_header(self, keyword, value):
+                if keyword != "Date" or self.path not in fake.omit_date_for:
+                    super().send_header(keyword, value)
+
+            def date_time_string(self, timestamp=None):
+                return super().date_time_string(fake.clock_ms / 1000)
+
             def log_message(self, *_args):
                 return
 
@@ -142,6 +152,8 @@ class FakeIlink:
                     fake.sent.append(payload["msg"])
                     item = payload["msg"]["item_list"][0]
                     fake.timeline.append(("text", item["text_item"]["text"]) if "text_item" in item else ("media", item["type"]))
+                    if fake.hold_approval_ack and item.get("text_item", {}).get("text", "").startswith("需要你批准"):
+                        fake.hold_approval_ack.wait(5)
                     try:
                         self._json(fake.send_answers.get_nowait())
                     except queue.Empty:
@@ -161,7 +173,9 @@ class FakeIlink:
             return len(self._log)
 
     def text_message(self, text: str, *, sender: str = OWNER, message_id: str = "", context_token: str = "ctx-1") -> dict:
-        return {"from_user_id": sender, "to_user_id": BOT_ID, "message_id": message_id or f"m-{next(self._message_ids)}",
+        # A human reply falls in a later server-clock second without slowing down the test.
+        self.clock_ms += 2000
+        return {"create_time_ms": self.clock_ms, "from_user_id": sender, "to_user_id": BOT_ID, "message_id": message_id or f"m-{next(self._message_ids)}",
                 "context_token": context_token, "item_list": [{"type": 1, "text_item": {"text": text}}]}
 
     def replies_to(self, user: str) -> list[str]:

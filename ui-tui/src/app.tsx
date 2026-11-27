@@ -1561,6 +1561,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         // dock borders for the same approval event.
         setApprovalRequests(approvalQueue.enqueue(event));
         break;
+      case "approval_storage_unavailable":
+        addMessage("system", event.message, { tone: "warning" });
+        break;
       case "approval_inbox_snapshot":
         if (event.orphaned.length) {
           addMessage(

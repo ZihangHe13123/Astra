@@ -248,6 +248,7 @@ export type PyEvent =
       channel?: string;
       state?: "pending";
     }
+  | { type: "approval_storage_unavailable"; message: string }
   | {
       type: "approval_inbox_snapshot";
       orphaned: ({

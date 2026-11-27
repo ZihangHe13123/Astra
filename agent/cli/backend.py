@@ -845,7 +845,8 @@ async def _main(startup_started: float):
         approval_inbox = ApprovalInbox()
         orphaned_approvals = await durable_io(approval_inbox.recover_orphaned, session_id=startup_session_id)
     except Exception as exc:
-        print(f"[backend] approval inbox persistence disabled: {exc}", file=sys.stderr, flush=True)
+        stage = "recovery failed" if approval_inbox is not None else "persistence disabled"
+        print(f"[backend] approval inbox {stage}: {exc}", file=sys.stderr, flush=True)
     startup_profiler.mark("durable_state")
 
     # Startup uses configured metadata and the persisted selection without
@@ -2605,6 +2606,9 @@ async def _main(startup_started: float):
         await durable_io(ConversationBranches(agent.context.session_path).recover_interrupted)
     if restored:
         await _send_history()
+    if approval_inbox is None:
+        _send({"type": "approval_storage_unavailable",
+               "message": "审批库无法打开，需要审批的操作不会执行。请检查审批库路径和读写权限，修复后重新启动后端。"})
 
     voice.report(force=True)
     if os.getenv("ASTRA_UI_SURFACE") == "gui":

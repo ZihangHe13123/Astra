@@ -261,6 +261,7 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       break;
     }
     case "steering": break; // The submitted user message is already present.
+    case "approval_storage_unavailable":
     case "gui_notice": append("system", event.message); break;
     // While it runs, a client shows it from info; its result stays in the conversation as a notice.
     case "context_compaction": {

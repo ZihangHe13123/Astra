@@ -3,9 +3,9 @@
 A channel turn that needs an approval sends the request to the person whose message started
 the turn and waits for their answer: 同意 runs it once, 拒绝 does not. Only that person can
 answer, only while a request waits, and only with a message that is nothing but a short yes or
-no; anything else is an ordinary message. No answer within the time limit expires the request, and
-the person is told it did not run. A desktop window showing the same request can still answer
-first.
+no. The channel checks the delivery window or requests a card-specific reply. If time runs out,
+the request expires and the person is told it did not run. A desktop window showing the same
+request can still answer first.
 """
 
 from __future__ import annotations
@@ -194,13 +194,15 @@ async def await_chat_approval(
         has_draft = "draft" in request
         can_send = False
 
-        def answer(choice: str) -> object:
+        def answer(choice: str, delivery_id: str = "") -> object:
             if decision.done() or (has_draft and choice != "deny"
                                    and not (choice == "once" and registration.delivered and can_send)):
                 return False
+            if resolve_delivery is not None and delivery_id:
+                return resolve_delivery(choice, delivery_id)
             return resolve(choice)
 
-        registration = owner = ChatApproval(message, answer)
+        registration = owner = ChatApproval(message, answer, resolve_delivery=answer, reject_late=reject_late)
 
         async def present() -> None:
             nonlocal sending, can_send

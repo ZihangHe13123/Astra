@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -27,12 +28,15 @@ from weixin_fixture import BOT_ID, BOT_TOKEN, OWNER, FakeIlink
 BOOTSTRAP = """
 import json, os, sqlite3
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
 from agent.cli import backend
 from agent.channels import approvals
+from agent.channels.weixin import WeixinAdapter
 from agent.runtime.approval_inbox import ApprovalInbox
 from agent.runtime.tools.registry import ToolRegistry
+from agent.runtime.tools.grants import GrantLedger
 
 if proof := os.environ.get('TEST_APPROVAL_DEFERRED_CHECK'):
     connect = ApprovalInbox._connection
@@ -45,6 +49,23 @@ if proof := os.environ.get('TEST_APPROVAL_DEFERRED_CHECK'):
                 Path(proof).touch()  # UPDATE succeeded; SQLite will reject its COMMIT.
     ApprovalInbox._connection = checked_connection
 
+present = WeixinAdapter.ask_approval
+async def observed_offer(adapter, message, prompt, owner):
+    sent = await present(adapter, message, prompt, owner)
+    if sent:
+        backend._send({'type': 'fixture_offer_delivered', 'message_id': message.message_id})
+    return sent
+WeixinAdapter.ask_approval = observed_offer
+
+remember = GrantLedger.remember
+def observed_grant(ledger, decision, *args, **kwargs):
+    if decision in {'session', 'task', 'always'}:
+        with Path(os.environ['TEST_APPROVAL_GRANTS']).open('a') as stream:
+            print(decision, file=stream)
+    return remember(ledger, decision, *args, **kwargs)
+GrantLedger.remember = observed_grant
+
+call_under_test = ContextVar("fixture_call_id")
 register = ToolRegistry.register
 def observe(registry, tool, **kwargs):
     if tool.name == 'write_file':
@@ -52,7 +73,7 @@ def observe(registry, tool, **kwargs):
         async def write(*args, **kwargs):
             with sqlite3.connect(os.environ['ASTRA_APPROVAL_DB']) as db:
                 row = db.execute("SELECT request_id, state, decision FROM approval_requests "
-                                 "WHERE json_extract(request_json, '$.call_id') = 'call-write-approval'").fetchone()
+                                 "WHERE json_extract(request_json, '$.call_id') = ?", (call_under_test.get(),)).fetchone()
             with Path(os.environ['TEST_APPROVAL_TRACE']).open('a') as stream:
                 stream.write(json.dumps(row) + '\\n')
             return await original(*args, **kwargs)
@@ -61,7 +82,11 @@ def observe(registry, tool, **kwargs):
 ToolRegistry.register = observe
 execute = ToolRegistry.execute
 async def observe_result(registry, name, *args, **kwargs):
-    result = await execute(registry, name, *args, **kwargs)
+    token = call_under_test.set(kwargs.get("call_id", ""))
+    try:
+        result = await execute(registry, name, *args, **kwargs)
+    finally:
+        call_under_test.reset(token)
     if name == 'write_file':
         backend._send({'type': 'fixture_registry_result', **{k: result.get(k) for k in ('code', 'error_type', 'error')}})
     return result
@@ -78,19 +103,24 @@ def _send(proc, data):
 
 
 @contextmanager
-def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=False):
+def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=False,
+                    storage_unavailable=False, surface="tui"):
     state = root / "state"
     workspace = root / "project"
     workspace.mkdir()
     db = root / "approvals.db"
     trace = root / "invocations.jsonl"
+    grants = root / "grants.txt"
+    if storage_unavailable:
+        db.mkdir()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _ApprovalOpenAIHandler)
     server.call_number = 0
     server.target_path = workspace / "fixture.txt"
     server.target_content = "allowed only after commit"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     ilink = FakeIlink() if channel else None
-    env = {"ASTRA_HOME": str(state), "TEST_APPROVAL_TRACE": str(trace), "AGENT_TOOL_POLICY": "locked"}
+    env = {"ASTRA_HOME": str(state), "TEST_APPROVAL_TRACE": str(trace), "AGENT_TOOL_POLICY": "locked",
+           "TEST_APPROVAL_GRANTS": str(grants), "ASTRA_UI_SURFACE": surface}
     proc = None
     if deferred_check:
         env["TEST_APPROVAL_DEFERRED_CHECK"] = str(root / "before-commit")
@@ -110,9 +140,10 @@ def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=
             ilink.inbound.put(ilink.text_message("write the fixture", context_token="fixture", message_id="req"))
         else:
             _send(proc, {"type": "message", "text": "write the fixture"})
-        card = wait(lambda e: e.get("type") == "tool_approval_request", timeout=35)
+        card = {} if storage_unavailable else wait(lambda e: e.get("type") == "tool_approval_request", timeout=35)
         yield SimpleNamespace(proc=proc, wait=wait, seen=seen, db=db, trace=trace, target=server.target_path,
-                              card=card, ilink=ilink, rid=card["request_id"], sessions=root / "sessions")
+                              card=card, ilink=ilink, rid=card.get("request_id"), sessions=root / "sessions",
+                              grants=grants, server=server)
     finally:
         if proc:
             _stop_protocol_backend(proc)
@@ -219,6 +250,7 @@ def test_closed_row_does_not_reach_tool_and_audits_late_answer(tmp_path):
 def test_channel_deadline_and_manual_decision_are_distinct(tmp_path, choice):
     with running_backend(tmp_path, channel=True, channel_timeout=3 if choice == "deny" else 0.5) as run:
         if choice == "deny":
+            run.wait(lambda e: e.get("type") == "fixture_offer_delivered" and e["message_id"] == "req")
             run.ilink.inbound.put(run.ilink.text_message("拒绝", context_token="reply", message_id="manual-deny"))
         if choice == "once":
             # Hold the writer until after the deadline. The accepted input must still
@@ -334,3 +366,110 @@ def test_storage_failure_does_not_release_tool(tmp_path, fault):
         assert row(run) == ("pending", "", None)
         assert (tmp_path / "before-commit").exists() == (fault == "commit")
         assert not invocations(run) and not run.target.exists()
+
+
+def wait_chat(run, predicate, timeout=8):
+    deadline = time.monotonic() + timeout
+    while not predicate(run.ilink.replies_to(OWNER)):
+        assert time.monotonic() < deadline, "expected simulated iLink delivery"
+        time.sleep(0.01)
+
+
+@pytest.mark.parametrize("first_outcome", ["timeout", "deny"])
+def test_delayed_weixin_reply_is_audited_on_original_card(tmp_path, first_outcome):
+    with running_backend(tmp_path, channel=True, channel_timeout=3) as run:
+        run.wait(lambda e: e.get("type") == "fixture_offer_delivered" and e["message_id"] == "req")
+        first = run.rid
+        # The user composed this during A. The transport holds it until B is visible.
+        delayed = run.ilink.text_message("同意", message_id="late-A")
+        if first_outcome == "deny":
+            answer(run, "deny")
+        assert tool_result(run)["code"] == ("approval_timeout" if first_outcome == "timeout" else "approval_denied")
+        wait_chat(run, lambda texts: "saved" in texts)
+        first_terminal = row(run)
+        run.server.call_number = 0
+        run.server.call_id = "call-write-B"
+        if first_outcome == "deny":
+            run.ilink.hold_approval_ack = threading.Event()
+        run.ilink.inbound.put(run.ilink.text_message("write the second fixture", message_id="req-B"))
+        second = run.wait(lambda e: e.get("type") == "tool_approval_request")
+        wait_chat(run, lambda texts: sum("需要你批准" in text for text in texts) == 2)
+        run.ilink.inbound.put(delayed)
+        run.ilink.inbound.put(delayed)  # redelivery of the same inbound message
+        rejected = run.wait(lambda e: e.get("type") in {"approval_response_rejected", "fixture_registry_result"})
+        assert rejected.get("type") == "approval_response_rejected" and rejected["request_id"] == first
+        assert row(run) == first_terminal
+        run.rid = second["request_id"]
+        assert row(run) == ("pending", "", None) and not run.grants.exists()
+        assert invocations(run) == [] and not run.target.exists()
+        wait_chat(run, lambda texts: any("这张审批已经结束" in text for text in texts))
+        if run.ilink.hold_approval_ack:
+            run.ilink.hold_approval_ack.set()
+            run.wait(lambda e: e.get("type") == "fixture_offer_delivered" and e["message_id"] == "req-B")
+            uncertain = run.ilink.text_message("本会话", message_id="undated-B")
+            del uncertain["create_time_ms"]
+            run.ilink.inbound.put(uncertain)
+            wait_chat(run, lambda texts: any("末尾加上" in text for text in texts))
+            assert row(run) == ("pending", "", None) and not run.grants.exists() and not invocations(run)
+        run.ilink.inbound.put(run.ilink.text_message("同意", message_id="valid-B"))
+        assert not tool_result(run)["error"]
+        assert row(run)[:2] == ("approved", "once")
+        assert invocations(run) == [[run.rid, "approved", "once"]] and run.target.exists()
+        audits = [json.loads(line) for f in run.sessions.rglob("*.approvals.jsonl") for line in f.read_text().splitlines()]
+        assert [(e["request_id"], e["delivery_id"]) for e in audits if e["type"] == "approval_late_response_rejected"] == [
+            (first, "late-A")]
+
+
+@pytest.mark.parametrize(("surface", "channel"), [("gui", False), ("tui", False), ("gui", True)])
+def test_unopenable_inbox_announces_and_fails_closed(tmp_path, surface, channel):
+    with running_backend(tmp_path, surface=surface, channel=channel, storage_unavailable=True) as run:
+        assert tool_result(run)["code"] == "approval_storage_error"
+        notices = [e for e in run.seen if e.get("type") == "approval_storage_unavailable"]
+        assert len(notices) == 1 and "审批库" in notices[0]["message"] and "不会执行" in notices[0]["message"]
+        assert not any(e.get("type") == "tool_approval_request" for e in run.seen)
+        if channel:
+            assert not any("需要你批准" in text for text in run.ilink.replies_to(OWNER))
+        assert not run.grants.exists() and not invocations(run) and not run.target.exists()
+
+
+def test_old_and_new_backends_share_inbox_without_releasing_orphaned_call(tmp_path):
+    # Boot the real historical program, from the immutable source object. The two
+    # backends share approval storage; all fixture state is private to this test.
+    revision = "60945f3e4ea2fa0a12fdc4542bfecbacd077eb89"
+    repo = Path(__file__).resolve().parents[1]
+    if subprocess.run(["git", "cat-file", "-e", revision], cwd=repo, capture_output=True).returncode:
+        pytest.skip(f"historical backend {revision[:9]} is unavailable in this checkout")
+    old = tmp_path / "old"
+    old.mkdir()
+    archive = tmp_path / "old.zip"
+    subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), revision, "agent", "config"],
+                   cwd=repo, check=True)
+    with zipfile.ZipFile(archive) as tree:
+        tree.extractall(old)
+    with running_backend(tmp_path, channel=True, channel_timeout=40) as run:
+        session = ApprovalInbox(run.db).get(run.rid).session_id
+        assert row(run) == ("pending", "", None)
+        old_root = tmp_path / "old-state"
+        old_root.mkdir()
+        proc, _, seen, wait = _start_question_protocol_backend(
+            old_root, 9, session, workdir=old_root,
+            env_overrides={"ASTRA_HOME": str(old_root / "state"), "ASTRA_APPROVAL_DB": str(run.db)},
+            bootstrap_code=f"import sys; sys.path.insert(0, {str(old)!r}); "
+                           f"from agent.cli import backend; assert backend.__file__.startswith({str(old)!r}); "
+                           "raise SystemExit(backend.run())",
+        )
+        try:
+            wait(lambda e: e.get("type") == "model_info", timeout=30)
+            assert any(e.get("type") == "approval_resolved" and e.get("request_id") == run.rid
+                       and e.get("state") == "orphaned" for e in seen)
+            before = row(run)
+            assert proc.poll() is None and run.proc.poll() is None and before[:2] == ("orphaned", "")
+            answer(run, "once", delivery_id="new UI")
+            result = tool_result(run)
+            assert result["code"] == result["error_type"] == "approval_already_closed"
+            wait_chat(run, lambda texts: "saved" in texts)
+            message, = agent_tool_messages(run, session)
+            assert "Error code: approval_already_closed" in message
+            assert row(run) == before and not invocations(run) and not run.target.exists() and not run.grants.exists()
+        finally:
+            _stop_protocol_backend(proc)

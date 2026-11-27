@@ -509,7 +509,7 @@ class _ApprovalOpenAIHandler(BaseHTTPRequestHandler):
                             "role": "assistant",
                             "tool_calls": [{
                                 "index": 0,
-                                "id": "call-write-approval",
+                                "id": getattr(self.server, "call_id", "call-write-approval"),
                                 "type": "function",
                                 "function": {"name": "write_file", "arguments": arguments},
                             }],

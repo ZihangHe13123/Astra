@@ -403,3 +403,12 @@ test("an earlier task's start and end replayed after the next task began leave t
   assert.equal(c.state.info.task_status.task.id, "B");
   assert.equal(c.state.busy, true);
 });
+
+test("unavailable approval storage is visible without consuming an approval or ending a turn", () => {
+  let state = projectEvent(initialSession("a"), { type: "task_started", task: { id: "t", status: "running" } });
+  const message = "审批库无法打开，需要审批的操作不会执行。";
+  state = projectEvent(state, { type: "approval_storage_unavailable", message });
+  assert.equal(state.busy, true);
+  assert.equal(state.messages.at(-1)?.content, message);
+  assert.equal(state.messages.at(-1)?.role, "system");
+});
