@@ -9,9 +9,9 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Protocol
 from pathlib import Path
 
 from agent.core.msg import ContentBlock, Msg
@@ -73,6 +73,11 @@ def channel_session_name(message: ChannelMessage) -> str:
     return base + ("_chat_v1" if message.channel == "qq" and not message.local_tools else "")
 
 
+class ChannelArchive(Protocol):
+    def __call__(self, session_name: str, role: str, text: str, *,
+                 persona: str, workspace: str) -> Awaitable[None]: ...
+
+
 class AgentChannelRouter:
     """Serialize use of a stateful ReActAgent and park one context per chat."""
 
@@ -84,7 +89,8 @@ class AgentChannelRouter:
     def __init__(self, agent, turn_lock: asyncio.Lock, session_root: Path,
                  *, admission: Callable[[], bool] | None = None,
                  model_for: Callable[[str], Any] | None = None, tasks: Any = None,
-                 work_settings: Callable[[], Mapping[str, Any]] | None = None):
+                 work_settings: Callable[[], Mapping[str, Any]] | None = None,
+                 archive: ChannelArchive | None = None):
         self.agent = agent
         self.turn_lock = turn_lock
         self.session_root = Path(session_root)
@@ -97,6 +103,7 @@ class AgentChannelRouter:
         # The task store, when there is one: each chat turn is recorded there as a run with
         # its steps, like a desktop turn, so the activity page shows what Astra did in chats.
         self.tasks = tasks
+        self.archive = archive
         self._contexts: dict[str, AgentContext] = {}
         self._template = agent.context
         # The window's own, put aside while a chat's turn borrows agent.context and agent.llm.
@@ -182,14 +189,27 @@ class AgentChannelRouter:
         except Exception:
             logger.exception("channel turn outcome not recorded in the task store")
 
+    async def _archive_message(self, session_name: str, context: AgentContext, role: str, text: str) -> None:
+        if self.archive is None:
+            return
+        try:
+            await self.archive(session_name, role, text, persona=context.persona_id,
+                               workspace=context.workspace or conversation_folder.current_folder())
+        except Exception as exc:
+            logger.warning("Channel archive write failed (%s)", type(exc).__name__)
+
     async def record_outbound(self, channel: str, conversation_id: str, text: str) -> None:
         """Keep a message Astra sent on its own, such as a job result, in that private chat's
         conversation, so the person's reply ("tell me more about the second one") has it."""
         message = ChannelMessage(channel=channel, conversation_id=conversation_id, sender_id=conversation_id, text="")
         async with self.turn_lock:
-            context = self._context(self._session_name(message), channel)
+            session_name = self._session_name(message)
+            context = self._context(session_name, channel)
             context.add_assistant(text)
             await context.save_async()
+            # This private delivery has no owner authorization for a QQ recipient.
+            if channel != "qq":
+                await self._archive_message(session_name, context, "assistant", text)
 
     def _budget(self, llm) -> int:
         """Compact a channel conversation for the model answering it: its own, or the window's."""
@@ -352,6 +372,8 @@ class AgentChannelRouter:
                     msg.metadata["task_id"] = task_id
                 chunks: list[str] = []
                 phase_chunks: list[str] = []
+                archive_turn = self.archive is not None and not restricted and not message.is_group
+                archive_chunks: list[str] = []
 
                 async def flush_phase() -> None:
                     if reply_sink is None or not phase_chunks:
@@ -363,11 +385,15 @@ class AgentChannelRouter:
 
                 # What the runtime said about an error the turn went on from.
                 notice = ""
+                if archive_turn:
+                    await self._archive_message(session_name, context, "user", msg.get_text() or "(empty message)")
                 async for event in self.agent.reply_stream(msg):
                     if event.get("type") == "chunk":
                         chunk = str(event.get("content") or "")
                         chunks.append(chunk)
                         phase_chunks.append(chunk)
+                        if archive_turn:
+                            archive_chunks.append(chunk)
                     elif event.get("type") == "tool_calls":
                         # A ReAct tool call closes the current assistant phase.
                         # Send its prose now instead of holding every phase until
@@ -387,6 +413,10 @@ class AgentChannelRouter:
                     phase_chunks.append(notice)
                 await flush_phase()
                 context.save()
+                if archive_chunks:
+                    text = "".join(archive_chunks)
+                    if text:
+                        await self._archive_message(session_name, context, "assistant", text)
                 outcome = "completed"
                 # A turn that answered with a voice note or a file alone has said what it had to.
                 response = "".join(chunks).strip() or ("" if media else "(no response)")

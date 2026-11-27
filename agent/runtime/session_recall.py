@@ -554,6 +554,8 @@ class SessionRecall:
         role: str,
         content: str,
         tool_name: str = "",
+        *,
+        timestamp: float | None = None,
     ) -> int:
         """Write one message to the DB. Returns the message id."""
         conn = self._get_conn()
@@ -563,7 +565,7 @@ class SessionRecall:
             (session_id,),
         ).fetchone()
         next_idx = row[0]
-        now = time.time()
+        now = time.time() if timestamp is None else timestamp
         try:
             message_id = conn.execute(
                 "INSERT INTO messages (session_id, role, content, tool_name, timestamp, msg_index) "

@@ -1947,6 +1947,18 @@ async def _main(startup_started: float):
         goal_tasks.add(verification)
         verification.add_done_callback(goal_tasks.discard)
 
+    async def archive_channel_message(session_name: str, role: str, text: str, *,
+                                      persona: str, workspace: str) -> None:
+        global _sr_auto
+        if _sr_auto is None:
+            recall = _SessionRecall()
+            await durable_io(recall.init_db)
+            _sr_auto = recall
+        ws = resolve_workspace(Path(workspace))
+        sid = await durable_io(_sr_auto.get_or_create_session, session_name, title=session_name,
+                               personality=persona, workspace_key=ws.key, workspace_root=ws.root)
+        await durable_io(_sr_auto.log_message, sid, role, text)
+
     async def _stream_reply_inner(msg: Msg):
         nonlocal _reply_done
         tick = wakeup_context.get()
@@ -2660,7 +2672,7 @@ async def _main(startup_started: float):
                                    channels=functools.partial(channel_manager_holder.get, "manager"))
     channel_router = AgentChannelRouter(agent, agent_turn_lock, sessions_dir(PROJECT_ROOT),
                                         admission=lambda: not restart.draining, model_for=channel_models.client,
-                                        tasks=task_store,
+                                        tasks=task_store, archive=archive_channel_message,
                                         # At most one of the private modes is open at a time.
                                         work_settings=lambda: {**bar_mode.work_settings(),
                                                                **minimal_mode.work_settings(),
