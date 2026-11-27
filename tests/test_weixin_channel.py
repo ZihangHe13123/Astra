@@ -2050,9 +2050,47 @@ def test_wire_creation_time_and_card_bound_retry(ilink, tmp_path):
     asyncio.run(scenario())
 
 
+def test_chat_word_remains_available_while_answered_registration_is_being_removed():
+    from agent.channels.approvals import await_chat_approval
+
+    async def scenario():
+        sent, cleaning, release = (asyncio.Event() for _ in range(3))
+        notices, late = [], []
+
+        async def send(_client, _account, _sender, text):
+            notices.append(text)
+            sent.set()
+
+        channel = _inert_approval_adapter(send)
+
+        async def typing(_sender, _status):
+            if sent.is_set():  # Final typing notification in end_approval keeps the slot occupied.
+                cleaning.set()
+                await release.wait()
+
+        channel._typing = typing
+        decision = asyncio.get_running_loop().create_future()
+        waiter = asyncio.create_task(await_chat_approval(
+            channel, ChannelMessage("weixin", OWNER, OWNER, ""), {"approval_title": "审批"}, decision,
+            decision.set_result, reject_late=lambda *reply: late.append(reply)))
+        try:
+            await asyncio.wait_for(sent.wait(), 1)
+            decision.set_result("deny")
+            await asyncio.wait_for(cleaning.wait(), 1)
+            word = {"from_user_id": OWNER, "message_id": "ordinary",
+                    "create_time_ms": 1800000001000, "item_list": [{"type": 1, "text_item": {"text": "好的"}}]}
+            assert not await channel._answered_approval(word)
+            assert "ordinary" not in channel._seen and not late and len(notices) == 1
+        finally:
+            release.set()
+            assert await asyncio.wait_for(waiter, 1) == "deny"
+
+    asyncio.run(scenario())
+
+
 def test_recently_closed_word_has_bounded_audit_window(ilink, tmp_path, monkeypatch):
     from agent.channels import weixin
-    from agent.channels.approvals import ChatApproval
+    from agent.channels.approvals import await_chat_approval
     monkeypatch.setattr(weixin, "_LATE_APPROVAL_SECONDS", 0.6, raising=False)
 
     async def scenario():
@@ -2069,10 +2107,14 @@ def test_recently_closed_word_has_bounded_audit_window(ilink, tmp_path, monkeypa
         await until(lambda: channel.running, "online")
         try:
             msg = ChannelMessage("weixin", OWNER, OWNER, "fixture")
-            a = ChatApproval(msg, lambda _: pytest.fail("closed card cannot resolve"),
-                             reject_late=lambda decision, identity: late.append((decision, identity)))
-            assert await channel.ask_approval(msg, "审批 A", a)
-            await channel.end_approval(a)
+            decision = asyncio.get_running_loop().create_future()
+            waiting = asyncio.create_task(await_chat_approval(
+                channel, msg, {"approval_title": "审批 A"}, decision, decision.set_result,
+                reject_late=lambda choice, identity: late.append((choice, identity))))
+            await until(lambda: any("审批 A" in text for text in ilink.replies_to(OWNER)), "visible card")
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
             reply = ilink.text_message("同意", message_id="delayed")
             ilink.inbound.put(reply)
             ilink.inbound.put(reply)

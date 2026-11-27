@@ -218,7 +218,7 @@ from agent.channels.manager import is_address_in_use
 from agent.channels.job_push import weixin_job_push
 from agent.channels.router import AgentChannelRouter, active_channel, active_channel_message
 from agent.channels import approvals as channel_approvals
-from agent.channels.approvals import await_chat_approval
+from agent.channels.approvals import ChatApprovalOutcome, await_chat_approval
 from agent.cli.channel_models import ChannelModels
 from agent.cli.weixin_commands import WeixinCommands, is_weixin_command
 from agent.channels.tools import register_channel_tools
@@ -1156,7 +1156,7 @@ async def _main(startup_started: float):
     mcp_manager = await initialize_mcp_tools(tools, background=True)
     startup_profiler.mark("mcp_background_schedule")
 
-    pending_tool_approvals: dict[str, asyncio.Future[str]] = {}
+    pending_tool_approvals: dict[str, tuple[asyncio.Future[str], ChatApprovalOutcome]] = {}
     pending_yolo_approvals: set[str] = set()
     pending_foreground_approvals: set[str] = set()
     pending_human_choices: dict[str, tuple[str, ...]] = {}
@@ -1191,14 +1191,15 @@ async def _main(startup_started: float):
 
     def resolve_tool_approval(request_id: str, decision: str, *, human: bool = True, expired: bool = False,
                               source: str = "", delivery_id: str = "") -> bool:
-        future = pending_tool_approvals.get(request_id)
+        pending = pending_tool_approvals.get(request_id)
         if not source:
             ui_source = "gui" if os.getenv("ASTRA_UI_SURFACE") == "gui" else "tui"
             source = ui_source if human else "policy"
-        if future is None or future.done() or request_id in approval_resolutions:
+        if pending is None or pending[0].done() or request_id in approval_resolutions:
             if human:
                 reject_late_approval(request_id, decision, source, delivery_id)
             return False
+        future, outcome = pending
         deadline = approval_deadlines.get(request_id)
         if expired and (human or deadline is None):
             return False
@@ -1236,6 +1237,8 @@ async def _main(startup_started: float):
                 if resolved is None:
                     previous = await durable_io(approval_inbox.get, request_id)
                     closed = previous is not None and previous.state in TERMINAL_APPROVAL_STATES
+                    if previous is not None and closed:
+                        outcome.state = previous.state
                     if human and closed:
                         try:
                             await durable_io(approval_inbox.audit_late_response, request_id, decision, source,
@@ -1243,6 +1246,7 @@ async def _main(startup_started: float):
                         except Exception:
                             logger.exception("late approval audit unavailable request_id=%s", request_id)
                     raise ApprovalError("approval_already_closed" if closed else "approval_storage_error")
+                outcome.state = resolved.state
                 if future.done():
                     return
                 if receipt is None:
@@ -1295,8 +1299,9 @@ async def _main(startup_started: float):
             raise ApprovalError("approval_storage_error") from exc
         finally:
             creating_approvals.discard(request_id)
+        outcome = ChatApprovalOutcome()
         try:
-            pending_tool_approvals[request_id] = future
+            pending_tool_approvals[request_id] = future, outcome
             approval_offers[request_id] = tuple(choices)
             if timeout_seconds is not None:
                 approval_deadlines[request_id] = asyncio.get_running_loop().time() + timeout_seconds
@@ -1324,7 +1329,7 @@ async def _main(startup_started: float):
                 return await await_chat_approval(
                     manager.approver(channel_name) if manager is not None else None, active_channel_message.get(),
                     request, future, lambda choice: resolve_tool_approval(request_id, choice, source=channel_name),
-                    deadline=approval_deadlines[request_id], timeout=channel_approvals.APPROVAL_SECONDS,
+                    deadline=approval_deadlines[request_id], timeout=channel_approvals.APPROVAL_SECONDS, outcome=outcome,
                     expire=lambda: resolve_tool_approval(request_id, "", human=False, expired=True, source="timer"),
                     resolve_delivery=lambda choice, identity: resolve_tool_approval(
                         request_id, choice, source=channel_name, delivery_id=identity),
@@ -1334,7 +1339,12 @@ async def _main(startup_started: float):
         except asyncio.CancelledError:
             if approval_inbox is not None:
                 try:
-                    await durable_io(approval_inbox.cancel, request_id)
+                    record = await durable_io(approval_inbox.cancel, request_id)
+                    if record is None and channel_name and not outcome.state:
+                        # Cancellation may have raced a committed answer or an older backend's recovery.
+                        record = await durable_io(approval_inbox.get, request_id)
+                    if record is not None and record.state in TERMINAL_APPROVAL_STATES:
+                        outcome.state = record.state
                 except Exception:
                     logger.exception("approval inbox cancel failed request_id=%s", request_id)
             raise

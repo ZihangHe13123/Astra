@@ -14,7 +14,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from agent.runtime.tools.consequence import DRAFT_TEXT_FIELDS, LABELS, complete_approval_draft
@@ -54,6 +54,17 @@ def hide_credentials(text: str) -> str:
     return text
 
 
+@dataclass
+class ChatApprovalOutcome:
+    """The inbox terminal state, also available after the channel releases the waiting turn."""
+
+    state: str = ""
+
+    @property
+    def unanswered(self) -> bool:
+        return self.state in {"timed_out", "cancelled", "orphaned"}
+
+
 @dataclass(eq=False)
 class ChatApproval:
     """Identity of one registration, even if two calls came from the same message."""
@@ -66,6 +77,7 @@ class ChatApproval:
 
     resolve_delivery: Callable[[str, str], object] | None = None
     reject_late: Callable[[str, str], None] | None = None
+    outcome: ChatApprovalOutcome = field(default_factory=ChatApprovalOutcome)
 
     def __call__(self, choice: str, delivery_id: str = "") -> object:
         if self.closed:
@@ -178,6 +190,7 @@ async def await_chat_approval(
     timeout: float = APPROVAL_SECONDS,
     deadline: float | None = None,
     expire: Callable[[], bool] | None = None,
+    outcome: ChatApprovalOutcome | None = None,
     resolve_delivery: Callable[[str, str], object] | None = None,
     reject_late: Callable[[str, str], None] | None = None,
 ) -> str:
@@ -202,7 +215,8 @@ async def await_chat_approval(
                 return resolve_delivery(choice, delivery_id)
             return resolve(choice)
 
-        registration = owner = ChatApproval(message, answer, resolve_delivery=answer, reject_late=reject_late)
+        registration = owner = ChatApproval(message, answer, resolve_delivery=answer, reject_late=reject_late,
+                                           outcome=outcome or ChatApprovalOutcome())
 
         async def present() -> None:
             nonlocal sending, can_send
@@ -250,14 +264,21 @@ async def await_chat_approval(
             if expire is None or expire():
                 notice = f"{max(1, round(timeout / 60))} 分钟没等到回复，这一步没有执行。"
             close_presentation()
-        return await decision
+        choice = await decision
+        if owner is not None and outcome is None:
+            owner.outcome.state = "denied" if choice == "deny" else "approved"
+        return choice
     except ApprovalError as exc:
         if exc.code == "approval_timeout":
+            if owner is not None and outcome is None:
+                owner.outcome.state = "timed_out"
             notice = f"{max(1, round(timeout / 60))} 分钟没等到回复，这一步没有执行。"
         raise
     except asyncio.CancelledError:
         # Match the desktop wait: a cancelled caller cannot publish a late grant.
         decision.cancel()
+        if owner is not None and outcome is None and decision.cancelled():
+            owner.outcome.state = "cancelled"
         raise
     finally:
         close_presentation()

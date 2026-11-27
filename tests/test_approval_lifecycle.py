@@ -1,6 +1,7 @@
 """Exercise approval persistence through real backend processes, using only local fixtures."""
 
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -174,6 +175,12 @@ def tool_result(run):
 def agent_tool_messages(run, session):
     messages = SessionStore(run.sessions / f"{session}.json").load(readonly=True).get("messages", [])
     return [m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == run.card["call_id"]]
+
+
+def approval_audit(run, session):
+    path = SessionStore(run.sessions / f"{session}.json").approval_audit_path
+    entries = (json.loads(line) for line in path.read_text().splitlines())
+    return [event for event in entries if event["request_id"] == run.rid]
 
 
 def recovery(path, session):
@@ -375,6 +382,84 @@ def wait_chat(run, predicate, timeout=8):
         time.sleep(0.01)
 
 
+@pytest.mark.parametrize(("surface", "choice"), [
+    ("weixin", "once"), ("weixin", "deny"), ("gui", "once"), ("gui", "deny"),
+])
+def test_plain_words_after_human_resolution_reach_channel_model(tmp_path, surface, choice):
+    with running_backend(tmp_path, channel=True, channel_timeout=15, surface="gui") as run:
+        run.wait(lambda e: e.get("type") == "fixture_offer_delivered")
+        if surface == "weixin":
+            run.ilink.inbound.put(run.ilink.text_message("同意" if choice == "once" else "拒绝", message_id="answer"))
+        else:
+            answer(run, choice)
+        result = tool_result(run)
+        assert result["code"] == (None if choice == "once" else "approval_denied")
+        wait_chat(run, lambda texts: "saved" in texts)
+        record = ApprovalInbox(run.db).get(run.rid)
+        assert (record.state, record.decision, record.decision_source) == (
+            "approved" if choice == "once" else "denied", choice, surface)
+        terminal = row(run)
+        initial_calls = run.server.call_number
+        # Both phrases are ordinary messages after the model has reported the result.
+        for number, word in enumerate(("好的", "不"), start=1):
+            run.ilink.inbound.put(run.ilink.text_message(word, message_id=f"chat-{number}"))
+            wait_chat(run, lambda texts, n=number: texts.count("saved") == n + 1 or any("这张审批已经结束" in t for t in texts))
+            assert not any("这张审批已经结束" in t for t in run.ilink.replies_to(OWNER))
+        assert run.server.call_number == initial_calls + 2
+        history = SessionStore(run.sessions / f"{record.session_id}.json").load(readonly=True)["messages"]
+        assert [m["content"] for m in history if m["role"] == "user"][-2:] == ["好的", "不"]
+        events = approval_audit(run, record.session_id)
+        assert [e["type"] for e in events] == ["approval_asked", "approval_decided"]
+        assert row(run) == terminal and len(invocations(run)) == int(choice == "once") and not run.grants.exists()
+
+
+def test_numbered_reply_to_answered_card_still_audits_the_original(tmp_path):
+    with running_backend(tmp_path, channel=True, channel_timeout=15, surface="gui") as run:
+        run.wait(lambda e: e.get("type") == "fixture_offer_delivered")
+        undated = run.ilink.text_message("同意", message_id="undated")
+        del undated["create_time_ms"]
+        run.ilink.inbound.put(undated)
+        wait_chat(run, lambda texts: any("重新回复" in t for t in texts))
+        code = re.search(r"#[0-9a-f]{12}\b", run.ilink.replies_to(OWNER)[-1]).group()
+        answer(run, "deny")
+        assert tool_result(run)["code"] == "approval_denied"
+        wait_chat(run, lambda texts: "saved" in texts)
+        initial_calls = run.server.call_number
+        numbered = run.ilink.text_message(f"同意 {code}", message_id="numbered-after-deny")
+        run.ilink.inbound.put(numbered)
+        run.ilink.inbound.put(numbered)
+        run.wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == run.rid)
+        run.ilink.inbound.put(run.ilink.text_message("好的", message_id="ordinary"))
+        wait_chat(run, lambda texts: texts.count("saved") == 2)
+        assert sum("这张审批已经结束" in t for t in run.ilink.replies_to(OWNER)) == 1
+        assert run.server.call_number == initial_calls + 1 and row(run)[:2] == ("denied", "deny")
+        origin = ApprovalInbox(run.db).get(run.rid).session_id
+        events = approval_audit(run, origin)
+        assert [e["delivery_id"] for e in events if e["type"] == "approval_late_response_rejected"] == ["numbered-after-deny"]
+        assert not invocations(run) and not run.grants.exists()
+
+
+def test_plain_word_after_unanswered_timeout_is_audited_once(tmp_path):
+    with running_backend(tmp_path, channel=True, channel_timeout=0.6) as run:
+        assert tool_result(run)["code"] == "approval_timeout"
+        wait_chat(run, lambda texts: "saved" in texts)
+        calls = run.server.call_number
+        delayed = run.ilink.text_message("好的", message_id="after-timeout")
+        run.ilink.inbound.put(delayed)
+        run.ilink.inbound.put(delayed)
+        run.wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == run.rid)
+        wait_chat(run, lambda texts: any("这张审批已经结束" in t for t in texts))
+        # A normal message drains the poll/worker so a duplicated delivery cannot hide behind the assertion.
+        run.ilink.inbound.put(run.ilink.text_message("下一件事", message_id="next"))
+        wait_chat(run, lambda texts: texts.count("saved") == 2)
+        assert run.server.call_number == calls + 1 and row(run)[:2] == ("timed_out", "")
+        origin = ApprovalInbox(run.db).get(run.rid).session_id
+        events = approval_audit(run, origin)
+        assert [e["delivery_id"] for e in events if e["type"] == "approval_late_response_rejected"] == ["after-timeout"]
+        assert sum("这张审批已经结束" in t for t in run.ilink.replies_to(OWNER)) == 1
+        assert not invocations(run) and not run.grants.exists()
+
+
 @pytest.mark.parametrize("first_outcome", ["timeout", "deny"])
 def test_delayed_weixin_reply_is_audited_on_original_card(tmp_path, first_outcome):
     with running_backend(tmp_path, channel=True, channel_timeout=3) as run:
@@ -415,6 +500,17 @@ def test_delayed_weixin_reply_is_audited_on_original_card(tmp_path, first_outcom
         assert not tool_result(run)["error"]
         assert row(run)[:2] == ("approved", "once")
         assert invocations(run) == [[run.rid, "approved", "once"]] and run.target.exists()
+        # A's older window must not claim either a fresh or an undated follow-up
+        # after B was answered, even while A's 300 seconds have not yet expired.
+        wait_chat(run, lambda texts: texts.count("saved") == 2)
+        chat_count = run.server.call_number
+        for delivered, word in enumerate(("好的", "不"), start=1):
+            followup = run.ilink.text_message(word, message_id=f"after-B-{delivered}")
+            if word == "不":
+                del followup["create_time_ms"]
+            run.ilink.inbound.put(followup)
+            wait_chat(run, lambda texts, n=delivered: texts.count("saved") == 2 + n)
+        assert run.server.call_number == chat_count + 2
         audits = [json.loads(line) for f in run.sessions.rglob("*.approvals.jsonl") for line in f.read_text().splitlines()]
         assert [(e["request_id"], e["delivery_id"]) for e in audits if e["type"] == "approval_late_response_rejected"] == [
             (first, "late-A")]
@@ -471,5 +567,12 @@ def test_old_and_new_backends_share_inbox_without_releasing_orphaned_call(tmp_pa
             message, = agent_tool_messages(run, session)
             assert "Error code: approval_already_closed" in message
             assert row(run) == before and not invocations(run) and not run.target.exists() and not run.grants.exists()
+            run.ilink.inbound.put(run.ilink.text_message("好的", message_id="late-orphan"))
+            run.wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == run.rid)
+            wait_chat(run, lambda texts: any("这张审批已经结束" in t for t in texts))
+            events = approval_audit(run, session)
+            assert [e["delivery_id"] for e in events if e["type"] == "approval_late_response_rejected"] == [
+                "new UI", "late-orphan"]
+            assert row(run) == before and not invocations(run) and not run.grants.exists()
         finally:
             _stop_protocol_backend(proc)

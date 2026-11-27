@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from agent.channels.approvals import await_chat_approval
+from agent.channels.approvals import ChatApprovalOutcome, await_chat_approval
 from agent.runtime import approval_time
 from agent.runtime.approval_inbox import APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, ApprovalError, ApprovalInbox
 from agent.runtime.computer_policy import ComputerApprovalRequest
@@ -51,7 +51,8 @@ def _backend(inbox, durable_io, send, *, channel="", chat=None):
     async def direct(fn, *args, **kwargs):
         return fn(*args, **kwargs)
     ns = dict(approval_time=approval_time, asyncio=asyncio, logger=logging.getLogger(__name__), os=os, time=time,
-              channel_approvals=SimpleNamespace(APPROVAL_SECONDS=300), ApprovalError=ApprovalError,
+              channel_approvals=SimpleNamespace(APPROVAL_SECONDS=300), ChatApprovalOutcome=ChatApprovalOutcome,
+              ApprovalError=ApprovalError,
               TERMINAL_APPROVAL_STATES=TERMINAL_APPROVAL_STATES, APPROVAL_DECISIONS=APPROVAL_DECISIONS,
               creating_approvals=set(), approval_audits=set(), approval_deadlines={}, approval_offers={},
               pending_tool_approvals={}, pending_yolo_approvals=set(), pending_foreground_approvals=set(), pending_human_choices={},
@@ -206,7 +207,7 @@ def test_channel_cutoff_closes_voting_not_the_winning_receipt(tmp_path, monkeypa
         card = {"request_id": "race", "choices": ["once", "deny"], "kind": "computer_foreground_takeover"}
         waiter = asyncio.create_task(ns["request_tool_approval"](card))
         answer = await asyncio.wait_for(offered, 1)
-        receipt = ns["pending_tool_approvals"]["race"]
+        receipt, _ = ns["pending_tool_approvals"]["race"]
         if source == "chat":
             assert answer(choice)
         elif source == "desktop":
@@ -238,11 +239,52 @@ def test_channel_cutoff_closes_voting_not_the_winning_receipt(tmp_path, monkeypa
             assert result is receipt.result() and isinstance(result, approval_time.TimedApprovalDecision)
             assert result == choice and result.private_decided_at == 10.0
             assert result.private_frontmost_pid == (37 if choice == "once" else None)
+        assert answer.outcome.state == inbox.get("race").state
+        assert answer.outcome.unanswered == (source == "timeout" or cancel)
         assert len(attempts) == 1 and attempts[0][0][0] == "race"
         assert attempts[0][1]["timeout"] == (source == "timeout")
         expected = [] if cancel else ["" if source == "timeout" else choice]
         assert [e["decision"] for e in events if e["type"] == "approval_resolved"] == expected
         assert not ns["pending_tool_approvals"] and not ns["approval_resolutions"]
+
+    asyncio.run(scenario())
+
+
+def test_cancel_after_committed_desktop_reply_keeps_card_answered(tmp_path):
+    async def scenario():
+        inbox = ApprovalInbox(tmp_path / "approvals.db")
+        visible = asyncio.get_running_loop().create_future()
+        committed, release = asyncio.Event(), asyncio.Event()
+
+        class Chat:
+            async def ask_approval(self, _message, _prompt, owner):
+                visible.set_result(owner)
+
+            async def end_approval(self, _owner, _notice):
+                pass
+
+        async def durable_io(fn, *args, **kwargs):
+            record = fn(*args, **kwargs)
+            if fn == inbox.resolve:
+                committed.set()
+                await release.wait()  # The row is final before the waiter sees its receipt.
+            return record
+
+        ns = _backend(inbox, durable_io, lambda _event: None, channel="weixin", chat=Chat())
+        waiter = asyncio.create_task(ns["request_tool_approval"]({"request_id": "r", "choices": ["once", "deny"]}))
+        owner = await asyncio.wait_for(visible, 1)
+        assert ns["resolve_tool_approval"]("r", "once")
+        writer = ns["approval_resolutions"]["r"]
+        try:
+            await asyncio.wait_for(committed.wait(), 1)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            assert owner.outcome.state == inbox.get("r").state == "approved"
+            assert not owner.outcome.unanswered
+        finally:
+            release.set()
+            await asyncio.wait_for(writer, 1)
 
     asyncio.run(scenario())
 

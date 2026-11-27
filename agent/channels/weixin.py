@@ -52,7 +52,7 @@ from agent.runtime.json_preferences import update_preferences
 from agent.runtime.network import active_proxy_for_url
 from agent.runtime.paths import state_path
 
-from .approvals import ChatApproval, approval_reply
+from .approvals import ChatApproval, ChatApprovalOutcome, approval_reply
 from .base import ChannelAdapter, ChannelImage, ChannelMessage, MessageHandler
 from .config import WeixinConfig
 from .keep_awake import KeepAwake
@@ -799,6 +799,7 @@ class _WeixinOffer:
     owner: ChatApproval | None
     send_after: int | None
     reject_late: Callable[[str, str], None] | None
+    outcome: ChatApprovalOutcome
     delivered_second: int | None = None
     code: str = ""
 
@@ -870,7 +871,8 @@ class WeixinAdapter(ChannelAdapter):
         self._tickets: dict[str, tuple[str, float]] = {}
         # Approvals waiting for the person's 同意/拒绝, by sender, and chats whose "typing…" is paused meanwhile.
         self._approvals: dict[str, _WeixinOffer] = {}
-        self._closed_approvals: deque[tuple[float, _WeixinOffer]] = deque(maxlen=_SEEN_LIMIT)
+        # All delivery addresses still identify numbered replies and replies received during the next card.
+        self._approval_history: deque[tuple[float, _WeixinOffer]] = deque(maxlen=_SEEN_LIMIT)
         self._poll_second: int | None = None
         self._typing_paused: set[str] = set()
 
@@ -1285,7 +1287,7 @@ class WeixinAdapter(ChannelAdapter):
         account, client = self._account, self._client
         if account is None or client is None:
             raise WeixinError("the WeChat channel is not online")
-        offer = _WeixinOffer((account.account_id, sender), answer, self._poll_second, answer.reject_late)
+        offer = _WeixinOffer((account.account_id, sender), answer, self._poll_second, answer.reject_late, answer.outcome)
         self._approvals[sender] = offer
         self._typing_paused.add(sender)
         await self._typing(sender, _TYPING_STOP)
@@ -1313,13 +1315,13 @@ class WeixinAdapter(ChannelAdapter):
             del self._approvals[sender]
             self._typing_paused.discard(sender)
             offer.owner = None
-            self._closed_approvals.append((closed_at, offer))
+            self._approval_history.append((closed_at, offer))
 
     def _recent_offers(self, peer: tuple[str, str]) -> list[_WeixinOffer]:
         cutoff = time.monotonic() - _LATE_APPROVAL_SECONDS
-        while self._closed_approvals and self._closed_approvals[0][0] <= cutoff:
-            self._closed_approvals.popleft()
-        return [offer for closed_at, offer in reversed(self._closed_approvals)
+        while self._approval_history and self._approval_history[0][0] <= cutoff:
+            self._approval_history.popleft()
+        return [offer for closed_at, offer in reversed(self._approval_history)
                 if closed_at > cutoff and offer.peer == peer]
 
     async def _approval_notice(self, sender: str, text: str) -> None:
@@ -1354,11 +1356,12 @@ class WeixinAdapter(ChannelAdapter):
         if active and active.peer != peer:
             active = None
         recent = self._recent_offers(peer)
+        # A committed decision can already be visible while end_approval is still sending.
+        if active is not None and (active.outcome.state or (active.owner is not None and active.owner.ending)):
+            recent.insert(0, active)
+            active = None
         if active is None and not recent and not tagged:
-            return False  # An ordinary conversation outside the closed-card grace period.
-        identity = str(message.get("message_id") or "")
-        if self._seen_before(identity):
-            return True
+            return False
         second = _reply_second(message, self._poll_second)
         target = None
         if tagged:
@@ -1370,16 +1373,22 @@ class WeixinAdapter(ChannelAdapter):
             target = _previous_offer(recent, second)
             if target is None and len(recent) == 1 and second is None:
                 target = recent[0]
+            if not (target or recent[0]).outcome.unanswered:
+                return False  # Let the ordinary chat worker claim the message ID.
         elif second is not None and active.sent_before(second):
             target = active
         elif second is not None and active.send_after is not None and second < active.send_after:
             target = _previous_offer(recent, second)
 
+        identity = str(message.get("message_id") or "")
+        if self._seen_before(identity):
+            return True
         # Persisting the reply token can yield to desktop resolution and registration of a new card.
         await self._remember_token(sender, message)
         if target is not None:
             owner = target.owner
-            if owner is not None and not owner.closed and self._approvals.get(sender) is target:
+            if (target is active and owner is not None and not owner.closed and not target.outcome.state
+                    and self._approvals.get(sender) is target):
                 if owner.delivered and owner(decision, identity) is not False:
                     logger.info("weixin approval answered in the chat: %s", decision)
                 return True
