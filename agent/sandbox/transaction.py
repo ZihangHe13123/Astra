@@ -33,6 +33,7 @@ TOOLS = {
     "execute_python": ("execute", "Run foreground Python in the task workspace.", ("code",)),
     "execute_shell": ("execute", "Run foreground POSIX shell in the task workspace.", ("command",)),
 }
+MAX_TASK_CALLS = 128
 INTERRUPTIBLE = {"preparing", "executing", "freezing", "discarding"}
 
 
@@ -362,7 +363,7 @@ class Transaction:
                 raise ValueError("operation requires an active strict transaction")
             if _policy_settings(ToolPolicy.from_env()) != record["tool_policy"]:
                 raise ValueError("tool policy changed; start a new strict task under the current policy")
-            if len(record["receipts"]) >= 128:
+            if len(record["receipts"]) >= MAX_TASK_CALLS:
                 raise ValueError("strict task call budget exhausted")
             if any(r["call_id"] == call_id for r in record["receipts"]):
                 raise ValueError("this task call already has an execution receipt")

@@ -87,6 +87,50 @@ def test_real_registry_workspace_review_discard(engine, tmp_path, monkeypatch):
     asyncio.run(check())
 
 
+def test_strict_task_call_budget_matches_documented_default():
+    from agent.sandbox.transaction import MAX_TASK_CALLS
+
+    assert MAX_TASK_CALLS == 128
+
+
+def test_real_transaction_stops_at_call_budget_before_creating_a_worker(engine, tmp_path, monkeypatch):
+    from agent.sandbox import transaction
+    from agent.sandbox.strict_docker import StrictDocker
+
+    source = tmp_path / "project"
+    source.mkdir()
+    (source / "answer.txt").write_text("answer\n")
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "control"))
+    monkeypatch.setattr(transaction, "MAX_TASK_CALLS", 2, raising=False)
+    create_names = []
+    checked = StrictDocker.checked
+
+    async def record_create(self, *args, **kwargs):
+        if args[0] == "create":
+            create_names.append(args[args.index("--name") + 1])
+        return await checked(self, *args, **kwargs)
+
+    monkeypatch.setattr(StrictDocker, "checked", record_create)
+
+    async def check():
+        txn = await Transaction.start(source, ["answer.txt"], owner="local-cli")
+        try:
+            registry = txn.registry()
+            for _ in range(2):
+                result = await registry.execute("read_file", {"path": "answer.txt"})
+                assert not result["error"] and result["output"].strip() == "answer"
+            worker = txn.backend(txn.status()).prefix + "-run"
+            assert create_names.count(worker) == 2
+            denied = await registry.execute("read_file", {"path": "answer.txt"})
+            assert "strict task call budget exhausted" in denied["error"]
+            assert len(txn.status()["receipts"]) == 2
+            assert create_names.count(worker) == 2
+        finally:
+            await txn.discard()
+
+    asyncio.run(check())
+
+
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     source = tmp_path / "project"
