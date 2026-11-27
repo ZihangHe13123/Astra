@@ -820,12 +820,11 @@ def test_unconfirmed_numbered_reply_leaves_the_desktop_card_pending(tmp_path):
         try:
             await _until_queue(lambda: inbox.get("B") is not None)
             channel = ns["channel_manager_holder"]["manager"].approver("weixin")
-            channel._poll_second = 1800000002  # B's lower bound is newer than the held chat message.
             fail.set()
             await _until_queue(lambda: "B" in ns["approval_deadlines"])
-            # This word was written before both of B's observed send clocks.
+            # This word was written five seconds before B started sending.
             assert not await channel._answered_approval({"from_user_id": OWNER, "message_id": "before-B",
-                "create_time_ms": 1799999999000, "item_list": [{"type": 1, "text_item": {"text": "好的"}}]})
+                "create_time_ms": 1799999995000, "item_list": [{"type": 1, "text_item": {"text": "好的"}}]})
             assert inbox.get("B").state == "pending" and "before-B" not in channel._seen
             assert ns["resolve_tool_approval"]("B", "once") and await b == "once"
             assert not a.done() and "A" in ns["approval_deadlines"] and inbox.get("A").state == "pending"
@@ -870,7 +869,7 @@ def test_plain_words_during_human_commit_are_chat_even_if_commit_loses(tmp_path,
         ns, inbox, texts, ask = _weixin_queue_backend(tmp_path, durable)
         channel = ns["channel_manager_holder"]["manager"].approver("weixin")
         def word(text, identifier):
-            return {"from_user_id": OWNER, "message_id": identifier, "create_time_ms": 1800000001000,
+            return {"from_user_id": OWNER, "message_id": identifier, "create_time_ms": 1800000005000,
                     "item_list": [{"type": 1, "text_item": {"text": text}}]}
 
         card = ask("A")

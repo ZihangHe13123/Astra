@@ -8,6 +8,8 @@ import queue
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
 BOT_ID = "bot-0001@im.bot"
@@ -16,11 +18,28 @@ OWNER = "owner-0001@im.wechat"
 STRANGER = "stranger-0002@im.wechat"
 LOGIN_LINK = "https://liteapp.weixin.qq.com/q/fixture?qrcode=code-1"
 
+# Report when the adapter has received the card's acknowledgement, after the fake
+# server recorded the outgoing message but before the test advances wall time.
+APPROVAL_DELIVERY_BOOTSTRAP = """
+from agent.cli import backend
+from agent.channels.weixin import WeixinAdapter
+
+present = WeixinAdapter.ask_approval
+
+async def observed_offer(adapter, message, prompt, owner):
+    sent = await present(adapter, message, prompt, owner)
+    if sent:
+        backend._send({'type': 'fixture_offer_delivered', 'message_id': message.message_id})
+    return sent
+
+WeixinAdapter.ask_approval = observed_offer
+"""
+
 
 class FakeIlink:
     """Scripted iLink: login states, a queue of inbound messages, recorded replies."""
 
-    def __init__(self, *, drop_first_approval_ack: bool = False, poll_date_at_start: bool = False,
+    def __init__(self, *, drop_first_approval_ack: bool = False, include_date: bool = False, poll_date_at_start: bool = False,
                  date_skew_seconds: int = 0, send_date_skew_seconds: int | None = None) -> None:
         self.login_states = ["wait", "scaned", "confirmed"]
         self.inbound: queue.Queue[dict] = queue.Queue()
@@ -41,8 +60,9 @@ class FakeIlink:
         # Message ids from a counter: Windows' monotonic clock (Python 3.11) ticks every 15.6 ms, so ids
         # made from it repeat for messages put back to back, and the adapter drops repeats.
         self._message_ids = itertools.count(1)
-        self.clock_ms = int(time.time()) * 1000
-        self.omit_date_for: set[str] = set()
+        self._clock_ms = int(time.time()) * 1000
+        self._clock_directory: Path | None = None
+        self._clock_ticks = itertools.count()
         self.hold_approval_ack: threading.Event | None = None
         self.drop_first_approval_ack = drop_first_approval_ack
         # Answers the CDN gives uploads before taking one: (status, headers, body).
@@ -56,7 +76,7 @@ class FakeIlink:
 
         class Handler(BaseHTTPRequestHandler):
             def send_header(self, keyword, value):
-                if keyword != "Date" or self.path not in fake.omit_date_for:
+                if keyword != "Date" or include_date:
                     super().send_header(keyword, value)
 
             def date_time_string(self, timestamp=None):
@@ -207,9 +227,44 @@ class FakeIlink:
         with self._sync:
             return len(self._log)
 
+    @property
+    def clock_ms(self) -> int:
+        return self._clock_ms
+
+    @clock_ms.setter
+    def clock_ms(self, milliseconds: int) -> None:
+        self._clock_ms = milliseconds
+        if self._clock_directory is not None:
+            # Publish a complete tick in the filename so child processes can read during a clock advance.
+            (self._clock_directory / f"{next(self._clock_ticks):08d}-{milliseconds}").touch()
+
+    def host_clock(self):
+        """Run the adapter's wall clock on fixture time while keeping monotonic deadlines live."""
+        return patch("agent.channels.weixin.time", Mock(wraps=time, time_ns=lambda: self.clock_ms * 1_000_000))
+
+    def clock_bootstrap(self, directory: Path) -> str:
+        """Use the same wall clock in a backend subprocess."""
+        directory.mkdir()
+        self._clock_directory = directory
+        self.clock_ms = self._clock_ms
+        return f"""
+import time
+from pathlib import Path
+from unittest.mock import Mock
+from agent.channels import weixin as fixture_weixin
+
+fixture_clock_directory = Path({str(directory)!r})
+
+def fixture_time_ns():
+    tick = max(path.name for path in fixture_clock_directory.iterdir())
+    return int(tick.split("-", 1)[1]) * 1_000_000
+
+fixture_weixin.time = Mock(wraps=time, time_ns=fixture_time_ns)
+"""
+
     def text_message(self, text: str, *, sender: str = OWNER, message_id: str = "", context_token: str = "ctx-1",
-                     advance_ms: int = 2000) -> dict:
-        # A human reply falls in a later server-clock second without slowing down the test.
+                     advance_ms: int = 5000) -> dict:
+        # Let a human reply compose after the card's clock margin without waiting in real time.
         self.clock_ms += advance_ms
         return {"create_time_ms": self.clock_ms, "from_user_id": sender, "to_user_id": BOT_ID, "message_id": message_id or f"m-{next(self._message_ids)}",
                 "context_token": context_token, "item_list": [{"type": 1, "text_item": {"text": text}}]}

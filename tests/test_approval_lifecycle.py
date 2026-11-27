@@ -21,20 +21,18 @@ from agent.runtime.session_store import SessionStore
 from test_backend_task_protocol import (
     _ApprovalOpenAIHandler, _start_question_protocol_backend, _stop_protocol_backend,
 )
-from weixin_fixture import BOT_ID, BOT_TOKEN, OWNER, FakeIlink
+from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP, BOT_ID, BOT_TOKEN, OWNER, FakeIlink
 
 
 # Observe the database from inside the registered tool, before its first side effect.
 # The transport, approval handler, SQLite commit, registry and tool are otherwise real.
-BOOTSTRAP = """
+BOOTSTRAP = APPROVAL_DELIVERY_BOOTSTRAP + """
 import json, os, sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
-from agent.cli import backend
 from agent.channels import approvals
-from agent.channels.weixin import WeixinAdapter
 from agent.runtime.approval_inbox import ApprovalInbox
 from agent.runtime.tools.registry import ToolRegistry
 from agent.runtime.tools.grants import GrantLedger
@@ -49,14 +47,6 @@ if proof := os.environ.get('TEST_APPROVAL_DEFERRED_CHECK'):
             if db.in_transaction and db.execute("PRAGMA foreign_key_check").fetchone():
                 Path(proof).touch()  # UPDATE succeeded; SQLite will reject its COMMIT.
     ApprovalInbox._connection = checked_connection
-
-present = WeixinAdapter.ask_approval
-async def observed_offer(adapter, message, prompt, owner):
-    sent = await present(adapter, message, prompt, owner)
-    if sent:
-        backend._send({'type': 'fixture_offer_delivered', 'message_id': message.message_id})
-    return sent
-WeixinAdapter.ask_approval = observed_offer
 
 remember = GrantLedger.remember
 def observed_grant(ledger, decision, *args, **kwargs):
@@ -147,9 +137,10 @@ def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=
             config.write_text(json.dumps({"weixin": {"enabled": True, "keep_awake": False}}))
             env.update(ASTRA_CHANNEL_CONFIG=str(config), ASTRA_WEIXIN_BASE_URL=ilink.base,
                        ASTRA_WEIXIN_CDN_URL=ilink.cdn, TEST_APPROVAL_SECONDS=str(channel_timeout))
+        bootstrap = ilink.clock_bootstrap(root / "ilink-clock") + BOOTSTRAP if ilink else BOOTSTRAP
         proc, _, seen, wait = _start_question_protocol_backend(
             root, server.server_port, "approval_owner_fixture",
-            env_overrides=env, workdir=workspace, bootstrap_code=BOOTSTRAP,
+            env_overrides=env, workdir=workspace, bootstrap_code=bootstrap,
         )
         wait(lambda e: e.get("type") == "model_info", timeout=35)
         if ilink:
@@ -397,11 +388,30 @@ def wait_chat(run, predicate, timeout=8):
         time.sleep(0.01)
 
 
+def test_weixin_bare_consent_without_date_executes_once_then_chats(tmp_path):
+    with running_backend(tmp_path, channel=True, channel_timeout=12) as run:
+        run.wait(lambda event: event.get("type") == "fixture_offer_delivered")
+        run.ilink.inbound.put(run.ilink.text_message("同意", message_id="approve", advance_ms=5000))
+        wait_chat(run, lambda texts: "saved" in texts or any("无法确定答复" in text for text in texts))
+        assert "saved" in run.ilink.replies_to(OWNER)
+        assert not tool_result(run)["error"]
+        run.ilink.inbound.put(run.ilink.text_message("好的", message_id="followup"))
+        wait_chat(run, lambda texts: texts.count("saved") == 2)
+        texts = run.ilink.replies_to(OWNER)
+        assert not any("无法确定答复" in text or "这张审批已经结束" in text for text in texts)
+        record = ApprovalInbox(run.db).get(run.rid)
+        assert (record.state, record.decision, record.decision_source) == ("approved", "once", "weixin")
+        assert invocations(run) == [[run.rid, "approved", "once"]] and run.target.is_file()
+        assert run.server.call_number == 3
+        assert not any(e["type"] == "approval_late_response_rejected" for e in approval_audit(run, record.session_id))
+
+
 @pytest.mark.parametrize("date_at_start", [True, False], ids=["request-start", "response"])
 @pytest.mark.parametrize("skew", [-2, 0, 2], ids=["minus-2s", "no-skew", "plus-2s"])
 def test_bare_consent_to_delivered_card_with_long_poll_clock_skew(tmp_path, date_at_start, skew):
     with running_backend(tmp_path, channel=True, channel_timeout=15,
-                         ilink_options={"poll_date_at_start": date_at_start, "date_skew_seconds": skew}) as run:
+                         ilink_options={"include_date": True, "poll_date_at_start": date_at_start,
+                                        "date_skew_seconds": skew}) as run:
         run.wait(lambda event: event.get("type") == "fixture_offer_delivered")
         started, respond = threading.Event(), threading.Event()
         run.ilink.pause_next_poll = started, respond
@@ -410,8 +420,7 @@ def test_bare_consent_to_delivered_card_with_long_poll_clock_skew(tmp_path, date
             # Let the actual HTTP poll run before composing the message. Virtual
             # server time advances by the same number of whole seconds.
             time.sleep(3.2)
-            run.ilink.clock_ms += 1_000
-            message = run.ilink.text_message("同意", message_id="bare-consent")
+            message = run.ilink.text_message("同意", message_id="bare-consent", advance_ms=3000)
             run.ilink.inbound.put(message)
         finally:
             respond.set()
@@ -430,19 +439,18 @@ def test_bare_consent_to_delivered_card_with_long_poll_clock_skew(tmp_path, date
 
 
 @pytest.mark.parametrize("send_skew", [-2, 2], ids=["sendmessage-behind", "sendmessage-ahead"])
-def test_weixin_bare_consent_is_after_both_server_clocks(tmp_path, send_skew):
+def test_weixin_bare_consent_respects_local_margin_with_date(tmp_path, send_skew):
     with running_backend(tmp_path, channel=True, channel_timeout=12,
-                         ilink_options={"send_date_skew_seconds": send_skew}) as run:
+                         ilink_options={"include_date": True, "send_date_skew_seconds": send_skew}) as run:
         run.wait(lambda event: event.get("type") == "fixture_offer_delivered")
-        # The first reply falls between the poll/typing Date and the send Date,
-        # so there is no safe ordering under either direction of clock skew.
-        between = run.ilink.text_message("同意", message_id="between-send-clocks")
-        between["create_time_ms"] += (send_skew // 2 - 2) * 1000
+        # Both edges of the local margin still require a numbered reply.
+        between = run.ilink.text_message("同意", message_id="in-card-margin", advance_ms=0)
+        between["create_time_ms"] += send_skew * 1000
         run.ilink.inbound.put(between)
         wait_chat(run, lambda texts: any("无法确定答复" in text for text in texts))
         assert row(run) == ("pending", "", None) and not invocations(run)
 
-        run.ilink.inbound.put(run.ilink.text_message("同意", message_id="after-both-clocks"))
+        run.ilink.inbound.put(run.ilink.text_message("同意", message_id="after-card-margin"))
         assert not tool_result(run)["error"]
         assert row(run)[:2] == ("approved", "once")
         assert invocations(run) == [[run.rid, "approved", "once"]] and not run.grants.exists()
@@ -469,20 +477,20 @@ def test_weixin_bare_consent_with_message_clock_skew_then_normal_chat(tmp_path, 
 
 
 def test_lower_bound_rejects_bare_consent_written_before_the_card(tmp_path):
-    with running_backend(tmp_path, channel=True, channel_timeout=12,
-                         ilink_options={"poll_date_at_start": True, "date_skew_seconds": -2}) as run:
+    with running_backend(tmp_path, channel=True, channel_timeout=12) as run:
         run.wait(lambda event: event.get("type") == "fixture_offer_delivered")
-        old_message = run.ilink.text_message("同意", message_id="before-card")
-        old_message["create_time_ms"] -= 10_000
+        old_message = run.ilink.text_message("同意", message_id="before-card", advance_ms=0)
+        old_message["create_time_ms"] -= 5000
         run.ilink.inbound.put(old_message)
-        wait_chat(run, lambda texts: any("无法确定答复" in text for text in texts))
+        store = WeixinStore(tmp_path / "state" / "channels" / "weixin")
+
+        def old_word_queued():
+            return any(entry["message"].get("message_id") == "before-card" for entry in store.pending())
+
+        wait_chat(run, lambda texts: old_word_queued() or any("无法确定答复" in text for text in texts))
+        assert old_word_queued()
         assert row(run) == ("pending", "", None) and not invocations(run) and not run.grants.exists()
-        future_message = run.ilink.text_message("同意", message_id="beyond-actual-poll")
-        future_message["create_time_ms"] += 20_000
-        run.ilink.inbound.put(future_message)
-        wait_chat(run, lambda texts: sum("无法确定答复" in text for text in texts) == 2)
-        assert row(run) == ("pending", "", None) and not invocations(run) and not run.grants.exists()
-        run.ilink.inbound.put(run.ilink.text_message("同意", message_id="after-card", advance_ms=1000))
+        run.ilink.inbound.put(run.ilink.text_message("同意", message_id="after-card"))
         assert not tool_result(run)["error"]
         assert row(run)[:2] == ("approved", "once") and invocations(run) == [[run.rid, "approved", "once"]]
 
@@ -607,19 +615,25 @@ def test_numbered_reply_to_answered_card_still_audits_the_original(tmp_path):
 def test_plain_word_after_unanswered_timeout_is_audited_once(tmp_path):
     with running_backend(tmp_path, channel=True, channel_timeout=0.6) as run:
         run.wait(lambda e: e.get("type") == "fixture_offer_delivered")
-        delayed = run.ilink.text_message("好的", message_id="after-timeout")
-        run.ilink.clock_ms += 3000  # Written before the next chat reply, delivered after it.
+        delayed = run.ilink.text_message("同意", message_id="after-timeout")
+        run.ilink.clock_ms += 5000  # Written before the next chat reply, delivered after it.
         assert tool_result(run)["code"] == "approval_timeout"
         wait_chat(run, lambda texts: "saved" in texts)
+        next_message_ms = run.ilink.clock_ms
         calls = run.server.call_number
         run.ilink.inbound.put(delayed)
         run.ilink.inbound.put(delayed)
+        wait_chat(run, lambda texts: texts.count("saved") > 1 or any("这张审批已经结束" in t for t in texts))
+        assert any("这张审批已经结束" in t for t in run.ilink.replies_to(OWNER))
         run.wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == run.rid)
-        wait_chat(run, lambda texts: any("这张审批已经结束" in t for t in texts))
-        # A normal message drains the poll/worker so a duplicated delivery cannot hide behind the assertion.
-        run.ilink.inbound.put(run.ilink.text_message("下一件事", message_id="next"))
-        wait_chat(run, lambda texts: texts.count("saved") == 2)
-        assert run.server.call_number == calls + 1 and row(run)[:2] == ("timed_out", "")
+        # Followups drain the queue, including the duplicate, and exercise both edges of the margin.
+        run.ilink.clock_ms += 5000
+        for index, offset_ms in enumerate((-2000, 0, 2000, 5000), start=1):
+            chat = run.ilink.text_message("好的", message_id=f"near-cutoff-{index}", advance_ms=0)
+            chat["create_time_ms"] = next_message_ms + offset_ms
+            run.ilink.inbound.put(chat)
+            wait_chat(run, lambda texts, expected=1 + index: texts.count("saved") == expected)
+        assert run.server.call_number == calls + 4 and row(run)[:2] == ("timed_out", "")
         origin = ApprovalInbox(run.db).get(run.rid).session_id
         events = approval_audit(run, origin)
         assert [e["delivery_id"] for e in events if e["type"] == "approval_late_response_rejected"] == ["after-timeout"]
@@ -652,10 +666,10 @@ def test_timeout_notice_itself_keeps_late_window_until_a_chat_reply(tmp_path):
 
 
 @pytest.mark.parametrize("first_outcome", ["timeout", "deny"])
-@pytest.mark.parametrize("send_skew", [0, -2])
+@pytest.mark.parametrize("send_skew", [None, -2], ids=["no-date", "date-minus-2s"])
 def test_delayed_weixin_reply_is_audited_on_original_card(tmp_path, first_outcome, send_skew):
     with running_backend(tmp_path, channel=True, channel_timeout=3,
-                         ilink_options={"send_date_skew_seconds": send_skew}) as run:
+                         ilink_options={"include_date": send_skew is not None, "send_date_skew_seconds": send_skew}) as run:
         run.wait(lambda e: e.get("type") == "fixture_offer_delivered" and e["message_id"] == "req")
         first = run.rid
         # The user composed this during A. The transport holds it until B is visible.
@@ -674,6 +688,8 @@ def test_delayed_weixin_reply_is_audited_on_original_card(tmp_path, first_outcom
         run.ilink.inbound.put(run.ilink.text_message("write the second fixture", message_id="req-B"))
         second = run.wait(lambda e: e.get("type") == "tool_approval_request")
         wait_chat(run, lambda texts: sum("需要你批准" in text for text in texts) == 2)
+        if not run.ilink.hold_approval_ack:
+            run.wait(lambda e: e.get("type") == "fixture_offer_delivered" and e["message_id"] == "req-B")
         run.ilink.inbound.put(delayed)
         run.ilink.inbound.put(delayed)  # redelivery of the same inbound message
         rejected = run.wait(lambda e: e.get("type") in {"approval_response_rejected", "fixture_registry_result"})

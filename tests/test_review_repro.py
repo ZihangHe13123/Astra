@@ -27,8 +27,11 @@ CLOSED = "这张审批已经结束"
 @pytest.fixture
 def ilink():
     fake = FakeIlink()
-    yield fake
-    fake.close()
+    try:
+        with fake.host_clock():
+            yield fake
+    finally:
+        fake.close()
 
 
 class Card:
@@ -81,6 +84,15 @@ def batch(fake, *messages):
                              "longpolling_timeout_ms": 500})
 
 
+async def wait_for_card_ack(channel, ilink, title):
+    def acknowledged():
+        offer = channel._approvals.get(OWNER)
+        return (offer and offer.owner and offer.owner.delivered
+                and any(title in text for text in ilink.replies_to(OWNER)))
+
+    await until(acknowledged, f"{title} acknowledged")
+
+
 # ---------------------------------------------------------------- Problem 1 (adapter level)
 
 @pytest.mark.parametrize("ending", ["weixin-once", "weixin-deny", "desktop-once", "weixin-once-same-batch",
@@ -107,7 +119,7 @@ def test_p1_plain_reply_after_card_ends_reaches_chat(ilink, tmp_path, ending):
         await until(lambda: channel.running, "online")
         try:
             ilink.inbound.put(ilink.text_message("开始"))
-            await until(lambda: any("审批 A" in t for t in ilink.replies_to(OWNER)), "card A visible")
+            await wait_for_card_ack(channel, ilink, "审批 A")
             if ending in {"weixin-once", "weixin-deny"}:
                 ilink.inbound.put(ilink.text_message("同意" if ending == "weixin-once" else "拒绝"))
             elif ending == "desktop-once":
@@ -158,7 +170,7 @@ def test_p1_reply_written_after_human_approval_but_before_next_card_is_swallowed
         await until(lambda: channel.running, "online")
         try:
             ilink.inbound.put(ilink.text_message("开始"))
-            await until(lambda: any("审批 A" in t for t in ilink.replies_to(OWNER)), "card A visible")
+            await wait_for_card_ack(channel, ilink, "审批 A")
             ilink.inbound.put(ilink.text_message("同意"))
             await until(lambda: "A" in cards and cards["A"].task.done(), "A approved in WeChat")
             chat = ilink.text_message("好的", message_id="chat-after-A")  # written now ...
@@ -215,7 +227,7 @@ def test_p2_second_card_reaches_wechat(ilink, tmp_path, first):
         await until(lambda: channel.running, "online")
         try:
             ilink.inbound.put(ilink.text_message("开始"))
-            await until(lambda: any("审批 A" in t for t in ilink.replies_to(OWNER)), "card A visible")
+            await wait_for_card_ack(channel, ilink, "审批 A")
             if first in {"weixin-once", "concurrent"}:
                 ilink.inbound.put(ilink.text_message("同意"))
             elif first == "desktop-once":
@@ -286,7 +298,7 @@ def scripted_backend(root, script, *, channel_timeout=15):
                "ASTRA_WEIXIN_CDN_URL": ilink.cdn, "TEST_APPROVAL_SECONDS": str(channel_timeout)}
         proc, _, seen, wait = _start_question_protocol_backend(root, server.server_port, "review_fixture",
                                                                env_overrides=env, workdir=workspace,
-                                                               bootstrap_code=BOOTSTRAP)
+                                                               bootstrap_code=ilink.clock_bootstrap(root / "ilink-clock") + BOOTSTRAP)
         wait(lambda e: e.get("type") == "model_info", timeout=35)
         ilink.inbound.put(ilink.text_message("write the fixture", context_token="fixture", message_id="req"))
         yield SimpleNamespace(proc=proc, wait=wait, seen=seen, ilink=ilink, server=server, db=root / "approvals.db",
@@ -310,10 +322,19 @@ def _cards(run):
     return sum("需要你批准" in text for text in run.ilink.replies_to(OWNER))
 
 
+def _wait_first_card_ack(run):
+    def acknowledged(event):
+        return event.get("type") == "fixture_offer_delivered"
+
+    if not any(acknowledged(event) for event in run.seen):
+        run.wait(acknowledged)
+
+
 def test_real_backend_p1_ok_right_after_wechat_approval_is_swallowed(tmp_path):
     with scripted_backend(tmp_path, [[("call-A", "a.txt")]]) as run:
         card = run.wait(lambda e: e.get("type") == "tool_approval_request", timeout=35)
         _wait_chat(run, lambda texts: _cards(run) == 1)
+        _wait_first_card_ack(run)
         batch(run.ilink, run.ilink.text_message("同意", message_id="yes"),
               run.ilink.text_message("好的", message_id="ok-chat"))
         _wait_chat(run, lambda texts: texts.count("saved") >= 1)
@@ -337,6 +358,7 @@ def test_real_backend_p2_second_card_in_same_turn_reaches_wechat(tmp_path, shape
     with scripted_backend(tmp_path, script) as run:
         first = run.wait(lambda e: e.get("type") == "tool_approval_request", timeout=35)
         _wait_chat(run, lambda texts: _cards(run) == 1)
+        _wait_first_card_ack(run)
         if shape == "two-responses-desktop":
             run.proc.stdin.write(json.dumps({"type": "tool_approval_response", "request_id": first["request_id"],
                                              "decision": "once"}) + "\n")
@@ -369,6 +391,7 @@ def test_real_backend_p2_parallel_reads_outside_workspace_second_card_reaches_we
         second = run.wait(lambda e: e.get("type") == "tool_approval_request"
                           and e["request_id"] != first["request_id"], timeout=20)
         _wait_chat(run, lambda texts: _cards(run) >= 1)
+        _wait_first_card_ack(run)
         run.ilink.inbound.put(run.ilink.text_message("同意", message_id="yes-first"))
         try:
             _wait_chat(run, lambda texts: _cards(run) == 2, timeout=5)
@@ -448,7 +471,7 @@ def test_p1_ok_polled_separately_while_human_commit_is_slow_is_swallowed(ilink, 
         await until(lambda: channel.running, "online")
         try:
             ilink.inbound.put(ilink.text_message("开始"))
-            await until(lambda: any("审批 A" in t for t in ilink.replies_to(OWNER)), "card A visible")
+            await wait_for_card_ack(channel, ilink, "审批 A")
             ilink.inbound.put(ilink.text_message("同意"))
             # The fake backend has received consent and its delayed commit is still pending.
             await until(lambda: cards["A"].resolving is not None and not cards["A"].future.done(),
