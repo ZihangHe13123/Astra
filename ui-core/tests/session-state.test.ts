@@ -40,6 +40,14 @@ test("side-command completion cannot end an active task", () => {
   state = projectEvent(state, {type:'task_status',task:{id:'t',status:'completed'}});
   assert.equal(state.busy,false);
 });
+test('a timed-out approval closes only its own card and displays the timeout', () => {
+  let state = projectEvent(initialSession('a'), {type:'tool_approval_request', request_id:'wx'});
+  state = projectEvent(state, {type:'tool_approval_request', request_id:'other'});
+  state = projectEvent(state, {type:'approval_resolved', request_id:'wx', state:'timed_out', decision:''});
+  assert.deepEqual(state.approvals.map(card => card.request_id), ['other']);
+  assert.match(state.messages.at(-1)?.content ?? '', /等待回复超时/);
+});
+
 test('rejected controls retire stale approvals but retain a correctable question', () => {
   let state = projectEvent(initialSession('a'), {type:'tool_approval_request',request_id:'p'});
   state = projectEvent(state, {type:'approval_response_rejected',request_id:'p',reason:'Expired'});
