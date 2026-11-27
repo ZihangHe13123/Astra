@@ -17,7 +17,9 @@ class SessionWriteConflict(OSError):
     code = "session_write_conflict"
 
     def __init__(self, path: Path, data: dict[str, Any]):
-        self.path = path.with_name(f"{path.stem}.conflict-{time.time_ns()}-{os.getpid()}.json")
+        directory = path.parent / ".conflicts"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        self.path = directory / f"{path.stem}-{time.time_ns()}-{os.getpid()}.json"
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)

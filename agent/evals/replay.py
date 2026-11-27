@@ -345,7 +345,7 @@ class ReplayRunner:
         context.save()
         restored = AgentContext(system_prompt=context.system_prompt)
         restored.set_session(str(path))
-        if not restored.load():
+        if not restored.load(readonly=True):
             raise RuntimeError("session roundtrip did not produce a loadable session")
         return restored
 

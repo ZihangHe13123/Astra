@@ -14,7 +14,8 @@ import pytest
 from agent.channels.base import ChannelMessage
 from agent.channels.router import channel_session_name
 from agent.channels.weixin import WeixinAccount, WeixinStore
-from agent.runtime.session_store import SessionStore
+from agent.cli import sessions
+from agent.runtime.session_store import SessionStore, SessionWriteConflict
 from agent.ui.session_ownership import claim_session
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
 from test_session_lifecycle_protocol import send
@@ -171,27 +172,14 @@ def test_weixin_handover_releases_the_previous_hosts_session_lease(channels):
         claim_session(path)
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["jsonl", "legacy-json"])
-def test_foreign_writer_preserves_both_transcripts(tmp_path, legacy):
-    from agent.runtime import session_store
-
-    path = tmp_path / "conversation.json"
-    initial = [{"role": "user", "content": "existing turn"}]
-    if legacy:
-        path.write_text(json.dumps({"messages": initial}), encoding="utf-8")
-    else:
-        SessionStore(path).save({"messages": initial})
-    pending = SessionStore(path)
-    transcript = pending.load(readonly=True)
-    transcript["messages"].append({"role": "user", "content": "turn in this process"})
-
+def _append_from_another_process(path, *, legacy=False):
     script = """
 import json, sys
 from pathlib import Path
 from agent.runtime.session_store import SessionStore
 path, legacy = Path(sys.argv[1]), sys.argv[2] == "True"
 store = SessionStore(path)
-data = store.load(readonly=True)
+data = store.load()
 count = len(data["messages"])
 data["messages"].append({"role": "user", "content": "turn in the other process"})
 if legacy:
@@ -201,17 +189,74 @@ else:
 """
     subprocess.run([sys.executable, "-c", script, str(path), str(legacy)], check=True,
                    cwd=Path(__file__).resolve().parents[1], env=os.environ.copy())
+
+
+@pytest.mark.parametrize("observer", ["direct", "message-count"])
+def test_readonly_observation_preserves_foreign_write_conflict(tmp_path, monkeypatch, observer):
+    monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path)
+    path = tmp_path / "conversation.json"
+    writer = SessionStore(path)
+    first_turn = [{"role": "user", "content": "existing turn"}]
+    writer.save({"messages": first_turn})
+    _append_from_another_process(path)
+
+    if observer == "direct":
+        assert _saved_users(path) == ["existing turn", "turn in the other process"]
+    else:
+        assert sessions.session_msg_count("conversation") == 2
+
+    before = path.with_suffix(".jsonl").read_bytes()
+    pending = first_turn + [{"role": "user", "content": "turn in this process"}]
+    with pytest.raises(SessionWriteConflict):
+        writer.save({"messages": pending}, append_from=len(first_turn))
+    assert path.with_suffix(".jsonl").read_bytes() == before
+    assert _saved_users(path) == ["existing turn", "turn in the other process"]
+
+
+@pytest.mark.parametrize(("mode", "legacy"), [
+    ("work", False),
+    ("work", True),
+    ("bar", False),
+    ("minimal", False),
+    ("fixture", False),
+], ids=["work-jsonl", "work-legacy-json", "bar", "minimal", "fixture"])
+def test_foreign_writer_preserves_both_transcripts(tmp_path, monkeypatch, mode, legacy):
+    from agent.runtime.local_mode import load_local_mode
+
+    monkeypatch.setenv("ASTRA_LOCAL_MODE_FILE", str(Path(__file__).parent / "fixtures/local_mode.py"))
+    monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(sessions, "SESSION_DEFAULT", tmp_path / "default.json")
+    root = tmp_path if mode == "work" else tmp_path / mode
+    path = root / "conversation.json"
+    initial = [{"role": "user", "content": "existing turn"}]
+    if legacy:
+        root.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"messages": initial}), encoding="utf-8")
+    else:
+        SessionStore(path).save({"messages": initial})
+    pending = SessionStore(path)
+    transcript = pending.load()
+    transcript["messages"].append({"role": "user", "content": "turn in this process"})
+    _append_from_another_process(path, legacy=legacy)
     before = _session_bytes(path)
-    with pytest.raises(OSError) as error:
+    with pytest.raises(SessionWriteConflict) as error:
         pending.save(transcript, append_from=len(initial))
-    assert isinstance(error.value, session_store.SessionWriteConflict)
-    assert {
-        name: data for name, data in _session_bytes(path).items() if ".conflict-" not in name
-    } == before
-    conflict, = tmp_path.glob(f"conversation.conflict-*-{os.getpid()}.json")
+    conflict = error.value.path
     assert str(conflict) in str(error.value)
     assert json.loads(conflict.read_text(encoding="utf-8"))["messages"] == transcript["messages"]
     assert _saved_users(path) == ["existing turn", "turn in the other process"]
+    listed = {
+        "work": sessions.list_sessions(),
+        "bar": sessions.list_bar_sessions(),
+        "minimal": sessions.list_minimal_sessions(),
+        "fixture": load_local_mode(None).list_sessions(),
+    }
+    assert (conflict.parent, listed) == (
+        root / ".conflicts",
+        {key: ["conversation"] if key == mode else [] for key in listed},
+    )
+    assert list(conflict.parent.glob(f"conversation-*-{os.getpid()}.json")) == [conflict]
+    assert _session_bytes(path) == before
 
 
 @pytest.mark.parametrize("mode", ["work", "minimal"])

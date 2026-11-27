@@ -630,8 +630,10 @@ class AgentContext:
         candidate.set_session(path, branch_id=branch_id)
         candidate.reset()
         assert candidate._session_store is not None  # initialized by set_session
-        if candidate._session_store.exists and not candidate.load(readonly=True):
-            raise OSError("session_load_failed")
+        if candidate._session_store.exists:
+            if not candidate.load(readonly=True):
+                raise OSError("session_load_failed")
+            candidate._session_store.observe_staged_load()
         candidate.compressor = self.compressor
         return candidate
 

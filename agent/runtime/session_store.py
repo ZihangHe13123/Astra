@@ -273,6 +273,14 @@ class SessionStore:
         with self._journal.lock:
             return self._load(readonly=readonly)
 
+    def observe_staged_load(self) -> None:
+        """Use the validated candidate's preloaded state for writing."""
+        with self._journal.lock:
+            if self._cached_signature is not None and self._journal.seen != self._journal.state():
+                # Use the signature that was read. A newer local save may already
+                # have refreshed the journal while the candidate was validated.
+                self._journal.seen = self._journal_state(self._cached_signature)
+
     @staticmethod
     def _journal_state(storage: tuple[tuple[int, int, int] | None, ...]) -> JournalState:
         log, legacy = storage[:2]
@@ -315,7 +323,8 @@ class SessionStore:
         sig_after_replay = self._storage_signature()
         stable_read = complete and sig_after_replay == sig_before
         if stable_read:
-            self._journal.seen = self._journal_state(sig_after_replay)
+            if not readonly:
+                self._journal.seen = self._journal_state(sig_after_replay)
             self._cached_message_count = len(data["messages"])
             self._cached_signature = sig_after_replay
         else:
