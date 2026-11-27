@@ -2,10 +2,12 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from agent.channels.router import channel_session_name
 from agent.channels.weixin import WeixinAccount, WeixinStore
 from agent.cli import sessions
 from agent.runtime.session_store import SessionStore, SessionWriteConflict
+from agent.runtime.task_store import TERMINAL_TASK_STATUSES
 from agent.ui.session_ownership import claim_session
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
 from test_session_lifecycle_protocol import send
@@ -62,13 +65,15 @@ def channels(tmp_path):
         processes.append(proc)
         return proc, events, seen, wait
 
-    def say(text, response=ANSWER):
+    def say(text, response=ANSWER, *, host=None):
         count = len(ilink.replies_to(OWNER))
         ilink.inbound.put(ilink.text_message(text))
         deadline = time.monotonic() + 15
         while len(ilink.replies_to(OWNER)) == count and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ilink.replies_to(OWNER)[count:] == [response]
+        if host is not None:
+            _wait_for_channel_turn(tmp_path / host / "tasks.db", path, text, response)
 
     try:
         yield start, say, path
@@ -84,15 +89,30 @@ def _saved_users(path):
     return [m["content"] for m in SessionStore(path).load(readonly=True)["messages"] if m["role"] == "user"]
 
 
-def _wait_for_saved_users(path, expected):
-    deadline = time.monotonic() + 5
-    while _saved_users(path) != expected and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert _saved_users(path) == expected
+def _wait_for_channel_turn(task_db, path, text, reply):
+    # The router sends the reply before its final save and records completion afterward.
+    deadline = time.monotonic() + 15
+    with closing(sqlite3.connect(f"{task_db.as_uri()}?mode=ro", uri=True)) as db:
+        while True:
+            row = db.execute(
+                "SELECT status FROM task_runs WHERE source = 'weixin' AND session_id = ? AND input_text = ?",
+                (path.stem, text),
+            ).fetchone()
+            if row is not None and row[0] in TERMINAL_TASK_STATUSES:
+                assert row[0] == "completed"
+                break
+            assert time.monotonic() < deadline, f"WeChat turn did not finish: {text!r}, status={row}"
+            time.sleep(0.02)
+    messages = SessionStore(path).load(readonly=True)["messages"]
+    assert [(m["role"], m["content"]) for m in messages[-2:]] == [("user", text), ("assistant", reply)]
 
 
 def _session_bytes(path):
-    return {p.name: p.read_bytes() for p in path.parent.glob(f"{path.stem}.*")}
+    return {
+        p.name: p.read_bytes()
+        for p in path.parent.glob(f"{path.stem}.*")
+        if p.suffix != ".tmp" and p.is_file()
+    }
 
 
 def _online(wait):
@@ -103,8 +123,8 @@ def test_desktop_startup_refuses_the_channel_hosts_conversation(channels):
     start, say, path = channels
     _, _, _, wait = start("host", name="personal")
     _online(wait)
-    say("channel turn before desktop startup")
-    _wait_for_saved_users(path, ["channel turn before desktop startup"])
+    say("channel turn before desktop startup", host="host")
+    assert _saved_users(path) == ["channel turn before desktop startup"]
     before = _session_bytes(path)
     proc, events, _, _ = start("window", name=CHANNEL, weixin=False)
     while True:
@@ -121,8 +141,8 @@ def test_session_command_refuses_channels_and_keeps_current_session(channels):
     start, say, path = channels
     _, _, _, host_wait = start("host", name="personal")
     _online(host_wait)
-    say("channel turn before switch")
-    _wait_for_saved_users(path, ["channel turn before switch"])
+    say("channel turn before switch", host="host")
+    assert _saved_users(path) == ["channel turn before switch"]
     before = _session_bytes(path)
     proc, _, seen, wait = start("window", weixin=False)
     wait(lambda e: e.get("type") == "session_info" and e["name"] == "desktop")
@@ -158,16 +178,16 @@ def test_weixin_handover_releases_the_previous_hosts_session_lease(channels):
     start, say, path = channels
     terminal, _, _, wait_terminal = start("terminal", name="terminal")
     _online(wait_terminal)
-    say("turn before handover")
-    _wait_for_saved_users(path, ["turn before handover"])
+    say("turn before handover", host="terminal")
+    assert _saved_users(path) == ["turn before handover"]
     with pytest.raises(OSError, match="another Astra instance"):
         claim_session(path)
     _, _, _, wait_host = start("host", name="personal", priority=True)
     _online(wait_host)
     wait_terminal(lambda e: e.get("type") == "weixin_status" and e.get("state") == "standby")
     assert terminal.poll() is None
-    say("turn after handover")
-    _wait_for_saved_users(path, ["turn before handover", "turn after handover"])
+    say("turn after handover", host="host")
+    assert _saved_users(path) == ["turn before handover", "turn after handover"]
     with pytest.raises(OSError, match="another Astra instance"):
         claim_session(path)
 
