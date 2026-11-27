@@ -60,3 +60,10 @@ export interface DesktopBridge {
   onEvents(handler: (events: DesktopEvent[]) => void): () => void;
 }
 declare global { interface Window { astra: DesktopBridge; } }
+export function channelSessionLabel(name: string | undefined): string | undefined {
+  const session = typeof name === "string" ? name.toLowerCase() : "";
+  if (session.startsWith("channel_weixin_")) return "微信";
+  if (session.startsWith("channel_qq_")) return "QQ";
+  if (session.startsWith("channel_")) return "渠道";
+  return undefined;
+}

@@ -161,7 +161,7 @@ from agent.runtime.auto_review import ReviewInput, ReviewRoute, ShadowReviewer, 
 from agent.runtime.json_preferences import update_preferences
 from agent.runtime.anthropic_wire import PROVIDER_NAME as ANTHROPIC_PROVIDER_NAME
 from agent.runtime.session_handoff import generate_handoff, save_handoff
-from agent.runtime.session_store import SessionStore
+from agent.runtime.session_store import SessionStore, SessionWriteConflict
 from agent.runtime.conversation_branches import ConversationBranches, branch_scope
 from agent.cli.response_versions import ResponseVersions
 from agent.sandbox.local import LocalSandbox
@@ -228,6 +228,7 @@ from agent.cli.weixin_commands import WeixinCommands, is_weixin_command
 from agent.channels.tools import register_channel_tools
 from agent.runtime.prompts import get_prompt_profile, selectable_prompt_profiles
 from agent.cli.sessions import (
+    ChannelSessionReadOnly,
     SessionNameError,
     bar_session_exists,
     bar_session_msg_count,
@@ -247,6 +248,7 @@ from agent.cli.sessions import (
     session_exists,
     session_msg_count,
     session_path,
+    writable_session_path,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -800,6 +802,11 @@ async def main():
 
 async def _main(startup_started: float):
     global _runtime_event_stream, _event_writer
+    try:
+        initial_session_path = startup_session_path()
+    except ChannelSessionReadOnly as exc:
+        _write_event({"type": "error", "code": exc.code, "message": str(exc)})
+        return 1
     restart = ControlledRestart(supported=os.getenv("ASTRA_TUI_RESTART") == "1")
     wakeups = SessionWakeups()
     from agent.ui.submissions import Submissions
@@ -825,7 +832,6 @@ async def _main(startup_started: float):
     _event_writer = OrderedEventWriter(_runtime_event_stream, _write_event)
 
     from agent.ui.session_ownership import claim_session
-    initial_session_path = startup_session_path()
     folder_decision = conversation_folder.decide(
         initial_session_path, conversation_folder.current_folder(),
         move_from=os.environ.get("ASTRA_CONVERSATION_MOVE_FROM", ""),
@@ -2147,6 +2153,7 @@ async def _main(startup_started: float):
         time_budget_exhausted = False
         was_cancelled = False
         turn_completed = False
+        write_conflicted = False
         pending_tool_calls: dict[str, str] = {}
 
         _sr_chunks: list[str] = []
@@ -2377,9 +2384,11 @@ async def _main(startup_started: float):
             if tick is None:
                 _send({"type": "done"})
         except Exception as e:
-            failed_message = _stream_error_message(e)
+            write_conflicted = isinstance(e, SessionWriteConflict)
+            failed_message = str(e) if write_conflicted else _stream_error_message(e)
             lifecycle.fail(failed_message)
-            _log_stream_provider_error(e)
+            if not write_conflicted:
+                _log_stream_provider_error(e)
             if tick is None:
                 voice.stop()
             _finish_pending_tool_calls(
@@ -2388,10 +2397,10 @@ async def _main(startup_started: float):
                 f"[ToolInterrupted] Backend stream failed: {failed_message}",
                 "backend_stream_failed",
             )
-            if tick is None:
+            if tick is None or write_conflicted:
                 _send({
                     "type": "error",
-                    "code": "provider_request_failed",
+                    "code": SessionWriteConflict.code if write_conflicted else "provider_request_failed",
                     "message": failed_message,
                 })
             _reply_done = True
@@ -2430,7 +2439,12 @@ async def _main(startup_started: float):
                     _peer_event("out", item["to"], item["task_id"], item["state"], answer or "No result.")
                 if finished:
                     await _peer_snapshot()
-            await agent.context.save_async()
+            if not write_conflicted:
+                try:
+                    await agent.context.save_async()
+                except SessionWriteConflict as exc:
+                    failed_message = str(exc)
+                    _send({"type": "error", "code": exc.code, "message": failed_message})
             if os.getenv("ASTRA_UI_SURFACE") == "gui":
                 _send({"type": "response_versions", **ConversationBranches(agent.context.session_path).state(branch_id=agent.context.branch_id)})
             if bar_mode.active:
@@ -2857,9 +2871,23 @@ async def _main(startup_started: float):
                                                                **minimal_mode.work_settings(),
                                                                **local_mode.work_settings()})
     channel_router_holder["router"] = channel_router
+    def _idle_write_conflict(exc: SessionWriteConflict, attribution: dict) -> None:
+        if attribution.get("source") == "channel":
+            logger.error("channel idle summary not saved: %s", exc)
+        else:
+            _send({"type": "error", "code": exc.code, "message": str(exc)})
+
     # Between turns: the desktop's conversation and each chat's, with how the ledger attributes them.
     idle_compactor = IdleCompactor(lambda: [(agent.context, {}), *(
-        (context, {"source": "channel", "session": name}) for name, context in channel_router.parked_contexts())])
+        (context, {"source": "channel", "session": name}) for name, context in channel_router.parked_contexts())],
+        on_write_conflict=_idle_write_conflict)
+
+    async def release_channel_contexts() -> None:
+        async with agent_turn_lock:
+            # Cancel and drain a cached context's pending save before dropping its lease.
+            await idle_compactor.close()
+            channel_router.release_contexts()
+
     # The desktop's channel host takes WeChat over from other backends. Popped so nothing this
     # backend starts inherits the claim.
     channel_host = os.environ.pop("ASTRA_CHANNEL_HOST", "") == "1"
@@ -2867,7 +2895,8 @@ async def _main(startup_started: float):
         # WeChat and QQ turns run here, and they send files back.
         agent.tools.add_core_tools({"channel_send_file"})
     channel_manager = ChannelManager(load_channels_config(), channel_router.handle, channel_host=channel_host,
-                                     settings=functools.partial(load_channels_config, strict=True))
+                                     settings=functools.partial(load_channels_config, strict=True),
+                                     on_weixin_release=release_channel_contexts)
     channel_manager_holder["manager"] = channel_manager
     weixin_commands = WeixinCommands(lambda: channel_manager_holder.get("manager"), _send,
                                      models=channel_models)
@@ -3565,6 +3594,14 @@ async def _main(startup_started: float):
             output, error = "", f"Invalid memory command: {exc}"
         _send(consolidation.status_event(message=output, error=error))
 
+    def _mode_session_target(name, resolver):
+        try:
+            return writable_session_path(name, resolver)
+        except ChannelSessionReadOnly as exc:
+            _send({"type": "error", "code": exc.code, "message": str(exc)})
+            _send({"type": "done"})
+            return None
+
     async def _bar_command(c: str) -> None:
         """/bar: open, leave or switch the night bar, sip, or set its output mode."""
         if minimal_mode.active:
@@ -3586,7 +3623,10 @@ async def _main(startup_started: float):
         if action in {"enter", "open"}:
             available = list_bar_sessions()
             name = available[0] if available else create_bar_session_name()
-            if bar_mode.enter(bar_session_path(name)):
+            target = _mode_session_target(name, bar_session_path)
+            if target is None:
+                return
+            if bar_mode.enter(target):
                 refresh_history = True
                 output, error = (
                     f"Night bar opened: {name}. Work context is parked; memory, work tools, tasks, and learning are off.\n"
@@ -3644,7 +3684,9 @@ async def _main(startup_started: float):
         else:
             name = argument
             try:
-                target = bar_session_path(name)
+                target = _mode_session_target(name, bar_session_path)
+                if target is None:
+                    return
                 existed = bar_session_exists(name)
                 if bar_mode.active:
                     bar_mode.switch(target)
@@ -3697,7 +3739,10 @@ async def _main(startup_started: float):
             available = list_minimal_sessions()
             name = available[0] if available else create_minimal_session_name()
             try:
-                entered = minimal_mode.enter(minimal_session_path(name))
+                target = _mode_session_target(name, minimal_session_path)
+                if target is None:
+                    return
+                entered = minimal_mode.enter(target)
             except Exception as exc:
                 entered = False
                 output, error = "", f"Minimal mode could not open: {exc}"
@@ -3745,7 +3790,9 @@ async def _main(startup_started: float):
             error = ""
         else:
             try:
-                target = minimal_session_path(argument)
+                target = _mode_session_target(argument, minimal_session_path)
+                if target is None:
+                    return
                 existed = minimal_session_exists(argument)
                 if minimal_mode.active:
                     minimal_mode.switch(target)
@@ -3799,7 +3846,10 @@ async def _main(startup_started: float):
             available = local_mode.list_sessions()
             name = available[0] if available else local_mode.new_session_name()
             try:
-                entered = local_mode.enter(local_mode.session_path(name))
+                target = _mode_session_target(name, local_mode.session_path)
+                if target is None:
+                    return
+                entered = local_mode.enter(target)
             except Exception as exc:
                 entered = False
                 output, error = "", f"{local_mode.label} mode could not open: {exc}"
@@ -3877,7 +3927,9 @@ async def _main(startup_started: float):
             error = ""
         else:
             try:
-                target = local_mode.session_path(argument)
+                target = _mode_session_target(argument, local_mode.session_path)
+                if target is None:
+                    return
                 existed = local_mode.session_exists(argument)
                 if local_mode.active:
                     local_mode.switch(target)
@@ -4353,8 +4405,8 @@ async def _main(startup_started: float):
                            "output": f"Exported session '{name}' to {out}", "error": "", "code": ""})
                 elif len(parts) >= 4 and parts[1] == "rename":
                     old_name, new_name = parts[2], parts[3]
-                    old_path = session_path(old_name)
-                    new_path = session_path(new_name)
+                    old_path = writable_session_path(old_name)
+                    new_path = writable_session_path(new_name)
                     rename_lease = claim_session(new_path)
                     try:
                         rename_session(old_name, new_name)
@@ -4378,12 +4430,14 @@ async def _main(startup_started: float):
                     _send_working_memory()
                     _send({"type": "tool_result", "name": "session",
                            "output": f"Deleted session '{name}'", "error": "", "code": ""})
-                elif note := _chat_reply_note("/session"):
-                    # Switching ends the agent's conversation and starts another in it: now that would be the chat's.
-                    _send({"type": "tool_result", "name": "session", "output": "", "error": note, "code": "busy"})
                 else:
                     name = parts[1]
-                    target = session_path(name)
+                    target = writable_session_path(name)
+                    if note := _chat_reply_note("/session"):
+                        # The channel is using the runtime while the window's session stays parked.
+                        _send({"type": "tool_result", "name": "session", "output": "", "error": note, "code": "busy"})
+                        _send({"type": "done"})
+                        return
                     here = "--here" in parts[2:]
                     decision = conversation_folder.decide(target, conversation_folder.current_folder(), here=here)
                     if decision.status == "refuse":
@@ -4408,6 +4462,8 @@ async def _main(startup_started: float):
                         if notice:
                             output += f"\n{notice}"
                         _send({"type": "tool_result", "name": "session", "output": output, "error": "", "code": ""})
+            except (ChannelSessionReadOnly, SessionWriteConflict) as exc:
+                _send({"type": "error", "message": str(exc), "code": exc.code})
             except (SessionNameError, OSError, AppshotMediaError) as e:
                 _send({"type": "tool_result", "name": "session",
                        "output": "", "error": str(e), "code": ""})
@@ -4826,9 +4882,18 @@ async def _main(startup_started: float):
                     _send({"type": "tool_result", "name": "changes", "output": output, "error": error, "code": ""})
                     _send({"type": "done"})
                 elif c == "/undo" or c.startswith("/undo ") or c == "/retry":
-                    await _undo_or_retry_command(c)
+                    try:
+                        await _undo_or_retry_command(c)
+                    except SessionWriteConflict as exc:
+                        _send({"type": "error", "code": exc.code, "message": str(exc)})
+                        _send({"type": "done"})
                 elif c == "/reset" and minimal_mode.active:
-                    minimal_mode.reset()
+                    try:
+                        minimal_mode.reset()
+                    except SessionWriteConflict as exc:
+                        _send({"type": "error", "code": exc.code, "message": str(exc)})
+                        _send({"type": "done"})
+                        continue
                     await _send_history()
                     await _send_model_info(refresh=True)
                     _send_mode_info()
@@ -4892,7 +4957,12 @@ async def _main(startup_started: float):
                     current_memory_session = agent.context.session_scope
                     memory_store.clear_working(current_memory_session)
                     agent.end_session("reset")
-                    await agent.context.save_async()
+                    try:
+                        await agent.context.save_async()
+                    except SessionWriteConflict as exc:
+                        _send({"type": "error", "code": exc.code, "message": str(exc)})
+                        _send({"type": "done"})
+                        continue
                     agent.reset_conversation()
                     agent.context.set_session(str(startup_session_path()))
                     agent.begin_session()
@@ -4904,7 +4974,12 @@ async def _main(startup_started: float):
                     _send_startup_status()
                 elif c == "/compress":
                     before = len(agent.context.messages)
-                    await agent.context.compress_if_needed(force=True)
+                    try:
+                        await agent.context.compress_if_needed(force=True)
+                    except SessionWriteConflict as exc:
+                        _send({"type": "error", "code": exc.code, "message": str(exc)})
+                        _send({"type": "done"})
+                        continue
                     after = len(agent.context.messages)
                     maintenance = _run_memory_consolidation(memory_store)
                     await _send_history()
@@ -5246,7 +5321,11 @@ async def _main(startup_started: float):
                     _send({"type": "done"})
                     await _send_model_info()
                 elif c == "/reload" or c.startswith("/reload "):
-                    await _reload_command(c)
+                    try:
+                        await _reload_command(c)
+                    except SessionWriteConflict as exc:
+                        _send({"type": "error", "code": exc.code, "message": str(exc)})
+                        _send({"type": "done"})
                 elif c.startswith("/session"):
                     await _session_command(c)
 
@@ -5309,7 +5388,10 @@ async def _main(startup_started: float):
             logger.warning("Computer Use shutdown failed error_type=%s", type(exc).__name__)
         finally:
             try:
-                await agent.context.save_async()
+                if not agent.context.session_write_conflicted:
+                    await agent.context.save_async()
+            except SessionWriteConflict as exc:
+                _send({"type": "error", "code": exc.code, "message": str(exc)})
             finally:
                 agent.end_session("terminal_output_failure" if terminal_output_failed else "shutdown")
             if not bar_mode.active:

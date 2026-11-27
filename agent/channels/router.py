@@ -26,6 +26,8 @@ from agent.runtime.context_compressor import ContextCompressor
 from agent.runtime.json_preferences import update_preferences
 from agent.runtime.jobs.store import note_interaction
 from agent.runtime.paths import state_dir, state_path
+from agent.runtime.session_store import SessionWriteConflict
+from agent.ui.session_ownership import SessionLeaseUnavailable, claim_session
 
 from .base import ChannelMessage, ReplySink
 
@@ -57,6 +59,7 @@ def _channel_style(channel: str) -> str:
 # A message that is nothing but one of these starts a new conversation with that chat.
 NEW_CONVERSATION_COMMANDS = frozenset({"/new", "/reset"})
 NEW_CONVERSATION_REPLY = "已开始新的对话，之前的聊天记录都保存着。"
+SESSION_LEASE_BUSY_REPLY = "这个对话正在别的 Astra 窗口里打开，请关掉后再发一次"
 
 
 def channel_conversations_path() -> Path:
@@ -139,6 +142,10 @@ class AgentChannelRouter:
         """Each chat's conversation this process holds between its turns, by session name."""
         return list(self._contexts.items())
 
+    def release_contexts(self) -> None:
+        """Forget conversations and their leases after the channel has drained."""
+        self._contexts.clear()
+
     @staticmethod
     def _current_sessions() -> dict:
         try:
@@ -206,9 +213,13 @@ class AgentChannelRouter:
         message = ChannelMessage(channel=channel, conversation_id=conversation_id, sender_id=conversation_id, text="")
         async with self.turn_lock:
             session_name = self._session_name(message)
-            context = self._context(session_name, channel)
-            context.add_assistant(text)
-            await context.save_async()
+            try:
+                context = self._context(session_name, channel)
+                context.add_assistant(text)
+                await context.save_async()
+            except (SessionLeaseUnavailable, SessionWriteConflict) as exc:
+                logger.error("channel outbound history not saved: %s", exc)
+                return
             # This private delivery has no owner authorization for a QQ recipient.
             if channel != "qq":
                 await self._archive_message(session_name, context, "assistant", text)
@@ -244,6 +255,7 @@ class AgentChannelRouter:
         context.set_channel_style(_channel_style(channel))
         context.set_tools_token_cost(getattr(template, "_tools_token_cost", 0))
         context.compressor = ContextCompressor(self.agent.llm)
+        context.enforce_session_ownership = True
         context.set_session(str(self.session_root / f"{session_name}.json"))
         context.load()
         conversation_folder.rebind_system_context(context, "channel")
@@ -274,6 +286,7 @@ class AgentChannelRouter:
                 "operations require the owner's separate authorization."),
                 max_prompt_tokens=self._template.max_prompt_tokens, show_reasoning=False)
             context.compressor = ContextCompressor(self.agent.llm)
+            context.enforce_session_ownership = True
             context.set_session(str(self.session_root / f"{session_name}.json"))
             context.load()
             conversation_folder.rebind_system_context(context, "channel")
@@ -312,21 +325,31 @@ class AgentChannelRouter:
     ) -> str:
         if not self.admission():
             return "Astra is preparing a restart. Please retry after it reconnects."
-        if (not message.images and not message.attachments
-                and message.text.strip().lower() in NEW_CONVERSATION_COMMANDS):
-            async with self.turn_lock:
-                return await self._start_new_conversation(message)
         session_name = self._session_name(message)
-        note_interaction(state_dir())
         async with self.turn_lock:
             if not self.admission():
                 return "Astra is preparing a restart. Please retry after it reconnects."
+            restricted = message.channel == "qq" and not message.local_tools
+            try:
+                if (not message.images and not message.attachments
+                        and message.text.strip().lower() in NEW_CONVERSATION_COMMANDS):
+                    lease = claim_session(self.session_root / f"{session_name}.json")
+                    try:
+                        return await self._start_new_conversation(message)
+                    finally:
+                        del lease
+                context = self._chat_context(session_name) if restricted else self._context(session_name, message.channel)
+            except SessionLeaseUnavailable as exc:
+                logger.error("channel turn could not take the session lease: %s", exc)
+                return SESSION_LEASE_BUSY_REPLY
+            except SessionWriteConflict as exc:
+                logger.error("channel history not saved: %s", exc)
+                return ""
+            note_interaction(state_dir())
             previous = self.agent.context
             previous_llm = self.agent.llm
             self._lent = self.WindowView(previous, previous_llm)
             self._borrower = message.channel
-            restricted = message.channel == "qq" and not message.local_tools
-            context = self._chat_context(session_name) if restricted else self._context(session_name, message.channel)
             self.agent.context = context
             llm = self.model_for(message.channel)
             if llm is not None:
@@ -425,6 +448,9 @@ class AgentChannelRouter:
                 # A turn that answered with a voice note or a file alone has said what it had to.
                 response = "".join(chunks).strip() or ("" if media else "(no response)")
                 return "" if reply_sink is not None and chunks else response
+            except SessionWriteConflict as exc:
+                logger.error("channel history not saved: %s", exc)
+                return ""
             except asyncio.CancelledError:
                 outcome = "cancelled"
                 raise

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 from .approvals import ChatApprover
@@ -36,6 +36,7 @@ class ChannelManager:
         adapters: list[ChannelAdapter] | None = None,
         channel_host: bool = False,
         settings: Callable[[], ChannelsConfig] | None = None,
+        on_weixin_release: Callable[[], Awaitable[None]] | None = None,
     ):
         self.config = config
         self.handler = handler
@@ -43,6 +44,7 @@ class ChannelManager:
         self._settings = settings
         # The desktop's channel host: WeChat goes to it before any other backend.
         self.channel_host = channel_host
+        self._on_weixin_release = on_weixin_release
         self.adapters = adapters if adapters is not None else self._build_adapters()
         self._started: list[ChannelAdapter] = []
 
@@ -66,7 +68,8 @@ class ChannelManager:
             return source().weixin
 
         return WeixinAdapter(config, self.handler, priority=self.channel_host,
-                             settings=saved if source is not None else None)
+                             settings=saved if source is not None else None,
+                             on_release=self._on_weixin_release)
 
     def adapter(self, name: str) -> ChannelAdapter | None:
         return next((item for item in self.adapters if item.name == name), None)

@@ -8,7 +8,7 @@ import { responseControlsBusy, responseOperationActive, type ResponseSource, typ
 import { EarlierResponseVersions, type ResponseControls } from "./response-versions.js";
 import "./response-versions.css";
 import { modelDisplayName } from "@astra/ui-core/model-label";
-import type { CommandDescription, CreateSessionOptions, Preferences, SessionEntry } from "../bridge.js";
+import { channelSessionLabel, type CommandDescription, type CreateSessionOptions, type Preferences, type SessionEntry } from "../bridge.js";
 import { Approval, CommandPalette, Modal, ModelPicker, ModelSettings, Question } from "./controls.js";
 import { Details, type Panel } from "./details.js";
 import { docPathFromTool, latestDoc } from "./doc-preview.js";
@@ -59,6 +59,7 @@ function App() {
   const [active, setActive] = useState("");
   const [history, setHistory] = useState<SessionEntry[]>([]);
   const [preview, setPreview] = useState<any>();
+  const previewChannel = channelSessionLabel(preview?.session_id);
   const [missing, setMissing] = useState<{ session: string; mode: string; folder: string }>();
   const [workspace, setWorkspace] = useState("");
   const [nativeCapture, setNativeCapture] = useState({ connection: "disconnected", enabled: false });
@@ -272,6 +273,10 @@ function App() {
     }).catch(e => { if (request === historyRequest.current) { setHistoryLoading(false); fail(e); } });
   };
   const create = async (options: CreateSessionOptions = {}) => {
+    if (options.session && channelSessionLabel(options.session)) {
+      showHistory(options.session, options.mode || "work", true);
+      return;
+    }
     const request = ++historyRequest.current;
     setOpening(true);
     try {
@@ -508,6 +513,10 @@ function App() {
   };
   const attach = (paths: string[]) => setPrefs(old => ({ ...old, attachments: { ...old.attachments, [key]: [...new Set([...(old.attachments[key] || []), ...paths])] } }));
   const browse = (entry: SessionEntry) => {
+    if (channelSessionLabel(entry.name)) {
+      showHistory(entry.name, entry.mode, true);
+      return;
+    }
     const matches = Object.values(states).filter(s => s.session === entry.name && s.mode === entry.mode);
     const open = matches.find(s => s.status !== "disconnected") || matches.at(-1);
     if (!open) { showHistory(entry.name, entry.mode, true); return; }
@@ -725,6 +734,7 @@ function App() {
           {!preview && voiceLine && <div className="connection-status" role="status"><span>{voiceLine.text}</span>{voiceLine.action === "stop" ? <button onClick={() => { void send({ type: "command", cmd: "/voice stop" }); }}>停止朗读</button> : <button onClick={() => { void openVoice(); }}>语音设置</button>}</div>}
           {!preview && appshotUnavailable && <div className="connection-status" role="status"><span>窗口捕获暂不可用，不影响对话。</span><button onClick={() => { void window.astra.appshot(active, "command", "/appshot status").catch(fail); }}>检查连接</button></div>}
           {preview ? <div className="history-banner">
+            {previewChannel ? <span>这是{previewChannel}对话，回复请在{previewChannel === "渠道" ? "对应渠道" : previewChannel}里发。</span> : <>
             <span>{missingPreview ? `原文件夹 ${missingPreview.folder} 不在了。` : <>{preview.locatedFromLog ? "只读定位窗口，显示该记录附近的消息。" : "只读浏览历史，不会启动模型。"}{preview.response_versions?.groups?.some((group: ResponseGroup) => group.versions.filter(v => v.status === "completed").length > 1) && " 有已保存的回复版本，继续会话后可切换。"}</>}</span>
             {preview.locatedFromRuntime && states[preview.locatedFromRuntime] && <button onClick={() => select(preview.locatedFromRuntime)}>返回已打开的会话</button>}
             {missingPreview ? <button className="primary" onClick={() => {
@@ -733,6 +743,7 @@ function App() {
             }}>在当前项目继续 <ArrowUp size={14}/></button> : <button className="primary" onClick={() => {
               void create({ session: preview.session_id, mode: preview.mode, workspace: openingFolder(history, prefs.workspaces, workspace, preview.session_id, preview.mode) }).catch(fail);
             }}>继续此会话 <ArrowUp size={14}/></button>}
+            </>}
           </div> : <div className="composer" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); attach(window.astra.droppedPaths([...e.dataTransfer.files])); }}>
             {!!state?.info.gui_appshot?.attachments?.length && <div className="attachment-list">{state.info.gui_appshot.attachments.map((a: UIEvent) => <span key={a.id}>{a.label}<button className="icon" aria-label="移除窗口捕获" onClick={() => { void window.astra.appshot(active, "remove", a.id).catch(fail); }}><X size={12}/></button></span>)}</div>}
             {state?.info.gui_appshot?.pending && <div className="attachment-list"><span>窗口捕获：{state.info.gui_appshot.pending.status === "unknown" ? "接收状态未知" : "等待接收确认"}</span><button onClick={() => command("/appshot pending status")}>查询状态</button><button onClick={() => command("/appshot pending discard")}>丢弃附件</button></div>}

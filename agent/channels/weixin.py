@@ -885,11 +885,13 @@ class WeixinAdapter(ChannelAdapter):
                  client: IlinkClient | None = None, keep_awake: KeepAwake | None = None,
                  owner_retry: float = 30.0, failure_delays: tuple[float, float] = (2.0, 30.0),
                  pause: Callable[[str], float] = typing_pause, priority: bool = False,
-                 settings: Callable[[], WeixinConfig] | None = None) -> None:
+                 settings: Callable[[], WeixinConfig] | None = None,
+                 on_release: Callable[[], Awaitable[None]] | None = None) -> None:
         super().__init__(handler)
         self.config = config
         # The saved settings (channels.json), followed while the channel runs; None keeps ``config`` as given.
         self._settings = settings
+        self._on_release = on_release
         self.store = store or WeixinStore()
         self._client = client
         self._keep_awake = keep_awake if keep_awake is not None else KeepAwake("Astra WeChat channel online")
@@ -1090,8 +1092,12 @@ class WeixinAdapter(ChannelAdapter):
                 self._state = "online"
                 ended = await self._poll(account, yield_to_host=not hosting)
             finally:
-                await self._settle_writes()
-                self._release()
+                try:
+                    await self._settle_writes()
+                    if self._on_release is not None:
+                        await self._on_release()
+                finally:
+                    self._release()
             if ended == "expired":
                 self._state = "expired"
                 self._error = "微信登录已失效，请重新扫码登录。"

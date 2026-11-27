@@ -6,7 +6,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
-import { PERSONAL_SESSION, type CreateSessionOptions, type DesktopEvent, type Preferences } from "../bridge.js";
+import { PERSONAL_SESSION, channelSessionLabel, type CreateSessionOptions, type DesktopEvent, type Preferences } from "../bridge.js";
 import type { SessionState } from "@astra/ui-core/session-state";
 import { Runtime } from "./runtime.js";
 import { ChannelHost, type HostedBackend } from "./channel-host.js";
@@ -188,6 +188,7 @@ register("bootstrap", () => {
 function openSession(options: CreateSessionOptions = {}, select = true): SessionState | { missingWorkspace: string } {
   if (!options || typeof options !== "object") throw new Error("Invalid session options");
   if (wiping) throw new Error("正在清除数据，请稍候。");
+  if (channelSessionLabel(options.session)) throw new Error("这是微信/QQ 对话，只能在对应渠道里回复；可以在桌面只读查看历史");
   const mode = options.mode || "work";
   if (!["work", "local", "minimal", "bar"].includes(mode)) throw new Error("Unknown mode");
   const moveFrom = options.moveFrom;

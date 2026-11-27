@@ -66,6 +66,7 @@ from .project_instructions import ProjectInstructions, tool_paths
 from .prompt_budget import completion_safe_limit, prompt_cache_seconds
 from .prompts import DEFAULT_SYSTEM_PROMPT, persona_generation_overrides
 from .query_profiler import PROVIDER_PHASES_KEY, QueryProfiler
+from .session_journal import SessionWriteConflict
 from .tool_failure import ToolFailure
 from .tools.disclosure import CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools
 from .tools.registry import ApprovalTier, ToolRegistry, approval_conversation_scope
@@ -4270,7 +4271,7 @@ class ReActAgent(AgentBase):
             self._clear_request_local_tool_context()
             self._clear_request_local_image_overlays()
             try:
-                if carried_images:
+                if carried_images and not isinstance(sys.exc_info()[1], SessionWriteConflict):
                     # History holds only placeholders, so nothing is rewritten:
                     # a turn that ends on an error still keeps them durable.
                     await self.context.save_async()

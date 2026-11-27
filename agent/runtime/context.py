@@ -388,6 +388,10 @@ class AgentContext:
         return self._session_store.branch_id if self._session_store is not None else "main"
 
     @property
+    def session_write_conflicted(self) -> bool:
+        return self._session_store is not None and self._session_store.write_conflicted
+
+    @property
     def session_scope(self) -> str:
         return self._session_store.session_scope if self._session_store is not None else "default"
 

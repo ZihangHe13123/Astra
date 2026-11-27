@@ -17,7 +17,7 @@ from agent.cli import sessions
 from agent.runtime import llm as llm_module
 from agent.runtime.conversation_branches import ConversationBranches
 from agent.runtime.message_source import message_source_ref
-from agent.runtime.session_store import SessionStore
+from agent.runtime.session_store import SessionStore, SessionWriteConflict
 from agent.runtime.tools import web as web_module
 from agent.runtime.tools.files import FilesystemPolicy, FilesystemRoot
 from agent.ui import queries
@@ -162,11 +162,13 @@ def test_p0_2_session_store_save_uses_o1_cache_and_detects_external_changes(tmp_
             + b"\n"
         )
 
-    # Saving a shorter history with append_from=2 must detect the external edit and emit a replace.
+    # The signature changed outside SessionStore, so the shorter history must be preserved separately.
     rewritten = {"messages": [{"role": "user", "content": "one"}, {"role": "assistant", "content": "two"}]}
-    store.save(rewritten, append_from=2)
+    with pytest.raises(SessionWriteConflict) as conflict:
+        store.save(rewritten, append_from=2)
+    assert json.loads(conflict.value.path.read_text())["messages"] == rewritten["messages"]
     assert [m["content"] for m in SessionStore(tmp_path / "chat.json").load(readonly=True)["messages"]] == [
-        "one", "two",
+        "one", "two", "three", "external",
     ]
 
 
@@ -389,6 +391,12 @@ def test_p0_2_interleaved_crash_after_load_scan_is_not_masked_as_recovered(tmp_p
 
     data = store_a.load()
     data["messages"].append({"role": "assistant", "content": "after-b-crash"})
+    with pytest.raises(SessionWriteConflict):
+        store_a.save(data, append_from=1)
+
+    # Reopening explicitly sees the new run and records its interruption before writing.
+    data = store_a.load()
+    data["messages"].append({"role": "assistant", "content": "after-b-crash"})
     store_a.save(data, append_from=1)
 
     events = SessionStore(path).lifecycle_events()
@@ -590,12 +598,18 @@ def test_p0_3_fast_session_listing_matches_modes_excludes_orphan_headers_and_tra
     names_by_mode = [(item["mode"], item["name"]) for item in listed]
     assert ("work", "orphan_only") not in names_by_mode
     assert ("work", "not_a_session") not in names_by_mode
-    assert listed[0] == {"name": "branched", "mode": "work", "modified": pytest.approx(9000.0)}
+    assert listed[0] == {
+        "name": "branched",
+        "mode": "work",
+        "modified": pytest.approx(9000.0),
+        "workspace": None,
+        "workspace_source": "",
+    }
     assert [item["name"] for item in listed] == [
         "branched", "recent_work", "snap_only", "bar_b", "bar_a", "legacy_work",
     ]
-    # Only the single branched session should have needed SessionStore construction.
-    assert constructed == ["branched"]
+    # Folder projection uses one store per listed row. Only the branched session needs another to resolve its head during the scan.
+    assert sorted(constructed) == sorted(["branched", *(item["name"] for item in listed)])
 
     # CLI list_bar_sessions includes artifact mtime, so bar_a (artifact at 5000) sorts before bar_b (1200).
     assert sessions.list_bar_sessions() == ["bar_a", "bar_b"]

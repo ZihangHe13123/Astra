@@ -1,0 +1,245 @@
+"""Session ownership and history preservation through real backend processes."""
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from agent.channels.base import ChannelMessage
+from agent.channels.router import channel_session_name
+from agent.channels.weixin import WeixinAccount, WeixinStore
+from agent.runtime.session_store import SessionStore
+from agent.ui.session_ownership import claim_session
+from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
+from test_session_lifecycle_protocol import send
+from test_weixin_backend_protocol import ModelHandler
+from weixin_fixture import BOT_ID, BOT_TOKEN, OWNER, FakeIlink
+
+CHANNEL = channel_session_name(ChannelMessage("weixin", OWNER, OWNER, ""))
+ANSWER = "收到，现在是测试时间。"
+READ_ONLY = "channel_session_read_only"
+LEASE_BUSY = "这个对话正在别的 Astra 窗口里打开，请关掉后再发一次"
+
+
+@pytest.fixture
+def channels(tmp_path):
+    model = ThreadingHTTPServer(("127.0.0.1", 0), ModelHandler)
+    threading.Thread(target=model.serve_forever, daemon=True).start()
+    ilink = FakeIlink()
+    home = tmp_path / "home"
+    channels_config = tmp_path / "channels.json"
+    channels_config.write_text(json.dumps({"weixin": {"enabled": True, "keep_awake": False}}))
+    WeixinStore(home / "channels" / "weixin").save_account(WeixinAccount(BOT_ID, BOT_TOKEN, ilink.base, OWNER))
+    sessions = tmp_path / "shared-sessions"
+    sessions.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    path = sessions / f"{CHANNEL}.json"
+    processes = []
+
+    def start(label, *, name="desktop", weixin=True, priority=False, bootstrap=None):
+        root = tmp_path / label
+        root.mkdir()
+        env = {
+            "ASTRA_HOME": str(home if weixin else root / "state"),
+            "AGENT_SESSION_DIR": str(sessions),
+            "ASTRA_CHANNEL_CONFIG": str(channels_config if weixin else root / "disabled-channels.json"),
+            "ASTRA_WEIXIN_BASE_URL": ilink.base, "ASTRA_WEIXIN_CDN_URL": ilink.cdn,
+            "ASTRA_CONTEXT_INDEX_EMBEDDING": "off",
+        }
+        if priority:
+            env["ASTRA_CHANNEL_HOST"] = "1"
+        proc, events, seen, wait = _start_question_protocol_backend(
+            root, model.server_port, name, workdir=workspace, env_overrides=env, bootstrap_code=bootstrap,
+        )
+        processes.append(proc)
+        return proc, events, seen, wait
+
+    def say(text, response=ANSWER):
+        count = len(ilink.replies_to(OWNER))
+        ilink.inbound.put(ilink.text_message(text))
+        deadline = time.monotonic() + 15
+        while len(ilink.replies_to(OWNER)) == count and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ilink.replies_to(OWNER)[count:] == [response]
+
+    try:
+        yield start, say, path
+    finally:
+        for proc in reversed(processes):
+            _stop_protocol_backend(proc)
+        model.shutdown()
+        model.server_close()
+        ilink.close()
+
+
+def _saved_users(path):
+    return [m["content"] for m in SessionStore(path).load(readonly=True)["messages"] if m["role"] == "user"]
+
+
+def _wait_for_saved_users(path, expected):
+    deadline = time.monotonic() + 5
+    while _saved_users(path) != expected and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert _saved_users(path) == expected
+
+
+def _session_bytes(path):
+    return {p.name: p.read_bytes() for p in path.parent.glob(f"{path.stem}.*")}
+
+
+def _online(wait):
+    wait(lambda e: e.get("type") == "weixin_status" and e.get("state") == "online", timeout=25)
+
+
+def test_desktop_startup_refuses_the_channel_hosts_conversation(channels):
+    start, say, path = channels
+    _, _, _, wait = start("host", name="personal")
+    _online(wait)
+    say("channel turn before desktop startup")
+    _wait_for_saved_users(path, ["channel turn before desktop startup"])
+    before = _session_bytes(path)
+    proc, events, _, _ = start("window", name=CHANNEL, weixin=False)
+    while True:
+        event = events.get(timeout=15)
+        if event.get("type") in {"error", "session_info"}:
+            break
+    assert (event["type"], event.get("code")) == ("error", READ_ONLY)
+    assert "只读查看历史" in event["message"]
+    assert proc.wait(timeout=10) != 0
+    assert _session_bytes(path) == before
+
+
+def test_session_command_refuses_channels_and_keeps_current_session(channels):
+    start, say, path = channels
+    _, _, _, host_wait = start("host", name="personal")
+    _online(host_wait)
+    say("channel turn before switch")
+    _wait_for_saved_users(path, ["channel turn before switch"])
+    before = _session_bytes(path)
+    proc, _, seen, wait = start("window", weixin=False)
+    wait(lambda e: e.get("type") == "session_info" and e["name"] == "desktop")
+    sequence = len(seen)
+    send(proc, {"type": "command", "cmd": f"/session {CHANNEL}"})
+    wait(lambda e: e.get("type") == "done")
+    events = seen[sequence:]
+    assert any(e.get("type") == "error" and e.get("code") == READ_ONLY for e in events)
+    assert not any(e.get("type") == "session_info" and e["name"] == CHANNEL for e in events)
+    send(proc, {"type": "message", "text": "still in the desktop conversation"})
+    wait(lambda e: e.get("type") == "done")
+    assert _saved_users(path.with_name("desktop.json"))[-1] == "still in the desktop conversation"
+    assert _session_bytes(path) == before
+
+
+def test_weixin_reports_each_turn_blocked_by_another_process_lease(channels):
+    start, say, path = channels
+    SessionStore(path).save({"messages": [{"role": "user", "content": "kept history"}]})
+    lease = claim_session(path)
+    try:
+        before = _session_bytes(path)
+        _, _, _, wait = start("back-office", name="personal")
+        _online(wait)
+        say("first blocked turn", LEASE_BUSY)
+        say("second blocked turn", LEASE_BUSY)
+        assert _session_bytes(path) == before
+        assert _saved_users(path) == ["kept history"]
+    finally:
+        del lease
+
+
+def test_weixin_handover_releases_the_previous_hosts_session_lease(channels):
+    start, say, path = channels
+    terminal, _, _, wait_terminal = start("terminal", name="terminal")
+    _online(wait_terminal)
+    say("turn before handover")
+    _wait_for_saved_users(path, ["turn before handover"])
+    with pytest.raises(OSError, match="another Astra instance"):
+        claim_session(path)
+    _, _, _, wait_host = start("host", name="personal", priority=True)
+    _online(wait_host)
+    wait_terminal(lambda e: e.get("type") == "weixin_status" and e.get("state") == "standby")
+    assert terminal.poll() is None
+    say("turn after handover")
+    _wait_for_saved_users(path, ["turn before handover", "turn after handover"])
+    with pytest.raises(OSError, match="another Astra instance"):
+        claim_session(path)
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["jsonl", "legacy-json"])
+def test_foreign_writer_preserves_both_transcripts(tmp_path, legacy):
+    from agent.runtime import session_store
+
+    path = tmp_path / "conversation.json"
+    initial = [{"role": "user", "content": "existing turn"}]
+    if legacy:
+        path.write_text(json.dumps({"messages": initial}), encoding="utf-8")
+    else:
+        SessionStore(path).save({"messages": initial})
+    pending = SessionStore(path)
+    transcript = pending.load(readonly=True)
+    transcript["messages"].append({"role": "user", "content": "turn in this process"})
+
+    script = """
+import json, sys
+from pathlib import Path
+from agent.runtime.session_store import SessionStore
+path, legacy = Path(sys.argv[1]), sys.argv[2] == "True"
+store = SessionStore(path)
+data = store.load(readonly=True)
+count = len(data["messages"])
+data["messages"].append({"role": "user", "content": "turn in the other process"})
+if legacy:
+    path.write_text(json.dumps(data), encoding="utf-8")
+else:
+    store.save(data, append_from=count)
+"""
+    subprocess.run([sys.executable, "-c", script, str(path), str(legacy)], check=True,
+                   cwd=Path(__file__).resolve().parents[1], env=os.environ.copy())
+    before = _session_bytes(path)
+    with pytest.raises(OSError) as error:
+        pending.save(transcript, append_from=len(initial))
+    assert isinstance(error.value, session_store.SessionWriteConflict)
+    assert {
+        name: data for name, data in _session_bytes(path).items() if ".conflict-" not in name
+    } == before
+    conflict, = tmp_path.glob(f"conversation.conflict-*-{os.getpid()}.json")
+    assert str(conflict) in str(error.value)
+    assert json.loads(conflict.read_text(encoding="utf-8"))["messages"] == transcript["messages"]
+    assert _saved_users(path) == ["existing turn", "turn in the other process"]
+
+
+@pytest.mark.parametrize("mode", ["work", "minimal"])
+def test_same_process_session_reopen_and_minimal_reset_still_save(channels, mode):
+    start, _, path = channels
+    bootstrap = """
+from agent.cli import backend
+from agent.sandbox.router import SandboxRouter
+
+def switch(router, mode):
+    router._sandboxes.setdefault(mode, router.current)
+    router._mode = mode
+    return mode
+
+SandboxRouter.switch = switch
+raise SystemExit(backend.run())
+"""
+    proc, _, seen, wait = start("window", weixin=False, bootstrap=bootstrap)
+    wait(lambda e: e.get("type") == "session_info")
+    if mode == "minimal":
+        send(proc, {"type": "command", "cmd": "/minimal scratch"})
+        wait(lambda e: e.get("type") == "done")
+    send(proc, {"type": "message", "text": "first turn"})
+    wait(lambda e: e.get("type") == "done")
+    send(proc, {"type": "command", "cmd": "/session desktop" if mode == "work" else "/reset"})
+    wait(lambda e: e.get("type") == "done")
+    send(proc, {"type": "message", "text": "next turn"})
+    wait(lambda e: e.get("type") == "done")
+    assert not [e for e in seen if e.get("type") == "error"]
+    saved = path.with_name("desktop.json") if mode == "work" else path.parent / "minimal" / "scratch.json"
+    assert _saved_users(saved) == (["first turn", "next turn"] if mode == "work" else ["next turn"])

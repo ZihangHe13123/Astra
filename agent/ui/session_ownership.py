@@ -23,18 +23,27 @@ class SessionLease:
         try:
             lock.acquire()
         except InstanceAlreadyRunning as exc:
-            raise OSError(f"Session '{path.stem}' is in use by another Astra instance. "
-                               "Close that session there, or view its history read-only.") from exc
+            raise SessionLeaseUnavailable(f"Session '{path.stem}' is in use by another Astra instance. "
+                                          "Close that session there, or view its history read-only.") from exc
         # Context copies share this object. A staged candidate cannot release
         # the live context's lease; the kernel releases it on process death.
         self._finalizer = weakref.finalize(self, lock.release)
 
 
-def claim_session(path: str | Path) -> SessionLease:
+class SessionLeaseUnavailable(OSError):
+    """Another process holds the writable session lease."""
+
+
+def session_path_identity(path: str | Path) -> tuple[Path, str]:
     canonical = Path(path).expanduser().resolve().with_suffix(".json")
     key = unicodedata.normalize("NFC", os.path.normcase(str(canonical)))
     if sys.platform == "darwin":
         key = key.casefold()
+    return canonical, key
+
+
+def claim_session(path: str | Path) -> SessionLease:
+    canonical, key = session_path_identity(path)
     with _guard:
         lease = _leases.get(key)
         if lease is None:
