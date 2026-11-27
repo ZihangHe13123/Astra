@@ -1173,17 +1173,25 @@ async def _main(startup_started: float):
         winner = approval_resolutions.get(request_id)
 
         async def reject() -> None:
-            record = None
+            code = "approval_storage_error"
             try:
                 if winner is not None:
                     await asyncio.shield(winner)
                 if approval_inbox is not None:
-                    record = await durable_io(approval_inbox.audit_late_response, request_id, choice, source,
-                                              received_at, delivery_id)
+                    record = await durable_io(approval_inbox.get, request_id)
+                    if record is not None and record.state in TERMINAL_APPROVAL_STATES:
+                        code = "approval_already_closed"
+                        try:
+                            await durable_io(approval_inbox.audit_late_response, request_id, choice, source,
+                                             received_at, delivery_id)
+                        except Exception:
+                            logger.exception("late approval audit unavailable request_id=%s", request_id)
+                    elif record is not None and record.owner_instance_id and record.owner_instance_id != approval_inbox.owner_id:
+                        code = "approval_pending_elsewhere"
             except Exception:
-                logger.exception("could not record late approval request_id=%s", request_id)
-            code = "approval_already_closed" if record is not None else "approval_storage_error"
-            _send({"type": "approval_response_rejected", "request_id": request_id, "reason": str(ApprovalError(code))})
+                logger.exception("could not read late approval request_id=%s", request_id)
+            _send({"type": "approval_response_rejected", "request_id": request_id,
+                   "code": code, "reason": str(ApprovalError(code))})
 
         task = asyncio.create_task(reject(), name="approval-late-response")
         approval_audits.add(task)
@@ -1258,14 +1266,26 @@ async def _main(startup_started: float):
             except Exception as exc:
                 if not isinstance(exc, ApprovalError):
                     logger.exception("approval commit failed request_id=%s", request_id)
+                    if approval_inbox is not None and not outcome.state:
+                        # Another decision may have committed while this write failed.
+                        # Its state informs late replies; this failed call still cannot dispatch.
+                        try:
+                            actual = await durable_io(approval_inbox.get, request_id)
+                            if actual is not None and actual.state in TERMINAL_APPROVAL_STATES:
+                                outcome.state = actual.state
+                        except Exception:
+                            logger.exception("could not read approval after failed commit request_id=%s", request_id)
                     exc = ApprovalError("approval_storage_error")
                 if not future.done():
                     future.set_exception(exc)
-                _send({"type": "approval_response_rejected", "request_id": request_id, "reason": str(exc)})
+                _send({"type": "approval_response_rejected", "request_id": request_id,
+                       "code": exc.code, "reason": str(exc)})
             finally:
+                outcome.human_reply_pending = False
                 approval_resolutions.pop(request_id, None)
 
         outcome.resolving = True
+        outcome.human_reply_pending = human
         approval_resolutions[request_id] = asyncio.create_task(resolve(), name="approval-resolution")
         return True
 
@@ -1336,7 +1356,7 @@ async def _main(startup_started: float):
                 return await await_chat_approval(
                     manager.approver(channel_name) if manager is not None else None, active_channel_message.get(),
                     request, future, lambda choice: resolve_tool_approval(request_id, choice, source=channel_name),
-                    deadline=approval_deadlines.get(request_id), on_delivered=start_channel_clock if weixin else None,
+                    deadline=approval_deadlines.get(request_id), on_deadline=start_channel_clock if weixin else None,
                     timeout=channel_approvals.APPROVAL_SECONDS, outcome=outcome,
                     expire=lambda: resolve_tool_approval(request_id, "", human=False, expired=True, source="timer"),
                     resolve_delivery=lambda choice, identity: resolve_tool_approval(

@@ -173,6 +173,49 @@ def test_plan_names_what_each_choice_takes(tmp_path):
     assert not {(home / name).resolve() for name in KEPT} & listed
 
 
+@pytest.mark.parametrize("relative", ["approvals.db", "sessions/custom.sqlite"])
+def test_approval_owner_leases_are_listed_for_wipe_only(tmp_path, relative):
+    home, root = tmp_path / "home", install_root(tmp_path)
+    seed(home).close()
+    db = home / relative
+    owners = db.with_name(f".{db.name}.owners")
+    owners.mkdir()
+    (owners / "old.lock").write_text("retired lease")
+    (owners / "owner-marker").write_text("local owner metadata")
+    env = {**environment(home), "ASTRA_APPROVAL_DB": str(db)}
+    code, plan = data(env, "plan")
+    item, = [item for item in plan["items"] if item["key"] == "approval-owners"]
+    assert code == 0 and item["path"] == str(owners) and item["present"] and not item["export"]
+    archive = tmp_path / "export.zip"
+    assert data(env, "export", "--out", str(archive))[0] == 0
+    with zipfile.ZipFile(archive) as zipped:
+        assert not any(owners.name in name or "owner-marker" in name for name in zipped.namelist())
+    assert data(env, "wipe", "--root", str(root), "--confirm", "清除")[0] == 0
+    assert not owners.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating file symlinks requires additional privileges")
+def test_wipe_leaves_lease_directories_alone_for_a_linked_approval_db(tmp_path):
+    home, root = tmp_path / "home", install_root(tmp_path)
+    seed(home).close()
+    remote = tmp_path / "elsewhere"
+    remote.mkdir()
+    (remote / "actual.db").touch()
+    alias = home / "alias.db"
+    alias.symlink_to(remote / "actual.db")
+    markers = []
+    for parent in (home, remote):
+        lease = parent / ".alias.db.owners"
+        lease.mkdir()
+        marker = lease / "owner.lock"
+        marker.write_text("unverified owner")
+        markers.append(marker)
+    code, reply = data({**environment(home), "ASTRA_APPROVAL_DB": str(alias)},
+                       "wipe", "--root", str(root), "--confirm", "清除")
+    assert code == 1 and "approval-owners" in {item["key"] for item in reply["failed"]}
+    assert all(marker.is_file() for marker in markers)
+
+
 def test_wipe_needs_the_word_and_takes_the_data_and_its_copies_but_not_logins(tmp_path):
     home, root = tmp_path / "home", install_root(tmp_path)
     seed(home).close()

@@ -267,6 +267,7 @@ export type PyEvent =
     }
   | {
       type: "approval_response_rejected";
+      code?: string;
       request_id: string;
       reason: string;
     }

@@ -34,11 +34,11 @@ def _timed_request(kind="computer_foreground_takeover"):
                                    private_scope="local-fixture")
 
 
-def _registry(request, handler, audit, grants):
+def _registry(request, handler, audit, grants, *, fn=lambda: "ok"):
     registry = ToolRegistry()
     registry.register(ToolDef(
         name="timing_fixture", description="Fixture", parameters={"type": "object", "properties": {}},
-        fn=lambda: "ok", risk="write", permission_authoritative=True, owns_session_grants=True,
+        fn=fn, risk="write", permission_authoritative=True, owns_session_grants=True,
         permission_check=lambda _args: request,
         permission_grant=lambda _args, original, decision: grants.append((original, decision)),
     ))
@@ -216,10 +216,10 @@ def test_channel_cutoff_closes_voting_not_the_winning_receipt(tmp_path, monkeypa
         writer = ns["approval_resolutions"]["race"]
         clock.return_value = 99.0
         try:
-            # Even a stalled write must not hold the chat slot past the cutoff.
-            await asyncio.wait_for(closed.wait(), 1)
+            # Stop voting at the cutoff; a pending COMMIT cannot announce a timeout.
+            await _until_queue(lambda: answer.closed and asyncio.get_running_loop().time() >= ns["approval_deadlines"]["race"])
             assert not answer("once") and not ns["resolve_tool_approval"]("race", "once")
-            assert len(notices) == 1 and bool(notices[0]) == (source == "timeout")
+            assert not any(notices)
             if cancel:
                 waiter.cancel()
                 with pytest.raises(asyncio.CancelledError):
@@ -239,6 +239,8 @@ def test_channel_cutoff_closes_voting_not_the_winning_receipt(tmp_path, monkeypa
             assert result is receipt.result() and isinstance(result, approval_time.TimedApprovalDecision)
             assert result == choice and result.private_decided_at == 10.0
             assert result.private_frontmost_pid == (37 if choice == "once" else None)
+        await asyncio.wait_for(closed.wait(), 1)
+        assert len(notices) == 1 and bool(notices[0]) == (source == "timeout")
         assert answer.outcome.state == inbox.get("race").state
         assert answer.outcome.unanswered == (source == "timeout" or cancel)
         assert len(attempts) == 1 and attempts[0][0][0] == "race"
@@ -684,13 +686,14 @@ def test_weixin_queue_waits_for_committed_predecessor_at_deadline(tmp_path):
         try:
             await _until_queue(lambda: any("后面还有 1 张待批" in t for t in texts))
             await asyncio.wait_for(writing.wait(), 1)
-            await _until_queue(lambda: any("没等到回复" in t for t in texts))
+            assert not any("没等到回复" in t for t in texts)
             assert inbox.get("A").state == "pending" and not any("候选 B" in t for t in texts)
             assert "B" not in ns["approval_deadlines"]
             commit.set()
             with pytest.raises(ApprovalError) as exc:
                 await a
             assert exc.value.code == "approval_timeout"
+            assert sum("没等到回复" in t for t in texts) == 1
             await _until_queue(lambda: "B" in ns["approval_deadlines"])
             assert inbox.get("A").state == "timed_out"
             assert ns["resolve_tool_approval"]("B", "once") and await b == "once"
@@ -702,8 +705,104 @@ def test_weixin_queue_waits_for_committed_predecessor_at_deadline(tmp_path):
     asyncio.run(scenario())
 
 
-def test_failed_weixin_send_releases_queue_without_expiring_the_desktop_card(tmp_path):
+@pytest.mark.parametrize("failure", ["send_error", "lost_ack", "offline_at_head"])
+@pytest.mark.parametrize("desktop_answers", [False, True], ids=["timeout_at_300", "allow_at_299"])
+def test_failed_weixin_delivery_starts_desktop_deadline(tmp_path, monkeypatch, failure, desktop_answers):
+    import httpx
+
+    async def scenario():
+        sending, finish_send = asyncio.Event(), asyncio.Event()
+        phone, executions, grants = [], [], []
+
+        async def before_ack(text):
+            if "候选 B" in text:
+                sending.set()
+                if failure == "lost_ack":
+                    phone.append(text)  # The peer accepted the card, but its HTTP response never arrived.
+                await finish_send.wait()
+                if failure == "lost_ack":
+                    raise httpx.ReadTimeout("lost sendmessage response")
+                raise httpx.ConnectError("sendmessage connection failed")
+
+        ns, inbox, texts, ask = _weixin_queue_backend(tmp_path, before_ack=before_ack)
+        channel = ns["channel_manager_holder"]["manager"].approver("weixin")
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        offset = 0
+        monkeypatch.setattr(loop, "time", lambda: real_time() + offset)
+
+        def execute():
+            row = ApprovalInbox(inbox.path).get("B")
+            executions.append((row.state, row.decision, row.decision_source))
+            return "ok"
+
+        registry = _registry({"request_id": "B", "approval_title": "候选 B", "choices": ["once", "deny"]},
+                             ns["request_tool_approval"], None, grants, fn=execute)
+        a = ask("A")
+        await _until_queue(lambda: "A" in ns["approval_deadlines"])
+        b = asyncio.create_task(registry.execute("timing_fixture", {}, call_id="call-B"))
+        await _until_queue(lambda: "后面还有 1 张待批" in texts)
+        c = ask("C")
+        try:
+            await _until_queue(lambda: "后面还有 2 张待批" in texts)
+            offset += 240
+            assert "B" not in ns["approval_deadlines"] and not sending.is_set()
+            if failure == "offline_at_head":
+                channel._state = "expired"  # An expired login can still hold the old account and client.
+            failed_at = loop.time()
+            assert ns["resolve_tool_approval"]("A", "once") and await a == "once"
+            if failure != "offline_at_head":
+                await asyncio.wait_for(sending.wait(), 1)
+                offset += 17  # The send is still in flight.
+                assert "B" not in ns["approval_deadlines"]
+                failed_at = loop.time()
+                finish_send.set()
+            else:
+                assert not sending.is_set()
+            await _until_queue(lambda: "B" in ns["approval_deadlines"])
+            cutoff = ns["approval_deadlines"]["B"]
+            assert failed_at + 300 <= cutoff <= loop.time() + 300
+            assert len(phone) == (1 if failure == "lost_ack" else 0)
+
+            await _until_queue(lambda: "C" in ns["approval_deadlines"])
+            if failure == "offline_at_head":
+                # C reached the head while still offline and got its own desktop window.
+                assert not any("候选 C" in text for text in texts)
+                channel._state = "online"
+                d = ask("D")
+                await _until_queue(lambda: any("候选 D" in text for text in texts))
+                assert ns["resolve_tool_approval"]("D", "deny") and await d == "deny"
+            else:
+                assert sum("候选 C" in text for text in texts) == 1
+            assert ns["resolve_tool_approval"]("C", "deny") and await c == "deny"
+            offset = cutoff - 1 - real_time()
+            await asyncio.sleep(0)
+            assert inbox.get("B").state == "pending" and not b.done() and not executions
+            if desktop_answers:
+                assert ns["resolve_tool_approval"]("B", "once", source="gui")
+            else:
+                offset = cutoff - real_time()
+            result = await asyncio.wait_for(b, 1)
+            row = inbox.get("B")
+            if desktop_answers:
+                assert not result["error"] and executions == [("approved", "once", "gui")]
+                assert (row.state, row.decision, row.decision_source) == executions[0]
+            else:
+                assert result["code"] == result["error_type"] == "approval_timeout"
+                assert (row.state, row.decision, row.decision_source) == ("timed_out", "", "timer")
+                assert executions == [] and grants == []
+        finally:
+            finish_send.set()
+            for task in (a, b, c):
+                task.cancel()
+            await asyncio.gather(a, b, c, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_unconfirmed_numbered_reply_leaves_the_desktop_card_pending(tmp_path):
     from agent.channels.weixin import WeixinError
+    from weixin_fixture import OWNER
 
     async def scenario():
         sending, fail = asyncio.Event(), asyncio.Event()
@@ -715,21 +814,22 @@ def test_failed_weixin_send_releases_queue_without_expiring_the_desktop_card(tmp
                 raise WeixinError("fixture: sendmessage was not acknowledged")
 
         ns, inbox, texts, ask = _weixin_queue_backend(tmp_path, before_ack=before_ack)
-        ns["channel_approvals"].APPROVAL_SECONDS = 0.05
         a = ask("A")
         await asyncio.wait_for(sending.wait(), 1)
         b = ask("B")
         try:
             await _until_queue(lambda: inbox.get("B") is not None)
+            channel = ns["channel_manager_holder"]["manager"].approver("weixin")
+            channel._poll_second = 1800000002  # B's lower bound is newer than the held chat message.
             fail.set()
             await _until_queue(lambda: "B" in ns["approval_deadlines"])
+            assert not await channel._answered_approval({"from_user_id": OWNER, "message_id": "before-B",
+                "create_time_ms": 1800000001000, "item_list": [{"type": 1, "text_item": {"text": "好的"}}]})
+            assert inbox.get("B").state == "pending" and "before-B" not in channel._seen
             assert ns["resolve_tool_approval"]("B", "once") and await b == "once"
-            await asyncio.sleep(0.07)
-            assert not a.done() and "A" not in ns["approval_deadlines"] and inbox.get("A").state == "pending"
+            assert not a.done() and "A" in ns["approval_deadlines"] and inbox.get("A").state == "pending"
             assert not any("没等到回复" in t for t in texts)
-            from weixin_fixture import OWNER
             card_number = next(text for text in texts if "候选 A" in text).split("卡号 ")[1]
-            channel = ns["channel_manager_holder"]["manager"].approver("weixin")
             assert await channel._answered_approval({"from_user_id": OWNER, "message_id": "unconfirmed-reply",
                 "item_list": [{"type": 1, "text_item": {"text": f"同意 {card_number}"}}]})
             assert "请在桌面" in texts[-1] and inbox.get("A").state == "pending"
@@ -739,4 +839,82 @@ def test_failed_weixin_send_releases_queue_without_expiring_the_desktop_card(tmp
             for waiter in (a, b):
                 waiter.cancel()
             await asyncio.gather(a, b, return_exceptions=True)
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("source", ["weixin", "gui"])
+@pytest.mark.parametrize("commit_result", ["accepted", "other_timeout", "other_desktop", "storage_error",
+                                           "other_timeout_with_io_error"])
+def test_plain_words_during_human_commit_are_chat_even_if_commit_loses(tmp_path, source, commit_result):
+    import sqlite3
+    from weixin_fixture import OWNER
+
+    async def scenario():
+        writing, release = asyncio.Event(), asyncio.Event()
+
+        async def durable(fn, *args, **kwargs):
+            if fn == inbox.resolve:
+                writing.set()
+                await release.wait()
+                if commit_result == "storage_error":
+                    raise sqlite3.OperationalError("fixture: commit failed")
+                if commit_result in {"other_timeout", "other_timeout_with_io_error"}:
+                    inbox.resolve("A", "", source="timer", timeout=True)
+                    if commit_result == "other_timeout_with_io_error":
+                        raise sqlite3.OperationalError("fixture: competing timeout committed during failed write")
+                elif commit_result == "other_desktop":
+                    inbox.resolve("A", "deny", source="gui")
+            return fn(*args, **kwargs)
+
+        ns, inbox, texts, ask = _weixin_queue_backend(tmp_path, durable)
+        channel = ns["channel_manager_holder"]["manager"].approver("weixin")
+        def word(text, identifier):
+            return {"from_user_id": OWNER, "message_id": identifier, "create_time_ms": 1800000001000,
+                    "item_list": [{"type": 1, "text_item": {"text": text}}]}
+
+        card = ask("A")
+        await _until_queue(lambda: "A" in ns["approval_deadlines"])
+        if source == "gui":
+            assert ns["resolve_tool_approval"]("A", "once", source="gui")
+        else:
+            assert await channel._answered_approval(word("同意", "consent"))
+        try:
+            await asyncio.wait_for(writing.wait(), 1)
+            for text in ("好的", "不"):
+                assert not await channel._answered_approval(word(text, text))
+                assert text not in channel._seen
+            assert not ns["approval_audits"] and not any("这张审批已经结束" in text for text in texts)
+        finally:
+            release.set()
+        if commit_result == "accepted":
+            assert await card == "once" and inbox.get("A").state == "approved"
+        else:
+            with pytest.raises(ApprovalError) as error:
+                await card
+            storage_error = commit_result in {"storage_error", "other_timeout_with_io_error"}
+            assert error.value.code == ("approval_storage_error" if storage_error else "approval_already_closed")
+        timed_out = inbox.get("A").state == "timed_out"
+        assert await channel._answered_approval(word("好的", "after-commit")) == timed_out
+        await asyncio.gather(*ns["approval_audits"])
+
+    asyncio.run(scenario())
+
+
+def test_weixin_timeout_commit_failure_never_announces_expiry(tmp_path):
+    import sqlite3
+
+    async def scenario():
+        async def fail_commit(fn, *args, **kwargs):
+            if fn == inbox.resolve:
+                raise sqlite3.OperationalError("fixture: failed timeout COMMIT")
+            return fn(*args, **kwargs)
+
+        ns, inbox, texts, ask = _weixin_queue_backend(tmp_path, fail_commit)
+        ns["channel_approvals"].APPROVAL_SECONDS = 0.04
+        with pytest.raises(ApprovalError) as error:
+            await asyncio.wait_for(ask("A"), 1)
+        assert error.value.code == "approval_storage_error" and inbox.get("A").state == "pending"
+        assert any("候选 A" in text for text in texts)
+        assert not any("没等到回复" in text for text in texts)
+
     asyncio.run(scenario())

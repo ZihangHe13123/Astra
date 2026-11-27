@@ -33,6 +33,7 @@ class ApprovalError(Exception):
     messages = {
         "approval_timeout": "用户在时限内未回复，并非拒绝，不要自动重试，等用户回来再问",
         "approval_already_closed": "这张审批已经结束，需要重新请求",
+        "approval_pending_elsewhere": "这张审批正在另一个 Astra 里等待处理，请在那边作答。",
         "approval_storage_error": "审批记录未能确认，本次调用未执行",
     }
 
@@ -102,6 +103,10 @@ def approval_db_path() -> Path:
     if configured:
         return Path(configured).expanduser()
     return state_path("approvals.db")
+
+
+def approval_owner_dir(db: Path) -> Path:
+    return db.with_name(f".{db.name}.owners")
 
 
 def _now() -> str:
@@ -270,7 +275,7 @@ class ApprovalInbox:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.owner_id = uuid.uuid4().hex
-        self._owners = self.path.resolve().with_name(f".{self.path.name}.owners")
+        self._owners = self.path.resolve().parent / approval_owner_dir(self.path).name
         self._owner_lock: InstanceLock | None = None
         self._initialize()
 

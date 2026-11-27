@@ -489,6 +489,8 @@ class _ApprovalOpenAIHandler(BaseHTTPRequestHandler):
         self.rfile.read(length)
         call_number = getattr(self.server, "call_number", 0) + 1
         self.server.call_number = call_number
+        if call_number > 1 and (gate := getattr(self.server, "allow_followup", None)) is not None:
+            gate.wait(12)
         base = {
             "id": f"chatcmpl-approval-{call_number}",
             "object": "chat.completion.chunk",

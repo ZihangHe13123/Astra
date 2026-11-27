@@ -20,12 +20,13 @@ LOGIN_LINK = "https://liteapp.weixin.qq.com/q/fixture?qrcode=code-1"
 class FakeIlink:
     """Scripted iLink: login states, a queue of inbound messages, recorded replies."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, drop_first_approval_ack: bool = False) -> None:
         self.login_states = ["wait", "scaned", "confirmed"]
         self.inbound: queue.Queue[dict] = queue.Queue()
         self.update_answers: queue.Queue[dict] = queue.Queue()
         self.send_answers: queue.Queue[dict] = queue.Queue()
         self.sent: list[dict] = []
+        self.send_results: list[tuple[dict, int]] = []
         self.polls: list[dict] = []
         self.headers: list[dict] = []
         self.media: dict[str, bytes] = {}
@@ -40,6 +41,7 @@ class FakeIlink:
         self.clock_ms = int(time.time()) * 1000
         self.omit_date_for: set[str] = set()
         self.hold_approval_ack: threading.Event | None = None
+        self.drop_first_approval_ack = drop_first_approval_ack
         # Answers the CDN gives uploads before taking one: (status, headers, body).
         self.upload_failures: list[tuple[int, dict[str, str], bytes]] = []
         self.upload_attempts = 0
@@ -152,12 +154,20 @@ class FakeIlink:
                     fake.sent.append(payload["msg"])
                     item = payload["msg"]["item_list"][0]
                     fake.timeline.append(("text", item["text_item"]["text"]) if "text_item" in item else ("media", item["type"]))
-                    if fake.hold_approval_ack and item.get("text_item", {}).get("text", "").startswith("需要你批准"):
-                        fake.hold_approval_ack.wait(5)
+                    if item.get("text_item", {}).get("text", "").startswith("需要你批准"):
+                        if fake.drop_first_approval_ack:
+                            fake.drop_first_approval_ack = False
+                            fake.send_results.append((payload["msg"], 0))
+                            self.close_connection = True  # Accept the card, close before an HTTP response.
+                            return
+                        if fake.hold_approval_ack:
+                            fake.hold_approval_ack.wait(5)
                     try:
-                        self._json(fake.send_answers.get_nowait())
+                        response = fake.send_answers.get_nowait()
                     except queue.Empty:
-                        self._json({"ret": 0})
+                        response = {"ret": 0}
+                    fake.send_results.append((payload["msg"], response.get("errcode") or response.get("ret") or 0))
+                    self._json(response)
                 else:
                     self.send_error(404)
 

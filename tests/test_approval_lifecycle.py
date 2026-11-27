@@ -105,7 +105,7 @@ def _send(proc, data):
 
 @contextmanager
 def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=False,
-                    storage_unavailable=False, surface="tui", parallel_reads=False):
+                    storage_unavailable=False, surface="tui", parallel_reads=False, drop_first_approval_ack=False):
     state = root / "state"
     workspace = root / "project"
     workspace.mkdir()
@@ -119,7 +119,7 @@ def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=
     server.target_path = workspace / "fixture.txt"
     server.target_content = "allowed only after commit"
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    ilink = FakeIlink() if channel else None
+    ilink = FakeIlink(drop_first_approval_ack=drop_first_approval_ack) if channel else None
     env = {"ASTRA_HOME": str(state), "TEST_APPROVAL_TRACE": str(trace), "AGENT_TOOL_POLICY": "locked",
            "TEST_APPROVAL_GRANTS": str(grants), "ASTRA_UI_SURFACE": surface}
     if parallel_reads:
@@ -396,6 +396,66 @@ def wait_chat(run, predicate, timeout=8):
         time.sleep(0.01)
 
 
+def test_lost_weixin_http_ack_expires_without_executing_or_resending(tmp_path):
+    with running_backend(tmp_path, channel=True, drop_first_approval_ack=True, channel_timeout=1) as run:
+        wait_chat(run, lambda texts: any(text.startswith("需要你批准") for text in texts))
+        run.ilink.inbound.put(run.ilink.text_message("好的", message_id="chat-with-lost-ack"))
+        result = run.wait(lambda e: e.get("type") == "fixture_registry_result", timeout=3)
+        assert result["code"] == result["error_type"] == "approval_timeout"
+        record = ApprovalInbox(run.db).get(run.rid)
+        assert (record.state, record.decision, record.decision_source) == ("timed_out", "", "timer")
+        assert not invocations(run) and not run.target.exists() and not run.grants.exists()
+        assert sum(t.startswith("需要你批准") for t in run.ilink.replies_to(OWNER)) == 1
+        wait_chat(run, lambda texts: texts.count("saved") == 2)
+        assert not any(e["type"] == "approval_late_response_rejected" for e in approval_audit(run, record.session_id))
+
+
+def test_second_card_refused_by_ilink_after_first_card_approved_on_desktop(tmp_path):
+    with running_backend(tmp_path, channel=True, surface="gui", parallel_reads=True, channel_timeout=2) as run:
+        other = run.wait(lambda e: e.get("type") == "tool_approval_request")
+        cards = {e["call_id"]: e["request_id"] for e in (run.card, other)}
+        wait_chat(run, lambda texts: "后面还有 1 张待批" in texts)
+        first, = [key for key in cards if any(key in t for t in run.ilink.replies_to(OWNER))]
+        second, = [key for key in cards if key != first]
+        run.ilink.send_answers.put({"ret": -2, "errmsg": "unknown error"})
+        _send(run.proc, {"type": "tool_approval_response", "request_id": cards[first], "decision": "once"})
+        assert tool_result(run)["call_id"] == first
+        wait_chat(run, lambda texts: any(second in t for t in texts))
+        assert any(code == -2 and second in msg["item_list"][0]["text_item"]["text"]
+                   for msg, code in run.ilink.send_results)
+        assert ApprovalInbox(run.db).get(cards[second]).state == "pending"
+        run.ilink.inbound.put(run.ilink.text_message("好的", message_id="chat-after-ret-2"))
+        result = tool_result(run)
+        assert (result["call_id"], result["code"]) == (second, "approval_timeout")
+        wait_chat(run, lambda texts: texts.count("saved") == 2)
+        record = ApprovalInbox(run.db).get(cards[second])
+        assert (record.state, record.decision, record.decision_source) == ("timed_out", "", "timer")
+        assert invocations(run) == [[cards[first], "approved", "once"]] and not run.grants.exists()
+        assert not any("这张审批已经结束" in text for text in run.ilink.replies_to(OWNER))
+        run.rid = cards[second]
+        assert not [e for e in approval_audit(run, record.session_id) if e["type"] == "approval_late_response_rejected"]
+
+
+def test_late_response_reports_pending_missing_and_closed_with_unwritable_audit(tmp_path):
+    with running_backend(tmp_path) as run, second_backend(run) as (peer, wait):
+        def submit(rid):
+            _send(peer, {"type": "tool_approval_response", "request_id": rid, "decision": "once"})
+            return wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == rid)
+
+        pending = submit(run.rid)
+        assert pending["code"] == "approval_pending_elsewhere"
+        assert pending["reason"] == "这张审批正在另一个 Astra 里等待处理，请在那边作答。"
+        assert row(run)[:2] == ("pending", "") and not invocations(run)
+        assert submit("does-not-exist")["code"] == "approval_storage_error"
+        answer(run, "deny")
+        assert tool_result(run)["code"] == "approval_denied"
+        with sqlite3.connect(run.db) as db:
+            db.execute("UPDATE approval_requests SET audit_branch=? WHERE request_id=?", ("deleted-branch", run.rid))
+        closed = submit(run.rid)
+        assert (closed["code"], closed["reason"]) == ("approval_already_closed", "这张审批已经结束，需要重新请求")
+        assert row(run)[:2] == ("denied", "deny") and not invocations(run)
+
+
 @pytest.mark.parametrize(("surface", "choice"), [
     ("weixin", "once"), ("weixin", "deny"), ("gui", "once"), ("gui", "deny"),
 ])
@@ -455,10 +515,12 @@ def test_numbered_reply_to_answered_card_still_audits_the_original(tmp_path):
 
 def test_plain_word_after_unanswered_timeout_is_audited_once(tmp_path):
     with running_backend(tmp_path, channel=True, channel_timeout=0.6) as run:
+        run.wait(lambda e: e.get("type") == "fixture_offer_delivered")
+        delayed = run.ilink.text_message("好的", message_id="after-timeout")
+        run.ilink.clock_ms += 3000  # Written before the next chat reply, delivered after it.
         assert tool_result(run)["code"] == "approval_timeout"
         wait_chat(run, lambda texts: "saved" in texts)
         calls = run.server.call_number
-        delayed = run.ilink.text_message("好的", message_id="after-timeout")
         run.ilink.inbound.put(delayed)
         run.ilink.inbound.put(delayed)
         run.wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == run.rid)
@@ -474,13 +536,39 @@ def test_plain_word_after_unanswered_timeout_is_audited_once(tmp_path):
         assert not invocations(run) and not run.grants.exists()
 
 
+def test_timeout_notice_itself_keeps_late_window_until_a_chat_reply(tmp_path):
+    with running_backend(tmp_path, channel=True, channel_timeout=1) as run:
+        run.server.allow_followup = threading.Event()
+        try:
+            assert tool_result(run)["code"] == "approval_timeout"
+            wait_chat(run, lambda texts: any("没等到回复" in text for text in texts))
+            assert "saved" not in run.ilink.replies_to(OWNER)
+            word = run.ilink.text_message("同意", message_id="after-timeout-notice")
+            run.ilink.inbound.put(word)
+            run.ilink.inbound.put(word)
+            run.wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == run.rid)
+            wait_chat(run, lambda texts: "这张审批已经结束，需要重新请求。" in texts)
+        finally:
+            run.server.allow_followup.set()
+        wait_chat(run, lambda texts: "saved" in texts)
+        run.ilink.inbound.put(run.ilink.text_message("好的", message_id="after-next-chat"))
+        wait_chat(run, lambda texts: texts.count("saved") == 2)
+        record = ApprovalInbox(run.db).get(run.rid)
+        assert record.state == "timed_out" and not invocations(run)
+        assert [e["delivery_id"] for e in approval_audit(run, record.session_id)
+                if e["type"] == "approval_late_response_rejected"] == ["after-timeout-notice"]
+        assert run.ilink.replies_to(OWNER).count("这张审批已经结束，需要重新请求。") == 1
+
+
 @pytest.mark.parametrize("first_outcome", ["timeout", "deny"])
 def test_delayed_weixin_reply_is_audited_on_original_card(tmp_path, first_outcome):
     with running_backend(tmp_path, channel=True, channel_timeout=3) as run:
         run.wait(lambda e: e.get("type") == "fixture_offer_delivered" and e["message_id"] == "req")
         first = run.rid
         # The user composed this during A. The transport holds it until B is visible.
-        delayed = run.ilink.text_message("同意", message_id="late-A")
+        code = re.search(r"卡号 (#[0-9a-f]{12})", run.ilink.replies_to(OWNER)[-1]).group(1)
+        delayed = run.ilink.text_message(f"同意{code}" if first_outcome == "deny" else "同意", message_id="late-A")
+        run.ilink.clock_ms += 3000
         if first_outcome == "deny":
             answer(run, "deny")
         assert tool_result(run)["code"] == ("approval_timeout" if first_outcome == "timeout" else "approval_denied")
@@ -581,7 +669,11 @@ def test_old_and_new_backends_share_inbox_without_releasing_orphaned_call(tmp_pa
             message, = agent_tool_messages(run, session)
             assert "Error code: approval_already_closed" in message
             assert row(run) == before and not invocations(run) and not run.target.exists() and not run.grants.exists()
-            run.ilink.inbound.put(run.ilink.text_message("好的", message_id="late-orphan"))
+            run.ilink.inbound.put(run.ilink.text_message("好的", message_id="chat-after-orphan"))
+            wait_chat(run, lambda texts: texts.count("saved") >= 2)
+            code = re.search(r"卡号 (#[0-9a-f]{12})", next(t for t in run.ilink.replies_to(OWNER)
+                                                      if t.startswith("需要你批准"))).group(1)
+            run.ilink.inbound.put(run.ilink.text_message(f"好的{code}", message_id="late-orphan"))
             run.wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == run.rid)
             wait_chat(run, lambda texts: any("这张审批已经结束" in t for t in texts))
             events = approval_audit(run, session)
@@ -614,7 +706,7 @@ def test_parallel_read_calls_share_a_weixin_approval_queue(tmp_path, desktop_ans
             assert result["call_id"] == second and not result["error"]
             assert inbox.get(cards[second]).decision_source == "gui" and inbox.get(cards[first]).state == "pending"
         # An unnumbered answer composed for the first card is held in transit.
-        old = run.ilink.text_message("同意", message_id="delayed-for-first")
+        old = run.ilink.text_message(f"同意{first_code}", message_id="delayed-for-first")
         run.ilink.inbound.put(run.ilink.text_message("同意", message_id="first-yes"))
         result = tool_result(run)
         assert result["call_id"] == first and not result["error"]

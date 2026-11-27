@@ -1,8 +1,8 @@
 """Collect a tool decision from the person whose chat requested it.
 
-WeChat presents one numbered card at a time to each sender. Its reply deadline
-starts when iLink accepts the card. A desktop showing the same pending request
-can answer even while the card is queued for WeChat.
+WeChat presents one numbered card at a time to each sender. The reply window
+starts when iLink accepts the card or when delivery finally fails. The desktop
+can answer during that window and while the card is queued.
 """
 
 from __future__ import annotations
@@ -58,6 +58,7 @@ class ChatApprovalOutcome:
 
     state: str = ""
     resolving: bool = False
+    human_reply_pending: bool = False
     # The host releases the next WeChat presentation after the pending request
     # has finished its persistence/cancellation path, even if voting closed earlier.
     finished: asyncio.Future[None] | None = None
@@ -102,6 +103,7 @@ class ChatApproval:
             return False
         accepted = self.resolve_delivery(choice, delivery_id) if self.resolve_delivery else self.resolve(choice)
         if accepted is not False:
+            self.outcome.human_reply_pending = True
             self.closed = True
         return accepted
 
@@ -208,7 +210,7 @@ async def await_chat_approval(
     *,
     timeout: float = APPROVAL_SECONDS,
     deadline: float | None = None,
-    on_delivered: Callable[[float], None] | None = None,
+    on_deadline: Callable[[float], None] | None = None,
     expire: Callable[[], bool] | None = None,
     outcome: ChatApprovalOutcome | None = None,
     resolve_delivery: Callable[[str, str], object] | None = None,
@@ -216,22 +218,23 @@ async def await_chat_approval(
 ) -> str:
     """Wait for a human decision, with a distinct host-only deadline outcome."""
     loop = asyncio.get_running_loop()
-    wait_for_delivery = deadline is None and (
-        on_delivered is not None or (message is not None and message.channel == "weixin"))
-    if deadline is None and not wait_for_delivery:
+    wait_for_send = deadline is None and (
+        on_deadline is not None or (message is not None and message.channel == "weixin"))
+    if deadline is None and not wait_for_send:
         deadline = loop.time() + timeout
-    delivery: asyncio.Future[float] = loop.create_future()
+    reply_deadline: asyncio.Future[float] = loop.create_future()
     caller = asyncio.current_task()
 
     def withdrawn() -> bool:
         return decision.done() or (caller is not None and caller.cancelling() > 0)
 
     def start_reply_clock() -> None:
-        if deadline is None and not delivery.done() and not decision.done():
+        if deadline is None and not reply_deadline.done() and not decision.done():
             cutoff = loop.time() + timeout
-            if on_delivered is not None:
-                on_delivered(cutoff)
-            delivery.set_result(cutoff)
+            if on_deadline is not None:
+                on_deadline(cutoff)
+            reply_deadline.set_result(cutoff)
+
     notice = ""
     finished = asyncio.Event()
     sending = True
@@ -269,9 +272,13 @@ async def await_chat_approval(
                 except Exception:
                     logger.exception("could not ask for approval in the %s chat", message.channel)
                 sending = False
-                if registration.delivered or not wait_for_delivery:
+                if registration.delivered or not wait_for_send:
                     await finished.wait()
             finally:
+                if not registration.delivered and registration.can_present:
+                    # The attempt ended without a receipt. Arm desktop expiry before
+                    # channel cleanup while keeping this card ineligible for a chat vote.
+                    start_reply_clock()
                 # If a cancelled send is still unwinding, *it* keeps its slot. A later
                 # request must not receive a reply to that late prompt or clear its listener.
                 try:
@@ -283,6 +290,9 @@ async def await_chat_approval(
         presentation = asyncio.create_task(present())
         _chat_presentations.add(presentation)
         presentation.add_done_callback(_chat_presentations.discard)
+    else:
+        # No adapter or originating message is available to attempt delivery.
+        start_reply_clock()
 
     def close_presentation() -> None:
         if presentation is not None and owner is not None and not finished.is_set():
@@ -293,9 +303,9 @@ async def await_chat_approval(
 
     try:
         if deadline is None:
-            await asyncio.wait({decision, delivery}, return_when=asyncio.FIRST_COMPLETED)
-            if delivery.done():
-                deadline = delivery.result()
+            await asyncio.wait({decision, reply_deadline}, return_when=asyncio.FIRST_COMPLETED)
+            if reply_deadline.done():
+                deadline = reply_deadline.result()
         while deadline is not None and not decision.done() and (remaining := deadline - loop.time()) > 0:
             await asyncio.wait({decision}, timeout=remaining)
         if deadline is not None and not decision.done():
@@ -303,9 +313,14 @@ async def await_chat_approval(
             # reply already won, its receipt may still be waiting on persistence.
             if expire is None:
                 decision.set_exception(ApprovalError("approval_timeout"))
-            if expire is None or expire():
-                notice = f"{max(1, round(timeout / 60))} 分钟没等到回复，这一步没有执行。"
-            close_presentation()
+            else:
+                expire()
+            # Stop accepting votes now. The committed result below determines
+            # whether the chat actually receives a timeout notice.
+            if owner is not None:
+                owner.closed = True
+                if not owner.delivered and sending:
+                    close_presentation()
         choice = await decision
         if owner is not None and outcome is None:
             owner.outcome.state = "denied" if choice == "deny" else "approved"
@@ -314,7 +329,8 @@ async def await_chat_approval(
         if exc.code == "approval_timeout":
             if owner is not None and outcome is None:
                 owner.outcome.state = "timed_out"
-            notice = f"{max(1, round(timeout / 60))} 分钟没等到回复，这一步没有执行。"
+            if outcome is None or outcome.state == "timed_out":
+                notice = f"{max(1, round(timeout / 60))} 分钟没等到回复，这一步没有执行。"
         raise
     except asyncio.CancelledError:
         # Match the desktop wait: a cancelled caller cannot publish a late grant.
