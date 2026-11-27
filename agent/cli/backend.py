@@ -98,7 +98,7 @@ from agent.runtime.task_store import (
     format_task_list,
     format_today,
 )
-from agent.runtime.approval_inbox import ApprovalInbox
+from agent.runtime.approval_inbox import APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, ApprovalError, ApprovalInbox
 from agent.runtime.context import _valid_message_timestamp
 from agent.runtime.idle_compaction import IdleCompactor
 from agent.cli.history import history_tool_results
@@ -217,6 +217,7 @@ from agent.channels import ChannelManager, load_channels_config
 from agent.channels.manager import is_address_in_use
 from agent.channels.job_push import weixin_job_push
 from agent.channels.router import AgentChannelRouter, active_channel, active_channel_message
+from agent.channels import approvals as channel_approvals
 from agent.channels.approvals import await_chat_approval
 from agent.cli.channel_models import ChannelModels
 from agent.cli.weixin_commands import WeixinCommands, is_weixin_command
@@ -1161,94 +1162,143 @@ async def _main(startup_started: float):
 
     approval_resolutions: dict[str, asyncio.Task] = {}
 
-    def resolve_tool_approval(request_id: str, decision: str, *, human: bool = True) -> bool:
+    creating_approvals: set[str] = set()
+    approval_audits: set[asyncio.Task] = set()
+    approval_deadlines: dict[str, float] = {}
+    approval_offers: dict[str, tuple[str, ...]] = {}
+
+    def reject_late_approval(request_id: str, choice: str, source: str, delivery_id: str = "") -> None:
+        received_at = time.time()
+        winner = approval_resolutions.get(request_id)
+
+        async def reject() -> None:
+            record = None
+            try:
+                if winner is not None:
+                    await asyncio.shield(winner)
+                if approval_inbox is not None:
+                    record = await durable_io(approval_inbox.audit_late_response, request_id, choice, source,
+                                              received_at, delivery_id)
+            except Exception:
+                logger.exception("could not record late approval request_id=%s", request_id)
+            code = "approval_already_closed" if record is not None else "approval_storage_error"
+            _send({"type": "approval_response_rejected", "request_id": request_id, "reason": str(ApprovalError(code))})
+
+        task = asyncio.create_task(reject(), name="approval-late-response")
+        approval_audits.add(task)
+        task.add_done_callback(approval_audits.discard)
+
+    def resolve_tool_approval(request_id: str, decision: str, *, human: bool = True, expired: bool = False,
+                              source: str = "", delivery_id: str = "") -> bool:
         future = pending_tool_approvals.get(request_id)
+        if not source:
+            ui_source = "gui" if os.getenv("ASTRA_UI_SURFACE") == "gui" else "tui"
+            source = ui_source if human else "policy"
         if future is None or future.done() or request_id in approval_resolutions:
+            if human:
+                reject_late_approval(request_id, decision, source, delivery_id)
             return False
-        normalized = str(decision) if decision in {"once", "task", "session", "always", "deny"} else "deny"
-        if request_id in pending_human_choices:
+        deadline = approval_deadlines.get(request_id)
+        if expired and (human or deadline is None):
+            return False
+        if not expired and deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            resolve_tool_approval(request_id, "", human=False, expired=True, source="timer")
+            if human:
+                reject_late_approval(request_id, decision, source, delivery_id)
+            return False
+        normalized = decision if decision in APPROVAL_DECISIONS else "deny"
+        if not expired and request_id in pending_human_choices:
             if not human:
                 return False
             if normalized not in pending_human_choices[request_id]:
-                normalized = "deny"  # Never persist or publish a decision the human-only card did not offer.
-        # Capture the winning answer (and front app for a human foreground grant) before scheduling any I/O.
-        receipt = approval_time.TimedApprovalDecision(
-            normalized, foreground=human and request_id in pending_foreground_approvals,
-        )
+                normalized = "deny"
+        else:
+            offered = approval_offers.get(request_id, ())
+            if normalized not in offered:
+                reduce_to_once = normalized in {"task", "session", "always"} and "once" in offered
+                normalized = "once" if reduce_to_once else "deny"
+        # Capture the input witness now. Only a committed outcome may release it.
+        receipt = None
+        if not expired:
+            receipt = approval_time.TimedApprovalDecision(
+                normalized, foreground=human and request_id in pending_foreground_approvals,
+            )
+        received_at = time.time()
 
         async def resolve() -> None:
             try:
                 if future.done():
                     return
-                resolved = None
-                if approval_inbox is not None:
-                    try:
-                        resolved = await durable_io(approval_inbox.resolve, request_id, normalized)
-                    except Exception:
-                        logger.exception("approval inbox resolve failed request_id=%s", request_id)
-                # The waiting turn may have been cancelled while the database
-                # settled. A recorded decision alone cannot dispatch a tool.
+                if approval_inbox is None:
+                    raise ApprovalError("approval_storage_error")
+                resolved = await durable_io(approval_inbox.resolve, request_id, normalized, source=source, timeout=expired)
+                if resolved is None:
+                    previous = await durable_io(approval_inbox.get, request_id)
+                    closed = previous is not None and previous.state in TERMINAL_APPROVAL_STATES
+                    if human and closed:
+                        try:
+                            await durable_io(approval_inbox.audit_late_response, request_id, decision, source,
+                                             received_at, delivery_id)
+                        except Exception:
+                            logger.exception("late approval audit unavailable request_id=%s", request_id)
+                    raise ApprovalError("approval_already_closed" if closed else "approval_storage_error")
                 if future.done():
                     return
-                future.set_result(receipt)
-                _send({
-                    "type": "approval_resolved", "request_id": request_id,
-                    "state": resolved.state if resolved is not None else (
-                        "denied" if normalized == "deny" else "approved"
-                    ),
-                    "decision": normalized,
-                })
+                if receipt is None:
+                    future.set_exception(ApprovalError("approval_timeout"))
+                else:
+                    future.set_result(receipt)
+                _send({"type": "approval_resolved", "request_id": request_id, "state": resolved.state,
+                       "decision": resolved.decision})
+            except Exception as exc:
+                if not isinstance(exc, ApprovalError):
+                    logger.exception("approval commit failed request_id=%s", request_id)
+                    exc = ApprovalError("approval_storage_error")
+                if not future.done():
+                    future.set_exception(exc)
+                _send({"type": "approval_response_rejected", "request_id": request_id, "reason": str(exc)})
             finally:
                 approval_resolutions.pop(request_id, None)
 
-        def resolution_finished(task: asyncio.Task) -> None:
-            if not task.cancelled() and task.exception() is not None:
-                logger.error("approval resolution failed error_type=%s", type(task.exception()).__name__)
-
-        resolution = asyncio.create_task(resolve(), name="approval-resolution")
-        resolution.add_done_callback(resolution_finished)
-        approval_resolutions[request_id] = resolution
+        approval_resolutions[request_id] = asyncio.create_task(resolve(), name="approval-resolution")
         return True
 
     async def request_tool_approval(request: dict) -> str:
         channel_name = active_channel.get()
-        if channel_name and approval_inbox is None:
-            # Without durable state, a channel-originated request could become
-            # an invisible suspended coroutine. Preserve the old safe denial.
-            logger.warning(
-                "channel tool approval denied without inbox channel=%s tool=%s target=%s",
-                channel_name,
-                request.get("tool_name", ""),
-                request.get("target", ""),
-            )
-            return "deny"
+        if approval_inbox is None:
+            raise ApprovalError("approval_storage_error")
         request_id = str(request.get("request_id") or uuid.uuid4().hex)
         future = asyncio.get_running_loop().create_future()
         surface = "channel" if channel_name else ("gui" if os.getenv("ASTRA_UI_SURFACE") == "gui" else "tui")
-        session_id = (
-            Path(agent_holder["agent"].context.session_path).stem
-            if agent_holder and agent_holder["agent"].context.session_path
-            else ""
-        )
+        context = agent_holder["agent"].context if agent_holder and agent_holder.get("agent") else None
+        session_path = context.session_path if context else ""
+        session_id = Path(session_path).stem if session_path else ""
+        choices = approval_choices(request)
+        timeout_seconds = channel_approvals.APPROVAL_SECONDS if channel_name else None
+        if request_id in creating_approvals or request_id in pending_tool_approvals:
+            raise ApprovalError("approval_storage_error")
+        creating_approvals.add(request_id)
         try:
-            persisted = None
-            choices = approval_choices(request)
-            if approval_inbox is not None:
-                try:
-                    persisted = await durable_io(approval_inbox.create,
-                        request,
-                        request_id=request_id,
-                        session_id=session_id,
-                        task_id="" if channel_name else active_task_id,
-                        surface=surface,
-                        channel=channel_name,
-                        offered_choices=choices,
-                    )
-                except Exception:
-                    logger.exception("approval inbox write failed request_id=%s", request_id)
-                    if channel_name:
-                        return "deny"
+            persisted = await durable_io(approval_inbox.create, request, request_id=request_id,
+                                         session_id=session_id, task_id="" if channel_name else active_task_id,
+                                         surface=surface, channel=channel_name, offered_choices=choices,
+                                         session_path=session_path, branch_id=context.branch_id if context else "main",
+                                         timeout_seconds=timeout_seconds, require_new=True)
+        except asyncio.CancelledError:
+            await durable_io(approval_inbox.cancel, request_id)
+            raise
+        except ApprovalError:
+            raise
+        except Exception as exc:
+            logger.exception("approval creation failed request_id=%s", request_id)
+            raise ApprovalError("approval_storage_error") from exc
+        finally:
+            creating_approvals.discard(request_id)
+        try:
             pending_tool_approvals[request_id] = future
+            approval_offers[request_id] = tuple(choices)
+            if timeout_seconds is not None:
+                approval_deadlines[request_id] = asyncio.get_running_loop().time() + timeout_seconds
             if request.get("kind") == "computer_foreground_takeover":
                 pending_foreground_approvals.add(request_id)
             if "draft" in request or request.get("human_only") is True:
@@ -1261,18 +1311,24 @@ async def _main(startup_started: float):
                 "request_id": request_id,
                 "surface": surface,
                 "channel": channel_name,
-                "state": persisted.state if persisted is not None else "pending",
+                "state": persisted.state,
                 "choices": choices,
             })
             if tools.yolo and request_id in pending_yolo_approvals:
                 # YOLO may have been enabled while the inbox write was waiting.
                 resolve_tool_approval(request_id, "once", human=False)
             if channel_name:
-                # Asked in the chat too (WeChat), and never left waiting: no answer in time is a denial.
+                # Chat and desktop answer the same owner. Only the owner may submit an expiry.
                 manager = channel_manager_holder.get("manager")
                 return await await_chat_approval(
                     manager.approver(channel_name) if manager is not None else None, active_channel_message.get(),
-                    request, future, lambda decision: resolve_tool_approval(request_id, decision))
+                    request, future, lambda choice: resolve_tool_approval(request_id, choice, source=channel_name),
+                    deadline=approval_deadlines[request_id], timeout=channel_approvals.APPROVAL_SECONDS,
+                    expire=lambda: resolve_tool_approval(request_id, "", human=False, expired=True, source="timer"),
+                    resolve_delivery=lambda choice, identity: resolve_tool_approval(
+                        request_id, choice, source=channel_name, delivery_id=identity),
+                    reject_late=lambda choice, identity: reject_late_approval(request_id, choice, channel_name, identity),
+                )
             return await future
         except asyncio.CancelledError:
             if approval_inbox is not None:
@@ -1282,6 +1338,8 @@ async def _main(startup_started: float):
                     logger.exception("approval inbox cancel failed request_id=%s", request_id)
             raise
         finally:
+            approval_deadlines.pop(request_id, None)
+            approval_offers.pop(request_id, None)
             pending_tool_approvals.pop(request_id, None)
             pending_yolo_approvals.discard(request_id)
             pending_foreground_approvals.discard(request_id)
@@ -3044,7 +3102,7 @@ async def _main(startup_started: float):
     async def _response_guard() -> None:
         if restart.draining or _turn_busy():
             raise ValueError("Finish or stop the current work before changing reply versions.")
-        if (pending_tool_approvals or any(not item.done() for item in approval_resolutions.values())
+        if (creating_approvals or pending_tool_approvals or any(not item.done() for item in approval_resolutions.values())
                 or question_broker.pending_count or question_broker.queued_request_ids
                 or wakeups.status()["state"] in {"scheduled", "running"}):
             raise ValueError("Resolve pending questions, approvals and scheduled work before changing reply versions.")
@@ -4178,12 +4236,9 @@ async def _main(startup_started: float):
             elif cmd.get("type") == "tool_approval_response":
                 request_id = str(cmd.get("request_id") or "")
                 decision = str(cmd.get("decision") or "deny").lower()
-                if not resolve_tool_approval(request_id, decision):
-                    _send({
-                        "type": "approval_response_rejected",
-                        "request_id": request_id,
-                        "reason": "Approval is no longer attached to a live tool call; retry the task.",
-                    })
+                delivery_id = cmd.get("delivery_id")
+                resolve_tool_approval(request_id, decision,
+                                      delivery_id=delivery_id if isinstance(delivery_id, str) else "")
 
             elif cmd.get("type") == "event_replay":
                 after_cursor = _positive_int(cmd.get("after_cursor")) or 0
@@ -4969,6 +5024,10 @@ async def _main(startup_started: float):
             resolution.cancel()
         if pending_resolutions:
             await asyncio.gather(*pending_resolutions, return_exceptions=True)
+        if approval_audits:
+            await asyncio.gather(*list(approval_audits), return_exceptions=True)
+        if approval_inbox is not None:
+            await durable_io(approval_inbox.close)
         await delegate_mailbox.cancel_all()
         with suppress(Exception):
             await voice.close()

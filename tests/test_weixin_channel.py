@@ -10,6 +10,7 @@ import time
 from collections import OrderedDict
 
 import pytest
+from agent.runtime.approval_inbox import ApprovalError
 from weixin_fixture import BOT_TOKEN, LOGIN_LINK, OWNER, STRANGER, FakeIlink
 
 from agent.channels.base import ChannelMessage
@@ -1687,8 +1688,12 @@ def test_chat_approval_releases_only_its_own_registration_on_blocked_delivery(fi
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+        elif finish == "timeout":
+            with pytest.raises(ApprovalError) as caught:
+                await asyncio.wait_for(task, 0.5)
+            assert caught.value.code == "approval_timeout"
         else:
-            assert await asyncio.wait_for(task, 0.5) == ("once" if finish == "desktop" else "deny")
+            assert await asyncio.wait_for(task, 0.5) == "once"
         assert not channel._approvals and not channel._typing_paused
 
     asyncio.run(scenario())
@@ -1749,7 +1754,7 @@ def test_weixin_rejected_chat_answer_keeps_listening_for_denial():
     assert seen == ["once", "deny"] and owner.closed and adapter._approvals[OWNER] is owner
 
 
-def test_no_answer_in_time_is_a_denial_the_person_hears_about_and_keys_stay_hidden():
+def test_no_answer_in_time_expires_the_person_hears_about_it_and_keys_stay_hidden():
     from agent.channels.approvals import await_chat_approval
 
     said: list[tuple[str, str]] = []
@@ -1777,7 +1782,9 @@ def test_no_answer_in_time_is_a_denial_the_person_hears_about_and_keys_stay_hidd
         return await await_chat_approval(Chat(), ChannelMessage("weixin", OWNER, OWNER, "查一下"), request,
                                          decision, resolve, timeout=0.05)
 
-    assert asyncio.run(scenario()) == "deny"
+    with pytest.raises(ApprovalError) as caught:
+        asyncio.run(scenario())
+    assert caught.value.code == "approval_timeout"
     (ask, prompt), (end, notice) = said
     assert (ask, end) == ("ask", "end") and prompt.startswith("需要你批准：在受保护主机上运行 shell 命令")
     for secret in ("abcdefgh12345678", "EFGHijklMNOP5678", "ghp_zyxw9876", "hunter22"):
@@ -1813,7 +1820,9 @@ def test_an_approval_whose_request_could_not_be_sent_still_ends_and_answers_afte
         return await await_chat_approval(Chat(), ChannelMessage("weixin", OWNER, OWNER, "查一下"),
                                          {"target": "ls"}, decision, resolve, timeout=0.05)
 
-    assert asyncio.run(scenario()) == "deny"
+    with pytest.raises(ApprovalError) as caught:
+        asyncio.run(scenario())
+    assert caught.value.code == "approval_timeout"
     assert calls == ["ask", "end:True"]
 
 

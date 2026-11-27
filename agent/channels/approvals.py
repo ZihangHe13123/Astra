@@ -3,7 +3,7 @@
 A channel turn that needs an approval sends the request to the person whose message started
 the turn and waits for their answer: 同意 runs it once, 拒绝 does not. Only that person can
 answer, only while a request waits, and only with a message that is nothing but a short yes or
-no; anything else is an ordinary message. No answer within the time limit counts as 拒绝, and
+no; anything else is an ordinary message. No answer within the time limit expires the request, and
 the person is told it did not run. A desktop window showing the same request can still answer
 first.
 """
@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from agent.runtime.tools.consequence import DRAFT_TEXT_FIELDS, LABELS, complete_approval_draft
 from agent.channels.base import ChannelMessage
+from agent.runtime.approval_inbox import ApprovalError
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +64,15 @@ class ChatApproval:
     closed: bool = False
     ending: bool = False
 
-    def __call__(self, choice: str) -> object:
+    resolve_delivery: Callable[[str, str], object] | None = None
+    reject_late: Callable[[str, str], None] | None = None
+
+    def __call__(self, choice: str, delivery_id: str = "") -> object:
         if self.closed:
+            if self.reject_late:
+                self.reject_late(choice, delivery_id)
             return False
-        accepted = self.resolve(choice)
+        accepted = self.resolve_delivery(choice, delivery_id) if self.resolve_delivery else self.resolve(choice)
         if accepted is not False:
             self.closed = True
         return accepted
@@ -170,8 +176,15 @@ async def await_chat_approval(
     resolve: Callable[[str], object],
     *,
     timeout: float = APPROVAL_SECONDS,
+    deadline: float | None = None,
+    expire: Callable[[], bool] | None = None,
+    resolve_delivery: Callable[[str, str], object] | None = None,
+    reject_late: Callable[[str, str], None] | None = None,
 ) -> str:
-    """Wait for the decision, asking in the chat when it can; no answer in time is a denial."""
+    """Wait for a human decision, with a distinct host-only deadline outcome."""
+    loop = asyncio.get_running_loop()
+    if deadline is None:
+        deadline = loop.time() + timeout
     notice = ""
     finished = asyncio.Event()
     sending = True
@@ -225,14 +238,21 @@ async def await_chat_approval(
                 presentation.cancel()
 
     try:
-        done, _ = await asyncio.wait({decision}, timeout=timeout)
-        if not done:
+        while not decision.done() and (remaining := deadline - loop.time()) > 0:
+            await asyncio.wait({decision}, timeout=remaining)
+        if not decision.done():
             # Timeout competes for the same decision as chat and desktop. If a
             # reply already won, its receipt may still be waiting on persistence.
-            if resolve("deny"):
+            if expire is None:
+                decision.set_exception(ApprovalError("approval_timeout"))
+            if expire is None or expire():
                 notice = f"{max(1, round(timeout / 60))} 分钟没等到回复，这一步没有执行。"
             close_presentation()
         return await decision
+    except ApprovalError as exc:
+        if exc.code == "approval_timeout":
+            notice = f"{max(1, round(timeout / 60))} 分钟没等到回复，这一步没有执行。"
+        raise
     except asyncio.CancelledError:
         # Match the desktop wait: a cancelled caller cannot publish a late grant.
         decision.cancel()

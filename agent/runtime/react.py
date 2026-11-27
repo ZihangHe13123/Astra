@@ -19,6 +19,7 @@ import shlex
 import sys
 import time as _time
 import uuid
+import weakref
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -456,10 +457,14 @@ class ReActAgent(AgentBase):
         # Work mode: core memory, sent by the context's standing-memory stream (see get_prompt).
         self._standing_memory_block = ""
         self._last_ended_session: str | None = None
-        append_approval_audit = self.context.append_approval_audit
+        initial_context = self.context
+        agent_ref = weakref.ref(self)
 
         async def record_approval_audit(event: dict) -> None:
-            await durable_io(append_approval_audit, copy.deepcopy(event))
+            # A channel turn borrows this agent with its own context. Bind the writer before yielding.
+            owner = agent_ref()
+            context = owner.context if owner is not None else initial_context
+            await durable_io(context.append_approval_audit, copy.deepcopy(event))
 
         self.tools.set_approval_audit_handler(record_approval_audit)
         # External memory is best-effort bookkeeping. A failed retain must not

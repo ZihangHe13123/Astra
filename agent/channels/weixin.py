@@ -1258,8 +1258,12 @@ class WeixinAdapter(ChannelAdapter):
             return False
         # The answer carries a fresh reply token; what follows in this turn is sent with it.
         await self._remember_token(sender, message)
-        if (self._approvals.get(sender) is not answer or (decision != "deny" and not answer.delivered)
-                or answer(decision) is False):
+        delivery_id = str(message.get("message_id") or "")
+        if self._approvals.get(sender) is not answer:
+            if answer.reject_late:
+                answer.reject_late(decision, delivery_id)
+            return True
+        if (decision != "deny" and not answer.delivered) or answer(decision, delivery_id) is False:
             # A draft that cannot be reviewed here can still be denied in chat.
             return True
         logger.info("weixin approval answered in the chat: %s", decision)

@@ -1725,3 +1725,30 @@ def test_yolo_exact_permission_opt_in_keeps_checks_grants_and_finalizers(opt_in)
     else:
         assert result["code"] == "approval_required"
         assert events == ["check", "finalize"]
+
+
+@pytest.mark.parametrize("gate", ["policy", "exact"])
+@pytest.mark.parametrize("code", ["approval_timeout", "approval_already_closed", "approval_storage_error"])
+def test_broker_failure_preserves_its_reason_at_both_permission_gates(gate, code):
+    from agent.runtime.approval_inbox import ApprovalError
+
+    invocations, grants, requests = [], [], []
+    registry = ToolRegistry(policy=ToolPolicy(mode="locked" if gate == "policy" else "permissive"))
+    registry.register(ToolDef(
+        name="approval_fixture", description="Fixture", risk="write",
+        parameters={"type": "object", "properties": {}}, fn=lambda: invocations.append(True),
+        permission_authoritative=gate == "exact",
+        permission_check=(lambda _args: {"kind": "fixture_permission", "reason": "needs permission"}) if gate == "exact" else None,
+        permission_grant=(lambda *_: grants.append(True)) if gate == "exact" else None,
+    ))
+
+    async def broker(request):
+        requests.append(request["kind"])
+        raise ApprovalError(code)
+
+    registry.set_approval_handler(broker)
+    result = run(registry.execute("approval_fixture", {}))
+    assert requests == ["tool_policy" if gate == "policy" else "fixture_permission"]
+    assert result["code"] == result["error_type"] == code
+    assert result["recoverable"] is False and result["not_executed"] is True
+    assert not invocations and not grants

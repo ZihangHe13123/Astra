@@ -64,7 +64,7 @@ def _send(proc, data):
 
 
 @contextmanager
-def running_backend(root, *, channel=False, settings=None):
+def running_backend(root, *, channel=False, channel_timeout=0.5):
     state = root / "state"
     workspace = root / "project"
     workspace.mkdir()
@@ -84,9 +84,9 @@ def running_backend(root, *, channel=False, settings=None):
             config = root / "channels.json"
             config.write_text(json.dumps({"weixin": {"enabled": True, "keep_awake": False}}))
             env.update(ASTRA_CHANNEL_CONFIG=str(config), ASTRA_WEIXIN_BASE_URL=ilink.base,
-                       ASTRA_WEIXIN_CDN_URL=ilink.cdn, TEST_APPROVAL_SECONDS="0.5")
+                       ASTRA_WEIXIN_CDN_URL=ilink.cdn, TEST_APPROVAL_SECONDS=str(channel_timeout))
         proc, _, seen, wait = _start_question_protocol_backend(
-            root, server.server_port, "approval_owner_fixture", settings_overrides=settings,
+            root, server.server_port, "approval_owner_fixture",
             env_overrides=env, workdir=workspace, bootstrap_code=BOOTSTRAP,
         )
         wait(lambda e: e.get("type") == "model_info", timeout=35)
@@ -134,9 +134,27 @@ def recovery(path, session):
                                               cwd=Path(__file__).resolve().parents[1], text=True))
 
 
+@contextmanager
+def second_backend(run):
+    other = run.db.parent / "second"
+    other.mkdir()
+    proc, _, _, wait = _start_question_protocol_backend(
+        other, 9, "other_session", workdir=other,
+        env_overrides={"ASTRA_HOME": str(other / "state"), "ASTRA_APPROVAL_DB": str(run.db),
+                       "AGENT_SESSION_DIR": str(run.sessions)},
+    )
+    try:
+        wait(lambda e: e.get("type") == "model_info")
+        yield proc, wait
+    finally:
+        _stop_protocol_backend(proc)
+
+
 @pytest.mark.parametrize("choice", ["once", "deny"])
 def test_live_owner_survives_session_recovery(tmp_path, choice):
     with running_backend(tmp_path) as run:
+        with second_backend(run):
+            assert row(run) == ("pending", "", None)
         assert recovery(run.db, "different-session") == []
         assert recovery(run.db, "approval_owner_fixture") == []
         assert row(run) == ("pending", "", None)
@@ -174,9 +192,9 @@ def test_closed_row_does_not_reach_tool_and_audits_late_answer(tmp_path):
 
 @pytest.mark.parametrize("choice", ["timeout", "deny", "once"])
 def test_channel_deadline_and_manual_decision_are_distinct(tmp_path, choice):
-    with running_backend(tmp_path, channel=True) as run:
+    with running_backend(tmp_path, channel=True, channel_timeout=3 if choice == "deny" else 0.5) as run:
         if choice == "deny":
-            answer(run, choice)
+            run.ilink.inbound.put(run.ilink.text_message("拒绝", context_token="reply", message_id="manual-deny"))
         if choice == "once":
             # Hold the writer until after the deadline. The accepted input must still
             # win, but the tool may not run until a different connection sees its commit.
@@ -188,6 +206,12 @@ def test_channel_deadline_and_manual_decision_are_distinct(tmp_path, choice):
                 time.sleep(0.65)
                 assert row(run) == ("pending", "", None) and not invocations(run)
         result = tool_result(run)
+        origin = ApprovalInbox(run.db).get(run.rid).session_id
+        audit_path = run.sessions / ".artifacts" / f"{origin}.approvals.jsonl"
+        audit = [json.loads(line) for line in audit_path.read_text().splitlines()]
+        assert [(r["type"], r.get("decision")) for r in audit if r["request_id"] == run.rid] == [
+            ("approval_asked", None), ("approval_decided", "timed_out" if choice == "timeout" else choice),
+        ]
         if choice == "once":
             assert not result.get("error")
             assert row(run)[:2] == ("approved", "once") and invocations(run) == [[run.rid, "approved", "once"]]
@@ -197,11 +221,14 @@ def test_channel_deadline_and_manual_decision_are_distinct(tmp_path, choice):
             if choice == "timeout":
                 assert "用户在时限内未回复，并非拒绝，不要自动重试，等用户回来再问" in result["error"]
                 assert row(run)[:2] == ("timed_out", "")
+                saved = ApprovalInbox(run.db).get(run.rid)
+                assert (saved.decision_source, saved.timeout_seconds) == ("timer", 0.5)
                 answer(run, "once")
                 run.wait(lambda e: e.get("type") == "approval_response_rejected")
                 assert row(run)[:2] == ("timed_out", "")
             else:
-                assert row(run)[:2] == ("denied", "deny")
+                saved = ApprovalInbox(run.db).get(run.rid)
+                assert (saved.state, saved.decision, saved.decision_source) == ("denied", "deny", "weixin")
             assert not run.target.exists() and not invocations(run)
 
 
@@ -213,6 +240,15 @@ def test_recovery_requires_original_lock_and_exited_owner(tmp_path):
         assert recovery(run.db, "approval_owner_fixture") == [run.rid]
         assert row(run)[:2] == ("orphaned", "") and invocations(run) == []
         assert recovery(run.db, "approval_owner_fixture") == []
+        with second_backend(run) as (proc, wait):
+            for _ in range(2):
+                _send(proc, {"type": "tool_approval_response", "request_id": run.rid, "decision": "once",
+                             "delivery_id": "cached-card"})
+                event = wait(lambda e: e.get("type") == "approval_response_rejected")
+                assert "这张审批已经结束，需要重新请求" in event["reason"]
+            audit = [json.loads(line) for f in run.sessions.rglob("*.approvals.jsonl") for line in f.read_text().splitlines()]
+            assert len([e for e in audit if e.get("delivery_id") == "cached-card" and e["request_id"] == run.rid]) == 1
+            assert row(run)[:2] == ("orphaned", "") and not invocations(run) and not run.target.exists()
 
 
 def test_legacy_pending_has_no_proof_of_owner_exit(tmp_path):

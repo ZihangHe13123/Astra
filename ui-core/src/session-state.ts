@@ -222,7 +222,10 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       state.approvals = [...state.approvals.filter(a => a.request_id !== event.request_id), owned ? { ...event, owner_task: task.id } : event];
       break;
     }
-    case "approval_resolved": state.approvals = state.approvals.filter(a => a.request_id !== event.request_id); break;
+    case "approval_resolved":
+      state.approvals = state.approvals.filter(a => a.request_id !== event.request_id);
+      if (event.state === "timed_out") append("system", "审批等待回复超时，这一步没有执行。");
+      break;
     case "user_question_request": state.questions = [...state.questions.filter(a => a.request_id !== event.request_id), event]; break;
     case "user_question_pending":
       state.questions = state.questions.map(a => a.request_id === event.request_id ? { ...a, state: "pending" } : a); break;

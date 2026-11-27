@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ..approval_time import TimedApprovalRequest
+from ..approval_inbox import ApprovalError
 from ..hooks import HookRegistry, HookReject
 from ..metrics import runtime_metrics
 from ..tool_failure import ToolFailure
@@ -460,7 +461,7 @@ class ToolRegistry:
         bypass_yolo: bool = True,
         choices: list[str] | None = None,
         grant_key: str = "",
-    ) -> str | None:
+    ) -> str | ApprovalError | None:
         if self.yolo and bypass_yolo:
             return "once"
         request_id = uuid.uuid4().hex
@@ -533,6 +534,15 @@ class ToolRegistry:
                 decision = "once"
             else:
                 decision = "deny"
+        except ApprovalError as exc:
+            if exc.code != "approval_already_closed":
+                await self._audit_approval({
+                    "type": "approval_decided", "request_id": request_id, "call_id": call_id, "tool_name": tool.name,
+                    "decision": "timed_out" if exc.code == "approval_timeout" else "error", "error_type": exc.code,
+                    "source": "timer" if exc.code == "approval_timeout" else "backend",
+                    "duration_ms": int((time.time() - asked_at) * 1000),
+                })
+            return exc
         except BaseException as exc:
             await self._audit_approval({
                 "type": "approval_decided",
@@ -1294,6 +1304,19 @@ class ToolRegistry:
             )
             return result
 
+        async def approval_failure(answer: ApprovalError | str | None, reason: str, detail: str) -> dict:
+            if isinstance(answer, ApprovalError):
+                code, message, error = answer.code, str(answer), str(answer)
+            elif answer is None:
+                code, message = "approval_required", reason
+                error = f"[ToolApprovalRequired] {reason}" + (f". {detail}" if detail else "")
+            else:
+                code, message = "approval_denied", f"User denied approval for {name}"
+                error = f"[ToolApprovalDenied] {message}"
+            report("denied" if code == "approval_denied" else "blocked", status="failed", message=message)
+            return await finalize({"output": "", "error": error, "risk": tool.risk, "code": code,
+                                   "error_type": code, "recoverable": code == "approval_required"})
+
         interactive_decision: str | None = None
         policy_reason = ""
         permission_cleanup: PermissionCleanup | None = None
@@ -1468,30 +1491,8 @@ class ToolRegistry:
                         "approval_wait_ms",
                         (time.perf_counter() - approval_started) * 1000,
                     )
-                    if decision is None:
-                        report("blocked", status="failed", message=policy_reason)
-                        return await finalize({
-                            "output": "",
-                            "error": (
-                                f"[ToolApprovalRequired] {policy_reason}. "
-                                f"Run /permissions allow {name} and retry."
-                            ),
-                            "risk": tool.risk,
-                            "code": "approval_required",
-                            "error_type": "approval_required",
-                            "recoverable": True,
-                        })
-                    if decision == "deny":
-                        message = f"User denied approval for {name}"
-                        report("denied", status="failed", message=message)
-                        return await finalize({
-                            "output": "",
-                            "error": f"[ToolApprovalDenied] {message}",
-                            "risk": tool.risk,
-                            "code": "approval_denied",
-                            "error_type": "approval_denied",
-                            "recoverable": False,
-                        })
+                    if not isinstance(decision, str) or decision == "deny":
+                        return await approval_failure(decision, policy_reason, f"Run /permissions allow {name} and retry.")
                     if decision in {"task", "session", "always"}:
                         summary = ", ".join(f"{key}={value}" for key, value in
                                             self._safe_argument_summary(self.persistence_safe_args(tool, args)).items())
@@ -1546,28 +1547,8 @@ class ToolRegistry:
                             "approval_wait_ms",
                             (time.perf_counter() - approval_started) * 1000,
                         )
-                    if decision is None:
-                        report("blocked", status="failed", message=reason)
-                        detail = str(permission_request.get("detail") or "").strip()
-                        return await finalize({
-                            "output": "",
-                            "error": f"[ToolApprovalRequired] {reason}" + (f". {detail}" if detail else ""),
-                            "risk": tool.risk,
-                            "code": "approval_required",
-                            "error_type": "approval_required",
-                            "recoverable": True,
-                        })
-                    if decision == "deny":
-                        message = f"User denied approval for {name}"
-                        report("denied", status="failed", message=message)
-                        return await finalize({
-                            "output": "",
-                            "error": f"[ToolApprovalDenied] {message}",
-                            "risk": tool.risk,
-                            "code": "approval_denied",
-                            "error_type": "approval_denied",
-                            "recoverable": False,
-                        })
+                    if not isinstance(decision, str) or decision == "deny":
+                        return await approval_failure(decision, reason, str(permission_request.get("detail") or "").strip())
                     if tool.permission_grant is None:
                         raise RuntimeError(f"{name} requested approval without a permission grant handler")
                     # The handler applies this call's grant; broader ones are the ledger's, per conversation.

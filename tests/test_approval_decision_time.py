@@ -5,7 +5,7 @@ import ctypes
 import json
 import logging
 import os
-from functools import partial
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,7 +13,7 @@ import pytest
 
 from agent.channels.approvals import await_chat_approval
 from agent.runtime import approval_time
-from agent.runtime.approval_inbox import ApprovalInbox
+from agent.runtime.approval_inbox import APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, ApprovalError, ApprovalInbox
 from agent.runtime.computer_policy import ComputerApprovalRequest
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 from test_backend_peer_branches import backend_functions
@@ -48,14 +48,19 @@ def _registry(request, handler, audit, grants):
 
 
 def _backend(inbox, durable_io, send, *, channel="", chat=None):
-    ns = dict(approval_time=approval_time, asyncio=asyncio, logger=logging.getLogger(__name__), os=os,
+    async def direct(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+    ns = dict(approval_time=approval_time, asyncio=asyncio, logger=logging.getLogger(__name__), os=os, time=time,
+              channel_approvals=SimpleNamespace(APPROVAL_SECONDS=300), ApprovalError=ApprovalError,
+              TERMINAL_APPROVAL_STATES=TERMINAL_APPROVAL_STATES, APPROVAL_DECISIONS=APPROVAL_DECISIONS,
+              creating_approvals=set(), approval_audits=set(), approval_deadlines={}, approval_offers={},
               pending_tool_approvals={}, pending_yolo_approvals=set(), pending_foreground_approvals=set(), pending_human_choices={},
-              approval_resolutions={}, approval_inbox=inbox, durable_io=durable_io, _send=send,
+              approval_resolutions={}, approval_inbox=inbox, durable_io=durable_io or direct, _send=send,
               tools=SimpleNamespace(yolo=False), agent_holder={}, active_channel=SimpleNamespace(get=lambda: channel),
               active_task_id="fixture", approval_choices=lambda card: card["choices"], await_chat_approval=await_chat_approval,
               active_channel_message=SimpleNamespace(get=lambda: SimpleNamespace(channel=channel)),
               channel_manager_holder={"manager": SimpleNamespace(approver=lambda _: chat)})
-    backend_functions(ns, {"request_tool_approval", "resolve_tool_approval"})
+    backend_functions(ns, {"request_tool_approval", "resolve_tool_approval", "reject_late_approval"})
     return ns
 
 
@@ -159,7 +164,7 @@ def test_live_decision_precedes_scheduling_database_and_audit_and_never_leaks(tm
     assert not ns["pending_foreground_approvals"]
     row, = inbox.list()
     assert row.state == "approved" and row.decision == choice
-    for public_decision in (stored[0], public[-1]["decision"], audit_events[-1]["decision"]):
+    for public_decision in (stored[0], next(e["decision"] for e in public if e["type"] == "approval_resolved"), audit_events[-1]["decision"]):
         assert type(public_decision) is str and public_decision == choice
     encoded = json.dumps([public, audit_events, row.public()])
     assert "decided_at" not in encoded and "frontmost_pid" not in encoded and "27182818" not in encoded
@@ -169,7 +174,7 @@ def test_live_decision_precedes_scheduling_database_and_audit_and_never_leaks(tm
     ("chat", "once", False), ("chat", "deny", False), ("desktop", "once", False),
     ("timeout", "deny", False), ("chat", "once", True),
 ])
-def test_channel_cutoff_closes_voting_not_the_winning_receipt(monkeypatch, source, choice, cancel):
+def test_channel_cutoff_closes_voting_not_the_winning_receipt(tmp_path, monkeypatch, source, choice, cancel):
     clock = Mock(return_value=10.0)
     monkeypatch.setattr(approval_time, "continuous_now", clock)
     monkeypatch.setattr(approval_time, "frontmost_pid_now", lambda: 37)
@@ -178,8 +183,8 @@ def test_channel_cutoff_closes_voting_not_the_winning_receipt(monkeypatch, sourc
         offered = asyncio.get_running_loop().create_future()
         saving, publish, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
         events, notices = [], []
-        inbox = SimpleNamespace(create=Mock(return_value=SimpleNamespace(state="pending")),
-                                resolve=Mock(return_value=None), cancel=Mock())
+        inbox = ApprovalInbox(tmp_path / "approvals.db")
+        attempts = []
 
         class Chat:
             async def ask_approval(self, _message, _prompt, answer):
@@ -190,13 +195,14 @@ def test_channel_cutoff_closes_voting_not_the_winning_receipt(monkeypatch, sourc
                 closed.set()
 
         async def durable_io(fn, *args, **kwargs):
-            if fn is inbox.resolve:
+            if fn == inbox.resolve:
+                attempts.append((args, kwargs))
                 saving.set()
                 await publish.wait()
             return fn(*args, **kwargs)
 
         ns = _backend(inbox, durable_io, events.append, channel="weixin", chat=Chat())
-        ns["await_chat_approval"] = partial(await_chat_approval, timeout=0.04)
+        ns["channel_approvals"].APPROVAL_SECONDS = 0.04
         card = {"request_id": "race", "choices": ["once", "deny"], "kind": "computer_foreground_takeover"}
         waiter = asyncio.create_task(ns["request_tool_approval"](card))
         answer = await asyncio.wait_for(offered, 1)
@@ -222,16 +228,48 @@ def test_channel_cutoff_closes_voting_not_the_winning_receipt(monkeypatch, sourc
             publish.set()
             await asyncio.wait_for(writer, 1)
 
-        if not cancel:
+        if source == "timeout":
+            with pytest.raises(ApprovalError) as caught:
+                await asyncio.wait_for(waiter, 1)
+            assert caught.value.code == "approval_timeout"
+            assert inbox.get("race").state == "timed_out"
+        elif not cancel:
             result = await asyncio.wait_for(waiter, 1)
             assert result is receipt.result() and isinstance(result, approval_time.TimedApprovalDecision)
             assert result == choice and result.private_decided_at == 10.0
             assert result.private_frontmost_pid == (37 if choice == "once" else None)
-        inbox.resolve.assert_called_once_with("race", choice)
-        assert [e["decision"] for e in events if e["type"] == "approval_resolved"] == ([] if cancel else [choice])
+        assert len(attempts) == 1 and attempts[0][0][0] == "race"
+        assert attempts[0][1]["timeout"] == (source == "timeout")
+        expected = [] if cancel else ["" if source == "timeout" else choice]
+        assert [e["decision"] for e in events if e["type"] == "approval_resolved"] == expected
         assert not ns["pending_tool_approvals"] and not ns["approval_resolutions"]
 
     asyncio.run(scenario())
+
+
+def test_reply_at_exact_channel_deadline_expires_before_dispatch(tmp_path, monkeypatch):
+    inbox = ApprovalInbox(tmp_path / "approvals.db")
+    events = []
+
+    def send(event):
+        events.append(event)
+        if event["type"] == "tool_approval_request":
+            loop = asyncio.get_running_loop()
+            with monkeypatch.context() as clock:
+                clock.setattr(loop, "time", lambda: ns["approval_deadlines"]["boundary"])
+                assert not ns["resolve_tool_approval"]("boundary", "once")
+
+    ns = _backend(inbox, None, send, channel="weixin")
+    async def scenario():
+        with pytest.raises(ApprovalError) as caught:
+            await ns["request_tool_approval"]({"request_id": "boundary", "choices": ["once", "deny"]})
+        assert caught.value.code == "approval_timeout"
+        await asyncio.gather(*ns["approval_audits"])
+
+    asyncio.run(scenario())
+    row = inbox.get("boundary")
+    assert (row.state, row.decision, row.decision_source) == ("timed_out", "", "timer")
+    assert [e["state"] for e in events if e["type"] == "approval_resolved"] == ["timed_out"]
 
 
 def test_plain_handler_is_stamped_on_return_before_audit_not_from_public_data(monkeypatch):
@@ -301,7 +339,7 @@ def test_untimed_permission_still_receives_only_the_plain_decision(monkeypatch):
 
 @pytest.mark.parametrize(("kind", "decision"), [("computer_write", "once"), ("computer_foreground_takeover", "deny"),
                                                ("computer_foreground_takeover", "not-a-decision")])
-def test_denials_and_other_requests_never_query_the_desktop(monkeypatch, kind, decision):
+def test_denials_and_other_requests_never_query_the_desktop(tmp_path, monkeypatch, kind, decision):
     read_front = Mock(side_effect=AssertionError("not a foreground approval"))
     monkeypatch.setattr(approval_time, "frontmost_pid_now", read_front)
 
@@ -312,7 +350,7 @@ def test_denials_and_other_requests_never_query_the_desktop(monkeypatch, kind, d
     async def plain(_card):
         return decision
 
-    ns = _backend(None, None, send)
+    ns = _backend(ApprovalInbox(tmp_path / "approvals.db"), None, send)
     for handler in (plain, ns["request_tool_approval"]):
         result = asyncio.run(_registry(_timed_request(kind), handler, None, []).execute("timing_fixture", {}))
         assert (result["error"] == "") == (decision == "once")
@@ -337,9 +375,9 @@ def test_missing_or_invalid_live_pid_cannot_be_replaced_by_a_later_sample(monkey
 @pytest.mark.parametrize(("choices", "reply", "expected"), [
     (["deny"], "once", "deny"), (["once", "deny"], "session", "deny"), (["once", "deny"], "once", "once"),
 ])
-def test_pending_draft_resolves_only_an_offered_human_answer(choices, reply, expected):
+def test_pending_draft_resolves_only_an_offered_human_answer(tmp_path, choices, reply, expected):
     events = []
-    ns = _backend(None, None, events.append)
+    ns = _backend(ApprovalInbox(tmp_path / "approvals.db"), None, events.append)
 
     async def scenario():
         ns["tools"].yolo = True
@@ -359,9 +397,9 @@ def test_pending_draft_resolves_only_an_offered_human_answer(choices, reply, exp
 
 
 @pytest.mark.parametrize("initial_yolo", [True, False])
-def test_script_ui_card_waits_for_a_current_human_decision(initial_yolo):
+def test_script_ui_card_waits_for_a_current_human_decision(tmp_path, initial_yolo):
     events = []
-    ns = _backend(None, None, events.append)
+    ns = _backend(ApprovalInbox(tmp_path / "approvals.db"), None, events.append)
 
     async def scenario():
         ns["tools"].yolo = initial_yolo
@@ -381,10 +419,10 @@ def test_script_ui_card_waits_for_a_current_human_decision(initial_yolo):
     asyncio.run(scenario())
 
 
-def test_automatic_answer_cannot_supply_or_refresh_a_foreground_witness(monkeypatch):
+def test_automatic_answer_cannot_supply_or_refresh_a_foreground_witness(tmp_path, monkeypatch):
     read_front = Mock(return_value=456)
     monkeypatch.setattr(approval_time, "frontmost_pid_now", read_front)
-    ns = _backend(None, None, lambda _event: None)
+    ns = _backend(ApprovalInbox(tmp_path / "approvals.db"), None, lambda _event: None)
     ns["tools"].yolo = True
 
     async def automatic(card):

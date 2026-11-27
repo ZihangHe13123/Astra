@@ -1571,6 +1571,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         }
         break;
       case "approval_resolved":
+        if (event.state === "timed_out") addMessage("system", "审批等待回复超时，这一步没有执行。");
         setApprovalRequests(approvalQueue.remove(event.request_id));
         break;
       case "approval_response_rejected":

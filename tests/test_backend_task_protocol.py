@@ -2014,7 +2014,7 @@ def test_backend_cancel_clears_pending_approval_without_side_effects(tmp_path: P
             lambda event: event.get("type") == "approval_response_rejected"
             and event.get("request_id") == approval["request_id"]
         )
-        assert "no longer attached" in rejected["reason"]
+        assert "这张审批已经结束，需要重新请求" in rejected["reason"]
         assert not target.exists()
         persisted_after_rejection = ApprovalInbox(tmp_path / "approvals.db").get(
             approval["request_id"]

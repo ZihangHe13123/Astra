@@ -261,7 +261,7 @@ export type PyEvent =
   | {
       type: "approval_resolved";
       request_id: string;
-      state: "approved" | "denied" | "cancelled" | "orphaned";
+      state: "approved" | "denied" | "cancelled" | "orphaned" | "timed_out";
       decision?: "once" | "task" | "session" | "always" | "deny" | "";
     }
   | {
@@ -490,7 +490,7 @@ export type TuiCommand =
   | { type: "connect_provider"; request_id: string; route_id: string; base_url: string; api_key: string; api_key_env: string }
   | { type: "cancel_connection"; request_id: string }
   | { type: "event_replay"; after_cursor: number; limit?: number }
-  | { type: "tool_approval_response"; request_id: string; decision: "once" | "task" | "session" | "always" | "deny" }
+  | { type: "tool_approval_response"; request_id: string; delivery_id?: string; decision: "once" | "task" | "session" | "always" | "deny" }
   | { type: "user_question_response"; request_id: string; answers: UserQuestionAnswer[] }
   | { type: "user_question_cancel"; request_id: string }
   | { type: "user_question_editing"; request_id: string; editing: boolean }
