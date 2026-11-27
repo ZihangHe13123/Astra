@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import secrets
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -81,7 +80,7 @@ class ChatApproval:
     resolve_delivery: Callable[[str, str], object] | None = None
     reject_late: Callable[[str, str], None] | None = None
     outcome: ChatApprovalOutcome = field(default_factory=ChatApprovalOutcome)
-    code: str = field(default_factory=lambda: secrets.token_hex(6))
+    code: str = ""
     withdrawn: Callable[[], bool] | None = None
     on_delivery: Callable[[], None] | None = None
 
@@ -255,12 +254,15 @@ async def await_chat_approval(
         registration = owner = ChatApproval(message, answer, resolve_delivery=answer, reject_late=reject_late,
                                            outcome=outcome or ChatApprovalOutcome(finished=loop.create_future()),
                                            withdrawn=withdrawn, on_delivery=start_reply_clock)
-        reply_code = registration.code if message.channel == "weixin" else ""
 
         async def present() -> None:
             nonlocal sending, can_send
             try:
                 try:
+                    allocate_code = getattr(approver, "allocate_approval_code", None)
+                    if allocate_code is not None:
+                        registration.code = allocate_code(message)
+                    reply_code = registration.code
                     if has_draft:
                         private = not message.is_group and bool(message.sender_id) and message.sender_id == message.conversation_id
                         prompt, can_send = _chat_offer(request, timeout, private=private,

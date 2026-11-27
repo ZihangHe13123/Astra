@@ -585,7 +585,7 @@ def test_numbered_reply_to_answered_card_still_audits_the_original(tmp_path):
         del undated["create_time_ms"]
         run.ilink.inbound.put(undated)
         wait_chat(run, lambda texts: any("重新回复" in t for t in texts))
-        code = re.search(r"#[0-9a-f]{12}\b", run.ilink.replies_to(OWNER)[-1]).group()
+        code = re.search(r"#[0-9]{4}\b", run.ilink.replies_to(OWNER)[-1]).group()
         answer(run, "deny")
         assert tool_result(run)["code"] == "approval_denied"
         wait_chat(run, lambda texts: "saved" in texts)
@@ -659,7 +659,7 @@ def test_delayed_weixin_reply_is_audited_on_original_card(tmp_path, first_outcom
         run.wait(lambda e: e.get("type") == "fixture_offer_delivered" and e["message_id"] == "req")
         first = run.rid
         # The user composed this during A. The transport holds it until B is visible.
-        code = re.search(r"卡号 (#[0-9a-f]{12})", run.ilink.replies_to(OWNER)[-1]).group(1)
+        code = re.search(r"卡号 (#[0-9]{4})$", run.ilink.replies_to(OWNER)[-1]).group(1)
         delayed = run.ilink.text_message(f"同意{code}" if first_outcome == "deny" else "同意", message_id="late-A")
         run.ilink.clock_ms += 3000
         if first_outcome == "deny":
@@ -764,7 +764,7 @@ def test_old_and_new_backends_share_inbox_without_releasing_orphaned_call(tmp_pa
             assert row(run) == before and not invocations(run) and not run.target.exists() and not run.grants.exists()
             run.ilink.inbound.put(run.ilink.text_message("好的", message_id="chat-after-orphan"))
             wait_chat(run, lambda texts: texts.count("saved") >= 2)
-            code = re.search(r"卡号 (#[0-9a-f]{12})", next(t for t in run.ilink.replies_to(OWNER)
+            code = re.search(r"卡号 (#[0-9]{4})$", next(t for t in run.ilink.replies_to(OWNER)
                                                       if t.startswith("需要你批准"))).group(1)
             run.ilink.inbound.put(run.ilink.text_message(f"好的{code}", message_id="late-orphan"))
             run.wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == run.rid)
@@ -786,7 +786,7 @@ def test_parallel_read_calls_share_a_weixin_approval_queue(tmp_path, desktop_ans
         wait_chat(run, lambda texts: any("后面还有 1 张待批" in t for t in texts), timeout=3)
         prompts = lambda: [s for s in run.ilink.replies_to(OWNER) if s.startswith("需要你批准")]
         first_prompt, = prompts()
-        first_code = re.search(r"卡号 (#[0-9a-f]{12})", first_prompt).group(1)
+        first_code = re.search(r"卡号 (#[0-9]{4})$", first_prompt).group(1)
         first, = [call for call in cards if call in first_prompt]
         second, = [call for call in cards if call != first]
         inbox = ApprovalInbox(run.db)
@@ -806,7 +806,7 @@ def test_parallel_read_calls_share_a_weixin_approval_queue(tmp_path, desktop_ans
         if not desktop_answers_follower:
             wait_chat(run, lambda texts: len(prompts()) == 2)
             assert second in prompts()[1] and inbox.get(cards[second]).state == "pending"
-            second_code = re.search(r"卡号 (#[0-9a-f]{12})", prompts()[1]).group(1)
+            second_code = re.search(r"卡号 (#[0-9]{4})$", prompts()[1]).group(1)
             assert second_code != first_code
             run.ilink.inbound.put(old)
             run.wait(lambda e: e.get("type") == "approval_response_rejected" and e["request_id"] == cards[first])
@@ -815,7 +815,7 @@ def test_parallel_read_calls_share_a_weixin_approval_queue(tmp_path, desktop_ans
             del ambiguous["create_time_ms"]
             run.ilink.inbound.put(ambiguous)
             wait_chat(run, lambda texts: any("重新回复" in t and "#" in t for t in texts))
-            code = re.search(r"#[0-9a-f]{12}\b", run.ilink.replies_to(OWNER)[-1]).group()
+            code = re.search(r"#[0-9]{4}\b", run.ilink.replies_to(OWNER)[-1]).group()
             assert code == second_code and inbox.get(cards[second]).state == "pending"
             run.ilink.inbound.put(run.ilink.text_message(f"同意 {code}", message_id="second-yes"))
             result = tool_result(run)

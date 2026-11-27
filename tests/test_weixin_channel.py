@@ -2100,7 +2100,7 @@ def test_wire_creation_time_and_card_bound_retry(ilink, tmp_path):
                 await until(lambda expected=index + 1: sum("重新回复" in t for t in ilink.replies_to(OWNER)) == expected,
                             "ambiguous reply stays pending and gets a retry instruction")
             assert choices == ["once"] and not b.closed
-            code = re.search(r"#[0-9a-f]{12}\b", ilink.replies_to(OWNER)[-1]).group()
+            code = re.search(r"#[0-9]{4}\b", ilink.replies_to(OWNER)[-1]).group()
             await channel.end_approval(b)
             c = ChatApproval(message, choices.append)
             assert await channel.ask_approval(message, "审批 C", c)
@@ -2110,7 +2110,7 @@ def test_wire_creation_time_and_card_bound_retry(ilink, tmp_path):
             del missing_time["create_time_ms"]
             ilink.inbound.put(missing_time)
             await until(lambda: "重新回复" in ilink.replies_to(OWNER)[-1], "retry for C")
-            current = re.search(r"#[0-9a-f]{12}\b", ilink.replies_to(OWNER)[-1]).group()
+            current = re.search(r"#[0-9]{4}\b", ilink.replies_to(OWNER)[-1]).group()
             assert current != code and choices == ["once"]
             bound = ilink.text_message(f"同意 {current}")
             del bound["create_time_ms"]
@@ -2241,8 +2241,8 @@ def test_missing_ilink_response_clock_requires_a_card_bound_answer(ilink, tmp_pa
             ilink.inbound.put(ilink.text_message("同意"))
             await until(lambda: any("重新回复" in text for text in ilink.replies_to(OWNER)), "clock unavailable")
             assert not a.closed and choices == []
-            assert "空格可省略，支持全角＃和大小写字母" in ilink.replies_to(OWNER)[-1]
-            code = re.search(r"#[0-9a-f]{12}\b", ilink.replies_to(OWNER)[-1]).group()
+            assert "空格可省略，也可以用全角＃" in ilink.replies_to(OWNER)[-1]
+            code = re.search(r"#[0-9]{4}\b", ilink.replies_to(OWNER)[-1]).group()
             ilink.inbound.put(ilink.text_message(f"同意 {code}"))
             await until(lambda: choices == ["once"], "card-bound fresh approval")
             await channel.end_approval(a)
@@ -2289,7 +2289,8 @@ def test_weixin_queue_fifo_and_counts_are_private_to_each_sender():
 
 
 @pytest.mark.parametrize("prefix, hash_mark, upper", [("", "#", False), ("", "＃", True), (" ", "#", True)])
-def test_numbered_reply_accepts_phone_keyboards(prefix, hash_mark, upper):
+@pytest.mark.parametrize("card_code", ["0123", "abcdef123abc", "012345678901"])
+def test_numbered_reply_accepts_phone_keyboards(prefix, hash_mark, upper, card_code):
     from agent.channels.approvals import ChatApproval
 
     async def scenario():
@@ -2298,13 +2299,74 @@ def test_numbered_reply_accepts_phone_keyboards(prefix, hash_mark, upper):
             pass
         channel = _inert_approval_adapter(send)
         origin = ChannelMessage("weixin", OWNER, OWNER, "fixture")
-        card = ChatApproval(origin, choices.append, code="abcdef123abc")
+        card = ChatApproval(origin, choices.append, code=card_code)
         assert await channel.ask_approval(origin, "审批", card)
         code = card.code.upper() if upper else card.code
         tagged = {"from_user_id": OWNER, "message_id": "tag", "item_list": [
             {"type": 1, "text_item": {"text": f"同意{prefix}{hash_mark}{code}"}}]}
         assert await channel._answered_approval(tagged) and choices == ["once"]
         await channel.end_approval(card)
+
+    asyncio.run(scenario())
+
+
+def test_four_digit_codes_avoid_queued_and_recent_collisions(monkeypatch):
+    from agent.channels import weixin
+    from agent.channels.approvals import await_chat_approval
+
+    monkeypatch.setattr(weixin.secrets, "randbelow", lambda _space: 7)
+    monkeypatch.setattr(weixin, "_SEEN_LIMIT", 1)  # Evict A's reply record before showing C.
+
+    async def scenario():
+        sent, pending = [], []
+
+        async def send(_client, _account, sender, prompt):
+            sent.append((sender, prompt))
+
+        channel = _inert_approval_adapter(send)
+
+        def start(title, sender=OWNER):
+            decision = asyncio.get_running_loop().create_future()
+            message = ChannelMessage("weixin", sender, sender, "fixture")
+            task = asyncio.create_task(await_chat_approval(
+                channel, message, {"approval_title": title}, decision, decision.set_result, timeout=5))
+            pending.append(task)
+            return decision, task
+
+        def printed(sender, title):
+            return [text.splitlines()[-1] for to, text in sent if to == sender and text.startswith(f"需要你批准：{title}")]
+
+        try:
+            first, a = start("候选 A")
+            await until(lambda: printed(OWNER, "候选 A"), "first code was sent")
+            second, b = start("候选 B")
+            await until(lambda: (OWNER, "后面还有 1 张待批") in sent, "B queued")
+            third, c = start("候选 C")
+            await until(lambda: (OWNER, "后面还有 2 张待批") in sent, "C queued")
+            other, separate = start("另一人", STRANGER)
+            await until(lambda: printed(STRANGER, "另一人"), "other sender gets a card")
+            assert printed(OWNER, "候选 A") == printed(STRANGER, "另一人") == ["卡号 #0007"]
+            for choice, task, title, code in ((first, a, "候选 B", "0008"), (second, b, "候选 C", "0009")):
+                choice.set_result("deny")
+                assert await task == "deny"
+                await until(lambda title=title: printed(OWNER, title), f"{title} promoted")
+                assert printed(OWNER, title) == [f"卡号 #{code}"]
+
+            fourth, d = start("候选 D")
+            third.set_result("deny")
+            assert await c == "deny"
+            await until(lambda: printed(OWNER, "候选 D"), "fourth code was sent")
+            assert printed(OWNER, "候选 D") == ["卡号 #0010"]
+            replay = {"from_user_id": OWNER, "message_id": "evicted-code",
+                      "item_list": [{"type": 1, "text_item": {"text": "同意#0007"}}]}
+            assert await channel._answered_approval(replay) and not fourth.done()
+            fourth.set_result("deny")
+            other.set_result("deny")
+            assert await d == await separate == "deny"
+        finally:
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     asyncio.run(scenario())
 

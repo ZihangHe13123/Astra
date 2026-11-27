@@ -83,6 +83,7 @@ _CDN_HOSTS = frozenset({
 })
 _SEEN_LIMIT = 512
 _LATE_APPROVAL_SECONDS = 300.0
+_APPROVAL_CODE_COUNT = 10_000
 _SEND_ATTEMPTS = 4
 # How often a backend that polls checks whether the desktop's channel host wants the channel,
 # and how long it then keeps answering what it already took from WeChat before handing over.
@@ -917,6 +918,8 @@ class WeixinAdapter(ChannelAdapter):
         self._approval_queues: dict[str, _WeixinApprovalQueue] = {}
         # All delivery addresses still identify numbered replies and replies received during the next card.
         self._approval_history: deque[tuple[float, _WeixinOffer]] = deque(maxlen=_SEEN_LIMIT)
+        # Do not reuse a printed number if its reply record was evicted early.
+        self._retired_approval_codes: deque[tuple[float, tuple[str, str], str]] = deque()
         self._poll_second: int | None = None
         self._poll_timing: _IlinkTiming | None = None
         self._typing_paused: set[str] = set()
@@ -1326,6 +1329,24 @@ class WeixinAdapter(ChannelAdapter):
     def approval_prompt_limit(self) -> int:
         return self.config.max_output_chars
 
+    def allocate_approval_code(self, message: ChannelMessage) -> str:
+        sender = message.sender_id
+        account = self._account
+        peer = (account.account_id if account is not None else "", sender)
+        cutoff = time.monotonic() - _LATE_APPROVAL_SECONDS
+        while self._retired_approval_codes and self._retired_approval_codes[0][0] <= cutoff:
+            self._retired_approval_codes.popleft()
+        used = {code for _, recipient, code in self._retired_approval_codes if recipient == peer}
+        queue = self._approval_queues.get(sender)
+        if queue is not None:
+            used.update(card.code for card in queue.cards)
+        start = secrets.randbelow(_APPROVAL_CODE_COUNT)
+        for offset in range(_APPROVAL_CODE_COUNT):
+            code = f"{(start + offset) % _APPROVAL_CODE_COUNT:04d}"
+            if code not in used:
+                return code
+        raise WeixinError("no recent WeChat approval number is available")
+
     def _dequeue_approval(self, sender: str, owner: ChatApproval) -> None:
         queue = self._approval_queues.get(sender)
         if queue is None or owner not in queue.cards:
@@ -1364,6 +1385,8 @@ class WeixinAdapter(ChannelAdapter):
         if not sender or message is not answer.message or not answer.can_present:
             return False
         account, client = self._account, self._client
+        if not answer.code:
+            answer.code = self.allocate_approval_code(message)
         queue = self._approval_queues.setdefault(sender, _WeixinApprovalQueue())
         if answer in queue.cards:
             return False
@@ -1450,7 +1473,10 @@ class WeixinAdapter(ChannelAdapter):
         self._typing_paused.discard(sender)
         offer.owner = None
         if offer.attempted:
-            self._approval_history.append((time.monotonic(), offer))
+            closed_at = time.monotonic()
+            self._approval_history.append((closed_at, offer))
+            if len(offer.code) == 4:
+                self._retired_approval_codes.append((closed_at, offer.peer, offer.code))
 
     def _recent_offers(self, peer: tuple[str, str]) -> list[_WeixinOffer]:
         cutoff = time.monotonic() - _LATE_APPROVAL_SECONDS
@@ -1493,7 +1519,7 @@ class WeixinAdapter(ChannelAdapter):
         if item.get("type") != _ITEM_TEXT or item.get("ref_msg") or not isinstance(item.get("text_item"), dict):
             return False
         text = str(item["text_item"].get("text") or "").strip()
-        tagged = re.fullmatch(r"(.+?)\s*[#＃]([0-9a-fA-F]{12})", text)
+        tagged = re.fullmatch(r"(.+?)\s*[#＃]([0-9]{4}|[0-9a-fA-F]{12})", text)
         decision = approval_reply(tagged[1] if tagged else text)
         if decision is None:
             return False
@@ -1594,7 +1620,7 @@ class WeixinAdapter(ChannelAdapter):
             branch = "closed_card"
         elif active.owner.delivered:
             notice = ("无法确定答复对应哪张审批。请核对当前卡片后重新回复原选项，"
-                      f"并在末尾加上 #{active.code}。空格可省略，支持全角＃和大小写字母。")
+                      f"并在末尾加上 #{active.code}。空格可省略，也可以用全角＃。")
             branch = "requires_code"
         else:
             notice = "当前审批无法接收这条答复，请等审批卡送达后重新回复。"
