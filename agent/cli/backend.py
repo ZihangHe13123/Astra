@@ -110,7 +110,7 @@ from agent.runtime.user_questions import UserQuestionBroker
 from agent.runtime.tools.jobs import person_words, register_jobs_tool
 from agent.runtime.tools.calendar import register_calendar_tool
 from agent.runtime.tools.mail import register_mail_tool
-from agent.runtime.tools.registry import ToolDef, ToolRegistry
+from agent.runtime.tools.registry import ToolDef, ToolRegistry, current_approval_snapshot
 from agent.cli.session_lifecycle import ControlledRestart, RESTART_EXIT_CODE
 from agent.runtime.background_completion import BackgroundCompletions, wake_display, wake_prompt
 from agent.runtime.jobs.host import JobsHost
@@ -157,6 +157,8 @@ from agent.runtime.tools.goals import register_goal_tools
 from agent.runtime.tools.plans import register_plan_tools
 from agent.runtime.tools.user_questions import register_user_question_tools
 from agent.runtime.memory_consolidation import MemoryConsolidator
+from agent.runtime.auto_review import ReviewInput, ReviewRoute, ShadowReviewer, set_shadow_enabled, shadow_settings
+from agent.runtime.anthropic_wire import PROVIDER_NAME as ANTHROPIC_PROVIDER_NAME
 from agent.runtime.session_handoff import generate_handoff, save_handoff
 from agent.runtime.session_store import SessionStore
 from agent.runtime.conversation_branches import ConversationBranches, branch_scope
@@ -463,7 +465,11 @@ def _is_consolidation_command(command: str) -> bool:
 
 def _is_setting_command(command: str) -> bool:
     """Installation settings answered with a status in every mode, during a turn and while a restart drains."""
-    return _is_consolidation_command(command) or is_weixin_command(command)
+    return _is_consolidation_command(command) or _is_shadow_approval_command(command) or is_weixin_command(command)
+
+
+def _is_shadow_approval_command(command: str) -> bool:
+    return command.lower().split(maxsplit=2)[:2] == ["/approval", "shadow"]
 
 
 # Window commands that act through the agent itself, not only on the window's conversation: they end, clear,
@@ -1289,6 +1295,31 @@ async def _main(startup_started: float):
         approval_resolutions[request_id] = asyncio.create_task(resolve(), name="approval-resolution")
         return True
 
+    def review_route(model_key: str) -> ReviewRoute | None:
+        entry = configured_model_catalog().resolve_persisted(model_key)
+        if entry is None or entry.provider_id != "claude-api" or entry.profile.provider != ANTHROPIC_PROVIDER_NAME:
+            return None
+        api_key = entry.profile.api_key()
+        if not api_key:
+            return None
+        preferences = UsagePreferences(model_settings_path())
+        prices = preferences.prices() if preferences.currency().upper() in {"USD", "$", "US$"} else {}
+        return ReviewRoute(entry.model_id, entry.base_url, api_key, prices.get(entry.key, prices.get(entry.model_id, {})))
+
+    shadow_reviewer = ShadowReviewer(approval_inbox, model_settings_path(), review_route) if approval_inbox else None
+
+    def capture_approval_snapshot(request: dict, tool: ToolDef, args: dict) -> ReviewInput | None:
+        if shadow_reviewer is None or not shadow_settings(shadow_reviewer.settings_path)[0]:
+            return None
+        context = agent_holder["agent"].context if agent_holder and agent_holder.get("agent") else None
+        candidate = ToolRegistry.persistence_safe_args(tool, args) if tool.argument_persistence != "durable" else None
+        env_file = os.environ.get("ASTRA_ENV_FILE")
+        safety_paths = (shadow_reviewer.settings_path, shadow_reviewer.inbox.path)
+        if env_file:
+            safety_paths += (Path(env_file).expanduser(),)
+        return shadow_reviewer.prepare(request, context, arguments=args, candidate_arguments=candidate,
+                                       state_dir=state_dir(), safety_paths=safety_paths)
+
     async def request_tool_approval(request: dict) -> str:
         channel_name = active_channel.get()
         if approval_inbox is None:
@@ -1347,6 +1378,13 @@ async def _main(startup_started: float):
                 "state": persisted.state,
                 "choices": choices,
             })
+            if shadow_reviewer is not None:
+                try:
+                    shadow = current_approval_snapshot(request_id)
+                    if isinstance(shadow, ReviewInput):
+                        shadow_reviewer.enqueue(persisted, shadow)
+                except Exception as exc:
+                    logger.warning("approval shadow enqueue failed error_type=%s", type(exc).__name__)
             if tools.yolo and request_id in pending_yolo_approvals:
                 # YOLO may have been enabled while the inbox write was waiting.
                 resolve_tool_approval(request_id, "once", human=False)
@@ -1387,6 +1425,7 @@ async def _main(startup_started: float):
             pending_human_choices.pop(request_id, None)
 
     tools.set_approval_handler(request_tool_approval)
+    tools.approval_snapshot_builder = capture_approval_snapshot
     # "以后都允许" rules the person adds from a card (settings.json), and when a card may offer one.
     tools.grants.rules = AllowRules(model_settings_path())
     if approval_inbox is not None:
@@ -4574,6 +4613,21 @@ async def _main(startup_started: float):
                     voice.report(force=True, message=message, error=error)
                 elif _is_consolidation_command(c):
                     _consolidation_command(c)
+                elif _is_shadow_approval_command(c):
+                    parts = c.lower().split()
+                    action = parts[2] if len(parts) == 3 else ""
+                    error = ""
+                    path = model_settings_path()
+                    if action in {"on", "off"}:
+                        try:
+                            await durable_io(set_shadow_enabled, path, action == "on")
+                        except OSError:
+                            error = "Could not update approval shadow review settings."
+                    elif action != "status":
+                        error = "Usage: /approval shadow on|off|status"
+                    enabled, model, _ = shadow_settings(path)
+                    _send({"type": "approval_shadow_status", "enabled": enabled, "model": model, "error": error,
+                           "message": "" if error else f"Approval shadow review: {'on' if enabled else 'off'}."})
                 elif is_weixin_command(c):
                     await weixin_commands.handle(c)
                 elif c == "/bar" or c.startswith("/bar "):
@@ -5082,6 +5136,8 @@ async def _main(startup_started: float):
             await asyncio.gather(*pending_resolutions, return_exceptions=True)
         if approval_audits:
             await asyncio.gather(*list(approval_audits), return_exceptions=True)
+        if shadow_reviewer is not None:
+            await shadow_reviewer.close()
         if approval_inbox is not None:
             await durable_io(approval_inbox.close)
         await delegate_mailbox.cancel_all()

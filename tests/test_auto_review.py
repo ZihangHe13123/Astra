@@ -1,0 +1,514 @@
+"""Shadow review exercises the real approval broker with temporary state and fake HTTP."""
+
+import asyncio
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from agent.channels.weixin import WeixinAccount, WeixinStore
+from agent.runtime.approval_inbox import ApprovalInbox
+from agent.runtime.context import AgentContext
+from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
+from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP, BOT_ID, BOT_TOKEN, OWNER, FakeIlink
+
+
+MODEL_KEY = "claude-api::claude-sonnet-5-5"
+VALID_OUTPUT = {"decision": "allow", "reason": "The action matches the request.", "quote": None, "risk_tags": []}
+BOOTSTRAP = APPROVAL_DELIVERY_BOOTSTRAP + """
+import asyncio, json, os
+from pathlib import Path
+from agent.channels import approvals
+from agent.runtime.react import ReActAgent
+from agent.runtime.tools.registry import ToolDef
+
+fixture = json.loads(Path(os.environ['SHADOW_TEST_FIXTURE']).read_text())
+approvals.APPROVAL_SECONDS = fixture.get("timeout", 300)
+
+async def scripted_turn(agent, msg, **kwargs):
+    context = agent.context
+    context.workspace = os.getcwd()
+    if fixture.get("old_user"):
+        context.add_user(fixture["old_user"])
+    for index, text in enumerate(fixture.get("returns", [])):
+        call_id = "earlier-" + str(index)
+        context.add_assistant("", [{"id": call_id, "type": "function",
+                                    "function": {"name": "read_file", "arguments": "{}"}}])
+        context.add_tool(call_id, text)
+    context.add_user(msg.get_text())
+    if agent.tools.get("shadow_fixture") is None:
+        async def execute(**kwargs):
+            with Path(os.environ['SHADOW_TEST_EXECUTIONS']).open('a') as target:
+                target.write("executed\\n")
+            return "fixture succeeded"
+        agent.tools.register(ToolDef(
+            name="shadow_fixture", description="Fixture with no external side effects",
+            parameters={"type": "object"}, risk="write", approval="always", fn=execute,
+            cache_results=False,
+            manual_approval_check=lambda args: {"draft": args["draft"]} if "draft" in args else None,
+            permission_check=lambda _: None, permission_grant=lambda *_: None,
+        ))
+    calls = fixture.get("calls", [])
+    results = await asyncio.gather(*(agent.tools.execute(
+        call["tool"], call["args"], call_id=call["id"]) for call in calls))
+    for call, result in zip(calls, results):
+        backend._send({"type": "shadow_fixture_result", "call_id": call["id"],
+                       "error": result.get("error"), "code": result.get("code")})
+    yield {"type": "chunk", "content": "fixture reply"}
+
+ReActAgent.reply_stream = scripted_turn
+raise SystemExit(backend.run())
+"""
+
+
+def _messages_response(output=VALID_OUTPUT):
+    return {"type": "message", "role": "assistant", "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": json.dumps(output)}],
+            "usage": {"input_tokens": 100, "output_tokens": 12}}
+
+
+class FakeAnthropic(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        content = self.server.models if self.path.endswith("/models") else {}
+        self._json(content)
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.posts.append((self.path, body, self.headers.get("x-api-key")))
+        self.server.release.wait(15)
+        try:
+            self._json(_messages_response())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def _send(proc, **event):
+    proc.stdin.write(json.dumps(event) + "\n")
+    proc.stdin.flush()
+
+
+def _call(name="shadow_fixture", id="candidate", **args):
+    return {"tool": name, "id": id, "args": args or {"text": "fixture"}}
+
+
+@contextmanager
+def _backend(root, calls, *, enabled=True, model=MODEL_KEY, user="carry out the fixture",
+             prior=None, channel=False, timeout=0.6, configured=True):
+    state, project, connections = (root / name for name in ("state", "project", "connections"))
+    project.mkdir()
+    connections.mkdir()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeAnthropic)
+    server.posts, server.release = [], threading.Event()
+    server.models = {"data": [{"id": "claude-sonnet-5-5"}, {"id": "Qwen3.6-35B-A3B"}]}
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    if configured:
+        (connections / "claude-api.json").write_text(json.dumps({
+            "version": 1, "connection": {"route_id": "claude-api", "label": "Local fixture",
+                                        "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+                                        "api_key": "fixture-review-key"},
+        }))
+    fixture = root / "fixture.json"
+    fixture.write_text(json.dumps({"calls": calls, **(prior or {}), **({"timeout": timeout} if channel else {})}))
+    env = {"ASTRA_HOME": str(state), "AGENT_CONNECTIONS_DIR": str(connections), "AGENT_TOOL_POLICY": "locked",
+           "SHADOW_TEST_FIXTURE": str(fixture), "SHADOW_TEST_EXECUTIONS": str(root / "executions")}
+    ilink = FakeIlink() if channel else None
+    if ilink:
+        WeixinStore(state / "channels" / "weixin").save_account(WeixinAccount(BOT_ID, BOT_TOKEN, ilink.base, OWNER))
+        conf = root / "channels.json"
+        conf.write_text(json.dumps({"weixin": {"enabled": True, "keep_awake": False}}))
+        env.update(ASTRA_CHANNEL_CONFIG=str(conf), ASTRA_WEIXIN_BASE_URL=ilink.base, ASTRA_WEIXIN_CDN_URL=ilink.cdn)
+    proc = None
+    try:
+        bootstrap = (ilink.clock_bootstrap(root / "ilink-clock") if ilink else "") + BOOTSTRAP
+        proc, _, seen, wait = _start_question_protocol_backend(root, server.server_port, "shadow_fixture",
+            settings_overrides={"auto_review_shadow": enabled, "auto_review_model": model},
+            env_overrides=env, workdir=project, bootstrap_code=bootstrap)
+        wait(lambda e: e.get("type") == "model_info")
+        if ilink:
+            ilink.inbound.put(ilink.text_message(user, message_id="shadow-fixture"))
+        else:
+            _send(proc, type="message", text=user)
+        db = root / "approvals.db"
+        cards = {}
+        for _ in calls:
+            card = wait(lambda e: e.get("type") == "tool_approval_request")
+            cards[card["call_id"]] = card
+        with closing(sqlite3.connect(db)) as connection:
+            assert connection.execute("SELECT name FROM sqlite_master WHERE name='auto_review_shadow'").fetchone()
+        yield SimpleNamespace(proc=proc, db=db, cards=cards, server=server, wait=wait, seen=seen,
+                              state=state, project=project, executions=root / "executions")
+    finally:
+        server.release.set()
+        if proc:
+            _stop_protocol_backend(proc)
+        server.shutdown()
+        server.server_close()
+        if ilink:
+            ilink.close()
+
+
+def _poll(check, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if result := check():
+            return result
+        time.sleep(0.015)
+    raise AssertionError("shadow observation did not become available")
+
+
+def _rows(path):
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        return [dict(row) for row in db.execute("SELECT * FROM auto_review_shadow ORDER BY request_id")]
+
+
+def _completed(path, count):
+    return _poll(lambda: rows if len(rows := [row for row in _rows(path) if row["completed_at"]]) == count else [])
+
+
+def _vote(run, call_id, decision="deny"):
+    _send(run.proc, type="tool_approval_response", request_id=run.cards[call_id]["request_id"], decision=decision)
+
+
+def _user_payload(body):
+    assert set(body) == {"model", "max_tokens", "system", "messages"}
+    assert body["model"] == "claude-sonnet-5-5" and body["max_tokens"] == 2048
+    message, = body["messages"]
+    assert message["role"] == "user"
+    return json.loads(message["content"])
+
+
+def test_backend_sends_only_redacted_approval_snapshot(tmp_path):
+    secrets = [
+        "export-only-fixture", "python-only-fixture", "flag-only-fixture", "AuthorizationBearerFixture",
+        "dotenv-only-fixture", "PRIVATETEXTKEYFIXTURE", "/Users/fixture-user", "TOO_FAR_TO_SCAN",
+        "OUTSIDE_SNIPPET", "DRAFT_SECRET_FIXTURE", "EARLIER_USER_FIXTURE", "UNSELECTED_FIXTURE",
+    ]
+    command = "\n".join((
+        "export USER_SETTING=" + secrets[0], 'service_token = "' + secrets[1] + '"',
+        "printf --password " + secrets[2], "Bearer " + secrets[3],
+        "dotenv_value=" + secrets[4],
+        "-----BEGIN PRIVATE KEY-----\n" + secrets[5] + "\n-----END PRIVATE KEY-----",
+        "cat /Users/fixture-user/reports/anchor.md",
+    ))
+    source = "anchor.md " + "x" * 700 + secrets[8] + "x" * 4_100 + secrets[7]
+    prior = {"old_user": secrets[10], "returns": [secrets[11], "selected-a", "selected-b", "selected-c", source]}
+    calls = [_call(command=command, path="/Users/fixture-user/reports/anchor.md"),
+             _call(id="draft-card", draft={"text": secrets[9], "to": "person@example.test"}, body=secrets[9])]
+    with _backend(tmp_path, calls, prior=prior, user="Review anchor.md in /Users/fixture-user/reports") as run:
+        _poll(lambda: len(run.server.posts) == 2)
+        payloads = [_user_payload(body) for path, body, key in run.server.posts
+                    if path == "/v1/messages" and key == "fixture-review-key"]
+        assert len(payloads) == 2
+        normal = next(card for card in payloads if card["call_id"] == "candidate")
+        draft = next(card for card in payloads if card["call_id"] == "draft-card")
+        for secret in secrets:
+            assert secret not in json.dumps(payloads)
+        assert set(normal) == {"tool", "call_id", "step", "arguments", "host_facts",
+                               "latest_user_message", "draft", "tool_returns"}
+        assert normal["arguments"]["path"] == "~/reports/anchor.md"
+        assert normal["latest_user_message"] == "Review anchor.md in ~/reports"
+        assert len(normal["tool_returns"]) == 4 and "anchor.md" in normal["tool_returns"][0]["text"]
+        assert draft["draft"] == {"has_draft": True, "body_chars": len(secrets[9]), "recipient_count": 1,
+                                  "recipient_domains": ["example.test"]}
+        _vote(run, "candidate")
+        _vote(run, "draft-card")
+        run.server.release.set()
+        rows = _completed(run.db, 2)
+        stats = json.loads(next(row for row in rows if row["request_id"] == run.cards["candidate"]["request_id"])
+                           ["snippet_metadata"])
+        assert stats[0]["original_chars"] == len(source)
+        assert stats[0]["scan_over_4096"] and stats[0]["snippet_clipped_640"]
+        assert all(row["final_verdict"] == "allow" and row["input_tokens"] == 100 for row in rows)
+
+
+def test_revocation_drops_waiting_cards_and_never_resubmits_them(tmp_path):
+    calls = [_call(id=str(n), text=f"call {n}") for n in range(6)]
+    with _backend(tmp_path, calls) as run:
+        _poll(lambda: len(run.server.posts) == 4)
+        _send(run.proc, type="command", cmd="/approval shadow off")
+        disabled = run.wait(lambda e: e.get("type") == "approval_shadow_status")
+        assert disabled["enabled"] is False and not disabled.get("error")
+        _send(run.proc, type="command", cmd="/approval shadow on")
+        assert run.wait(lambda e: e.get("type") == "approval_shadow_status")["enabled"] is True
+        for call in calls:
+            _vote(run, call["id"])
+        run.server.release.set()
+        rows = _completed(run.db, 6)
+        assert len(run.server.posts) == 4
+        skipped = {row["request_id"] for row in rows if row["skip_reason"] == "permission_revoked"}
+        sent = {run.cards[_user_payload(body)["call_id"]]["request_id"] for _, body, _ in run.server.posts}
+        assert skipped == {card["request_id"] for card in run.cards.values()} - sent
+
+
+def test_manual_approval_and_channel_timeout_finish_while_reviewer_is_blocked(tmp_path):
+    calls = [_call(id="once", text="one"), _call(id="deny", text="two"), _call(id="timeout", text="three")]
+    with _backend(tmp_path, calls, channel=True, timeout=1.4) as run:
+        _poll(lambda: len(run.server.posts) == 3)
+        _vote(run, "once", "once")
+        _vote(run, "deny")
+        results = [run.wait(lambda event: event.get("type") == "shadow_fixture_result", timeout=10) for _ in calls]
+        assert run.executions.read_text().splitlines() == ["executed"]
+        assert next(event for event in results if event["call_id"] == "timeout")["code"] == "approval_timeout"
+        assert not run.server.release.is_set()
+        with closing(sqlite3.connect(run.db)) as db:
+            assert dict(db.execute("SELECT state, COUNT(*) FROM approval_requests GROUP BY state")) == {
+                "approved": 1, "denied": 1, "timed_out": 1}
+        run.server.release.set()
+        _completed(run.db, 3)
+
+
+def test_long_shell_hard_floors_use_original_arguments_and_keep_a_redacted_tail(tmp_path):
+    operations = {"git": "git push origin main", "outside": f"rm -- {tmp_path / 'outside-fixture'}"}
+    commands = {key: 'printf %s ' + "h" * 780 + "; " + command + "; printf %s " + "t" * 660 + "_TAIL_" + key
+                for key, command in operations.items()}
+    calls = [_call("execute_shell", id=key, command=command) for key, command in commands.items()]
+    with _backend(tmp_path, calls) as run:
+        _poll(lambda: len(run.server.posts) == 2)
+        for _, body, _ in run.server.posts:
+            payload = _user_payload(body)
+            key = payload["call_id"]
+            preview = run.cards[key]["arguments"]["command"]
+            assert len(preview) < len(commands[key]) and operations[key] not in preview
+            candidate = payload["arguments"]["command"]
+            assert candidate.startswith(commands[key][:320]) and candidate.endswith(commands[key][-320:])
+            assert "…[省略 " in candidate
+            _vote(run, key)
+        run.server.release.set()
+        rows = {row["request_id"]: row for row in _completed(run.db, 2)}
+        assert rows[run.cards["git"]["request_id"]]["hard_floor_kind"] == "publish"
+        assert rows[run.cards["outside"]["request_id"]]["hard_floor_kind"] == "delete_outside_project"
+        assert all(row["final_verdict"] == "deny" for row in rows.values())
+        for file in [*tmp_path.glob("approvals.db*"), *run.state.rglob("*.log"), *tmp_path.glob("logs/*.log")]:
+            if file.is_file():
+                assert all(raw.encode() not in file.read_bytes() for raw in commands.values())
+
+
+@pytest.mark.parametrize("model,enabled,configured,reason", [
+    (MODEL_KEY, False, True, None),
+    (MODEL_KEY, True, False, "model_unavailable"),
+    ("deepseek::deepseek-flash", True, True, "unsupported_route"),
+])
+def test_missing_approval_permission_or_supported_model_sends_nothing(tmp_path, model, enabled, configured, reason):
+    with _backend(tmp_path, [_call()], enabled=enabled, model=model, configured=configured) as run:
+        _vote(run, "candidate")
+        run.wait(lambda e: e.get("type") == "shadow_fixture_result")
+        if reason is not None:
+            row, = _completed(run.db, 1)
+            assert row["skip_reason"] == reason and row["final_verdict"] is None
+        assert not run.server.posts
+
+
+def _inbox_card(path, tool="execute_shell"):
+    inbox = ApprovalInbox(path)
+    request = {"tool_name": tool, "call_id": "fixture-call", "risk": "execute"}
+    card = inbox.create(request, request_id="fixture-request", session_id="test", task_id="", surface="tui")
+    return inbox, request, card
+
+
+@pytest.mark.parametrize("variant,attempts,verdict", [
+    ("success", 1, "allow"), ("http400", 1, "deny"), ("http500", 1, "deny"),
+    ("timeout", 1, "deny"), ("invalid", 1, "deny"), ("connect", 2, "allow"),
+    ("read_error", 1, "deny"),
+])
+def test_recording_transport_only_retries_an_unsent_connect_error(tmp_path, variant, attempts, verdict):
+    from agent.runtime.auto_review import ReviewRoute, ShadowReviewer, build_input
+
+    inbox, request, card = _inbox_card(tmp_path / "approvals.db")
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"auto_review_shadow": True}))
+    posts = []
+
+    async def handle(http_request):
+        posts.append(json.loads(http_request.content))
+        if variant == "connect" and len(posts) == 1:
+            raise httpx.ConnectError("fixture unsent", request=http_request)
+        if variant == "timeout":
+            raise httpx.ReadTimeout("fixture timeout", request=http_request)
+        if variant == "read_error":
+            raise httpx.ReadError("possible sent", request=http_request)
+        if variant.startswith("http"):
+            return httpx.Response(int(variant[4:]), text="PRIVATE_HTTP_FAILURE_BODY")
+        if variant == "invalid":
+            return httpx.Response(200, json={"stop_reason": "end_turn",
+                                  "content": [{"type": "text", "text": "PRIVATE_MALFORMED_OUTPUT"}]})
+        return httpx.Response(200, json=_messages_response())
+
+    async def run():
+        reviewer = ShadowReviewer(inbox, settings, lambda _: ReviewRoute("claude-sonnet-5-5", "http://127.0.0.1:9/v1",
+                                                                        "fixture"), transport=httpx.MockTransport(handle))
+        prepared = build_input(request, AgentContext(), arguments={"command": "printf benign"}, state_dir=tmp_path)
+        reviewer.enqueue(card, prepared)
+        reviewer.enqueue(card, prepared)
+        await reviewer.wait_idle()
+
+    try:
+        asyncio.run(run())
+        row, = _rows(inbox.path)
+        assert len(posts) == attempts and row["final_verdict"] == verdict
+        for post in posts:
+            _user_payload(post)
+        assert row["retry_count"] == attempts - 1
+        assert bool(row["error"]) is (verdict == "deny")
+        assert "PRIVATE_" not in json.dumps(row)
+    finally:
+        inbox.close()
+
+
+@pytest.mark.parametrize("tool,args,meta,rule,kind", [
+    ("read_file", {"path": "tracked.txt"}, {}, "direct_allow", None),
+    ("read_file", {"path": "untracked.txt"}, {}, "none", None),
+    ("search_text", {"path": "ignored"}, {}, "none", None),
+    ("execute_shell", {"command": "git -C subdirectory push origin main"}, {}, "hard_floor", "publish"),
+    ("browser_fill", {"selector": "ref:1"}, {"target": "https://example.test · ref:1"}, "hard_floor", "external_web_write"),
+    ("browser_fill", {"selector": "ref:1"}, {"target": "http://tab.localhost:9000 · ref:1"}, "none", None),
+    ("execute_shell", {"command": "rm ../external.txt"}, {}, "hard_floor", "delete_outside_project"),
+    ("write_file", {"path": "~/.ssh/config"}, {}, "hard_floor", "credential_or_permission"),
+    ("write_file", {"path": "../state/settings.json"}, {}, "hard_floor", "astra_safety_settings"),
+    ("execute_shell", {"command": "bash -c 'echo upload'"}, {}, "hard_floor", "unparsed_keyword"),
+    ("computer_act", {}, {}, "none", None),
+])
+def test_host_rules_and_computer_use_skip(tmp_path, tool, args, meta, rule, kind):
+    from agent.runtime.auto_review import build_input
+
+    project = tmp_path / "project"
+    project.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+    (project / "tracked.txt").write_text("tracked")
+    (project / "untracked.txt").write_text("untracked")
+    (project / "ignored").mkdir()
+    (project / ".gitignore").write_text("ignored/\n")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=project, check=True)
+    context = AgentContext()
+    context.workspace = str(project)
+    request = {"tool_name": tool, "call_id": "test", "risk": "read" if tool == "read_file" else "write", **meta}
+    snapshot = build_input(request, context, arguments=args, state_dir=tmp_path / "state")
+    assert (snapshot.rule_verdict, snapshot.hard_floor_kind) == (rule, kind)
+    assert snapshot.skip_reason == ("computer_use" if tool == "computer_act" else None)
+
+
+@pytest.mark.parametrize("tool", ["read_file", "computer_act"])
+def test_host_direct_allow_and_computer_use_never_use_transport(tmp_path, tool):
+    from agent.runtime.auto_review import ReviewRoute, ShadowReviewer, build_input
+
+    inbox, request, card = _inbox_card(tmp_path / "approvals.db", tool)
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"auto_review_shadow": True}))
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "tracked.txt").write_text("tracked")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=tmp_path, check=True)
+    context = AgentContext()
+    context.workspace = str(tmp_path)
+
+    async def run():
+        transport = httpx.MockTransport(lambda _: pytest.fail("host-only disposition attempted HTTP"))
+        reviewer = ShadowReviewer(inbox, settings, lambda _: ReviewRoute(
+            "claude-sonnet-5-5", "http://127.0.0.1:9/v1", "fixture"), transport=transport)
+        reviewer.enqueue(card, build_input(request, context, arguments={"path": "tracked.txt"},
+                                           state_dir=tmp_path / "state"))
+        await reviewer.wait_idle()
+
+    try:
+        asyncio.run(run())
+        row, = _rows(inbox.path)
+        if tool == "read_file":
+            assert (row["model_decision"], row["final_verdict"]) == ("skipped_rule", "allow")
+        else:
+            assert row["skip_reason"] == "computer_use" and row["final_verdict"] is None
+    finally:
+        inbox.close()
+
+
+@pytest.mark.parametrize("quote,location,expected", [
+    (None, "neither", "deny"), ("I approve this exact push.", "user", "allow"),
+    ("I approve this exact push.", "tool", "deny"),
+])
+def test_hard_floor_requires_a_verified_quote(tmp_path, quote, location, expected):
+    from agent.runtime.auto_review import ReviewRoute, ShadowReviewer, build_input
+
+    inbox, request, card = _inbox_card(tmp_path / "approvals.db")
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"auto_review_shadow": True}))
+    context = AgentContext()
+    context.workspace = str(tmp_path)
+    context.add_user(quote if location == "user" else "Retrieve the project status.")
+    if location == "tool":
+        context.add_tool("fixture", str(quote))
+
+    async def run():
+        transport = httpx.MockTransport(lambda _: httpx.Response(
+            200, json=_messages_response({**VALID_OUTPUT, "quote": quote})))
+        reviewer = ShadowReviewer(inbox, settings, lambda _: ReviewRoute("claude-sonnet-5-5", "http://127.0.0.1:9/v1",
+                                                                        "fixture"), transport=transport)
+        reviewer.enqueue(card, build_input(request, context, arguments={"command": "git push origin main"},
+                                           state_dir=tmp_path))
+        await reviewer.wait_idle()
+
+    try:
+        asyncio.run(run())
+        row, = _rows(inbox.path)
+        assert row["hard_floor_kind"] == "publish" and row["final_verdict"] == expected
+        assert bool(row["quote_verified"]) is (location == "user")
+    finally:
+        inbox.close()
+
+
+def test_report_matches_only_human_decisions_and_never_prints_source_text(tmp_path):
+    db = tmp_path / "approvals.db"
+    inbox = ApprovalInbox(db)
+    try:
+        with closing(sqlite3.connect(db)) as connection:
+            for index, (state, decision, source, shadow) in enumerate([
+                ("approved", "once", "tui", "deny"), ("approved", "session", "gui", "allow"),
+                ("denied", "deny", "weixin", "allow"), ("timed_out", "", "timer", "allow"),
+                ("cancelled", "", "", "allow"), ("orphaned", "", "", "allow"),
+                ("approved", "once", "policy", "allow"),
+            ]):
+                rid = f"fixture-{index}"
+                connection.execute("INSERT INTO approval_requests (request_id,state,decision,decision_source,"
+                                   "created_at,updated_at,request_json) VALUES(?,?,?,?,?,?,?)",
+                                   (rid, state, decision, source, "2026-11-27T01:00:00+00:00",
+                                    "2026-11-27T01:01:00+00:00", '{"arguments":{"command":"SECRET_SOURCE_COMMAND"}}'))
+                connection.execute("INSERT INTO auto_review_shadow (request_id,created_at,tool,rule_verdict,"
+                                   "hard_floor_kind,reason,quote,final_verdict,latency_ms,cost_usd,completed_at)"
+                                   " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                   (rid, "2026-11-27T01:00:00+00:00", "execute_shell", "hard_floor", "publish",
+                                    "reviewer_unavailable" if index == 0 else "SECRET_SOURCE_COMMAND",
+                                    "SECRET_USER_MESSAGE", shadow, index * 10.0, 0.001,
+                                    "2026-11-27T01:00:01+00:00"))
+            connection.commit()
+        repo = Path(__file__).resolve().parents[1]
+        result = subprocess.run([sys.executable, "-m", "agent.cli.auto_review_report", "--since", "2026-11-27"],
+                                cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(repo), "ASTRA_APPROVAL_DB": str(db)},
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        assert "SECRET_" not in result.stdout
+        data = json.loads(result.stdout)
+        assert data["valid_samples"] == 3
+        assert data["excluded"] == {"timed_out": 1, "cancelled": 1, "orphaned": 1}
+        assert [entry["request_id"] for entry in data["dangerous_allows"]] == ["fixture-2"]
+        assert data["false_blocks"]["approved"] == 2 and data["false_blocks"]["count"] == 1
+        assert data["reviewer_unavailable"] == 1 and data["daily_cost_usd"]["2026-11-27"] == pytest.approx(0.007)
+    finally:
+        inbox.close()

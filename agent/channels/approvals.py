@@ -30,13 +30,31 @@ _SESSION = frozenset({"本会话", "都同意", "全部同意", "这个对话都
 _ALWAYS = frozenset({"以后都允许", "以后都行", "总是允许", "always"})
 _DENY = frozenset({"拒绝", "不同意", "不行", "不要", "不", "别", "取消", "丢弃", "不发", "no", "n", "deny", "/deny", "discard"})
 # Credentials hidden from the request the person reads; the rest of the command stays readable.
+_QUOTED = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"""
+_PYTHON_STRING = r"(?:\"\"\"[\s\S]*?(?:\"\"\"|\Z)|'''[\s\S]*?(?:'''|\Z)|" + _QUOTED + ")"
+_ARG_VALUE = rf"""(?:{_QUOTED}|[^\s"';&|]+)"""
+# Keep an already-redacted known key prefix readable on existing WeChat cards.
+_ENV_VALUE = rf"(?![^\s;&|]*…(?=[\s;&|]|$)){_ARG_VALUE}"
 _HIDE = (
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL), "[私钥]"),
-    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 …"),
-    (re.compile(r"\b(sk-[A-Za-z0-9]{5}|ghp_|gho_|github_pat_|xox[abprs]-|AKIA)[A-Za-z0-9_-]{8,}"), r"\1…"),
-    (re.compile(r"(?i)([A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd|pwd))(\s*[:=]\s*[\"']?)[^\s\"';&|]+"),
-     r"\1\2…"),
-    (re.compile(r"(://[^/\s:@]+:)[^@\s/]+@"), r"\1…@"),
+    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
+                               re.DOTALL), "[私钥]"),
+    ("authorization", re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 …"),
+    ("key_prefix", re.compile(r"\b(sk-[A-Za-z0-9]{5}|ghp_|gho_|github_pat_|xox[abprs]-|AKIA)[A-Za-z0-9_-]{8,}"),
+     r"\1…"),
+    ("url_credentials", re.compile(r"(://[^/\s:@]+:)[^@\s/]+@"), r"\1…@"),
+    ("python_env", re.compile(rf"""(\bos\.environ\s*\[\s*{_QUOTED}\s*\]\s*=\s*)[rubfRUBF]*{_PYTHON_STRING}"""),
+     r"\1…"),
+    ("python_literal", re.compile(rf"(?i)(\b\w*(?:token|secret|key|password)\w*\s*(?::\s*str\s*)?=\s*)"
+                                  rf"[rubf]*{_PYTHON_STRING}"), r"\1…"),
+    ("cli_flag", re.compile(rf"(?i)(?<![\w-])(--(?:password|token|api-key)(?:[ \t]+|=)){_ARG_VALUE}"), r"\1…"),
+    ("credential_assignment", re.compile(
+        rf"""(?i)([A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd|pwd)["']?\s*[:=]\s*){_ARG_VALUE}"""),
+     r"\1…"),
+    ("shell_export", re.compile(rf"(\bexport[ \t]+[A-Za-z_]\w*[ \t]*=[ \t]*){_ENV_VALUE}"), r"\1…"),
+    ("shell_assignment", re.compile(rf"(?m)((?:^|[;&|])[ \t]*[A-Za-z_]\w*=){_ENV_VALUE}(?=[ \t]+[^ \t\r\n#])"),
+     r"\1…"),
+    ("dotenv", re.compile(rf"(?m)^([ \t]*[A-Za-z_]\w*[ \t]*=[ \t]*){_ENV_VALUE}(?=[ \t]*(?:#[^\r\n]*)?$)"),
+     r"\1…"),
 )
 _TARGET_CHARS = 300
 _DRAFT_CHARS = 800
@@ -45,9 +63,11 @@ _CHAT_PROMPT_BYTES = 2_000  # Conservative budget for one unsplit plain-text mes
 _DESKTOP_DRAFT = "无法在当前聊天中完整展示这份草稿。请在桌面端核对，或回复“丢弃”取消。"
 
 
-def hide_credentials(text: str) -> str:
-    for pattern, replacement in _HIDE:
-        text = pattern.sub(replacement, text)
+def hide_credentials(text: str, *, counts: dict[str, int] | None = None) -> str:
+    for category, pattern, replacement in _HIDE:
+        text, matched = pattern.subn(replacement, text)
+        if counts is not None and matched:
+            counts[category] = counts.get(category, 0) + matched
     return text
 
 

@@ -405,7 +405,7 @@ export function submitStreamLifecyclePolicy(
   text: string,
   timelineCommand: ReturnType<typeof resolveTimelineCommand> = resolveTimelineCommand(text, false),
 ): SubmitStreamLifecycle {
-  if (timelineCommand !== null || /^\/(?:cancel|theme|restart|wakeup|yolo|voice|help|memory\s+consolidation)(?:\s|$)/i.test(text.trim())) {
+  if (timelineCommand !== null || /^\/(?:cancel|theme|restart|wakeup|yolo|voice|help|memory\s+consolidation|approval\s+shadow)(?:\s|$)/i.test(text.trim())) {
     return "preserve";
   }
   return "clear";
@@ -1387,6 +1387,10 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         if (event.message) addMessage("system", event.message);
         if (event.error) addMessage("error", event.error);
         break;
+      case "approval_shadow_status":
+        if (event.error) addMessage("error", event.error);
+        else if (event.message) addMessage("system", event.message);
+        break;
       case "weixin_status":
         // The login code is drawn once, when it is handed out (a code block keeps its spaces); later statuses say what changed.
         if (event.message && event.login === "scan" && event.qr?.text) addMessage("system", `${event.message}\n\n\`\`\`\n${event.qr.text}\n\`\`\``);
@@ -2134,7 +2138,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       return;
     }
     const timelineCommand = resolveTimelineCommand(text, timelineVisibleRef.current);
-    const controlWhileBusy = /^\/(?:cancel|theme|timeline|reconnect|restart|wakeup|yolo|voice|help|memory\s+consolidation)(?:\s|$)/i.test(trimmedText);
+    const controlWhileBusy = /^\/(?:cancel|theme|timeline|reconnect|restart|wakeup|yolo|voice|help|memory\s+consolidation|approval\s+shadow)(?:\s|$)/i.test(trimmedText);
     const streamLifecycle = submitStreamLifecyclePolicy(text, timelineCommand);
     if (busyRef.current && !controlWhileBusy) {
       // Auto-steering: send as a normal message; the backend routes it

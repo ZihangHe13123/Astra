@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[dict[str, Any]], None]
 ApprovalHandler = Callable[[dict[str, Any]], Awaitable[str]]
 ApprovalAuditHandler = Callable[[dict[str, Any]], None | Awaitable[None]]
+ApprovalSnapshotBuilder = Callable[[dict[str, Any], "ToolDef", dict[str, Any]], object | None]
 PermissionCleanup = Callable[[], None]
 ApprovalFormatter = Callable[[dict], dict[str, str]]
 CompletionFinalizer = Callable[
@@ -50,6 +51,14 @@ _APPROVAL_DESCRIPTOR_FIELDS = (
     "approval_question",
 )
 _MAX_APPROVAL_JUSTIFICATION_CHARS = 2_000
+_approval_snapshot: contextvars.ContextVar[tuple[str, object] | None] = contextvars.ContextVar(
+    "approval_snapshot", default=None,
+)
+
+
+def current_approval_snapshot(request_id: str) -> object | None:
+    snapshot = _approval_snapshot.get()
+    return snapshot[1] if snapshot is not None and snapshot[0] == request_id else None
 
 _OMISSION_MARKER = "\n\n... [middle omitted] ...\n\n"
 # An output over the inline limit reaches the next model request whole and every later one as a
@@ -328,6 +337,7 @@ class ToolRegistry:
         self.hooks = hooks or HookRegistry()
         self.approval_handler: ApprovalHandler | None = None
         self.approval_audit_handler: ApprovalAuditHandler | None = None
+        self.approval_snapshot_builder: ApprovalSnapshotBuilder | None = None
         # Resolved filesystem policy of the registered file tools; runtime
         # bookkeeping uses it to resolve tool-reported paths to the stable
         # identity the capture chain records (M2 review P2).
@@ -439,6 +449,7 @@ class ToolRegistry:
         self.policy = parent.policy
         self.hooks = parent.hooks
         self.approval_handler = parent.approval_handler
+        self.approval_snapshot_builder = parent.approval_snapshot_builder
         self.approval_audit_handler = parent.approval_audit_handler
         self.share_yolo_with(parent)
         self.approved_permission_scopes = parent.approved_permission_scopes
@@ -466,6 +477,15 @@ class ToolRegistry:
             return "once"
         request_id = uuid.uuid4().hex
         descriptor = self._safe_approval_descriptor(tool.approval_formatter, args)
+        snapshot = None
+        if self.approval_handler is not None and self.approval_snapshot_builder is not None:
+            try:
+                snapshot = self.approval_snapshot_builder({
+                    "request_id": request_id, "call_id": call_id, "tool_name": tool.name, "risk": tool.risk,
+                    "kind": "tool_policy", **descriptor, **(request or {}),
+                }, tool, args)
+            except Exception as exc:
+                logger.warning("approval shadow snapshot failed error_type=%s", type(exc).__name__)
         payload = {
             "request_id": request_id,
             "call_id": call_id,
@@ -523,7 +543,12 @@ class ToolRegistry:
                     "duration_ms": 0,
                 })
                 return None
-            answer = await self.approval_handler(payload)
+            # Carry the prepared snapshot outside the card's display and persistence contracts.
+            token = _approval_snapshot.set((str(payload["request_id"]), snapshot) if snapshot is not None else None)
+            try:
+                answer = await self.approval_handler(payload)
+            finally:
+                _approval_snapshot.reset(token)
             if isinstance(request, TimedApprovalRequest) and not request.record_decision_time(answer):
                 answer = "deny"
             raw_decision = str(answer).strip().lower()

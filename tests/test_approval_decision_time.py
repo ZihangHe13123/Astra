@@ -56,7 +56,7 @@ def _backend(inbox, durable_io, send, *, channel="", chat=None):
               TERMINAL_APPROVAL_STATES=TERMINAL_APPROVAL_STATES, APPROVAL_DECISIONS=APPROVAL_DECISIONS,
               creating_approvals=set(), approval_audits=set(), approval_deadlines={}, approval_offers={},
               pending_tool_approvals={}, pending_yolo_approvals=set(), pending_foreground_approvals=set(), pending_human_choices={},
-              approval_resolutions={}, approval_inbox=inbox, durable_io=durable_io or direct, _send=send,
+              approval_resolutions={}, approval_inbox=inbox, shadow_reviewer=None, durable_io=durable_io or direct, _send=send,
               tools=SimpleNamespace(yolo=False), agent_holder={}, active_channel=SimpleNamespace(get=lambda: channel),
               active_task_id="fixture", approval_choices=lambda card: card["choices"], await_chat_approval=await_chat_approval,
               active_channel_message=SimpleNamespace(get=lambda: SimpleNamespace(channel=channel)),

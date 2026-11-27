@@ -309,6 +309,7 @@ export type PyEvent =
   | { type: "usage_notice"; message: string; day: string }
   // The background review's mode; the answer to a /memory consolidation command adds message or error.
   | { type: "memory_consolidation_status"; mode: "off" | "review" | "auto"; pending: number; proposals?: PendingProposal[]; message?: string; error?: string }
+  | { type: "approval_shadow_status"; enabled: boolean; model: string; message: string; error: string }
   | { type: "memory_recall"; count: number; items: string[] }
   // The WeChat channel (iLink). qr is present while a login code waits to be scanned; the answer to a /weixin command adds message or error.
   | { type: "weixin_status"; enabled: boolean; logged_in: boolean; account: string; state: "off" | "logged_out" | "stopped" | "standby" | "online" | "expired";
