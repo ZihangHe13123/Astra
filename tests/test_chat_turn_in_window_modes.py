@@ -299,7 +299,7 @@ def test_a_private_mode_lends_back_every_work_setting_it_replaced(isolated, mode
     def settings() -> dict:
         public = {name: value for name, value in vars(agent).items()
                   if not name.startswith("_") and name != "context"}
-        return {**public, "sandbox_mode": agent.sandbox_mode, "yolo": agent.tools.yolo}
+        return {**public, "sandbox_mode": agent.sandbox_mode, "approval_tier": agent.approval_tier}
 
     work = settings()
     assert mode.work_settings() == {}
@@ -355,18 +355,20 @@ def test_chat_turns_borrow_the_work_settings_and_give_minimal_mode_its_own_back(
     class Model:
         async def chat_stream(self, messages, tools, **options):
             seen.append({"tools": {tool["function"]["name"] for tool in tools}, "sandbox": agent.sandbox_mode,
-                         "yolo": agent.tools.yolo, "sent": json.dumps(messages, ensure_ascii=False)})
+                         "tier": agent.approval_tier, "yolo": agent.tools.yolo,
+                         "sent": json.dumps(messages, ensure_ascii=False)})
             yield {"type": "done", "content": "好的", "usage": None}
 
     agent = _work_agent(isolated, Model())
+    agent.approval_tier = "auto"
     # As in the backend: the router is set up while the window is in work mode.
     minimal = MinimalModeController(agent)
     router = AgentChannelRouter(agent, asyncio.Lock(), isolated / "sessions", work_settings=minimal.work_settings)
     assert minimal.enter(isolated / "minimal.json")
-    agent.tools.yolo = True  # /yolo on in the window; the work agent's YOLO stays off
+    agent.tools.yolo = True  # /yolo on in the window; the work agent stays in auto
     conversation = agent.context
     window = {name: getattr(agent, name) for name in minimal.work_settings()}
-    assert (window["sandbox_mode"], window["minimal_mode"], window["yolo"]) == ("docker", True, True)
+    assert (window["sandbox_mode"], window["minimal_mode"], window["approval_tier"]) == ("docker", True, "yolo")
 
     async def chat() -> None:
         await router.handle(ChannelMessage("weixin", "owner", "owner", "微信你好"))
@@ -378,5 +380,6 @@ def test_chat_turns_borrow_the_work_settings_and_give_minimal_mode_its_own_back(
     assert "write_file" in wechat["tools"] and MEMORY in wechat["sent"] and wechat["sandbox"] == "local"
     assert contact["tools"] <= CHAT_TOOLS and MEMORY not in contact["sent"] and contact["sandbox"] == "local"
     assert wechat["yolo"] is False and contact["yolo"] is False
+    assert wechat["tier"] == contact["tier"] == "auto"
     assert agent.context is conversation and {name: getattr(agent, name) for name in window} == window
     assert minimal.leave() and agent.sandbox_mode == "local" and agent.memory_store is not None

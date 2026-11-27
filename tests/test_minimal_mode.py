@@ -17,9 +17,10 @@ from agent.runtime.minimal_mode import (
     MinimalModeController,
 )
 from agent.runtime.react import ReActAgent
+from agent.runtime.tools.registry import ToolRegistry
 
 
-class _FakeTools:
+class _FakeTools(ToolRegistry):
     """Registry-shaped surface for token-cost estimation."""
 
     def to_openai_tools(self, names=None, groups=None):

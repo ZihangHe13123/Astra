@@ -68,7 +68,7 @@ from .prompts import DEFAULT_SYSTEM_PROMPT, persona_generation_overrides
 from .query_profiler import PROVIDER_PHASES_KEY, QueryProfiler
 from .tool_failure import ToolFailure
 from .tools.disclosure import CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools
-from .tools.registry import ToolRegistry
+from .tools.registry import ApprovalTier, ToolRegistry
 from .tracing import TraceContext, trace_span
 from .vision_policy import VisionPreprocessPolicy
 
@@ -497,6 +497,14 @@ class ReActAgent(AgentBase):
     def yolo(self, enabled: bool) -> None:
         # Set like the settings a private mode replaces, so a chat's turn can run with the work agent's.
         self.tools.yolo = bool(enabled)
+
+    @property
+    def approval_tier(self) -> ApprovalTier:
+        return self.tools.approval_tier
+
+    @approval_tier.setter
+    def approval_tier(self, tier: ApprovalTier) -> None:
+        self.tools.approval_tier = tier
 
     def end_session(self, reason: str = "shutdown") -> None:
         """Dispatch session lifecycle hooks once for the current session."""
@@ -5759,6 +5767,7 @@ class ReActAgent(AgentBase):
 
     async def reply_stream(self, msg: Msg):
         """流式回复，yield 事件供 CLI 渲染"""
+        self.tools.begin_approval_turn()
         turn_store, turn_scope_cm = self._begin_turn_changes(msg)
         try:
             source = self._run_react_loop(msg, emit_events=True)

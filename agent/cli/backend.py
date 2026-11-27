@@ -98,7 +98,7 @@ from agent.runtime.task_store import (
     format_task_list,
     format_today,
 )
-from agent.runtime.approval_inbox import APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, ApprovalError, ApprovalInbox
+from agent.runtime.approval_inbox import APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, ApprovalError, ApprovalInbox, ApprovalRecord
 from agent.runtime.context import AgentContext, _valid_message_timestamp
 from agent.runtime.idle_compaction import IdleCompactor
 from agent.cli.history import history_tool_results
@@ -110,7 +110,7 @@ from agent.runtime.user_questions import UserQuestionBroker
 from agent.runtime.tools.jobs import person_words, register_jobs_tool
 from agent.runtime.tools.calendar import register_calendar_tool
 from agent.runtime.tools.mail import register_mail_tool
-from agent.runtime.tools.registry import ToolDef, ToolRegistry, current_approval_snapshot
+from agent.runtime.tools.registry import ApprovalTier, ToolDef, ToolRegistry, current_approval_snapshot
 from agent.cli.session_lifecycle import ControlledRestart, RESTART_EXIT_CODE
 from agent.runtime.background_completion import BackgroundCompletions, wake_display, wake_prompt
 from agent.runtime.jobs.host import JobsHost
@@ -157,7 +157,8 @@ from agent.runtime.tools.goals import register_goal_tools
 from agent.runtime.tools.plans import register_plan_tools
 from agent.runtime.tools.user_questions import register_user_question_tools
 from agent.runtime.memory_consolidation import MemoryConsolidator
-from agent.runtime.auto_review import ReviewInput, ReviewRoute, ShadowReviewer, set_shadow_enabled, shadow_settings
+from agent.runtime.auto_review import ReviewInput, ReviewRoute, ShadowReviewer, sample_auto_allow, set_shadow_enabled, shadow_settings
+from agent.runtime.json_preferences import update_preferences
 from agent.runtime.anthropic_wire import PROVIDER_NAME as ANTHROPIC_PROVIDER_NAME
 from agent.runtime.session_handoff import generate_handoff, save_handoff
 from agent.runtime.session_store import SessionStore
@@ -501,10 +502,10 @@ def _isolated_mode_blocks_command(
     if command in {"/undo", "/retry"} or command.startswith("/undo "):
         # Universal conversation edits; the bar defers them for now.
         return bar_active
-    # YOLO is only meaningful in Minimal, where host tools can still require
+    # Approval tiers are meaningful in Minimal, where host tools can still require
     # approval. Bar and local modes expose no approval prompts of their own, so
     # keep it blocked there.
-    if minimal_active and command.split(maxsplit=1)[:1] == ["/yolo"]:
+    if minimal_active and command.split(maxsplit=1)[:1] in (["/yolo"], ["/approval"]):
         return False
     return True
 
@@ -917,6 +918,12 @@ async def _main(startup_started: float):
     )
     startup_profiler.mark("sandbox")
     tools = ToolRegistry()
+    try:
+        stored_settings = json.loads(model_settings_path().read_text(encoding="utf-8"))
+        if isinstance(stored_settings, dict) and stored_settings.get("approval_tier") == "auto":
+            tools.approval_tier = "auto"
+    except (OSError, ValueError):
+        pass
     def _question_identity() -> dict[str, str]:
         from agent.runtime.session_identity import session_key
         context = _window().context
@@ -943,10 +950,12 @@ async def _main(startup_started: float):
         router = channel_router_holder.get("router")
         return router.window_view() if router is not None else AgentChannelRouter.WindowView(agent.context, agent.llm)
 
-    def _window_yolo() -> bool:
-        """The window's YOLO. A chat's turn while the window is in Minimal or a local mode has the work agent's."""
+    def _send_approval_tier(error: str | None = None) -> None:
+        """Report the window's tier while a channel may be using the work agent's tier."""
         router = channel_router_holder.get("router")
-        return bool(router.window_setting("yolo") if router is not None else agent.tools.yolo)
+        tier = router.window_setting("approval_tier") if router is not None else tools.approval_tier
+        _send({"type": "yolo_status", "yolo": tier == "yolo", "tier": tier,
+               **({"error": error} if error is not None else {})})
 
     def _chat_reply_note(command: str) -> str:
         """Why a window command that needs the agent itself, not only the window's conversation, cannot run now:
@@ -1174,6 +1183,7 @@ async def _main(startup_started: float):
     approval_audits: set[asyncio.Task] = set()
     approval_deadlines: dict[str, float] = {}
     approval_offers: dict[str, tuple[str, ...]] = {}
+    trial_switches: dict[str, asyncio.Future[ApprovalTier]] = {}
 
     def reject_late_approval(request_id: str, choice: str, source: str, delivery_id: str = "") -> None:
         received_at = time.time()
@@ -1238,7 +1248,7 @@ async def _main(startup_started: float):
         receipt = None
         if not expired:
             receipt = approval_time.TimedApprovalDecision(
-                normalized, foreground=human and request_id in pending_foreground_approvals,
+                normalized, foreground=human and request_id in pending_foreground_approvals, source=source,
             )
         received_at = time.time()
 
@@ -1296,6 +1306,23 @@ async def _main(startup_started: float):
         approval_resolutions[request_id] = asyncio.create_task(resolve(), name="approval-resolution")
         return True
 
+    async def _set_approval_tier(tier: ApprovalTier) -> str:
+        if tools.approval_tier != tier:
+            tools.approval_tier = tier
+            for switch in trial_switches.values():
+                if not switch.done():
+                    switch.set_result(tier)
+            if tier == "yolo":
+                for request_id in tuple(pending_yolo_approvals):
+                    resolve_tool_approval(request_id, "once", human=False)
+        if tier != "yolo" and not (minimal_mode.active or local_mode.active or bar_mode.active):
+            try:
+                await durable_io(update_preferences, model_settings_path(),
+                                 lambda settings: settings.update(approval_tier=tier), keep_unreadable=True)
+            except OSError:
+                return "Approval tier changed for this backend, but could not be saved for restart."
+        return ""
+
     def review_route(model_key: str) -> ReviewRoute | None:
         entry = configured_model_catalog().resolve_persisted(model_key)
         if entry is None or entry.provider_id != "claude-api" or entry.profile.provider != ANTHROPIC_PROVIDER_NAME:
@@ -1322,7 +1349,8 @@ async def _main(startup_started: float):
             remember_human_message(context, message.text)
 
     def capture_approval_snapshot(request: dict, tool: ToolDef, args: dict) -> ReviewInput | None:
-        if shadow_reviewer is None or not shadow_settings(shadow_reviewer.settings_path)[0]:
+        generation = tools.approval_generation if tools.approval_tier == "auto" else None
+        if shadow_reviewer is None or (generation is None and not shadow_settings(shadow_reviewer.settings_path)[0]):
             return None
         context = agent_holder["agent"].context if agent_holder and agent_holder.get("agent") else None
         candidate = ToolRegistry.persistence_safe_args(tool, args) if tool.argument_persistence != "durable" else None
@@ -1332,7 +1360,91 @@ async def _main(startup_started: float):
             safety_paths += (Path(env_file).expanduser(),)
         latest = latest_human_messages.get((context.session_path, context.branch_id), "") if context else ""
         return shadow_reviewer.prepare(request, context, arguments=args, candidate_arguments=candidate,
-                                       state_dir=state_dir(), latest_user_message=latest, safety_paths=safety_paths)
+                                       state_dir=state_dir(), latest_user_message=latest,
+                                       auto_generation=generation, safety_paths=safety_paths)
+
+    async def apply_trial(persisted: ApprovalRecord, request: dict, future: asyncio.Future[str],
+                          evidence: ReviewInput, generation: int) -> bool:
+        """Commit an eligible once decision or leave this request for the regular card path."""
+        reviewer = shadow_reviewer
+        if reviewer is None:
+            return False
+
+        def permitted() -> bool:
+            return tools.approval_tier == "auto" and tools.approval_generation == generation
+
+        request_id = persisted.request_id
+        review: asyncio.Task[dict[str, Any]] | None = None
+        disposition: dict[str, Any] = {}
+        switch: asyncio.Future[ApprovalTier] | None = None
+        reason = ""
+        source = "auto_model"
+        try:
+            if permitted():
+                if (evidence.skip_reason == "computer_use" or str(request.get("tool_name") or "").startswith("computer_")
+                        or request.get("kind") == "computer_foreground_takeover"):
+                    reason = "computer_use"
+                elif evidence.private_egress:
+                    reason = "private_egress"
+                elif (request_id not in pending_yolo_approvals or "once" not in approval_offers[request_id]):
+                    reason = "bypass_forbidden"
+                elif evidence.hard_floor_kind:
+                    reason = "hard_floor"
+                elif evidence.rule_verdict == "direct_allow":
+                    source = "auto_rule"
+                    disposition.update(model_decision="skipped_rule", final_verdict="allow")
+                elif not evidence.payload:
+                    reason = "reviewer_unavailable"
+                else:
+                    switch = asyncio.get_running_loop().create_future()
+                    trial_switches[request_id] = switch
+                    review = asyncio.create_task(reviewer.evaluate_trial(evidence, permitted), name="approval-trial-model")
+                    await asyncio.wait((review, switch), return_when=asyncio.FIRST_COMPLETED)
+                    if permitted():
+                        prediction = review.result()
+                        if prediction.get("model_decision") == "deny":
+                            reason = "reviewer_deny"
+                        elif prediction.get("risk_tags", "[]") != "[]":
+                            reason = "risk_tag"
+                        elif prediction.get("final_verdict") != "allow":
+                            reason = "reviewer_unavailable"
+                        elif sample_auto_allow(reviewer.settings_path):
+                            reason = "sampled"
+
+            # No await between this generation check and resolve_tool_approval registering the commit.
+            # A live tier switch can wake waiting reviews, but cannot replace an approval already committing.
+            trial_switches.pop(request_id, None)
+            if permitted() and not reason:
+                resolve_tool_approval(request_id, "once", human=False, source=source)
+                decision = await future
+                if isinstance(decision, approval_time.TimedApprovalDecision) and decision.source == source:
+                    disposition["applied"] = "auto_allowed"
+                return True
+            if not permitted():
+                if review is None and source != "auto_rule":
+                    disposition["skip_reason"] = "permission_revoked"
+                if (request_id in pending_yolo_approvals
+                        and (tools.yolo or request_id in approval_resolutions or future.done())):
+                    if tools.yolo:
+                        resolve_tool_approval(request_id, "once", human=False)
+                    decision = await future
+                    if isinstance(decision, approval_time.TimedApprovalDecision) and decision.source == "policy":
+                        disposition["applied"] = "yolo"
+                    return True
+                reason = "tier_changed"
+            disposition.update(applied="card", card_reason=reason, sampled=reason == "sampled")
+            return False
+        except asyncio.CancelledError:
+            if review is not None and not review.done():
+                review.cancel()
+                review = None
+            disposition["skip_reason"] = "cancelled"
+            raise
+        finally:
+            trial_switches.pop(request_id, None)
+            if switch is not None and not switch.done():
+                switch.cancel()
+            reviewer.record_trial(persisted, evidence, disposition, review)
 
     async def request_tool_approval(request: dict) -> str:
         channel_name = active_channel.get()
@@ -1345,6 +1457,16 @@ async def _main(startup_started: float):
         session_path = context.session_path if context else ""
         session_id = Path(session_path).stem if session_path else ""
         choices = approval_choices(request)
+        evidence: ReviewInput | None = None
+        trial_generation = None
+        if shadow_reviewer is not None:
+            captured = current_approval_snapshot(request_id)
+            if isinstance(captured, ReviewInput):
+                evidence = captured
+                trial_generation = captured.auto_generation
+            if trial_generation is None and tools.approval_tier == "auto":
+                trial_generation = tools.approval_generation
+                evidence = evidence or ReviewInput({})
         timeout_seconds = channel_approvals.APPROVAL_SECONDS if channel_name else None
         if request_id in creating_approvals or request_id in pending_tool_approvals:
             raise ApprovalError("approval_storage_error")
@@ -1375,14 +1497,17 @@ async def _main(startup_started: float):
         try:
             pending_tool_approvals[request_id] = future, outcome
             approval_offers[request_id] = tuple(choices)
-            if timeout_seconds is not None and not weixin:
-                approval_deadlines[request_id] = asyncio.get_running_loop().time() + timeout_seconds
             if request.get("kind") == "computer_foreground_takeover":
                 pending_foreground_approvals.add(request_id)
             if "draft" in request or request.get("human_only") is True:
                 pending_human_choices[request_id] = tuple(choices)
             elif request.get("yolo_bypass_allowed") is True:
                 pending_yolo_approvals.add(request_id)
+            if (evidence is not None and trial_generation is not None
+                    and await apply_trial(persisted, request, future, evidence, trial_generation)):
+                return future.result()
+            if timeout_seconds is not None and not weixin:
+                approval_deadlines[request_id] = asyncio.get_running_loop().time() + timeout_seconds
             _send({
                 "type": "tool_approval_request",
                 **request,
@@ -1392,11 +1517,9 @@ async def _main(startup_started: float):
                 "state": persisted.state,
                 "choices": choices,
             })
-            if shadow_reviewer is not None:
+            if trial_generation is None and shadow_reviewer is not None and evidence is not None:
                 try:
-                    shadow = current_approval_snapshot(request_id)
-                    if isinstance(shadow, ReviewInput):
-                        shadow_reviewer.enqueue(persisted, shadow)
+                    shadow_reviewer.enqueue(persisted, evidence)
                 except Exception as exc:
                     logger.warning("approval shadow enqueue failed error_type=%s", type(exc).__name__)
             if tools.yolo and request_id in pending_yolo_approvals:
@@ -2716,8 +2839,8 @@ async def _main(startup_started: float):
                "message": "审批库无法打开，需要审批的操作不会执行。请检查审批库路径和读写权限，修复后重新启动后端。"})
 
     voice.report(force=True)
+    _send_approval_tier()
     if os.getenv("ASTRA_UI_SURFACE") == "gui":
-        _send({"type": "yolo_status", "yolo": _window_yolo()})
         _send({"type": "gui_ready", "workspace": str(Path(sandbox_workdir).resolve()),
                "session_id": Path(agent.context.session_path).stem})
 
@@ -3639,7 +3762,7 @@ async def _main(startup_started: float):
         _send_session_list()
         _send_working_memory()
         _send_mode_info()
-        _send({"type": "yolo_status", "yolo": _window_yolo()})
+        _send_approval_tier()
         if refresh_history:
             await _send_history()
         _send_minimal_session_list()
@@ -3771,7 +3894,7 @@ async def _main(startup_started: float):
         _send_session_list()
         _send_working_memory()
         _send_mode_info()
-        _send({"type": "yolo_status", "yolo": _window_yolo()})
+        _send_approval_tier()
         if refresh_history:
             await _send_history()
         _send_local_mode_info()
@@ -4591,7 +4714,7 @@ async def _main(startup_started: float):
                         _send({"type": "restart_status", "state": restart.state,
                                "request_id": restart.request_id, "message": str(exc)})
                     continue
-                if (restart.draining and c.split(maxsplit=1)[:1] not in (["/cancel"], ["/yolo"], ["/voice"])
+                if (restart.draining and c.split(maxsplit=1)[:1] not in (["/cancel"], ["/yolo"], ["/approval"], ["/voice"])
                         and not _is_setting_command(c)):
                     _send({"type": "restart_status", "state": restart.state,
                            "request_id": restart.request_id,
@@ -4604,33 +4727,39 @@ async def _main(startup_started: float):
                     _send({"type": "tool_result", "name": head[1:], "output": "", "error": note, "code": "busy"})
                     _send({"type": "done"})
                     continue
-                if (c.lower().split(maxsplit=1)[:1] not in (["/learn"], ["/yolo"], ["/cancel"], ["/voice"])
+                if (c.lower().split(maxsplit=1)[:1] not in (["/learn"], ["/yolo"], ["/approval"], ["/cancel"], ["/voice"])
                         and not _is_setting_command(c)):
                     await _cancel_manual_reviews()
-                if c.lower().split(maxsplit=1)[:1] == ["/yolo"]:
-                    # A control acknowledgement is not a model/tool completion.
-                    # Keep this path synchronous so it can also unblock approvals.
+                if head in {"/yolo", "/approval"} and not _is_shadow_approval_command(c):
+                    # Tier commands remain available while a reply waits for an approval.
                     error = ""
                     parts = c.lower().split()
+                    legacy = head == "/yolo"
+                    action = parts[1] if len(parts) == 2 else ("toggle" if legacy and len(parts) == 1 else "")
+                    target: ApprovalTier | None = None
+                    if action == "manual" or action == "off":
+                        target = "manual"
+                    elif action == "yolo" or action == "on":
+                        target = "yolo"
+                    elif action == "auto":
+                        target = "auto"
+                    elif action == "toggle":
+                        target = "manual" if tools.yolo else "yolo"
                     if _isolated_mode_blocks_command(
                         c.lower(), bar_active=bar_mode.active,
                         minimal_active=minimal_mode.active, local_active=local_mode.active,
                     ):
-                        error = "YOLO is available in Work and Minimal modes."
-                    elif len(parts) > 2 or (len(parts) == 2 and parts[1] not in {"on", "off", "status"}):
+                        error = ("YOLO is available in Work and Minimal modes." if legacy
+                                 else "Approval tiers are available in Work and Minimal modes.")
+                    elif legacy and action not in {"toggle", "on", "off", "status"}:
                         error = "Usage: /yolo [on|off|status]"
-                    elif parts[1:] != ["status"] and (note := _chat_reply_note("/yolo")):
-                        # The chat's reply runs with the YOLO it started with; the switch is shared, so a change
-                        # now would reach that reply, and its approvals waiting for an answer.
+                    elif not legacy and action not in {"manual", "auto", "yolo", "status"}:
+                        error = "Usage: /approval manual|auto|yolo|status"
+                    elif target is not None and (note := _chat_reply_note(head)):
                         error = note
-                    else:
-                        action = parts[1] if len(parts) == 2 else "toggle"
-                        if action != "status":
-                            agent.tools.yolo = not agent.tools.yolo if action == "toggle" else action == "on"
-                            if agent.tools.yolo:
-                                for request_id in tuple(pending_yolo_approvals):
-                                    resolve_tool_approval(request_id, "once", human=False)
-                    _send({"type": "yolo_status", "yolo": _window_yolo(), "error": error})
+                    elif target is not None:
+                        error = await _set_approval_tier(target)
+                    _send_approval_tier(error)
                 elif c.lower().split(maxsplit=1)[:1] == ["/voice"]:
                     # Like /yolo, a control acknowledgement: it works in every mode and
                     # during a turn, and is neither a task nor part of the conversation.
@@ -4701,7 +4830,7 @@ async def _main(startup_started: float):
                     await _send_history()
                     await _send_model_info(refresh=True)
                     _send_mode_info()
-                    _send({"type": "yolo_status", "yolo": _window_yolo()})
+                    _send_approval_tier()
                     _send_minimal_session_list()
                     _send_working_memory()
                     _send({"type": "tool_result", "name": "minimal", "output": "Minimal session reset. Work context remains parked.", "error": "", "code": ""})

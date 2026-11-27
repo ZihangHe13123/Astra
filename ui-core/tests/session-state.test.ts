@@ -40,6 +40,17 @@ test("side-command completion cannot end an active task", () => {
   state = projectEvent(state, {type:'task_status',task:{id:'t',status:'completed'}});
   assert.equal(state.busy,false);
 });
+
+test("approval tier survives a live turn and decodes old YOLO events", () => {
+  let state = projectEvent(initialSession("a"), { type: "task_started", task: { id: "t", status: "running" } });
+  state = projectEvent(state, { type: "yolo_status", yolo: false, tier: "auto" });
+  assert.equal(state.approvalTier, "auto");
+  assert.equal(state.busy, true);
+  state = projectEvent(state, { type: "yolo_status", yolo: true });
+  assert.equal(state.approvalTier, "yolo");
+  state = projectEvent(state, { type: "yolo_status", yolo: false });
+  assert.equal(state.approvalTier, "manual");
+});
 test('a timed-out approval closes only its own card and displays the timeout', () => {
   let state = projectEvent(initialSession('a'), {type:'tool_approval_request', request_id:'wx'});
   state = projectEvent(state, {type:'tool_approval_request', request_id:'other'});

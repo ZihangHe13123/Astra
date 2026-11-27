@@ -1,4 +1,4 @@
-"""Compare shadow review predictions with human decisions in the local approval inbox."""
+"""Compare shadow and trial predictions with human decisions in the local approval inbox."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import math
 import sqlite3
 import statistics
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from contextlib import closing
 from datetime import date, datetime
@@ -38,30 +38,14 @@ def _reason(row: sqlite3.Row) -> str:
     return "allow_with_verified_quote" if row["quote_verified"] else "model_allow"
 
 
-def make_report(db: sqlite3.Connection, since: str = "") -> dict:
-    db.row_factory = sqlite3.Row
-    available = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_review_shadow'"
-    ).fetchone()
-    rows = db.execute("""
-        SELECT s.request_id, s.created_at, s.tool, s.rule_verdict, s.hard_floor_kind, s.quote_verified,
-               s.final_verdict, s.reason = 'reviewer_unavailable' AS unavailable,
-               s.latency_ms, s.cost_usd, s.sent_at, a.state, a.decision, a.decision_source
-        FROM auto_review_shadow s JOIN approval_requests a ON a.request_id = s.request_id
-        ORDER BY s.created_at, s.request_id
-    """).fetchall() if available else []
-    rows = [row for row in rows if not since or _day(row["created_at"]) >= since]
-    valid = [row for row in rows if row["final_verdict"] in {"allow", "deny"}
-             and row["decision_source"] in _HUMAN_SOURCES
-             and ((row["state"] == "denied" and row["decision"] == "deny")
-                  or (row["state"] == "approved" and row["decision"] in {"once", "task", "session", "always"}))]
-    approved = [row for row in valid if row["state"] == "approved"]
-    grouped = {}
-    for field in ("rule_verdict", "hard_floor_kind", "tool"):
-        groups = defaultdict(list)
-        for row in approved:
-            groups[row[field] or "none"].append(row)
-        grouped[field] = {key: _false_blocks(group) for key, group in groups.items()}
+def _human_decision(row: sqlite3.Row) -> bool:
+    return row["decision_source"] in _HUMAN_SOURCES and (
+        (row["state"] == "denied" and row["decision"] == "deny")
+        or (row["state"] == "approved" and row["decision"] in {"once", "task", "session", "always"})
+    )
+
+
+def _review_usage(rows: list[sqlite3.Row]) -> dict:
     latency = sorted(row["latency_ms"] for row in rows if row["latency_ms"] is not None)
     daily_cost: dict[str, float] = defaultdict(float)
     unknown_cost = 0
@@ -70,6 +54,74 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
             daily_cost[_day(row["sent_at"] or row["created_at"])] += row["cost_usd"]
         elif row["sent_at"]:
             unknown_cost += 1
+    return {
+        "latency_ms": {"p50": statistics.median(latency) if latency else None,
+                       "p95": latency[math.ceil(0.95 * len(latency)) - 1] if latency else None},
+        "daily_cost_usd": dict(daily_cost),
+        "requests_with_unknown_cost": unknown_cost,
+    }
+
+
+def _trial_report(rows: list[sqlite3.Row]) -> dict:
+    cards = [row for row in rows if row["applied"] == "card"]
+    reasons = Counter(row["card_reason"] for row in cards if row["card_reason"])
+    sampled = [row for row in cards if row["card_reason"] == "sampled"]
+    denied = [row for row in cards if row["card_reason"] == "reviewer_deny"]
+
+    def decisions(group: list[sqlite3.Row]) -> dict[str, int]:
+        counts = Counter(row["state"] for row in group if _human_decision(row))
+        return {state: counts[state] for state in ("approved", "denied")}
+
+    sampled_results, denied_results = decisions(sampled), decisions(denied)
+    false_allows = [row["request_id"] for row in sampled if _human_decision(row) and row["state"] == "denied"]
+    sampled_resolved, denied_resolved = sum(sampled_results.values()), sum(denied_results.values())
+    return {
+        "auto_allowed_by_tool": dict(Counter(row["tool"] for row in rows if row["applied"] == "auto_allowed")),
+        "sampled": {
+            "count": len(sampled), "human_results": sampled_results,
+            "false_allows": {"count": len(false_allows), "request_ids": false_allows,
+                             "rate": len(false_allows) / sampled_resolved if sampled_resolved else None},
+        },
+        "reviewer_denies": {
+            "count": len(denied), "human_results": denied_results,
+            "false_blocks": {"count": denied_results["approved"],
+                             "rate": denied_results["approved"] / denied_resolved if denied_resolved else None},
+        },
+        "card_reasons": dict(reasons),
+        "tier_changed": reasons["tier_changed"],
+        "yolo": sum(row["applied"] == "yolo" for row in rows),
+        "reviewer_unavailable": sum(row["unavailable"] == 1 or row["card_reason"] == "reviewer_unavailable"
+                                    for row in rows),
+        **_review_usage(rows),
+    }
+
+
+def make_report(db: sqlite3.Connection, since: str = "") -> dict:
+    db.row_factory = sqlite3.Row
+    available = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_review_shadow'"
+    ).fetchone()
+    columns = {column["name"] for column in db.execute("PRAGMA table_info(auto_review_shadow)")}
+    trial_fields = ("s.mode, s.applied, s.card_reason" if {"mode", "applied", "card_reason"} <= columns
+                    else "'shadow' AS mode, NULL AS applied, NULL AS card_reason")
+    rows = db.execute(f"""
+        SELECT s.request_id, s.created_at, s.tool, s.rule_verdict, s.hard_floor_kind, s.quote_verified,
+               s.final_verdict, s.reason = 'reviewer_unavailable' AS unavailable,
+               s.latency_ms, s.cost_usd, s.sent_at, a.state, a.decision, a.decision_source, {trial_fields}
+        FROM auto_review_shadow s JOIN approval_requests a ON a.request_id = s.request_id
+        ORDER BY s.created_at, s.request_id
+    """).fetchall() if available else []
+    rows = [row for row in rows if not since or _day(row["created_at"]) >= since]
+    auto = _trial_report([row for row in rows if row["mode"] == "auto"])
+    rows = [row for row in rows if row["mode"] != "auto"]
+    valid = [row for row in rows if row["final_verdict"] in {"allow", "deny"} and _human_decision(row)]
+    approved = [row for row in valid if row["state"] == "approved"]
+    grouped = {}
+    for field in ("rule_verdict", "hard_floor_kind", "tool"):
+        groups = defaultdict(list)
+        for row in approved:
+            groups[row[field] or "none"].append(row)
+        grouped[field] = {key: _false_blocks(group) for key, group in groups.items()}
     return {
         "valid_samples": len(valid),
         "excluded": {state: sum(row["state"] == state for row in rows) for state in _EXCLUDED_STATES},
@@ -80,10 +132,8 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
         ],
         "false_blocks": {**_false_blocks(approved), "groups": grouped},
         "reviewer_unavailable": sum(row["unavailable"] == 1 for row in rows),
-        "latency_ms": {"p50": statistics.median(latency) if latency else None,
-                       "p95": latency[math.ceil(0.95 * len(latency)) - 1] if latency else None},
-        "daily_cost_usd": dict(daily_cost),
-        "requests_with_unknown_cost": unknown_cost,
+        **_review_usage(rows),
+        "auto": auto,
     }
 
 

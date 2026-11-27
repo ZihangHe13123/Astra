@@ -1044,6 +1044,22 @@
     "options": []
   },
   {
+    "command": "/approval",
+    "description": "select manual, auto trial or YOLO approvals",
+    "group": "SYSTEM",
+    "id": "F60",
+    "takes_args": true,
+    "options": [
+      {"command": "manual", "description": "ask for approval as needed", "completion": "/approval manual", "submitValue": "/approval manual"},
+      {"command": "auto", "description": "enable automatic approvals in trial mode", "completion": "/approval auto", "submitValue": "/approval auto"},
+      {"command": "yolo", "description": "bypass eligible approval prompts", "completion": "/approval yolo", "submitValue": "/approval yolo"},
+      {"command": "status", "description": "show the active approval tier", "completion": "/approval status", "submitValue": "/approval status"},
+      {"command": "shadow on", "description": "enable shadow approval review", "completion": "/approval shadow on", "submitValue": "/approval shadow on"},
+      {"command": "shadow off", "description": "disable shadow approval review", "completion": "/approval shadow off", "submitValue": "/approval shadow off"},
+      {"command": "shadow status", "description": "show shadow approval review settings", "completion": "/approval shadow status", "submitValue": "/approval shadow status"}
+    ]
+  },
+  {
     "command": "/yolo",
     "description": "toggle live approvals bypass · Ctrl+Y · [on|off|status]",
     "group": "SYSTEM",

@@ -7,6 +7,7 @@ import glob
 import json
 import logging
 import re
+import secrets
 import shlex
 import subprocess
 import time
@@ -77,6 +78,8 @@ class ReviewInput:
     hard_floor_kind: str | None = None
     skip_reason: str | None = None
     consent: tuple[str, str] | None = None
+    auto_generation: int | None = None
+    private_egress: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -87,16 +90,31 @@ class ReviewRoute:
     prices: dict[str, float] = field(default_factory=dict)
 
 
-def shadow_settings(path: Path) -> tuple[bool, str, str]:
+def _read_settings(path: Path) -> dict:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         value = {}
-    settings = value if isinstance(value, dict) else {}
+    return value if isinstance(value, dict) else {}
+
+
+def shadow_settings(path: Path) -> tuple[bool, str, str]:
+    settings = _read_settings(path)
     model = settings.get("auto_review_model", DEFAULT_MODEL)
     generation = settings.get(_CONSENT_KEY, "")
     return (settings.get("auto_review_shadow") is True, model if isinstance(model, str) else "",
             generation if isinstance(generation, str) else "")
+
+
+def auto_sample_rate(path: Path) -> float:
+    value = _read_settings(path).get("auto_review_sample_rate")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1:
+        return float(value)
+    return 0.15
+
+
+def sample_auto_allow(path: Path) -> bool:
+    return secrets.randbits(53) / (1 << 53) < auto_sample_rate(path)
 
 
 def set_shadow_enabled(path: Path, enabled: bool) -> None:
@@ -131,7 +149,7 @@ def _git_status(workspace: Path, *args: str) -> int:
         return -1
 
 
-def _direct_allow(tool: str, args: Mapping[str, Any], workspace: Path | None) -> bool:
+def _direct_allow(tool: str, args: Mapping[str, Any], workspace: Path | None, *, trial: bool = False) -> bool:
     raw = args.get("path")
     if tool not in _READ_TOOLS or workspace is None or not isinstance(raw, str) or not raw:
         return False
@@ -139,7 +157,8 @@ def _direct_allow(tool: str, args: Mapping[str, Any], workspace: Path | None) ->
     if not target.is_relative_to(workspace):
         return False
     relative = target.relative_to(workspace).as_posix()
-    if target.is_dir() and tool in _DIRECTORY_READS:
+    # A directory search can expose untracked content even in a non-ignored directory.
+    if not trial and target.is_dir() and tool in _DIRECTORY_READS:
         return _git_status(workspace, "check-ignore", "-q", "--", relative) == 1
     return target.is_file() and _git_status(workspace, "ls-files", "--error-unmatch", "--", relative) == 0
 
@@ -348,13 +367,18 @@ def build_input(request: Mapping[str, Any], context: AgentContext | None, *,
                 arguments: Mapping[str, Any], state_dir: Path,
                 latest_user_message: str = "",
                 candidate_arguments: Mapping[str, Any] | None = None,
+                trial: bool = False,
                 safety_paths: tuple[Path, ...] = ()) -> ReviewInput:
     """Freeze the approved outbound fields, including the supplied human message."""
     tool = str(request.get("tool_name") or "")
     if tool.startswith("computer_") or request.get("kind") == "computer_foreground_takeover":
         return ReviewInput({}, skip_reason="computer_use")
-    workspace = Path(context.workspace).expanduser().resolve() if context and context.workspace else None
-    if _direct_allow(tool, arguments, workspace):
+    execution_workspace = request.get("_review_workspace") if trial else None
+    workspace = (
+        execution_workspace if isinstance(execution_workspace, Path)
+        else Path(context.workspace).expanduser().resolve() if context and context.workspace else None
+    )
+    if _direct_allow(tool, arguments, workspace, trial=trial):
         return ReviewInput({}, rule_verdict="direct_allow")
     protected = frozenset(path.resolve() for path in (
         *safety_paths, *(state_dir / name for name in (
@@ -490,13 +514,16 @@ class ShadowReviewer:
     def prepare(self, request: Mapping[str, Any], context: AgentContext | None, *,
                 arguments: Mapping[str, Any], candidate_arguments: Mapping[str, Any] | None, state_dir: Path,
                 latest_user_message: str = "",
+                auto_generation: int | None = None,
                 safety_paths: tuple[Path, ...] = ()) -> ReviewInput | None:
         enabled, model, generation = shadow_settings(self.settings_path)
-        if not enabled:
+        if not enabled and auto_generation is None:
             return None
         evidence = build_input(request, context, arguments=arguments, candidate_arguments=candidate_arguments,
-                               state_dir=state_dir, latest_user_message=latest_user_message, safety_paths=safety_paths)
-        return replace(evidence, consent=(model, generation))
+                               state_dir=state_dir, latest_user_message=latest_user_message,
+                               trial=auto_generation is not None, safety_paths=safety_paths)
+        return replace(evidence, consent=(model, generation), auto_generation=auto_generation,
+                       private_egress=request.get("_private_egress") is True)
 
     def enqueue(self, card: ApprovalRecord, evidence: ReviewInput) -> None:
         consent = evidence.consent
@@ -508,6 +535,61 @@ class ShadowReviewer:
         task = asyncio.create_task(self._observe(card, evidence, *consent), name="approval-shadow")
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+
+    async def _reserve(self, card: ApprovalRecord, evidence: ReviewInput, *, mode: str, payload: str) -> bool:
+        async with self.reservations:
+            return await durable_io(
+                self.inbox.start_shadow_review, card.request_id, card.created_at,
+                str(card.request.get("tool_name") or ""), mode=mode, rule_verdict=evidence.rule_verdict,
+                hard_floor_kind=evidence.hard_floor_kind, prompt_version=PROMPT_VERSION,
+                snippet_metadata=json.dumps(evidence.snippet_metadata),
+                redaction_counts=json.dumps(evidence.redaction_counts), input_chars=len(payload),
+            )
+
+    @staticmethod
+    def _payload(evidence: ReviewInput) -> str:
+        return json.dumps(evidence.payload, ensure_ascii=False, separators=(",", ":")) if evidence.payload else ""
+
+    async def _review_model(self, evidence: ReviewInput, model: str, permitted: Callable[[], bool]) -> dict[str, Any]:
+        if not permitted():
+            return {"skip_reason": "permission_revoked"}
+        if not model.startswith("claude-api::"):
+            return {"skip_reason": "unsupported_route"}
+        route = self.resolve_route(model)
+        if route is None:
+            return {"skip_reason": "model_unavailable"}
+        async with self.slots:
+            return await self._request(route, evidence, self._payload(evidence), permitted)
+
+    async def evaluate_trial(self, evidence: ReviewInput, permitted: Callable[[], bool]) -> dict[str, Any]:
+        model = evidence.consent[0] if evidence.consent else shadow_settings(self.settings_path)[1]
+        try:
+            return await self._review_model(evidence, model, permitted)
+        except Exception as exc:
+            logger.warning("trial review failed error_type=%s", type(exc).__name__)
+            return {"final_verdict": "deny", "reason": "reviewer_unavailable", "error": type(exc).__name__}
+
+    def record_trial(self, card: ApprovalRecord, evidence: ReviewInput, disposition: dict[str, Any],
+                     review: asyncio.Task[dict[str, Any]] | None = None) -> None:
+        # A manually presented card may finish before its already-sent HTTP request does.
+        task = asyncio.create_task(self._record_trial(card, evidence, disposition, review), name="approval-trial")
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _record_trial(self, card: ApprovalRecord, evidence: ReviewInput, disposition: dict[str, Any],
+                            review: asyncio.Task[dict[str, Any]] | None) -> None:
+        reserved = False
+        try:
+            reserved = await self._reserve(card, evidence, mode="auto", payload=self._payload(evidence))
+            result = await review if review is not None else {}
+            if reserved:
+                await durable_io(self.inbox.finish_shadow_review, card.request_id, {**result, **disposition})
+        except asyncio.CancelledError:
+            if reserved:
+                await durable_io(self.inbox.finish_shadow_review, card.request_id,
+                                 {"skip_reason": "backend_shutdown", **disposition})
+        except Exception as exc:
+            logger.warning("trial review record failed error_type=%s", type(exc).__name__)
 
     async def wait_idle(self) -> None:
         if self.tasks:
@@ -523,26 +605,19 @@ class ShadowReviewer:
     async def _observe(self, card: ApprovalRecord, evidence: ReviewInput, model: str, generation: str) -> None:
         reserved = False
         try:
-            payload = json.dumps(evidence.payload, ensure_ascii=False, separators=(",", ":")) if evidence.payload else ""
-            async with self.reservations:
-                reserved = await durable_io(self.inbox.start_shadow_review, card.request_id, card.created_at,
-                                            str(card.request.get("tool_name") or ""),
-                                            rule_verdict=evidence.rule_verdict, hard_floor_kind=evidence.hard_floor_kind,
-                                            prompt_version=PROMPT_VERSION, snippet_metadata=json.dumps(evidence.snippet_metadata),
-                                            redaction_counts=json.dumps(evidence.redaction_counts), input_chars=len(payload))
+            reserved = await self._reserve(card, evidence, mode="shadow", payload=self._payload(evidence))
             if not reserved:
                 return
             if evidence.skip_reason:
                 outcome = {"skip_reason": evidence.skip_reason}
             elif evidence.rule_verdict == "direct_allow":
                 outcome = {"model_decision": "skipped_rule", "final_verdict": "allow"}
-            elif not model.startswith("claude-api::"):
-                outcome = {"skip_reason": "unsupported_route"}
-            elif (route := self.resolve_route(model)) is None:
-                outcome = {"skip_reason": "model_unavailable"}
             else:
-                async with self.slots:
-                    outcome = await self._request(route, evidence, payload, generation)
+                def permitted() -> bool:
+                    enabled, _, current_generation = shadow_settings(self.settings_path)
+                    return enabled and generation == current_generation
+
+                outcome = await self._review_model(evidence, model, permitted)
             await durable_io(self.inbox.finish_shadow_review, card.request_id, outcome)
         except asyncio.CancelledError:
             if reserved:
@@ -560,7 +635,8 @@ class ShadowReviewer:
                 except Exception as write_error:
                     logger.warning("shadow review record failed error_type=%s", type(write_error).__name__)
 
-    async def _request(self, route: ReviewRoute, evidence: ReviewInput, payload: str, generation: str) -> dict[str, Any]:
+    async def _request(self, route: ReviewRoute, evidence: ReviewInput, payload: str,
+                       permitted: Callable[[], bool]) -> dict[str, Any]:
         outcome: dict[str, Any] = {"model_id": route.model_id}
         started = time.monotonic()
         url = route.base_url.rstrip("/") + "/messages"
@@ -573,8 +649,7 @@ class ShadowReviewer:
             ) as client:
                 for retry in (0, 1):
                     http_request = client.build_request("POST", url, headers=_headers(route.api_key), json=body)
-                    enabled, _, current_generation = shadow_settings(self.settings_path)
-                    if not enabled or generation != current_generation:
+                    if not permitted():
                         return {**outcome, "skip_reason": "permission_revoked"}
                     outcome.update(retry_count=retry, sent_at=_timestamp())
                     try:

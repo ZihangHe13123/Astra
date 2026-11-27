@@ -319,10 +319,14 @@ class ApprovalInbox:
             # A legacy writer uses an explicit column list. Leave each existing row untouched.
             additions = {"owner_instance_id": "TEXT", "owner_file_id": "TEXT", "decision_source": "TEXT",
                          "timeout_seconds": "REAL", "audit_session": "TEXT", "audit_branch": "TEXT"}
+            review_additions = {"mode": "TEXT NOT NULL DEFAULT 'shadow'", "applied": "TEXT",
+                                "card_reason": "TEXT", "sampled": "INTEGER NOT NULL DEFAULT 0"}
             shadow_exists = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_review_shadow'"
             ).fetchone()
-            if not shadow_exists or not additions.keys() <= {
+            if not shadow_exists or not review_additions.keys() <= {
+                col["name"] for col in db.execute("PRAGMA table_info(auto_review_shadow)")
+            } or not additions.keys() <= {
                 col["name"] for col in db.execute("PRAGMA table_info(approval_requests)")
             }:
                 db.execute("BEGIN IMMEDIATE")
@@ -359,26 +363,31 @@ class ApprovalInbox:
                         completed_at TEXT
                     )
                 """)
+                present = {col["name"] for col in db.execute("PRAGMA table_info(auto_review_shadow)")}
+                for name, sql_type in review_additions.items():
+                    if name not in present:
+                        db.execute(f"ALTER TABLE auto_review_shadow ADD COLUMN {name} {sql_type}")
 
     def start_shadow_review(self, request_id: str, created_at: str, tool: str, *,
                             rule_verdict: str, hard_floor_kind: str | None, prompt_version: str,
-                            snippet_metadata: str, redaction_counts: str, input_chars: int) -> bool:
+                            snippet_metadata: str, redaction_counts: str, input_chars: int,
+                            mode: str = "shadow") -> bool:
         """Reserve a review once, without rewriting the human approval row."""
         with self._connection() as db:
             cursor = db.execute(
                 "INSERT OR IGNORE INTO auto_review_shadow (request_id, created_at, tool, rule_verdict, "
-                "hard_floor_kind, prompt_version, snippet_metadata, redaction_counts, input_chars) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "hard_floor_kind, prompt_version, snippet_metadata, redaction_counts, input_chars, mode) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (request_id, created_at, tool, rule_verdict, hard_floor_kind, prompt_version,
-                 snippet_metadata, redaction_counts, input_chars),
+                 snippet_metadata, redaction_counts, input_chars, mode),
             )
             return cursor.rowcount == 1
 
     def finish_shadow_review(self, request_id: str, outcome: Mapping[str, Any]) -> None:
         fields = ("model_id", "model_decision", "reason", "quote", "quote_verified", "risk_tags", "final_verdict",
                   "skip_reason", "error", "latency_ms", "input_tokens", "output_tokens", "cost_usd",
-                  "retry_count", "sent_at")
-        defaults: dict[str, Any] = {"quote_verified": False, "risk_tags": "[]", "retry_count": 0}
+                  "retry_count", "sent_at", "applied", "card_reason", "sampled")
+        defaults: dict[str, Any] = {"quote_verified": False, "risk_tags": "[]", "retry_count": 0, "sampled": 0}
         with self._connection() as db:
             db.execute(
                 f"UPDATE auto_review_shadow SET {', '.join(field + '=?' for field in fields)}, completed_at=? "
@@ -526,7 +535,8 @@ class ApprovalInbox:
         with self._lock, self._connection() as db:
             rows = db.execute(
                 """SELECT state, substr(created_at, 1, 10) AS day FROM approval_requests
-                   WHERE json_extract(request_json, '$.grant_key')=? AND state IN ('approved', 'denied')""",
+                   WHERE json_extract(request_json, '$.grant_key')=? AND state IN ('approved', 'denied')
+                     AND COALESCE(decision_source, '') NOT IN ('auto_model', 'auto_rule')""",
                 (str(grant_key),),
             ).fetchall()
         if any(row["state"] == "denied" for row in rows):

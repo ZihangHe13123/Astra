@@ -61,7 +61,7 @@ for (const [cols, rows] of [[143, 36], [80, 24], [40, 12]]) {
               questions: [{ id: "q", question: "Choose an option " + "content ".repeat(30), multi_select: false,
                 options: [{ label: "First" }, { label: "Second" }] }] }}
               active width={width} maxHeight={height - 2} onAnswer={() => {}} onCancel={() => {}} /> : null}
-          input={<InputBar disabled={interaction} yolo sessionList={[]} modelList={[]} columns={width}
+          input={<InputBar disabled={interaction} approvalTier="yolo" sessionList={[]} modelList={[]} columns={width}
             onSubmit={({ text }) => submitted.push(text)} />}
         />
       </Box>

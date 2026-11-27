@@ -705,6 +705,12 @@ try {
  await palette('/permissions');
  const permissionDialog=page.getByRole('dialog',{name:'权限与对话模式'});
  await permissionDialog.waitFor();
+ await permissionDialog.getByRole('button',{name:'自动审批（试用）',exact:false}).click({timeout:2500});
+ await page.waitForFunction(async name=>{const b=await window.astra.bootstrap();const s=b.sessions.find(s=>s.id===b.active);return s?.session===name && s.info.yolo_status?.tier==='auto';},menuName);
+ await page.getByRole('button',{name:'自动审批（试用）',exact:true}).click();
+ await permissionDialog.getByRole('button',{name:'按需审批',exact:false}).click();
+ await page.waitForFunction(async name=>{const b=await window.astra.bootstrap();const s=b.sessions.find(s=>s.id===b.active);return s?.session===name && s.info.yolo_status?.tier==='manual';},menuName);
+ await page.getByRole('button',{name:'按需审批',exact:true}).click();
  await permissionDialog.getByRole('button',{name:'完全访问',exact:false}).click();
  await page.waitForFunction(async name=>{const b=await window.astra.bootstrap();const s=b.sessions.find(s=>s.id===b.active);return s?.session===name && s.info.yolo_status?.yolo===true;},menuName);
  const afterPermissions=await page.evaluate(()=>window.astra.bootstrap());
@@ -774,7 +780,7 @@ try {
  await phonePermissions.getByRole('button',{name:'按需审批',exact:false}).click();
  await page.waitForFunction(async()=>!(await window.astra.bootstrap()).sessions.some(s=>s.info.yolo_status?.yolo===true));
  await phonePage.screenshot({path:join(output,'phone-remote.png')});
- assert.match(readFileSync(join(folder,'gui','phone-audit.jsonl'),'utf8'),/"cmd":"\/yolo/);
+ assert.match(readFileSync(join(folder,'gui','phone-audit.jsonl'),'utf8'),/"cmd":"\/approval (?:manual|yolo)"/);
  // Removing the phone on the Mac ends its access; switching phones off stops the gateway.
  await phoneDialog.getByRole('button',{name:'移除',exact:true}).click();
  await phoneDialog.getByText('iPhone',{exact:true}).waitFor({state:'detached'});

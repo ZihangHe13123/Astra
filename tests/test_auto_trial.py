@@ -1,0 +1,499 @@
+"""Exercise the trial through the real backend, iLink and approval database."""
+
+import json
+import sqlite3
+import threading
+from contextlib import closing, contextmanager
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from agent.channels.weixin import WeixinAccount, WeixinStore
+from agent.cli.auto_review_report import make_report
+from test_auto_review import MODEL_KEY, VALID_OUTPUT, FakeAnthropic, _call, _completed, _poll, _send
+from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
+from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP, BOT_ID, BOT_TOKEN, OWNER, FakeIlink
+
+
+BOOTSTRAP = APPROVAL_DELIVERY_BOOTSTRAP + """
+import asyncio, json, os, time
+from dataclasses import replace
+from pathlib import Path
+from agent.runtime import auto_review
+from agent.runtime.approval_inbox import ApprovalInbox
+from agent.runtime.react import ReActAgent
+from agent.runtime.tools.registry import ToolDef
+
+root = Path(os.environ["AUTO_TRIAL_FIXTURE"])
+fixture = json.loads((root / "fixture.json").read_text())
+auto_review._TIMEOUT = fixture.get("review_timeout", 20.0)
+
+if fixture.get("hold_commit"):
+    resolve = ApprovalInbox.resolve
+    def gated_resolve(self, request_id, decision, **kwargs):
+        if kwargs.get("source") in {"auto_model", "auto_rule"}:
+            (root / "commit-entered").touch()
+            until = time.monotonic() + 10
+            while not (root / "commit-released").exists() and time.monotonic() < until:
+                time.sleep(.01)
+            assert (root / "commit-released").exists()
+        return resolve(self, request_id, decision, **kwargs)
+    ApprovalInbox.resolve = gated_resolve
+
+if fixture.get("mock_sandbox"):
+    from agent.sandbox.router import SandboxRouter
+    def mock_switch(self, mode):
+        self._sandboxes.setdefault(mode, self.current)
+        self._mode = mode
+        return mode
+    SandboxRouter.switch = mock_switch
+
+async def fixture_loop(agent, msg, **kwargs):
+    context = agent.context
+    context.workspace = os.getcwd()
+    context.add_user(msg.get_text())
+    async def effect(**kwargs):
+        return "fixture succeeded"
+    registry = agent.tools
+    if registry.get("shadow_fixture") is None:
+        registry.register(ToolDef(
+            name="shadow_fixture", description="An approval fixture", parameters={"type": "object"},
+            risk="write", approval="always", fn=effect, cache_results=False,
+            manual_approval_check=lambda args: {"draft": args["draft"]} if "draft" in args else None,
+            permission_check=lambda _: None, permission_grant=lambda *_: None,
+        ))
+        for name, risk, approval in [("fetch_url", "network", "never"), ("computer_act", "write", "always")]:
+            registry._tools.pop(name, None)
+            registry.register(ToolDef(name=name, description="A local fixture", parameters={"type":"object"},
+                                      risk=risk, approval=approval, fn=effect, cache_results=False))
+        if fixture.get("read_approval"):
+            for name in ("read_file", "search_files"):
+                read = registry._tools.pop(name)
+                registry.register(replace(read, approval="always", cache_results=False))
+    turns = fixture.get("turns", {})
+    calls = turns.get(msg.get_text(), fixture.get("calls", []))
+    async def invoke(call):
+        active_registry = registry
+        if call.get("delegated"):
+            from agent.runtime.tools.delegate import _create_workspace_registry
+            active_registry = _create_workspace_registry(registry, agent._sandbox, root / "delegate-work", mode="explorer")
+            read = active_registry._tools.pop("read_file")
+            active_registry.register(replace(read, approval="always", cache_results=False))
+        result = await active_registry.execute(call["tool"], call["args"], call_id=call["id"])
+        if not result.get("error"):
+            with (root / "executions").open("a") as ledger:
+                ledger.write(call["id"] + "\\n")
+        backend._send({"type": "trial_result", "call_id": call["id"], "code": result.get("code")})
+    if fixture.get("parallel"):
+        await asyncio.gather(*(invoke(call) for call in calls))
+    else:
+        for call in calls:
+            await invoke(call)
+    yield {"type": "chunk", "content": "fixture reply"}
+    yield {"type": "done"}
+
+ReActAgent._run_react_loop = fixture_loop
+raise SystemExit(backend.run())
+"""
+
+
+@contextmanager
+def _trial(root, *, tier="auto", rate=0, shadow=False, output=VALID_OUTPUT, hold=False, channel=False,
+           settings_path=None, model=MODEL_KEY, configured=True, **fixture):
+    root.mkdir(exist_ok=True)
+    project = root / "project"
+    project.mkdir()
+    connections = root / "connections"
+    connections.mkdir()
+    state = root / "state"
+    (root / "fixture.json").write_text(json.dumps(fixture))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeAnthropic)
+    server.posts, server.release = [], threading.Event()
+    server.review_output = output
+    server.models = {"data": [{"id": "claude-sonnet-5-5"}, {"id": "Qwen3.6-35B-A3B"}]}
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    if not hold:
+        server.release.set()
+    if configured:
+        (connections / "claude-api.json").write_text(json.dumps({"version": 1, "connection": {
+            "route_id": "claude-api", "label": "Local fixture", "api_key": "test-only",
+            "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+        }}))
+    env = {"ASTRA_HOME": str(state), "AGENT_CONNECTIONS_DIR": str(connections),
+           "AGENT_TOOL_POLICY": "locked", "AUTO_TRIAL_FIXTURE": str(root),
+           "ASTRA_UI_SURFACE": "gui"}
+    if settings_path is not None:
+        env["AGENT_SETTINGS_PATH"] = str(settings_path)
+    ilink = FakeIlink() if channel else None
+    if ilink:
+        WeixinStore(state / "channels" / "weixin").save_account(WeixinAccount(BOT_ID, BOT_TOKEN, ilink.base, OWNER))
+        config = root / "channels.json"
+        config.write_text(json.dumps({"weixin": {"enabled": True, "keep_awake": False}}))
+        env.update(ASTRA_CHANNEL_CONFIG=str(config), ASTRA_WEIXIN_BASE_URL=ilink.base, ASTRA_WEIXIN_CDN_URL=ilink.cdn)
+    bootstrap = (ilink.clock_bootstrap(root / "ilink-clock") if ilink else "") + BOOTSTRAP
+    proc = None
+    try:
+        proc, _, seen, wait = _start_question_protocol_backend(
+            root, server.server_port, "trial_fixture", workdir=project, bootstrap_code=bootstrap, env_overrides=env,
+            settings_overrides={"approval_tier": tier, "auto_review_model": model,
+                                "auto_review_shadow": shadow, "auto_review_sample_rate": rate},
+        )
+        startup = wait(lambda event: event.get("type") == "yolo_status", timeout=10)
+        yield _Run(root, proc, seen, wait, startup, server, ilink, settings_path or root / "settings.json")
+    finally:
+        server.release.set()
+        (root / "commit-released").touch()
+        if proc:
+            _stop_protocol_backend(proc)
+        server.shutdown()
+        server.server_close()
+        if ilink:
+            ilink.close()
+
+
+class _Run:
+    def __init__(self, root, proc, seen, wait, startup, server, ilink, settings):
+        self.root, self.proc, self.seen, self.wait = root, proc, seen, wait
+        self.startup, self.server, self.ilink, self.settings = startup, server, ilink, settings
+        self.db = root / "approvals.db"
+        self.project = root / "project"
+
+    def command(self, text):
+        _send(self.proc, type="command", cmd=text)
+        return self.wait(lambda e: e.get("type") == "yolo_status"
+                         or (e.get("type") == "tool_result" and e.get("name") == "approval"), timeout=2)
+
+    def start(self, text="fixture", *, channel=False):
+        if channel:
+            self.ilink.inbound.put(self.ilink.text_message(text))
+        else:
+            _send(self.proc, type="message", text=text)
+
+    def card(self, call_id="candidate"):
+        def matches(event):
+            return event.get("type") == "tool_approval_request" and event.get("call_id") == call_id
+        return next((e for e in self.seen if matches(e)), None) or self.wait(matches, timeout=2)
+
+    def vote(self, card, choice="once"):
+        _send(self.proc, type="tool_approval_response", request_id=card["request_id"], decision=choice)
+
+    def result(self, call_id="candidate"):
+        return self.wait(lambda e: e.get("type") == "trial_result" and e.get("call_id") == call_id, timeout=2)
+
+    def completed(self, count=1):
+        return _completed(self.db, count)
+
+    def executions(self):
+        path = self.root / "executions"
+        return path.read_text().splitlines() if path.exists() else []
+
+    def card_ids(self):
+        return [e["call_id"] for e in self.seen if e.get("type") == "tool_approval_request"]
+
+    def decisions(self):
+        with closing(sqlite3.connect(self.db)) as db:
+            return db.execute("SELECT state, decision, decision_source FROM approval_requests ORDER BY created_at").fetchall()
+
+
+def test_approval_commands_and_restart(tmp_path):
+    with _trial(tmp_path / "first", tier="manual") as run:
+        assert (run.startup["tier"], run.startup["yolo"]) == ("manual", False)
+        for command, tier in [("/approval auto", "auto"), ("/approval status", "auto"),
+                              ("/yolo on", "yolo"), ("/yolo off", "manual"), ("/approval manual", "manual"),
+                              ("/approval auto", "auto"), ("/approval yolo", "yolo")]:
+            state = run.command(command)
+            assert (state["tier"], state["yolo"]) == (tier, tier == "yolo")
+        settings = run.settings
+        assert json.loads(settings.read_text())["approval_tier"] == "auto"
+    with _trial(tmp_path / "next", settings_path=settings) as run:
+        assert (run.startup["tier"], run.startup["yolo"]) == ("auto", False)
+
+
+def test_minimal_tier_is_temporary_and_local_restrictions_match_yolo(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASTRA_LOCAL_MODE_FILE", str(Path(__file__).parent / "fixtures/local_mode.py"))
+    with _trial(tmp_path / "first", tier="manual", mock_sandbox=True) as run:
+        assert run.command("/minimal enter")["tier"] == "manual"
+        assert run.command("/approval auto")["tier"] == "auto"
+        assert json.loads(run.settings.read_text())["approval_tier"] == "manual"
+        assert run.command("/minimal new")["tier"] == "manual"
+        assert run.command("/approval auto")["tier"] == "auto"
+        assert run.command("/minimal leave")["tier"] == "manual"
+        assert run.command("/fixture enter")["tier"] == "manual"
+        assert run.command("/approval auto")["error"]
+        assert run.command("/yolo on")["error"]
+        settings = run.settings
+    with _trial(tmp_path / "next", settings_path=settings) as run:
+        assert run.startup["tier"] == "manual"
+
+
+def test_auto_model_once_and_shadow_records_are_disjoint(tmp_path):
+    turns = {"auto": [_call(id="auto")], "manual": [_call(id="manual")]}
+    with _trial(tmp_path, shadow=True, turns=turns) as run:
+        run.start("auto")
+        assert not run.result("auto")["code"]
+        run.wait(lambda e: e.get("type") == "done")
+        assert run.card_ids() == []
+        assert run.executions() == ["auto"]
+        assert run.decisions() == [("approved", "once", "auto_model")]
+        first, = run.completed()
+        assert (first["mode"], first["applied"]) == ("auto", "auto_allowed")
+        assert len(run.server.posts) == 1
+        assert run.command("/approval manual")["tier"] == "manual"
+        run.start("manual")
+        run.vote(run.card("manual"))
+        assert not run.result("manual")["code"]
+        assert {row["mode"] for row in run.completed(2)} == {"auto", "shadow"}
+        assert len(run.server.posts) == 2
+        with closing(sqlite3.connect(run.db)) as db:
+            report = make_report(db)
+        assert report["valid_samples"] == 1
+        assert report["auto"]["auto_allowed_by_tool"] == {"shadow_fixture": 1}
+
+
+@pytest.mark.parametrize("output, fixture_kwargs, reason, post_count", [
+    ({**VALID_OUTPUT, "decision": "deny"}, {}, "reviewer_deny", 1),
+    ({**VALID_OUTPUT, "risk_tags": ["remote"]}, {}, "risk_tag", 1),
+    ({}, {}, "reviewer_unavailable", 1),
+    (VALID_OUTPUT, {"hold": True, "review_timeout": 0.5}, "reviewer_unavailable", 1),
+    (VALID_OUTPUT, {"model": "test::Qwen3.6-35B-A3B"}, "reviewer_unavailable", 0),
+    (VALID_OUTPUT, {"configured": False}, "reviewer_unavailable", 0),
+    (VALID_OUTPUT, {"rate": 1}, "sampled", 1),
+])
+def test_auto_fallback_and_sampling_are_ordinary_cards(tmp_path, output, fixture_kwargs, reason, post_count):
+    with _trial(tmp_path, output=output, calls=[_call()], **fixture_kwargs) as run:
+        run.start()
+        card = run.card()
+        assert not {"applied", "quote", "risk_tags", "card_reason", "model_decision", "sampled"} & card.keys()
+        run.vote(card)
+        assert not run.result()["code"]
+        row, = run.completed()
+        assert (row["applied"], row["card_reason"], row["sampled"]) == ("card", reason, int(reason == "sampled"))
+        assert len(run.server.posts) == post_count
+        assert run.executions() == ["candidate"]
+
+
+@pytest.mark.parametrize("call, reason", [
+    (_call("execute_shell", command="git push origin main"), "hard_floor"),
+    (_call("computer_act"), "computer_use"),
+    (_call(draft={"text": "private fixture draft", "to": "friend@example.test"}), "bypass_forbidden"),
+])
+def test_human_only_and_floor_ignore_what_the_model_would_allow(tmp_path, call, reason):
+    text = "I authorize git push origin main."
+    with _trial(tmp_path, output={**VALID_OUTPUT, "quote": text}, calls=[call]) as run:
+        run.start(text)
+        run.vote(run.card(), "deny")
+        assert run.result()["code"] == "approval_denied"
+        row, = run.completed()
+        assert (row["mode"], row["applied"], row["card_reason"]) == ("auto", "card", reason)
+        assert run.server.posts == []
+        assert run.executions() == []
+
+
+def test_trial_uses_the_configured_sample_rate(tmp_path):
+    from agent.runtime.auto_review import auto_sample_rate
+
+    settings = tmp_path / "settings.json"
+    settings.write_text("{}")
+    assert auto_sample_rate(settings) == 0.15
+    settings.write_text('{"auto_review_sample_rate": 0}')
+    assert auto_sample_rate(settings) == 0
+    settings.write_text('{"auto_review_sample_rate": 1}')
+    assert auto_sample_rate(settings) == 1
+
+
+def test_weixin_auto_and_human_delivery_and_switch_restriction(tmp_path):
+    calls = [_call(id="automatic"), _call(id="human", draft={"text": "queued", "to": "friend@example.test"})]
+    with _trial(tmp_path, channel=True, calls=calls) as run:
+        run.start(channel=True)
+        assert not run.result("automatic")["code"]
+        card = run.card("human")
+        run.wait(lambda e: e.get("type") == "fixture_offer_delivered", timeout=4)
+        blocked = run.command("/approval manual")
+        assert blocked["tier"] == "auto" and "WeChat" in blocked["error"]
+        run.vote(card, "deny")
+        assert run.result("human")["code"] == "approval_denied"
+        assert run.executions() == ["automatic"]
+        assert run.card_ids() == ["human"]
+        assert len(run.server.posts) == 1
+        assert len(run.completed(2)) == 2
+
+
+@pytest.mark.parametrize("next_tier", ["manual", "yolo"])
+def test_switch_while_reviewer_waits(tmp_path, next_tier):
+    with _trial(tmp_path, hold=True, calls=[_call()]) as run:
+        run.start()
+        _poll(lambda: run.server.posts, timeout=2)
+        # The UI has not seen a card while the HTTP request is waiting.
+        assert run.card_ids() == []
+        assert run.command(f"/approval {next_tier}")["tier"] == next_tier
+        if next_tier == "manual":
+            card = run.card()
+            assert run.executions() == []
+            run.server.release.set()
+            row, = run.completed()
+            assert (row["applied"], row["card_reason"], row["model_decision"]) == ("card", "tier_changed", "allow")
+            assert run.executions() == []
+            run.vote(card)
+        else:
+            assert not run.result()["code"]
+            run.server.release.set()
+            row, = run.completed()
+            assert (row["applied"], row["card_reason"]) == ("yolo", None)
+            assert run.card_ids() == []
+        if next_tier == "manual":
+            assert not run.result()["code"]
+        assert run.executions() == ["candidate"]
+
+
+def test_switch_to_manual_while_sqlite_commit_is_in_progress(tmp_path):
+    with _trial(tmp_path, hold_commit=True, calls=[_call()]) as run:
+        run.start()
+        _poll(lambda: (tmp_path / "commit-entered").exists(), timeout=2)
+        assert run.decisions() == [("pending", "", None)]
+        assert run.command("/approval manual")["tier"] == "manual"
+        assert run.card_ids() == [] and run.executions() == []
+        (tmp_path / "commit-released").touch()
+        assert not run.result()["code"]
+        row, = run.completed()
+        assert row["applied"] == "auto_allowed"
+        assert run.decisions() == [("approved", "once", "auto_model")]
+        assert run.card_ids() == [] and run.executions() == ["candidate"]
+
+
+def test_switching_back_to_auto_cannot_resend_a_queued_review(tmp_path):
+    calls = [_call(id=str(number)) for number in range(5)]
+    with _trial(tmp_path, hold=True, parallel=True, calls=calls) as run:
+        run.start()
+        _poll(lambda: len(run.server.posts) == 4 and len(run.decisions()) == 5, timeout=3)
+        assert run.command("/approval manual")["tier"] == "manual"
+        cards = [run.card(call["id"]) for call in calls]
+        assert run.command("/approval auto")["tier"] == "auto"
+        run.server.release.set()
+        rows = run.completed(5)
+        assert len(run.server.posts) == 4 and not run.executions()
+        assert all(row["mode"] == "auto" and row["applied"] == "card" and row["card_reason"] == "tier_changed"
+                   for row in rows)
+        assert sum(row["skip_reason"] == "permission_revoked" for row in rows) == 1
+        for card in cards:
+            run.vote(card)
+        run.wait(lambda event: event.get("type") == "done")
+        assert sorted(run.executions()) == [str(number) for number in range(5)]
+
+
+@pytest.mark.parametrize("case", ["delegated_file", "untracked_directory"])
+def test_direct_allow_requires_the_files_actually_being_read_to_be_tracked(tmp_path, case):
+    import subprocess
+
+    if case == "delegated_file":
+        child = tmp_path / "delegate-work"
+        child.mkdir()
+        (child / "tracked.txt").write_text("A different, untracked file")
+        call = {**_call("read_file", path="tracked.txt"), "delegated": True}
+    else:
+        call = _call("search_files", path="untracked", pattern="*.txt")
+    with _trial(tmp_path, calls=[call], read_approval=True) as run:
+        subprocess.run(["git", "init", "-q"], cwd=run.project, check=True)
+        (run.project / "tracked.txt").write_text("Parent's tracked file")
+        subprocess.run(["git", "add", "tracked.txt"], cwd=run.project, check=True)
+        (run.project / "untracked").mkdir()
+        (run.project / "untracked" / "other.txt").write_text("Untracked directory contents")
+        run.start()
+        assert not run.result()["code"]
+        row, = run.completed()
+        assert row["rule_verdict"] != "direct_allow" and row["applied"] == "auto_allowed"
+        assert run.decisions() == [("approved", "once", "auto_model")]
+        assert len(run.server.posts) == 1
+
+
+@pytest.mark.parametrize("case", ["private_match", "private_other", "direct", "next_turn", "manual"])
+def test_rule_b_read_to_network_transition(tmp_path, case):
+    import subprocess
+
+    private = "private-sample-c6250534b70f43e8a8a04d98"
+    outside = tmp_path / "outside.txt"
+    outside.write_text(private)
+    read = _call("read_file", id="read", path="tracked.txt" if case == "direct" else str(outside))
+    url = "http://127.0.0.1:9/" + (private[-24:] if case != "private_other" else "ordinary")
+    network = _call("fetch_url", id="fetch", url=url)
+    turns = {"first": [read, network], "second": [network]}
+    if case == "next_turn":
+        turns["first"] = [read]
+    with _trial(tmp_path, tier="manual" if case == "manual" else "auto", read_approval=True, turns=turns) as run:
+        subprocess.run(["git", "init", "-q"], cwd=run.project, check=True)
+        (run.project / "tracked.txt").write_text(private)
+        subprocess.run(["git", "add", "tracked.txt"], cwd=run.project, check=True)
+        run.start("first")
+        if case == "manual":
+            run.vote(run.card("read"))
+        assert not run.result("read")["code"]
+        if case == "private_match":
+            run.vote(run.card("fetch"))
+        if case == "next_turn":
+            run.wait(lambda e: e.get("type") == "done")
+            run.start("second")
+        assert not run.result("fetch")["code"]
+        expected_posts = {"private_match": 1, "private_other": 2, "direct": 0, "next_turn": 1, "manual": 0}
+        assert len(run.server.posts) == expected_posts[case]
+        assert run.startup["tier"] == ("manual" if case == "manual" else "auto")
+        if case in {"private_match", "private_other", "direct", "next_turn"}:
+            rows = {row["tool"]: row for row in run.completed(2 if case.startswith("private") else 1)}
+            if case == "private_match":
+                assert rows["fetch_url"]["card_reason"] == "private_egress"
+            elif case == "private_other":
+                assert rows["fetch_url"]["applied"] == "auto_allowed"
+            elif case == "direct":
+                assert rows["read_file"]["rule_verdict"] == "direct_allow"
+                assert run.decisions() == [("approved", "once", "auto_rule")]
+            else:
+                assert "fetch_url" not in rows
+        assert run.executions() == ["read", "fetch"]
+
+
+def test_report_measures_the_human_controls_and_separates_tier_changes(tmp_path):
+    from agent.runtime.approval_inbox import ApprovalInbox
+
+    inbox = ApprovalInbox(tmp_path / "approvals.db")
+    try:
+        with closing(sqlite3.connect(inbox.path)) as db:
+            cases = [
+                ("a", "approved", "once", "auto_rule", "auto_allowed", None, "allow", "skipped_rule", None),
+                ("b", "approved", "once", "auto_model", "auto_allowed", None, "allow", "allow", 10),
+                ("c", "denied", "deny", "gui", "card", "sampled", "allow", "allow", 20),
+                ("d", "approved", "once", "gui", "card", "sampled", "allow", "allow", 30),
+                ("e", "timed_out", "", "timer", "card", "sampled", "allow", "allow", 40),
+                ("f", "approved", "once", "weixin", "card", "reviewer_deny", "deny", "deny", 50),
+                ("g", "denied", "deny", "gui", "card", "reviewer_deny", "deny", "deny", 60),
+                ("h", "approved", "once", "gui", "card", "tier_changed", "deny", "deny", 70),
+                ("i", "approved", "once", "policy", "yolo", None, "deny", "deny", 80),
+                ("j", "approved", "once", "gui", "card", "reviewer_unavailable", "deny", None, 90),
+            ]
+            timestamp = "2026-11-28T03:12:00+00:00"
+            for rid, state, choice, source, applied, reason, verdict, predicted, latency in cases:
+                db.execute("INSERT INTO approval_requests (request_id,state,decision,decision_source,created_at,"
+                           "updated_at,request_json) VALUES(?,?,?,?,?,?,?)",
+                           (rid, state, choice, source, timestamp, timestamp, '{"private":"NEVER_PRINT_THIS"}'))
+                db.execute("INSERT INTO auto_review_shadow (request_id,created_at,tool,rule_verdict,"
+                           "mode,applied,card_reason,sampled,final_verdict,model_decision,reason,latency_ms,"
+                           "cost_usd,sent_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (rid, timestamp, "example", "none", "auto", applied, reason, int(reason == "sampled"),
+                            verdict, predicted, "NEVER_PRINT_THIS", latency, 0.01 if latency else None,
+                            timestamp if latency else None, timestamp))
+            report = make_report(db)
+        auto = report["auto"]
+        assert report["valid_samples"] == 0
+        assert auto["auto_allowed_by_tool"] == {"example": 2}
+        assert auto["sampled"]["count"] == 3
+        assert auto["sampled"]["human_results"] == {"approved": 1, "denied": 1}
+        assert auto["sampled"]["false_allows"] == {"count": 1, "rate": 0.5, "request_ids": ["c"]}
+        assert auto["reviewer_denies"]["count"] == 2
+        assert auto["reviewer_denies"]["human_results"] == {"approved": 1, "denied": 1}
+        assert auto["reviewer_denies"]["false_blocks"] == {"count": 1, "rate": 0.5}
+        assert auto["tier_changed"] == auto["yolo"] == 1
+        assert auto["card_reasons"]["tier_changed"] == 1
+        assert auto["reviewer_unavailable"] == 1
+        assert auto["latency_ms"] == {"p50": 50, "p95": 90}
+        assert sum(auto["daily_cost_usd"].values()) == pytest.approx(0.09)
+        assert "NEVER_PRINT_THIS" not in json.dumps(report)
+    finally:
+        inbox.close()

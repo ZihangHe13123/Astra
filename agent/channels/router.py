@@ -116,7 +116,7 @@ class AgentChannelRouter:
         self._window_settings: dict[str, Any] = {}
 
     def window_setting(self, attribute: str) -> Any:
-        """The window's own value of an agent setting (``yolo``): while a chat's turn runs with the work agent's
+        """The window's own value of an agent setting: while a chat's turn runs with the work agent's
         value in its place, the one the turn put aside; otherwise the agent's."""
         if attribute in self._window_settings:
             return self._window_settings[attribute]
