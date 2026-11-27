@@ -15,6 +15,7 @@ import pytest
 
 from agent.channels.weixin import WeixinAccount, WeixinStore
 from agent.runtime.approval_inbox import ApprovalInbox
+from agent.runtime.session_store import SessionStore
 from test_backend_task_protocol import (
     _ApprovalOpenAIHandler, _start_question_protocol_backend, _stop_protocol_backend,
 )
@@ -25,11 +26,24 @@ from weixin_fixture import BOT_ID, BOT_TOKEN, OWNER, FakeIlink
 # The transport, approval handler, SQLite commit, registry and tool are otherwise real.
 BOOTSTRAP = """
 import json, os, sqlite3
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from agent.cli import backend
 from agent.channels import approvals
+from agent.runtime.approval_inbox import ApprovalInbox
 from agent.runtime.tools.registry import ToolRegistry
+
+if proof := os.environ.get('TEST_APPROVAL_DEFERRED_CHECK'):
+    connect = ApprovalInbox._connection
+    @contextmanager
+    def checked_connection(inbox):
+        with connect(inbox) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            yield db
+            if db.in_transaction and db.execute("PRAGMA foreign_key_check").fetchone():
+                Path(proof).touch()  # UPDATE succeeded; SQLite will reject its COMMIT.
+    ApprovalInbox._connection = checked_connection
 
 register = ToolRegistry.register
 def observe(registry, tool, **kwargs):
@@ -64,7 +78,7 @@ def _send(proc, data):
 
 
 @contextmanager
-def running_backend(root, *, channel=False, channel_timeout=0.5):
+def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=False):
     state = root / "state"
     workspace = root / "project"
     workspace.mkdir()
@@ -78,6 +92,8 @@ def running_backend(root, *, channel=False, channel_timeout=0.5):
     ilink = FakeIlink() if channel else None
     env = {"ASTRA_HOME": str(state), "TEST_APPROVAL_TRACE": str(trace), "AGENT_TOOL_POLICY": "locked"}
     proc = None
+    if deferred_check:
+        env["TEST_APPROVAL_DEFERRED_CHECK"] = str(root / "before-commit")
     try:
         if ilink:
             WeixinStore(state / "channels" / "weixin").save_account(WeixinAccount(BOT_ID, BOT_TOKEN, ilink.base, OWNER))
@@ -122,6 +138,11 @@ def answer(run, choice, **extra):
 
 def tool_result(run):
     return run.wait(lambda e: e.get("type") == "fixture_registry_result")
+
+
+def agent_tool_messages(run, session):
+    messages = SessionStore(run.sessions / f"{session}.json").load(readonly=True).get("messages", [])
+    return [m["content"] for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == run.card["call_id"]]
 
 
 def recovery(path, session):
@@ -188,6 +209,10 @@ def test_closed_row_does_not_reach_tool_and_audits_late_answer(tmp_path):
         events = [json.loads(line) for f in run.sessions.rglob("*.approvals.jsonl") for line in f.read_text().splitlines()]
         rejected = [e for e in events if e.get("type") == "approval_late_response_rejected" and e["request_id"] == run.rid]
         assert len(rejected) == 1 and rejected[0]["call_id"] == run.card["call_id"]
+        if not any(e.get("type") == "done" for e in run.seen):
+            run.wait(lambda e: e.get("type") == "done")
+        message, = agent_tool_messages(run, "approval_owner_fixture")
+        assert "Error code: approval_already_closed" in message
 
 
 @pytest.mark.parametrize("choice", ["timeout", "deny", "once"])
@@ -230,6 +255,19 @@ def test_channel_deadline_and_manual_decision_are_distinct(tmp_path, choice):
                 saved = ApprovalInbox(run.db).get(run.rid)
                 assert (saved.state, saved.decision, saved.decision_source) == ("denied", "deny", "weixin")
             assert not run.target.exists() and not invocations(run)
+
+        # Let the channel finish its turn before stopping the fixture backend. A registry
+        # return alone does not show which result reached canonical conversation history.
+        deadline = time.monotonic() + 10
+        while "saved" not in run.ilink.replies_to(OWNER) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert "saved" in run.ilink.replies_to(OWNER)
+        message, = agent_tool_messages(run, origin)
+        if choice == "once":
+            assert message.startswith("[Tool result: write_file | status: success]")
+        else:
+            code = "approval_timeout" if choice == "timeout" else "approval_denied"
+            assert f"Error code: {code}" in message
 
 
 def test_recovery_requires_original_lock_and_exited_owner(tmp_path):
@@ -275,13 +313,24 @@ def test_unverifiable_lease_leaves_request_pending(tmp_path, change):
     assert lock.exists() == (change == "replaced")
 
 
-def test_commit_error_does_not_release_tool(tmp_path):
-    with running_backend(tmp_path) as run:
+@pytest.mark.parametrize("fault", ["update", "commit"])
+def test_storage_failure_does_not_release_tool(tmp_path, fault):
+    with running_backend(tmp_path, deferred_check=fault == "commit") as run:
         with sqlite3.connect(run.db) as db:
-            db.execute("CREATE TRIGGER fixture_storage_failure BEFORE UPDATE ON approval_requests "
-                       "BEGIN SELECT RAISE(ABORT, 'fixture write unavailable'); END")
+            if fault == "commit":
+                db.executescript("""
+                    CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+                    CREATE TABLE fixture_child(parent_id INTEGER REFERENCES fixture_parent(id)
+                                               DEFERRABLE INITIALLY DEFERRED);
+                    CREATE TRIGGER fixture_failure AFTER UPDATE ON approval_requests
+                    BEGIN INSERT INTO fixture_child VALUES (1); END;
+                """)
+            else:
+                db.execute("CREATE TRIGGER fixture_failure BEFORE UPDATE ON approval_requests "
+                           "BEGIN SELECT RAISE(ABORT, 'fixture write unavailable'); END")
         answer(run, "once")
         result = tool_result(run)
         assert result["code"] == "approval_storage_error"
         assert row(run) == ("pending", "", None)
+        assert (tmp_path / "before-commit").exists() == (fault == "commit")
         assert not invocations(run) and not run.target.exists()
