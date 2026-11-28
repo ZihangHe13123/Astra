@@ -3304,6 +3304,80 @@ private func wpsFolderDispatcher(
     #expect(plan.pidActionClasses.isEmpty && plan.syntheticRequirements.isEmpty)
 }
 
+@Test(arguments: ["ax", "cg", "unchanged"])
+func refusedAXPressChecksForObservableWindowChangesAndKeepsTheNativeError(evidence: String) throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    let element = AXUIElementCreateApplication(11)
+    let target = ActionElement(
+        element: element, bounds: CGRect(x: 10, y: 10, width: 25, height: 25),
+        role: "AXButton", subrole: nil, actions: ["AXPress"]
+    )
+    let window = AXMutationSignature.Window(role: "AXWindow", subrole: nil, frame: context.guardValue.bounds, sheets: [])
+    let newSheet = AXMutationSignature.Window(role: "AXSheet", subrole: nil,
+        frame: CGRect(x: 10, y: 10, width: 75, height: 60), sheets: [])
+    var pressed = 0
+    var time: TimeInterval = 0
+    var witnessedReads: [(Int, TimeInterval)] = []
+    let observer = AXMutationObserver(read: { valueTarget, _ in
+        #expect(valueTarget == nil)
+        witnessedReads.append((pressed, time))
+        if evidence == "cg" && time >= 0.2 {
+            // A timeout reading AXWindows does not disguise new same-PID CG evidence.
+            return AXMutationSignature(windows: nil, onScreenWindowIDs: [22, 24], value: nil)
+        }
+        return AXMutationSignature(windows: evidence == "ax" && time >= 0.2 ? [window, newSheet] : [window],
+                                   onScreenWindowIDs: [22], value: nil)
+    }, clock: { time }, sleep: { time += $0 })
+    let performer = SystemActionPerformer(state: {
+        ActionTargetState(pid: 11, windowID: 22, bounds: context.guardValue.bounds, axIdentity: 33)
+    }, lookup: { _, _ in target }, performAXAction: { _, action in
+        #expect(action as String == "AXPress")
+        pressed += 1
+        return .attributeUnsupported
+    }, axMutationObserver: observer)
+    let dispatcher = InputDispatcher(performer: performer)
+    let plan = try dispatcher.plan(actions: [.click(elementRef: "button")], context: context)
+    let result = try dispatcher.execute(plan, context: context)
+    let expected: ActionExecutionError = evidence == "unchanged" ? .accessibilityActionRefused : .unknownOutcome
+
+    #expect(pressed == 1)
+    #expect(result.error == expected && result.lastAcknowledgedAction == -1)
+    #expect(result.outcomes.first?.asJSON() == .object([
+        "index": .number(0), "ok": .bool(false), "error_code": .string(expected.rawValue),
+        "ax_error_raw": .number(-25205),
+    ]))
+    #expect(witnessedReads.first?.0 == 0 && witnessedReads.dropFirst().allSatisfy { $0.0 == 1 })
+    #expect(time == (evidence == "unchanged" ? 0.6 : 0.2))
+}
+
+@Test(arguments: [ResolvedActionMethod.accessibilityIncrement, .accessibilityDecrement])
+func refusedAXAdjustmentChecksItsBoundValueEvenWhenWindowsAreUnchanged(method: ResolvedActionMethod) throws {
+    let element = AXUIElementCreateApplication(11)
+    var calls = 0
+    var time: TimeInterval = 0
+    let observer = AXMutationObserver(read: { valueTarget, _ in
+        #expect(valueTarget.map { CFEqual($0, element) } == true)
+        return AXMutationSignature(windows: [], onScreenWindowIDs: [22], value: .number(calls == 0 ? 10 : 11))
+    }, clock: { time }, sleep: { time += $0 })
+    let performer = SystemActionPerformer(state: {
+        ActionTargetState(pid: 11, windowID: 22, bounds: .zero, axIdentity: 33)
+    }, lookup: { _, _ in nil }, performAXAction: { _, _ in
+        calls += 1
+        return .actionUnsupported
+    }, axMutationObserver: observer)
+    let action = ResolvedAction(source: .scroll(deltaY: 1, elementRef: "value"), method: method,
+                                screenPoint: nil, endScreenPoint: nil, element: element)
+    do {
+        _ = try performer.perform(action)
+        Issue.record("a refused adjustment with an observed effect must be uncertain")
+    } catch let failure as ActionPerformFailure {
+        #expect(failure.inputStarted)
+        #expect(failure.error == .unknownOutcome)
+        #expect(failure.axErrorRaw == -25206)
+    }
+    #expect(calls == 1 && time == 0.1)
+}
+
 @Test(arguments: ["missing_action", "other_app", "other_version", "missing_registry", "coordinates", "single_click"])
 func ineligibleWPSFolderActivationRetainsPointerPlan(caseName: String) throws {
     let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())

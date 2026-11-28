@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import pairwise
-from typing import Any
+from typing import Any, TypeGuard
 
 PROTOCOL_VERSION = 4
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -821,6 +821,7 @@ class ComputerActionOutcome:
     input_diagnostics: KeyboardFailureDiagnostics | None = None
     observation_required: bool = False
     key_transition: str | None = None
+    ax_error_raw: int | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any], *, expected_index: int) -> ComputerActionOutcome:
@@ -828,7 +829,7 @@ class ComputerActionOutcome:
         _reject_unknown_fields(
             value,
             {"index", "ok", "error_code", "effect_verification", "input_diagnostics", "observation_required",
-             "key_transition"},
+             "key_transition", "ax_error_raw"},
             "action outcome",
         )
         if "index" not in value or "ok" not in value:
@@ -855,6 +856,12 @@ class ComputerActionOutcome:
             if ok:
                 raise ValueError("successful action outcome must omit failure diagnostics")
             input_diagnostics = KeyboardFailureDiagnostics.from_mapping(value["input_diagnostics"])
+        ax_error_raw = None
+        if "ax_error_raw" in value:
+            raw = value["ax_error_raw"]
+            if ok or not is_ax_error_raw(raw):
+                raise ValueError("ax_error_raw must be a nonzero signed 32-bit error on a failed outcome")
+            ax_error_raw = raw
         if ok:
             if "error_code" in value:
                 raise ValueError("successful action outcome must omit error_code")
@@ -888,6 +895,7 @@ class ComputerActionOutcome:
             input_diagnostics=input_diagnostics,
             observation_required=observation_required,
             key_transition=key_transition,
+            ax_error_raw=ax_error_raw,
         )
 
     def to_mapping(self) -> dict[str, Any]:
@@ -902,7 +910,13 @@ class ComputerActionOutcome:
             value["observation_required"] = True
         if self.key_transition is not None:
             value["key_transition"] = self.key_transition
+        if self.ax_error_raw is not None:
+            value["ax_error_raw"] = self.ax_error_raw
         return value
+
+
+def is_ax_error_raw(value: object) -> TypeGuard[int]:
+    return type(value) is int and -(2**31) <= value < 2**31 and value != 0
 
 
 @dataclass(frozen=True)

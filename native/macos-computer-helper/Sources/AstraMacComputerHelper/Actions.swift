@@ -675,6 +675,7 @@ enum KeyTransition: String {
 struct ActionPerformFailure: Error {
     let error: ActionExecutionError
     let inputStarted: Bool
+    var axErrorRaw: Int32? = nil
 }
 
 enum ActionEffectVerification: String, Equatable {
@@ -829,6 +830,7 @@ struct ActionOutcome: Equatable {
     let inputDiagnostics: KeyboardFailureDiagnostics?
     let observationRequired: Bool
     let keyTransition: KeyTransition?
+    let axErrorRaw: Int32?
 
     init(
         index: Int,
@@ -837,7 +839,8 @@ struct ActionOutcome: Equatable {
         effectVerification: ActionEffectVerification? = nil,
         inputDiagnostics: KeyboardFailureDiagnostics? = nil,
         observationRequired: Bool = false,
-        keyTransition: KeyTransition? = nil
+        keyTransition: KeyTransition? = nil,
+        axErrorRaw: Int32? = nil
     ) {
         self.index = index
         self.ok = ok
@@ -846,6 +849,7 @@ struct ActionOutcome: Equatable {
         self.inputDiagnostics = inputDiagnostics
         self.observationRequired = observationRequired
         self.keyTransition = keyTransition
+        self.axErrorRaw = axErrorRaw
     }
 
     func asJSON() -> JSONValue {
@@ -861,6 +865,7 @@ struct ActionOutcome: Equatable {
         if let inputDiagnostics { fields["input_diagnostics"] = inputDiagnostics.asJSON() }
         if observationRequired { fields["observation_required"] = .bool(true) }
         if let keyTransition { fields["key_transition"] = .string(keyTransition.rawValue) }
+        if !ok, let axErrorRaw { fields["ax_error_raw"] = .number(Double(axErrorRaw)) }
         return .object(fields)
     }
 }
@@ -981,7 +986,7 @@ final class ActionExecutor {
                     _ = try provider.perform(resolved)
                 } catch let failure as ActionPerformFailure {
                     let reported = failure.inputStarted ? ActionExecutionError.unknownOutcome : failure.error
-                    outcomes.append(ActionOutcome(index: index, ok: false, error: reported))
+                    outcomes.append(ActionOutcome(index: index, ok: false, error: reported, axErrorRaw: failure.axErrorRaw))
                     return ActionBatchResult(outcomes: outcomes, lastAcknowledgedAction: acknowledged, error: reported)
                 } catch {
                     outcomes.append(ActionOutcome(index: index, ok: false, error: .unknownOutcome))
@@ -1516,6 +1521,7 @@ final class SystemActionPerformer: ActionProviding {
     private let keyboardTargetValidation: ((ActionElement) throws -> Void)?
     private let validateMenuPress: ((AXUIElement) throws -> Void)?
     private let performAXAction: (AXUIElement, CFString) -> AXError
+    private let axMutationObserver: AXMutationObserver?
     private let heldInputs: HeldInputRegistry
     private let injectedKeyboardFocus: ((ActionElement?) throws -> ActionElement)?
     /// 键盘焦点获取能力。**默认 nil ＝ 永不获取**：能力必须在装配处显式开启，
@@ -1543,6 +1549,7 @@ final class SystemActionPerformer: ActionProviding {
         keyboardTargetValidation: ((ActionElement) throws -> Void)? = nil,
         validateMenuPress: ((AXUIElement) throws -> Void)? = nil,
         performAXAction: ((AXUIElement, CFString) -> AXError)? = nil,
+        axMutationObserver: AXMutationObserver? = nil,
         heldInputs: HeldInputRegistry = .shared,
         focusedKeyboard: ((ActionElement?) throws -> ActionElement)? = nil,
         focusAcquisition: ((ActionTargetState, ActionElement) -> ActionElement?)? = nil
@@ -1566,6 +1573,7 @@ final class SystemActionPerformer: ActionProviding {
         self.keyboardTargetValidation = keyboardTargetValidation
         self.validateMenuPress = validateMenuPress
         self.performAXAction = performAXAction ?? AXUIElementPerformAction
+        self.axMutationObserver = axMutationObserver
         self.heldInputs = heldInputs
         injectedKeyboardFocus = focusedKeyboard
         self.focusAcquisition = focusAcquisition
@@ -1833,6 +1841,22 @@ final class SystemActionPerformer: ActionProviding {
         })
     }
 
+    private func performAXMutation(_ name: String, on element: AXUIElement, valueTarget: AXUIElement? = nil,
+                                   acceptUnsupportedAttribute: Bool = false, validateMutation: () throws -> Void) throws {
+        let before = axMutationObserver?.before(valueTarget: valueTarget)
+        try validateMutation()
+        let error = performAXAction(element, name as CFString)
+        guard error != .success && !(acceptUnsupportedAttribute && error == .attributeUnsupported) else { return }
+        actionFailureDiagnostic("\(name) failed: AXError.rawValue=\(error.rawValue)")
+        let changed: Bool
+        if axErrorRefusedBeforeActing(error), let before, let axMutationObserver {
+            changed = axMutationObserver.observedChange(after: before, valueTarget: valueTarget)
+        } else {
+            changed = false
+        }
+        throw axMutationFailure(error, effectObserved: changed)
+    }
+
     private func performUnverified(_ action: ResolvedAction, validateMutation: () throws -> Void,
         keyboardFocus: (ActionElement?) throws -> ActionElement
     ) throws -> ActionPerformance {
@@ -1890,12 +1914,7 @@ final class SystemActionPerformer: ActionProviding {
                 do { try validateSaveDestination(action.source) }
                 catch let error as ActionExecutionError { throw ActionPerformFailure(error: error, inputStarted: false) }
             }
-            try validateMutation()
-            let error = performAXAction(element, kAXPressAction as CFString)
-            guard error == .success else {
-                actionFailureDiagnostic("AXPress failed: AXError.rawValue=\(error.rawValue) role=\(action.verifiedElement?.roleResult.value ?? "?")")
-                throw axMutationFailure(error)
-            }
+            try performAXMutation(kAXPressAction, on: element, validateMutation: validateMutation)
             return ActionPerformance(inputStarted: true)
         case .accessibilityOpen:
             guard let element = action.element else {
@@ -1907,28 +1926,25 @@ final class SystemActionPerformer: ActionProviding {
                 else { throw ActionPerformFailure(error: .staleSnapshot, inputStarted: false) }
                 receiver = bound
             } else { receiver = element }
-            try validateMutation()
-            let error = performAXAction(receiver, kAXOpenAction as CFString)
             // WPS can enter the directory while returning attributeUnsupported.
-            guard error == .success || error == .attributeUnsupported else { throw axMutationFailure(error) }
+            try performAXMutation(kAXOpenAction, on: receiver, acceptUnsupportedAttribute: true,
+                                  validateMutation: validateMutation)
             return ActionPerformance(inputStarted: true, effectVerification: .unverified, observationRequired: true)
         case .accessibilityIncrement:
             guard let element = action.element else {
                 logActionRejected("PERFORM element-nil method=\(action.method)")
                 throw ActionPerformFailure(error: .staleSnapshot, inputStarted: false)
             }
-            try validateMutation()
-            let error = performAXAction(element, kAXIncrementAction as CFString)
-            guard error == .success else { throw axMutationFailure(error) }
+            try performAXMutation(kAXIncrementAction, on: element, valueTarget: element,
+                                  validateMutation: validateMutation)
             return ActionPerformance(inputStarted: true)
         case .accessibilityDecrement:
             guard let element = action.element else {
                 logActionRejected("PERFORM element-nil method=\(action.method)")
                 throw ActionPerformFailure(error: .staleSnapshot, inputStarted: false)
             }
-            try validateMutation()
-            let error = performAXAction(element, kAXDecrementAction as CFString)
-            guard error == .success else { throw axMutationFailure(error) }
+            try performAXMutation(kAXDecrementAction, on: element, valueTarget: element,
+                                  validateMutation: validateMutation)
             return ActionPerformance(inputStarted: true)
         case .accessibilityText:
             guard let element = action.element else {
@@ -2305,8 +2321,8 @@ private final class AXActionIdentityProvider: AXNodeAttributeProvider {
     func sourceElement() -> AXUIElement? { element }
 }
 
-/// Errors with which the target application refused an AX mutation before acting on it. Live
-/// Finder answered AXPress on a search-suggestion item with kAXErrorAttributeUnsupported.
+/// Errors that usually indicate a refused AX mutation. A live TextEdit
+/// Save produced a confirmation even though AXPress returned attributeUnsupported.
 func axErrorRefusedBeforeActing(_ error: AXError) -> Bool {
     switch error {
     case .actionUnsupported, .attributeUnsupported, .parameterizedAttributeUnsupported,
@@ -2317,18 +2333,17 @@ func axErrorRefusedBeforeActing(_ error: AXError) -> Bool {
     }
 }
 
-/// A failed AX press, increment or decrement. Refusals, a vanished element and disabled
-/// accessibility prove nothing happened; a timeout or generic failure may already have acted.
-func axMutationFailure(_ error: AXError) -> ActionPerformFailure {
+func axMutationFailure(_ error: AXError, effectObserved: Bool = false) -> ActionPerformFailure {
     if axErrorRefusedBeforeActing(error) {
-        logActionRejected("AX-MAP raw=\(error.rawValue) refused")
-        return ActionPerformFailure(error: .accessibilityActionRefused, inputStarted: false)
+        logActionRejected("AX-MAP raw=\(error.rawValue) \(effectObserved ? "effect_observed" : "refused")")
+        return ActionPerformFailure(error: effectObserved ? .unknownOutcome : .accessibilityActionRefused,
+                                    inputStarted: effectObserved, axErrorRaw: error.rawValue)
     }
     switch error {
     case .invalidUIElement, .invalidUIElementObserver, .apiDisabled:
-        return ActionPerformFailure(error: mapAXActionError(error), inputStarted: false)
+        return ActionPerformFailure(error: mapAXActionError(error), inputStarted: false, axErrorRaw: error.rawValue)
     default:
-        return ActionPerformFailure(error: mapAXActionError(error), inputStarted: true)
+        return ActionPerformFailure(error: mapAXActionError(error), inputStarted: true, axErrorRaw: error.rawValue)
     }
 }
 

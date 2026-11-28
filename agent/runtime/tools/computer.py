@@ -76,6 +76,7 @@ from ..computer_protocol import (
     ComputerSnapshotTextDetailMode,
     decode_text_detail_envelope,
     focus_loan_deadline_cap_ms,
+    is_ax_error_raw,
     validate_snapshot_payload,
 )
 from ..computer_routing import computer_route_advice
@@ -1939,7 +1940,7 @@ def _preflight_current_snapshot_artifacts(
 
 
 def _safe_action_metadata(value: Mapping[str, object] | None) -> dict[str, Any]:
-    """Keep only protocol acknowledgement metadata, never helper diagnostics."""
+    """Keep protocol acknowledgement metadata and fixed, bounded error diagnostics."""
     if not isinstance(value, Mapping):
         return {}
     safe: dict[str, Any] = {}
@@ -1968,6 +1969,8 @@ def _safe_action_metadata(value: Mapping[str, object] | None) -> dict[str, Any]:
                 item["ok"] = ok
             if isinstance(error_code, str) and error_code in known_codes:
                 item["error_code"] = error_code
+            if ok is False and is_ax_error_raw(raw.get("ax_error_raw")):
+                item["ax_error_raw"] = raw["ax_error_raw"]
             effect = raw.get("effect_verification")
             if ok is True and isinstance(effect, str) and effect in known_effects:
                 item["effect_verification"] = effect

@@ -1462,7 +1462,7 @@ final class ForegroundPlanExecutor {
                     if outcomes.last?.index == entry.sourceIndex, let current = outcomes.last {
                         outcomes[outcomes.count - 1] = ActionOutcome(
                             index: current.index, ok: false, error: .unknownOutcome,
-                            inputDiagnostics: current.inputDiagnostics
+                            inputDiagnostics: current.inputDiagnostics, axErrorRaw: current.axErrorRaw
                         )
                     } else {
                         outcomes.append(ActionOutcome(index: entry.sourceIndex, ok: false, error: .unknownOutcome))
@@ -1692,14 +1692,14 @@ final class ForegroundPlanExecutor {
                 catch {
                     let error: ActionExecutionError? = failure.inputStarted ? .unknownOutcome : nil
                     return PIDTargetedActionResult(
-                        outcomes: [ActionOutcome(index: entry.sourceIndex, ok: false, error: error)],
+                        outcomes: [ActionOutcome(index: entry.sourceIndex, ok: false, error: error, axErrorRaw: failure.axErrorRaw)],
                         lastAcknowledgedAction: -1, error: error, cooperativeError: .userActivityPaused
                     )
                 }
             }
             let reported = failure.inputStarted ? ActionExecutionError.unknownOutcome : failure.error
             return PIDTargetedActionResult(
-                outcomes: [ActionOutcome(index: entry.sourceIndex, ok: false, error: reported)],
+                outcomes: [ActionOutcome(index: entry.sourceIndex, ok: false, error: reported, axErrorRaw: failure.axErrorRaw)],
                 lastAcknowledgedAction: -1,
                 error: reported,
                 cooperativeError: nil

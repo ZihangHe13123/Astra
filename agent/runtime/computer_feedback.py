@@ -3,6 +3,8 @@
 import re
 from collections.abc import Mapping
 
+from .computer_protocol import is_ax_error_raw
+
 
 NEXT_STEPS = {
     "report_presentation": "Report input and presentation separately. The action receipt still applies; do not replay the input or reacquire the foreground to show it.",
@@ -42,6 +44,8 @@ def safe_action_receipt(value):
     for key in ("action_count", "acknowledged", "verified_count", "goal_count", "goal_verified_count"):
         if type(value.get(key)) is int and 0 <= value[key] <= 64:
             result[key] = value[key]
+    if is_ax_error_raw(value.get("ax_error_raw")):
+        result["ax_error_raw"] = value["ax_error_raw"]
     return result
 
 
@@ -98,12 +102,18 @@ def build_action_receipt(payload, *, mode, action_count, dispatch_attempted, err
                  "observe_result" if dispatch == "acknowledged" or error_code == "effect_pending" else
                  "handoff" if dispatch in {"partial", "unknown"} else
                  "refresh_snapshot" if error_code == "stale_snapshot" else "inspect_error")
+    last_outcome = outcomes[-1] if outcomes else None
+    ax_error_raw = (
+        last_outcome.get("ax_error_raw")
+        if isinstance(last_outcome, Mapping) and last_outcome.get("ok") is False else None
+    )
     return safe_action_receipt({
         "channel": "native", "mode": mode, "action_count": action_count,
         "acknowledged": acknowledged, "verified_count": verified,
         "goal_count": len(goals), "goal_verified_count": goal_verified,
         "dispatch_state": dispatch, "verification_state": "verified" if all_verified else "unverified",
         "next_step": next_step, "replay": "forbidden",
+        "ax_error_raw": ax_error_raw,
     })
 
 

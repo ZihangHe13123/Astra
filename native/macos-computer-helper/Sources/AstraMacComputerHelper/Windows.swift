@@ -3600,6 +3600,7 @@ final class SystemWindowObserver: WindowObserving {
                 guard let root = target.axElement, axSubtreeBelongsToWindow(element, window: root, pid: target.pid)
                 else { throw ActionExecutionError.staleSnapshot }
             },
+            axMutationObserver: .live(pid: target.pid),
             // 键盘焦点获取能力在此**显式装配**（默认 nil ＝ 不获取）。有了它，`type` 才可能
             // 在目标未被点击聚焦时把焦点带过去，走纯 AX 写入而不是合成键盘事件。
             focusAcquisition: acquireKeyboardFocusViaAX,

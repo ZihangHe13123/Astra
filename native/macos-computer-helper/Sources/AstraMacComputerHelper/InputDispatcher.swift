@@ -526,7 +526,8 @@ final class InputDispatcher: InputDispatching {
                 } catch let failure as ActionPerformFailure {
                     let reported = failure.inputStarted ? ActionExecutionError.unknownOutcome : failure.error
                     logActionRejected("EXECUTE-PERFORM snapshotID=\(record.guardValue.snapshotID) error=\(reported) inputStarted=\(failure.inputStarted)")
-                    outcomes.append(ActionOutcome(index: entry.sourceIndex, ok: false, error: reported))
+                    outcomes.append(ActionOutcome(index: entry.sourceIndex, ok: false, error: reported,
+                                                  axErrorRaw: failure.axErrorRaw))
                     return ActionBatchResult(outcomes: outcomes, lastAcknowledgedAction: acknowledged, error: reported)
                 } catch {
                     logActionRejected("EXECUTE-PERFORM-OTHER snapshotID=\(record.guardValue.snapshotID) raw=\(error)")
