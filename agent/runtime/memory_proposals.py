@@ -29,6 +29,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
+from .context_index.lexical import LexicalCoverageBatch, LexicalQuery
 from .instance_lock import InstanceAlreadyRunning, InstanceLock
 from .memory import MEMORY_KINDS, MEMORY_SCOPES, MEMORY_SUMMARY_CHARS, MemoryStore, _safe_memory_text
 from .memory_records import MemoryRecord
@@ -48,6 +49,10 @@ BATCH_CHARS = 16000
 BACKFILL_DAYS = 3
 AUTO_APPLY_DAYS = 3
 MAX_PROPOSALS = 5
+_REVIEW_LIMIT = 80
+_RELEVANT_LIMIT = 40
+_RELEVANT_COVERAGE = 0.5
+_REVIEW_SUMMARY_CHARS = _REVIEW_LIMIT * MEMORY_SUMMARY_CHARS
 _USER_CHARS = 1200
 _ASSISTANT_CHARS = 400
 _THROUGH = "consolidation_through"
@@ -157,21 +162,48 @@ def pending_messages(archive: Path, through: int) -> tuple[list[ArchiveMessage],
     return batch, waiting, len(rows) == 400
 
 
-def reviewed_memories(store: MemoryStore) -> dict[str, MemoryRecord]:
-    """What memory already holds, by eight-character id: saved memories first, then older records.
-
-    Older automatic records are shown too, so a pass does not propose them again
-    and can revise one a later statement changed.
-    """
-    records = [record for record in store.record_store.list_records(status="active")
+def reviewed_memories(store: MemoryStore, messages: list[ArchiveMessage]) -> dict[str, MemoryRecord]:
+    """Choose related memories first, then fill the remaining slots by recency."""
+    active = store.record_store.list_records(status="active", limit=None)
+    records = [record for record in active
                if record.metadata.get("pinned") is not True and record.metadata.get("conflict_state") != "pending"]
     records.sort(key=lambda record: (record.metadata.get("origin") == "memory_tool"
                                      or record.kind in {"user_fact", "preference"},
                                      record.valid_from or record.created_at), reverse=True)
-    return {record.record_id[:8]: record for record in records[:80]}
+    candidates = [(record, store.memory_summary(record)) for record in records]
+    coverage = LexicalCoverageBatch(message.text for message in messages if message.role == "user")
+    related: list[tuple[float, MemoryRecord, str]] = []
+    for record, summary in candidates:
+        score = coverage.maximum_coverage(LexicalQuery.from_text(summary))
+        if score >= _RELEVANT_COVERAGE:
+            related.append((score, record, summary))
+    related.sort(key=lambda item: item[0], reverse=True)
+
+    selected: dict[str, MemoryRecord] = {}
+    summary_chars = 0
+    for _, record, summary in related:
+        if len(selected) == _RELEVANT_LIMIT:
+            break
+        key = record.record_id[:8]
+        if key not in selected:
+            selected[key] = record
+            summary_chars += len(summary)
+    related_count = len(selected)
+
+    for record, summary in candidates:
+        key = record.record_id[:8]
+        if key in selected:
+            continue
+        if len(selected) == _REVIEW_LIMIT or summary_chars + len(summary) > _REVIEW_SUMMARY_CHARS:
+            break
+        selected[key] = record
+        summary_chars += len(summary)
+    logger.info("Memory consolidation selection: selected=%d relevant=%d active=%d",
+                len(selected), related_count, len(active))
+    return selected
 
 
-def _known(text: str, memories: dict[str, MemoryRecord], store: MemoryStore) -> bool:
+def _known(text: str, memories: list[MemoryRecord], store: MemoryStore) -> bool:
     """Whether a memory already says this, ignoring case, spacing and punctuation."""
     def squeeze(value: str) -> str:
         return re.sub(r"[\W_]+", "", value.casefold())
@@ -179,7 +211,7 @@ def _known(text: str, memories: dict[str, MemoryRecord], store: MemoryStore) -> 
     wanted = squeeze(text)
     return bool(wanted) and any(
         wanted in squeeze(record.content) or wanted == squeeze(store.memory_summary(record))
-        for record in memories.values()
+        for record in memories
     )
 
 
@@ -215,7 +247,8 @@ def parse_proposals(
     if items is None:
         return None
     users = {item.id: item for item in messages if item.role == "user"}
-    saved = {store.memory_summary(record).casefold() for record in memories.values()}
+    active = store.record_store.list_records(status="active", limit=None)
+    saved = {store.memory_summary(record).casefold() for record in active}
     pending = store.record_store.proposals()
     saved |= {str(item.get("summary", "")).casefold() for item in pending if item.get("action") == "remember"}
     targeted = {str(item.get("memory_id", "")) for item in pending}
@@ -233,7 +266,7 @@ def parse_proposals(
                 kind, scope = str(item.get("kind", "")), str(item.get("scope") or "global")
                 summary = _clean(item.get("summary"), MEMORY_SUMMARY_CHARS)
                 if (kind not in MEMORY_KINDS or scope not in MEMORY_SCOPES or not summary
-                        or summary.casefold() in saved or _known(summary, memories, store)):
+                        or summary.casefold() in saved or _known(summary, active, store)):
                     continue
                 workspace = evidence[0].workspace_key if scope == "project" else ""
                 payload.update(kind=kind, scope=scope if workspace else "global", workspace_key=workspace,
@@ -281,7 +314,7 @@ async def consolidate(
         llm, model = client()
         if llm is None:
             return ConsolidationResult(skipped=model)
-        memories = reviewed_memories(store)
+        memories = await asyncio.to_thread(reviewed_memories, store, messages)
         with usage_context(source="memory", session="memory-consolidation"):
             reply = await llm.chat_limited(build_request(memories, messages, store), max_tokens=1500, temperature=0.1,
                                            disable_thinking=True, request_timeout=90, max_retries=1)

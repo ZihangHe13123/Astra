@@ -10,7 +10,9 @@ from __future__ import annotations
 import re
 import sqlite3
 import unicodedata
+from bisect import bisect_right
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .query import retrieval_terms
@@ -54,6 +56,10 @@ def _is_pair(term: str) -> bool:
 
 def _like(term: str) -> str:
     return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _coverage_text(text: str) -> str:
+    return str(text)[:6000].lower()
 
 
 @dataclass(frozen=True)
@@ -213,8 +219,55 @@ class LexicalQuery:
         )
 
     def coverage(self, text: str) -> float:
-        normalized = str(text)[:6000].lower()
+        normalized = _coverage_text(text)
         mask = sum(1 << i for i, term in enumerate(self.terms) if term in normalized)
-        return sum(weight for bits, weight in self.positions if mask & bits) / max(
-            1, sum(weight for _, weight in self.positions)
-        )
+        return self._coverage_ratio(sum(weight for bits, weight in self.positions if mask & bits))
+
+    def _coverage_ratio(self, matched_weight: int) -> float:
+        return matched_weight / max(1, sum(weight for _, weight in self.positions))
+
+
+class LexicalCoverageBatch:
+    """Reuse literal term hits across queries while scoring each text independently."""
+
+    def __init__(self, texts: Iterable[str]):
+        normalized = [_coverage_text(text) for text in texts]
+        # Terms produced by from_text cannot contain NUL. The separator keeps
+        # a term from matching across two texts.
+        self._text = "\0".join(normalized)
+        self._ends: list[int] = []
+        offset = 0
+        for text in normalized:
+            self._ends.append(offset + len(text))
+            offset += len(text) + 1
+        self._text_count = len(normalized)
+        self._postings: dict[str, int] = {}
+
+    def _matching_texts(self, term: str) -> int:
+        cached = self._postings.get(term)
+        if cached is not None:
+            return cached
+        matches = 0
+        found = self._text.find(term)
+        while found >= 0:
+            index = bisect_right(self._ends, found)
+            # Leave one byte for each text's coverage weight.
+            matches |= 1 << (8 * index)
+            # Each text contributes at most one match for this term.
+            found = self._text.find(term, self._ends[index] + 1)
+        self._postings[term] = matches
+        return matches
+
+    def maximum_coverage(self, query: LexicalQuery) -> float:
+        postings = [(1 << index, self._matching_texts(term)) for index, term in enumerate(query.terms)]
+        scores = 0
+        for covering_terms, weight in query.positions:
+            matched_texts = 0
+            for term_bit, texts in postings:
+                if covering_terms & term_bit:
+                    matched_texts |= texts
+            # Each covered position is counted once per text. from_text
+            # allows at most 12 terms of up to 3 units each, so no score
+            # carries into the next text's byte.
+            scores += weight * matched_texts
+        return query._coverage_ratio(max(scores.to_bytes(self._text_count, "little"), default=0))

@@ -2,10 +2,14 @@
 
 import asyncio
 import json
+import logging
+import random
+import time
 from datetime import datetime, timedelta, timezone
 
 from agent.cli.memory_commands import execute_memory_command
 from agent.cli.usage_commands import execute_usage_command
+from agent.runtime import memory_proposals
 from agent.runtime.context_index.query import plan_query
 from agent.runtime.context_index.record_source import RecordSource
 from agent.runtime.context_index.workspace import WorkspaceIdentity
@@ -507,3 +511,144 @@ def test_only_one_astra_reviews_at_a_time(tmp_path):
     with InstanceLock(store.path.with_name(store.path.name + ".consolidation.lock")):
         model = ScriptedModel({"proposals": []})
         assert "another Astra" in _run(store, archive, model, force=True).skipped and not model.requests
+
+
+def _newer_memories(store, count):
+    return [
+        store.add_record(kind="preference", content=f"周末烘焙笔记编号 {number:04d}")
+        for number in range(count)
+    ]
+
+
+def _saved_memories_in(model):
+    return json.loads(model.requests[0][-1]["content"])["saved_memories"]
+
+
+def test_old_relevant_memory_is_shown_and_can_be_revised(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, [
+        ("switch", "user", "我已经换成 iPhone 了，安卓手机送人了"), *CHAT,
+    ])
+    past = (datetime.now(timezone.utc) - timedelta(days=100)).isoformat()
+    phone = store.add_record(kind="user_fact", content="用户用安卓手机", valid_from=past, last_confirmed_at=past)
+    model_name = store.add_record(kind="observation", content="安卓手机", valid_from=past)
+    newer = _newer_memories(store, 198)
+    model = ScriptedModel({"proposals": [
+        {"action": "revise", "memory_id": phone.record_id[:8], "summary": "用户改用 iPhone",
+         "content": "用户已将安卓手机送人，换成了 iPhone。", "evidence": [ids["switch"]]},
+    ]})
+
+    _run_auto(store, archive, model)
+
+    visible = [item["id"] for item in _saved_memories_in(model)]
+    assert visible[:2] == [model_name.record_id[:8], phone.record_id[:8]]
+    assert visible[2:] == [record.record_id[:8] for record in reversed(newer[-78:])]
+    [accepted] = store.record_store.proposals(status="accepted")
+    assert accepted["memory_id"] == phone.record_id
+    assert store.record_store.get(phone.record_id).status == "superseded"
+
+
+def test_remember_deduplicates_against_hidden_content_and_pinned_summaries(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, [
+        ("habit", "user", "收到，餐具还是老规矩。会议时还是把设备静音。"), *CHAT,
+    ])
+    old = store.add_record(kind="preference", content="玻璃水杯优先")
+    similar = store.add_record(kind="preference", content="逛书店时，周六上午去", metadata={"summary": "周末安排"})
+    _newer_memories(store, 998)
+    pinned = store.add_record(kind="user_fact", content="会议时把设备静音",
+                              metadata={"pinned": True, "summary": "会议设备静音"})
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "preference", "summary": summary, "evidence": [ids["habit"]]}
+        for summary in ("玻璃水杯优先", "逛书店时周六上午去", "会议设备静音")
+    ]})
+
+    result = _run(store, archive, model)
+
+    visible = {item["id"] for item in _saved_memories_in(model)}
+    assert visible.isdisjoint(record.record_id[:8] for record in (old, similar, pinned))
+    assert not result.proposed
+    assert not store.record_store.proposals()
+
+
+def test_old_related_memory_is_selected_despite_date_words_and_other_workspace(tmp_path):
+    store, archive, _, _ = _world(tmp_path, [
+        ("switch", "user", "我上周已经换成 iPhone 了，安卓手机送人了"), *CHAT,
+    ])
+    past = (datetime.now(timezone.utc) - timedelta(days=100)).isoformat()
+    phone = store.add_record(kind="preference", content="用户用安卓手机", valid_from=past,
+                             metadata={"scope": "project", "workspace_key": "other-workspace"})
+    _newer_memories(store, 80)
+    model = ScriptedModel({"proposals": []})
+
+    _run(store, archive, model)
+
+    assert _saved_memories_in(model)[0]["id"] == phone.record_id[:8]
+
+
+def test_relevance_uses_one_user_message_and_only_reviewable_memories(tmp_path):
+    store, archive, _, _ = _world(tmp_path, [
+        ("notes", "user", "vector piano"),
+        ("banner", "user", "banner"),
+        ("envelope", "user", "envelope"),
+        ("other_user", "user", "杏仁 绿茶"),
+        ("assistant", "assistant", "vector piano banner envelope"),
+    ])
+    split = store.add_record(kind="preference", content="vector piano banner envelope ledger")
+    half = store.add_record(kind="preference", content="杏仁 绿茶 红枣 山药")
+    pinned = store.add_record(kind="preference", content="杏仁 绿茶", metadata={"pinned": True})
+    pending = store.add_record(kind="preference", content="杏仁 绿茶", metadata={"conflict_state": "pending"})
+    _newer_memories(store, 80)
+    model = ScriptedModel({"proposals": []})
+
+    _run(store, archive, model)
+
+    visible = [item["id"] for item in _saved_memories_in(model)]
+    assert visible[0] == half.record_id[:8]  # Exactly 0.5 is eligible.
+    assert set(visible).isdisjoint(record.record_id[:8] for record in (split, pinned, pending))
+
+
+def test_review_selection_stays_bounded_at_a_thousand_memories_and_400_messages(tmp_path, monkeypatch, caplog):
+    randomizer = random.Random(20261128)
+    vocabulary = [f"v{number:02d}" for number in range(16)]
+    relevant_summaries = [
+        f"Manual for kit-{number:03d} and tray-{number:03d}: walnut dividers, recessed labels, spare brass clips."
+        for number in range(45)
+    ]
+    archive_messages = [
+        (f"note-{number}", "user", " ".join(randomizer.sample(vocabulary, 8)))
+        for number in range(355)
+    ] + [
+        (f"kit-{number}", "user", summary) for number, summary in enumerate(relevant_summaries)
+    ]
+    store, archive, _, _ = _world(tmp_path, archive_messages)
+    relevant = [store.add_record(kind="preference", content=summary) for summary in relevant_summaries]
+    for number in range(955):
+        store.add_record(
+            kind="preference",
+            content=" ".join(randomizer.sample(vocabulary, 12)) + f" reading-{number:04d} "
+                    + "借阅笔记记下图书名字，方便返回目录查找原文或者把页码抄在纸上。" * 6,
+        )
+    model = ScriptedModel({"proposals": []})
+    original = memory_proposals.reviewed_memories
+    selection_ms = []
+
+    def timed_selection(*args, **kwargs):
+        started = time.perf_counter()
+        selected = original(*args, **kwargs)
+        selection_ms.append((time.perf_counter() - started) * 1000)
+        return selected
+
+    monkeypatch.setattr(memory_proposals, "reviewed_memories", timed_selection)
+    with caplog.at_level(logging.INFO, logger=memory_proposals.__name__):
+        _run(store, archive, model)
+
+    visible = _saved_memories_in(model)
+    assert len(json.loads(model.requests[0][-1]["content"])["messages"]) == 400
+    assert len(visible) == len({item["id"] for item in visible}) == 80
+    assert sum(len(item["summary"]) for item in visible) <= 12800
+    [elapsed] = selection_ms
+    print(f"Memory review selection for 1000 memories and 400 messages: {elapsed:.1f} ms")
+    assert elapsed < 200
+    assert {item["id"] for item in visible[:40]} <= {record.record_id[:8] for record in relevant}
+    assert [event.message for event in caplog.records if event.name == memory_proposals.__name__] == [
+        "Memory consolidation selection: selected=80 relevant=40 active=1000",
+    ]

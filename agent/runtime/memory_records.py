@@ -364,23 +364,25 @@ class MemoryRecordRepository:
             row = db.execute("SELECT * FROM memory_records WHERE id=?", (str(record_id),)).fetchone()
         return self._from_row(row) if row else None
 
-    def list_records(self, *, status: str = "", limit: int = 1000) -> list[MemoryRecord]:
+    def list_records(self, *, status: str = "", limit: int | None = 1000) -> list[MemoryRecord]:
         """List records without invoking FTS ranking.
 
         Core Block assembly needs a complete, deterministic view rather than a
         query-ranked recall result capped at the normal prompt recall limit.
+        Pass None for a complete scan.
         """
         clean_status = str(status).strip().lower()
         if clean_status and clean_status not in MEMORY_STATUSES:
             raise ValueError(f"Unknown memory status: {status}")
-        limit = max(1, min(int(limit), 5000))
         sql = "SELECT * FROM memory_records"
         params: list[Any] = []
         if clean_status:
             sql += " WHERE status=?"
             params.append(clean_status)
-        sql += " ORDER BY created_at, id LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY created_at, id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(1, min(int(limit), 5000)))
         with self._lock, self._connection() as db:
             rows = db.execute(sql, params).fetchall()
         return [self._from_row(row) for row in rows]
