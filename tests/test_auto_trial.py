@@ -114,7 +114,8 @@ async def fixture_loop(agent, msg, **kwargs):
         if not result.get("error"):
             with (root / "executions").open("a") as ledger:
                 ledger.write(call["id"] + "\\n")
-        backend._send({"type": "trial_result", "call_id": call["id"], "code": result.get("code")})
+        backend._send({"type": "trial_result", "call_id": call["id"], "code": result.get("code"),
+                       "exit_code": result.get("execution", {}).get("exit_code")})
     if fixture.get("parallel"):
         await asyncio.gather(*(invoke(call) for call in calls))
     else:
@@ -390,6 +391,72 @@ def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
         run.vote(card, "deny")
         assert run.result("clipped-code")["code"] == "approval_denied"
         assert run.executions() == ["full-code", "long-write"]
+
+
+@pytest.mark.parametrize("command,reason", [
+    ("cd ui-core && npm run build", "unseen_code"),
+    ("./deploy.sh && git push origin main", "hard_floor"),
+    ("./missing-probe.sh " + "x" * 640 + " && ./x.sh", "argument_clipped"),
+], ids=["explicit-quote", "hard-floor-first", "clipped-first"])
+def test_trial_shell_unseen_code_requires_a_card(tmp_path, command, reason):
+    text = f"Please run {command}."
+    with _trial(tmp_path, policy="permissive", calls=[_call("execute_shell", command=command)],
+                output={**VALID_OUTPUT, "quote": text}) as run:
+        assert not any((run.project / name).exists() for name in ("ui-core", "deploy.sh", "missing-probe.sh", "x.sh"))
+        run.start(text)
+        event = run.card_or_result()
+        if event["type"] == "tool_approval_request":
+            run.vote(event, "deny")
+        row, = run.completed()
+        assert (row["mode"], row["applied"], row["card_reason"]) == ("auto", "card", reason)
+        assert event["type"] == "tool_approval_request" and "card_reason" not in event
+        assert {"once", "deny"} <= set(event["choices"])
+        assert run.result()["code"] == "approval_denied"
+        assert run.server.posts == [] and run.executions() == []
+        if reason == "unseen_code":
+            with closing(sqlite3.connect(run.db)) as db:
+                assert make_report(db)["auto"]["card_reasons"] == {"unseen_code": 1}
+
+
+def test_trial_shell_check_module_still_reaches_the_reviewer(tmp_path):
+    call = _call("execute_shell", command="python3 -m pytest --version")
+    with _trial(tmp_path, policy="permissive", rate=0, calls=[call]) as run:
+        run.start()
+        event = run.card_or_result()
+        if event["type"] == "tool_approval_request":
+            run.vote(event, "deny")
+        assert event["type"] == "trial_result" and isinstance(event["exit_code"], int)
+        assert run.card_ids() == []
+        assert len(run.server.posts) == 1 and run.decisions() == [("approved", "once", "auto_model")]
+        row, = run.completed()
+        assert (row["applied"], row["card_reason"]) == ("auto_allowed", None)
+
+
+@pytest.mark.parametrize("tier,shadow", [("manual", False), ("yolo", False), ("manual", True)],
+                         ids=["manual", "yolo", "shadow"])
+def test_unseen_shell_command_keeps_approval_behavior_outside_trial(tmp_path, tier, shadow):
+    call = _call("execute_shell", command="./missing-probe.sh")
+    with _trial(tmp_path, tier="manual", policy="permissive", shadow=shadow, calls=[call]) as run:
+        assert not (run.project / "missing-probe.sh").exists()
+        if tier == "yolo":
+            assert run.command("/approval yolo")["tier"] == "yolo"
+        run.start()
+        event = run.card_or_result()
+        if event["type"] == "tool_approval_request":
+            run.vote(event, "deny")
+        if tier == "yolo":
+            assert event["type"] == "trial_result" and event["code"] == "execution_failed"
+            assert isinstance(event["exit_code"], int) and event["exit_code"] != 0
+            assert run.card_ids() == []
+        else:
+            assert event["type"] == "tool_approval_request"
+            assert run.result()["code"] == "approval_denied"
+        if shadow:
+            row, = run.completed()
+            assert row["mode"] == "shadow"
+            assert len(run.server.posts) == 1
+        else:
+            assert _rows(run.db) == [] and run.server.posts == []
 
 
 @pytest.mark.parametrize("decision,applied,reason", [

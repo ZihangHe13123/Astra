@@ -1400,6 +1400,8 @@ async def _main(startup_started: float):
                     reason = "hard_floor"
                 elif evidence.argument_clipped:
                     reason = "argument_clipped"
+                elif evidence.unseen_code:
+                    reason = "unseen_code"
                 elif evidence.rule_verdict == "direct_allow":
                     source = "auto_rule"
                     disposition.update(model_decision="skipped_rule", final_verdict="allow")

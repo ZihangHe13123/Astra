@@ -12,7 +12,7 @@ import shlex
 import subprocess
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import getaddresses
@@ -68,6 +68,28 @@ _HOME = re.compile(r"""/Users/[^/\s"':,;()\[\]<>]+""")
 _MEDIA = re.compile(r"\bdata:(?:image|audio|video|application)/[^\s,]+,[^\s\"'<>]+", re.I)
 _ATTACHMENTS = frozenset({"images", "attachments", "appshot_context", "image_url", "file_data"})
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
+_SHELL_WRAPPERS = frozenset({"env", "command", "exec", "time", "nohup"})
+_SHELL_INTERPRETERS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+_PYTHON_INTERPRETER = re.compile(r"python(?:\d+(?:\.\d+)?)?")
+_INLINE_CODE_FLAGS = {"node": {"-e", "--eval", "-p", "--print"}, "ruby": {"-e"}, "perl": {"-e", "-E"}}
+_INTERPRETERS = _SHELL_INTERPRETERS.union(_INLINE_CODE_FLAGS, ("tsx", "ts-node"))
+_INTERPRETER_INFO_FLAGS = frozenset({"--version", "-V", "--help", "-h"})
+_CHECK_MODULES = frozenset({"pytest", "ruff", "pyright", "mypy", "unittest", "pylint", "flake8"})
+_CHECK_PROGRAMS = frozenset({"pytest", "ruff", "pyright", "mypy", "pylint", "flake8", "tsc", "eslint", "vitest", "jest"})
+_CHECK_TARGETS = ("test", "check", "lint", "typecheck", "type-check")
+_PACKAGE_VALUE_OPTIONS = frozenset({"-C", "--dir", "--prefix", "-w", "--workspace", "--filter", "-F", "--cwd"})
+_NPX_VALUE_OPTIONS = frozenset({"-p", "--package"})
+_PACKAGE_BUILTINS = frozenset({
+    "install", "i", "add", "remove", "rm", "update", "up", "upgrade", "list", "ls", "why", "outdated", "info", "view",
+    "config", "init", "link", "unlink", "cache", "publish", "pack", "audit", "create", "global", "workspace",
+    "workspaces", "bin", "version", "help", "dedupe", "rebuild", "store", "patch", "import", "prune", "fetch",
+})
+_MAKE_VALUE_OPTIONS = frozenset({
+    "-C", "-f", "-I", "-j", "-l", "-o", "-W", "--directory", "--file", "--makefile", "--include-dir",
+    "--jobs", "--load-average", "--old-file", "--what-if",
+})
+_SYSTEM_PROGRAM_DIRS = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/local/bin/", "/opt/homebrew/bin/")
+_MAX_SHELL_NESTING = 3
 _LITERAL_LOCATION = re.compile(
     r"""https?://[^\s"'<>]+|(?:[/~.]|[\w.-]+/)[^\s"'<>;|]+|\b[\w.-]+\.[A-Za-z0-9]{1,8}\b"""
 )
@@ -86,6 +108,7 @@ class ReviewInput:
     auto_generation: int | None = None
     private_egress: bool = False
     argument_clipped: bool = False
+    unseen_code: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -224,6 +247,17 @@ def _shell_commands(command: str) -> list[list[str]]:
     return commands
 
 
+def _unwrap_shell_command(words: list[str]) -> list[str]:
+    for index, word in enumerate(words):
+        if not (_ASSIGNMENT.match(word) or Path(word).name in _SHELL_WRAPPERS):
+            return words[index:]
+    return []
+
+
+def _shell_command_option(option: str) -> bool:
+    return option.startswith("-") and not option.startswith("--") and "c" in option[1:]
+
+
 def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[Path]) -> str | None:
     def unparsed() -> str | None:
         return "unparsed_keyword" if _DANGEROUS_UNPARSED.search(command) else None
@@ -233,16 +267,13 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
         commands = _shell_commands(command)
     except ValueError:
         return unparsed()
-    for words in commands:
-        original = words
-        while words and (_ASSIGNMENT.match(words[0]) or Path(words[0]).name in {"env", "command", "exec", "time", "nohup"}):
-            words = words[1:]
+    for original in commands:
+        words = _unwrap_shell_command(original)
         if not words:
             continue
         program, *params = words
         program = Path(program).name
-        if (program == "eval" or (program in {"sh", "bash", "zsh", "dash", "ksh"}
-                and any(word.startswith("-") and not word.startswith("--") and "c" in word[1:] for word in params))
+        if (program == "eval" or (program in _SHELL_INTERPRETERS and any(_shell_command_option(word) for word in params))
                 or any(word in {"<<", "<<-"} for word in original)):
             if floor := unparsed():
                 return floor
@@ -306,6 +337,98 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
             if floor := _path_floor(target, command_cwd, safety_paths):
                 return floor
     return None
+
+
+def _unseen_code(command: str) -> bool:
+    """Identify shell calls that run code outside the review input."""
+    def check_shell(text: str, depth: int) -> bool:
+        if depth > _MAX_SHELL_NESTING:
+            return True
+        try:
+            commands = _shell_commands(text)
+        except ValueError:
+            return True
+        return any(check_command(_unwrap_shell_command(words), depth) for words in commands)
+
+    def check_command(words: list[str], depth: int) -> bool:
+        if not words:
+            return False
+        executable, *params = words
+        if executable in {"source", "."}:
+            return True
+        if executable == "eval":
+            return check_shell(" ".join(params), depth + 1)
+        program = Path(executable).name
+        is_python = _PYTHON_INTERPRETER.fullmatch(program) is not None
+        if is_python or program in _INTERPRETERS:
+            return _unseen_interpreter(program, params, is_python, lambda text: check_shell(text, depth + 1))
+        if program in {"npm", "pnpm", "yarn"}:
+            return _unseen_package_command(program, params)
+        if program == "npx":
+            target = next(_shell_positionals(params, _NPX_VALUE_OPTIONS), "")
+            return Path(target).name not in _CHECK_PROGRAMS
+        if program in {"make", "gmake"}:
+            targets = [word for word in _shell_positionals(params, _MAKE_VALUE_OPTIONS) if "=" not in word]
+            return not targets or not all(_check_target(target) for target in targets)
+        if "/" in executable or executable.startswith("~"):
+            return not executable.startswith(_SYSTEM_PROGRAM_DIRS) and program not in _CHECK_PROGRAMS
+        return False
+
+    return check_shell(command, 0)
+
+
+def _unseen_interpreter(program: str, params: list[str], is_python: bool,
+                        check_shell: Callable[[str], bool]) -> bool:
+    inline_flags = _INLINE_CODE_FLAGS.get(program, set())
+    for index, option in enumerate(params):
+        # Options after the script name belong to that script.
+        if option in {"-", "--"} or not option.startswith("-"):
+            break
+        if program in _SHELL_INTERPRETERS and _shell_command_option(option):
+            text = next((word for word in params[index + 1:] if not word.startswith("-")), None)
+            return text is None or check_shell(text)
+        if is_python:
+            if option.startswith("-c"):
+                return option == "-c" and index + 1 == len(params)
+            if option.startswith("-m"):
+                module = option[2:]
+                if not module and index + 1 < len(params):
+                    module = params[index + 1]
+                return module not in _CHECK_MODULES
+        flag, equals, _ = option.partition("=")
+        if flag in inline_flags:
+            return not equals and index + 1 == len(params)
+    info_flags = _INTERPRETER_INFO_FLAGS | {"-v"} if program == "node" else _INTERPRETER_INFO_FLAGS
+    return not params or any(word not in info_flags for word in params)
+
+
+def _shell_positionals(params: Iterable[str], value_options: frozenset[str]) -> Iterator[str]:
+    words = iter(params)
+    for word in words:
+        if word in value_options:
+            next(words, None)
+        elif not word.startswith("-"):
+            yield word
+
+
+def _check_target(name: str) -> bool:
+    name = name.lower()
+    return any(name == target or name.startswith((target + "-", target + "_", target + ":")) for target in _CHECK_TARGETS)
+
+
+def _unseen_package_command(program: str, params: list[str]) -> bool:
+    remaining = iter(params)
+    subcommand = next(_shell_positionals(remaining, _PACKAGE_VALUE_OPTIONS), "")
+    if not subcommand:
+        return False
+    name = next((word for word in remaining if not word.startswith("-")), "")
+    if subcommand == "run" or (program == "npm" and subcommand == "run-script"):
+        return bool(name) and not _check_target(name)
+    if subcommand == "exec" or (program != "npm" and subcommand == "dlx"):
+        return Path(name).name not in _CHECK_PROGRAMS
+    if program == "npm":
+        return subcommand in {"start", "stop", "restart"}
+    return subcommand not in _PACKAGE_BUILTINS and not _check_target(subcommand)
 
 
 def _hard_floor(tool: str, args: Mapping[str, Any], request: Mapping[str, Any], workspace: Path | None,
@@ -492,9 +615,11 @@ def build_input(request: Mapping[str, Any], context: AgentContext | None, *,
         "latest_user_message": scrub(latest_user_message, counts)[:500],
         "draft": draft, "tool_returns": fragments,
     }
+    command = arguments.get("command")
     return ReviewInput(payload, snippet_metadata=metadata, redaction_counts=counts,
                        rule_verdict="hard_floor" if floor else "none", hard_floor_kind=floor,
-                       argument_clipped=request.get("risk") == "execute" and argument_clipped)
+                       argument_clipped=request.get("risk") == "execute" and argument_clipped,
+                       unseen_code=tool in {"bash", "execute_shell"} and isinstance(command, str) and _unseen_code(command))
 
 
 def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
