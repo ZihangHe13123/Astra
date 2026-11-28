@@ -1302,6 +1302,24 @@ class AgentContext:
                 logger.warning("compaction token readback failed")
             self._last_compaction_report = dict(report)
             self.report_compaction(outcome, before, details=report)
+            self._log_compaction(outcome, force=force, trigger=trigger, tokens_before=tokens_before,
+                                 messages_before=before, report=report)
+
+    def _log_compaction(self, outcome: str, *, force: bool, trigger: int, tokens_before: int,
+                        messages_before: int, report: dict) -> None:
+        """One log line per compaction, with sizes only, never conversation text."""
+        try:
+            config = getattr(getattr(self.compressor, "llm", None), "config", None)
+            logger.info(
+                "context compaction %s: session=%s provider=%s trigger=%s line=%d "
+                "tokens %d -> %s messages %d -> %d method=%s",
+                outcome, self.session_scope, getattr(config, "provider", "") or "unknown",
+                "forced" if force else f"over_{trigger}", self.max_prompt_tokens, tokens_before,
+                report.get("tokens_after", "unknown"), messages_before, len(self.messages), report.get("method"),
+            )
+        except Exception:
+            # Optional diagnostics must never mask cancellation or failure.
+            logger.debug("compaction log line failed", exc_info=True)
 
     def _retire_superseded_snapshots(self, report: dict) -> bool:
         """When no summary shortened the history: keep only the latest runtime and memory snapshots.
