@@ -2750,10 +2750,11 @@ def register_computer_tools(
         action = actions[0]
         if action.type == "keypress":
             if context.get("observed_menu_keys") is True:
-                equivalents = [entry["key_equivalent"] for entry in context.get("elements", {}).values()
-                               if named(entry) and entry.get("key_equivalent")]
-                return (len(equivalents) == 1 and equivalents[0]["key"] == action.key
-                        and set(equivalents[0]["modifiers"]) == set(action.modifiers or ()))
+                menu_items = [entry for entry in context.get("elements", {}).values() if named(entry)]
+                if menu_items:
+                    equivalents = [entry["key_equivalent"] for entry in menu_items if entry.get("key_equivalent")]
+                    return (len(equivalents) == 1 and equivalents[0]["key"] == action.key
+                            and set(equivalents[0]["modifiers"]) == set(action.modifiers or ()))
             return (context.get("bundle_id") == "com.kingsoft.wpsoffice.mac"
                     and context.get("app_version") == "12.1.26026" and action.key == "s" and set(action.modifiers or ()) == {"command", "shift"})
         if action.type != "click" or not action.element_ref or action.modifiers:

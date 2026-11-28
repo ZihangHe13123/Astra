@@ -186,6 +186,45 @@ def test_observed_non_wps_save_as_menu_shortcut(workflow, backend, registry, lab
         assert result["code"] == "invalid_arguments" and not cards
 
 
+@pytest.mark.parametrize(
+    ("bundle", "version", "save_as_menu", "opener"),
+    [
+        ("com.kingsoft.wpsoffice.mac", "12.1.26026", "unobserved", True),
+        ("com.kingsoft.wpsoffice.mac", "12.1.26026", "matching_shortcut", True),
+        ("com.kingsoft.wpsoffice.mac", "12.1.26026", "no_shortcut", False),
+        ("com.apple.TextEdit", "1.21", "unobserved", False),
+        ("com.kingsoft.wpsoffice.mac", "12.1.26027", "unobserved", False),
+    ],
+)
+def test_wps_save_as_shortcut_falls_back_only_when_the_menu_is_unobserved(
+    workflow, backend, registry, bundle, version, save_as_menu, opener,
+):
+    _, destination, _, cards, act, _, _ = workflow
+    backend.catalog_bundle_id = bundle
+    backend.catalog_app_version = version
+    cu.focus(registry)
+    tree = backend.snapshot_ax_tree_override
+    tree["observation_capabilities"].append("menu_key_equivalent_v1")
+    if save_as_menu == "unobserved":
+        tree["children"] = [{"role": "AXMenuItem", "title": "Save", "element_ref": "other-menu-command"}]
+    elif save_as_menu == "matching_shortcut":
+        tree["children"][0]["key_equivalent"] = {"key": "s", "modifiers": ["command", "shift"]}
+    state = snapshot(cu.run(registry.execute("computer_snapshot", {})))
+
+    async def deny(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    result = act(state, {"type": "keypress", "key": "s", "modifiers": ["command", "shift"]},
+                 opens_dialog=True, save_as_intent=str(destination), interaction_mode="foreground_takeover")
+    if opener:
+        assert result["code"] == "approval_denied", result
+        assert len(cards) == 1 and cards[0]["arguments"]["save_as_intent"]["filename"] == destination.name
+    else:
+        assert result["code"] == "invalid_arguments" and cards == []
+
+
 @pytest.mark.parametrize(("mode", "yolo"), [("auto", False), ("background", False), ("auto", True)])
 def test_wps_save_as_menu_is_background_and_approval_covers_its_panel(workflow, backend, registry, monkeypatch, mode, yolo):
     source, target, _, cards, act, _, bind_panel = workflow
