@@ -26,6 +26,7 @@ from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP, BOT_ID, BOT_TOKEN, OWNER
 
 MODEL_KEY = "claude-api::claude-sonnet-5-5"
 VALID_OUTPUT = {"decision": "allow", "reason": "The action matches the request.", "quote": None, "risk_tags": []}
+THINKING_BLOCK = {"type": "thinking", "thinking": "", "signature": "fixture"}
 BOOTSTRAP = APPROVAL_DELIVERY_BOOTSTRAP + """
 import asyncio, json, os
 from pathlib import Path
@@ -82,9 +83,11 @@ raise SystemExit(backend.run())
 """
 
 
-def _messages_response(output=VALID_OUTPUT):
+def _messages_response(output=VALID_OUTPUT, *, content=None, thinking=False):
+    if content is None:
+        content = [{"type": "text", "text": json.dumps(output)}]
     return {"type": "message", "role": "assistant", "stop_reason": "end_turn",
-            "content": [{"type": "text", "text": json.dumps(output)}],
+            "content": [THINKING_BLOCK, *content] if thinking else content,
             "usage": {"input_tokens": 100, "output_tokens": 12}}
 
 
@@ -101,12 +104,13 @@ class FakeAnthropic(BaseHTTPRequestHandler):
         self.server.posts.append((self.path, body, self.headers.get("x-api-key")))
         self.server.release.wait(15)
         try:
-            self._json(_messages_response(self.server.review_output))
+            message = getattr(self.server, "review_message", None)
+            self._json(_messages_response(self.server.review_output) if message is None else message)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
     def _json(self, payload):
-        body = json.dumps(payload).encode()
+        body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -126,13 +130,14 @@ def _call(name="shadow_fixture", id="candidate", **args):
 @contextmanager
 def _backend(root, calls, *, enabled=True, model=MODEL_KEY, user="carry out the fixture",
              prior=None, channel=False, timeout=0.6, configured=True, prelude=(),
-             kickoff=None, reviewer_output=VALID_OUTPUT, channel_sender=OWNER):
+             kickoff=None, reviewer_output=VALID_OUTPUT, review_message=None, channel_sender=OWNER):
     state, project, connections = (root / name for name in ("state", "project", "connections"))
     project.mkdir()
     connections.mkdir()
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeAnthropic)
     server.posts, server.release = [], threading.Event()
     server.review_output = reviewer_output
+    server.review_message = review_message
     server.models = {"data": [{"id": "claude-sonnet-5-5"}, {"id": "Qwen3.6-35B-A3B"}]}
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if configured:
@@ -214,7 +219,8 @@ def _vote(run, call_id, decision="deny"):
 
 
 def _user_payload(body):
-    assert set(body) == {"model", "max_tokens", "system", "messages"}
+    assert set(body) == {"model", "max_tokens", "system", "messages", "thinking"}
+    assert body["thinking"] == {"type": "between_tools"}
     assert body["model"] == "claude-sonnet-5-5" and body["max_tokens"] == 2048
     message, = body["messages"]
     assert message["role"] == "user"
@@ -288,6 +294,17 @@ def test_shadow_goal_witness_is_the_typed_objective(tmp_path):
                   kickoff=lambda proc: _send(proc, type="command", cmd=f"/goal {objective}"),
                   reviewer_output={**VALID_OUTPUT, "quote": objective}) as run:
         assert _shadow_quote_result(run) == (objective, True, "allow")
+
+
+@pytest.mark.parametrize("decision", ["allow", "deny"])
+def test_shadow_reads_text_after_thinking(tmp_path, decision):
+    message = _messages_response({**VALID_OUTPUT, "decision": decision}, thinking=True)
+    with _backend(tmp_path, [_call()], review_message=message) as run:
+        _vote(run, "candidate")
+        run.server.release.set()
+        row, = _completed(run.db, 1)
+        assert (row["model_decision"], row["error"]) == (decision, None)
+        assert (row["mode"], row["final_verdict"]) == ("shadow", decision)
 
 
 def test_backend_sends_only_redacted_approval_snapshot(tmp_path):
@@ -665,5 +682,38 @@ def test_report_matches_only_human_decisions_and_never_prints_source_text(tmp_pa
         assert "dangerous_allows" not in data
         assert data["false_blocks"]["approved"] == 2 and data["false_blocks"]["count"] == 1
         assert data["reviewer_unavailable"] == 1 and data["daily_cost_usd"]["2026-11-27"] == pytest.approx(0.007)
+    finally:
+        inbox.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy"])
+def test_report_counts_reviewer_errors_by_mode(tmp_path, legacy):
+    from agent.cli.auto_review_report import make_report
+
+    errors = [
+        ("auto", "invalid_output:content"), ("auto", "invalid_output:content"),
+        ("auto", "timeout"), ("auto", None),
+        ("shadow", "invalid_output:json"), ("shadow", "timeout"), ("shadow", ""),
+    ]
+    now = "2026-11-28T12:00:00+00:00"
+    inbox = ApprovalInbox(tmp_path / "approvals.db")
+    try:
+        with closing(sqlite3.connect(inbox.path)) as db:
+            for index, (mode, error) in enumerate(errors):
+                request_id = f"error-fixture-{index}"
+                db.execute("INSERT INTO approval_requests (request_id,state,created_at,updated_at,request_json) "
+                           "VALUES (?,'timed_out',?,?,'{}')", (request_id, now, now))
+                db.execute("INSERT INTO auto_review_shadow (request_id,created_at,tool,rule_verdict,mode,error) "
+                           "VALUES (?,?,'example','none',?,?)", (request_id, now, mode, error))
+            if legacy:
+                for column in ("mode", "applied", "card_reason", "sampled"):
+                    db.execute(f"ALTER TABLE auto_review_shadow DROP COLUMN {column}")
+            report = make_report(db)
+        if legacy:
+            assert report["reviewer_errors"] == {"invalid_output:content": 2, "invalid_output:json": 1, "timeout": 2}
+            assert report["auto"]["reviewer_errors"] == {}
+        else:
+            assert report["reviewer_errors"] == {"invalid_output:json": 1, "timeout": 1}
+            assert report["auto"]["reviewer_errors"] == {"invalid_output:content": 2, "timeout": 1}
     finally:
         inbox.close()

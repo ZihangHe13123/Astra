@@ -45,7 +45,7 @@ def _human_decision(row: sqlite3.Row) -> bool:
     )
 
 
-def _review_usage(rows: list[sqlite3.Row]) -> dict:
+def _review_metrics(rows: list[sqlite3.Row]) -> dict:
     latency = sorted(row["latency_ms"] for row in rows if row["latency_ms"] is not None)
     daily_cost: dict[str, float] = defaultdict(float)
     unknown_cost = 0
@@ -59,6 +59,7 @@ def _review_usage(rows: list[sqlite3.Row]) -> dict:
                        "p95": latency[math.ceil(0.95 * len(latency)) - 1] if latency else None},
         "daily_cost_usd": dict(daily_cost),
         "requests_with_unknown_cost": unknown_cost,
+        "reviewer_errors": dict(Counter(row["error"] for row in rows if row["error"])),
     }
 
 
@@ -92,7 +93,7 @@ def _trial_report(rows: list[sqlite3.Row]) -> dict:
         "yolo": sum(row["applied"] == "yolo" for row in rows),
         "reviewer_unavailable": sum(row["unavailable"] == 1 or row["card_reason"] == "reviewer_unavailable"
                                     for row in rows),
-        **_review_usage(rows),
+        **_review_metrics(rows),
     }
 
 
@@ -109,7 +110,7 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
                     else "'shadow' AS mode, NULL AS applied, NULL AS card_reason")
     rows = db.execute(f"""
         SELECT s.request_id, s.created_at, s.tool, s.rule_verdict, s.hard_floor_kind, s.quote_verified,
-               s.final_verdict, s.reason = 'reviewer_unavailable' AS unavailable,
+               s.final_verdict, s.error, s.reason = 'reviewer_unavailable' AS unavailable,
                s.latency_ms, s.cost_usd, s.sent_at, a.state, a.decision, {decision_source} AS decision_source,
                {trial_fields}
         FROM auto_review_shadow s JOIN approval_requests a ON a.request_id = s.request_id
@@ -147,7 +148,7 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
         ],
         "false_blocks": {**_false_blocks(approved), "groups": grouped},
         "reviewer_unavailable": sum(row["unavailable"] == 1 for row in rows),
-        **_review_usage(rows),
+        **_review_metrics(rows),
         "auto": auto,
     }
 

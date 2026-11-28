@@ -12,7 +12,10 @@ import pytest
 
 from agent.channels.weixin import WeixinAccount, WeixinStore
 from agent.cli.auto_review_report import make_report
-from test_auto_review import MODEL_KEY, VALID_OUTPUT, FakeAnthropic, _call, _completed, _poll, _rows, _send, _user_payload
+from test_auto_review import (
+    MODEL_KEY, THINKING_BLOCK, VALID_OUTPUT, FakeAnthropic,
+    _call, _completed, _messages_response, _poll, _rows, _send, _user_payload,
+)
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
 from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP, BOT_ID, BOT_TOKEN, OWNER, FakeIlink
 
@@ -134,7 +137,7 @@ raise SystemExit(backend.run())
 
 @contextmanager
 def _trial(root, *, tier="auto", rate=0, shadow=False, output=VALID_OUTPUT, hold=False, channel=False,
-           settings_path=None, model=MODEL_KEY, configured=True, policy="locked", **fixture):
+           settings_path=None, model=MODEL_KEY, configured=True, policy="locked", review_message=None, **fixture):
     root.mkdir(exist_ok=True)
     project = root / "project"
     project.mkdir()
@@ -145,7 +148,8 @@ def _trial(root, *, tier="auto", rate=0, shadow=False, output=VALID_OUTPUT, hold
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeAnthropic)
     server.posts, server.release = [], threading.Event()
     server.review_output = output
-    server.models = {"data": [{"id": "claude-sonnet-5-5"}, {"id": "Qwen3.6-35B-A3B"}]}
+    server.review_message = review_message
+    server.models = {"data": [{"id": name} for name in ("claude-sonnet-5-5", "claude-opus-5-5", "Qwen3.6-35B-A3B")]}
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if not hold:
         server.release.set()
@@ -386,6 +390,97 @@ def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
         run.vote(card, "deny")
         assert run.result("clipped-code")["code"] == "approval_denied"
         assert run.executions() == ["full-code", "long-write"]
+
+
+@pytest.mark.parametrize("decision,applied,reason", [
+    ("allow", "auto_allowed", None), ("deny", "card", "reviewer_deny"),
+])
+def test_trial_reads_text_after_thinking(tmp_path, decision, applied, reason):
+    message = _messages_response({**VALID_OUTPUT, "decision": decision}, thinking=True)
+    with _trial(tmp_path, calls=[_call()], review_message=message) as run:
+        run.start()
+        event = run.card_or_result()
+        row, = run.completed()
+        assert (row["applied"], row["card_reason"]) == (applied, reason)
+        assert (row["model_decision"], row["error"]) == (decision, None)
+        if decision == "allow":
+            assert event["type"] == "trial_result" and not event["code"]
+            assert run.card_ids() == [] and run.executions() == ["candidate"]
+        else:
+            assert event["type"] == "tool_approval_request"
+            run.vote(event, "deny")
+            assert run.result()["code"] == "approval_denied"
+            assert run.executions() == []
+
+
+def test_trial_joins_text_blocks_in_order_after_thinking(tmp_path):
+    text = json.dumps(VALID_OUTPUT)
+    split = len(text) // 2
+    message = _messages_response(thinking=True, content=[
+        {"type": "redacted_thinking", "data": "PRIVATE_REVIEW_THINKING"},
+        {"type": "text", "text": text[:split]}, {"type": "text", "text": text[split:]},
+    ])
+    with _trial(tmp_path, calls=[_call()], review_message=message) as run:
+        run.start()
+        event = run.card_or_result()
+        row, = run.completed()
+        assert (row["applied"], row["card_reason"], row["model_decision"], row["error"]) == (
+            "auto_allowed", None, "allow", None,
+        )
+        assert event["type"] == "trial_result" and not event["code"]
+        assert "PRIVATE_REVIEW_THINKING" not in json.dumps(row)
+
+
+def test_trial_opus_reads_thinking_response_with_original_request_shape(tmp_path):
+    with _trial(tmp_path, model="claude-api::claude-opus-5-5", calls=[_call()],
+                review_message=_messages_response(thinking=True)) as run:
+        run.start()
+        event = run.card_or_result()
+        (_, body, _), = run.server.posts
+        assert set(body) == {"model", "max_tokens", "system", "messages"}
+        assert body["model"] == "claude-opus-5-5" and body["max_tokens"] == 2048
+        row, = run.completed()
+        assert (row["applied"], row["card_reason"], row["model_decision"], row["error"]) == (
+            "auto_allowed", None, "allow", None,
+        )
+        assert event["type"] == "trial_result" and not event["code"]
+
+
+@pytest.mark.parametrize("review_message,error_kind", [
+    pytest.param({**_messages_response(), "stop_reason": "refusal"}, "stop_reason:refusal", id="refusal"),
+    pytest.param({**_messages_response(), "stop_reason": "weird"}, "stop_reason:other", id="unknown-stop"),
+    pytest.param(_messages_response(content=[THINKING_BLOCK]), "content", id="thinking-only"),
+    pytest.param(_messages_response(content=[{"type": "tool_use", "id": "PRIVATE_TOOL_BLOCK"},
+                                            *_messages_response()["content"]]), "content", id="tool-use"),
+    pytest.param(_messages_response(content=[{"type": "text", "text": f"```json\n{json.dumps(VALID_OUTPUT)}\n```"}]),
+                 "json", id="fenced-json"),
+    pytest.param(_messages_response(content=[{"type": "text", "text": '{"decision":"allow",' + json.dumps(VALID_OUTPUT)[1:]}]),
+                 "json", id="duplicate-key"),
+    pytest.param(_messages_response({**VALID_OUTPUT, "confidence": 1}), "keys", id="extra-key"),
+    pytest.param(_messages_response({**VALID_OUTPUT, "decision": "maybe"}), "decision", id="decision"),
+    pytest.param(_messages_response({**VALID_OUTPUT, "reason": "x" * 201}), "reason", id="reason"),
+    pytest.param(_messages_response({**VALID_OUTPUT, "quote": 5}), "quote", id="quote"),
+    pytest.param(_messages_response({**VALID_OUTPUT, "risk_tags": ["secret"]}), "risk_tags", id="risk-tags"),
+    pytest.param(_messages_response({**VALID_OUTPUT, "decision": "maybe", "reason": "x" * 201}),
+                 "decision", id="first-invalid-field"),
+    pytest.param(b"PRIVATE_MALFORMED_BODY", "body", id="non-json-body"),
+])
+def test_trial_reports_invalid_reviewer_output_category(tmp_path, review_message, error_kind):
+    with _trial(tmp_path, calls=[_call()], review_message=review_message) as run:
+        run.start()
+        card = run.card_or_result()
+        assert card["type"] == "tool_approval_request"
+        row, = run.completed()
+        assert (row["applied"], row["card_reason"]) == ("card", "reviewer_unavailable")
+        assert (row["final_verdict"], row["reason"]) == ("deny", "reviewer_unavailable")
+        assert row["error"] == f"invalid_output:{error_kind}"
+        assert len(run.server.posts) == 1 and row["retry_count"] == 0
+        if isinstance(review_message, dict):
+            assert (row["input_tokens"], row["output_tokens"]) == (100, 12)
+        assert "PRIVATE_" not in json.dumps(row)
+        assert run.executions() == []
+        run.vote(card, "deny")
+        assert run.result()["code"] == "approval_denied"
 
 
 @pytest.mark.parametrize("output, fixture_kwargs, reason, post_count", [

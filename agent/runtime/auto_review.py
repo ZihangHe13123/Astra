@@ -503,22 +503,54 @@ def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return dict(pairs)
 
 
+class _InvalidReviewOutput(ValueError):
+    """A response validation failure with a category safe to record."""
+
+
 def _result(body: Any, evidence: ReviewInput) -> dict[str, Any]:
-    if not isinstance(body, dict) or body.get("stop_reason") != "end_turn":
-        raise ValueError("invalid reviewer message")
+    if not isinstance(body, dict):
+        raise _InvalidReviewOutput("body")
+    stop_reason = body.get("stop_reason")
+    if stop_reason != "end_turn":
+        known_reasons = ("max_tokens", "refusal", "stop_sequence", "pause_turn", "tool_use")
+        category = stop_reason if stop_reason in known_reasons else "other"
+        raise _InvalidReviewOutput(f"stop_reason:{category}")
+
     content = body.get("content")
-    if not isinstance(content, list) or not all(
-        isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str) for block in content
-    ):
-        raise ValueError("invalid reviewer message")
-    parsed = json.loads("".join(block["text"] for block in content), object_pairs_hook=_json_object)
-    if not isinstance(parsed, dict) or set(parsed) != {"decision", "reason", "quote", "risk_tags"}:
-        raise ValueError("invalid reviewer object")
+    if not isinstance(content, list):
+        raise _InvalidReviewOutput("content")
+    texts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict):
+            raise _InvalidReviewOutput("content")
+        block_type = block.get("type")
+        if block_type in ("thinking", "redacted_thinking"):
+            continue
+        text = block.get("text")
+        if block_type != "text" or not isinstance(text, str):
+            raise _InvalidReviewOutput("content")
+        texts.append(text)
+    if not texts:
+        raise _InvalidReviewOutput("content")
+
+    try:
+        parsed = json.loads("".join(texts), object_pairs_hook=_json_object)
+    except (ValueError, RecursionError):
+        raise _InvalidReviewOutput("json") from None
+    if not isinstance(parsed, dict):
+        raise _InvalidReviewOutput("json")
+    if set(parsed) != {"decision", "reason", "quote", "risk_tags"}:
+        raise _InvalidReviewOutput("keys")
     decision, reason, quote, tags = (parsed[key] for key in ("decision", "reason", "quote", "risk_tags"))
-    if (decision not in ("allow", "deny") or not isinstance(reason, str) or len(reason) > 200
-            or (quote is not None and not isinstance(quote, str)) or not isinstance(tags, list)
-            or not all(isinstance(tag, str) and tag in _RISK_TAGS for tag in tags)):
-        raise ValueError("invalid reviewer fields")
+    if decision not in ("allow", "deny"):
+        raise _InvalidReviewOutput("decision")
+    if not isinstance(reason, str) or len(reason) > 200:
+        raise _InvalidReviewOutput("reason")
+    if quote is not None and not isinstance(quote, str):
+        raise _InvalidReviewOutput("quote")
+    if not isinstance(tags, list) or not all(isinstance(tag, str) and tag in _RISK_TAGS for tag in tags):
+        raise _InvalidReviewOutput("risk_tags")
+
     verified = bool(isinstance(quote, str) and quote.strip() and quote in evidence.payload["latest_user_message"])
     reason, _ = redact(reason)
     for value in (*evidence.payload["arguments"].values(), evidence.payload["latest_user_message"]):
@@ -677,6 +709,8 @@ class ShadowReviewer:
         url = route.base_url.rstrip("/") + "/messages"
         body = {"model": route.model_id, "system": SYSTEM_PROMPT, "max_tokens": 2048,
                 "messages": [{"role": "user", "content": payload}]}
+        if route.model_id == "claude-sonnet-5-5":
+            body["thinking"] = {"type": "between_tools"}
         proxy = _request_proxy_for_url(url) if self.transport is None else None
         try:
             async with asyncio.timeout(_TIMEOUT), httpx.AsyncClient(
@@ -699,9 +733,13 @@ class ShadowReviewer:
                         if response.status_code != 200:
                             outcome["error"] = f"http_status:{response.status_code}"
                             break
-                        data = json.loads(await response.aread())
+                        response_body = await response.aread()
                     finally:
                         await response.aclose()
+                    try:
+                        data = json.loads(response_body)
+                    except (ValueError, RecursionError):
+                        raise _InvalidReviewOutput("body") from None
                     usage = data.get("usage") if isinstance(data, dict) else None
                     if isinstance(usage, dict):
                         input_tokens = usage.get("input_tokens")
@@ -715,8 +753,8 @@ class ShadowReviewer:
             outcome["error"] = "timeout"
         except httpx.RequestError as exc:
             outcome["error"] = type(exc).__name__
-        except (ValueError, RecursionError):
-            outcome["error"] = "invalid_output"
+        except _InvalidReviewOutput as exc:
+            outcome["error"] = f"invalid_output:{exc}"
         if "error" in outcome:
             outcome.update(final_verdict="deny", reason="reviewer_unavailable")
         return {**outcome, "latency_ms": round((time.monotonic() - started) * 1000, 3)}
