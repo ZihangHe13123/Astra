@@ -44,8 +44,12 @@ def _scan_session_mtimes(
     include_header: bool = False,
     include_artifacts: bool = False,
     path_for_branch=None,
+    stores: dict[str, SessionStore] | None = None,
 ) -> dict[str, float]:
-    """Scan one session mode directory in a single os.scandir pass."""
+    """Scan one session mode directory in a single os.scandir pass.
+
+    `stores` receives the SessionStore built for each conversation with branch state, for reuse.
+    """
     modified: dict[str, float] = {}
     header_mtimes: dict[str, float] = {}
     has_branches = False
@@ -177,6 +181,8 @@ def _scan_session_mtimes(
                         continue
                     for canonical in targets:
                         store = SessionStore(path_for_branch(canonical))
+                        if stores is not None:
+                            stores[canonical] = store
                         paths = (
                             store.related_paths()
                             if include_artifacts

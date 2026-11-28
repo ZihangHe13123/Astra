@@ -62,7 +62,7 @@ class SessionStore:
         self._journal = session_journal(self.legacy_path)
         self.write_conflicted = False
         self.snapshot_path = self.legacy_path.with_name(f"{self.legacy_path.stem}.snapshot.json")
-        self.header_path = self.legacy_path.with_name(f"{self.legacy_path.stem}.header.json")
+        self.header_path = self.header_path_for(self.legacy_path)
         self.diagnostic_path = (
             self.legacy_path.parent
             / ".artifacts"
@@ -106,6 +106,11 @@ class SessionStore:
         if self.branch_id != "main":
             for related in self.related_paths(include_branches=False):
                 self._branches._safe(related)
+
+    @staticmethod
+    def header_path_for(head_path: Path) -> Path:
+        """The header file of a head file (`legacy_path`; the logical path for main)."""
+        return head_path.with_name(f"{head_path.stem}.header.json")
 
     @property
     def exists(self) -> bool:

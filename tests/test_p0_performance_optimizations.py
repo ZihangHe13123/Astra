@@ -608,8 +608,8 @@ def test_p0_3_fast_session_listing_matches_modes_excludes_orphan_headers_and_tra
     assert [item["name"] for item in listed] == [
         "branched", "recent_work", "snap_only", "bar_b", "bar_a", "legacy_work",
     ]
-    # Folder projection uses one store per listed row. Only the branched session needs another to resolve its head during the scan.
-    assert sorted(constructed) == sorted(["branched", *(item["name"] for item in listed)])
+    # Only the single branched session should have needed SessionStore construction.
+    assert constructed == ["branched"]
 
     # CLI list_bar_sessions includes artifact mtime, so bar_a (artifact at 5000) sorts before bar_b (1200).
     assert sessions.list_bar_sessions() == ["bar_a", "bar_b"]

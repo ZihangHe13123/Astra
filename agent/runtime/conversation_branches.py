@@ -60,6 +60,25 @@ def _logical(path: str | Path) -> Path:
     return value if value.suffix == ".json" else value.with_suffix(".json")
 
 
+def branch_state_absent(path: str | Path) -> bool:
+    """Whether `resolve()` would select main at the logical path without reading any branch state.
+
+    True only when there is no `.branches` entry, or `.branches` is a real directory without one for
+    this conversation. Any other state (an entry, a link, an unreadable path) needs `resolve()`.
+    """
+    logical = _logical(path)
+    branches = logical.parent / ".branches"
+    try:
+        if not stat.S_ISDIR(branches.lstat().st_mode):
+            return False
+        (branches / logical.stem).lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def branch_scope(path: str | Path, branch_id: str) -> str:
     checked_branch_id(branch_id)
     logical = _logical(path)
