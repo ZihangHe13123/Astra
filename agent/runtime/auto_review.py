@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -68,7 +69,23 @@ _HOME = re.compile(r"""/Users/[^/\s"':,;()\[\]<>]+""")
 _MEDIA = re.compile(r"\bdata:(?:image|audio|video|application)/[^\s,]+,[^\s\"'<>]+", re.I)
 _ATTACHMENTS = frozenset({"images", "attachments", "appshot_context", "image_url", "file_data"})
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
-_SHELL_WRAPPERS = frozenset({"env", "command", "exec", "time", "nohup"})
+_SHELL_WRAPPER_VALUE_OPTIONS = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-P"}),
+    "command": frozenset(),
+    "exec": frozenset({"-a"}),
+    "time": frozenset(),
+    "nohup": frozenset(),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "xargs": frozenset({
+        "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s", "-E", "-d", "-a",
+        "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--max-lines",
+    }),
+    "caffeinate": frozenset({"-t", "-w"}),
+    "taskpolicy": frozenset({"-c", "-d", "-g", "-t", "-l", "-p"}),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "arch": frozenset({"-arch", "-d", "-e"}),
+}
 _SHELL_INTERPRETERS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 _PYTHON_INTERPRETER = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 _INLINE_CODE_FLAGS = {"node": {"-e", "--eval", "-p", "--print"}, "ruby": {"-e"}, "perl": {"-e", "-E"}}
@@ -79,10 +96,12 @@ _CHECK_PROGRAMS = frozenset({"pytest", "ruff", "pyright", "mypy", "pylint", "fla
 _CHECK_TARGETS = ("test", "check", "lint", "typecheck", "type-check")
 _PACKAGE_VALUE_OPTIONS = frozenset({"-C", "--dir", "--prefix", "-w", "--workspace", "--filter", "-F", "--cwd"})
 _NPX_VALUE_OPTIONS = frozenset({"-p", "--package"})
+_PACKAGE_WORKSPACE_COMMANDS = frozenset({"workspace", "workspaces"})
+_YARN_FOREACH_VALUE_OPTIONS = frozenset({"--include", "--exclude", "--from", "-j", "--jobs"})
 _PACKAGE_BUILTINS = frozenset({
     "install", "i", "add", "remove", "rm", "update", "up", "upgrade", "list", "ls", "why", "outdated", "info", "view",
-    "config", "init", "link", "unlink", "cache", "publish", "pack", "audit", "create", "global", "workspace",
-    "workspaces", "bin", "version", "help", "dedupe", "rebuild", "store", "patch", "import", "prune", "fetch",
+    "config", "init", "link", "unlink", "cache", "publish", "pack", "audit", "create", "global", "bin", "version",
+    "help", "dedupe", "rebuild", "store", "patch", "import", "prune", "fetch",
 })
 _MAKE_VALUE_OPTIONS = frozenset({
     "-C", "-f", "-I", "-j", "-l", "-o", "-W", "--directory", "--file", "--makefile", "--include-dir",
@@ -247,10 +266,40 @@ def _shell_commands(command: str) -> list[list[str]]:
     return commands
 
 
-def _unwrap_shell_command(words: list[str]) -> list[str]:
-    for index, word in enumerate(words):
-        if not (_ASSIGNMENT.match(word) or Path(word).name in _SHELL_WRAPPERS):
-            return words[index:]
+def _unwrap_shell_command(words: list[str]) -> list[str] | None:
+    """Return the invoked command, or None if a wrapper's split string could not be parsed."""
+    remaining = deque(words)
+    while remaining:
+        if _ASSIGNMENT.match(remaining[0]):
+            remaining.popleft()
+            continue
+        wrapper = Path(remaining[0]).name
+        value_options = _SHELL_WRAPPER_VALUE_OPTIONS.get(wrapper)
+        if value_options is None:
+            return list(remaining)
+        remaining.popleft()
+        while remaining and remaining[0].startswith("-"):
+            option = remaining.popleft()
+            if option == "--":
+                break
+            if wrapper == "command" and option in {"-v", "-V"}:
+                return []
+            if wrapper == "env" and (option == "--split-string" or option.startswith(("-S", "--split-string="))):
+                if option in {"-S", "--split-string"}:
+                    split_text = remaining.popleft() if remaining else ""
+                elif option.startswith("-S"):
+                    split_text = option[2:]
+                else:
+                    split_text = option.removeprefix("--split-string=")
+                try:
+                    remaining.extendleft(reversed(shlex.split(split_text)))
+                except ValueError:
+                    return None
+                break
+            if option in value_options and remaining:
+                remaining.popleft()
+        if wrapper == "timeout" and remaining:
+            remaining.popleft()
     return []
 
 
@@ -269,6 +318,8 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
         return unparsed()
     for original in commands:
         words = _unwrap_shell_command(original)
+        if words is None:
+            return unparsed()
         if not words:
             continue
         program, *params = words
@@ -348,9 +399,12 @@ def _unseen_code(command: str) -> bool:
             commands = _shell_commands(text)
         except ValueError:
             return True
-        return any(check_command(_unwrap_shell_command(words), depth) for words in commands)
+        return any(check_command(words, depth) for words in commands)
 
-    def check_command(words: list[str], depth: int) -> bool:
+    def check_command(original: list[str], depth: int) -> bool:
+        words = _unwrap_shell_command(original)
+        if words is None:
+            return True
         if not words:
             return False
         executable, *params = words
@@ -364,6 +418,11 @@ def _unseen_code(command: str) -> bool:
             return _unseen_interpreter(program, params, is_python, lambda text: check_shell(text, depth + 1))
         if program in {"npm", "pnpm", "yarn"}:
             return _unseen_package_command(program, params)
+        if program == "swift":
+            return _unseen_swift_command(params)
+        if program == "go":
+            subcommand = next(_shell_positionals(params, frozenset({"-C"})), "")
+            return subcommand in {"run", "generate"}
         if program == "npx":
             target = next(_shell_positionals(params, _NPX_VALUE_OPTIONS), "")
             return Path(target).name not in _CHECK_PROGRAMS
@@ -419,16 +478,38 @@ def _check_target(name: str) -> bool:
 def _unseen_package_command(program: str, params: list[str]) -> bool:
     remaining = iter(params)
     subcommand = next(_shell_positionals(remaining, _PACKAGE_VALUE_OPTIONS), "")
-    if not subcommand:
+    while program == "yarn" and subcommand in _PACKAGE_WORKSPACE_COMMANDS:
+        if subcommand == "workspace":
+            next(remaining, None)  # Workspace name.
+            subcommand = next(_shell_positionals(remaining, _PACKAGE_VALUE_OPTIONS), "")
+        else:
+            workspace_command = next(remaining, "")
+            if workspace_command == "foreach":
+                subcommand = next(_shell_positionals(remaining, _YARN_FOREACH_VALUE_OPTIONS), "")
+            elif workspace_command == "run":
+                subcommand = "run"
+            else:
+                return False
+    if not subcommand or subcommand in _PACKAGE_WORKSPACE_COMMANDS:
         return False
-    name = next((word for word in remaining if not word.startswith("-")), "")
     if subcommand == "run" or (program == "npm" and subcommand == "run-script"):
+        name = next(_shell_positionals(remaining, _PACKAGE_VALUE_OPTIONS), "")
         return bool(name) and not _check_target(name)
     if subcommand == "exec" or (program != "npm" and subcommand == "dlx"):
+        name = next((word for word in remaining if not word.startswith("-")), "")
         return Path(name).name not in _CHECK_PROGRAMS
     if program == "npm":
         return subcommand in {"start", "stop", "restart"}
     return subcommand not in _PACKAGE_BUILTINS and not _check_target(subcommand)
+
+
+def _unseen_swift_command(params: list[str]) -> bool:
+    if params and all(word in {"--version", "-version", "--help", "-h", "-help"} for word in params):
+        return False
+    remaining = iter(params)
+    subcommand = next((word for word in remaining if not word.startswith("-")), "")
+    return (not subcommand or subcommand.endswith(".swift") or "/" in subcommand
+            or subcommand in {"run", "build"} or (subcommand == "package" and next(remaining, "") == "plugin"))
 
 
 def _hard_floor(tool: str, args: Mapping[str, Any], request: Mapping[str, Any], workspace: Path | None,

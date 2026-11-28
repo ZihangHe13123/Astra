@@ -418,6 +418,22 @@ def test_trial_shell_unseen_code_requires_a_card(tmp_path, command, reason):
                 assert make_report(db)["auto"]["card_reasons"] == {"unseen_code": 1}
 
 
+def test_trial_wrapped_unseen_code_requires_a_card(tmp_path):
+    call = _call("execute_shell", command="nice -n 5 ./missing-probe.sh")
+    with _trial(tmp_path, policy="permissive", calls=[call]) as run:
+        assert not (run.project / "missing-probe.sh").exists()
+        run.start()
+        event = run.card_or_result()
+        if event["type"] == "tool_approval_request":
+            run.vote(event, "deny")
+        row, = run.completed()
+        assert (row["mode"], row["applied"], row["card_reason"]) == ("auto", "card", "unseen_code")
+        assert event["type"] == "tool_approval_request" and "card_reason" not in event
+        assert {"once", "deny"} <= set(event["choices"])
+        assert run.server.posts == [] and run.executions() == []
+        assert run.result()["code"] == "approval_denied"
+
+
 def test_trial_shell_check_module_still_reaches_the_reviewer(tmp_path):
     call = _call("execute_shell", command="python3 -m pytest --version")
     with _trial(tmp_path, policy="permissive", rate=0, calls=[call]) as run:

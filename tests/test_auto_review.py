@@ -566,6 +566,23 @@ def test_shell_floor_classifies_remote_deletions(tmp_path, command, expected):
 
 
 @pytest.mark.parametrize("command,expected", [
+    ("nice -n 5 git push origin main", "publish"),
+    ("timeout 30 git push origin main", "publish"),
+    ("xargs -I{} git push origin {}", "publish"),
+    ("taskpolicy -b rm -rf ../astra-floor-probe", "delete_outside_project"),
+    ("env -u HOME git push origin main", "publish"),
+    ('env -S "git push origin main"', "publish"),
+    ("nice -n 5 git status", None),
+    ("timeout 30 git fetch", None),
+])
+def test_shell_floor_classifies_wrapped_commands(tmp_path, command, expected):
+    from agent.runtime.auto_review import _hard_floor
+
+    assert _hard_floor("execute_shell", {"command": command}, {"kind": "host_execution"},
+                       tmp_path, frozenset()) == expected
+
+
+@pytest.mark.parametrize("command,expected", [
     ("./scripts/deploy.sh", True),
     ("cd ui-core && npm run build", True),
     ("npm --prefix ui-core run build", True),
@@ -613,6 +630,53 @@ def test_shell_floor_classifies_remote_deletions(tmp_path, command, expected):
     ("echo ./deploy.sh", False),
     ("grep -r deploy scripts/", False),
     ("npm install", False),
+    ("nice -n 10 ./deploy.sh", True),
+    ("nice -10 ./deploy.sh", True),
+    ("timeout 60 ./deploy.sh", True),
+    ("timeout -s KILL 5m ./deploy.sh", True),
+    ("xargs -I{} ./deploy.sh {}", True),
+    ("xargs -0 -n 1 python3 run.py", True),
+    ("caffeinate -i ./long-job.sh", True),
+    ("taskpolicy -b ./deploy.sh", True),
+    ("stdbuf -oL ./deploy.sh", True),
+    ("arch -arm64 ./deploy.sh", True),
+    ("env -i ./deploy.sh", True),
+    ("env -u HOME ./deploy.sh", True),
+    ('env -S "./deploy.sh --now"', True),
+    ("exec -a name ./deploy.sh", True),
+    ("time -p ./deploy.sh", True),
+    ("env nice -n 5 timeout 10 ./deploy.sh", True),
+    ('''env -S "'unbalanced"''', True),
+    ("yarn workspace ui-core build", True),
+    ("yarn workspaces foreach -A run build", True),
+    ("yarn workspaces run build", True),
+    ("swift script.swift", True),
+    ("swift run", True),
+    ("swift build", True),
+    ("swift package plugin format-source", True),
+    ("swift", True),
+    ("go run main.go", True),
+    ("go run ./cmd/tool", True),
+    ("go -C tools run .", True),
+    ("go generate ./...", True),
+    ("pnpm run --filter x test", False),
+    ("nice -n 10 git status", False),
+    ("timeout 60 git fetch", False),
+    ("xargs -I{} echo {}", False),
+    ("xargs", False),
+    ("caffeinate -t 60", False),
+    ("command -v ./deploy.sh", False),
+    ("env -u HOME git status", False),
+    ("yarn workspace ui-core test", False),
+    ("yarn workspaces foreach -A run test", False),
+    ("swift test", False),
+    ("swift --version", False),
+    ("swift package resolve", False),
+    ("go test ./...", False),
+    ("go vet ./...", False),
+    ("go build ./...", False),
+    ("go version", False),
+    ("swiftc main.swift -o main", False),
 ])
 def test_shell_unseen_code_classification(command, expected):
     from agent.runtime.auto_review import _unseen_code
