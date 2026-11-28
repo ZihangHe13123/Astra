@@ -312,6 +312,7 @@ class MemoryRecordRepository:
         source_session_id: str = "",
         source_message_id: str = "",
         valid_from: str | None = None,
+        last_confirmed_at: str | None = None,
         valid_until: str | None = None,
         confidence: float = 1.0,
         salience: float = 0.5,
@@ -328,7 +329,7 @@ class MemoryRecordRepository:
             "source_session_id": str(source_session_id),
             "source_message_id": str(source_message_id),
             "created_at": now,
-            "last_confirmed_at": now,
+            "last_confirmed_at": self._timestamp(last_confirmed_at, default=now),
             "valid_from": self._timestamp(valid_from, default=now),
             "valid_until": self._timestamp(valid_until),
             "confidence": self._score(confidence, "confidence"),
@@ -486,6 +487,9 @@ class MemoryRecordRepository:
         content: str,
         source_session_id: str = "",
         source_message_id: str = "",
+        valid_from: str | None = None,
+        last_confirmed_at: str | None = None,
+        previous_valid_until: str | None = None,
         confidence: float = 1.0,
         salience: float | None = None,
         tags: Iterable[str] | None = None,
@@ -512,14 +516,15 @@ class MemoryRecordRepository:
                     confidence, salience, status, supersedes_id, tags_json, metadata_json
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 'active', ?, ?, ?)""",
                 (replacement_id, old.kind, str(content), str(source_session_id), str(source_message_id),
-                 now, now, now, self._score(confidence, "confidence"),
+                 now, self._timestamp(last_confirmed_at, default=now), self._timestamp(valid_from, default=now),
+                 self._score(confidence, "confidence"),
                  old.salience if salience is None else self._score(salience, "salience"), old.record_id,
                  json.dumps(self._tags(old.tags if tags is None else tags), ensure_ascii=False),
                  json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True)),
             )
             db.execute(
                 "UPDATE memory_records SET status='superseded', valid_until=? WHERE id=? AND status='active'",
-                (now, old.record_id),
+                (self._timestamp(previous_valid_until, default=now), old.record_id),
             )
         replacement = self.get(replacement_id)
         if replacement is None:

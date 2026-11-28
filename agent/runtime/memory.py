@@ -363,6 +363,7 @@ class MemoryStore:
         source_session_id: str = "",
         source_message_id: str = "",
         valid_from: str | None = None,
+        last_confirmed_at: str | None = None,
         valid_until: str | None = None,
         confidence: float = 1.0,
         salience: float = 0.5,
@@ -377,6 +378,7 @@ class MemoryStore:
             source_session_id=source_session_id,
             source_message_id=source_message_id,
             valid_from=valid_from,
+            last_confirmed_at=last_confirmed_at,
             valid_until=valid_until,
             confidence=confidence,
             salience=salience,
@@ -413,6 +415,9 @@ class MemoryStore:
         content: str,
         source_session_id: str = "",
         source_message_id: str = "",
+        valid_from: str | None = None,
+        last_confirmed_at: str | None = None,
+        previous_valid_until: str | None = None,
         confidence: float = 1.0,
         salience: float | None = None,
         tags: Iterable[str] | None = None,
@@ -425,6 +430,9 @@ class MemoryStore:
             content=text,
             source_session_id=source_session_id,
             source_message_id=source_message_id,
+            valid_from=valid_from,
+            last_confirmed_at=last_confirmed_at,
+            previous_valid_until=previous_valid_until,
             confidence=confidence,
             salience=salience,
             tags=tags,
@@ -480,6 +488,8 @@ class MemoryStore:
         workspace_key: str = "",
         source_session_id: str = "",
         source_message_id: str = "",
+        valid_from: str | None = None,
+        last_confirmed_at: str | None = None,
         valid_until: str | None = None,
     ) -> tuple[MemoryRecord, bool]:
         """Save one memory, or return the active one that already says the same; True when new."""
@@ -502,7 +512,8 @@ class MemoryStore:
             metadata["workspace_key"] = workspace_key
         record = self.add_record(
             kind=kind, content=body, source_session_id=source_session_id,
-            source_message_id=source_message_id, valid_until=valid_until,
+            source_message_id=source_message_id, valid_from=valid_from,
+            last_confirmed_at=last_confirmed_at, valid_until=valid_until,
             confidence=1.0, salience=0.7, metadata=metadata,
         )
         self._changed("saved", record)
@@ -516,6 +527,9 @@ class MemoryStore:
         summary: str = "",
         source_session_id: str = "",
         source_message_id: str = "",
+        valid_from: str | None = None,
+        last_confirmed_at: str | None = None,
+        previous_valid_until: str | None = None,
     ) -> MemoryRecord:
         """Supersede an active memory: the old one is kept, marked superseded, with an end date."""
         old = self.resolve_record(record_id, active_only=True)
@@ -529,6 +543,7 @@ class MemoryStore:
         replacement = self.supersede_record(
             old.record_id, content=content, source_session_id=source_session_id,
             source_message_id=source_message_id, metadata=metadata, expected_content=old.content,
+            valid_from=valid_from, last_confirmed_at=last_confirmed_at, previous_valid_until=previous_valid_until,
         )
         self._changed("revised", replacement, previous=old)
         return replacement

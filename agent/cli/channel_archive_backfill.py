@@ -5,19 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
-import shutil
 import sqlite3
 import sys
-import tempfile
 from bisect import bisect_left, insort
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 
 from agent.runtime.paths import sessions_dir
 from agent.runtime.session_recall import SessionRecall, configured_session_recall_path
+from agent.runtime.sqlite_snapshot import backup_sqlite, preview_sqlite
 
 _DUPLICATE_SECONDS = 300
 
@@ -156,55 +153,6 @@ def _archive_journal(path: Path, db: sqlite3.Connection | None, recall: SessionR
     return stats
 
 
-def _signature(path: Path) -> tuple[int, int, int, int, int] | None:
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return None
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-
-@contextmanager
-def _preview_db(path: Path):
-    if not path.exists():
-        yield None
-        return
-    files = [path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-journal")]
-    versions = [_signature(file) for file in files]
-    if all(version is None or version[2] == 0 for version in versions[1:]):
-        # Opening a closed WAL database with mode=ro alone can create sidecars.
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-            yield db
-        return
-
-    # SQLite can write to the source's shared-memory file in read-only mode.
-    # Let it recover the copied WAL or journal in a private temporary directory.
-    with tempfile.TemporaryDirectory(prefix="astra-channel-archive-") as directory:
-        for file, version in zip(files, versions, strict=True):
-            if version is not None:
-                shutil.copyfile(file, Path(directory) / file.name)
-        if [_signature(file) for file in files] != versions:
-            raise sqlite3.OperationalError("archive changed during preview snapshot")
-        with closing(sqlite3.connect(Path(directory) / path.name)) as db:
-            yield db
-
-
-def _backup_db(path: Path) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    backup = path.with_name(f"{path.name}.bak-channel-archive-{stamp}")
-    fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    os.close(fd)
-    try:
-        source = path.as_uri() + "?mode=ro" if path.exists() else ":memory:"
-        with closing(sqlite3.connect(source, uri=True)) as original, closing(sqlite3.connect(backup)) as destination:
-            original.backup(destination)
-    except (OSError, sqlite3.Error):
-        backup.unlink(missing_ok=True)
-        raise
-    return backup
-
-
 def _process_journals(db: sqlite3.Connection | None, recall: SessionRecall | None = None) -> None:
     for path in sorted(sessions_dir().glob("channel_weixin_private_*.jsonl")):
         if (not path.is_file() or path.is_symlink()
@@ -221,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     path = configured_session_recall_path().resolve()
     try:
         if apply:
-            backup = _backup_db(path)
+            backup = backup_sqlite(path, label="channel-archive", allow_missing=True)
             print(json.dumps({"backup": str(backup)}, ensure_ascii=False), flush=True)
             recall = SessionRecall(path)
             try:
@@ -231,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 recall.close()
         else:
-            with _preview_db(path) as db:
+            with preview_sqlite(path) as db:
                 _process_journals(db)
     except (OSError, sqlite3.Error) as exc:
         print(f"Channel archive stopped ({type(exc).__name__}).", file=sys.stderr)

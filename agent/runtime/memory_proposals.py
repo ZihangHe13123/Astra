@@ -4,9 +4,9 @@ When Astra has been idle for a while, a side model reads the conversations
 recorded since the last pass together with the saved memories, and proposes
 changes: remember a lasting fact the user stated, revise a memory a later
 statement changed, or forget one the user withdrew. Proposals are stored as
-pending in memory.db. In review mode nothing changes memory until the user
-accepts one; in auto mode remember and revise apply at once (a revised memory
-keeps its old version), and forget still waits for the user.
+pending in memory.db. In review mode the user accepts each change. In auto
+mode recent evidence can apply a remember or revise proposal, and forget
+still waits for the user.
 
 Only the user's own messages count as evidence; assistant replies are context.
 The archive holds user and assistant text only, so tool output and web pages
@@ -22,14 +22,18 @@ import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
 from .instance_lock import InstanceAlreadyRunning, InstanceLock
 from .memory import MEMORY_KINDS, MEMORY_SCOPES, MEMORY_SUMMARY_CHARS, MemoryStore, _safe_memory_text
 from .memory_records import MemoryRecord
+from .session_recall import configured_session_recall_path
+from .usage import usage_context
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +46,7 @@ MIN_USER_MESSAGES = 4
 BATCH_CHARS = 16000
 # A first pass reads recent days, not the whole archive.
 BACKFILL_DAYS = 3
+AUTO_APPLY_DAYS = 3
 MAX_PROPOSALS = 5
 _USER_CHARS = 1200
 _ASSISTANT_CHARS = 400
@@ -53,7 +58,7 @@ AUTO_ACTIONS = frozenset({"remember", "revise"})
 _MODE_TEXT = {
     "off": "off",
     "review": "review (proposes changes; you accept each one)",
-    "auto": "auto (saves and revises memories itself; forgetting waits for you)",
+    "auto": "auto (saves and revises with recent evidence; forgetting waits for you)",
 }
 
 _INSTRUCTIONS = """You maintain the saved memories a person's assistant keeps about them. You get the saved memories (id, date, kind, scope, summary) and the conversation messages recorded since the last review (id, date, role, text).
@@ -99,8 +104,12 @@ class ArchiveMessage:
     workspace_key: str
 
     @property
+    def at(self) -> datetime:
+        return datetime.fromtimestamp(self.timestamp, tz=timezone.utc)
+
+    @property
     def date(self) -> str:
-        return datetime.fromtimestamp(self.timestamp, tz=timezone.utc).astimezone().date().isoformat()
+        return self.at.astimezone().date().isoformat()
 
 
 @dataclass
@@ -111,8 +120,12 @@ class ConsolidationResult:
     more: bool = False
 
 
+def _open_archive(archive: Path) -> sqlite3.Connection:
+    return sqlite3.connect(archive.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+
+
 def _archive_rows(archive: Path, sql: str, params: tuple[Any, ...]) -> list[sqlite3.Row]:
-    with sqlite3.connect(f"file:{archive}?mode=ro", uri=True, timeout=5) as db:
+    with closing(_open_archive(archive)) as db:
         db.row_factory = sqlite3.Row
         return db.execute(sql, params).fetchall()
 
@@ -240,6 +253,7 @@ def parse_proposals(
         except (TypeError, ValueError):
             continue
         accepted.append((payload, [{"message_id": ref.id, "session": ref.session, "date": ref.date,
+                                    "at": ref.at.isoformat(),
                                     "text": ref.text[:200]} for ref in evidence]))
     return accepted
 
@@ -268,8 +282,9 @@ async def consolidate(
         if llm is None:
             return ConsolidationResult(skipped=model)
         memories = reviewed_memories(store)
-        reply = await llm.chat_limited(build_request(memories, messages, store), max_tokens=1500, temperature=0.1,
-                                       disable_thinking=True, request_timeout=90, max_retries=1)
+        with usage_context(source="memory", session="memory-consolidation"):
+            reply = await llm.chat_limited(build_request(memories, messages, store), max_tokens=1500, temperature=0.1,
+                                           disable_thinking=True, request_timeout=90, max_retries=1)
         content = str(reply.get("content", "") if isinstance(reply, dict) else reply)
         proposals = parse_proposals(content, memories, messages, store)
         if proposals is None:
@@ -282,22 +297,72 @@ async def consolidate(
         owner.release()
 
 
-def accept_proposal(store: MemoryStore, proposal: dict[str, Any]) -> str:
+def archived_message_time(db: sqlite3.Connection, message_id: int) -> datetime | None:
+    row = db.execute("SELECT timestamp FROM messages WHERE id = ?", (message_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        return datetime.fromtimestamp(row[0], tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _legacy_evidence_time(archive: Path, message_id: int) -> datetime | None:
+    try:
+        with closing(_open_archive(archive)) as db:
+            return archived_message_time(db, message_id)
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def evidence_time(ref: dict[str, Any], lookup: Callable[[int], datetime | None] | None = None) -> datetime | None:
+    """Resolve recorded evidence, looking up legacy references by their archive message ID."""
+    at = ref.get("at")
+    if isinstance(at, str):
+        try:
+            parsed = datetime.fromisoformat(at)
+            if parsed.tzinfo is not None:
+                return parsed.astimezone(timezone.utc)
+        except ValueError:
+            pass
+    message_id = ref.get("message_id")
+    return lookup(message_id) if lookup is not None and type(message_id) is int else None
+
+
+def evidence_dates(action: str, times: list[datetime], *, now: datetime) -> tuple[str, str]:
+    """Return the validity start and confirmation time for a remember or revise."""
+    latest = min(max(times), now)
+    start = min(min(times), now) if action == "remember" else latest
+    return start.isoformat(), latest.isoformat()
+
+
+def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Path | None = None) -> str:
     """Apply one pending proposal through the ordinary memory operations."""
-    evidence = (proposal.get("evidence") or [{}])[0]
-    source = {"source_session_id": str(evidence.get("session", "")),
-              "source_message_id": f"archive:{evidence.get('message_id', '')}"}
+    evidence = proposal.get("evidence") or []
+    first = evidence[0] if evidence else {}
+    source = {"source_session_id": str(first.get("session", "")),
+              "source_message_id": f"archive:{first.get('message_id', '')}"}
     action = proposal["action"]
-    if action == "remember":
-        record, _ = store.remember(kind=proposal["kind"], summary=proposal["summary"], content=proposal["content"],
-                                   scope=proposal["scope"], workspace_key=proposal.get("workspace_key", ""), **source)
-        result = f"Saved #{record.record_id[:8]}: {proposal['summary']}"
-    elif store.resolve_record(proposal["memory_id"], active_only=True) is None:
+    if action != "remember" and store.resolve_record(proposal["memory_id"], active_only=True) is None:
         store.record_store.decide_proposal(proposal["id"], "dismissed")
         return f"P{proposal['id']} was dismissed: #{proposal['memory_id'][:8]} changed after it was proposed."
+    dates: dict[str, str] = {}
+    if action in AUTO_ACTIONS:
+        now = datetime.now(timezone.utc)
+        lookup = partial(_legacy_evidence_time, archive or configured_session_recall_path())
+        times = [evidence_time(ref, lookup) or now for ref in evidence] or [now]
+        start, confirmed = evidence_dates(action, times, now=now)
+        dates = {"valid_from": start, "last_confirmed_at": confirmed}
+        if action == "revise":
+            dates["previous_valid_until"] = confirmed
+    if action == "remember":
+        record, _ = store.remember(kind=proposal["kind"], summary=proposal["summary"], content=proposal["content"],
+                                   scope=proposal["scope"], workspace_key=proposal.get("workspace_key", ""),
+                                   **source, **dates)
+        result = f"Saved #{record.record_id[:8]}: {proposal['summary']}"
     elif action == "revise":
         record = store.revise(proposal["memory_id"], content=proposal["content"],
-                              summary=proposal.get("summary", ""), **source)
+                              summary=proposal.get("summary", ""), **source, **dates)
         result = f"Revised #{proposal['memory_id'][:8]} as #{record.record_id[:8]}: {store.memory_summary(record)}"
     else:
         store.forget_record(proposal["memory_id"])
@@ -317,8 +382,11 @@ def format_proposals(proposals: list[dict[str, Any]]) -> str:
             head = f"revise #{item['memory_id'][:8]} \"{item.get('previous', '')}\" → {item['content']}"
         else:
             head = f"forget #{item['memory_id'][:8]} \"{item.get('previous', '')}\""
-        lines.append(f"P{item['id']} {head}")
-        for ref in item.get("evidence", []):
+        evidence = item.get("evidence", [])
+        latest_date = max((str(ref.get("date") or "") for ref in evidence), default="")
+        date_note = f"（据 {latest_date[5:]} 的消息）" if latest_date else ""
+        lines.append(f"P{item['id']} {head}{date_note}")
+        for ref in evidence:
             lines.append(f"   {ref.get('date', '')} you said: {ref.get('text', '')}")
         if item.get("reason"):
             lines.append(f"   why: {item['reason']}")
@@ -375,6 +443,7 @@ class ConsolidationScheduler:
         self.requested = True
 
     async def _pass(self, forced: bool) -> None:
+        started_at = datetime.now(timezone.utc)
         try:
             result = await self.run(self.store, self.archive, self.client, force=forced)
         except Exception as exc:  # A failed review must never affect conversations.
@@ -382,7 +451,7 @@ class ConsolidationScheduler:
             result = ConsolidationResult(skipped=f"failed: {type(exc).__name__}")
         self.last_result = result
         self.next_after = self.clock() + (FOLLOW_UP_SECONDS if result.more and not result.skipped else INTERVAL_SECONDS)
-        waiting = self._apply(result.proposed) if self.mode == "auto" else result.proposed
+        waiting = self._apply(result.proposed, started_at) if self.mode == "auto" else result.proposed
         try:
             if waiting:
                 self.notify({"type": "memory_notice", "event": "proposed", "count": len(waiting),
@@ -392,16 +461,30 @@ class ConsolidationScheduler:
         except Exception:
             logger.debug("memory proposal notice failed", exc_info=True)
 
-    def _apply(self, proposed: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Auto mode: apply remember and revise now. Returns the proposals still waiting for the user."""
+    def _apply(self, proposed: list[dict[str, Any]], started_at: datetime) -> list[dict[str, Any]]:
+        """Apply recent remember and revise proposals. Return the proposals still waiting."""
         pending = {item["id"]: item for item in self.store.record_store.proposals()}
+        oldest = started_at - timedelta(days=AUTO_APPLY_DAYS)
         for item in proposed:
             proposal = pending.get(item.get("id"))
             if proposal is None or proposal["action"] not in AUTO_ACTIONS:
                 continue
             try:
+                evidence = proposal["evidence"]
+                times = [at for ref in evidence if (at := evidence_time(ref)) is not None]
+                if not times or len(times) != len(evidence):
+                    continue
+                latest = min(max(times), started_at)
+                if latest < oldest:
+                    continue
+                if proposal["action"] == "revise":
+                    target = self.store.resolve_record(proposal["memory_id"], active_only=True)
+                    if target is not None and latest < datetime.fromisoformat(target.last_confirmed_at).astimezone(
+                        timezone.utc
+                    ):
+                        continue
                 # Each change reaches the conversation as an ordinary memory notice.
-                accept_proposal(self.store, proposal)
+                accept_proposal(self.store, proposal, archive=self.archive)
             except Exception as exc:  # A proposal that cannot apply stays for the user to decide.
                 logger.warning("memory proposal P%s was not applied: %s", proposal["id"], exc)
         still = {item["id"] for item in self.store.record_store.proposals()}

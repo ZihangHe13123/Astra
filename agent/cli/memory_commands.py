@@ -86,7 +86,7 @@ def _consolidation_command(
     results = []
     for item in chosen:
         try:
-            results.append(accept_proposal(store, item))
+            results.append(accept_proposal(store, item, archive=scheduler.archive if scheduler is not None else None))
         except ValueError as exc:
             results.append(f"P{item['id']} was not applied: {exc}")
     return "\n".join(results), ""
