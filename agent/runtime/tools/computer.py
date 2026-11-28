@@ -686,7 +686,7 @@ def _save_panel_commit(action: ComputerAction, panel: Mapping[str, Any], context
         return any(hit is button for hit in trusted_action_elements(context, action.to_mapping()))
     if action.type != "keypress" or action.key != "return" or action.modifiers:
         return False
-    if action.save_new_copy_to is None and (context.get("save_panel_overwrite") or {}).get("default_is_replace") is True:
+    if context.get("save_panel_overwrite"):
         return False
     target = action.element_ref or context.get("focused_element_ref")
     return bool(action.save_new_copy_to or (target and target in (commit, panel.get("filename_element_ref"))))
@@ -5319,10 +5319,10 @@ def register_computer_tools(
                     prepared.failure = _failure("save_destination_mismatch", "The requested save path differs from the approved new copy.")
                     return None
             panel = raw_tree.get("standard_save_panel") if isinstance(raw_tree, Mapping) else None
-            overwrite_default = (context.get("save_panel_overwrite") or {}).get("default_is_replace") is True
             if requested is None and (
                 isinstance(panel, Mapping) and any(_save_panel_commit(a, panel, context) for a in prepared.actions)
-                or not overwrite_default and any(a.type == "keypress" and a.key == "return" and not a.modifiers for a in prepared.actions)
+                or not context.get("save_panel_overwrite")
+                and any(a.type == "keypress" and a.key == "return" and not a.modifiers for a in prepared.actions)
             ):
                 # Return can commit this dialog. It may not inherit approval without an exact save path.
                 revoke_save_as_intent()

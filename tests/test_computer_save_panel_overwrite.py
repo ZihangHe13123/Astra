@@ -18,10 +18,14 @@ workflow = save_as.workflow
         ("替换", {"type": "click", "x": 15, "y": 15}, False, True, True),
         ("替换", {"type": "keypress", "key": "return"}, True, True, True),
         ("替换", {"type": "keypress", "key": "enter"}, True, True, True),
-        ("替换", {"type": "keypress", "key": "return"}, False, True, False),
+        ("替换", {"type": "keypress", "key": "return"}, False, True, True),
         ("替换", {"type": "click", "element_ref": "replace"}, False, False, False),
         ("替换", {"type": "click", "element_ref": "cancel"}, True, True, False),
         ("替换", {"type": "keypress", "key": "keypad_enter"}, True, True, False),
+        ("替换", {"type": "keypress", "key": "enter"}, False, True, True),
+        ("替换", {"type": "keypress", "key": "space"}, False, True, True),
+        ("替换", {"type": "double_click", "element_ref": "replace"}, False, True, True),
+        ("替换", {"type": "type", "text": "x"}, False, True, True),
     ],
 )
 def test_native_overwrite_reason(
@@ -171,3 +175,44 @@ def test_nested_file_overwrite_owns_only_its_cancel_button(key, expected):
     assert ("save_panel_overwrite" in decision.reasons) is (key == "replace")
     context["nested_overwrite_panel"] = False
     assert classify_computer_batch(context, [action]).risk.value == "high_impact"
+
+
+def test_nested_overwrite_coordinate_cancel_keeps_its_pointer_risk():
+    from agent.runtime.computer_policy import classify_computer_batch
+
+    context = {
+        "channel": "native", "metadata_trusted": True, "bundle_id": "com.apple.TextEdit",
+        "window_ref": "nested", "window_role": "AXSheet", "window_title": "",
+        "nested_overwrite_panel": True, "save_panel_overwrite": {"replace_ref": "replace", "default_is_replace": False},
+        "elements": {
+            "replace": {"role": "AXButton", "title": "替换", "actions": ["AXPress"]},
+            "cancel": {"role": "AXButton", "title": "取消", "actions": ["AXPress"],
+                       "bounds": {"x": 10, "y": 10, "width": 12, "height": 12}},
+        },
+    }
+    decision = classify_computer_batch(context, [{"type": "click", "x": 15, "y": 15}])
+    assert "unreferenced_pointer" in decision.reasons
+    assert decision.risk.value == "high_impact"
+
+
+def test_return_when_default_is_unknown_is_not_a_save_as_intent_commit(workflow, registry, backend):
+    _, _, _, cards, act, open_panel, bind_panel = workflow
+    assert not open_panel()["error"]
+    bind_panel()
+    tree = backend.snapshot_ax_tree_override
+    tree["observation_capabilities"].append("save_panel_overwrite_v1")
+    tree["save_panel_overwrite"] = {"replace_ref": "overwrite", "default_is_replace": False}
+    tree["children"].append({"role": "AXButton", "title": "替换", "element_ref": "overwrite"})
+    state = save_as.snapshot(cu.run(registry.execute("computer_snapshot", {})))
+    previous = len(cards)
+
+    async def deny(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    start = len(backend.calls)
+    result = act(state, {"type": "keypress", "key": "return"})
+    assert result["code"] == "approval_denied", result
+    assert len(cards) == previous + 1 and cards[-1]["choices"] == ["once", "deny"]
+    assert not any(op == "act" for op, _ in backend.calls[start:])

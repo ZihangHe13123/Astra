@@ -622,15 +622,18 @@ def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any], *, s
     modifiers = _action_modifiers(action)
     key = _action_key(action)
     overwrite = context.get("save_panel_overwrite") if trusted else None
+    known_elements = context.get("elements")
     replaces_existing_file = False
     if (isinstance(overwrite, Mapping) and isinstance(overwrite.get("replace_ref"), str)
-            and isinstance(known_elements := context.get("elements"), Mapping)):
+            and isinstance(known_elements, Mapping)):
         target = known_elements.get(overwrite["replace_ref"])
         replaces_existing_file = (
             isinstance(target, Mapping) and target.get("role") == "AXButton"
-            and (action_type == "click" and any(hit is target for hit in elements)
-                 or action_type == "keypress" and key in {"return", "enter"} and not modifiers
-                 and overwrite.get("default_is_replace") is True)
+            and (
+                action_type in {"click", "double_click"} and any(hit is target for hit in elements)
+                or action_type == "keypress" and key in {"return", "enter", "space"} and not modifiers
+                or action_type == "type"
+            )
         )
     command_side_effect = (
         action_type == "keypress"
@@ -668,11 +671,13 @@ def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any], *, s
         if applies
     }
     if (trusted and single_action and context.get("nested_overwrite_panel") is True and isinstance(overwrite, Mapping)
-            and action_type == "click" and not modifiers and not replaces_existing_file):
+            and action_type == "click" and not modifiers and not replaces_existing_file
+            and isinstance(action.get("element_ref"), str) and isinstance(known_elements, Mapping)):
         hits = trusted_action_elements(context, action, smallest_hit_only=True)
-        if (len(hits) == 1 and hits[0].get("role") == "AXButton" and "AXPress" in hits[0].get("actions", ())
+        if (len(hits) == 1 and hits[0] is known_elements.get(action["element_ref"])
+                and hits[0].get("role") == "AXButton" and "AXPress" in hits[0].get("actions", ())
                 and str(hits[0].get("title") or hits[0].get("label") or "").strip().casefold() in {"取消", "cancel"}):
-            reasons.difference_update({"unprofiled_bundle", "target_metadata_incomplete", "unreferenced_pointer"})
+            reasons.difference_update({"unprofiled_bundle", "target_metadata_incomplete"})
     if _matches(_HIGH_IMPACT_PATTERNS, semantics):
         title = context.get("window_title")
         title_hit = isinstance(title, str) and _matches(_HIGH_IMPACT_PATTERNS, _bounded(title, 512))
