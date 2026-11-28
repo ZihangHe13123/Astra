@@ -267,6 +267,22 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
             return "publish"
 
         paths = [word for word in params if not word.startswith("-")]
+        if program == "dropdb":
+            return "delete_outside_project"
+        if program == "gh":
+            subcommands = [word.lower() for word in paths[1:3]]
+            if any(word == "delete" or word.startswith("delete-") for word in subcommands):
+                return "delete_outside_project"
+            if paths[:1] == ["api"]:
+                separate_delete = any(flag in {"-X", "--method"} and method.lower() == "delete"
+                                      for flag, method in zip(params, params[1:]))
+                attached_delete = any(
+                    (word.startswith("-X") and word[2:].lower() == "delete")
+                    or (word.startswith("--method=") and word.partition("=")[2].lower() == "delete")
+                    for word in params
+                )
+                if separate_delete or attached_delete:
+                    return "delete_outside_project"
         deletions: list[str] = []
         if program in _DELETE_PROGRAMS:
             deletions = paths

@@ -523,6 +523,31 @@ def test_host_floor_uses_consequential_categories(tmp_path):
     assert observed == {name: expected for name, (*_, expected) in cases.items()}
 
 
+@pytest.mark.parametrize("command,expected", [
+    ("gh repo delete o/r --yes", "delete_outside_project"),
+    ("gh release delete v1.0 --yes", "delete_outside_project"),
+    ("gh release delete-asset v1.0 app.zip", "delete_outside_project"),
+    ("gh repo deploy-key delete 123", "delete_outside_project"),
+    ("gh api -X DELETE repos/o/r/git/refs/heads/x", "delete_outside_project"),
+    ("gh api -XDELETE repos/o/r/git/refs/heads/x", "delete_outside_project"),
+    ("gh api --method=delete repos/o/r/git/refs/heads/x", "delete_outside_project"),
+    ("gh api repos/o/r/git/refs/heads/x -f fixture=value --method DeLeTe", "delete_outside_project"),
+    ("env GH_TOKEN=x gh repo delete o/r --yes", "delete_outside_project"),
+    ("dropdb production", "delete_outside_project"),
+    ("gh pr view 12", None),
+    ("gh repo view o/r", None),
+    ("gh api repos/o/r/pulls", None),
+    ("gh api -X GET repos/o/r", None),
+    ("git branch -D old", None),
+    ("git reset --hard HEAD~1", None),
+])
+def test_shell_floor_classifies_remote_deletions(tmp_path, command, expected):
+    from agent.runtime.auto_review import _hard_floor
+
+    assert _hard_floor("execute_shell", {"command": command}, {"kind": "host_execution"},
+                       tmp_path, frozenset()) == expected
+
+
 def test_host_floor_takes_precedence_over_a_tracked_read(tmp_path):
     from agent.runtime.auto_review import build_input
 
