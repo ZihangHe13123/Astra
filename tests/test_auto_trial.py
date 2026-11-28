@@ -12,7 +12,7 @@ import pytest
 
 from agent.channels.weixin import WeixinAccount, WeixinStore
 from agent.cli.auto_review_report import make_report
-from test_auto_review import MODEL_KEY, VALID_OUTPUT, FakeAnthropic, _call, _completed, _poll, _send
+from test_auto_review import MODEL_KEY, VALID_OUTPUT, FakeAnthropic, _call, _completed, _poll, _rows, _send, _user_payload
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
 from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP, BOT_ID, BOT_TOKEN, OWNER, FakeIlink
 
@@ -75,6 +75,12 @@ async def fixture_loop(agent, msg, **kwargs):
             manual_approval_check=lambda args: {"draft": args["draft"]} if "draft" in args else None,
             permission_check=lambda _: None, permission_grant=lambda *_: None,
         ))
+        if "exact_request" in fixture:
+            registry.register(ToolDef(
+                name="exact_fixture", description="An exact approval fixture", parameters={"type": "object"},
+                risk="write", approval=fixture.get("exact_approval", "always"), fn=effect, cache_results=False,
+                permission_check=lambda _: fixture["exact_request"], permission_grant=lambda *_: None,
+            ))
         for name, risk, approval in [("fetch_url", "network", "never"), ("computer_act", "write", "always")]:
             registry._tools.pop(name, None)
             registry.register(ToolDef(name=name, description="A local fixture", parameters={"type":"object"},
@@ -128,7 +134,7 @@ raise SystemExit(backend.run())
 
 @contextmanager
 def _trial(root, *, tier="auto", rate=0, shadow=False, output=VALID_OUTPUT, hold=False, channel=False,
-           settings_path=None, model=MODEL_KEY, configured=True, **fixture):
+           settings_path=None, model=MODEL_KEY, configured=True, policy="locked", **fixture):
     root.mkdir(exist_ok=True)
     project = root / "project"
     project.mkdir()
@@ -149,7 +155,7 @@ def _trial(root, *, tier="auto", rate=0, shadow=False, output=VALID_OUTPUT, hold
             "base_url": f"http://127.0.0.1:{server.server_port}/v1",
         }}))
     env = {"ASTRA_HOME": str(state), "AGENT_CONNECTIONS_DIR": str(connections),
-           "AGENT_TOOL_POLICY": "locked", "AUTO_TRIAL_FIXTURE": str(root),
+           "AGENT_TOOL_POLICY": policy, "AUTO_TRIAL_FIXTURE": str(root),
            "ASTRA_UI_SURFACE": "gui"}
     if settings_path is not None:
         env["AGENT_SETTINGS_PATH"] = str(settings_path)
@@ -209,6 +215,10 @@ class _Run:
     def result(self, call_id="candidate"):
         return self.wait(lambda e: e.get("type") == "trial_result" and e.get("call_id") == call_id, timeout=2)
 
+    def card_or_result(self, call_id="candidate"):
+        return self.wait(lambda e: e.get("call_id") == call_id
+                         and e.get("type") in {"tool_approval_request", "trial_result"})
+
     def completed(self, count=1):
         return _completed(self.db, count)
 
@@ -218,6 +228,9 @@ class _Run:
 
     def card_ids(self):
         return [e["call_id"] for e in self.seen if e.get("type") == "tool_approval_request"]
+
+    def posted_call_ids(self):
+        return {_user_payload(body)["call_id"] for _, body, _ in self.server.posts}
 
     def decisions(self):
         with closing(sqlite3.connect(self.db)) as db:
@@ -271,12 +284,108 @@ def test_auto_model_once_and_shadow_records_are_disjoint(tmp_path):
         run.start("manual")
         run.vote(run.card("manual"))
         assert not run.result("manual")["code"]
-        assert {row["mode"] for row in run.completed(2)} == {"auto", "shadow"}
+        assert {row["mode"]: row["prompt_version"] for row in run.completed(2)} == {
+            "auto": "approval-shadow-v2", "shadow": "approval-shadow-v2",
+        }
         assert len(run.server.posts) == 2
         with closing(sqlite3.connect(run.db)) as db:
             report = make_report(db)
         assert report["valid_samples"] == 1
         assert report["auto"]["auto_allowed_by_tool"] == {"shadow_fixture": 1}
+
+
+EXACT_PUBLISH_REQUEST = {"kind": "git_write", "consequential": "publish"}
+
+
+def test_publish_exact_request_requires_a_card(tmp_path):
+    with _trial(tmp_path, policy="safe", calls=[_call("exact_fixture")],
+                exact_approval="on_risk", exact_request=EXACT_PUBLISH_REQUEST) as run:
+        run.start()
+        card = run.card_or_result()
+        assert card["type"] == "tool_approval_request", "publish ran without the exact approval card"
+        assert card["choices"] == ["once", "deny"]
+        row, = run.completed()
+        assert (row["request_id"], row["card_reason"], row["hard_floor_kind"]) == (
+            card["request_id"], "hard_floor", "publish",
+        )
+        assert run.server.posts == []
+        assert run.executions() == []
+        run.vote(card)
+        assert not run.result()["code"]
+        assert run.executions() == ["candidate"]
+
+
+def test_model_policy_allow_does_not_cover_exact_publish(tmp_path):
+    with _trial(tmp_path, calls=[_call("exact_fixture")], exact_request=EXACT_PUBLISH_REQUEST) as run:
+        run.start()
+        card = run.card_or_result()
+        assert card["type"] == "tool_approval_request", "policy auto approval covered an exact publish request"
+        assert (card["kind"], card["consequential"], card["choices"]) == ("git_write", "publish", ["once", "deny"])
+        assert run.executions() == []
+        run.vote(card, "deny")
+        assert run.result()["code"] == "approval_denied"
+        assert run.executions() == []
+        assert run.decisions() == [("approved", "once", "auto_model"), ("denied", "deny", "gui")]
+        rows = {row["request_id"]: row for row in run.completed(2)}
+        exact = rows.pop(card["request_id"])
+        assert (exact["applied"], exact["card_reason"], exact["hard_floor_kind"]) == ("card", "hard_floor", "publish")
+        first, = rows.values()
+        assert first["applied"] == "auto_allowed"
+        assert len(run.server.posts) == 1
+
+
+def test_model_policy_allow_does_not_cover_ordinary_exact_permission(tmp_path):
+    with _trial(tmp_path, calls=[_call("exact_fixture")], exact_request={"kind": "git_write"}) as run:
+        run.start()
+        assert not run.result()["code"]
+        assert len(run.server.posts) == 2
+        assert run.decisions() == [("approved", "once", "auto_model")] * 2
+        assert run.card_ids() == []
+        assert run.executions() == ["candidate"]
+
+
+@pytest.mark.parametrize("tier", ["manual", "yolo"])
+def test_exact_publish_preserves_manual_and_yolo_behavior(tmp_path, tier):
+    with _trial(tmp_path, tier="manual", calls=[_call("exact_fixture")], exact_request=EXACT_PUBLISH_REQUEST) as run:
+        if tier == "yolo":
+            assert run.command("/approval yolo")["tier"] == "yolo"
+        run.start()
+        if tier == "manual":
+            card = run.card_or_result()
+            assert (card["type"], card["kind"]) == ("tool_approval_request", "tool_policy")
+            assert run.executions() == []
+            run.vote(card)
+        assert not run.result()["code"]
+        assert run.card_ids() == (["candidate"] if tier == "manual" else [])
+        assert len(run.decisions()) == (1 if tier == "manual" else 0)
+        assert run.server.posts == []
+        assert run.executions() == ["candidate"]
+
+
+def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
+    code = 'print("' + "界" * 631 + '")'
+    assert len(code) == 640
+    calls = [
+        _call("execute_python", id="full-code", code=code),
+        _call(id="long-write", text="w" * 700),
+        _call("execute_python", id="clipped-code", code=code + "\n"),
+    ]
+    with _trial(tmp_path, calls=calls) as run:
+        run.start()
+        assert not run.result("full-code")["code"]
+        assert not run.result("long-write")["code"]
+        card = run.card_or_result("clipped-code")
+        assert card["type"] == "tool_approval_request", "execution ran after its review argument was clipped"
+        clipped = _poll(lambda: next((row for row in _rows(run.db)
+                                     if row["request_id"] == card["request_id"] and row["completed_at"]), None))
+        assert (clipped["applied"], clipped["card_reason"]) == ("card", "argument_clipped")
+        outbound = [_user_payload(body) for _, body, _ in run.server.posts]
+        assert {payload["call_id"] for payload in outbound} == {"full-code", "long-write"}
+        assert all(payload["arguments"]["code"] == code for payload in outbound if payload["call_id"] == "full-code")
+        assert run.executions() == ["full-code", "long-write"]
+        run.vote(card, "deny")
+        assert run.result("clipped-code")["code"] == "approval_denied"
+        assert run.executions() == ["full-code", "long-write"]
 
 
 @pytest.mark.parametrize("output, fixture_kwargs, reason, post_count", [
@@ -428,10 +537,11 @@ def test_direct_allow_requires_the_files_actually_being_read_to_be_tracked(tmp_p
         (run.project / "untracked" / "other.txt").write_text("Untracked directory contents")
         run.start()
         assert not run.result()["code"]
-        row, = run.completed()
-        assert row["rule_verdict"] != "direct_allow" and row["applied"] == "auto_allowed"
-        assert run.decisions() == [("approved", "once", "auto_model")]
-        assert len(run.server.posts) == 1
+        decisions = run.decisions()
+        assert set(decisions) == {("approved", "once", "auto_model")}
+        assert all(row["rule_verdict"] != "direct_allow" and row["applied"] == "auto_allowed"
+                   for row in run.completed(len(decisions)))
+        assert len(run.server.posts) == len(decisions)
 
 
 @pytest.mark.parametrize("case", ["private_match", "private_other", "direct", "next_turn", "manual"])
@@ -461,20 +571,25 @@ def test_rule_b_read_to_network_transition(tmp_path, case):
             run.wait(lambda e: e.get("type") == "done")
             run.start("second")
         assert not run.result("fetch")["code"]
-        expected_posts = {"private_match": 1, "private_other": 2, "direct": 0, "next_turn": 1, "manual": 0}
-        assert len(run.server.posts) == expected_posts[case]
+        expected_posts = {"private_match": {"read"}, "private_other": {"read", "fetch"}, "direct": set(),
+                          "next_turn": {"read"}, "manual": set()}
+        assert run.posted_call_ids() == expected_posts[case]
         assert run.startup["tier"] == ("manual" if case == "manual" else "auto")
-        if case in {"private_match", "private_other", "direct", "next_turn"}:
-            rows = {row["tool"]: row for row in run.completed(2 if case.startswith("private") else 1)}
-            if case == "private_match":
-                assert rows["fetch_url"]["card_reason"] == "private_egress"
-            elif case == "private_other":
-                assert rows["fetch_url"]["applied"] == "auto_allowed"
-            elif case == "direct":
-                assert rows["read_file"]["rule_verdict"] == "direct_allow"
-                assert run.decisions() == [("approved", "once", "auto_rule")]
+        if case != "manual":
+            decisions = run.decisions()
+            rows = run.completed(len(decisions))
+            fetch = [row for row in rows if row["tool"] == "fetch_url"]
+            if case.startswith("private"):
+                row, = fetch
+                assert row["card_reason" if case == "private_match" else "applied"] == (
+                    "private_egress" if case == "private_match" else "auto_allowed"
+                )
             else:
-                assert "fetch_url" not in rows
+                assert fetch == []
+            if case == "direct":
+                row, = rows
+                assert (row["tool"], row["rule_verdict"]) == ("read_file", "direct_allow")
+                assert decisions == [("approved", "once", "auto_rule")]
         assert run.executions() == ["read", "fetch"]
 
 
@@ -486,8 +601,7 @@ def _rule_b_file(root):
 
 
 def _assert_private_card(run, call_id):
-    event = run.wait(lambda e: e.get("call_id") == call_id
-                     and e.get("type") in {"tool_approval_request", "trial_result"})
+    event = run.card_or_result(call_id)
     assert event["type"] == "tool_approval_request", f"{call_id} ran without the private-egress card"
     run.vote(event, "deny")
     assert run.result(call_id)["code"] == "approval_denied"
@@ -509,9 +623,9 @@ def test_rule_b_covers_auto_approved_shell_reads(tmp_path, matches):
             _assert_private_card(run, "fetch")
         else:
             assert not run.result("fetch")["code"]
-        assert len(run.server.posts) == (1 if matches else 2)
-        rows = {row["tool"]: row for row in run.completed(2)}
-        assert rows["fetch_url"]["card_reason" if matches else "applied"] == (
+        assert run.posted_call_ids() == ({"read"} if matches else {"read", "fetch"})
+        fetch, = [row for row in run.completed(len(run.decisions())) if row["tool"] == "fetch_url"]
+        assert fetch["card_reason" if matches else "applied"] == (
             "private_egress" if matches else "auto_allowed"
         )
 
@@ -539,8 +653,8 @@ def test_rule_b_survives_background_completion_until_human_message(tmp_path):
         run.start("my next message")
         assert not run.result("human-fetch")["code"]
         assert run.card_ids() == ["wake-fetch"]
-        assert len(run.server.posts) == 2
-        rows = run.completed(3)
+        assert run.posted_call_ids() == {"read", "work"}
+        rows = run.completed(len(run.decisions()))
         assert [row["card_reason"] for row in rows if row["tool"] == "fetch_url"] == ["private_egress"]
 
 
@@ -570,9 +684,10 @@ def test_rule_b_shares_delegated_reads_with_parent_and_report_wakeup(tmp_path):
         assert "Fixture delegate report" in wake["message"]
         _assert_private_card(run, "report-fetch")
         assert not run.result("report-other")["code"]
-        assert len(run.server.posts) == 3
-        rows = run.completed(6)
-        assert sum(row["card_reason"] == "private_egress" for row in rows) == 3
+        assert run.posted_call_ids() == {"delegate-read", "parent-other", "report-other"}
+        fetch = [row for row in run.completed(len(run.decisions())) if row["tool"] == "fetch_url"]
+        assert len(fetch) == 5
+        assert sum(row["card_reason"] == "private_egress" for row in fetch) == 3
 
 
 @pytest.mark.parametrize("other", ["desktop", "weixin"])
@@ -594,7 +709,7 @@ def test_rule_b_isolates_conversations(tmp_path, other):
             run.wait(lambda e: e.get("type") == "done")
         run.start("fetch in B", channel=other == "weixin")
         assert not run.result("b-fetch")["code"]
-        assert run.card_ids() == [] and len(run.server.posts) == 1
+        assert run.card_ids() == []
         if other == "desktop":
             run.wait(lambda e: e.get("type") == "done")
             _send(run.proc, type="command", cmd="/session trial_fixture")
@@ -602,8 +717,54 @@ def test_rule_b_isolates_conversations(tmp_path, other):
             run.wait(lambda e: e.get("type") == "done")
         _send(run.proc, type="command", cmd="/wakeup after 0 fetch in A")
         _assert_private_card(run, "a-fetch")
-        rows = run.completed(2)
+        assert run.posted_call_ids() == {"a-read"}
+        rows = run.completed(len(run.decisions()))
         assert [row["card_reason"] for row in rows if row["tool"] == "fetch_url"] == ["private_egress"]
+
+
+def test_rule_b_sends_the_private_read_fact_only_for_the_marked_conversation(tmp_path):
+    outside, _ = _rule_b_file(tmp_path)
+    turns = {
+        "read in A": [
+            _call("read_file", id="a-read", path=str(outside)),
+            _call("execute_shell", id="a-execute", command="printf a"),
+        ],
+        "execute in B": [_call("execute_shell", id="b-execute", command="printf b")],
+        "session_wakeup": [_call("execute_shell", id="a-wakeup", command="printf wakeup")],
+        "next human message in A": [_call("execute_shell", id="a-cleared", command="printf cleared")],
+    }
+    with _trial(tmp_path, read_approval=True, turns=turns, instant_wakeup=True) as run:
+        run.start("read in A")
+        assert not run.result("a-read")["code"]
+        assert not run.result("a-execute")["code"]
+        assert run.decisions()[0] == ("approved", "once", "auto_model")
+        run.wait(lambda e: e.get("type") == "done")
+
+        _send(run.proc, type="command", cmd="/session other")
+        run.wait(lambda e: e.get("type") == "session_info" and e["name"] == "other")
+        run.wait(lambda e: e.get("type") == "done")
+        run.start("execute in B")
+        assert not run.result("b-execute")["code"]
+        run.wait(lambda e: e.get("type") == "done")
+
+        _send(run.proc, type="command", cmd="/session trial_fixture")
+        run.wait(lambda e: e.get("type") == "session_info" and e["name"] == "trial_fixture")
+        run.wait(lambda e: e.get("type") == "done")
+        _send(run.proc, type="command", cmd="/wakeup after 0 execute in A")
+        assert not run.result("a-wakeup")["code"]
+        run.wait(lambda e: e.get("type") == "done")
+        run.start("next human message in A")
+        assert not run.result("a-cleared")["code"]
+
+        outbound = [_user_payload(body) for _, body, _ in run.server.posts]
+        assert {payload["call_id"] for payload in outbound} == {"a-read", "a-execute", "b-execute", "a-wakeup", "a-cleared"}
+        fact = "private_read_in_conversation"
+        for payload in outbound:
+            call_id, facts = payload["call_id"], payload["host_facts"]
+            if call_id in {"a-execute", "a-wakeup"}:
+                assert facts.get(fact) is True, call_id
+            else:
+                assert fact not in facts, call_id
 
 
 def test_report_measures_the_human_controls_and_separates_tier_changes(tmp_path):
@@ -651,5 +812,57 @@ def test_report_measures_the_human_controls_and_separates_tier_changes(tmp_path)
         assert auto["latency_ms"] == {"p50": 50, "p95": 90}
         assert sum(auto["daily_cost_usd"].values()) == pytest.approx(0.09)
         assert "NEVER_PRINT_THIS" not in json.dumps(report)
+    finally:
+        inbox.close()
+
+
+def test_report_counts_automatic_approvals_without_review(tmp_path, monkeypatch):
+    from agent.runtime.approval_inbox import ApprovalInbox
+
+    monkeypatch.setenv("AGENT_TIMEZONE", "Asia/Singapore")
+    earlier = "2026-11-27T15:59:00+00:00"
+    today = "2026-11-27T16:00:00+00:00"
+    cases = [
+        ("older-rule", "auto_rule", earlier), ("model", "auto_model", today),
+        ("reviewed", "auto_model", today), ("human", "gui", today),
+    ]
+    inbox = ApprovalInbox(tmp_path / "approvals.db")
+    try:
+        with closing(sqlite3.connect(inbox.path)) as db:
+            db.executemany("INSERT INTO approval_requests (request_id,decision_source,created_at,state,decision,"
+                           "updated_at,request_json) VALUES(?,?,?,'approved','once',?,?)",
+                           [(rid, source, created, today, '{"private":"NEVER_PRINT_THIS"}')
+                            for rid, source, created in cases])
+            db.execute("INSERT INTO auto_review_shadow (request_id,created_at,tool,rule_verdict,mode) "
+                       "VALUES ('reviewed',?,'example','none','auto')", (earlier,))
+            report = make_report(db)
+            assert report["auto"]["auto_without_review"] == {"count": 2, "request_ids": ["older-rule", "model"]}
+            assert "NEVER_PRINT_THIS" not in json.dumps(report)
+            assert make_report(db, "2026-11-28")["auto"]["auto_without_review"] == {
+                "count": 1, "request_ids": ["model"],
+            }
+            db.execute("DROP TABLE auto_review_shadow")
+            assert make_report(db)["auto"]["auto_without_review"] == {
+                "count": 3, "request_ids": ["older-rule", "model", "reviewed"],
+            }
+    finally:
+        inbox.close()
+
+
+def test_report_handles_legacy_approvals_without_a_decision_source(tmp_path):
+    from agent.runtime.approval_inbox import ApprovalInbox
+
+    inbox = ApprovalInbox(tmp_path / "approvals.db")
+    try:
+        with closing(sqlite3.connect(inbox.path)) as db:
+            db.execute("ALTER TABLE approval_requests DROP COLUMN decision_source")
+            now = "2026-11-28T00:00:00+00:00"
+            db.execute("INSERT INTO approval_requests (request_id,state,decision,created_at,updated_at,request_json) "
+                       "VALUES ('legacy','approved','once',?,?,'{}')", (now, now))
+            db.execute("INSERT INTO auto_review_shadow (request_id,created_at,tool,rule_verdict,final_verdict) "
+                       "VALUES ('legacy',?,'example','none','allow')", (now,))
+            report = make_report(db)
+            assert report["auto"]["auto_without_review"] == {"count": 0, "request_ids": []}
+            assert report["valid_samples"] == 0
     finally:
         inbox.close()

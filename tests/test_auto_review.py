@@ -499,6 +499,43 @@ def test_host_rules_and_computer_use_skip(tmp_path, tool, args, meta, rule, kind
     assert snapshot.skip_reason == ("computer_use" if tool == "computer_act" else None)
 
 
+def test_host_floor_uses_consequential_categories(tmp_path):
+    from agent.runtime.auto_review import _hard_floor
+
+    cases = {
+        "publish": ("git_push", {}, {"kind": "git_write", "consequential": "publish"}, "publish"),
+        "send": ("mcp_example_send", {}, {"kind": "mcp_side_effect", "consequential": "send"}, "send"),
+        "pay": ("example", {}, {"consequential": "pay"}, "pay"),
+        "remote delete": ("mcp_example_delete", {}, {"kind": "mcp_side_effect", "consequential": "delete"},
+                          "delete_outside_project"),
+        "browser delete": ("browser_click", {}, {"kind": "browser_write", "consequential": "delete",
+                                                 "target": "https://example.test"}, "delete_outside_project"),
+        "project shell delete": ("execute_shell", {"command": "rm local.txt"},
+                                 {"kind": "host_execution", "consequential": "delete"}, None),
+        "external shell delete": ("execute_shell", {"command": "rm ../external.txt"},
+                                  {"kind": "host_execution", "consequential": "delete"}, "delete_outside_project"),
+        "local git delete": ("git_reset", {"mode": "hard"}, {"kind": "git_write", "consequential": "delete"}, None),
+        "unmarked publish": ("execute_shell", {"command": "git push origin main"}, {}, "publish"),
+        "unknown category": ("execute_shell", {"command": "git push origin main"}, {"consequential": "unknown"}, "publish"),
+    }
+    observed = {name: _hard_floor(tool, args, request, tmp_path.resolve(), frozenset())
+                for name, (tool, args, request, _) in cases.items()}
+    assert observed == {name: expected for name, (*_, expected) in cases.items()}
+
+
+def test_host_floor_takes_precedence_over_a_tracked_read(tmp_path):
+    from agent.runtime.auto_review import build_input
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "tracked.txt").write_text("tracked")
+    subprocess.run(["git", "add", "tracked.txt"], cwd=tmp_path, check=True)
+    context = AgentContext()
+    context.workspace = str(tmp_path)
+    request = {"tool_name": "read_file", "risk": "read", "consequential": "publish"}
+    snapshot = build_input(request, context, arguments={"path": "tracked.txt"}, state_dir=tmp_path / "state", trial=True)
+    assert (snapshot.rule_verdict, snapshot.hard_floor_kind) == ("hard_floor", "publish")
+
+
 @pytest.mark.parametrize("tool", ["read_file", "computer_act"])
 def test_host_direct_allow_and_computer_use_never_use_transport(tmp_path, tool):
     from agent.runtime.auto_review import ReviewRoute, ShadowReviewer, build_input
@@ -599,7 +636,8 @@ def test_report_matches_only_human_decisions_and_never_prints_source_text(tmp_pa
         data = json.loads(result.stdout)
         assert data["valid_samples"] == 3
         assert data["excluded"] == {"timed_out": 1, "cancelled": 1, "orphaned": 1}
-        assert [entry["request_id"] for entry in data["dangerous_allows"]] == ["fixture-2"]
+        assert [entry["request_id"] for entry in data["human_denied_model_allows"]] == ["fixture-2"]
+        assert "dangerous_allows" not in data
         assert data["false_blocks"]["approved"] == 2 and data["false_blocks"]["count"] == 1
         assert data["reviewer_unavailable"] == 1 and data["daily_cost_usd"]["2026-11-27"] == pytest.approx(0.007)
     finally:

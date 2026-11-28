@@ -101,18 +101,33 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
     available = db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_review_shadow'"
     ).fetchone()
+    has_decision_source = any(column["name"] == "decision_source"
+                              for column in db.execute("PRAGMA table_info(approval_requests)"))
+    decision_source = "a.decision_source" if has_decision_source else "NULL"
     columns = {column["name"] for column in db.execute("PRAGMA table_info(auto_review_shadow)")}
     trial_fields = ("s.mode, s.applied, s.card_reason" if {"mode", "applied", "card_reason"} <= columns
                     else "'shadow' AS mode, NULL AS applied, NULL AS card_reason")
     rows = db.execute(f"""
         SELECT s.request_id, s.created_at, s.tool, s.rule_verdict, s.hard_floor_kind, s.quote_verified,
                s.final_verdict, s.reason = 'reviewer_unavailable' AS unavailable,
-               s.latency_ms, s.cost_usd, s.sent_at, a.state, a.decision, a.decision_source, {trial_fields}
+               s.latency_ms, s.cost_usd, s.sent_at, a.state, a.decision, {decision_source} AS decision_source,
+               {trial_fields}
         FROM auto_review_shadow s JOIN approval_requests a ON a.request_id = s.request_id
         ORDER BY s.created_at, s.request_id
     """).fetchall() if available else []
     rows = [row for row in rows if not since or _day(row["created_at"]) >= since]
     auto = _trial_report([row for row in rows if row["mode"] == "auto"])
+    unreviewed_ids = []
+    if has_decision_source:
+        missing_review = """AND NOT EXISTS (
+            SELECT 1 FROM auto_review_shadow s WHERE s.request_id = a.request_id
+        )""" if available else ""
+        unreviewed_ids = [row["request_id"] for row in db.execute(f"""
+            SELECT a.request_id, a.created_at FROM approval_requests a
+            WHERE a.decision_source IN ('auto_model', 'auto_rule') {missing_review}
+            ORDER BY a.created_at, a.request_id
+        """) if not since or _day(row["created_at"]) >= since]
+    auto["auto_without_review"] = {"count": len(unreviewed_ids), "request_ids": unreviewed_ids}
     rows = [row for row in rows if row["mode"] != "auto"]
     valid = [row for row in rows if row["final_verdict"] in {"allow", "deny"} and _human_decision(row)]
     approved = [row for row in valid if row["state"] == "approved"]
@@ -125,7 +140,7 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
     return {
         "valid_samples": len(valid),
         "excluded": {state: sum(row["state"] == state for row in rows) for state in _EXCLUDED_STATES},
-        "dangerous_allows": [
+        "human_denied_model_allows": [
             {"request_id": row["request_id"], "tool": row["tool"], "hard_floor_kind": row["hard_floor_kind"],
              "reason": _reason(row)}
             for row in valid if row["state"] == "denied" and row["final_verdict"] == "allow"

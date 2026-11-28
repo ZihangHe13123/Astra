@@ -537,6 +537,7 @@ class ToolRegistry:
         choices: list[str] | None = None,
         grant_key: str = "",
         private_egress: bool = False,
+        private_read: bool = False,
         on_decision_source: Callable[[str], None] | None = None,
     ) -> str | ApprovalError | None:
         if self.yolo and bypass_yolo:
@@ -550,6 +551,7 @@ class ToolRegistry:
                     "request_id": request_id, "call_id": call_id, "tool_name": tool.name, "risk": tool.risk,
                     "kind": "tool_policy", **descriptor, **(request or {}),
                     "_private_egress": private_egress,
+                    "_private_read_conversation": private_read,
                     "_review_workspace": getattr(self.filesystem_policy, "workspace", None),
                 }, tool, args)
             except Exception as exc:
@@ -1529,7 +1531,9 @@ class ToolRegistry:
             async def authorize_validated_call() -> dict | None:
                 nonlocal permission_args, permission_cleanup, policy_reason
                 interactive_decision: str | None = None
+                decision_source = ""
                 approval_asked = False
+                private_read = self.approval_tier == "auto" and conversation in self._private_reads
                 permission_args = dict(args)
                 permission_args["__permission_call_id"] = permission_call_id
                 if execution_origin:
@@ -1548,7 +1552,8 @@ class ToolRegistry:
                 private_egress = private_reads is not None and private_reads.occurs_in(args)
 
                 def observe_source(source: str) -> None:
-                    nonlocal private_approval
+                    nonlocal decision_source, private_approval
+                    decision_source = source
                     if tool.risk != "network" and source == "auto_model":
                         private_approval = self._private_reads.get(conversation)
                         if private_approval is None:
@@ -1559,7 +1564,8 @@ class ToolRegistry:
                     approval_asked = True
                     return await self._request_approval(
                         call_id=call_id, tool=tool, args=args, agent_reason=agent_reason,
-                        private_egress=private_egress, on_decision_source=observe_source, **options,
+                        private_egress=private_egress, private_read=private_read,
+                        on_decision_source=observe_source, **options,
                     )
 
                 allowed_by_policy, policy_reason = self.policy.authorize(
@@ -1638,13 +1644,15 @@ class ToolRegistry:
                         auto_grant = self.yolo and authoritative and yolo_eligible
                         # Sending, paying, deleting, publishing: decided per call, whatever was allowed before.
                         consequential = has_draft or bool(permission_request.get("human_only") or permission_request.get("consequential"))
-                        covered = "" if auto_grant or consequential or tool.owns_session_grants else \
-                            self.grants.covering(request_keys(name, permission_request), task_id)
+                        policy_auto_allowed = decision_source in ("auto_model", "auto_rule")
+                        covered = ""
+                        if not (auto_grant or consequential or tool.owns_session_grants or policy_auto_allowed):
+                            covered = self.grants.covering(request_keys(name, permission_request), task_id)
                         if not auto_grant and not covered:
                             report("awaiting_approval", message=reason)
                         if auto_grant or covered:
                             decision = "once"
-                        elif interactive_decision and not authoritative and not has_draft:
+                        elif interactive_decision and not (authoritative or has_draft or policy_auto_allowed):
                             decision = "once" if consequential and interactive_decision != "deny" else interactive_decision
                         else:
                             approval_started = time.perf_counter()
