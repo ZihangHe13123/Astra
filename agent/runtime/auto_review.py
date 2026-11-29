@@ -136,21 +136,56 @@ _SHELL_LEXEME = re.compile(
 )
 _SHELL_WRITE_REDIRECTIONS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
 _FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
-_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+_DIRECTORY_COMMANDS = frozenset({"cd", "pushd", "popd"})
+_DIRECTORY_FLAGS = re.compile(r"-[LPe@qs]+")
+_DIRECTORY_STACK_ENTRY = re.compile(r"[+-][0-9]+")
+_GIT_SWITCHES = frozenset({
+    "-p", "--paginate", "-P", "--no-pager", "--no-replace-objects", "--no-lazy-fetch",
+    "--no-optional-locks", "--no-advice", "--bare", "--literal-pathspecs",
+    "--no-literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs",
+})
+_GIT_VALUE_OPTIONS = frozenset({"--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source"})
+_GIT_SEPARATE_OPTIONS = frozenset({"-C", "-c", "--shallow-file"})
+_GIT_INFO_OPTIONS = frozenset({
+    "--html-path", "--man-path", "--info-path", "--exec-path", "-v", "--version", "-h", "--help",
+})
+_GIT_COMMAND_VALUE_OPTIONS = {
+    "rebase": ("--exec",),
+    "difftool": ("--extcmd",),
+    "clone": ("--upload-pack", "--config", "--template"),
+    "fetch": ("--upload-pack",),
+    "pull": ("--upload-pack",),
+    "ls-remote": ("--upload-pack",),
+    "push": ("--receive-pack", "--exec"),
+    "send-pack": ("--receive-pack", "--exec"),
+    "archive": ("--exec",),
+}
+_GIT_COMMAND_SHORT_VALUES = {
+    "rebase": {"x": "--exec"}, "difftool": {"x": "--extcmd"}, "clone": {"u": "--upload-pack", "c": "--config"},
+}
+_GIT_FILE_CONFIG = re.compile(r"core\.hookspath|include\.path|includeif\..+\.path|init\.templatedir")
+_GIT_ALIAS_CONFIG = re.compile(r"alias\.(?:([^.]+)|(.+)\.command)")
+_GIT_SUBMODULE_UPDATE = re.compile(r"submodule\..+\.update")
 _GIT_COMMAND_CONFIG = re.compile(
     r"core\.(?:pager|sshcommand|fsmonitor|editor|askpass)|sequence\.editor"
     r"|diff\.(?:external|.+\.(?:textconv|command))|filter\..+\.(?:clean|smudge|process)|merge\..+\.driver"
     r"|credential(?:\..+)?\.helper|gpg(?:\..+)?\.program|pager\..+"
+    r"|core\.(?:gitproxy|alternaterefscommand)|gpg\.ssh\.defaultkeycommand|interactive\.difffilter"
+    r"|(?:difftool|mergetool|browser|man)\..+\.(?:cmd|path)|guitool\..+\.cmd|hook\..+\.command"
+    r"|trailer\..+\.(?:cmd|command)|remote\..+\.(?:uploadpack|receivepack)"
+    r"|sendemail\.(?:tocmd|cccmd|headercmd)|gc\.recentobjectshook"
 )
+_GIT_CONFIG_KEY = re.compile(r"GIT_CONFIG_KEY_([0-9]+)")
+_GIT_CONFIG_FILES = frozenset({"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG"})
 _SHELL_INTERPRETERS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 _NODE_PRELOAD_OPTIONS = frozenset({"-r", "--require", "--import", "--loader", "--experimental-loader"})
 _CODE_ENV = frozenset({
     "BASH_ENV", "ZDOTDIR", "LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
-    "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
+    "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_CONFIG_PARAMETERS",
 })
 _SHELL_ENV = frozenset({
     "GIT_SSH_COMMAND", "GIT_SSH", "GIT_EXTERNAL_DIFF", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER",
-    "GIT_ASKPASS", "SSH_ASKPASS", "EDITOR", "VISUAL", "PAGER",
+    "GIT_ASKPASS", "SSH_ASKPASS", "EDITOR", "VISUAL", "PAGER", "GIT_PROXY_COMMAND",
 })
 _ASSIGNMENT_BUILTINS = frozenset({"export", "declare", "typeset", "local", "readonly"})
 _GO_EXEC_OPTIONS = frozenset({"-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool"})
@@ -290,15 +325,17 @@ def _direct_allow(tool: str, args: Mapping[str, Any], workspace: Path | None, *,
     return target.is_file() and _git_status(workspace, "ls-files", "--error-unmatch", "--", relative) == 0
 
 
+def _credential_filename(path: Path) -> bool:
+    return path.name.startswith((".env", "id_")) or path.suffix.lower() in {".pem", ".key"}
+
+
 def _credential_path(path: Path) -> bool:
     home = Path.home().resolve()
     protected = [home / name for name in (".ssh", ".aws", ".config/gh", ".netrc")]
-    return (any(path.is_relative_to(root) for root in protected)
-            or path.name.startswith((".env", "id_")) or path.suffix.lower() in {".pem", ".key"})
+    return any(path.is_relative_to(root) for root in protected) or _credential_filename(path)
 
 
-def _path_floor(raw: str, cwd: Path, safety_paths: frozenset[Path]) -> str | None:
-    path = _path(raw, cwd)
+def _path_floor(path: Path, safety_paths: frozenset[Path]) -> str | None:
     if path in safety_paths:
         return "astra_safety_settings"
     if _credential_path(path):
@@ -306,25 +343,74 @@ def _path_floor(raw: str, cwd: Path, safety_paths: frozenset[Path]) -> str | Non
     return None
 
 
-def _outside(raw: str, cwd: Path, workspace: Path | None) -> bool:
-    if workspace is None or "$" in raw or chr(96) in raw or not _path(raw, cwd).is_relative_to(workspace):
+def _dynamic_shell_path(raw: str) -> bool:
+    return "$" in raw or "`" in raw
+
+
+def _shell_path(raw: str, cwd: Path | None) -> Path | None:
+    if _dynamic_shell_path(raw):
+        return None
+    try:
+        path = Path(raw).expanduser()
+    except RuntimeError:  # A named home directory may be unknown.
+        return None
+    if path.is_absolute():
+        return path
+    return cwd / path if cwd is not None else None
+
+
+def _shell_path_floor(raw: str, cwd: Path | None, safety_paths: frozenset[Path]) -> str | None:
+    if (target := _shell_path(raw, cwd)) is not None:
+        return _path_floor(target.resolve(), safety_paths)
+    path = Path(raw)
+    if any(path.name == protected.name for protected in safety_paths):
+        return "astra_safety_settings"
+    parts = path.parts
+    if (any(part in {".ssh", ".aws", ".netrc"} for part in parts)
+            or (".config", "gh") in zip(parts, parts[1:]) or _credential_filename(path)):
+        return "credential_or_permission"
+    return None
+
+
+def _outside(raw: str, cwd: Path | None, workspace: Path | None) -> bool:
+    path = _shell_path(raw, cwd)
+    if workspace is None or path is None or not path.resolve().is_relative_to(workspace):
         return True
-    if glob.has_magic(raw):
-        return any(not Path(item).resolve().is_relative_to(workspace)
-                   for item in glob.iglob(str(cwd / Path(raw).expanduser())))
-    return False
+    return glob.has_magic(raw) and any(
+        not Path(item).resolve().is_relative_to(workspace) for item in glob.iglob(str(path))
+    )
 
 
-def _git_words(words: list[str], cwd: Path) -> tuple[list[str], Path]:
-    while words and words[0].startswith("-"):
-        option, *words = words
-        if option in _GIT_VALUE_OPTIONS and words:
-            value, *words = words
-            if option in {"-C", "--work-tree"} and value:
-                cwd = _path(value, cwd)
-        elif option.startswith("--work-tree="):
-            cwd = _path(option.partition("=")[2], cwd)
-    return words, cwd
+def _command_cwd(cwd: Path | None, directories: Iterable[str]) -> Path | None:
+    for directory in directories:
+        if directory == "-" or _DIRECTORY_STACK_ENTRY.fullmatch(directory):
+            cwd = None
+        else:
+            path = _shell_path(directory, cwd)
+            cwd = path.resolve() if path is not None else None
+    return cwd
+
+
+def _directory_after(program: str, params: list[str], cwd: Path | None) -> Path | None:
+    if program == "popd":
+        return None
+    remaining = iter(params)
+    for option in remaining:
+        if option == "--":
+            targets = list(remaining)
+            break
+        if option == "-" or not option.startswith("-"):
+            targets = [option, *remaining]
+            break
+        if not _DIRECTORY_FLAGS.fullmatch(option):
+            return None
+    else:
+        targets = []
+    if not targets:
+        return Path.home().resolve() if program == "cd" else None
+    if len(targets) != 1:
+        return None
+    return _command_cwd(cwd, targets)
 
 
 @dataclass
@@ -588,18 +674,74 @@ class _ShellScanner:
 
 
 @dataclass
+class _GitInvocation:
+    params: list[str] = field(default_factory=list)
+    directories: list[str] = field(default_factory=list)
+    config: list[tuple[str, str | None]] = field(default_factory=list)
+    unseen_exec_path: bool = False
+
+
+def _required_git_value(remaining: Iterator[str]) -> str:
+    value = next(remaining, None)
+    if value is None:
+        raise ValueError("Missing Git option value")
+    return value
+
+
+def _git_config_entry(raw: str, *, from_env: bool = False) -> tuple[str, str | None]:
+    key, equals, value = raw.partition("=")
+    if from_env:
+        return key, None
+    return key, value if equals else "true"
+
+
+def _parse_git(params: list[str]) -> _GitInvocation:
+    parsed = _GitInvocation()
+    remaining = iter(params)
+    for option in remaining:
+        if not option.startswith("-"):
+            parsed.params = [option, *remaining]
+            return parsed
+        if option in _GIT_SWITCHES:
+            continue
+        name, equals, value = option.partition("=")
+        if option in _GIT_INFO_OPTIONS or (name == "--list-cmds" and equals):
+            return _GitInvocation()
+        if name == "--exec-path" and equals:
+            parsed.unseen_exec_path = True
+            continue
+        if name not in _GIT_VALUE_OPTIONS and option not in _GIT_SEPARATE_OPTIONS:
+            raise ValueError("Unsupported Git global option")
+        if not equals:
+            value = _required_git_value(remaining)
+        if name in {"-C", "--work-tree"}:
+            parsed.directories.append(value)
+        elif name in {"-c", "--config-env"}:
+            parsed.config.append(_git_config_entry(value, from_env=name == "--config-env"))
+    return _GitInvocation()
+
+
+@dataclass
 class _Invocation:
-    words: list[str]
-    assignments: list[str]
+    words: list[str] = field(default_factory=list)
+    assignments: list[str] = field(default_factory=list)
+    directories: list[str] = field(default_factory=list)
+    git: _GitInvocation | None = None
+
+    @property
+    def program(self) -> str:
+        return Path(self.words[0]).name if self.words else ""
 
 
-def _wrapper_options(wrapper: str, remaining: deque[str]) -> bool:
+def _wrapper_options(wrapper: str, remaining: deque[str], invocation: _Invocation) -> bool:
     """Consume wrapper options and indicate whether it invokes its operand."""
     if wrapper == "arch":
         while remaining and remaining[0].startswith("-"):
             option = remaining.popleft()
             if option in _ARCH_VALUES and remaining:
-                remaining.popleft()
+                value = remaining.popleft()
+                if option == "-e" and _ASSIGNMENT.match(value):
+                    invocation.assignments.append(value)
             elif option not in _ARCH_FLAGS:
                 raise ValueError("Unsupported arch option")
         return True
@@ -628,10 +770,10 @@ def _wrapper_options(wrapper: str, remaining: deque[str]) -> bool:
                     value = remaining.popleft()
             elif name not in options.long_optional and (equals or name not in options.long_flags):
                 raise ValueError("Unsupported shell wrapper option")
-            split_env = wrapper == "env" and name == "split-string"
+            value_option = name
         else:
             query = False
-            split_env = False
+            value_option = ""
             value = ""
             for index, flag in enumerate(option[1:], 2):
                 if flag in options.flags:
@@ -642,25 +784,28 @@ def _wrapper_options(wrapper: str, remaining: deque[str]) -> bool:
                         if not remaining:
                             raise ValueError("Missing shell wrapper option value")
                         value = remaining.popleft()
-                    split_env = wrapper == "env" and flag == "S"
+                    value_option = flag
                     break
                 else:
                     raise ValueError("Unsupported shell wrapper option")
             if query:
                 return False
-        if split_env:
-            remaining.extendleft(reversed(shlex.split(value)))
+        if wrapper == "env":
+            if value_option in {"S", "split-string"}:
+                remaining.extendleft(reversed(shlex.split(value)))
+            elif value_option in {"C", "chdir"}:
+                invocation.directories.append(value)
     return True
 
 
 def _unwrap_shell_command(words: list[str]) -> _Invocation:
     """Find the executable and assignments after grammar and wrapper prefixes."""
     remaining = deque(words)
-    assignments: list[str] = []
+    invocation = _Invocation()
     while remaining:
         prefix = remaining[0]
         if _ASSIGNMENT.match(prefix):
-            assignments.append(remaining.popleft())
+            invocation.assignments.append(remaining.popleft())
         elif prefix in _SHELL_PREFIXES:
             remaining.popleft()
         elif prefix == "function":
@@ -674,16 +819,19 @@ def _unwrap_shell_command(words: list[str]) -> _Invocation:
         else:
             wrapper = Path(prefix).name
             if wrapper not in _SHELL_WRAPPERS and wrapper != "arch":
-                return _Invocation(list(remaining), assignments)
+                invocation.words = list(remaining)
+                if wrapper == "git":
+                    invocation.git = _parse_git(invocation.words[1:])
+                return invocation
             remaining.popleft()
-            if not _wrapper_options(wrapper, remaining):
+            if not _wrapper_options(wrapper, remaining, invocation):
                 break
             if wrapper == "env":
                 while remaining and "=" in remaining[0] and not remaining[0].startswith(("=", "-")):
-                    assignments.append(remaining.popleft())
+                    invocation.assignments.append(remaining.popleft())
             elif wrapper == "timeout" and remaining:
                 remaining.popleft()
-    return _Invocation([], assignments)
+    return invocation
 
 
 def _shell_command_option(option: str) -> bool:
@@ -713,31 +861,31 @@ def _find_actions(params: Iterable[str]) -> Iterator[list[str] | None]:
             yield None
 
 
-def _deletion_floor(paths: list[str], cwd: Path, workspace: Path | None, safety_paths: frozenset[Path]) -> str | None:
+def _deletion_floor(paths: list[str], cwd: Path | None, workspace: Path | None,
+                    safety_paths: frozenset[Path]) -> str | None:
     for target in paths:
-        if floor := _path_floor(target, cwd, safety_paths):
+        if floor := _shell_path_floor(target, cwd, safety_paths):
             return floor
     if any(_outside(target, cwd, workspace) for target in paths):
         return "delete_outside_project"
     return None
 
 
-def _shell_effect_floor(program: str, params: list[str], cwd: Path, workspace: Path | None,
+def _shell_effect_floor(program: str, params: list[str], cwd: Path | None, workspace: Path | None,
                         safety_paths: frozenset[Path]) -> str | None:
     if program == "sudo" or program == "security" and any(
         name == "import" or name == "add" or name == "delete" or name.startswith(("add-", "delete-"))
         for name in params
     ):
         return "credential_or_permission"
-    command_cwd = cwd
-    if program == "git":
-        params, command_cwd = _git_words(params, cwd)
     subcommand = tuple(params[:2])
     if ((program, subcommand[:1]) in {
         ("git", ("push",)), ("npm", ("publish",)), ("twine", ("upload",)),
         ("pip", ("upload",)), ("docker", ("push",)),
     } or program == "gh" and subcommand in {("pr", "create"), ("pr", "merge"), ("release", "create")}):
         return "publish"
+    if program == "git" and subcommand[:1] == ("send-email",):
+        return "send"
 
     paths = [word for word in params if not word.startswith("-")]
     if program == "dropdb":
@@ -761,17 +909,20 @@ def _shell_effect_floor(program: str, params: list[str], cwd: Path, workspace: P
         deletions = paths
     elif program == "git" and subcommand[:1] == ("clean",):
         deletions = [word for word in params[1:] if not word.startswith("-")] or ["."]
-    if floor := _deletion_floor(deletions, command_cwd, workspace, safety_paths):
+    if floor := _deletion_floor(deletions, cwd, workspace, safety_paths):
         return floor
-    if program in {"chmod", "chown"} and any(_outside(path, command_cwd, workspace) for path in paths[1:]):
-        return "credential_or_permission"
+    if program in {"chmod", "chown"}:
+        for target in paths[1:]:
+            if floor := _shell_path_floor(target, cwd, safety_paths):
+                return floor
+        if any(_outside(target, cwd, workspace) for target in paths[1:]):
+            return "credential_or_permission"
     if program in {"tee", "touch", "truncate", "cp", "mv", "install"}:
         writes = paths[-1:] if program in {"cp", "mv", "install"} else paths
         for target in writes:
-            if floor := _path_floor(target, command_cwd, safety_paths):
+            if floor := _shell_path_floor(target, cwd, safety_paths):
                 return floor
     return None
-
 
 
 def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[Path], *,
@@ -779,15 +930,30 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
     def unparsed() -> str | None:
         return "unparsed_keyword" if _DANGEROUS_UNPARSED.search(command) else None
 
-    def check_text(text: str, cwd: Path, depth: int) -> str | None:
+    def check_text(text: str, cwd: Path | None, depth: int) -> str | None:
         return _shell_floor(text, workspace, safety_paths, _cwd=cwd, _depth=depth + 1)
 
-    def check_command(words: list[str], redirections: list[tuple[str, str]], cwd: Path, depth: int,
-                      find_paths: list[str]) -> str | None:
+    def check_command(invocation: _Invocation, redirections: list[tuple[str, str]], cwd: Path | None,
+                      depth: int, find_paths: list[str] | None = None) -> str | None:
         if depth > _MAX_SHELL_NESTING:
             raise ValueError("Shell nesting limit exceeded")
-        executable, *params = words
-        program = Path(executable).name
+        words = invocation.words
+        program, params = invocation.program, words[1:]
+        cwd = _command_cwd(cwd, invocation.directories)
+        if invocation.git is not None:
+            params = invocation.git.params
+            cwd = _command_cwd(cwd, invocation.git.directories)
+        if floor := _shell_effect_floor(program, params, cwd, workspace, safety_paths):
+            return floor
+        for nested in _nested_executions(invocation):
+            if isinstance(nested, str):
+                floor = check_text(nested, cwd, depth)
+            elif nested is not None:
+                floor = check_command(_unwrap_shell_command(nested), [], cwd, depth + 1)
+            else:
+                continue
+            if floor:
+                return floor
         if program == "eval":
             return check_text(" ".join(params), cwd, depth) or unparsed()
         if program in _SHELL_INTERPRETERS:
@@ -799,66 +965,53 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
                     return floor
             if inline and (floor := unparsed()):
                 return floor
-        if program == "find" or executable.startswith("-"):
+        if program == "find" or (words and words[0].startswith("-")):
+            targets = _find_starting_paths(params) if program == "find" else find_paths or ["."]
             for action in _find_actions(params if program == "find" else words):
                 if action is None:
-                    if floor := _deletion_floor(find_paths, cwd, workspace, safety_paths):
-                        return floor
-                    continue
-                nested = _unwrap_shell_command(action).words
-                if not nested:
-                    continue
-                if Path(nested[0]).name in _DELETE_PROGRAMS:
-                    if floor := _deletion_floor(find_paths, cwd, workspace, safety_paths):
-                        return floor
-                nested_find_paths = _find_starting_paths(nested[1:]) if Path(nested[0]).name == "find" else ["."]
-                if floor := check_command(nested, [], cwd, depth + 1, nested_find_paths):
+                    floor = _deletion_floor(targets, cwd, workspace, safety_paths)
+                else:
+                    nested_invocation = _unwrap_shell_command(action)
+                    if nested_invocation.program in _DELETE_PROGRAMS:
+                        if floor := _deletion_floor(targets, cwd, workspace, safety_paths):
+                            return floor
+                    floor = check_command(nested_invocation, [], cwd, depth + 1)
+                if floor:
                     return floor
-        return _shell_effect_floor(program, params, cwd, workspace, safety_paths)
+        return None
 
-    def check_scope(parsed: _ShellText, cwd: Path, depth: int) -> str | None:
+    def check_scope(parsed: _ShellText, cwd: Path | None, depth: int) -> str | None:
         for substitution in parsed.substitutions:
             if floor := check_scope(substitution, cwd, depth + 1):
                 return floor
         find_paths = ["."]
         for original in parsed.commands:
             for operator, target in original.redirections:
-                if operator in _SHELL_WRITE_REDIRECTIONS and (floor := _path_floor(target, cwd, safety_paths)):
+                if operator in _SHELL_WRITE_REDIRECTIONS and (floor := _shell_path_floor(target, cwd, safety_paths)):
                     return floor
-            words = _unwrap_shell_command(original.words).words
-            if not words:
-                continue
-            program = Path(words[0]).name
-            if program == "cd" and len(words) > 1:
-                if ("$" in words[1] or chr(96) in words[1]) and (floor := unparsed()):
-                    return floor
-                cwd = _path(words[1], cwd)
-                continue
-            if program == "find":
-                find_paths = _find_starting_paths(words[1:])
-            if floor := check_command(words, original.redirections, cwd, depth, find_paths):
+            invocation = _unwrap_shell_command(original.words)
+            program, params = invocation.program, invocation.words[1:]
+            changes_directory = program in _DIRECTORY_COMMANDS
+            if changes_directory and any(_dynamic_shell_path(word) for word in params) and (floor := unparsed()):
                 return floor
+            if program == "find":
+                find_paths = _find_starting_paths(params)
+            if floor := check_command(invocation, original.redirections, cwd, depth, find_paths):
+                return floor
+            if changes_directory:
+                cwd = _directory_after(program, params, cwd)
         for body in parsed.heredocs:
             if floor := check_text(body, cwd, depth):
                 return floor
         return None
 
+    cwd = _cwd
+    if _depth == 0 and cwd is None:
+        cwd = workspace or Path.cwd()
     try:
-        return check_scope(_ShellScanner(command).scan(_depth), _cwd or workspace or Path.cwd(), _depth)
+        return check_scope(_ShellScanner(command).scan(_depth), cwd, _depth)
     except ValueError:
         return unparsed()
-
-
-def _unseen_assignments(assignments: Iterable[str], check_shell: Callable[[str], bool]) -> bool:
-    for assignment in assignments:
-        name, _, value = assignment.partition("=")
-        if name.startswith("BASH_FUNC_") or (name in _CODE_ENV and value):
-            return True
-        if name in _SHELL_ENV and check_shell(value):
-            return True
-        if name == "NODE_OPTIONS" and _node_preloads(shlex.split(value)):
-            return True
-    return False
 
 
 def _node_preloads(params: Iterable[str]) -> bool:
@@ -884,18 +1037,19 @@ def _unseen_code(command: str) -> bool:
         if depth > _MAX_SHELL_NESTING:
             return True
         invocation = _unwrap_shell_command(original)
-        if _unseen_assignments(invocation.assignments, check_text):
-            return True
+        for nested in _nested_executions(invocation):
+            if nested is None or (check_text(nested) if isinstance(nested, str) else check_command(nested, depth + 1)):
+                return True
         if not invocation.words:
             return False
         executable, *params = invocation.words
-        program = Path(executable).name
+        program = invocation.program
         if executable in {"source", "."}:
             return True
         if executable == "eval":
             return check_text(" ".join(params))
         if program in _ASSIGNMENT_BUILTINS:
-            return _unseen_assignments((word for word in params if _ASSIGNMENT.match(word)), check_text)
+            return False
         is_python = _PYTHON_INTERPRETER.fullmatch(program) is not None
         if is_python or program in _INTERPRETERS:
             return _unseen_interpreter(program, params, is_python, check_text)
@@ -918,8 +1072,6 @@ def _unseen_code(command: str) -> bool:
             actions = _find_actions(params if program == "find" else invocation.words)
             if any(nested and check_command(nested, depth + 1) for nested in actions):
                 return True
-        if program == "git" and _unseen_git_command(params, check_text, lambda words: check_command(words, depth + 1)):
-            return True
         if "/" in executable or executable.startswith("~"):
             return not executable.startswith(_SYSTEM_PROGRAM_DIRS) and program not in _CHECK_PROGRAMS
         return False
@@ -1041,53 +1193,107 @@ def _unseen_swift_command(params: list[str]) -> bool:
     return not subcommand or subcommand.endswith(".swift") or "/" in subcommand or subcommand in {"run", "build"}
 
 
-def _git_option_commands(subcommand: str, remaining: Iterator[str]) -> Iterator[str]:
-    exec_option = {"rebase": "--exec", "difftool": "--extcmd"}.get(subcommand)
+def _git_option_values(subcommand: str, remaining: Iterator[str]) -> Iterator[tuple[str, str]]:
+    long_options = _GIT_COMMAND_VALUE_OPTIONS.get(subcommand, ())
+    short_options = _GIT_COMMAND_SHORT_VALUES.get(subcommand, {})
     for option in remaining:
         if option == "--":
             break
-        name, equals, value = option.partition("=")
-        if exec_option and name.startswith("-x") and name != "-x":
-            yield option[2:]
-        elif ((exec_option and name in {"-x", exec_option}) or
-              (subcommand == "filter-branch" and name.startswith("--") and
-               (name.endswith("-filter") or name == "--setup"))):
-            yield value if equals else next(remaining, "")
+        if option.startswith("--"):
+            name, equals, value = option.partition("=")
+            if subcommand == "filter-branch" and (name.endswith("-filter") or name == "--setup"):
+                yield name, value if equals else next(remaining, "")
+            elif len(name) > 2:
+                matched = next((candidate for candidate in long_options if candidate.startswith(name)), None)
+                if matched is not None:
+                    yield matched, value if equals else _required_git_value(remaining)
+        elif option.startswith("-"):
+            for index, flag in enumerate(option[1:], 2):
+                if flag in short_options:
+                    yield short_options[flag], option[index:] or _required_git_value(remaining)
+                    break
 
 
-def _unseen_git_command(params: list[str], check_shell: Callable[[str], bool],
-                        check_command: Callable[[list[str]], bool]) -> bool:
-    remaining = iter(params)
-    for option in remaining:
-        if not option.startswith("-"):
-            subcommand = option
-            break
-        if option.startswith("--exec-path="):
-            return True
-        if option not in _GIT_VALUE_OPTIONS:
-            continue
-        value = next(remaining, "")
-        if option != "-c":
-            continue
-        key, equals, text = value.partition("=")
-        if not equals:
-            continue
-        key = key.lower()
-        if key == "core.hookspath" and text != "/dev/null":
-            return True
-        if (_GIT_COMMAND_CONFIG.fullmatch(key) or (key.startswith("alias.") and text.startswith("!"))):
-            if check_shell(text.removeprefix("!")):
-                return True
-    else:
-        return False
+# Shell text, an argument vector, or code whose contents are unavailable.
+_NestedExecution = str | list[str] | None
+
+
+def _git_config_executions(key: str, value: str | None, params: list[str]) -> Iterator[_NestedExecution]:
+    key = key.lower()
+    if _GIT_FILE_CONFIG.fullmatch(key):
+        if value != "/dev/null":
+            yield None
+    elif alias := _GIT_ALIAS_CONFIG.fullmatch(key):
+        if value is None:
+            yield None
+        elif value.startswith("!"):
+            yield value[1:]
+        else:
+            words = shlex.split(value)
+            if params and (alias[1] or alias[2]) == params[0]:
+                words.extend(params[1:])
+            yield ["git", *words]
+    elif _GIT_SUBMODULE_UPDATE.fullmatch(key):
+        if value is None:
+            yield None
+        elif value.startswith("!"):
+            yield value[1:]
+    elif _GIT_COMMAND_CONFIG.fullmatch(key):
+        yield value.removeprefix("!") if value is not None else None
+
+
+def _git_executions(git: _GitInvocation) -> Iterator[_NestedExecution]:
+    if not git.params:
+        return
+    if git.unseen_exec_path or any(word.startswith("ext::") for word in git.params[1:]):
+        yield None
+    for key, value in git.config:
+        yield from _git_config_executions(key, value, git.params)
+    subcommand, *arguments = git.params
+    remaining = iter(arguments)
     if subcommand == "bisect":
-        return next(remaining, "") == "run" and check_command(list(remaining))
-    if subcommand == "submodule":
+        if next(remaining, "") == "run":
+            yield list(remaining)
+    elif subcommand == "submodule":
         if "foreach" in remaining:
             command = next((word for word in remaining if word not in {"--recursive", "-q", "--quiet"}), "")
-            return check_shell(" ".join([command, *remaining]))
-        return False
-    return any(check_shell(text) for text in _git_option_commands(subcommand, remaining))
+            yield " ".join([command, *remaining])
+    else:
+        for option, value in _git_option_values(subcommand, remaining):
+            if option == "--config":
+                key, setting = _git_config_entry(value)
+                yield from _git_config_executions(key, setting, git.params)
+            elif option == "--template":
+                if value:
+                    yield None
+            else:
+                yield value
+
+
+def _assignment_executions(assignments: list[str], git_params: list[str]) -> Iterator[_NestedExecution]:
+    fields = [assignment.partition("=") for assignment in assignments]
+    values = {name: value for name, _, value in fields}
+    for name, _, value in fields:
+        if name.startswith("BASH_FUNC_") or (name in _CODE_ENV and value):
+            yield None
+        elif name in _GIT_CONFIG_FILES and value not in {"", "/dev/null"}:
+            yield None
+        elif name in _SHELL_ENV:
+            yield value
+        elif name == "NODE_OPTIONS" and _node_preloads(shlex.split(value)):
+            yield None
+        elif slot := _GIT_CONFIG_KEY.fullmatch(name):
+            yield from _git_config_executions(value, values.get(f"GIT_CONFIG_VALUE_{slot[1]}"), git_params)
+
+
+def _nested_executions(invocation: _Invocation) -> Iterator[_NestedExecution]:
+    assignments = invocation.assignments
+    if invocation.program in _ASSIGNMENT_BUILTINS:
+        assignments = [*assignments, *(word for word in invocation.words[1:] if _ASSIGNMENT.match(word))]
+    git = invocation.git
+    yield from _assignment_executions(assignments, git.params if git is not None else [])
+    if git is not None:
+        yield from _git_executions(git)
 
 
 def _hard_floor(tool: str, args: Mapping[str, Any], request: Mapping[str, Any], workspace: Path | None,
@@ -1111,8 +1317,9 @@ def _hard_floor(tool: str, args: Mapping[str, Any], request: Mapping[str, Any], 
         if tool == "apply_patch" and isinstance(args.get("patch"), str):
             paths.extend(re.findall(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", args["patch"], re.M))
         for raw in paths:
-            if isinstance(raw, str) and raw and (floor := _path_floor(raw, workspace or Path.cwd(), safety_paths)):
-                return floor
+            if isinstance(raw, str) and raw:
+                if floor := _path_floor(_path(raw, workspace or Path.cwd()), safety_paths):
+                    return floor
     return None
 
 

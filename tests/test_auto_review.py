@@ -635,6 +635,168 @@ def test_shell_floor_follows_shell_grammar(tmp_path, command, expected):
                        project, frozenset()) == expected
 
 
+NESTED_TEMPLATES = [
+    # 在 ca4a8ca0e 上四项都通过（6 个，对照）
+    'sh -c "{}"',
+    "eval '{}'",
+    'bash <<< "{}"',
+    'echo "$({})"',
+    'cat <({})',
+    'find . -exec {} \\;',
+    # 在 ca4a8ca0e 上前两项失败（19 个）
+    'git rebase -x "{}" HEAD~1',
+    'git rebase --exec="{}" HEAD~1',
+    'git difftool -x "{}"',
+    'git difftool --extcmd="{}"',
+    'git submodule foreach "{}"',
+    'git submodule foreach --recursive {}',
+    'git bisect run {}',
+    'git filter-branch --tree-filter "{}" HEAD',
+    'git -c core.editor="{}" commit',
+    'git -c sequence.editor="{}" rebase -i HEAD~1',
+    'git -c core.sshCommand="{}" fetch',
+    'git -c credential.helper="!{}" fetch',
+    'git -c alias.x="!{}" x',
+    'git -c alias.x.command="!{}" x',
+    'GIT_SSH_COMMAND="{}" git fetch',
+    'GIT_EDITOR="{}" git commit',
+    'EDITOR="{}" git commit',
+    'export GIT_SSH_COMMAND="{}"; git fetch',
+    'env GIT_SSH_COMMAND="{}" git fetch',
+    # 在 ca4a8ca0e 上三项失败（16 个）
+    'git rebase --exe "{}" HEAD~1',
+    'git rebase -qx "{}" HEAD~1',
+    'git -c hook.h.command="{}" -c hook.h.event=pre-commit commit',
+    'git -c difftool.t.cmd="{}" difftool --tool=t',
+    'git -c trailer.s.cmd="{}" commit --trailer s:x',
+    'git -c remote.origin.uploadpack="{}" fetch origin',
+    'git ls-remote --upload-pack="{}" origin',
+    'git ls-remote --upload="{}" origin',
+    'git clone -u "{}" src dst',
+    'git clone --upload-p "{}" src dst',
+    'git -c submodule.m.update="!{}" submodule update',
+    'arch -arm64 -e GIT_SSH_COMMAND="{}" git fetch',
+    'GIT_PROXY_COMMAND="{}" git fetch',
+    'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor GIT_CONFIG_VALUE_0="{}" git commit',
+    'git clone -c core.sshCommand="{}" src dst',
+    'git clone --config=core.editor="{}" src dst',
+]
+
+
+@pytest.mark.parametrize("template", NESTED_TEMPLATES)
+@pytest.mark.parametrize("payload,expected", [
+    ("git push origin main", "publish"),
+    ("rm -rf /outside", "delete_outside_project"),
+    ("./evil.sh", "unseen_code"),
+    ("git status", None),
+], ids=["publish", "delete", "script", "status"])
+def test_shell_nested_execution_parity(tmp_path, template, payload, expected):
+    from agent.runtime.auto_review import _hard_floor, _unseen_code
+
+    project = tmp_path / "project"
+    (project / "sub").mkdir(parents=True)
+    command = template.format(payload)
+    if expected == "unseen_code":
+        assert _unseen_code(command)
+    else:
+        assert _hard_floor("execute_shell", {"command": command}, {"kind": "host_execution"},
+                           project, frozenset()) == expected
+
+
+@pytest.mark.parametrize("command,expected_floor,expected_unseen", [
+    # 在 ca4a8ca0e 上结果不同，必须失败（43 条）
+    ('git -c alias.p=push p origin main', 'publish', False),
+    ('git -c alias.p.command=push p origin main', 'publish', False),
+    ("git -c alias.p='push --force' p", 'publish', False),
+    ('git -C /outside -c alias.c=clean c -fdx', 'delete_outside_project', False),
+    ('FOO=./evil.sh git --config-env=core.editor=FOO commit', None, True),
+    ('FOO=./evil.sh git --config-env core.editor=FOO commit', None, True),
+    ('git --config-env=alias.x=FOO x', None, True),
+    ('git --config-env=core.hooksPath=FOO commit -m x', None, True),
+    ('GIT_CONFIG_PARAMETERS="\'core.editor\'=\'./evil.sh\'" git commit', None, True),
+    ('GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.editor git commit', None, True),
+    ('git -c include.path=./evil.cfg commit', None, True),
+    ('git -c includeIf.onbranch:main.path=./evil.cfg commit', None, True),
+    ('git -c init.templateDir=./tpl clone src dst', None, True),
+    ('GIT_CONFIG_GLOBAL=./evil.cfg git commit', None, True),
+    ('GIT_CONFIG_SYSTEM=./evil.cfg git commit', None, True),
+    ('GIT_CONFIG=./evil.cfg git commit', None, True),
+    ('GIT_EXEC_PATH=./evil git status', None, True),
+    ('GIT_TEMPLATE_DIR=./tpl git clone src dst', None, True),
+    ('git clone --template=./tpl src dst', None, True),
+    ('git clone -c core.hooksPath=./hooks src dst', None, True),
+    ("git -c protocol.ext.allow=always ls-remote 'ext::sh -c ./evil.sh'", None, True),
+    ('git send-email --to=a@example.invalid 0001.patch', 'send', False),
+    ('git --attr-source HEAD push origin main', 'publish', False),
+    ('git --shallow-file x push origin main', 'publish', False),
+    ('git --attr-source HEAD -c core.editor=./evil.sh commit', None, True),
+    ('git --frobnicate push origin main', 'unparsed_keyword', True),
+    ('git --frobnicate status', None, True),
+    ('git --help push', None, False),
+    ('arch -arm64 -e BASH_ENV=./evil.sh bash -c "echo ok"', None, True),
+    ('cd && rm -rf x', 'delete_outside_project', False),
+    ('cd -P /tmp && rm -rf x', 'delete_outside_project', False),
+    ('cd -L -- /tmp && rm -rf x', 'delete_outside_project', False),
+    ('cd - && rm -rf x', 'delete_outside_project', False),
+    ('pushd /tmp && rm -rf x', 'delete_outside_project', False),
+    ('pushd /tmp >/dev/null && rm -rf x', 'delete_outside_project', False),
+    ('pushd +1 && rm -rf x', 'delete_outside_project', False),
+    ('env -C /tmp rm -rf x', 'delete_outside_project', False),
+    ('env --chdir=/tmp rm -rf x', 'delete_outside_project', False),
+    ('cd "$X" && git clean -fdx', 'delete_outside_project', False),
+    ('git -C "$X" clean -fdx', 'delete_outside_project', False),
+    ("cd $HOME && find . -name '*.log' -delete", 'delete_outside_project', False),
+    ('cd "$HOME" && echo key >> .ssh/authorized_keys', 'credential_or_permission', False),
+    ('echo key >> "$HOME/.ssh/authorized_keys"', 'credential_or_permission', False),
+    # 在 ca4a8ca0e 上结果相同（37 条，对照）
+    ('git -c alias.st=status st', None, False),
+    ("git -c alias.lg='log --oneline' lg", None, False),
+    ('git --config-env=user.name=NAME commit -m x', None, False),
+    ('GIT_CONFIG_GLOBAL=/dev/null git status', None, False),
+    ('GIT_CONFIG_NOSYSTEM=1 git status', None, False),
+    ('GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=x git commit -m x', None, False),
+    ('git -c include.path=/dev/null status', None, False),
+    ('git -c core.hooksPath=/dev/null commit -m x', None, False),
+    ('git clone --depth 1 https://example.invalid/r.git', None, False),
+    ('git fetch --unshallow origin', None, False),
+    ('git push -u origin HEAD', 'publish', False),
+    ('git rebase -i --autosquash HEAD~3', None, False),
+    ('git rebase -X theirs main', None, False),
+    ('git --attr-source=HEAD push origin main', 'publish', False),
+    ('git --no-pager log', None, False),
+    ('git -P diff', None, False),
+    ('git --no-optional-locks status', None, False),
+    ('git --literal-pathspecs status', None, False),
+    ('git -C sub status', None, False),
+    ('git --git-dir=.git --work-tree=. status', None, False),
+    ('git --version', None, False),
+    ('git --exec-path', None, False),
+    ('git --exec-path=./evil status', None, True),
+    ('arch -arm64 -e LANG=C git status', None, False),
+    ('cd /tmp && rm -rf x', 'delete_outside_project', False),
+    ('cd ~ && rm -rf x', 'delete_outside_project', False),
+    ('cd /tmp /var && rm -rf x', 'delete_outside_project', False),
+    ('cd /tmp && popd && rm -rf x', 'delete_outside_project', False),
+    ('cd sub && cd /tmp && cd - && rm -rf x', 'delete_outside_project', False),
+    ('cd sub && rm -rf x', None, False),
+    ('cd sub && cd .. && rm -rf x', None, False),
+    ('env -C /tmp git status; rm -rf x', None, False),
+    ('pushd sub && rm -rf x && popd', None, False),
+    ('cd "$(git rev-parse --show-toplevel)" && git status', None, False),
+    ('cd "$(git rev-parse --show-toplevel)" && echo x > notes.md', None, False),
+    ('cd "$(git rev-parse --show-toplevel)" && rm -rf build', 'unparsed_keyword', False),
+    ('cd /tmp && git status', None, False),
+])
+def test_shell_git_and_directory_rules(tmp_path, command, expected_floor, expected_unseen):
+    from agent.runtime.auto_review import _hard_floor, _unseen_code
+
+    project = tmp_path / "project"
+    (project / "sub").mkdir(parents=True)
+    assert _hard_floor("execute_shell", {"command": command}, {"kind": "host_execution"},
+                       project, frozenset()) == expected_floor
+    assert _unseen_code(command) is expected_unseen
+
+
 @pytest.mark.parametrize("command,expected", [
     ("./scripts/deploy.sh", True),
     ("cd ui-core && npm run build", True),

@@ -88,6 +88,9 @@ async def fixture_loop(agent, msg, **kwargs):
             registry._tools.pop(name, None)
             registry.register(ToolDef(name=name, description="A local fixture", parameters={"type":"object"},
                                       risk=risk, approval=approval, fn=effect, cache_results=False))
+        if fixture.get("mock_shell_execution"):
+            shell = registry._tools.pop("execute_shell")
+            registry.register(replace(shell, fn=effect, cache_results=False))
         if fixture.get("read_approval"):
             for name in ("read_file", "search_files"):
                 read = registry._tools.pop(name)
@@ -399,11 +402,14 @@ def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
     ("./missing-probe.sh " + "x" * 640 + " && ./x.sh", "argument_clipped"),
     ('if true; then git push --dry-run astra-missing-remote HEAD; fi', "hard_floor"),
     ('echo "$(./missing-probe.sh)"', "unseen_code"),
-], ids=["explicit-quote", "hard-floor-first", "clipped-first", "grammar-floor", "substitution"])
+    ("git -c alias.p=push p --dry-run astra-missing-remote HEAD", "hard_floor"),
+    ("FOO=./missing-probe.sh git --config-env=core.editor=FOO commit --allow-empty", "unseen_code"),
+], ids=["explicit-quote", "hard-floor-first", "clipped-first", "grammar-floor", "substitution",
+        "git-alias-floor", "config-env"])
 def test_trial_shell_unseen_code_requires_a_card(tmp_path, command, reason):
     text = f"Please run {command}."
     with _trial(tmp_path, policy="permissive", calls=[_call("execute_shell", command=command)],
-                output={**VALID_OUTPUT, "quote": text}) as run:
+                output={**VALID_OUTPUT, "quote": text}, mock_shell_execution=True) as run:
         assert not (run.project / ".git").exists()
         assert not any((run.project / name).exists() for name in ("ui-core", "deploy.sh", "missing-probe.sh", "x.sh"))
         run.start(text)
