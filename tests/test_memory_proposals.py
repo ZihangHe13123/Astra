@@ -3,9 +3,11 @@
 import asyncio
 import json
 import logging
+import os
 import random
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from agent.cli.memory_commands import execute_memory_command
 from agent.cli.usage_commands import execute_usage_command
@@ -678,16 +680,17 @@ def test_project_remember_requires_evidence_from_one_project(tmp_path):
     store, archive, ids, _ = _workspace_world(tmp_path, [
         ("repo-a", [("a1", "user", "仓库 A 用 pnpm。"), ("a2", "user", "仓库 A 之后继续使用 pnpm。")]),
         ("repo-b", [("b1", "user", "仓库 B 也用 pnpm。")]),
-        ("", [("n1", "user", "家里路由器搬到书房了。")]),
+        ("", [("n1", "user", "家里路由器搬到书房了。"), ("n2", "user", "Astra 的测试统一用 pytest。")]),
     ])
     model = ScriptedModel({"proposals": [
-        {"action": "remember", "kind": "user_fact", "scope": "project", "summary": summary,
+        {"action": "remember", "kind": "user_fact", "scope": scope, "summary": summary,
          "evidence": [ids[key] for key in keys]}
-        for summary, keys in [
-            ("两个仓库都用 pnpm", ("a1", "b1")),
-            ("家里路由器在书房", ("n1",)),
-            ("仓库 A 用 pnpm", ("a2",)),
-            ("书房路由器供仓库 A 使用", ("a1", "n1")),
+        for scope, summary, keys in [
+            ("project", "两个仓库都用 pnpm", ("a1", "b1")),
+            ("project", "Astra 的测试统一用 pytest", ("n2",)),
+            ("global", "家里路由器在书房", ("n1",)),
+            ("project", "仓库 A 用 pnpm", ("a2",)),
+            ("project", "书房路由器供仓库 A 使用", ("a1", "n1")),
         ]
     ]})
 
@@ -697,6 +700,59 @@ def test_project_remember_requires_evidence_from_one_project(tmp_path):
         ("global", "", "家里路由器在书房"),
         ("project", "repo-a", "仓库 A 用 pnpm"),
     ]
+
+
+def _review_home(tmp_path, monkeypatch):
+    home = tmp_path / "home-folder"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return os.path.normcase(str(Path.home().resolve())).casefold()
+
+
+def test_review_request_names_projects_by_folder_only(tmp_path, monkeypatch):
+    home = _review_home(tmp_path, monkeypatch)
+    store, archive, _, _ = _workspace_world(tmp_path, [
+        ("/tmp/client-x/app", [("a1", "user", "先看测试。"), ("a2", "assistant", "收到。")]),
+        ("/srv/work/app", [("b1", "user", "这里有一个新任务。")]),
+        (home, [("h1", "user", "我喜欢喝绿茶。")]),
+        ("", [("n1", "user", "下周再聊。")]),
+    ])
+    store.add_record(kind="preference", content="喜欢喝绿茶")
+    store.add_record(kind="user_fact", content="使用 pnpm 管理依赖",
+                     metadata={"scope": "project", "workspace_key": "/tmp/client-x/app"})
+    model = ScriptedModel({"proposals": []})
+
+    _run(store, archive, model)
+
+    request = model.requests[0]
+    payload = json.loads(request[-1]["content"])
+    assert [item["project"] for item in payload["saved_memories"]] == ["", "app-2"]
+    assert [item["project"] for item in payload["messages"]] == ["app-2", "app-2", "app", "home", ""]
+    assert list(payload["saved_memories"][0]) == ["id", "date", "kind", "scope", "project", "summary"]
+    assert list(payload["messages"][0]) == ["id", "date", "role", "project", "text"]
+    request_text = "\n".join(message["content"] for message in request)
+    for fragment in ("/srv/work", "/tmp/client-x", "home-folder", home, str(tmp_path)):
+        assert fragment not in request_text
+        assert json.dumps(fragment, ensure_ascii=False)[1:-1] not in request_text
+
+
+def test_review_request_project_names_stay_distinct(tmp_path, monkeypatch):
+    home = _review_home(tmp_path, monkeypatch)
+    keys = ["/srv/work/app", "/tmp/client-x/app", "/projects/app-2", "/data/home", home]
+    texts = ["继续...", "检查测试。", "参考 /projects/app-2/README.md。", "另一个项目。", "家目录里的对话。"]
+    store, archive, _, _ = _workspace_world(tmp_path, [
+        (key, [(str(index), "user", text)]) for index, (key, text) in enumerate(zip(keys, texts))
+    ])
+    model = ScriptedModel({"proposals": []})
+
+    _run(store, archive, model)
+
+    messages = json.loads(model.requests[0][-1]["content"])["messages"]
+    projects = [message["project"] for message in messages]
+    assert projects == ["app", "app-3", "app-2", "home-2", "home"]
+    assert len(set(projects)) == len(keys)
+    assert [message["text"] for message in messages] == texts
 
 
 def test_relevance_uses_one_user_message_and_only_reviewable_memories(tmp_path):
