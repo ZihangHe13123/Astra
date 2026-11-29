@@ -16,6 +16,9 @@ export type LocalModeDefinition = {
 /** A memory change the background review proposed, waiting for /memory accept or dismiss by its id. */
 export type PendingProposal = { id: number; action: "remember" | "revise" | "forget"; summary: string };
 
+export type ConsolidationPauseReason =
+  | "" | "no_model" | "model_unavailable" | "model_unsupported" | "key_missing" | "consent_needed" | "mode_off";
+
 export type GenerationStats = {
   completion_tokens: number;
   elapsed_seconds: number;
@@ -308,8 +311,11 @@ export type PyEvent =
   | { type: "memory_notice"; event: "proposed"; count: number; summary: string }
   /** Today's model usage went over the person's daily budget (once a day). */
   | { type: "usage_notice"; message: string; day: string }
-  // The background review's mode; the answer to a /memory consolidation command adds message or error.
-  | { type: "memory_consolidation_status"; mode: "off" | "review" | "auto"; pending: number; proposals?: PendingProposal[]; message?: string; error?: string }
+  // The background review and its configured destination. A command answer adds message or error.
+  | { type: "memory_consolidation_status"; mode: "off" | "review" | "auto"; pending: number;
+      model: string; model_label: string; destination: "" | "local" | "cloud"; endpoint_host: string;
+      destination_id: string; egress: "" | "allowed" | "needed" | "not_needed";
+      ready: boolean; reason: ConsolidationPauseReason; proposals?: PendingProposal[]; message?: string; error?: string }
   | { type: "approval_shadow_status"; enabled: boolean; model: string; message: string; error: string }
   | { type: "memory_recall"; count: number; items: string[] }
   // The WeChat channel (iLink). qr is present while a login code waits to be scanned; the answer to a /weixin command adds message or error.
