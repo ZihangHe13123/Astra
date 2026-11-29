@@ -56,6 +56,12 @@ if fixture.get("hold_commit"):
         return resolve(self, request_id, decision, **kwargs)
     ApprovalInbox.resolve = gated_resolve
 
+if fixture.get("fail_review_finish"):
+    def fail_review_finish(self, request_id, outcome):
+        (root / "review-finish-attempted").touch()
+        raise OSError("fixture review completion failed")
+    ApprovalInbox.finish_shadow_review = fail_review_finish
+
 if fixture.get("mock_sandbox"):
     from agent.sandbox.router import SandboxRouter
     def mock_switch(self, mode):
@@ -1035,8 +1041,9 @@ def test_report_counts_automatic_approvals_without_review(tmp_path, monkeypatch)
                            "updated_at,request_json) VALUES(?,?,?,'approved','once',?,?)",
                            [(rid, source, created, today, '{"private":"NEVER_PRINT_THIS"}')
                             for rid, source, created in cases])
-            db.execute("INSERT INTO auto_review_shadow (request_id,created_at,tool,rule_verdict,mode) "
-                       "VALUES ('reviewed',?,'example','none','auto')", (earlier,))
+            db.execute("INSERT INTO auto_review_shadow (request_id,created_at,tool,rule_verdict,mode,"
+                       "applied,final_verdict,completed_at) "
+                       "VALUES ('reviewed',?,'example','none','auto','auto_allowed','allow',?)", (earlier, today))
             report = make_report(db)
             assert report["auto"]["auto_without_review"] == {"count": 2, "request_ids": ["older-rule", "model"]}
             assert "NEVER_PRINT_THIS" not in json.dumps(report)
@@ -1049,6 +1056,78 @@ def test_report_counts_automatic_approvals_without_review(tmp_path, monkeypatch)
             }
     finally:
         inbox.close()
+
+
+def test_report_lists_unfinished_reviews(tmp_path, monkeypatch):
+    from agent.runtime.approval_inbox import ApprovalInbox
+
+    monkeypatch.setenv("AGENT_TIMEZONE", "Asia/Singapore")
+    old = "2026-11-27T15:59:00+00:00"
+    now = "2026-11-27T16:00:00+00:00"
+    marker = "NEVER_PRINT_UNFINISHED_REVIEW_SOURCE"
+    cases = [
+        ("auto-done", "auto_model", "auto", "auto_allowed", True, now),
+        ("auto-unfinished", "auto_model", "auto", None, False, now),
+        ("auto-unapplied", "auto_rule", "auto", None, True, now),
+        ("card-unfinished", "gui", "auto", None, False, now),
+        ("old-unfinished", "gui", "auto", None, False, old),
+        ("shadow-unfinished", "gui", "shadow", None, False, now),
+        ("shadow-done", "gui", "shadow", None, True, now),
+    ]
+    inbox = ApprovalInbox(tmp_path / "approvals.db")
+    try:
+        with closing(sqlite3.connect(inbox.path)) as db:
+            for rid, source, mode, applied, finished, created in cases:
+                db.execute("INSERT INTO approval_requests (request_id,decision_source,created_at,state,decision,"
+                           "updated_at,request_json) VALUES(?,?,?,'approved','once',?,?)",
+                           (rid, source, created, now, json.dumps({"private": marker})))
+                db.execute("INSERT INTO auto_review_shadow (request_id,created_at,tool,rule_verdict,mode,"
+                           "applied,final_verdict,reason,completed_at) VALUES(?,?,'example','none',?,?,?,?,?)",
+                           (rid, created, mode, applied, "allow" if finished else None, marker,
+                            now if finished else None))
+            report = make_report(db)
+            auto = report["auto"]
+            assert auto["auto_allowed_by_tool"] == {"example": 1}
+            assert auto["auto_without_review"] == {
+                "count": 2, "request_ids": ["auto-unapplied", "auto-unfinished"],
+            }
+            assert auto["unfinished_reviews"] == {
+                "count": 3, "request_ids": ["old-unfinished", "auto-unfinished", "card-unfinished"],
+            }
+            assert report["unfinished_reviews"] == {"count": 1, "request_ids": ["shadow-unfinished"]}
+            assert report["valid_samples"] == 1
+            assert make_report(db, "2026-11-28")["auto"]["unfinished_reviews"] == {
+                "count": 2, "request_ids": ["auto-unfinished", "card-unfinished"],
+            }
+            auto_approvals = sum(source in {"auto_model", "auto_rule"} for _, source, *_ in cases)
+            assert sum(auto["auto_allowed_by_tool"].values()) + auto["auto_without_review"]["count"] == auto_approvals
+            assert marker not in json.dumps(report)
+
+            for column in ("mode", "applied", "card_reason", "sampled"):
+                db.execute(f"ALTER TABLE auto_review_shadow DROP COLUMN {column}")
+            legacy = make_report(db)
+            assert legacy["auto"]["auto_without_review"] == {"count": 1, "request_ids": ["auto-unfinished"]}
+    finally:
+        inbox.close()
+
+
+def test_report_tracks_an_auto_approval_when_its_review_write_fails(tmp_path):
+    with _trial(tmp_path, rate=0, calls=[_call()], fail_review_finish=True) as run:
+        run.start()
+        assert not run.result()["code"]
+        assert run.executions() == ["candidate"]
+        assert run.decisions() == [("approved", "once", "auto_model")]
+        assert run.card_ids() == []
+        _poll((run.root / "review-finish-attempted").exists)
+
+        row, = _rows(run.db)
+        assert (row["mode"], row["applied"], row["completed_at"]) == ("auto", None, None)
+        with closing(sqlite3.connect(run.db)) as db:
+            auto = make_report(db)["auto"]
+        assert auto["auto_allowed_by_tool"] == {}
+        expected = {"count": 1, "request_ids": [row["request_id"]]}
+        assert auto["auto_without_review"] == expected
+        assert auto["unfinished_reviews"] == expected
 
 
 def test_report_handles_legacy_approvals_without_a_decision_source(tmp_path):

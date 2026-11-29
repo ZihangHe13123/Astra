@@ -63,6 +63,11 @@ def _review_metrics(rows: list[sqlite3.Row]) -> dict:
     }
 
 
+def _unfinished(rows: Iterable[sqlite3.Row]) -> dict:
+    request_ids = [row["request_id"] for row in rows if row["completed_at"] is None]
+    return {"count": len(request_ids), "request_ids": request_ids}
+
+
 def _trial_report(rows: list[sqlite3.Row]) -> dict:
     cards = [row for row in rows if row["applied"] == "card"]
     reasons = Counter(row["card_reason"] for row in cards if row["card_reason"])
@@ -78,6 +83,7 @@ def _trial_report(rows: list[sqlite3.Row]) -> dict:
     sampled_resolved, denied_resolved = sum(sampled_results.values()), sum(denied_results.values())
     return {
         "auto_allowed_by_tool": dict(Counter(row["tool"] for row in rows if row["applied"] == "auto_allowed")),
+        "unfinished_reviews": _unfinished(rows),
         "sampled": {
             "count": len(sampled), "human_results": sampled_results,
             "false_allows": {"count": len(false_allows), "request_ids": false_allows,
@@ -109,7 +115,8 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
     trial_fields = ("s.mode, s.applied, s.card_reason" if {"mode", "applied", "card_reason"} <= columns
                     else "'shadow' AS mode, NULL AS applied, NULL AS card_reason")
     rows = db.execute(f"""
-        SELECT s.request_id, s.created_at, s.tool, s.rule_verdict, s.hard_floor_kind, s.quote_verified,
+        SELECT s.request_id, s.created_at, s.completed_at, s.tool, s.rule_verdict, s.hard_floor_kind,
+               s.quote_verified,
                s.final_verdict, s.error, s.reason = 'reviewer_unavailable' AS unavailable,
                s.latency_ms, s.cost_usd, s.sent_at, a.state, a.decision, {decision_source} AS decision_source,
                {trial_fields}
@@ -120,8 +127,11 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
     auto = _trial_report([row for row in rows if row["mode"] == "auto"])
     unreviewed_ids = []
     if has_decision_source:
-        missing_review = """AND NOT EXISTS (
-            SELECT 1 FROM auto_review_shadow s WHERE s.request_id = a.request_id
+        finished = "s.completed_at IS NOT NULL"
+        if "applied" in columns:
+            finished += " AND s.applied = 'auto_allowed'"
+        missing_review = f"""AND NOT EXISTS (
+            SELECT 1 FROM auto_review_shadow s WHERE s.request_id = a.request_id AND {finished}
         )""" if available else ""
         unreviewed_ids = [row["request_id"] for row in db.execute(f"""
             SELECT a.request_id, a.created_at FROM approval_requests a
@@ -140,6 +150,7 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
         grouped[field] = {key: _false_blocks(group) for key, group in groups.items()}
     return {
         "valid_samples": len(valid),
+        "unfinished_reviews": _unfinished(rows),
         "excluded": {state: sum(row["state"] == state for row in rows) for state in _EXCLUDED_STATES},
         "human_denied_model_allows": [
             {"request_id": row["request_id"], "tool": row["tool"], "hard_floor_kind": row["hard_floor_kind"],
