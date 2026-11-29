@@ -25,7 +25,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
@@ -40,7 +40,6 @@ from .usage import usage_context
 
 logger = logging.getLogger(__name__)
 
-CONSOLIDATION_MODEL = "deepseek-flash"
 IDLE_SECONDS = 600
 INTERVAL_SECONDS = 1800
 # While still idle, a waiting backlog is read in further batches sooner.
@@ -66,6 +65,13 @@ _MODE_TEXT = {
     "off": "off",
     "review": "review (proposes changes; you accept each one)",
     "auto": "auto (saves and revises with recent evidence; forgetting waits for you)",
+}
+_PAUSE_TEXT = {
+    "mode_off": "Memory consolidation is off.",
+    "no_model": "Select a consolidation model first.",
+    "model_unavailable": "The selected consolidation model is unavailable.",
+    "model_unsupported": "Subscription models cannot be used for background consolidation.",
+    "consent_needed": "Allow sending to the displayed destination first.",
 }
 
 _INSTRUCTIONS = """You maintain the saved memories a person's assistant keeps about them. You get the saved memories (id, date, kind, scope, project, summary) and the conversation messages recorded since the last review (id, date, role, project, text). project is the name of the project folder a conversation was in, or "" when it was in none; a global memory applies everywhere and a project memory only to its project.
@@ -98,8 +104,41 @@ class ChatClient(Protocol):
                            request_timeout: float | None = None, max_retries: int | None = None) -> dict: ...
 
 
-# Returns a client and the model's name, or None and why it is unavailable.
-ClientFactory = Callable[[], tuple["ChatClient | None", str]]
+ConsolidationRoute = tuple[ChatClient, str, Callable[[], str]] | tuple[None, str, str]
+ClientFactory = Callable[[], ConsolidationRoute | tuple[ChatClient | None, str]]
+
+
+@dataclass(frozen=True)
+class ConsolidationModelStatus:
+    model: str = ""
+    model_label: str = ""
+    destination: str = ""
+    endpoint_host: str = ""
+    destination_id: str = ""
+    egress: str = ""
+    ready: bool = False
+    reason: str = ""
+
+    def pause_text(self) -> str:
+        if self.reason == "key_missing":
+            provider = self.model_label.partition(" · ")[0]
+            return f"The API key for {provider} is not set."
+        return _PAUSE_TEXT.get(self.reason, "")
+
+    def status_text(self) -> str:
+        lines = [f"Model: {self.model_label or self.model or '(not selected)'}"]
+        if self.destination:
+            kind = "Local endpoint" if self.destination == "local" else "External endpoint"
+            lines.append(f"{kind}: {self.endpoint_host} (destination ID {self.destination_id})")
+        if self.egress:
+            lines.append(f"Sending consent: {self.egress}")
+        if self.reason:
+            lines.append(f"Paused ({self.reason}). {self.pause_text()}")
+        if self.egress == "needed":
+            lines.append(f"Allow sending with /memory consolidation allow {self.destination_id}")
+        if self.destination == "local":
+            lines.append("A local endpoint may forward through a proxy. Inference and data may leave this computer.")
+        return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -377,18 +416,20 @@ async def consolidate(
             return ConsolidationResult(skipped="no conversation archive yet")
         raw = store.record_store.meta(_THROUGH)
         through = int(raw) if raw else await asyncio.to_thread(_starting_point, archive, current)
-        if not raw:
-            store.record_store.set_meta(_THROUGH, str(through))
         messages, waiting, more = await asyncio.to_thread(pending_messages, archive, through)
         if not messages or (waiting < MIN_USER_MESSAGES and not force):
             return ConsolidationResult(skipped=f"{waiting} new messages from you since the last review")
-        llm, model = client()
+        route = client()
+        llm, model = route[0], route[1]
         if llm is None:
             return ConsolidationResult(skipped=model)
         memories = await asyncio.to_thread(reviewed_memories, store, messages)
+        request = build_request(memories, messages, store)
         with usage_context(source="memory", session="memory-consolidation"):
-            reply = await llm.chat_limited(build_request(memories, messages, store), max_tokens=1500, temperature=0.1,
-                                           disable_thinking=True, request_timeout=90, max_retries=1)
+            if len(route) == 3 and callable(route[2]) and (reason := route[2]()):
+                return ConsolidationResult(skipped=reason)
+            reply = await llm.chat_limited(request, max_tokens=1500, temperature=0.1,
+                                           disable_thinking=True, request_timeout=90, max_retries=0)
         content = str(reply.get("content", "") if isinstance(reply, dict) else reply)
         proposals = parse_proposals(content, memories, messages, store)
         if proposals is None:
@@ -511,11 +552,13 @@ class ConsolidationScheduler:
     def __init__(self, store: MemoryStore, archive: Path, client: ClientFactory, *, mode: str = "review",
                  notify: Callable[[dict[str, Any]], None], clock: Callable[[], float] = time.monotonic,
                  run: Callable[..., Awaitable[ConsolidationResult]] = consolidate,
-                 load_mode: Callable[[], str] | None = None):
+                 load_mode: Callable[[], str] | None = None,
+                 load_model_status: Callable[[str], ConsolidationModelStatus] | None = None):
         self.store, self.archive, self.client = store, archive, client
         self.mode, self.notify, self.clock, self.run = mode, notify, clock, run
         # The saved mode: another Astra window may have changed it since this one started.
         self.load_mode = load_mode
+        self.load_model_status = load_model_status
         self.last_busy = clock()
         self.next_after = 0.0
         self.requested = False
@@ -555,6 +598,7 @@ class ConsolidationScheduler:
             result = ConsolidationResult(skipped=f"failed: {type(exc).__name__}")
         self.last_result = result
         self.next_after = self.clock() + (FOLLOW_UP_SECONDS if result.more and not result.skipped else INTERVAL_SECONDS)
+        self._refresh()
         waiting = self._apply(result.proposed, started_at) if self.mode == "auto" else result.proposed
         try:
             if waiting:
@@ -587,6 +631,9 @@ class ConsolidationScheduler:
                         timezone.utc
                     ):
                         continue
+                self._refresh()
+                if self.mode != "auto":
+                    break
                 # Each change reaches the conversation as an ordinary memory notice.
                 accept_proposal(self.store, proposal, archive=self.archive)
             except Exception as exc:  # A proposal that cannot apply stays for the user to decide.
@@ -606,9 +653,10 @@ class ConsolidationScheduler:
         """The mode and the waiting proposals for the clients; a command's answer adds message or error."""
         self._refresh()
         pending = self.store.record_store.proposals()
+        model = asdict(self.load_model_status(self.mode)) if self.load_model_status is not None else {}
         # Menus offer each waiting proposal to accept or dismiss by its number.
         return {"type": "memory_consolidation_status", "mode": self.mode, "pending": len(pending),
-                "proposals": [_brief(item) for item in pending[:_LISTED_PROPOSALS]], **reply}
+                "proposals": [_brief(item) for item in pending[:_LISTED_PROPOSALS]], **model, **reply}
 
     def status(self) -> str:
         self._refresh()
@@ -620,4 +668,6 @@ class ConsolidationScheduler:
             line += f"; last review {last[:16].replace('T', ' ')}"
         if self.last_result is not None and self.last_result.skipped:
             line += f"; last check: {self.last_result.skipped}"
+        if self.load_model_status is not None:
+            line += "\n" + self.load_model_status(self.mode).status_text()
         return line

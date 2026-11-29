@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from agent.runtime.memory_retainer import MemoryRetainer
 
 
+CONSOLIDATION_USAGE = "/memory consolidation [off|review|auto|now|model <key>|model none|allow <destination_id>|revoke]"
 MEMORY_USAGE = (
     "Usage:\n"
     "  /memory\n"
@@ -27,7 +28,7 @@ MEMORY_USAGE = (
     "  /memory proposals        # changes proposed by consolidation\n"
     "  /memory accept <n|all>\n"
     "  /memory dismiss <n|all>\n"
-    "  /memory consolidation [off|review|auto|now]"
+    f"  {CONSOLIDATION_USAGE}"
 )
 
 
@@ -60,20 +61,31 @@ def _consolidation_command(
     if action == "proposals":
         return format_proposals(pending), ""
     if action == "consolidation":
+        from agent.cli.memory_consolidation_preferences import (
+            allow_consolidation_egress, revoke_consolidation_egress, save_consolidation_model,
+            save_memory_consolidation_mode,
+        )
+
         if scheduler is None:
             return "", "Memory consolidation runs in the desktop and terminal app."
         choice = args[0].lower() if args else "status"
         choice = "review" if choice == "on" else choice  # on meant review before auto existed
         if choice in {"off", "review", "auto"}:
-            from agent.cli.memory_consolidation_preferences import save_memory_consolidation_mode
-
             save_memory_consolidation_mode(choice)
             scheduler.mode = choice
         elif choice == "now":
             scheduler.request()
             return "A memory review starts at the next idle moment.", ""
+        elif choice == "model" and len(args) == 2:
+            save_consolidation_model(args[1])
+        elif choice == "allow" and len(args) <= 2:
+            message = allow_consolidation_egress(args[1] if len(args) == 2 else "")
+            if message:
+                return f"{message}\n{scheduler.status()}", ""
+        elif choice == "revoke" and len(args) == 1:
+            revoke_consolidation_egress()
         elif choice != "status":
-            return "", "Usage: /memory consolidation [off|review|auto|now]"
+            return "", f"Usage: {CONSOLIDATION_USAGE}"
         return scheduler.status(), ""
     wanted = {"all"} if args and args[0].lower() == "all" else {arg.upper().lstrip("P") for arg in args}
     chosen = [item for item in pending if "all" in wanted or str(item["id"]) in wanted]

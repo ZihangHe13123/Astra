@@ -9,6 +9,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from agent.cli.memory_commands import execute_memory_command
 from agent.cli.usage_commands import execute_usage_command
 from agent.runtime import memory_proposals
@@ -510,6 +512,44 @@ def test_the_scheduler_follows_the_saved_mode_and_reports_it(tmp_path):
     saved[0] = "auto"
     assert scheduler.status_event(message="ok") == {
         "type": "memory_consolidation_status", "mode": "auto", "pending": 0, "proposals": [], "message": "ok"}
+
+
+@pytest.mark.parametrize(("change_at", "applied"), [("reply", 0), ("first_apply", 1)])
+def test_auto_pass_reads_the_saved_mode_before_applying_each_proposal(tmp_path, monkeypatch, change_at, applied):
+    from agent.cli.memory_consolidation_preferences import load_memory_consolidation_mode, save_memory_consolidation_mode
+
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    save_memory_consolidation_mode("auto")
+    store, archive, ids, changes = _world(tmp_path, CHAT)
+
+    def answer(_request):
+        if change_at == "reply":
+            save_memory_consolidation_mode("review")
+        return {"proposals": [
+            {"action": "remember", "kind": "preference", "summary": "Uses pnpm", "evidence": [ids["u1"]]},
+            {"action": "remember", "kind": "user_fact", "summary": "Parks in B2", "evidence": [ids["u2"]]},
+        ]}
+
+    def saved(change):
+        changes.append(change)
+        if change_at == "first_apply" and len(changes) == 1:
+            save_memory_consolidation_mode("review")
+
+    store.on_change = saved
+    model = ScriptedModel(answer)
+    scheduler = ConsolidationScheduler(store, archive, lambda: (model, "scripted"), mode="auto",
+                                       load_mode=load_memory_consolidation_mode, notify=lambda event: None)
+
+    async def run():
+        scheduler.request()
+        scheduler.tick(busy=False)
+        assert scheduler.task is not None
+        await scheduler.task
+
+    asyncio.run(run())
+    assert len(changes) == applied
+    assert len(store.record_store.proposals()) == 2 - applied
+    assert len(model.requests) == 1
 
 
 def test_only_one_astra_reviews_at_a_time(tmp_path):

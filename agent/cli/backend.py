@@ -211,7 +211,9 @@ from agent.cli.context_index_preferences import load_context_index_preferences
 from agent.cli.browser_commands import execute_browser_command
 from agent.cli.computer_commands import ComputerStateEmitter, approval_choices, execute_computer_command
 from agent.cli.memory_commands import execute_memory_command
-from agent.cli.memory_consolidation_preferences import consolidation_client, load_memory_consolidation_mode
+from agent.cli.memory_consolidation_preferences import (
+    consolidation_client, consolidation_model_status, load_memory_consolidation_mode,
+)
 from agent.cli.guidance_commands import execute_guidance_or_skill_command, guidance_command_busy
 from agent.cli.learning_commands import execute_learning_command
 from agent.cli.conversation_commands import register_conversation_tools
@@ -1022,6 +1024,7 @@ async def _main(startup_started: float):
     consolidation = ConsolidationScheduler(
         memory_store, configured_session_recall_path(), consolidation_client,
         mode=load_memory_consolidation_mode(), notify=_send, load_mode=load_memory_consolidation_mode,
+        load_model_status=consolidation_model_status,
     )
     register_goal_tools(
         tools,

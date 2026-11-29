@@ -105,7 +105,7 @@ rewritten on upgrade; use `/memory inspect`, `correct` and `forget` to review th
 Memory consolidation reviews new conversations while Astra is idle and proposes
 changes. When the desktop or terminal app has
 had no turn for 10 minutes and you have sent at least four messages since the
-last review (at most every 30 minutes), DeepSeek Flash reads those messages
+last review (at most every 30 minutes), the selected consolidation model reads those messages
 (your own in full, the assistant's shortened) with what memory already holds,
 and proposes up to five changes: remember a lasting fact or preference you
 stated, revise a memory a later statement changed, or forget one you withdrew.
@@ -123,9 +123,26 @@ as ordinary saved-memory changes with that message as the source, and
 `/memory dismiss <n|all>` drops them. In the terminal menu, each waiting
 proposal is offered after `/memory proposals`, `accept` and `dismiss`, and the
 desktop command palette offers them under accept and dismiss. The first review reads only the last
-three days. Conversations are sent to DeepSeek and need a DeepSeek key; the
-archive holds only your messages and the assistant's replies, never tool
-output, and Minimal, bar and installed local modes are not recorded. Consolidation has
+three days. The archive holds your messages and the assistant's replies.
+It excludes tool output and conversations in Minimal, bar and installed local modes.
+
+Select a model in Settings → 记忆整理 or run `/memory consolidation model <key>`.
+Existing installations start without a model or sending consent. External
+endpoints require separate consent for the displayed destination.
+`/memory consolidation` shows its host, destination ID and the full
+`/memory consolidation allow <destination_id>` command. Selecting another model at
+the same destination retains consent. A different destination requires consent
+again. Use `/memory consolidation revoke` to withdraw it. Astra checks consent
+again before handing each batch to the client. A request already handed off
+can continue through the provider's transport.
+Local endpoints at `localhost`, `127.0.0.1` and `::1` need no separate consent.
+A local endpoint may forward through a proxy. Inference and data may leave
+this computer. The Codex and Claude Code subscription routes are unavailable
+for background consolidation.
+Without a selected, available model, a required API key or the required
+sending consent, consolidation pauses without advancing the archive cursor.
+
+Consolidation has
 three modes. `review`, the default, only proposes: nothing changes until you
 accept. `auto` applies remember and revise proposals at once; each change shows
 as an ordinary memory notice marked 记忆整理, a revised memory keeps its old
@@ -134,8 +151,9 @@ Forget proposals still wait for you. `off` stops the reviews.
 `/memory consolidation off|review|auto` sets the mode (an earlier `on` reads as
 `review`), also during a reply, and `now` runs a review at the next idle moment.
 In the desktop app the same three choices are under Settings → 记忆整理, with
-the number of proposals waiting. The mode is saved for the installation, and
-every open session follows it from its next review.
+the number of proposals waiting. The settings apply across the installation.
+If you switch from auto to review during a request, its proposals wait for your
+approval.
 Semantic recall treats ordinary English words in Chinese questions as soft terms;
 explicit literals and code identifiers still constrain matching results.
 
@@ -230,7 +248,7 @@ into place, so a link at that name is replaced, never written through.
 /memory proposals
 /memory accept <n|all>
 /memory dismiss <n|all>
-/memory consolidation [off|review|auto|now]
+/memory consolidation [off|review|auto|now|model <key>|model none|allow <destination_id>|revoke]
 ```
 
 The model can use the `memory` tool to maintain the same stores. Credential-like
