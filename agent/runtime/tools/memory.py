@@ -6,11 +6,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from ..hooks import ToolDecision
 from ..memory import (
-    CONVERSATION_FIELDS, CORE_SCOPES, MEMORY_KINDS, MEMORY_SCOPES, WORKING_FIELDS, MemoryStore,
-    current_workspace_key,
+    CONVERSATION_FIELDS, CORE_FILES, CORE_SCOPES, MEMORY_KINDS, MEMORY_SCOPES, MEMORY_SUMMARY_CHARS,
+    WORKING_FIELDS, MemoryStore, _safe_memory_text, current_workspace_key,
 )
+from ..memory_records import MemoryRecord
 from ..tool_failure import ToolFailure
 from .registry import ToolDef, ToolRegistry
 
@@ -20,6 +20,7 @@ _UNSHOWN_FIELDS = ("goal", "plan", "progress", "artifacts")
 
 # Writes that persist across conversations, and what can bring outside text into a turn.
 _DURABLE_WRITES = frozenset({"remember", "revise", "core_add"})
+_DEFAULT_SCOPE = "memory"
 _DELIVERED = frozenset({"delegate", "peer_message", "background_run", "background_completion"})
 _INGESTING_GROUPS = frozenset({"web", "browser", "mail", "calendar"})
 # A search shows this many memories, and waits this long for Hindsight's.
@@ -64,6 +65,48 @@ def _record_date(created_at: object) -> str:
         return datetime.fromisoformat(str(created_at).strip().replace("Z", "+00:00")).date().isoformat()
     except ValueError:
         return ""
+
+
+def _saved_memory_id(value: object) -> str:
+    return str(value or "").strip().lstrip("#")
+
+
+def _saved_scope(scope: str) -> str:
+    return scope if scope in MEMORY_SCOPES else "global"
+
+
+def _saved_scope_label(scope: object, workspace: object) -> str:
+    if scope != "project":
+        return "全局记忆"
+    folder = re.split(r"[\\/]", str(workspace or "").rstrip("\\/"))[-1]
+    return f"项目记忆（{folder}）" if folder else "项目记忆"
+
+
+def _record_scope_label(record: MemoryRecord) -> str:
+    return _saved_scope_label(record.metadata.get("scope"), record.metadata.get("workspace_key"))
+
+
+def _human_request(
+    *, kind: str, title: str, summary: str, effect: str, question: str, target: str,
+    arguments: dict[str, str], scope: str = "", detail: str = "",
+) -> dict[str, Any]:
+    request = {
+        "kind": kind,
+        "operation": summary,
+        "target": target,
+        "reason": effect,
+        "approval_title": title,
+        "approval_summary": summary,
+        "approval_effect": effect,
+        "approval_question": question,
+        "approval_boundary": "仅限这一次调用，每次都需要你本人确认。",
+        "arguments": arguments,
+    }
+    if scope:
+        request["scope"] = scope
+    if detail:
+        request["detail"] = detail
+    return request
 
 
 def register_memory_tools(
@@ -138,13 +181,12 @@ def register_memory_tools(
         return "\n".join(lines)
 
     async def _saved_memory(action: str, args: dict[str, Any], current_session: str) -> str | ToolFailure:
-        memory_id = str(args.get("memory_id") or "").strip().lstrip("#")
+        memory_id = _saved_memory_id(args.get("memory_id"))
         content = str(args.get("content") or "")
         summary = str(args.get("summary") or "")
         try:
             if action == "remember":
-                scope = str(args.get("scope") or "")
-                scope = scope if scope in MEMORY_SCOPES else "global"
+                scope = _saved_scope(str(args.get("scope") or ""))
                 record, created = store.remember(
                     kind=str(args.get("kind") or ""), summary=summary, content=content, scope=scope,
                     workspace_key=(workspace_key or current_workspace_key)(),
@@ -181,7 +223,7 @@ def register_memory_tools(
 
     async def _memory(
         action: str,
-        scope: str = "memory",
+        scope: str = _DEFAULT_SCOPE,
         content: str = "",
         memory_id: str = "",
         field: str = "",
@@ -259,6 +301,130 @@ def register_memory_tools(
             store.clear_working(current_session)
             return f"Cleared working memory for session {current_session}."
         return _invalid(f"Unknown memory action: {action}", "Use one of the actions listed in the tool schema.")
+
+    def _active_memory(memory_id: str) -> MemoryRecord | None:
+        try:
+            return store.resolve_record(memory_id, active_only=True)
+        except ValueError:
+            return None
+
+    def _forget_request(memory_id: str) -> dict[str, Any]:
+        record = _active_memory(memory_id)
+        if record is not None:
+            short_id = record.record_id[:8]
+            summary = f"忘记 #{short_id} {store.memory_summary(record)}"
+            effect = "这条记忆会被标为已忘记，之后不再出现在记忆索引和搜索结果里。"
+            target = record.content
+            scope = _record_scope_label(record)
+            detail = f"#{short_id} · {record.kind} · 保存于 {_record_date(record.created_at)}"
+        else:
+            summary = f"忘记 #{memory_id}"
+            effect = "找不到这条记忆；批准后这次调用会失败，不会改动任何记忆。"
+            target = f"#{memory_id}（找不到这条记忆）"
+            scope = detail = ""
+        return _human_request(
+            kind="memory_forget", title="忘记一条已保存的记忆", summary=summary, effect=effect,
+            question="允许忘记这条记忆吗？", target=target, scope=scope, detail=detail,
+            arguments={"action": "forget", "memory_id": record.record_id if record is not None else memory_id},
+        )
+
+    def _core_remove_request(memory_id: str) -> dict[str, Any]:
+        try:
+            item = store.resolve_core(memory_id)
+        except ValueError:
+            item = None
+        if item is not None:
+            item_id = str(item["id"])
+            filename = CORE_FILES[str(item["scope"])]
+            summary = f"从 {filename} 删除 #{item_id}"
+            effect = f"这条核心记忆会从 {filename} 中直接删除，不保留历史，无法恢复。"
+            target = str(item["content"])
+            scope = f"核心记忆 {filename}"
+            detail = f"#{item_id}"
+        else:
+            item_id = memory_id.lstrip("#") or memory_id
+            summary = f"删除核心记忆 #{item_id}"
+            effect = "找不到这条核心记忆，或 id 前缀匹配不唯一；批准后这次调用会失败，不会改动任何文件。"
+            target = f"#{item_id}（找不到这条核心记忆，或 id 前缀匹配不唯一）"
+            scope = detail = ""
+        return _human_request(
+            kind="memory_core_remove", title="删除一条核心记忆", summary=summary, effect=effect,
+            question="允许删除这条核心记忆吗？", target=target, scope=scope, detail=detail,
+            arguments={"action": "core_remove", "memory_id": item_id},
+        )
+
+    def _outside_write_request(action: str, args: dict, source: str) -> dict[str, Any] | None:
+        memory_id = _saved_memory_id(args.get("memory_id"))
+        scope = str(args.get("scope", _DEFAULT_SCOPE))
+        kind = str(args.get("kind") or "")
+        content = str(args.get("content") or "")
+        summary = str(args.get("summary") or "")
+        if (action == "revise" and not memory_id) or (action == "core_add" and scope not in CORE_SCOPES):
+            return None
+        if action == "remember" and kind not in MEMORY_KINDS:
+            return None
+        try:
+            if action == "core_add":
+                content = _safe_memory_text(content, max_chars=600)
+            elif action == "remember":
+                content = _safe_memory_text(content or summary, max_chars=4000)
+                summary = _safe_memory_text(summary, max_chars=MEMORY_SUMMARY_CHARS)
+            else:
+                content = _safe_memory_text(content, max_chars=4000)
+                if summary:
+                    summary = _safe_memory_text(summary, max_chars=MEMORY_SUMMARY_CHARS)
+        except ValueError:
+            return None
+
+        effect = f"这一回合读过外部内容（{source}）。外部文字可能想把自己写进长期记忆。"
+        if action == "remember":
+            scope = _saved_scope(scope)
+            workspace = (workspace_key or current_workspace_key)() if scope == "project" else ""
+            return _human_request(
+                kind="memory_outside_write", title="保存记忆（这一回合读过外部内容）",
+                summary=f"保存记忆：{summary}", effect=effect, question="允许保存这条记忆吗？",
+                target=content, scope=_saved_scope_label(scope, workspace), detail=f"类型：{kind}；摘要：{summary}",
+                arguments={"action": action, "kind": kind, "scope": scope, "summary": summary, "content": content},
+            )
+        if action == "core_add":
+            filename = CORE_FILES[scope]
+            return _human_request(
+                kind="memory_outside_write", title="添加核心记忆（这一回合读过外部内容）",
+                summary=f"添加到 {filename}：{content[:MEMORY_SUMMARY_CHARS]}", effect=effect,
+                question="允许添加这条核心记忆吗？", target=content, scope=f"核心记忆 {filename}",
+                detail=f"每次对话都会加载 {filename} 里的内容。",
+                arguments={"action": action, "scope": scope, "content": content},
+            )
+        previous = _active_memory(memory_id)
+        if previous is not None:
+            short_id = previous.record_id[:8]
+            detail = f"修订对象：#{short_id} {store.memory_summary(previous)}\n旧内容：{previous.content}"
+            scope = _record_scope_label(previous)
+        else:
+            short_id = memory_id
+            detail = f"修订对象：#{memory_id}（找不到这条记忆，批准后这次调用会失败）"
+            scope = ""
+        return _human_request(
+            kind="memory_outside_write", title="修订记忆（这一回合读过外部内容）",
+            summary=f"修订 #{short_id}", effect=effect, question="允许修订这条记忆吗？",
+            target=content, scope=scope, detail=detail,
+            arguments={"action": action, "memory_id": previous.record_id if previous is not None else memory_id,
+                       "summary": summary, "content": content},
+        )
+
+    def _human_approval(args: dict) -> dict[str, Any] | None:
+        action = str(args.get("action") or "")
+        if action == "forget":
+            memory_id = _saved_memory_id(args.get("memory_id"))
+            return _forget_request(memory_id) if memory_id else None
+        if action == "core_remove":
+            memory_id = str(args.get("memory_id") or "").strip()
+            return _core_remove_request(memory_id) if memory_id else None
+        if action in _DURABLE_WRITES and messages is not None:
+            source = outside_content(list(messages()), registry)
+            if source:
+                return _outside_write_request(action, args, source)
+        return None
 
     registry.register(ToolDef(
         name="memory",
@@ -376,18 +542,7 @@ def register_memory_tools(
         idempotent=False,
         sandboxed=False,
         group="memory",
+        manual_approval_check=_human_approval,
+        permission_check=lambda args: None,
+        permission_grant=lambda args, request, decision: None,
     ))
-
-    def _decide(name: str, args: dict, tool_def: Any) -> ToolDecision | None:
-        if name != "memory":
-            return None
-        action = str(args.get("action") or "")
-        if action == "forget":
-            return ToolDecision.ask("Forget a saved memory")
-        if action in _DURABLE_WRITES and messages is not None:
-            source = outside_content(list(messages()), registry)
-            if source:
-                return ToolDecision.ask(f"Save memory in a turn that read outside content ({source})")
-        return None
-
-    registry.hooks.on_tool_decision(_decide)

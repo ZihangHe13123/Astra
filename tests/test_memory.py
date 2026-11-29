@@ -374,6 +374,13 @@ def test_working_prompt_only_injects_conversation_state_not_legacy_execution_sta
 def test_memory_tool_and_slash_commands_share_the_store(tmp_path):
     store = MemoryStore(tmp_path / "memory.db")
     registry = ToolRegistry()
+    cards = []
+
+    async def approve(request):
+        cards.append(request)
+        return "once"
+
+    registry.set_approval_handler(approve)
     register_memory_tools(registry, store, session_id=lambda: "session-a")
 
     async def scenario():
@@ -437,11 +444,19 @@ def test_memory_tool_and_slash_commands_share_the_store(tmp_path):
     )
     assert error == ""
     assert "USER.md" in output
+    assert [(card["kind"], card["human_only"]) for card in cards] == [
+        ("memory_core_remove", True), ("memory_core_remove", True),
+    ]
 
 
 def test_memory_tool_says_which_field_an_action_reads_and_offers_only_fields_shown_again(tmp_path):
     store = MemoryStore(tmp_path / "memory.db")
     registry = ToolRegistry()
+
+    async def approve(_request):
+        return "once"
+
+    registry.set_approval_handler(approve)
     register_memory_tools(registry, store, session_id=lambda: "session-a")
 
     def call(**arguments):

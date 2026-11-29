@@ -44,10 +44,13 @@ if fixture.get("delegate_report"):
         return delegate_mailbox
     backend.register_delegate_tools = register_mailbox
 
-if fixture.get("hold_commit"):
+if fixture.get("hold_commit") or fixture.get("hold_human_commit"):
+    blocked_sources = {"auto_model", "auto_rule"} if fixture.get("hold_commit") else set()
+    if fixture.get("hold_human_commit"):
+        blocked_sources.add("gui")
     resolve = ApprovalInbox.resolve
     def gated_resolve(self, request_id, decision, **kwargs):
-        if kwargs.get("source") in {"auto_model", "auto_rule"}:
+        if kwargs.get("source") in blocked_sources:
             (root / "commit-entered").touch()
             until = time.monotonic() + 10
             while not (root / "commit-released").exists() and time.monotonic() < until:
@@ -55,6 +58,11 @@ if fixture.get("hold_commit"):
             assert (root / "commit-released").exists()
         return resolve(self, request_id, decision, **kwargs)
     ApprovalInbox.resolve = gated_resolve
+
+if fixture.get("fail_approval_create"):
+    def fail_approval_create(self, *args, **kwargs):
+        raise OSError("fixture approval creation failed")
+    ApprovalInbox.create = fail_approval_create
 
 if fixture.get("fail_review_finish"):
     def fail_review_finish(self, request_id, outcome):
@@ -74,6 +82,8 @@ async def fixture_loop(agent, msg, **kwargs):
     context = agent.context
     context.workspace = os.getcwd()
     context.add_user(msg.get_text())
+    if fixture.get("delivered"):
+        context.add_user("text a subagent delivered", provenance="delegate")
     async def effect(**kwargs):
         return "fixture succeeded"
     registry = agent.tools
