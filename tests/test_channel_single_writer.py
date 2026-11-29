@@ -279,6 +279,91 @@ def test_foreign_writer_preserves_both_transcripts(tmp_path, monkeypatch, mode, 
     assert _session_bytes(path) == before
 
 
+def test_conflict_copies_with_the_same_timestamp_are_preserved(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent.runtime.session_journal.time.time_ns", lambda: 123)
+    path = tmp_path / "conversation.json"
+    first = {"messages": [{"role": "user", "content": "first conflict"}]}
+    second = {"messages": [{"role": "user", "content": "second conflict"}]}
+
+    first_copy = SessionWriteConflict(path, first).path
+    second_copy = SessionWriteConflict(path, second).path
+
+    assert first_copy.name == f"conversation-123-{os.getpid()}.json"
+    assert second_copy.name == f"conversation-123.1-{os.getpid()}.json"
+    assert json.loads(first_copy.read_text(encoding="utf-8")) == first
+    assert json.loads(second_copy.read_text(encoding="utf-8")) == second
+
+
+@pytest.fixture
+def desktop_window(channels):
+    start, _, path = channels
+    proc, _, seen, wait = start("window", weixin=False)
+    wait(lambda e: e.get("type") == "session_info" and e["name"] == "desktop")
+    send(proc, {"type": "message", "text": "first turn"})
+    wait(lambda e: e.get("type") == "task_status" and e["task"]["status"] == "completed")
+    desktop = path.with_name("desktop.json")
+    assert _saved_users(desktop) == ["first turn"]
+    return proc, seen, wait, desktop
+
+
+def _send_conflicting_turn(proc, wait, path):
+    _append_from_another_process(path)
+    send(proc, {"type": "message", "text": "second turn"})
+    wait(lambda e: e.get("type") == "error" and e.get("code") == SessionWriteConflict.code)
+    wait(lambda e: e.get("type") == "task_status" and e["task"]["status"] == "failed")
+
+
+def test_session_command_reloads_desktop_after_a_write_conflict(desktop_window):
+    proc, seen, wait, path = desktop_window
+    _send_conflicting_turn(proc, wait, path)
+
+    sequence = len(seen)
+    send(proc, {"type": "command", "cmd": "/session desktop"})
+    wait(lambda e: e.get("type") == "done")
+    switch_events = seen[sequence:]
+    assert not [e for e in switch_events if e.get("type") == "error"]
+    [result] = [e for e in switch_events if e.get("type") == "tool_result" and e["name"] == "session"]
+    assert result["output"].startswith("Switched to session 'desktop'\n")
+    copies = (path.parent / ".conflicts").glob("desktop-*.json")
+    [conflict] = [copy for copy in copies if str(copy) in result["output"]]
+    messages = json.loads(conflict.read_text(encoding="utf-8"))["messages"]
+    assert any(m["role"] == "user" and m["content"] == "second turn" for m in messages)
+
+    send(proc, {"type": "message", "text": "third turn"})
+    wait(lambda e: e.get("type") == "task_status" and e["task"]["status"] in TERMINAL_TASK_STATUSES)
+    assert not [e for e in seen[sequence:] if e.get("type") == "error"]
+    assert _saved_users(path) == ["first turn", "turn in the other process", "third turn"]
+
+
+def test_reset_preserves_desktop_state_on_a_write_conflict(desktop_window):
+    proc, seen, wait, path = desktop_window
+    send(proc, {"type": "command", "cmd": "/memory working turn_notes Keep this note"})
+    memory = wait(lambda e: e.get("type") == "working_memory" and e["memory"].get("turn_notes") == "Keep this note")
+    wait(lambda e: e.get("type") == "done")
+    send(proc, {"type": "command", "cmd": "/wakeup every 1200 Check later"})
+    scheduled = wait(lambda e: e.get("type") == "wakeup_status")
+    assert scheduled["plan"]["state"] == "scheduled", scheduled["message"]
+    _send_conflicting_turn(proc, wait, path)
+    before = _session_bytes(path)
+
+    sequence = len(seen)
+    send(proc, {"type": "command", "cmd": "/reset"})
+    error = wait(lambda e: e.get("type") == "error" and e.get("code") == SessionWriteConflict.code)
+    wait(lambda e: e.get("type") == "done")
+    reset_events = seen[sequence:]
+
+    send(proc, {"type": "command", "cmd": "/wakeup"})
+    status = wait(lambda e: e.get("type") == "wakeup_status")
+    assert (status["plan"]["id"], status["plan"]["state"]) == (scheduled["plan"]["id"], "scheduled")
+    assert error["message"].endswith("\n用 /session <会话名> 重新载入当前会话，或切换到其他会话。")
+    assert not [e for e in reset_events if e.get("type") in {"wakeup_status", "history", "session_info"}]
+    assert _session_bytes(path) == before
+
+    send(proc, {"type": "command", "cmd": "/memory"})
+    after = wait(lambda e: e.get("type") == "working_memory")
+    assert (after["session_id"], after["memory"]) == (memory["session_id"], memory["memory"])
+
+
 @pytest.mark.parametrize("mode", ["work", "minimal"])
 def test_same_process_session_reopen_and_minimal_reset_still_save(channels, mode):
     start, _, path = channels

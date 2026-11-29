@@ -19,8 +19,19 @@ class SessionWriteConflict(OSError):
     def __init__(self, path: Path, data: dict[str, Any]):
         directory = path.parent / ".conflicts"
         directory.mkdir(mode=0o700, exist_ok=True)
-        self.path = directory / f"{path.stem}-{time.time_ns()}-{os.getpid()}.json"
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        stem = f"{path.stem}-{time.time_ns()}"
+        pid = os.getpid()
+        self.path = directory / f"{stem}-{pid}.json"
+        counter = 0
+        while True:
+            try:
+                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                break
+            except FileExistsError:
+                if counter == 100:
+                    raise
+                counter += 1
+                self.path = directory / f"{stem}.{counter}-{pid}.json"
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)
         super().__init__(f"对话已被另一个进程改动，这一轮没有写入，内容已另存到 {self.path}")

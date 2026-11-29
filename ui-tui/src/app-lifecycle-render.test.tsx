@@ -543,6 +543,18 @@ test("restart drains a live reply, acknowledges delivery, and restores once", as
   } finally { h.app.unmount(); }
 });
 
+test("pending restart allows approval commands and still blocks new work", async () => {
+  const h = await setup();
+  try {
+    h.child.event({ type: "restart_status", state: "draining", request_id: "a".repeat(32), message: "Waiting for completion" });
+    await settle();
+    await h.submit("/approval manual");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/approval manual" });
+    await h.submit("new work");
+    assert.equal(h.child.commands.filter(c => c.text === "new work").length, 0);
+  } finally { h.app.unmount(); }
+});
+
 test("wakeup status and cancellation work while busy without clearing the reply", async () => {
   const h = await setup();
   try {

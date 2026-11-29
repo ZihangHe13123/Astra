@@ -4448,7 +4448,11 @@ async def _main(startup_started: float):
                         _send({"type": "tool_result", "name": "session", "output": "", "error": decision.notice,
                                "code": decision.code, "workspace": decision.folder})
                     else:
-                        await agent.context.save_async()
+                        conflict_notice = ""
+                        try:
+                            await agent.context.save_async()
+                        except SessionWriteConflict as exc:
+                            conflict_notice = str(exc)
                         candidate = agent.context.stage_session(str(target))
                         agent.end_session("session_switch")
                         agent.reset_conversation()
@@ -4463,6 +4467,8 @@ async def _main(startup_started: float):
                         _send_session_list()
                         _send_working_memory()
                         output = f"Switched to session '{name}'"
+                        if conflict_notice:
+                            output += f"\n{conflict_notice}"
                         if notice:
                             output += f"\n{notice}"
                         _send({"type": "tool_result", "name": "session", "output": output, "error": "", "code": ""})
@@ -4789,8 +4795,9 @@ async def _main(startup_started: float):
                     _send({"type": "tool_result", "name": head[1:], "output": "", "error": note, "code": "busy"})
                     _send({"type": "done"})
                     continue
+                work_reset = c == "/reset" and not (bar_mode.active or minimal_mode.active or local_mode.active)
                 if (c.lower().split(maxsplit=1)[:1] not in (["/learn"], ["/yolo"], ["/approval"], ["/cancel"], ["/voice"])
-                        and not _is_setting_command(c)):
+                        and not _is_setting_command(c) and not work_reset):
                     await _cancel_manual_reviews()
                 if head in {"/yolo", "/approval"} and not _is_shadow_approval_command(c):
                     # Tier commands remain available while a reply waits for an approval.
@@ -4951,6 +4958,14 @@ async def _main(startup_started: float):
                 elif c.startswith("/resume"):
                     await _resume_command(c)
                 elif c == "/reset":
+                    try:
+                        await agent.context.save_async()
+                    except SessionWriteConflict as exc:
+                        _send({"type": "error", "code": exc.code,
+                               "message": f"{exc}\n用 /session <会话名> 重新载入当前会话，或切换到其他会话。"})
+                        _send({"type": "done"})
+                        continue
+                    await _cancel_manual_reviews()
                     question_broker.supersede("Question expired because the conversation was reset.")
                     question_followups.clear()
                     if wakeups.status()["state"] in {"scheduled", "running"}:
@@ -4961,12 +4976,6 @@ async def _main(startup_started: float):
                     current_memory_session = agent.context.session_scope
                     memory_store.clear_working(current_memory_session)
                     agent.end_session("reset")
-                    try:
-                        await agent.context.save_async()
-                    except SessionWriteConflict as exc:
-                        _send({"type": "error", "code": exc.code, "message": str(exc)})
-                        _send({"type": "done"})
-                        continue
                     agent.reset_conversation()
                     agent.context.set_session(str(startup_session_path()))
                     agent.begin_session()

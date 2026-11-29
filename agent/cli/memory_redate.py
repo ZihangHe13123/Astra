@@ -37,24 +37,36 @@ def _utc(value: str) -> datetime:
     return datetime.fromisoformat(value).astimezone(timezone.utc)
 
 
-def _accepted_evidence(db: sqlite3.Connection) -> dict[tuple[int, str], list[tuple[str, list[dict[str, Any]]]]]:
-    indexed: dict[tuple[int, str], list[tuple[str, list[dict[str, Any]]]]] = {}
+EvidenceIndex = dict[tuple[int, str], list[tuple[str, list[dict[str, Any]]]]]
+
+
+def _accepted_evidence(db: sqlite3.Connection) -> tuple[EvidenceIndex, EvidenceIndex]:
+    by_summary: EvidenceIndex = {}
+    by_replaced_memory: EvidenceIndex = {}
     for payload_json, evidence_json in db.execute(
         "SELECT payload_json, evidence_json FROM memory_proposals WHERE status = 'accepted'"
     ):
         payload, evidence = json.loads(payload_json), json.loads(evidence_json)
-        if evidence and payload["action"] in {"remember", "revise"}:
-            first_id, summary = evidence[0].get("message_id"), payload.get("summary")
-            if type(first_id) is int and isinstance(summary, str):
-                indexed.setdefault((first_id, summary), []).append((payload["action"], evidence))
-    return indexed
+        if not evidence or payload["action"] not in {"remember", "revise"}:
+            continue
+        first_id = evidence[0].get("message_id")
+        if type(first_id) is not int:
+            continue
+        action = payload["action"]
+        summary = payload.get("summary")
+        if isinstance(summary, str):
+            by_summary.setdefault((first_id, summary), []).append((action, evidence))
+        memory_id = payload.get("memory_id")
+        if action == "revise" and isinstance(memory_id, str) and memory_id:
+            by_replaced_memory.setdefault((first_id, memory_id), []).append((action, evidence))
+    return by_summary, by_replaced_memory
 
 
 def _plan(
     db: sqlite3.Connection, archive: sqlite3.Connection | None,
 ) -> tuple[list[DateChange], list[MemoryRecord]]:
     db.row_factory = sqlite3.Row
-    accepted = _accepted_evidence(db)
+    by_summary, by_replaced_memory = _accepted_evidence(db)
     lookup = partial(archived_message_time, archive) if archive is not None else None
     changes, missing = [], []
     now = datetime.now(timezone.utc)
@@ -66,7 +78,9 @@ def _plan(
             continue
         record = MemoryRecordRepository._from_row(row)
         message_id = int(source)
-        proposals = accepted.get((message_id, MemoryStore.memory_summary(record)), [])
+        proposals = by_replaced_memory.get((message_id, record.supersedes_id), []) if record.supersedes_id else []
+        if len(proposals) != 1:
+            proposals = by_summary.get((message_id, MemoryStore.memory_summary(record)), [])
         if len(proposals) == 1:
             action, evidence = proposals[0]
             times = [evidence_time(ref, lookup) for ref in evidence]

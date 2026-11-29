@@ -115,3 +115,35 @@ def test_cli_previews_and_redates_only_eligible_records_with_a_restorable_backup
     assert repeated.returncode == 0, repeated.stderr
     assert "Updated: 0" in repeated.stdout and "Missing evidence: 1" in repeated.stdout
     assert _records(memory) == expected
+
+
+def test_cli_redates_revision_without_a_proposal_summary(tmp_path):
+    memory = tmp_path / "memory.db"
+    store = MemoryStore(memory)
+    archive = SessionRecall(tmp_path / "sessions.db")
+    archive.init_db()
+    session = archive.get_or_create_session("chat-1", title="chat-1")
+    now = datetime.now(timezone.utc)
+    first, latest = now - timedelta(days=16), now - timedelta(days=9)
+    first_id = archive.log_message(session, "user", "过往的消息", timestamp=first.timestamp())
+    latest_id = archive.log_message(session, "user", "较近的消息", timestamp=latest.timestamp())
+    archive.close()
+
+    original, _ = store.remember(kind="preference", summary="会议地点")
+    content = "会议改在南楼"
+    revised = store.revise(original.record_id, content=content, summary="", source_message_id=f"archive:{first_id}")
+    assert store.memory_summary(revised) == store.memory_summary(original)
+
+    dated = [{"message_id": first_id, "at": first.isoformat()},
+             {"message_id": latest_id, "at": latest.isoformat()}]
+    [proposal_id] = store.record_store.add_proposals(
+        [({"action": "revise", "memory_id": original.record_id, "summary": "", "content": content}, dated)],
+        model="scripted",
+    )
+    assert store.record_store.decide_proposal(proposal_id, "accepted")
+
+    applied = _run_cli(tmp_path, "--apply")
+
+    assert applied.returncode == 0, applied.stderr
+    record = _records(memory)[revised.record_id]
+    assert (record["valid_from"], record["last_confirmed_at"]) == (latest.isoformat(), latest.isoformat())

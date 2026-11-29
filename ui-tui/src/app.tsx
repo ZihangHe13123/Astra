@@ -2035,7 +2035,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
 
   const submit = useCallback((submission: InputSubmission) => {
     const text = submission.text;
-    if (restartPendingRef.current && !/^\/(?:restart(?: cancel)?|wakeup(?: cancel)?|cancel|yolo(?:\s.*)?|voice(?:\s.*)?|exit|quit)$/.test(text.trim())) {
+    if (restartPendingRef.current && !/^\/(?:restart(?: cancel)?|wakeup(?: cancel)?|cancel|yolo(?:\s.*)?|approval(?:\s.*)?|voice(?:\s.*)?|exit|quit)$/.test(text.trim())) {
       if (submission.submissionId) appshotInputRef.current?.rejectSubmission(submission.submissionId);
       addMessage("system", "Restart is pending. Use /restart cancel before starting more work.");
       return;
