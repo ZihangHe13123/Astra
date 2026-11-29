@@ -4961,6 +4961,7 @@ async def _main(startup_started: float):
                     try:
                         await agent.context.save_async()
                     except SessionWriteConflict as exc:
+                        await _send_history()
                         _send({"type": "error", "code": exc.code,
                                "message": f"{exc}\n用 /session <会话名> 重新载入当前会话，或切换到其他会话。"})
                         _send({"type": "done"})

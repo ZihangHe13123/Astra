@@ -356,7 +356,14 @@ def test_reset_preserves_desktop_state_on_a_write_conflict(desktop_window):
     status = wait(lambda e: e.get("type") == "wakeup_status")
     assert (status["plan"]["id"], status["plan"]["state"]) == (scheduled["plan"]["id"], "scheduled")
     assert error["message"].endswith("\n用 /session <会话名> 重新载入当前会话，或切换到其他会话。")
-    assert not [e for e in reset_events if e.get("type") in {"wakeup_status", "history", "session_info"}]
+    history_events = [e for e in reset_events if e.get("type") == "history"]
+    assert len(history_events) == 1
+    history = history_events[0]
+    assert [message["content"] for message in history["messages"] if message["role"] == "user"] == [
+        "first turn", "second turn",
+    ]
+    assert reset_events.index(history) < reset_events.index(error)
+    assert not [e for e in reset_events if e.get("type") in {"wakeup_status", "session_info"}]
     assert _session_bytes(path) == before
 
     send(proc, {"type": "command", "cmd": "/memory"})
