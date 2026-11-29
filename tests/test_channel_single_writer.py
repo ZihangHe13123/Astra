@@ -30,6 +30,19 @@ ANSWER = "收到，现在是测试时间。"
 READ_ONLY = "channel_session_read_only"
 LEASE_BUSY = "这个对话正在别的 Astra 窗口里打开，请关掉后再发一次"
 
+SANDBOX_SWITCH_BOOTSTRAP = """
+from agent.cli import backend
+from agent.sandbox.router import SandboxRouter
+
+def switch(router, mode):
+    router._sandboxes.setdefault(mode, router.current)
+    router._mode = mode
+    return mode
+
+SandboxRouter.switch = switch
+raise SystemExit(backend.run())
+"""
+
 
 @pytest.fixture
 def channels(tmp_path):
@@ -56,6 +69,7 @@ def channels(tmp_path):
             "ASTRA_CHANNEL_CONFIG": str(channels_config if weixin else root / "disabled-channels.json"),
             "ASTRA_WEIXIN_BASE_URL": ilink.base, "ASTRA_WEIXIN_CDN_URL": ilink.cdn,
             "ASTRA_CONTEXT_INDEX_EMBEDDING": "off",
+            "ASTRA_LOCAL_MODE_FILE": str(Path(__file__).parent / "fixtures/local_mode.py"),
         }
         if priority:
             env["ASTRA_CHANNEL_HOST"] = "1"
@@ -297,7 +311,7 @@ def test_conflict_copies_with_the_same_timestamp_are_preserved(tmp_path, monkeyp
 @pytest.fixture
 def desktop_window(channels):
     start, _, path = channels
-    proc, _, seen, wait = start("window", weixin=False)
+    proc, _, seen, wait = start("window", weixin=False, bootstrap=SANDBOX_SWITCH_BOOTSTRAP)
     wait(lambda e: e.get("type") == "session_info" and e["name"] == "desktop")
     send(proc, {"type": "message", "text": "first turn"})
     wait(lambda e: e.get("type") == "task_status" and e["task"]["status"] == "completed")
@@ -374,19 +388,7 @@ def test_reset_preserves_desktop_state_on_a_write_conflict(desktop_window):
 @pytest.mark.parametrize("mode", ["work", "minimal"])
 def test_same_process_session_reopen_and_minimal_reset_still_save(channels, mode):
     start, _, path = channels
-    bootstrap = """
-from agent.cli import backend
-from agent.sandbox.router import SandboxRouter
-
-def switch(router, mode):
-    router._sandboxes.setdefault(mode, router.current)
-    router._mode = mode
-    return mode
-
-SandboxRouter.switch = switch
-raise SystemExit(backend.run())
-"""
-    proc, _, seen, wait = start("window", weixin=False, bootstrap=bootstrap)
+    proc, _, seen, wait = start("window", weixin=False, bootstrap=SANDBOX_SWITCH_BOOTSTRAP)
     wait(lambda e: e.get("type") == "session_info")
     if mode == "minimal":
         send(proc, {"type": "command", "cmd": "/minimal scratch"})
@@ -400,3 +402,72 @@ raise SystemExit(backend.run())
     assert not [e for e in seen if e.get("type") == "error"]
     saved = path.with_name("desktop.json") if mode == "work" else path.parent / "minimal" / "scratch.json"
     assert _saved_users(saved) == (["first turn", "next turn"] if mode == "work" else ["next turn"])
+
+
+def _mode_command_result(proc, seen, wait, command, name):
+    sequence = len(seen)
+    send(proc, {"type": "command", "cmd": command})
+    wait(lambda e: e.get("type") == "done")
+    events = seen[sequence:]
+    result = next(e for e in reversed(events) if e.get("type") == "tool_result" and e.get("name") == name)
+    return result, events
+
+
+@pytest.mark.parametrize("command, opened", [
+    ("/bar", "Night bar opened"),
+    ("/minimal", "Minimal mode opened"),
+    ("/fixture", "Fixture mode opened"),
+])
+def test_mode_entry_refuses_a_conflicted_work_session_without_changes(desktop_window, command, opened):
+    proc, seen, wait, path = desktop_window
+    sandbox, _ = _mode_command_result(proc, seen, wait, "/sandbox", "sandbox")
+    _send_conflicting_turn(proc, wait, path)
+
+    name = command[1:]
+    refused, events = _mode_command_result(proc, seen, wait, command, name)
+    assert refused["code"] == SessionWriteConflict.code
+    assert refused["error"].endswith("\n用 /session <会话名> 重新载入当前会话，或切换到其他会话。")
+    assert any(str(copy) in refused["error"] for copy in (path.parent / ".conflicts").glob("desktop-*.json"))
+    assert not any(event.get("type") == "history" for event in events)
+    status, _ = _mode_command_result(proc, seen, wait, f"{command} status", name)
+    assert ": closed" in status["output"]
+    after, _ = _mode_command_result(proc, seen, wait, "/sandbox", "sandbox")
+    assert after["output"] == sandbox["output"]
+
+    reloaded, _ = _mode_command_result(proc, seen, wait, "/session desktop", "session")
+    assert reloaded["error"] == ""
+    send(proc, {"type": "message", "text": "third turn"})
+    wait(lambda e: e.get("type") == "task_status" and e["task"]["status"] == "completed")
+    assert _saved_users(path) == ["first turn", "turn in the other process", "third turn"]
+
+    retried, _ = _mode_command_result(proc, seen, wait, command, name)
+    assert retried["output"].startswith(opened)
+
+
+@pytest.mark.parametrize("command", ["/bar shared_shift", "/minimal shared_min", "/fixture shared_session"])
+def test_mode_session_open_in_another_window_is_refused_without_changes(channels, command):
+    start, _, _ = channels
+    name = command.split()[0][1:]
+    first, _, seen_first, wait_first = start("first", weixin=False, bootstrap=SANDBOX_SWITCH_BOOTSTRAP)
+    wait_first(lambda e: e.get("type") == "session_info")
+    opened, _ = _mode_command_result(first, seen_first, wait_first, command, name)
+    assert opened["error"] == ""
+
+    second, _, seen, wait = start("second", name="other", weixin=False, bootstrap=SANDBOX_SWITCH_BOOTSTRAP)
+    wait(lambda e: e.get("type") == "session_info")
+    sandbox, _ = _mode_command_result(second, seen, wait, "/sandbox", "sandbox")
+    refused, events = _mode_command_result(second, seen, wait, command, name)
+    assert "is in use by another Astra instance" in refused["error"]
+    assert refused["code"] == ""
+    assert not any(event.get("type") == "history" for event in events)
+    if name == "bar":
+        # A bare /bar resolves to the most recent shift held by the first window.
+        refused, events = _mode_command_result(second, seen, wait, "/bar", "bar")
+        assert refused["error"].startswith("Night bar could not open: Session 'shared_shift'")
+        assert "is in use by another Astra instance" in refused["error"]
+        assert refused["code"] == ""
+        assert not any(event.get("type") == "history" for event in events)
+    status, _ = _mode_command_result(second, seen, wait, f"/{name} status", name)
+    assert ": closed" in status["output"]
+    after, _ = _mode_command_result(second, seen, wait, "/sandbox", "sandbox")
+    assert after["output"] == sandbox["output"]

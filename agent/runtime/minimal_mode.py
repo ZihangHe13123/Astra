@@ -133,10 +133,7 @@ class MinimalModeController:
         """Compatibility alias for the former WSL-specific lifecycle hook."""
         MinimalModeController._close_persistent_bash(agent)
 
-    def _minimal_context(self, path: Path) -> AgentContext:
-        work = self._work_context
-        if work is None:
-            raise RuntimeError("Work context is not parked")
+    def _minimal_context(self, path: Path, work: AgentContext) -> AgentContext:
         minimal = AgentContext(
             system_prompt=MINIMAL_SYSTEM_PROMPT,
             max_messages=work.max_messages,
@@ -192,6 +189,9 @@ class MinimalModeController:
         if self.active:
             return False
 
+        work = self.agent.context
+        work.save()
+
         # A previous Minimal session must not leave cwd/env state behind for
         # the next isolated session.
         self._close_persistent_bash(self.agent)
@@ -202,18 +202,24 @@ class MinimalModeController:
         # so a failed router switch cannot leave a half-entered mode behind.
         sandbox = getattr(self.agent, "_sandbox", None)
         switch_sandbox = getattr(sandbox, "switch", None)
-        self._work_sandbox_mode = (
+        work_sandbox_mode = (
             str(getattr(sandbox, "mode"))
             if callable(switch_sandbox) and getattr(sandbox, "mode", None)
             else None
         )
-        if callable(switch_sandbox) and self._work_sandbox_mode != "docker":
+        if callable(switch_sandbox) and work_sandbox_mode != "docker":
             switch_sandbox("docker")
 
-        work = self.agent.context
+        try:
+            minimal = self._minimal_context(path, work)
+        except Exception:
+            if callable(switch_sandbox) and work_sandbox_mode is not None and work_sandbox_mode != "docker":
+                switch_sandbox(work_sandbox_mode)
+            raise
+
         self.agent.end_session("minimal_enter")
-        work.save()
         self._work_context = work
+        self._work_sandbox_mode = work_sandbox_mode
         self._work_memory_store = self.agent.memory_store
         self._work_external_memory_provider = self.agent.external_memory_provider
         self._work_skill_store = self.agent.skill_store
@@ -236,19 +242,20 @@ class MinimalModeController:
         # Suppress skill/project-instruction suffix injection before the new
         # session begins (begin_session refreshes the skill catalog).
         self.agent.minimal_mode = True
-        self.agent.context = self._minimal_context(path)
+        self.agent.context = minimal
         self.agent.begin_session()
         self._apply_isolation()
         return True
 
     def switch(self, path: Path) -> None:
         """Save the active Minimal session and switch to another isolated one."""
-        if not self.active:
+        if self._work_context is None:
             raise RuntimeError("Minimal mode is not active")
+        self.agent.context.save()
+        minimal = self._minimal_context(path, self._work_context)
         self._close_persistent_bash(self.agent)
         self.agent.end_session("session_switch")
-        self.agent.context.save()
-        self.agent.context = self._minimal_context(path)
+        self.agent.context = minimal
         self.agent.begin_session()
         self.agent.tools.approval_tier = "manual"
         self._apply_isolation()
@@ -257,9 +264,9 @@ class MinimalModeController:
         if not self.active or self._work_context is None:
             return False
 
+        self.agent.context.save()
         self._close_persistent_bash(self.agent)
         self.agent.end_session("minimal_leave")
-        self.agent.context.save()
         self.agent.context = self._work_context
         # begin_session refreshes the skill catalog; the guard is still active
         # here so the restored suffix cannot be touched by the swap itself.

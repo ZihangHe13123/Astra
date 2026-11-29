@@ -387,6 +387,7 @@ setup_logging("backend")
 logger = logging.getLogger(__name__)
 
 _IS_WINDOWS = platform.system() == "Windows"
+_SESSION_CONFLICT_RELOAD_HINT = "用 /session <会话名> 重新载入当前会话，或切换到其他会话。"
 
 
 def _stream_error_message(exc: Exception) -> str:
@@ -3606,6 +3607,19 @@ async def _main(startup_started: float):
             _send({"type": "done"})
             return None
 
+    async def _await_finished_reply() -> None:
+        if _reply_done and active_task is not None:
+            with suppress(asyncio.CancelledError, Exception):
+                await active_task
+
+    def _mode_command_error(exc: Exception, was_active: bool, prefix: str = "") -> tuple[str, str]:
+        error = f"{prefix}: {exc}" if prefix else str(exc)
+        if not isinstance(exc, SessionWriteConflict):
+            return error, ""
+        if not was_active:
+            error = f"{error}\n{_SESSION_CONFLICT_RELOAD_HINT}"
+        return error, exc.code
+
     async def _bar_command(c: str) -> None:
         """/bar: open, leave or switch the night bar, sip, or set its output mode."""
         if minimal_mode.active:
@@ -3616,6 +3630,7 @@ async def _main(startup_started: float):
             _send({"type": "tool_result", "name": "bar", "output": "", "error": f"{local_mode.label} mode is open. Use {local_mode.command} leave first.", "code": ""})
             _send({"type": "done"})
             return
+        await _await_finished_reply()
         if active_task is not None and not active_task.done():
             _send({"type": "tool_result", "name": "bar", "output": "", "error": "Finish or cancel the current reply before changing bar mode.", "code": ""})
             _send({"type": "done"})
@@ -3623,36 +3638,49 @@ async def _main(startup_started: float):
         argument = c.split(maxsplit=1)[1].strip() if " " in c else "enter"
         action = argument.lower()
         refresh_history = False
+        was_active = bar_mode.active
+        output = code = ""
         await _cancel_manual_reviews()
         if action in {"enter", "open"}:
-            available = list_bar_sessions()
-            name = available[0] if available else create_bar_session_name()
-            target = _mode_session_target(name, bar_session_path)
-            if target is None:
-                return
-            if bar_mode.enter(target):
-                refresh_history = True
-                output, error = (
-                    f"Night bar opened: {name}. Work context is parked; memory, work tools, tasks, and learning are off.\n"
-                    "This bar session is saved separately. Use /bar leave to return or /bar new for another shift.",
-                    "",
-                )
+            try:
+                available = list_bar_sessions()
+                name = available[0] if available else create_bar_session_name()
+                target = _mode_session_target(name, bar_session_path)
+                if target is None:
+                    return
+                entered = bar_mode.enter(target)
+            except (SessionNameError, OSError, RuntimeError) as exc:
+                error, code = _mode_command_error(exc, was_active, "Night bar could not open")
             else:
-                output, error = "Night bar is already open. Use /bar leave to return to work.", ""
+                if entered:
+                    refresh_history = True
+                    output, error = (
+                        f"Night bar opened: {name}. Work context is parked; memory, work tools, tasks, and learning are off.\n"
+                        "This bar session is saved separately. Use /bar leave to return or /bar new for another shift.",
+                        "",
+                    )
+                else:
+                    output, error = "Night bar is already open. Use /bar leave to return to work.", ""
         elif action in {"leave", "close", "exit"}:
-            if bar_mode.leave():
-                refresh_history = True
-                output, error = "Night bar closed. Restored the untouched work context.", ""
-            else:
-                output, error = "", "Night bar is not open. Use /bar to enter."
+            try:
+                if bar_mode.leave():
+                    refresh_history = True
+                    output, error = "Night bar closed. Restored the untouched work context.", ""
+                else:
+                    error = "Night bar is not open. Use /bar to enter."
+            except (OSError, RuntimeError) as exc:
+                error, code = _mode_command_error(exc, was_active, "Night bar could not close")
         elif action in {"new", "reset"}:
-            name = create_bar_session_name()
-            if bar_mode.active:
-                bar_mode.switch(bar_session_path(name))
-            else:
-                bar_mode.enter(bar_session_path(name))
-            refresh_history = True
-            output, error = f"Started a new saved bar session: {name}.", ""
+            try:
+                name = create_bar_session_name()
+                if bar_mode.active:
+                    bar_mode.switch(bar_session_path(name))
+                else:
+                    bar_mode.enter(bar_session_path(name))
+                refresh_history = True
+                output, error = f"Started a new saved bar session: {name}.", ""
+            except (SessionNameError, OSError, RuntimeError) as exc:
+                error, code = _mode_command_error(exc, was_active, "Bar session could not start")
         elif action in {"sip", "drink"}:
             if bar_mode.active:
                 _, output = bar_mode.sip()
@@ -3702,8 +3730,8 @@ async def _main(startup_started: float):
                     if existed else f"Opened new saved bar session: {name}.",
                     "",
                 )
-            except SessionNameError as exc:
-                output, error = "", str(exc)
+            except (SessionNameError, OSError, RuntimeError) as exc:
+                error, code = _mode_command_error(exc, was_active)
         await _send_model_info()
         _send_session_info()
         _send_session_list()
@@ -3717,7 +3745,7 @@ async def _main(startup_started: float):
         _send_bar_session_list()
         _send_bar_state(output if action in {"sip", "drink"} and not error else "")
         if error or action not in {"sip", "drink"}:
-            _send({"type": "tool_result", "name": "bar", "output": output, "error": error, "code": ""})
+            _send({"type": "tool_result", "name": "bar", "output": output, "error": error, "code": code})
         _send({"type": "done"})
 
 
@@ -3731,6 +3759,7 @@ async def _main(startup_started: float):
             _send({"type": "tool_result", "name": "minimal", "output": "", "error": f"{local_mode.label} mode is open. Use {local_mode.command} leave first.", "code": ""})
             _send({"type": "done"})
             return
+        await _await_finished_reply()
         if active_task is not None and not active_task.done():
             _send({"type": "tool_result", "name": "minimal", "output": "", "error": "Finish or cancel the current reply before changing minimal mode.", "code": ""})
             _send({"type": "done"})
@@ -3738,6 +3767,8 @@ async def _main(startup_started: float):
         argument = c.split(maxsplit=1)[1].strip() if " " in c else "enter"
         action = argument.lower()
         refresh_history = False
+        was_active = minimal_mode.active
+        output = code = ""
         await _cancel_manual_reviews()
         if action in {"enter", "open"}:
             available = list_minimal_sessions()
@@ -3748,19 +3779,19 @@ async def _main(startup_started: float):
                     return
                 entered = minimal_mode.enter(target)
             except Exception as exc:
-                entered = False
-                output, error = "", f"Minimal mode could not open: {exc}"
-            if entered:
-                refresh_history = True
-                output, error = (
-                    f"Minimal mode opened: {name}. Work context is parked; memory, skills, tasks, and work tools are off.\n"
-                    "PTC sandbox is forced ON for this isolated session; read-only web tools are available. Use /minimal leave to return.",
-                    "",
-                )
-            elif minimal_mode.active:
-                output, error = "Minimal mode is already open. Use /minimal leave to return.", ""
+                error, code = _mode_command_error(exc, was_active, "Minimal mode could not open")
             else:
-                output, error = "", "Minimal mode could not open."
+                if entered:
+                    refresh_history = True
+                    output, error = (
+                        f"Minimal mode opened: {name}. Work context is parked; memory, skills, tasks, and work tools are off.\n"
+                        "PTC sandbox is forced ON for this isolated session; read-only web tools are available. Use /minimal leave to return.",
+                        "",
+                    )
+                elif minimal_mode.active:
+                    output, error = "Minimal mode is already open. Use /minimal leave to return.", ""
+                else:
+                    output, error = "", "Minimal mode could not open."
         elif action in {"new", "reset"}:
             name = create_minimal_session_name()
             try:
@@ -3771,13 +3802,16 @@ async def _main(startup_started: float):
                 refresh_history = True
                 output, error = f"Started a new saved Minimal session: {name}.", ""
             except (SessionNameError, OSError, RuntimeError) as exc:
-                output, error = "", f"Minimal session could not start: {exc}"
+                error, code = _mode_command_error(exc, was_active, "Minimal session could not start")
         elif action in {"leave", "close", "exit"}:
-            if minimal_mode.leave():
-                refresh_history = True
-                output, error = "Minimal mode closed. Restored the untouched work context.", ""
-            else:
-                output, error = "", "Minimal mode is not open. Use /minimal to enter."
+            try:
+                if minimal_mode.leave():
+                    refresh_history = True
+                    output, error = "Minimal mode closed. Restored the untouched work context.", ""
+                else:
+                    error = "Minimal mode is not open. Use /minimal to enter."
+            except (OSError, RuntimeError) as exc:
+                error, code = _mode_command_error(exc, was_active, "Minimal mode could not close")
         elif action == "status":
             output, error = (
                 MINIMAL_STATUS_OPEN_TEMPLATE.format(session=minimal_mode.session_name)
@@ -3809,7 +3843,7 @@ async def _main(startup_started: float):
                     "",
                 )
             except (SessionNameError, OSError, RuntimeError) as exc:
-                output, error = "", str(exc)
+                error, code = _mode_command_error(exc, was_active)
         await _send_model_info()
         _send_session_info()
         _send_session_list()
@@ -3819,7 +3853,7 @@ async def _main(startup_started: float):
         if refresh_history:
             await _send_history()
         _send_minimal_session_list()
-        _send({"type": "tool_result", "name": "minimal", "output": output, "error": error, "code": ""})
+        _send({"type": "tool_result", "name": "minimal", "output": output, "error": error, "code": code})
         _send({"type": "done"})
 
 
@@ -3833,9 +3867,7 @@ async def _main(startup_started: float):
             _send({"type": "tool_result", "name": local_mode.tool_name, "output": "", "error": "Minimal mode is open. Use /minimal leave first.", "code": ""})
             _send({"type": "done"})
             return
-        if _reply_done and active_task is not None:
-            with suppress(asyncio.CancelledError, Exception):
-                await active_task
+        await _await_finished_reply()
         if active_task is not None and not active_task.done():
             _send({"type": "tool_result", "name": local_mode.tool_name, "output": "", "error": f"Finish or cancel the current reply before changing {local_mode.label.lower()} mode.", "code": ""})
             if _reply_done:
@@ -3844,6 +3876,8 @@ async def _main(startup_started: float):
         argument = c.split(maxsplit=1)[1].strip() if " " in c else "enter"
         action = argument.lower()
         refresh_history = False
+        was_active = local_mode.active
+        output = code = ""
         resend_text = ""
         await _cancel_manual_reviews()
         if action in {"enter", "open"}:
@@ -3855,19 +3889,19 @@ async def _main(startup_started: float):
                     return
                 entered = local_mode.enter(target)
             except Exception as exc:
-                entered = False
-                output, error = "", f"{local_mode.label} mode could not open: {exc}"
-            if entered:
-                refresh_history = True
-                output, error = (
-                    f"{local_mode.label} mode opened: {name}. Work context is parked; memory, skills, tasks, and work tools are off.\n"
-                    f"This {local_mode.label.lower()} session is saved separately. Use {local_mode.command} leave to return to work.",
-                    "",
-                )
-            elif local_mode.active:
-                output, error = f"{local_mode.label} mode is already open. Use {local_mode.command} leave to return.", ""
+                error, code = _mode_command_error(exc, was_active, f"{local_mode.label} mode could not open")
             else:
-                output, error = "", f"{local_mode.label} mode could not open."
+                if entered:
+                    refresh_history = True
+                    output, error = (
+                        f"{local_mode.label} mode opened: {name}. Work context is parked; memory, skills, tasks, and work tools are off.\n"
+                        f"This {local_mode.label.lower()} session is saved separately. Use {local_mode.command} leave to return to work.",
+                        "",
+                    )
+                elif local_mode.active:
+                    output, error = f"{local_mode.label} mode is already open. Use {local_mode.command} leave to return.", ""
+                else:
+                    output, error = "", f"{local_mode.label} mode could not open."
         elif action in {"new", "reset"}:
             name = local_mode.new_session_name()
             try:
@@ -3878,7 +3912,7 @@ async def _main(startup_started: float):
                 refresh_history = True
                 output, error = f"Started a new saved {local_mode.label.lower()} session: {name}.", ""
             except (SessionNameError, OSError, RuntimeError) as exc:
-                output, error = "", f"{local_mode.label} session could not start: {exc}"
+                error, code = _mode_command_error(exc, was_active, f"{local_mode.label} session could not start")
         elif action in {"leave", "close", "exit"}:
             try:
                 if local_mode.leave():
@@ -3887,7 +3921,7 @@ async def _main(startup_started: float):
                 else:
                     output, error = "", f"{local_mode.label} mode is not open. Use {local_mode.command} to enter."
             except (OSError, RuntimeError) as exc:
-                output, error = "", f"{local_mode.label} mode could not close: {exc}"
+                error, code = _mode_command_error(exc, was_active, f"{local_mode.label} mode could not close")
         elif action == "status":
             output, error = (
                 local_mode.status_template.format(session=local_mode.session_name)
@@ -3946,7 +3980,7 @@ async def _main(startup_started: float):
                     "",
                 )
             except (SessionNameError, OSError, RuntimeError) as exc:
-                output, error = "", str(exc)
+                error, code = _mode_command_error(exc, was_active)
         await _send_model_info()
         _send_session_info()
         _send_session_list()
@@ -3956,7 +3990,7 @@ async def _main(startup_started: float):
         if refresh_history:
             await _send_history()
         _send_local_mode_info()
-        _send({"type": "tool_result", "name": local_mode.tool_name, "output": output, "error": error, "code": ""})
+        _send({"type": "tool_result", "name": local_mode.tool_name, "output": output, "error": error, "code": code})
         if resend_text:
             retry_msg = Msg(sender="user", role="user", content=build_user_message_content(resend_text))
             launched = await _launch_message(retry_msg, resend_text, human_text=resend_text)
@@ -4963,7 +4997,7 @@ async def _main(startup_started: float):
                     except SessionWriteConflict as exc:
                         await _send_history()
                         _send({"type": "error", "code": exc.code,
-                               "message": f"{exc}\n用 /session <会话名> 重新载入当前会话，或切换到其他会话。"})
+                               "message": f"{exc}\n{_SESSION_CONFLICT_RELOAD_HINT}"})
                         _send({"type": "done"})
                         continue
                     await _cancel_manual_reviews()
