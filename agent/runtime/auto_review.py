@@ -17,6 +17,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import getaddresses
+from itertools import takewhile
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -69,24 +70,102 @@ _HOME = re.compile(r"""/Users/[^/\s"':,;()\[\]<>]+""")
 _MEDIA = re.compile(r"\bdata:(?:image|audio|video|application)/[^\s,]+,[^\s\"'<>]+", re.I)
 _ATTACHMENTS = frozenset({"images", "attachments", "appshot_context", "image_url", "file_data"})
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=")
-_SHELL_WRAPPER_VALUE_OPTIONS = {
-    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-P"}),
-    "command": frozenset(),
-    "exec": frozenset({"-a"}),
-    "time": frozenset(),
-    "nohup": frozenset(),
-    "nice": frozenset({"-n", "--adjustment"}),
-    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
-    "xargs": frozenset({
-        "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s", "-E", "-d", "-a",
-        "--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars", "--max-lines",
-    }),
-    "caffeinate": frozenset({"-t", "-w"}),
-    "taskpolicy": frozenset({"-c", "-d", "-g", "-t", "-l", "-p"}),
-    "stdbuf": frozenset({"-i", "-o", "-e"}),
-    "arch": frozenset({"-arch", "-d", "-e"}),
+
+
+@dataclass(frozen=True)
+class _WrapperOptions:
+    flags: str = ""
+    values: str = ""
+    optional: str = ""
+    long_flags: tuple[str, ...] = ()
+    long_values: tuple[str, ...] = ()
+    long_optional: tuple[str, ...] = ()
+    info_flags: bool = False
+
+
+_SHELL_WRAPPERS = {
+    "env": _WrapperOptions(
+        "0iv", "uCPSa",
+        long_flags=("null", "ignore-environment", "debug", "list-signal-handling"),
+        long_values=("unset", "chdir", "split-string", "argv0"),
+        long_optional=("block-signal", "default-signal", "ignore-signal"),
+        info_flags=True,
+    ),
+    "command": _WrapperOptions("pvV"),
+    "exec": _WrapperOptions("cl", "a"),
+    "time": _WrapperOptions(
+        "alhpqvV", "of",
+        long_flags=("append", "portability", "quiet", "verbose"),
+        long_values=("format", "output"),
+        info_flags=True,
+    ),
+    "nohup": _WrapperOptions(info_flags=True),
+    "nice": _WrapperOptions(values="n", long_values=("adjustment",), info_flags=True),
+    "timeout": _WrapperOptions(
+        "fpv", "ks", long_flags=("foreground", "preserve-status", "verbose"),
+        long_values=("kill-after", "signal"), info_flags=True,
+    ),
+    "xargs": _WrapperOptions(
+        "0oprtx", "adEIJLnPRSs", "eil",
+        long_flags=("null", "open-tty", "interactive", "no-run-if-empty", "show-limits", "verbose", "exit"),
+        long_values=("arg-file", "delimiter", "max-args", "max-procs", "max-chars", "process-slot-var"),
+        long_optional=("eof", "replace", "max-lines"),
+        info_flags=True,
+    ),
+    "caffeinate": _WrapperOptions("dimsu", "tw"),
+    "taskpolicy": _WrapperOptions("bBas", "dgctlSmjp"),
+    "stdbuf": _WrapperOptions(values="ioe", long_values=("input", "output", "error"), info_flags=True),
+    "builtin": _WrapperOptions(),
 }
+_ARCH_FLAGS = frozenset({"-32", "-64", "-c", "-h", "-i386", "-x86_64", "-x86_64h", "-arm64", "-arm64e", "-arm64_32"})
+_ARCH_VALUES = frozenset({"-arch", "-d", "-e"})
+_NICE_ADJUSTMENT = re.compile(r"-[-+]?[0-9]+")
+_SHELL_PREFIXES = frozenset({"!", "{", "}", "if", "then", "elif", "else", "while", "until", "do", "fi", "done", "esac"})
+_SHELL_HEADERS = frozenset({"for", "select", "case"})
+_SHELL_OPERATORS = ";&|<>()"
+_SHELL_SUBSTITUTION = re.compile(r"[$<>](?:\\\n)*\(")
+_SHELL_HEREDOC = re.compile(r"<(?:\\\n)*<(?:\\\n)*[<-]?")
+_CASE_IN_SUBSTITUTION = re.compile(r"(?:^|[\s;&|(])case\s")
+_ANSI_QUOTE = r"\$'(?:\\[\s\S]|[^'\\])*'"
+_SHELL_QUOTED = _ANSI_QUOTE + r"""|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]"""
+_SHELL_QUOTING = re.compile(_SHELL_QUOTED)
+_SHELL_LEXEME = re.compile(
+    r"(?P<redirection>&>>|&>|<<<|<<-|<<|<>|<&|<|>>|>\||>&|>)"
+    r"|(?P<separator>[;&|()\n])"
+    rf"""|(?P<word>(?:{_SHELL_QUOTED}|[^ \t\r\n;&|()<>'"\\])+)"""
+)
+_SHELL_WRITE_REDIRECTIONS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
+_FIND_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+_GIT_COMMAND_CONFIG = re.compile(
+    r"core\.(?:pager|sshcommand|fsmonitor|editor|askpass)|sequence\.editor"
+    r"|diff\.(?:external|.+\.(?:textconv|command))|filter\..+\.(?:clean|smudge|process)|merge\..+\.driver"
+    r"|credential(?:\..+)?\.helper|gpg(?:\..+)?\.program|pager\..+"
+)
 _SHELL_INTERPRETERS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+_NODE_PRELOAD_OPTIONS = frozenset({"-r", "--require", "--import", "--loader", "--experimental-loader"})
+_CODE_ENV = frozenset({
+    "BASH_ENV", "ZDOTDIR", "LD_PRELOAD", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
+    "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
+})
+_SHELL_ENV = frozenset({
+    "GIT_SSH_COMMAND", "GIT_SSH", "GIT_EXTERNAL_DIFF", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER",
+    "GIT_ASKPASS", "SSH_ASKPASS", "EDITOR", "VISUAL", "PAGER",
+})
+_ASSIGNMENT_BUILTINS = frozenset({"export", "declare", "typeset", "local", "readonly"})
+_GO_EXEC_OPTIONS = frozenset({"-exec", "--exec", "-toolexec", "--toolexec", "-vettool", "--vettool"})
+_SWIFT_PACKAGE_VALUE_OPTIONS = frozenset({
+    "--package-path", "--scratch-path", "--build-path", "--cache-path", "--config-path", "--security-path",
+    "--swift-sdks-path", "--toolchain", "--sdk", "--triple", "--swift-sdk", "--arch", "-c", "--configuration",
+    "-j", "--jobs", "-Xcc", "-Xswiftc", "-Xlinker", "-Xcxx", "--netrc-file",
+})
+_SWIFT_PACKAGE_MANIFEST_COMMANDS = frozenset({
+    "add-dependency", "add-product", "add-target", "add-target-dependency", "add-setting", "add-target-plugin",
+    "experimental-audit-binary-artifact", "clean", "purge-cache", "reset", "update", "describe", "init",
+    "experimental-uninstall", "dump-package", "edit", "unedit", "config", "resolve", "generate-sbom",
+    "show-dependencies", "show-executables", "show-traits", "tools-version", "compute-checksum", "archive-source",
+    "completion-tool", "help",
+})
 _PYTHON_INTERPRETER = re.compile(r"python(?:\d+(?:\.\d+)?)?")
 _INLINE_CODE_FLAGS = {"node": {"-e", "--eval", "-p", "--print"}, "ruby": {"-e"}, "perl": {"-e", "-E"}}
 _INTERPRETERS = _SHELL_INTERPRETERS.union(_INLINE_CODE_FLAGS, ("tsx", "ts-node"))
@@ -239,7 +318,7 @@ def _outside(raw: str, cwd: Path, workspace: Path | None) -> bool:
 def _git_words(words: list[str], cwd: Path) -> tuple[list[str], Path]:
     while words and words[0].startswith("-"):
         option, *words = words
-        if option in {"-C", "-c", "--git-dir", "--work-tree", "--namespace"} and words:
+        if option in _GIT_VALUE_OPTIONS and words:
             value, *words = words
             if option in {"-C", "--work-tree"} and value:
                 cwd = _path(value, cwd)
@@ -248,187 +327,599 @@ def _git_words(words: list[str], cwd: Path) -> tuple[list[str], Path]:
     return words, cwd
 
 
-def _shell_commands(command: str) -> list[list[str]]:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()\n")
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    commands: list[list[str]] = []
+@dataclass
+class _ShellCommand:
+    words: list[str]
+    redirections: list[tuple[str, str]]
+
+
+@dataclass
+class _ShellText:
+    commands: list[_ShellCommand] = field(default_factory=list)
+    substitutions: list[_ShellText] = field(default_factory=list)
+    heredocs: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Heredoc:
+    delimiter: str
+    quoted: bool
+    strip_tabs: bool
+
+
+_ANSI_ESCAPE = re.compile(r"""\\([abefnrtvE\\'"?]|[0-7]{1,3}|x[0-9a-fA-F]{1,2}|[uU][0-9a-fA-F]{1,8}|c.)""")
+_ANSI_ESCAPE_CHARS = {
+    "a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+    "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
+_ESCAPED_CHARACTER = re.compile(r"\\[\s\S]")
+
+
+def _ansi_character(escape: re.Match[str]) -> str:
+    value = escape[1]
+    if value in _ANSI_ESCAPE_CHARS:
+        return _ANSI_ESCAPE_CHARS[value]
+    if value.startswith("c"):
+        return chr(ord(value[1]) & 31)
+    if value[0] in "01234567":
+        return chr(int(value, 8) & 255)
+    return chr(int(value[1:], 16))
+
+
+def _shell_word(raw: str) -> str:
+    if not any(mark in raw for mark in ("'", '"', "\\")):
+        return raw
+
+    def normalize(match: re.Match[str]) -> str:
+        part = match[0]
+        if part.startswith("$'"):
+            return shlex.quote(_ANSI_ESCAPE.sub(_ansi_character, part[2:-1]).partition("\0")[0])
+        if part.startswith('"'):
+            def unescape(escape: re.Match[str]) -> str:
+                char = escape[0][1]
+                if char == "\n":
+                    return ""
+                return char if char in {'"', "\\", "$", chr(96)} else escape[0]
+
+            return shlex.quote(_ESCAPED_CHARACTER.sub(unescape, part[1:-1]))
+        return "" if part == "\\\n" else part
+
+    return shlex.split(_SHELL_QUOTING.sub(normalize, raw), comments=False)[0]
+
+
+def _shell_commands(text: str) -> list[_ShellCommand]:
+    commands: list[_ShellCommand] = []
     words: list[str] = []
-    for token in lexer:
-        if token and all(char in ";&|\n()" for char in token):
-            if words:
-                commands.append(words)
-                words = []
-        else:
-            words.append(token)
-    if words:
-        commands.append(words)
+    redirections: list[tuple[str, str]] = []
+    pending: str | None = None
+    descriptor_end = -1
+    # Keep source offsets until redirections are removed. Quoted operators
+    # are words, and a file descriptor must touch its redirection operator.
+    for match in _SHELL_LEXEME.finditer(text):
+        raw = match[0]
+        if match.lastgroup == "word":
+            word = _shell_word(raw)
+            if pending is None:
+                words.append(word)
+                descriptor_end = match.end() if raw.isascii() and raw.isdecimal() else -1
+            else:
+                redirections.append((pending, word))
+                pending = None
+                descriptor_end = -1
+        elif pending is not None:
+            raise ValueError("Shell redirection has no target")
+        elif match.lastgroup == "redirection":
+            if descriptor_end == match.start():
+                words.pop()
+            pending = raw
+        elif words or redirections:
+            commands.append(_ShellCommand(words, redirections))
+            words, redirections = [], []
+            descriptor_end = -1
+    if pending is not None:
+        raise ValueError("Shell redirection has no target")
+    if words or redirections:
+        commands.append(_ShellCommand(words, redirections))
     return commands
 
 
-def _unwrap_shell_command(words: list[str]) -> list[str] | None:
-    """Return the invoked command, or None if a wrapper's split string could not be parsed."""
-    remaining = deque(words)
-    while remaining:
-        if _ASSIGNMENT.match(remaining[0]):
-            remaining.popleft()
-            continue
-        wrapper = Path(remaining[0]).name
-        value_options = _SHELL_WRAPPER_VALUE_OPTIONS.get(wrapper)
-        if value_options is None:
-            return list(remaining)
-        remaining.popleft()
+class _ShellScanner:
+    """Find expansions before splitting simple commands and their redirections."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.index = 0
+
+    def scan(self, depth: int = 0, *, parenthesized: bool = False, arithmetic: bool = False) -> _ShellText:
+        if depth > _MAX_SHELL_NESTING:
+            raise ValueError("Shell nesting limit exceeded")
+        parsed = _ShellText()
+        remaining: list[str] = []
+        heredocs: list[_Heredoc] = []
+        balance = int(parenthesized)
+        double_quoted = False
+        word_start = True
+        while self.index < len(self.text):
+            char = self.text[self.index]
+            opening = None
+            if char in "$<>" and (not double_quoted or char == "$"):
+                opening = _SHELL_SUBSTITUTION.match(self.text, self.index)
+            if char == "\\":
+                escaped = self.text[self.index:self.index + 2]
+                if len(escaped) == 1:
+                    raise ValueError("Unclosed shell escape")
+                self.index += 2
+                if escaped != "\\\n":
+                    remaining.append(escaped)
+                    word_start = False
+                continue
+            if char == '"':
+                double_quoted = not double_quoted
+            elif not double_quoted and (char == "'" or self.text.startswith("$'", self.index)):
+                remaining.append(self._verbatim_quote(ansi=char == "$"))
+                word_start = False
+                continue
+            elif not double_quoted and char == "#" and word_start:
+                end = self.text.find("\n", self.index)
+                self.index = len(self.text) if end < 0 else end
+                continue
+            elif char == "`" or opening is not None:
+                parsed.substitutions.append(self._substitution(depth + 1, opening))
+                remaining.append("$__substitution__")
+                word_start = False
+                continue
+            elif not double_quoted:
+                if char == "<" and (match := _SHELL_HEREDOC.match(self.text, self.index)):
+                    operator = match[0].replace("\\\n", "")
+                    self.index = match.end()
+                    if operator == "<<<" or arithmetic:
+                        remaining.append(operator)
+                    else:
+                        header, heredoc = self._heredoc_header(operator)
+                        remaining.append(header)
+                        heredocs.append(heredoc)
+                    word_start = True
+                    continue
+                if char == "\n" and heredocs:
+                    remaining.append(char)
+                    self.index += 1
+                    self._heredoc_bodies(heredocs, parsed, depth)
+                    heredocs.clear()
+                    word_start = True
+                    continue
+                if parenthesized:
+                    if char == "(":
+                        balance += 1
+                    elif char == ")":
+                        balance -= 1
+                        if balance == 0:
+                            break
+            remaining.append(char)
+            self.index += 1
+            word_start = not double_quoted and (char.isspace() or char in _SHELL_OPERATORS)
+
+        if double_quoted or balance:
+            raise ValueError("Unclosed shell quote or substitution")
+        # A here-document with no terminating line consumes the rest of the text.
+        parsed.heredocs.extend("" for _ in heredocs)
+        if not arithmetic:
+            parsed.commands = _shell_commands("".join(remaining))
+        return parsed
+
+    def _verbatim_quote(self, *, ansi: bool) -> str:
+        start = self.index
+        self.index += 2 if ansi else 1
+        while self.index < len(self.text):
+            char = self.text[self.index]
+            self.index += 1
+            if char == "'":
+                return self.text[start:self.index]
+            if ansi and char == "\\":
+                self.index += 1
+        raise ValueError("Unclosed shell quote")
+
+    def _substitution(self, depth: int, opening: re.Match[str] | None) -> _ShellText:
+        if opening is None:
+            self.index += 1
+            start = self.index
+            while self.index < len(self.text) and self.text[self.index] != "`":
+                self.index += 2 if self.text[self.index] == "\\" else 1
+            if self.index >= len(self.text):
+                raise ValueError("Unclosed shell backtick")
+            body = self.text[start:self.index].replace("\\`", "`")
+            parsed = _ShellScanner(body).scan(depth)
+        else:
+            start = self.index = opening.end()
+            arithmetic = opening[0][0] == "$" and self.text.startswith("(", start)
+            parsed = self.scan(depth, parenthesized=True, arithmetic=arithmetic)
+            body = self.text[start:self.index]
+        if _CASE_IN_SUBSTITUTION.search(body):
+            raise ValueError("Cannot match the closing parenthesis of a shell case substitution")
+        self.index += 1
+        return parsed
+
+    def _heredoc_header(self, operator: str) -> tuple[str, _Heredoc]:
+        while self.index < len(self.text):
+            if self.text.startswith("\\\n", self.index):
+                self.index += 2
+            elif self.text[self.index] in " \t\r":
+                self.index += 1
+            else:
+                break
+        match = _SHELL_LEXEME.match(self.text, self.index)
+        if not match or match.lastgroup != "word" or match[0].startswith("#"):
+            raise ValueError("Missing shell heredoc delimiter")
+        raw = match[0]
+        delimiter = _shell_word(raw)
+        if not delimiter:
+            raise ValueError("Empty shell heredoc delimiter")
+        self.index = match.end()
+        quoted = any(mark in raw.replace("\\\n", "") for mark in ("'", '"', "\\"))
+        return operator + raw, _Heredoc(delimiter, quoted, operator == "<<-")
+
+    def _heredoc_bodies(self, heredocs: list[_Heredoc], parsed: _ShellText, depth: int) -> None:
+        for heredoc in heredocs:
+            start = self.index
+            while self.index < len(self.text):
+                line_start = self.index
+                end = self.text.find("\n", line_start)
+                line_end = len(self.text) if end < 0 else end
+                line = self.text[line_start:line_end]
+                self.index = len(self.text) if end < 0 else end + 1
+                if (line.lstrip("\t") if heredoc.strip_tabs else line) == heredoc.delimiter:
+                    body = self.text[start:line_start]
+                    break
+                if not heredoc.quoted:
+                    # Quotes in the body are literal, and expansions must close on this line.
+                    parsed.substitutions.extend(_ShellScanner(line)._heredoc_substitutions(depth + 1))
+            else:
+                body = self.text[start:]
+            parsed.heredocs.append(body)
+
+    def _heredoc_substitutions(self, depth: int) -> Iterator[_ShellText]:
+        while self.index < len(self.text):
+            char = self.text[self.index]
+            if char == "`":
+                yield self._substitution(depth, None)
+            elif char == "$" and (opening := _SHELL_SUBSTITUTION.match(self.text, self.index)):
+                yield self._substitution(depth, opening)
+            else:
+                self.index += 2 if char == "\\" else 1
+
+
+@dataclass
+class _Invocation:
+    words: list[str]
+    assignments: list[str]
+
+
+def _wrapper_options(wrapper: str, remaining: deque[str]) -> bool:
+    """Consume wrapper options and indicate whether it invokes its operand."""
+    if wrapper == "arch":
         while remaining and remaining[0].startswith("-"):
             option = remaining.popleft()
-            if option == "--":
-                break
-            if wrapper == "command" and option in {"-v", "-V"}:
-                return []
-            if wrapper == "env" and (option == "--split-string" or option.startswith(("-S", "--split-string="))):
-                if option in {"-S", "--split-string"}:
-                    split_text = remaining.popleft() if remaining else ""
-                elif option.startswith("-S"):
-                    split_text = option[2:]
-                else:
-                    split_text = option.removeprefix("--split-string=")
-                try:
-                    remaining.extendleft(reversed(shlex.split(split_text)))
-                except ValueError:
-                    return None
-                break
-            if option in value_options and remaining:
+            if option in _ARCH_VALUES and remaining:
                 remaining.popleft()
-        if wrapper == "timeout" and remaining:
+            elif option not in _ARCH_FLAGS:
+                raise ValueError("Unsupported arch option")
+        return True
+
+    options = _SHELL_WRAPPERS[wrapper]
+    while remaining and remaining[0].startswith("-"):
+        option = remaining[0]
+        if option == "-" and wrapper != "env":
+            break
+        remaining.popleft()
+        if option == "--":
+            break
+        if option == "-":
+            continue  # env treats a lone dash like -i.
+        if wrapper == "nice" and _NICE_ADJUSTMENT.fullmatch(option):
+            continue
+
+        if option.startswith("--"):
+            name, equals, value = option[2:].partition("=")
+            if not equals and options.info_flags and name in {"help", "version"}:
+                return False
+            if name in options.long_values:
+                if not equals:
+                    if not remaining:
+                        raise ValueError("Missing shell wrapper option value")
+                    value = remaining.popleft()
+            elif name not in options.long_optional and (equals or name not in options.long_flags):
+                raise ValueError("Unsupported shell wrapper option")
+            split_env = wrapper == "env" and name == "split-string"
+        else:
+            query = False
+            split_env = False
+            value = ""
+            for index, flag in enumerate(option[1:], 2):
+                if flag in options.flags:
+                    query |= wrapper == "command" and flag in "vV"
+                elif flag in options.values or flag in options.optional:
+                    value = option[index:]
+                    if not value and flag in options.values:
+                        if not remaining:
+                            raise ValueError("Missing shell wrapper option value")
+                        value = remaining.popleft()
+                    split_env = wrapper == "env" and flag == "S"
+                    break
+                else:
+                    raise ValueError("Unsupported shell wrapper option")
+            if query:
+                return False
+        if split_env:
+            remaining.extendleft(reversed(shlex.split(value)))
+    return True
+
+
+def _unwrap_shell_command(words: list[str]) -> _Invocation:
+    """Find the executable and assignments after grammar and wrapper prefixes."""
+    remaining = deque(words)
+    assignments: list[str] = []
+    while remaining:
+        prefix = remaining[0]
+        if _ASSIGNMENT.match(prefix):
+            assignments.append(remaining.popleft())
+        elif prefix in _SHELL_PREFIXES:
             remaining.popleft()
-    return []
+        elif prefix == "function":
+            remaining.popleft()
+            if remaining:
+                remaining.popleft()
+        elif prefix in _SHELL_HEADERS:
+            break
+        elif prefix == "coproc":
+            raise ValueError("Unsupported shell coprocess")
+        else:
+            wrapper = Path(prefix).name
+            if wrapper not in _SHELL_WRAPPERS and wrapper != "arch":
+                return _Invocation(list(remaining), assignments)
+            remaining.popleft()
+            if not _wrapper_options(wrapper, remaining):
+                break
+            if wrapper == "env":
+                while remaining and "=" in remaining[0] and not remaining[0].startswith(("=", "-")):
+                    assignments.append(remaining.popleft())
+            elif wrapper == "timeout" and remaining:
+                remaining.popleft()
+    return _Invocation([], assignments)
 
 
 def _shell_command_option(option: str) -> bool:
     return option.startswith("-") and not option.startswith("--") and "c" in option[1:]
 
 
-def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[Path]) -> str | None:
-    def unparsed() -> str | None:
-        return "unparsed_keyword" if _DANGEROUS_UNPARSED.search(command) else None
+def _shell_inline_text(params: list[str]) -> tuple[bool, str | None]:
+    for index, option in enumerate(params):
+        if option in {"-", "--"} or not option.startswith("-"):
+            break
+        if _shell_command_option(option):
+            return True, next((word for word in params[index + 1:] if not word.startswith("-")), None)
+    return False, None
 
-    cwd = workspace or Path.cwd()
-    try:
-        commands = _shell_commands(command)
-    except ValueError:
-        return unparsed()
-    for original in commands:
-        words = _unwrap_shell_command(original)
-        if words is None:
-            return unparsed()
-        if not words:
-            continue
-        program, *params = words
-        program = Path(program).name
-        if (program == "eval" or (program in _SHELL_INTERPRETERS and any(_shell_command_option(word) for word in params))
-                or any(word in {"<<", "<<-"} for word in original)):
-            if floor := unparsed():
-                return floor
-        if program == "sudo" or program == "security" and any(
-            name == "import" or name == "add" or name == "delete" or name.startswith(("add-", "delete-"))
-            for name in params
-        ):
-            return "credential_or_permission"
-        if program == "cd" and params:
-            if ("$" in params[0] or chr(96) in params[0]) and (floor := unparsed()):
-                return floor
-            cwd = _path(params[0], cwd)
-            continue
-        command_cwd = cwd
-        if program == "git":
-            params, command_cwd = _git_words(params, cwd)
-        subcommand = tuple(params[:2])
-        if ((program, subcommand[:1]) in {
-            ("git", ("push",)), ("npm", ("publish",)), ("twine", ("upload",)),
-            ("pip", ("upload",)), ("docker", ("push",)),
-        } or program == "gh" and subcommand in {("pr", "create"), ("pr", "merge"), ("release", "create")}):
-            return "publish"
 
-        paths = [word for word in params if not word.startswith("-")]
-        if program == "dropdb":
+def _find_starting_paths(params: list[str]) -> list[str]:
+    start = next((i for i, word in enumerate(params) if not word.startswith("-")), len(params))
+    return list(takewhile(lambda word: not word.startswith("-") and word not in {"!", "("}, params[start:])) or ["."]
+
+
+def _find_actions(params: Iterable[str]) -> Iterator[list[str] | None]:
+    words = iter(params)
+    for word in words:
+        if word in _FIND_ACTIONS:
+            yield list(takewhile(lambda part: part not in {";", "+"}, words))
+        elif word == "-delete":
+            yield None
+
+
+def _deletion_floor(paths: list[str], cwd: Path, workspace: Path | None, safety_paths: frozenset[Path]) -> str | None:
+    for target in paths:
+        if floor := _path_floor(target, cwd, safety_paths):
+            return floor
+    if any(_outside(target, cwd, workspace) for target in paths):
+        return "delete_outside_project"
+    return None
+
+
+def _shell_effect_floor(program: str, params: list[str], cwd: Path, workspace: Path | None,
+                        safety_paths: frozenset[Path]) -> str | None:
+    if program == "sudo" or program == "security" and any(
+        name == "import" or name == "add" or name == "delete" or name.startswith(("add-", "delete-"))
+        for name in params
+    ):
+        return "credential_or_permission"
+    command_cwd = cwd
+    if program == "git":
+        params, command_cwd = _git_words(params, cwd)
+    subcommand = tuple(params[:2])
+    if ((program, subcommand[:1]) in {
+        ("git", ("push",)), ("npm", ("publish",)), ("twine", ("upload",)),
+        ("pip", ("upload",)), ("docker", ("push",)),
+    } or program == "gh" and subcommand in {("pr", "create"), ("pr", "merge"), ("release", "create")}):
+        return "publish"
+
+    paths = [word for word in params if not word.startswith("-")]
+    if program == "dropdb":
+        return "delete_outside_project"
+    if program == "gh":
+        subcommands = [word.lower() for word in paths[1:3]]
+        if any(word == "delete" or word.startswith("delete-") for word in subcommands):
             return "delete_outside_project"
-        if program == "gh":
-            subcommands = [word.lower() for word in paths[1:3]]
-            if any(word == "delete" or word.startswith("delete-") for word in subcommands):
+        if paths[:1] == ["api"]:
+            separate_delete = any(flag in {"-X", "--method"} and method.lower() == "delete"
+                                  for flag, method in zip(params, params[1:]))
+            attached_delete = any(
+                (word.startswith("-X") and word[2:].lower() == "delete")
+                or (word.startswith("--method=") and word.partition("=")[2].lower() == "delete")
+                for word in params
+            )
+            if separate_delete or attached_delete:
                 return "delete_outside_project"
-            if paths[:1] == ["api"]:
-                separate_delete = any(flag in {"-X", "--method"} and method.lower() == "delete"
-                                      for flag, method in zip(params, params[1:]))
-                attached_delete = any(
-                    (word.startswith("-X") and word[2:].lower() == "delete")
-                    or (word.startswith("--method=") and word.partition("=")[2].lower() == "delete")
-                    for word in params
-                )
-                if separate_delete or attached_delete:
-                    return "delete_outside_project"
-        deletions: list[str] = []
-        if program in _DELETE_PROGRAMS:
-            deletions = paths
-        elif program == "find" and "-delete" in params:
-            start = next((i for i, word in enumerate(params) if not word.startswith("-")), len(params))
-            end = next((i for i in range(start, len(params)) if params[i].startswith("-")), len(params))
-            deletions = params[start:end] or ["."]
-        elif program == "git" and subcommand[:1] == ("clean",):
-            deletions = [word for word in params[1:] if not word.startswith("-")] or ["."]
-        for target in deletions:
-            if floor := _path_floor(target, command_cwd, safety_paths):
-                return floor
-        if any(_outside(target, command_cwd, workspace) for target in deletions):
-            return "delete_outside_project"
-        if program in {"chmod", "chown"} and any(_outside(path, command_cwd, workspace) for path in paths[1:]):
-            return "credential_or_permission"
-        writes = [part for index, part in enumerate(params[1:], 1) if params[index - 1] in {">", ">>", ">|"}]
-        if program in {"tee", "touch", "truncate", "cp", "mv", "install"}:
-            writes.extend(paths[-1:] if program in {"cp", "mv", "install"} else paths)
+    deletions: list[str] = []
+    if program in _DELETE_PROGRAMS:
+        deletions = paths
+    elif program == "git" and subcommand[:1] == ("clean",):
+        deletions = [word for word in params[1:] if not word.startswith("-")] or ["."]
+    if floor := _deletion_floor(deletions, command_cwd, workspace, safety_paths):
+        return floor
+    if program in {"chmod", "chown"} and any(_outside(path, command_cwd, workspace) for path in paths[1:]):
+        return "credential_or_permission"
+    if program in {"tee", "touch", "truncate", "cp", "mv", "install"}:
+        writes = paths[-1:] if program in {"cp", "mv", "install"} else paths
         for target in writes:
             if floor := _path_floor(target, command_cwd, safety_paths):
                 return floor
     return None
 
 
+
+def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[Path], *,
+                 _cwd: Path | None = None, _depth: int = 0) -> str | None:
+    def unparsed() -> str | None:
+        return "unparsed_keyword" if _DANGEROUS_UNPARSED.search(command) else None
+
+    def check_text(text: str, cwd: Path, depth: int) -> str | None:
+        return _shell_floor(text, workspace, safety_paths, _cwd=cwd, _depth=depth + 1)
+
+    def check_command(words: list[str], redirections: list[tuple[str, str]], cwd: Path, depth: int,
+                      find_paths: list[str]) -> str | None:
+        if depth > _MAX_SHELL_NESTING:
+            raise ValueError("Shell nesting limit exceeded")
+        executable, *params = words
+        program = Path(executable).name
+        if program == "eval":
+            return check_text(" ".join(params), cwd, depth) or unparsed()
+        if program in _SHELL_INTERPRETERS:
+            inline, text = _shell_inline_text(params)
+            if text is not None and (floor := check_text(text, cwd, depth)):
+                return floor
+            for operator, target in redirections:
+                if operator == "<<<" and (floor := check_text(target, cwd, depth)):
+                    return floor
+            if inline and (floor := unparsed()):
+                return floor
+        if program == "find" or executable.startswith("-"):
+            for action in _find_actions(params if program == "find" else words):
+                if action is None:
+                    if floor := _deletion_floor(find_paths, cwd, workspace, safety_paths):
+                        return floor
+                    continue
+                nested = _unwrap_shell_command(action).words
+                if not nested:
+                    continue
+                if Path(nested[0]).name in _DELETE_PROGRAMS:
+                    if floor := _deletion_floor(find_paths, cwd, workspace, safety_paths):
+                        return floor
+                nested_find_paths = _find_starting_paths(nested[1:]) if Path(nested[0]).name == "find" else ["."]
+                if floor := check_command(nested, [], cwd, depth + 1, nested_find_paths):
+                    return floor
+        return _shell_effect_floor(program, params, cwd, workspace, safety_paths)
+
+    def check_scope(parsed: _ShellText, cwd: Path, depth: int) -> str | None:
+        for substitution in parsed.substitutions:
+            if floor := check_scope(substitution, cwd, depth + 1):
+                return floor
+        find_paths = ["."]
+        for original in parsed.commands:
+            for operator, target in original.redirections:
+                if operator in _SHELL_WRITE_REDIRECTIONS and (floor := _path_floor(target, cwd, safety_paths)):
+                    return floor
+            words = _unwrap_shell_command(original.words).words
+            if not words:
+                continue
+            program = Path(words[0]).name
+            if program == "cd" and len(words) > 1:
+                if ("$" in words[1] or chr(96) in words[1]) and (floor := unparsed()):
+                    return floor
+                cwd = _path(words[1], cwd)
+                continue
+            if program == "find":
+                find_paths = _find_starting_paths(words[1:])
+            if floor := check_command(words, original.redirections, cwd, depth, find_paths):
+                return floor
+        for body in parsed.heredocs:
+            if floor := check_text(body, cwd, depth):
+                return floor
+        return None
+
+    try:
+        return check_scope(_ShellScanner(command).scan(_depth), _cwd or workspace or Path.cwd(), _depth)
+    except ValueError:
+        return unparsed()
+
+
+def _unseen_assignments(assignments: Iterable[str], check_shell: Callable[[str], bool]) -> bool:
+    for assignment in assignments:
+        name, _, value = assignment.partition("=")
+        if name.startswith("BASH_FUNC_") or (name in _CODE_ENV and value):
+            return True
+        if name in _SHELL_ENV and check_shell(value):
+            return True
+        if name == "NODE_OPTIONS" and _node_preloads(shlex.split(value)):
+            return True
+    return False
+
+
+def _node_preloads(params: Iterable[str]) -> bool:
+    return any(option.partition("=")[0] in _NODE_PRELOAD_OPTIONS for option in params)
+
+
 def _unseen_code(command: str) -> bool:
     """Identify shell calls that run code outside the review input."""
     def check_shell(text: str, depth: int) -> bool:
-        if depth > _MAX_SHELL_NESTING:
-            return True
         try:
-            commands = _shell_commands(text)
+            return check_scope(_ShellScanner(text).scan(depth), depth)
         except ValueError:
             return True
-        return any(check_command(words, depth) for words in commands)
+
+    def check_scope(parsed: _ShellText, depth: int) -> bool:
+        return (any(check_scope(substitution, depth + 1) for substitution in parsed.substitutions)
+                or any(check_command(original.words, depth) for original in parsed.commands))
 
     def check_command(original: list[str], depth: int) -> bool:
-        words = _unwrap_shell_command(original)
-        if words is None:
+        def check_text(text: str) -> bool:
+            return check_shell(text, depth + 1)
+
+        if depth > _MAX_SHELL_NESTING:
             return True
-        if not words:
+        invocation = _unwrap_shell_command(original)
+        if _unseen_assignments(invocation.assignments, check_text):
+            return True
+        if not invocation.words:
             return False
-        executable, *params = words
+        executable, *params = invocation.words
+        program = Path(executable).name
         if executable in {"source", "."}:
             return True
         if executable == "eval":
-            return check_shell(" ".join(params), depth + 1)
-        program = Path(executable).name
+            return check_text(" ".join(params))
+        if program in _ASSIGNMENT_BUILTINS:
+            return _unseen_assignments((word for word in params if _ASSIGNMENT.match(word)), check_text)
         is_python = _PYTHON_INTERPRETER.fullmatch(program) is not None
         if is_python or program in _INTERPRETERS:
-            return _unseen_interpreter(program, params, is_python, lambda text: check_shell(text, depth + 1))
+            return _unseen_interpreter(program, params, is_python, check_text)
         if program in {"npm", "pnpm", "yarn"}:
             return _unseen_package_command(program, params)
         if program == "swift":
             return _unseen_swift_command(params)
         if program == "go":
             subcommand = next(_shell_positionals(params, frozenset({"-C"})), "")
-            return subcommand in {"run", "generate"}
+            return subcommand in {"run", "generate"} or any(
+                word.partition("=")[0] in _GO_EXEC_OPTIONS for word in params
+            )
         if program == "npx":
-            target = next(_shell_positionals(params, _NPX_VALUE_OPTIONS), "")
-            return Path(target).name not in _CHECK_PROGRAMS
+            target, package = _package_runner_word(iter(params), frozenset())
+            return package or Path(target).name not in _CHECK_PROGRAMS
         if program in {"make", "gmake"}:
             targets = [word for word in _shell_positionals(params, _MAKE_VALUE_OPTIONS) if "=" not in word]
             return not targets or not all(_check_target(target) for target in targets)
+        if program == "find" or executable.startswith("-"):
+            actions = _find_actions(params if program == "find" else invocation.words)
+            if any(nested and check_command(nested, depth + 1) for nested in actions):
+                return True
+        if program == "git" and _unseen_git_command(params, check_text, lambda words: check_command(words, depth + 1)):
+            return True
         if "/" in executable or executable.startswith("~"):
             return not executable.startswith(_SYSTEM_PROGRAM_DIRS) and program not in _CHECK_PROGRAMS
         return False
@@ -438,14 +929,26 @@ def _unseen_code(command: str) -> bool:
 
 def _unseen_interpreter(program: str, params: list[str], is_python: bool,
                         check_shell: Callable[[str], bool]) -> bool:
+    if program in _SHELL_INTERPRETERS:
+        inline, text = _shell_inline_text(params)
+        if inline:
+            return text is None or check_shell(text)
+    if program == "node" and _node_preloads(params):
+        return True
+    if program in {"ruby", "perl"} and any(option.startswith("-I") for option in params):
+        return True
+    if program == "ruby":
+        for index, option in enumerate(params):
+            if option.startswith("-r"):
+                value = option[2:] or (params[index + 1] if index + 1 < len(params) else "")
+                if "/" in value or value.startswith("."):
+                    return True
+
     inline_flags = _INLINE_CODE_FLAGS.get(program, set())
     for index, option in enumerate(params):
         # Options after the script name belong to that script.
         if option in {"-", "--"} or not option.startswith("-"):
             break
-        if program in _SHELL_INTERPRETERS and _shell_command_option(option):
-            text = next((word for word in params[index + 1:] if not word.startswith("-")), None)
-            return text is None or check_shell(text)
         if is_python:
             if option.startswith("-c"):
                 return option == "-c" and index + 1 == len(params)
@@ -475,29 +978,53 @@ def _check_target(name: str) -> bool:
     return any(name == target or name.startswith((target + "-", target + "_", target + ":")) for target in _CHECK_TARGETS)
 
 
+def _package_runner_word(remaining: Iterator[str], value_options: frozenset[str]) -> tuple[str, bool]:
+    package = False
+    for word in remaining:
+        if word == "--":
+            return next(remaining, ""), package
+        if word in _NPX_VALUE_OPTIONS:
+            package = True
+            next(remaining, None)
+        elif word.startswith("--package="):
+            package = True
+        elif word in value_options:
+            next(remaining, None)
+        elif not word.startswith("-"):
+            return word, package
+    return "", package
+
+
 def _unseen_package_command(program: str, params: list[str]) -> bool:
+    runners = {"exec", "x"} if program == "npm" else {"exec", "dlx"}
     remaining = iter(params)
-    subcommand = next(_shell_positionals(remaining, _PACKAGE_VALUE_OPTIONS), "")
+    subcommand, package = _package_runner_word(remaining, _PACKAGE_VALUE_OPTIONS)
+    if subcommand not in runners | _PACKAGE_WORKSPACE_COMMANDS:
+        # Package selection applies to runners only. Other subcommands keep their usual option handling.
+        remaining = iter(params)
+        subcommand = next(_shell_positionals(remaining, _PACKAGE_VALUE_OPTIONS), "")
+        package = False
     while program == "yarn" and subcommand in _PACKAGE_WORKSPACE_COMMANDS:
         if subcommand == "workspace":
             next(remaining, None)  # Workspace name.
-            subcommand = next(_shell_positionals(remaining, _PACKAGE_VALUE_OPTIONS), "")
+            subcommand, scoped_package = _package_runner_word(remaining, _PACKAGE_VALUE_OPTIONS)
         else:
             workspace_command = next(remaining, "")
             if workspace_command == "foreach":
-                subcommand = next(_shell_positionals(remaining, _YARN_FOREACH_VALUE_OPTIONS), "")
+                subcommand, scoped_package = _package_runner_word(remaining, _YARN_FOREACH_VALUE_OPTIONS)
             elif workspace_command == "run":
-                subcommand = "run"
+                subcommand, scoped_package = "run", False
             else:
                 return False
+        package |= scoped_package
     if not subcommand or subcommand in _PACKAGE_WORKSPACE_COMMANDS:
         return False
     if subcommand == "run" or (program == "npm" and subcommand == "run-script"):
         name = next(_shell_positionals(remaining, _PACKAGE_VALUE_OPTIONS), "")
         return bool(name) and not _check_target(name)
-    if subcommand == "exec" or (program != "npm" and subcommand == "dlx"):
-        name = next((word for word in remaining if not word.startswith("-")), "")
-        return Path(name).name not in _CHECK_PROGRAMS
+    if subcommand in runners:
+        name, scoped_package = _package_runner_word(remaining, _PACKAGE_VALUE_OPTIONS)
+        return package or scoped_package or Path(name).name not in _CHECK_PROGRAMS
     if program == "npm":
         return subcommand in {"start", "stop", "restart"}
     return subcommand not in _PACKAGE_BUILTINS and not _check_target(subcommand)
@@ -508,8 +1035,59 @@ def _unseen_swift_command(params: list[str]) -> bool:
         return False
     remaining = iter(params)
     subcommand = next((word for word in remaining if not word.startswith("-")), "")
-    return (not subcommand or subcommand.endswith(".swift") or "/" in subcommand
-            or subcommand in {"run", "build"} or (subcommand == "package" and next(remaining, "") == "plugin"))
+    if subcommand == "package":
+        verb = next(_shell_positionals(remaining, _SWIFT_PACKAGE_VALUE_OPTIONS), "")
+        return bool(verb) and verb not in _SWIFT_PACKAGE_MANIFEST_COMMANDS
+    return not subcommand or subcommand.endswith(".swift") or "/" in subcommand or subcommand in {"run", "build"}
+
+
+def _git_option_commands(subcommand: str, remaining: Iterator[str]) -> Iterator[str]:
+    exec_option = {"rebase": "--exec", "difftool": "--extcmd"}.get(subcommand)
+    for option in remaining:
+        if option == "--":
+            break
+        name, equals, value = option.partition("=")
+        if exec_option and name.startswith("-x") and name != "-x":
+            yield option[2:]
+        elif ((exec_option and name in {"-x", exec_option}) or
+              (subcommand == "filter-branch" and name.startswith("--") and
+               (name.endswith("-filter") or name == "--setup"))):
+            yield value if equals else next(remaining, "")
+
+
+def _unseen_git_command(params: list[str], check_shell: Callable[[str], bool],
+                        check_command: Callable[[list[str]], bool]) -> bool:
+    remaining = iter(params)
+    for option in remaining:
+        if not option.startswith("-"):
+            subcommand = option
+            break
+        if option.startswith("--exec-path="):
+            return True
+        if option not in _GIT_VALUE_OPTIONS:
+            continue
+        value = next(remaining, "")
+        if option != "-c":
+            continue
+        key, equals, text = value.partition("=")
+        if not equals:
+            continue
+        key = key.lower()
+        if key == "core.hookspath" and text != "/dev/null":
+            return True
+        if (_GIT_COMMAND_CONFIG.fullmatch(key) or (key.startswith("alias.") and text.startswith("!"))):
+            if check_shell(text.removeprefix("!")):
+                return True
+    else:
+        return False
+    if subcommand == "bisect":
+        return next(remaining, "") == "run" and check_command(list(remaining))
+    if subcommand == "submodule":
+        if "foreach" in remaining:
+            command = next((word for word in remaining if word not in {"--recursive", "-q", "--quiet"}), "")
+            return check_shell(" ".join([command, *remaining]))
+        return False
+    return any(check_shell(text) for text in _git_option_commands(subcommand, remaining))
 
 
 def _hard_floor(tool: str, args: Mapping[str, Any], request: Mapping[str, Any], workspace: Path | None,

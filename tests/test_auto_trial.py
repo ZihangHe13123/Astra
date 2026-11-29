@@ -397,11 +397,14 @@ def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
     ("cd ui-core && npm run build", "unseen_code"),
     ("./deploy.sh && git push origin main", "hard_floor"),
     ("./missing-probe.sh " + "x" * 640 + " && ./x.sh", "argument_clipped"),
-], ids=["explicit-quote", "hard-floor-first", "clipped-first"])
+    ('if true; then git push --dry-run astra-missing-remote HEAD; fi', "hard_floor"),
+    ('echo "$(./missing-probe.sh)"', "unseen_code"),
+], ids=["explicit-quote", "hard-floor-first", "clipped-first", "grammar-floor", "substitution"])
 def test_trial_shell_unseen_code_requires_a_card(tmp_path, command, reason):
     text = f"Please run {command}."
     with _trial(tmp_path, policy="permissive", calls=[_call("execute_shell", command=command)],
                 output={**VALID_OUTPUT, "quote": text}) as run:
+        assert not (run.project / ".git").exists()
         assert not any((run.project / name).exists() for name in ("ui-core", "deploy.sh", "missing-probe.sh", "x.sh"))
         run.start(text)
         event = run.card_or_result()
@@ -437,6 +440,21 @@ def test_trial_wrapped_unseen_code_requires_a_card(tmp_path):
 def test_trial_shell_check_module_still_reaches_the_reviewer(tmp_path):
     call = _call("execute_shell", command="python3 -m pytest --version")
     with _trial(tmp_path, policy="permissive", rate=0, calls=[call]) as run:
+        run.start()
+        event = run.card_or_result()
+        if event["type"] == "tool_approval_request":
+            run.vote(event, "deny")
+        assert event["type"] == "trial_result" and isinstance(event["exit_code"], int)
+        assert run.card_ids() == []
+        assert len(run.server.posts) == 1 and run.decisions() == [("approved", "once", "auto_model")]
+        row, = run.completed()
+        assert (row["applied"], row["card_reason"]) == ("auto_allowed", None)
+
+
+def test_trial_redirected_project_delete_reaches_the_reviewer(tmp_path):
+    call = _call("execute_shell", command="rm -f missing-probe.log 2>/dev/null")
+    with _trial(tmp_path, policy="permissive", rate=0, calls=[call]) as run:
+        assert not (run.project / "missing-probe.log").exists()
         run.start()
         event = run.card_or_result()
         if event["type"] == "tool_approval_request":
