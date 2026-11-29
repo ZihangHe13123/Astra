@@ -110,8 +110,12 @@ last review (at most every 30 minutes), DeepSeek Flash reads those messages
 and proposes up to five changes: remember a lasting fact or preference you
 stated, revise a memory a later statement changed, or forget one you withdrew.
 Each proposal quotes the message it rests on; only your own messages count as
-evidence, and secret-looking text is dropped. A notice says how many are
-waiting. `/memory proposals` lists them, `/memory accept <n|all>` applies them
+evidence, and secret-looking text is dropped. A review shows the model the global
+memories and those of the projects its messages came from. A project memory is
+revised or forgotten only on your messages from that project, a new project
+memory needs messages from one project, and a fact counts as already saved only
+if a memory that applies where it would be saved says it. A notice says how many
+are waiting. `/memory proposals` lists them, `/memory accept <n|all>` applies them
 as ordinary saved-memory changes with that message as the source, and
 `/memory dismiss <n|all>` drops them. In the terminal menu, each waiting
 proposal is offered after `/memory proposals`, `accept` and `dismiss`, and the

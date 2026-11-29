@@ -21,7 +21,7 @@ import logging
 import re
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -165,8 +165,11 @@ def pending_messages(archive: Path, through: int) -> tuple[list[ArchiveMessage],
 def reviewed_memories(store: MemoryStore, messages: list[ArchiveMessage]) -> dict[str, MemoryRecord]:
     """Choose related memories first, then fill the remaining slots by recency."""
     active = store.record_store.list_records(status="active", limit=None)
+    workspaces = {message.workspace_key for message in messages if message.role == "user"}
     records = [record for record in active
-               if record.metadata.get("pinned") is not True and record.metadata.get("conflict_state") != "pending"]
+               if record.metadata.get("pinned") is not True
+               and record.metadata.get("conflict_state") != "pending"
+               and any(store._in_scope(record, workspace) for workspace in workspaces)]
     records.sort(key=lambda record: (record.metadata.get("origin") == "memory_tool"
                                      or record.kind in {"user_fact", "preference"},
                                      record.valid_from or record.created_at), reverse=True)
@@ -203,16 +206,22 @@ def reviewed_memories(store: MemoryStore, messages: list[ArchiveMessage]) -> dic
     return selected
 
 
-def _known(text: str, memories: list[MemoryRecord], store: MemoryStore) -> bool:
+def _known(text: str, memories: Iterable[MemoryRecord], store: MemoryStore) -> bool:
     """Whether a memory already says this, ignoring case, spacing and punctuation."""
     def squeeze(value: str) -> str:
         return re.sub(r"[\W_]+", "", value.casefold())
 
+    folded = text.casefold()
     wanted = squeeze(text)
-    return bool(wanted) and any(
-        wanted in squeeze(record.content) or wanted == squeeze(store.memory_summary(record))
-        for record in memories
-    )
+    for record in memories:
+        summary = store.memory_summary(record)
+        if folded == summary.casefold() or (wanted and (wanted in squeeze(record.content) or wanted == squeeze(summary))):
+            return True
+    return False
+
+
+def _proposal_applies(scope: object, project: object, workspace: str) -> bool:
+    return scope != "project" or (bool(workspace) and project == workspace)
 
 
 def build_request(memories: dict[str, MemoryRecord], messages: list[ArchiveMessage], store: MemoryStore) -> list[dict]:
@@ -248,9 +257,11 @@ def parse_proposals(
         return None
     users = {item.id: item for item in messages if item.role == "user"}
     active = store.record_store.list_records(status="active", limit=None)
-    saved = {store.memory_summary(record).casefold() for record in active}
     pending = store.record_store.proposals()
-    saved |= {str(item.get("summary", "")).casefold() for item in pending if item.get("action") == "remember"}
+    pending_summaries = [
+        (item.get("scope"), item.get("workspace_key"), str(item.get("summary", "")).casefold())
+        for item in pending if item.get("action") == "remember"
+    ]
     targeted = {str(item.get("memory_id", "")) for item in pending}
     accepted: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     for item in items if isinstance(items, list) else []:
@@ -265,16 +276,28 @@ def parse_proposals(
             if action == "remember":
                 kind, scope = str(item.get("kind", "")), str(item.get("scope") or "global")
                 summary = _clean(item.get("summary"), MEMORY_SUMMARY_CHARS)
-                if (kind not in MEMORY_KINDS or scope not in MEMORY_SCOPES or not summary
-                        or summary.casefold() in saved or _known(summary, active, store)):
+                if kind not in MEMORY_KINDS or scope not in MEMORY_SCOPES or not summary:
                     continue
-                workspace = evidence[0].workspace_key if scope == "project" else ""
-                payload.update(kind=kind, scope=scope if workspace else "global", workspace_key=workspace,
+                workspace = ""
+                if scope == "project":
+                    workspace = evidence[0].workspace_key
+                    if any(ref.workspace_key != workspace for ref in evidence):
+                        continue
+                scope = scope if workspace else "global"
+                folded = summary.casefold()
+                if any(folded == saved_summary and _proposal_applies(saved_scope, saved_project, workspace)
+                       for saved_scope, saved_project, saved_summary in pending_summaries):
+                    continue
+                if _known(summary, (record for record in active if store._in_scope(record, workspace)), store):
+                    continue
+                payload.update(kind=kind, scope=scope, workspace_key=workspace,
                                summary=summary, content=_clean(item.get("content"), 4000) or summary)
-                saved.add(summary.casefold())
+                pending_summaries.append((scope, workspace, folded))
             else:
                 target = memories.get(str(item.get("memory_id", "")).lstrip("#")[:8])
                 if target is None or target.record_id in targeted:
+                    continue
+                if not all(store._in_scope(target, ref.workspace_key) for ref in evidence):
                     continue
                 payload.update(memory_id=target.record_id, previous=store.memory_summary(target))
                 if action == "revise":

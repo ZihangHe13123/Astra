@@ -32,16 +32,22 @@ class ScriptedModel:
 
 
 def _world(tmp_path, lines, *, timestamps=None):
+    return _workspace_world(tmp_path, [("repo-a", lines)], timestamps=timestamps)
+
+
+def _workspace_world(tmp_path, chats, *, timestamps=None):
     store = MemoryStore(tmp_path / "memory.db", core_dir=tmp_path / "core")
     changes = []
     store.on_change = changes.append
     recall = SessionRecall(tmp_path / "sessions.db")
     recall.init_db()
-    session = recall.get_or_create_session("chat-1", title="chat-1", workspace_key="repo-a")
     ids = {}
-    for key, role, text in lines:
-        at = (timestamps or {}).get(key)
-        ids[key] = recall.log_message(session, role, text, timestamp=at.timestamp() if at is not None else None)
+    for number, (workspace, lines) in enumerate(chats, 1):
+        name = f"chat-{number}"
+        session = recall.get_or_create_session(name, title=name, workspace_key=workspace)
+        for key, role, text in lines:
+            at = (timestamps or {}).get(key)
+            ids[key] = recall.log_message(session, role, text, timestamp=at.timestamp() if at is not None else None)
     recall.close()
     return store, tmp_path / "sessions.db", ids, changes
 
@@ -569,19 +575,128 @@ def test_remember_deduplicates_against_hidden_content_and_pinned_summaries(tmp_p
     assert not store.record_store.proposals()
 
 
-def test_old_related_memory_is_selected_despite_date_words_and_other_workspace(tmp_path):
+def test_old_related_memory_is_selected_despite_date_words(tmp_path):
     store, archive, _, _ = _world(tmp_path, [
         ("switch", "user", "我上周已经换成 iPhone 了，安卓手机送人了"), *CHAT,
     ])
     past = (datetime.now(timezone.utc) - timedelta(days=100)).isoformat()
     phone = store.add_record(kind="preference", content="用户用安卓手机", valid_from=past,
-                             metadata={"scope": "project", "workspace_key": "other-workspace"})
+                             metadata={"scope": "project", "workspace_key": "repo-a"})
     _newer_memories(store, 80)
     model = ScriptedModel({"proposals": []})
 
     _run(store, archive, model)
 
     assert _saved_memories_in(model)[0]["id"] == phone.record_id[:8]
+
+
+def test_review_shows_only_global_and_batch_project_memories(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    global_memory = store.add_record(kind="preference", content="喜欢喝绿茶")
+    project = store.add_record(kind="user_fact", content="仓库 A 的测试用 pytest -q",
+                               metadata={"scope": "project", "workspace_key": "repo-a"})
+    other = store.add_record(kind="user_fact", content="仓库 O 的测试用 tox",
+                             metadata={"scope": "project", "workspace_key": "repo-other"})
+    model = ScriptedModel({"proposals": [
+        {"action": "revise", "memory_id": other.record_id[:8], "summary": "仓库 O 改用 pytest",
+         "content": "仓库 O 的测试用 pytest", "evidence": [ids["u3"]]},
+    ]})
+
+    result = _run(store, archive, model)
+
+    assert {item["id"] for item in _saved_memories_in(model)} == {global_memory.record_id[:8], project.record_id[:8]}
+    assert not result.proposed
+    assert not store.record_store.proposals()
+    assert store.record_store.get(other.record_id).status == "active"
+
+
+def test_remember_deduplicates_only_within_its_save_scope(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    other_project = {"scope": "project", "workspace_key": "repo-other"}
+    store.add_record(kind="preference", content="前端项目用 pnpm", metadata=other_project)
+    store.add_record(kind="user_fact", content="用户的车位在 B2 层 47 号，周末去游泳",
+                     metadata={**other_project, "summary": "用车和周末安排"})
+    store.add_record(kind="preference", content="以后用中文回复")
+    store.add_record(kind="preference", content="仓库 A 用 ruff",
+                     metadata={"scope": "project", "workspace_key": "repo-a"})
+    [other_pending] = store.record_store.add_proposals([
+        ({"action": "remember", "kind": "preference", "summary": "提交前跑测试", **other_project}, []),
+    ], model="scripted")
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "preference", "scope": scope, "summary": summary, "evidence": [ids[ref]]}
+        for scope, summary, ref in [
+            ("project", "前端项目用 pnpm", "u1"),
+            ("global", "车位在 B2 层 47 号", "u2"),
+            ("project", "以后用中文回复", "u1"),
+            ("project", "仓库 A 用 ruff", "u3"),
+            ("project", "提交前跑测试", "u4"),
+        ]
+    ]})
+
+    _run(store, archive, model)
+
+    pending = [item for item in store.record_store.proposals() if item["id"] != other_pending]
+    assert [(item["scope"], item["workspace_key"], item["summary"]) for item in pending] == [
+        ("project", "repo-a", "前端项目用 pnpm"),
+        ("global", "", "车位在 B2 层 47 号"),
+        ("project", "repo-a", "提交前跑测试"),
+    ]
+
+
+def test_project_memories_require_same_project_revision_and_forget_evidence(tmp_path):
+    store, archive, ids, _ = _workspace_world(tmp_path, [
+        ("repo-a", [("a1", "user", "仓库 A 的依赖管理改用 uv。"), ("a2", "user", "仓库 A 的 Travis 还在用。")]),
+        ("repo-b", [("b1", "user", "仓库 B 不用 Travis，也改用 uv。"),
+                    ("b2", "user", "仓库 B 的测试改用 pytest，我也换到 Linux 了。")]),
+    ])
+    project_a = {"scope": "project", "workspace_key": "repo-a"}
+    poetry = store.add_record(kind="user_fact", content="仓库 A 用 poetry 管理依赖", metadata=project_a)
+    travis = store.add_record(kind="user_fact", content="仓库 A 的 CI 用 Travis", metadata=project_a)
+    unittest = store.add_record(kind="user_fact", content="仓库 B 的测试用 unittest",
+                                metadata={"scope": "project", "workspace_key": "repo-b"})
+    macos = store.add_record(kind="user_fact", content="用户用 macOS")
+    model = ScriptedModel({"proposals": [
+        {"action": "revise", "memory_id": poetry.record_id[:8], "content": "仓库 A 改用 uv", "evidence": [ids["b1"]]},
+        {"action": "forget", "memory_id": travis.record_id[:8], "evidence": [ids["b1"]]},
+        {"action": "revise", "memory_id": poetry.record_id[:8], "content": "仓库 A 改用 uv", "evidence": [ids["a1"]]},
+        {"action": "revise", "memory_id": unittest.record_id[:8], "content": "仓库 B 改用 pytest",
+         "evidence": [ids["b2"]]},
+        {"action": "revise", "memory_id": macos.record_id[:8], "content": "用户用 Linux", "evidence": [ids["b2"]]},
+    ]})
+
+    _run(store, archive, model)
+
+    pending = store.record_store.proposals()
+    assert [(item["action"], item["memory_id"], item["evidence"][0]["message_id"]) for item in pending] == [
+        ("revise", poetry.record_id, ids["a1"]),
+        ("revise", unittest.record_id, ids["b2"]),
+        ("revise", macos.record_id, ids["b2"]),
+    ]
+
+
+def test_project_remember_requires_evidence_from_one_project(tmp_path):
+    store, archive, ids, _ = _workspace_world(tmp_path, [
+        ("repo-a", [("a1", "user", "仓库 A 用 pnpm。"), ("a2", "user", "仓库 A 之后继续使用 pnpm。")]),
+        ("repo-b", [("b1", "user", "仓库 B 也用 pnpm。")]),
+        ("", [("n1", "user", "家里路由器搬到书房了。")]),
+    ])
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "user_fact", "scope": "project", "summary": summary,
+         "evidence": [ids[key] for key in keys]}
+        for summary, keys in [
+            ("两个仓库都用 pnpm", ("a1", "b1")),
+            ("家里路由器在书房", ("n1",)),
+            ("仓库 A 用 pnpm", ("a2",)),
+            ("书房路由器供仓库 A 使用", ("a1", "n1")),
+        ]
+    ]})
+
+    _run(store, archive, model)
+
+    assert [(item["scope"], item["workspace_key"], item["summary"]) for item in store.record_store.proposals()] == [
+        ("global", "", "家里路由器在书房"),
+        ("project", "repo-a", "仓库 A 用 pnpm"),
+    ]
 
 
 def test_relevance_uses_one_user_message_and_only_reviewable_memories(tmp_path):
