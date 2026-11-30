@@ -132,10 +132,9 @@ def select_rows(
                     else ((f"{source_name}-{channel}", rank),)
                 )
                 weighted = lexicals[source_name]
-                if minimum_coverage > 0 and weighted is not None and (
+                if channel == "lexical" and minimum_coverage > 0 and weighted is not None and (
                         weighted.coverage(item.private_text or item.description) < minimum_coverage):
-                    # Keep a vector hit after its lexical channel has been gated.
-                    ranks = tuple((channel_name, rank) for channel_name, rank in ranks if channel_name.endswith("-vector"))
+                    ranks = tuple((channel_name, rank) for channel_name, rank in ranks if not channel_name.endswith("-lexical"))
                     if not ranks:
                         continue
                 pool.append(replace(item, channel_ranks=ranks, reason="recent" if channel == "recent" else "related"))
