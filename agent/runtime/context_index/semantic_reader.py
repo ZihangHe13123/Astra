@@ -22,6 +22,7 @@ from .sqlite_reader import database_error_category, observe_stage, open_readonly
 from .vector_index import default_vectors_db_path, vector_search
 from .workspace import WorkspaceIdentity
 from ..activity_store import _redact_text
+from ..memory_records import holds_at
 
 
 def minimum_similarity() -> float:
@@ -154,7 +155,7 @@ class SemanticReader:
                     timestamp = _epoch(row["last_confirmed_at"])
                     if (not plan.contains(timestamp) or _epoch(row["created_at"]) > plan.cutoff
                             or _epoch(row["valid_from"]) > plan.cutoff
-                            or (row["valid_until"] and _epoch(row["valid_until"]) <= plan.cutoff)):
+                            or not holds_at(str(row["valid_until"] or ""), plan.cutoff)):
                         continue
                     content = str(row["content"])
                     if content_fingerprint(content) in active or not lexical.matches_anchors(content, semantic=True):

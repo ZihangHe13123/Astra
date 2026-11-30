@@ -2894,6 +2894,11 @@ class ReActAgent(AgentBase):
                                 "task_text": task_text,
                                 "memory_path": self.memory_store.path if self.memory_store is not None else None,
                                 "active_text": active_memory_text,
+                                # The backend logs every branch's messages under the
+                                # conversation's stem; a branch scope names no archive row.
+                                "archive_session_key": (
+                                    Path(self.context.session_path).stem if self.context.session_path else ""
+                                ),
                             } if getattr(context_index_broker, "native_memory", False) else {}),
                         )
                     except Exception:

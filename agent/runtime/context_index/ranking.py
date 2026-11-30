@@ -384,45 +384,70 @@ def render_selection(
     token_budget: int = INDEX_TOKEN_BUDGET,
     *, omissions: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, tuple[ContextIndexRow, ...]]:
-    """Drop whole low-priority rows, preserving useful, accurately traced previews."""
+    """Fit the first six rows within both budgets, omitting empty previews as before.
+
+    Start with up to 64 characters per row. When the floors exceed a budget,
+    drop the lowest-ranked row and record the budget that was exceeded.
+    Fit the longest common preview cap up to 240 characters, then extend
+    each preview with the remaining room in rank order. The returned rows
+    carry the same previews used to render the output.
+    """
 
     if char_budget < len(COMPACT_INDEX_ENVELOPE):
         raise ValueError("char_budget is too small for the canonical Context Index envelope")
 
-    chosen: list[ContextIndexRow] = []
-    output = ""
+    kept: list[tuple[ContextIndexRow, str]] = []
     for row in rows[:6]:
         original = row.description.strip()
-        if not original:
-            if omissions is not None:
-                omissions[row.slot] = ("empty_preview",)
-            continue
-        low, high = min(_DESCRIPTION_FLOOR, len(original)), min(240, len(original))
-        best: tuple[str, ContextIndexRow] | None = None
-        while low <= high:
-            length = (low + high) // 2
-            proposed = replace(row, description=_shortened(original, length))
-            trial_rows = [*chosen, proposed]
-            trial = _render_full(trial_rows, [item.description for item in trial_rows], generated_at)
-            if len(trial) <= char_budget and estimate_value_tokens(trial) <= token_budget:
-                best = trial, proposed
-                low = length + 1
-            else:
-                high = length - 1
-        if best is not None:
-            output, visible = best
-            chosen.append(visible)
+        if original:
+            kept.append((row, original))
         elif omissions is not None:
-            minimum = replace(row, description=_shortened(original, min(_DESCRIPTION_FLOOR, len(original))))
-            trial_rows = [*chosen, minimum]
-            trial = _render_full(trial_rows, [item.description for item in trial_rows], generated_at)
-            omissions[row.slot] = tuple(
-                reason for reason, exceeded in (
-                    ("character_budget", len(trial) > char_budget),
-                    ("token_budget", estimate_value_tokens(trial) > token_budget),
-                ) if exceeded
-            )
-    return output, tuple(chosen)
+            omissions[row.slot] = ("empty_preview",)
+
+    def build(lengths: Sequence[int]) -> tuple[str, list[ContextIndexRow]]:
+        trial_rows = [replace(row, description=_shortened(original, length))
+                      for (row, original), length in zip(kept, lengths, strict=True)]
+        return _render_full(trial_rows, [item.description for item in trial_rows], generated_at), trial_rows
+
+    def exceeded(text: str) -> tuple[str, ...]:
+        return tuple(reason for reason, over in (
+            ("character_budget", len(text) > char_budget),
+            ("token_budget", estimate_value_tokens(text) > token_budget),
+        ) if over)
+
+    while kept:
+        trial, _ = build([min(_DESCRIPTION_FLOOR, len(original)) for _, original in kept])
+        reasons = exceeded(trial)
+        if not reasons:
+            break
+        row, _ = kept.pop()
+        if omissions is not None:
+            omissions[row.slot] = reasons
+    if not kept:
+        return "", ()
+
+    def capped(cap: int) -> list[int]:
+        return [min(cap, len(original)) for _, original in kept]
+
+    low, high, cap = _DESCRIPTION_FLOOR + 1, 240, _DESCRIPTION_FLOOR
+    while low <= high:
+        middle = (low + high) // 2
+        if exceeded(build(capped(middle))[0]):
+            high = middle - 1
+        else:
+            cap, low = middle, middle + 1
+    lengths = capped(cap)
+    for index, (_, original) in enumerate(kept):
+        low, high = lengths[index], min(240, len(original))
+        while low < high:
+            middle = (low + high + 1) // 2
+            if exceeded(build([*lengths[:index], middle, *lengths[index + 1:]])[0]):
+                high = middle - 1
+            else:
+                low = middle
+        lengths[index] = low
+    output, visible = build(lengths)
+    return output, tuple(visible)
 
 
 __all__ = [

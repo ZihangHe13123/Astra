@@ -9,11 +9,12 @@ import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
 from agent.runtime.sqlite_wal import enable_wal
+from agent.runtime.time_utils import user_zone
 
 
 MEMORY_KINDS = ("persona", "user_fact", "preference", "episode", "observation", "task_ref")
@@ -49,6 +50,46 @@ DROP TRIGGER IF EXISTS memory_records_au;
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def instant(value: str) -> float:
+    """An ISO timestamp's epoch, using the user's timezone when no offset is present."""
+    moment = datetime.fromisoformat(value.strip())
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=user_zone())
+    return moment.timestamp()  # A naive value left here is the system's local time.
+
+
+def validity_end(value: str | None) -> float | None:
+    """Epoch at which a ``valid_until`` value stops holding, or ``None`` when open-ended.
+
+    A bare date holds through the end of that day in the user's timezone
+    (``AGENT_TIMEZONE``, else the system's). A timestamp keeps its own
+    precision. An unreadable value has already ended, so it never keeps a
+    memory in view.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        if _DATE_ONLY.fullmatch(text):
+            day = date.fromisoformat(text)
+            if day == date.max:
+                return float("inf")
+            next_day = datetime.combine(day + timedelta(days=1), datetime.min.time(), user_zone())
+            return next_day.timestamp()
+        return instant(text)
+    except (OSError, OverflowError, ValueError):
+        return float("-inf")
+
+
+def holds_at(valid_until: str | None, now_epoch: float) -> bool:
+    """Whether a memory with this ``valid_until`` still holds at the given epoch."""
+    end = validity_end(valid_until)
+    return end is None or end > now_epoch
 
 
 def _json_object(raw: str) -> dict[str, Any]:
@@ -118,6 +159,7 @@ class MemoryRecordRepository:
     def _connection(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
+        db.create_function("memory_holds", 2, holds_at, deterministic=True)
         db.execute("PRAGMA busy_timeout=10000")
         db.execute("PRAGMA foreign_keys=ON")
         try:
@@ -436,7 +478,7 @@ class MemoryRecordRepository:
         if not match:
             return []
         kind_sql = ""
-        params: list[Any] = [match, now, now]
+        params: list[Any] = [match, now, instant(now)]
         if kinds:
             kind_sql = f" AND r.kind IN ({','.join('?' for _ in kinds)})"
             params.extend(kinds)
@@ -449,15 +491,15 @@ class MemoryRecordRepository:
                 WHERE memory_records_fts MATCH ?
                   AND r.status = 'active'
                   AND r.valid_from <= ?
-                  AND (r.valid_until = '' OR r.valid_until > ?)
+                  AND memory_holds(r.valid_until, ?)
                 """ + kind_sql + " ORDER BY bm25(memory_records_fts), r.salience DESC LIMIT ?",
                 params,
             ).fetchall()
         return [self._from_row(row) for row in rows]
 
     def _recall_like(self, query: str, kinds: tuple[str, ...], limit: int, now: str) -> list[MemoryRecord]:
-        clauses = ["status = 'active'", "valid_from <= ?", "(valid_until = '' OR valid_until > ?)"]
-        params: list[Any] = [now, now]
+        clauses = ["status = 'active'", "valid_from <= ?", "memory_holds(valid_until, ?)"]
+        params: list[Any] = [now, instant(now)]
         if query:
             # Short trigram terms and environments without FTS still need a
             # deterministic local fallback without an embedding service.

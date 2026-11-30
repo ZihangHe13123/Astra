@@ -22,6 +22,11 @@ def _key(candidate: RecommendationCandidate) -> tuple[str, str, int]:
     return candidate.locator.kind, candidate.locator.primary, candidate.locator.secondary
 
 
+def _vector_only(candidate: RecommendationCandidate) -> bool:
+    """True when every recorded channel rank comes from a vector search."""
+    return bool(candidate.channel_ranks) and all(name.endswith("-vector") for name, _ in candidate.channel_ranks)
+
+
 def _order(candidate: RecommendationCandidate) -> tuple:
     rank = candidate.native_query_rank
     return (rank if isfinite(rank) else float("inf"), -candidate.timestamp, _key(candidate))
@@ -81,7 +86,11 @@ def select_rows(
             channels.append(("recent", result.recency))
         for channel, values in channels:
             if lexical is not None and lexical.anchors:
-                values = tuple(item for item in values if lexical.matches_anchors(item.private_text or item.description))
+                # Lexical and recent rows keep the strict anchors. A vector-only hit keeps
+                # the semantic anchors, or a Chinese query with one English word would
+                # require that word in every semantic match.
+                values = tuple(item for item in values if lexical.matches_anchors(
+                    item.private_text or item.description, semantic=_vector_only(item)))
             for rank, item in enumerate(sorted(values, key=_order)[:40], 1):
                 if item.source != source_name:
                     continue

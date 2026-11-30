@@ -35,7 +35,7 @@ class Source:
         raise AssertionError("Inspection must not open evidence")
 
 
-def broker_with_rows():
+def broker_with_rows(char_budget=900):
     descriptions = (
         "Database transaction rollback recovery checkpoint. ",
         "Browser checkbox checked state accessibility snapshot. ",
@@ -51,7 +51,7 @@ def broker_with_rows():
     ) for index, text in enumerate(descriptions, 1))
     # Not a test of the 200 ms source deadline, which can run out on a busy runner before a source thread starts.
     return ContextIndexBroker(
-        "all", 900, Source(SourceResult("available", relevance=rows)), Source(), source_deadline_seconds=5.0,
+        "all", char_budget, Source(SourceResult("available", relevance=rows)), Source(), source_deadline_seconds=5.0,
     )
 
 
@@ -92,7 +92,9 @@ def test_memory_work_and_history_requests_still_recall(text):
 
 
 def test_inspection_explains_budget_and_actual_channels_without_searching_again():
-    broker = broker_with_rows()
+    # Every row is shortened before any is dropped, so only a budget the floor-length rows
+    # cannot fit leaves rows out.
+    broker = broker_with_rows(char_budget=600)
     events = []
     broker.set_feedback_sink(events.append)
     pack = build(broker)
@@ -101,10 +103,9 @@ def test_inspection_explains_budget_and_actual_channels_without_searching_again(
     detail = json.loads(broker.inspect())
     current = detail["current"]
     assert current["candidate_count"] == current["selected_count"] == 4
-    assert 0 < current["displayed_count"] == len(pack.rows) < 4
+    assert current["displayed_count"] == len(pack.rows) == 3
     assert current["injected_count"] == len(pack.rows)
-    assert current["render_omissions"]
-    assert all("character_budget" in reasons for reasons in current["render_omissions"].values())
+    assert current["render_omissions"] == {"R4": ["character_budget"]}
     assert current["channels_by_slot"] == {row.slot: list(row.channels) for row in pack.rows}
     assert any(row["channels"] == ["session-vector"] for row in detail["current_rows"])
     assert all(row["handle"] in pack.rendered and row["preview"] in pack.rendered for row in detail["current_rows"])

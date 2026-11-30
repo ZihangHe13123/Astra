@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from .memory_records import MemoryRecord, MemoryRecordRepository
+from .memory_records import MemoryRecord, MemoryRecordRepository, holds_at, instant
 
 
 CONVERSATION_FIELDS = (
@@ -589,10 +589,10 @@ class MemoryStore:
         """One dated line per active saved memory in scope, newest first, within a fixed budget."""
         from .learning_scope import learning_scope_matches
 
-        today = _now()[:10]
+        now = instant(_now())
         records = [
             record for record in self.record_store.list_records(status="active")
-            if (not record.valid_until or record.valid_until[:10] >= today)
+            if holds_at(record.valid_until, now)
             and record.metadata.get("conflict_state") != "pending"
             and learning_scope_matches(record.metadata)
             and self._in_scope(record, workspace_key)

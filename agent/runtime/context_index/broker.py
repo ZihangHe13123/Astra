@@ -245,8 +245,10 @@ class ContextIndexBroker:
         active_fingerprints: frozenset[str],
         *, recent_text: str = "", task_text: str = "",
         memory_path: Path | None = None, active_text: str = "",
-        query_message_id: int | None = None,
+        query_message_id: int | None = None, archive_session_key: str = "",
     ) -> ContextIndexPack:
+        """``archive_session_key`` names the conversation in the session archive when it differs
+        from ``session_id`` (a branch keeps its own scope but shares its conversation's archive)."""
         request_key = str(request_id)
         if self.mode == "off":
             return ContextIndexPack(request_id=request_key, rendered="")
@@ -274,7 +276,7 @@ class ContextIndexBroker:
                     generation,
                     request_token,
                     replace(plan_query(str(user_text), _as_datetime(now), recent_text=recent_text, task_text=task_text), message_id=query_message_id),
-                    memory_path, active_text[:16000],
+                    memory_path, active_text[:16000], str(archive_session_key or session_id),
                 )
             )
             self._inflight[request_key] = task
@@ -322,7 +324,7 @@ class ContextIndexBroker:
         active_fingerprints: frozenset[str],
         generation: int,
         request_token: str,
-        plan: QueryPlan, memory_path: Path | None, active_text: str,
+        plan: QueryPlan, memory_path: Path | None, active_text: str, archive_session_key: str,
     ) -> ContextIndexPack:
         started = time.monotonic()
         trace = ContextIndexTrace(
@@ -349,7 +351,7 @@ class ContextIndexBroker:
                 self._record_sources[request_token] = record_source
             session_result, activity_result, memory_result = await self._read_sources(
                 plan.query,
-                session_id,
+                archive_session_key,
                 workspace,
                 now,
                 active_fingerprints,
@@ -472,7 +474,7 @@ class ContextIndexBroker:
     async def _read_sources(
         self,
         user_text: str,
-        session_id: str,
+        archive_session_key: str,
         workspace: WorkspaceIdentity,
         now: float | datetime,
         active_fingerprints: frozenset[str],
@@ -483,13 +485,13 @@ class ContextIndexBroker:
         ))
         try:
             return await self._read_sources_shared(
-                user_text, session_id, workspace, now, active_fingerprints, trace, plan, record_source,
+                user_text, archive_session_key, workspace, now, active_fingerprints, trace, plan, record_source,
             )
         finally:
             current_embedding.reset(token)
 
     async def _read_sources_shared(
-        self, user_text: str, session_id: str, workspace: WorkspaceIdentity, now: float | datetime,
+        self, user_text: str, archive_session_key: str, workspace: WorkspaceIdentity, now: float | datetime,
         active_fingerprints: frozenset[str], trace: ContextIndexTrace, plan: QueryPlan,
         record_source: RecordSource | None,
     ) -> tuple[SourceResult, SourceResult, SourceResult]:
@@ -499,7 +501,7 @@ class ContextIndexBroker:
                     self.session_source.recommend,
                     user_text,
                     workspace,
-                    session_id,
+                    archive_session_key,
                     active_fingerprints,
                     _as_datetime(now).timestamp(),
                     plan,
@@ -524,7 +526,7 @@ class ContextIndexBroker:
                 archives["memory"] = record_source.path
             for source, path in archives.items():
                 jobs[source + "_vector"] = asyncio.create_task(asyncio.to_thread(
-                    self.semantic_reader.recommend, source, path, plan, workspace, session_id, active_fingerprints,
+                    self.semantic_reader.recommend, source, path, plan, workspace, archive_session_key, active_fingerprints,
                 ))
         elif self.semantic_reader is not None:
             from .embedder import _enabled

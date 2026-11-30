@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ..activity_store import _redact_text
 from ..learning_scope import learning_scope_matches
+from ..memory_records import holds_at
 
 from .models import EvidenceResult, RecommendationCandidate, SourceLocator, SourceResult
 from .lexical import LexicalQuery
@@ -52,8 +53,10 @@ def _eligible_metadata(raw: str, workspace: str | None = None, *, respect_scope:
 class RecordSource:
     """Request-scoped records with canonical version checks for evidence opens."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, deadline_ms: int = 75):
+        """``deadline_ms`` bounds one read; a search the model asked for can afford longer than a turn's recall."""
         self.path = path
+        self.deadline_ms = deadline_ms
         self._versions: dict[str, str] = {}
         self._workspace: str | None = None
         self._workspace_key = ""
@@ -67,8 +70,9 @@ class RecordSource:
         if not lexical.terms or not plan.should_recall:
             return SourceResult("available")
         try:
-            with open_readonly(self.path) as db:
+            with open_readonly(self.path, self.deadline_ms) as db:
                 db.create_function("memory_epoch", 1, _epoch, deterministic=True)
+                db.create_function("memory_holds", 2, holds_at, deterministic=True)
                 db.create_function("memory_eligible", 1, lambda raw: _eligible_metadata(
                     raw, self._workspace, workspace_key=self._workspace_key), deterministic=True)
                 mask, params = lexical.mask_sql("content")
@@ -81,7 +85,7 @@ class RecordSource:
                         AND memory_epoch(last_confirmed_at) >= ?
                         AND (? = 0 OR memory_epoch(last_confirmed_at) < ?)
                         AND memory_epoch(valid_from) <= ?
-                        AND (valid_until = '' OR memory_epoch(valid_until) > ?)
+                        AND memory_holds(valid_until, ?)
                         AND memory_eligible(metadata_json)
                         AND ({anchors}) AND query_match_mask != 0)
                         SELECT *, ({lexical.coverage_sql('query_match_mask')}) AS query_coverage
@@ -121,8 +125,10 @@ class RecordSource:
             return SourceResult("available", relevance=tuple(candidates[:12]))
         except FileNotFoundError:
             return SourceResult("absent")
-        except sqlite3.DatabaseError:
-            return SourceResult("error", error_category="database_error")
+        except sqlite3.DatabaseError as exc:
+            # The read deadline aborts the statement through the progress handler.
+            timed_out = isinstance(exc, sqlite3.OperationalError) and "interrupted" in str(exc).lower()
+            return SourceResult("error", error_category="timeout" if timed_out else "database_error")
 
     def open(self, locator: SourceLocator, window: int, plan: QueryPlan | None = None) -> EvidenceResult:
         empty = EvidenceResult("memory", "historical_context", "Astra memory unavailable", ())
@@ -130,7 +136,7 @@ class RecordSource:
         if locator.kind != "memory_record" or not expected:
             return empty
         try:
-            with open_readonly(self.path) as db:
+            with open_readonly(self.path, self.deadline_ms) as db:
                 row = db.execute(
                     "SELECT * FROM memory_records WHERE id = ? AND status = 'active'", (locator.primary,)
                 ).fetchone()
