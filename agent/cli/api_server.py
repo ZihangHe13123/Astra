@@ -62,6 +62,7 @@ from agent.runtime.context_compressor import ContextCompressor
 from agent.runtime.context_index import create_context_index_broker
 from agent.runtime.context_index.workspace import resolve_workspace
 from agent.runtime.conversation_folder import rebind_system_context
+from agent.runtime.session_recall import hide_turn_messages, restore_turn_messages, turn_messages
 from agent.runtime.session_store import SessionWriteConflict
 from agent.runtime.tools.context_index import register_context_index_tools
 
@@ -602,6 +603,7 @@ async def _agent_events(user_text: str | ChatInput, session_id: str | None, usag
         recall_session_id = ""
         assistant_chunks: list[str] = []
         write_conflicted = False
+        hidden_token = None
         try:
             if session_id is not None:
                 try:
@@ -615,7 +617,9 @@ async def _agent_events(user_text: str | ChatInput, session_id: str | None, usag
                         workspace_key=workspace.key,
                         workspace_root=workspace.root,
                     )
-                    recall.log_message(recall_session_id, "user", log_text)
+                    message_id = recall.log_message(recall_session_id, "user", log_text)
+                    # session_search must not hand this turn its own request back.
+                    hidden_token = hide_turn_messages(turn_messages(recall, message_id))
                 except Exception:
                     recall = None
                     logger.exception("session recall: API user logging failed")
@@ -645,6 +649,8 @@ async def _agent_events(user_text: str | ChatInput, session_id: str | None, usag
             write_conflicted = True
             raise
         finally:
+            if hidden_token is not None:
+                restore_turn_messages(hidden_token)
             try:
                 if session_id is not None and not write_conflicted:
                     context.save()

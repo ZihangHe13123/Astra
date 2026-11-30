@@ -23,6 +23,9 @@ import tempfile
 import time
 import unicodedata
 import uuid
+from collections.abc import Collection
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -96,6 +99,63 @@ def _fmt_ts(ts: Optional[float]) -> str:
         return dt.strftime("%Y-%m-%d %H:%M")
     except Exception:
         return str(ts)
+
+
+@dataclass(frozen=True)
+class TurnMessages:
+    """Messages a turn wrote to one archive before its model ran."""
+
+    path: Path
+    ids: frozenset[int]
+
+
+# The request a turn is answering is archived before the model runs, so a
+# search during that turn would otherwise hand the request back as history.
+_TURN_MESSAGES: ContextVar[TurnMessages | None] = ContextVar("astra_turn_archived_messages", default=None)
+
+
+def turn_messages(recall: object, message_id: object) -> TurnMessages | None:
+    """Identify the archive row written at the start of the turn."""
+    if not isinstance(recall, SessionRecall):
+        return None
+    if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+        return None
+    return TurnMessages(recall.db_path.resolve(), frozenset({message_id}))
+
+
+def hide_turn_messages(messages: TurnMessages | None) -> Token[TurnMessages | None]:
+    """Keep these messages out of conversation search until the token is restored."""
+    return _TURN_MESSAGES.set(messages)
+
+
+def restore_turn_messages(token: Token[TurnMessages | None]) -> None:
+    try:
+        _TURN_MESSAGES.reset(token)
+    except ValueError:
+        # Async generators can be finalized from another context.
+        pass
+
+
+def hidden_message_ids(recall: "SessionRecall") -> frozenset[int]:
+    """Ids the running turn hides in this archive; another archive's ids never apply."""
+    messages = _TURN_MESSAGES.get()
+    if messages is None or recall.db_path.resolve() != messages.path:
+        return frozenset()
+    return messages.ids
+
+
+def _hidden_clause(column: str, hide: Collection[int]) -> tuple[str, tuple[int, ...]]:
+    """``AND column NOT IN (...)`` for hidden ids, or nothing when none are hidden."""
+    ids = tuple(sorted(hide))
+    if not ids:
+        return "", ()
+    return f" AND {column} NOT IN ({','.join('?' * len(ids))})", ids
+
+
+def _shows_session(marks: str) -> str:
+    """A session is listed unless it holds hidden messages and nothing else; bind the ids twice."""
+    return (f"NOT (EXISTS (SELECT 1 FROM messages WHERE session_id = s.id AND id IN ({marks})) "
+            f"AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id = s.id AND id NOT IN ({marks})))")
 
 
 # A scroll returns its anchor message whole up to this bound, so one long
@@ -193,6 +253,11 @@ class SessionRecall:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
         self._fts_stale = False
+
+    @property
+    def db_path(self) -> Path:
+        """The archive file this instance reads and writes."""
+        return self._db_path
 
     # ── connection ────────────────────────────────────────────
 
@@ -623,20 +688,25 @@ class SessionRecall:
         window: int = 3,
         sort: Optional[str] = None,
         source_type: str = "",
+        *,
+        hide: Collection[int] = (),
     ) -> List[Dict[str, Any]]:
         """FTS5 full-text search across all session messages.
 
         Returns list of dicts, each with:
           message_id, session_id, role, content snippet, timestamp,
-          session_title, and a window_context list.
+          session_title, and a window_context list. Messages in ``hide`` are
+          neither matched, counted nor shown in a window.
         """
         if not query or not query.strip():
             return []
         source_filter = self._source_filter_sql(source_type)
+        hidden, hidden_ids = _hidden_clause("m.id", hide)
 
         def like(reason: str) -> List[Dict[str, Any]]:
             return self._search_like(
                 query.strip(), limit, source_type=source_type, window=window, sort=sort, reason=reason,
+                hide=hide,
             )
 
         if self._fts_stale:
@@ -667,7 +737,7 @@ class SessionRecall:
             FROM messages_fts
             JOIN messages m ON m.rowid = messages_fts.rowid
             JOIN sessions s ON s.id = m.session_id
-            WHERE messages_fts MATCH ? AND {source_filter}
+            WHERE messages_fts MATCH ? AND {source_filter}{hidden}
         """
         sql = f"""
             SELECT
@@ -682,12 +752,14 @@ class SessionRecall:
         """
         try:
             # One extra row tells a full page from a complete result set.
-            rows = conn.execute(sql, (query, limit + 1)).fetchall()
+            rows = conn.execute(sql, (query, *hidden_ids, limit + 1)).fetchall()
         except sqlite3.DatabaseError:
             return like("the full-text index could not run this query")
 
         results = SearchResults()
-        results.total, results.total_is_lower_bound = _count_matches(conn, len(rows), limit, from_where, (query,))
+        results.total, results.total_is_lower_bound = _count_matches(
+            conn, len(rows), limit, from_where, (query, *hidden_ids),
+        )
         for row in rows[:limit]:
             snippet = row["snippet"] or (row["content"][:120] if row["content"] else "")
             r = _mark_cut({
@@ -699,7 +771,7 @@ class SessionRecall:
                 "session_title": row["session_title"],
             }, snippet.replace(">>>", "").replace("<<<", ""), row["content"])
             r["window_context"] = self._get_window(
-                row["session_id"], row["id"], window
+                row["session_id"], row["id"], window, hide=hide,
             )
             results.append(r)
 
@@ -714,15 +786,18 @@ class SessionRecall:
         window: int = 3,
         sort: Optional[str] = None,
         reason: str = "",
+        hide: Collection[int] = (),
     ) -> List[Dict[str, Any]]:
         """Substring fallback for queries the trigram index cannot answer.
 
         Terms are AND-ed, ``OR`` separates alternatives and ``NOT`` excludes.
         When no message holds every term of a plain multi-word query, messages
-        holding any one of them are returned instead.
+        holding any one of them are returned instead. Hidden messages never
+        count as holding a term.
         """
         conn = self._get_conn()
         source_filter = self._source_filter_sql(source_type)
+        hidden, hidden_ids = _hidden_clause("m.id", hide)
         alternatives = _like_alternatives(query)
         order = "ASC" if sort == "oldest" else "DESC"
 
@@ -734,10 +809,11 @@ class SessionRecall:
                 for required, excluded in choices
             )
             params = tuple(f"%{term}%" for required, excluded in choices for term in (*required, *excluded))
+            params = (*params, *hidden_ids)
             from_where = (
                 "FROM messages m JOIN sessions s ON s.id = m.session_id "
                 f"WHERE ({where}) AND {source_filter} "
-                "AND m.role IN ('user','assistant')"
+                "AND m.role IN ('user','assistant')" + hidden
             )
             # One extra row tells a full page from a complete result set.
             found = conn.execute(
@@ -782,7 +858,7 @@ class SessionRecall:
                 "timestamp": _fmt_ts(row["timestamp"]),
                 "session_title": row["session_title"],
             }, snippet, content)
-            item["window_context"] = self._get_window(row["session_id"], row["id"], window)
+            item["window_context"] = self._get_window(row["session_id"], row["id"], window, hide=hide)
             results.append(item)
         return results
 
@@ -793,19 +869,34 @@ class SessionRecall:
         limit: int = 10,
         *,
         source_type: str = "",
+        hide: Collection[int] = (),
     ) -> List[Dict[str, Any]]:
-        """List recent sessions with previews."""
+        """List recent sessions with previews.
+
+        Hidden messages are not previewed, pointed to or counted, and a session
+        holding nothing but hidden messages is not listed.
+        """
         conn = self._get_conn()
         source_filter = self._source_filter_sql(source_type)
+        hidden, ids = _hidden_clause("id", hide)
+        if ids:
+            marks = ",".join("?" * len(ids))
+            count = (
+                f"s.message_count - (SELECT COUNT(*) FROM messages "
+                f"WHERE session_id = s.id AND id IN ({marks})) AS message_count"
+            )
+            listed, listed_ids = " AND " + _shows_session(marks), (*ids, *ids)
+        else:
+            count, listed, listed_ids = "s.message_count", "", ()
         rows = conn.execute(
-            "SELECT s.id, s.title, s.started_at, s.ended_at, s.message_count, "
+            f"SELECT s.id, s.title, s.started_at, s.ended_at, {count}, "
             "  (SELECT content FROM messages WHERE session_id = s.id "
-            "   AND role = 'user' ORDER BY msg_index ASC LIMIT 1) AS first_msg, "
-            "  (SELECT MIN(id) FROM messages WHERE session_id = s.id) AS first_id, "
-            "  (SELECT MAX(id) FROM messages WHERE session_id = s.id) AS last_id "
-            f"FROM sessions s WHERE {source_filter} "
+            f"   AND role = 'user'{hidden} ORDER BY msg_index ASC LIMIT 1) AS first_msg, "
+            f"  (SELECT MIN(id) FROM messages WHERE session_id = s.id{hidden}) AS first_id, "
+            f"  (SELECT MAX(id) FROM messages WHERE session_id = s.id{hidden}) AS last_id "
+            f"FROM sessions s WHERE {source_filter}{listed} "
             "ORDER BY s.started_at DESC LIMIT ?",
-            (limit,),
+            (*ids, *ids, *ids, *ids, *listed_ids, limit),
         ).fetchall()
 
         results = []
@@ -824,10 +915,13 @@ class SessionRecall:
             })
         return results
 
-    def count_sessions(self, *, source_type: str = "") -> int:
+    def count_sessions(self, *, source_type: str = "", hide: Collection[int] = ()) -> int:
         """Number of sessions ``browse`` can list for one source category."""
+        _, ids = _hidden_clause("id", hide)
+        listed = " AND " + _shows_session(",".join("?" * len(ids))) if ids else ""
         row = self._get_conn().execute(
-            f"SELECT COUNT(*) FROM sessions s WHERE {self._source_filter_sql(source_type)}"
+            f"SELECT COUNT(*) FROM sessions s WHERE {self._source_filter_sql(source_type)}{listed}",
+            (*ids, *ids),
         ).fetchone()
         return int(row[0])
 
@@ -893,22 +987,23 @@ class SessionRecall:
     # ── internal ──────────────────────────────────────────────
 
     def _get_window(
-        self, session_id: str, around_msg_id: int, window: int = 3
+        self, session_id: str, around_msg_id: int, window: int = 3, *, hide: Collection[int] = (),
     ) -> List[Dict[str, Any]]:
-        """Get ±window messages around a given message id."""
+        """Get ±window messages around a given message id, leaving out hidden ones."""
         conn = self._get_conn()
+        hidden, hidden_ids = _hidden_clause("id", hide)
 
         before = conn.execute(
             "SELECT id, role, content FROM messages "
-            "WHERE session_id = ? AND id <= ? "
+            f"WHERE session_id = ? AND id <= ?{hidden} "
             "ORDER BY id DESC LIMIT ?",
-            (session_id, around_msg_id, window + 1),
+            (session_id, around_msg_id, *hidden_ids, window + 1),
         ).fetchall()
         after = conn.execute(
             "SELECT id, role, content FROM messages "
-            "WHERE session_id = ? AND id > ? "
+            f"WHERE session_id = ? AND id > ?{hidden} "
             "ORDER BY id ASC LIMIT ?",
-            (session_id, around_msg_id, window),
+            (session_id, around_msg_id, *hidden_ids, window),
         ).fetchall()
 
         combined = list(reversed(before)) + list(after)

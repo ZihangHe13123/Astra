@@ -140,7 +140,8 @@ from agent.runtime.tools.conclave import register_conclave_tools
 from agent.runtime.tools.delegate import register_delegate_tools
 from agent.runtime.context_index.workspace import resolve_workspace
 from agent.runtime.session_recall import SessionRecall as _SessionRecall
-from agent.runtime.session_recall import configured_session_recall_path
+from agent.runtime.session_recall import TurnMessages, configured_session_recall_path
+from agent.runtime.session_recall import hide_turn_messages, restore_turn_messages, turn_messages
 from agent.runtime.memory_proposals import ConsolidationScheduler
 from agent.runtime.learning import LearningStore
 from agent.runtime.goal_verifier import (
@@ -2140,7 +2141,7 @@ async def _main(startup_started: float):
         verification.add_done_callback(goal_tasks.discard)
 
     async def archive_channel_message(session_name: str, role: str, text: str, *,
-                                      persona: str, workspace: str) -> None:
+                                      persona: str, workspace: str) -> TurnMessages | None:
         global _sr_auto
         if _sr_auto is None:
             recall = _SessionRecall()
@@ -2149,7 +2150,8 @@ async def _main(startup_started: float):
         ws = resolve_workspace(Path(workspace))
         sid = await durable_io(_sr_auto.get_or_create_session, session_name, title=session_name,
                                personality=persona, workspace_key=ws.key, workspace_root=ws.root)
-        await durable_io(_sr_auto.log_message, sid, role, text)
+        message_id = await durable_io(_sr_auto.log_message, sid, role, text)
+        return turn_messages(_sr_auto, message_id) if role == "user" else None
 
     async def _stream_reply_inner(msg: Msg):
         nonlocal _reply_done
@@ -2166,6 +2168,7 @@ async def _main(startup_started: float):
 
         _sr_chunks: list[str] = []
         _sr_sid = ""
+        hidden_turn = None
         if tick is None:
             voice.begin_turn()
         lifecycle.start()
@@ -2203,8 +2206,10 @@ async def _main(startup_started: float):
                                 logger.exception("session recall: close previous session failed")
                         _stream_reply_inner._sr_prev_sid = sr_sid  # type: ignore[attr-defined]
                         text = msg.get_text() or "(empty message)"
-                        await durable_io(_sr_auto.log_message, sr_sid, "user", text)
+                        message_id = await durable_io(_sr_auto.log_message, sr_sid, "user", text)
                         _sr_sid = sr_sid
+                        # session_search must not hand this turn its own request back.
+                        hidden_turn = hide_turn_messages(turn_messages(_sr_auto, message_id))
                 except sqlite3.Error as exc:
                     logger.warning("session recall unavailable; continuing without recall: %s", exc)
                 except Exception:
@@ -2415,6 +2420,8 @@ async def _main(startup_started: float):
             if tick is None:
                 _send({"type": "done"})
         finally:
+            if hidden_turn is not None:
+                restore_turn_messages(hidden_turn)
             _finish_pending_tool_calls(
                 pending_tool_calls,
                 _send,

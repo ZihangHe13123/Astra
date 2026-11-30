@@ -105,15 +105,21 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
         payload["sessions" if browse else "results"] = []
         payload["returned"] = 0
         try:
+            from agent.runtime.session_recall import hidden_message_ids
+
             sr = _get_sr()
+            # The request this turn answers is already archived; it is not history.
+            # Nothing hidden (a wakeup, no archive write) keeps the calls as they were.
+            hide = hidden_message_ids(sr)
+            hidden = {"hide": hide} if hide else {}
             if browse:
-                results = sr.browse(limit=limit, source_type=source_type)
-                count_key, total = "total_sessions", sr.count_sessions(source_type=source_type)
+                results = sr.browse(limit=limit, source_type=source_type, **hidden)
+                count_key, total = "total_sessions", sr.count_sessions(source_type=source_type, **hidden)
             else:
                 results = sr.search(
                     query, limit=limit, window=window,
                     sort=sort if sort in {"newest", "oldest"} else None,
-                    source_type=source_type,
+                    source_type=source_type, **hidden,
                 )
                 at_least = bool(getattr(results, "total_is_lower_bound", False))
                 count_key = "total_matches_at_least" if at_least else "total_matches"

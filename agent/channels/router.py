@@ -26,6 +26,7 @@ from agent.runtime.context_compressor import ContextCompressor
 from agent.runtime.json_preferences import update_preferences
 from agent.runtime.jobs.store import note_interaction
 from agent.runtime.paths import state_dir, state_path
+from agent.runtime.session_recall import TurnMessages, hide_turn_messages, restore_turn_messages
 from agent.runtime.session_store import SessionWriteConflict
 from agent.ui.session_ownership import SessionLeaseUnavailable, claim_session
 
@@ -77,8 +78,10 @@ def channel_session_name(message: ChannelMessage) -> str:
 
 
 class ChannelArchive(Protocol):
+    """Archive one message; return where it was written so the turn can keep it out of search."""
+
     def __call__(self, session_name: str, role: str, text: str, *,
-                 persona: str, workspace: str) -> Awaitable[None]: ...
+                 persona: str, workspace: str) -> Awaitable[TurnMessages | None]: ...
 
 
 class AgentChannelRouter:
@@ -198,14 +201,17 @@ class AgentChannelRouter:
         except Exception:
             logger.exception("channel turn outcome not recorded in the task store")
 
-    async def _archive_message(self, session_name: str, context: AgentContext, role: str, text: str) -> None:
+    async def _archive_message(self, session_name: str, context: AgentContext, role: str,
+                               text: str) -> TurnMessages | None:
         if self.archive is None:
-            return
+            return None
         try:
-            await self.archive(session_name, role, text, persona=context.persona_id,
-                               workspace=context.workspace or conversation_folder.current_folder())
+            written = await self.archive(session_name, role, text, persona=context.persona_id,
+                                         workspace=context.workspace or conversation_folder.current_folder())
         except Exception as exc:
             logger.warning("Channel archive write failed (%s)", type(exc).__name__)
+            return None
+        return written if isinstance(written, TurnMessages) else None
 
     async def record_outbound(self, channel: str, conversation_id: str, text: str) -> None:
         """Keep a message Astra sent on its own, such as a job result, in that private chat's
@@ -371,6 +377,7 @@ class AgentChannelRouter:
             allowed = (CHAT_TOOLS if ceiling is None else ceiling & CHAT_TOOLS) if restricted else ceiling
             access_token = tool_access_scope.set(allowed)
             task_id, outcome = "", "failed"
+            hidden_token = None
             try:
                 self._use_turn_settings(saved, restricted)
                 if self.on_weixin_message is not None and message.channel == "weixin" and not message.is_group:
@@ -413,7 +420,9 @@ class AgentChannelRouter:
                 # What the runtime said about an error the turn went on from.
                 notice = ""
                 if archive_turn:
-                    await self._archive_message(session_name, context, "user", msg.get_text() or "(empty message)")
+                    # session_search must not hand this turn its own request back.
+                    hidden_token = hide_turn_messages(await self._archive_message(
+                        session_name, context, "user", msg.get_text() or "(empty message)"))
                 async for event in self.agent.reply_stream(msg):
                     if event.get("type") == "chunk":
                         chunk = str(event.get("content") or "")
@@ -455,6 +464,8 @@ class AgentChannelRouter:
                 outcome = "cancelled"
                 raise
             finally:
+                if hidden_token is not None:
+                    restore_turn_messages(hidden_token)
                 tool_access_scope.reset(access_token)
                 for attribute, value in saved.items():
                     setattr(self.agent, attribute, value)
