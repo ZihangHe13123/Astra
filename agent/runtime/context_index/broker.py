@@ -37,7 +37,7 @@ from ..token_estimator import estimate_value_tokens
 from ..tool_execution import PartialResult
 from .workspace import WorkspaceIdentity
 from .semantic_reader import SemanticReader
-from .query_embedding import QueryEmbedding, current_embedding
+from .query_embedding import QueryEmbedding, current_embedding, query_encoding_input
 
 # 200ms（2026-09-05 M4b）：原 120ms 是纯词法时代预算；embedding 并行段（encode
 # 40-100ms）加入后长 query 实测 max 段 ~150ms 会被误杀。200 = 词法全量 + 向量段余量，
@@ -481,7 +481,7 @@ class ContextIndexBroker:
         trace: ContextIndexTrace, plan: QueryPlan, record_source: RecordSource | None,
     ) -> tuple[SourceResult, SourceResult, SourceResult]:
         token = current_embedding.set(QueryEmbedding(
-            user_text, self.source_deadline_seconds or _SOURCE_DEADLINE_SECONDS,
+            query_encoding_input(user_text), self.source_deadline_seconds or _SOURCE_DEADLINE_SECONDS,
         ))
         try:
             return await self._read_sources_shared(
@@ -560,7 +560,8 @@ class ContextIndexBroker:
                     # BM25/coverage and cosine scores. Fusion reads channel ranks.
                     ranked = tuple(replace(item, channel_ranks=item.channel_ranks or ((source + "-lexical", rank),))
                                    for rank, item in enumerate(lexical.relevance, 1))
-                    results[source] = replace(lexical, relevance=ranked + semantic.relevance)
+                    results[source] = replace(lexical, relevance=ranked + semantic.relevance,
+                                              vector_scores=semantic.vector_scores)
                 except Exception:
                     trace.semantic_status[source] = "error"
                     trace.semantic_errors[source] = "source_error"

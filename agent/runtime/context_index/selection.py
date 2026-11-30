@@ -6,6 +6,7 @@ evidence. These are local algorithms, with no external memory framework.
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from math import isfinite
 
@@ -16,6 +17,18 @@ from .ranking import _normalized
 
 _RRF_K = 60
 _POOL_LIMIT = 40
+
+
+def score_fusion_enabled() -> bool:
+    return os.getenv("ASTRA_CONTEXT_INDEX_FUSION") == "score"
+
+
+def _number(option: str, default: float) -> float:
+    try:
+        value = float(os.getenv("ASTRA_CONTEXT_INDEX_" + option, str(default)))
+    except ValueError:
+        return default
+    return value if isfinite(value) else default
 
 
 def _key(candidate: RecommendationCandidate) -> tuple[str, str, int]:
@@ -58,6 +71,14 @@ def rrf_score(candidate: RecommendationCandidate) -> float:
     return sum(1 / (_RRF_K + rank) for rank in ranks.values())
 
 
+def _snapshot_cosine(item: RecommendationCandidate, result: SourceResult) -> float | None:
+    if result.vector_scores is None or item.locator.kind not in {"session_message", "memory_record", "activity_summary"}:
+        return None
+    key = str(item.locator.secondary) if item.locator.kind == "session_message" else item.locator.primary
+    hit = result.vector_scores.get(key)
+    return hit[1] if hit is not None and hit[0] == item.revision else None
+
+
 def select_rows(
     session_result: SourceResult,
     activity_result: SourceResult,
@@ -67,7 +88,12 @@ def select_rows(
     """Select zero to four complementary records across all eligible sources."""
     if plan is not None and not plan.should_recall:
         return ()
-    lexical = LexicalQuery.from_text(plan.query) if plan else None
+    lexical = LexicalQuery.from_text(plan.query, use_switches=True) if plan else None
+    sources = {"session": session_result, "activity": activity_result, "memory": memory_result}
+    lexicals = {name: result.lexical if result and result.lexical is not None else lexical
+                for name, result in sources.items()}
+    lexicals["habit"] = lexicals["activity"]
+    minimum_coverage = _number("LEXICAL_MIN_COVERAGE", 0.0)
     recent = plan is None or plan.include_recent
     # A named topic that matched nothing in a multi-day window is a question to
     # abstain on, not one to fill with whatever else happened then.
@@ -78,7 +104,7 @@ def select_rows(
                         for item in result.relevance)):
         recent = False
     pool: list[RecommendationCandidate] = []
-    for source_name, result in (("session", session_result), ("activity", activity_result), ("memory", memory_result)):
+    for source_name, result in sources.items():
         if result is None:
             continue
         channels = [("lexical", result.relevance)]
@@ -105,6 +131,13 @@ def select_rows(
                     if channel == "lexical" and item.channel_ranks
                     else ((f"{source_name}-{channel}", rank),)
                 )
+                weighted = lexicals[source_name]
+                if minimum_coverage > 0 and weighted is not None and (
+                        weighted.coverage(item.private_text or item.description) < minimum_coverage):
+                    # Keep a vector hit after its lexical channel has been gated.
+                    ranks = tuple((channel_name, rank) for channel_name, rank in ranks if channel_name.endswith("-vector"))
+                    if not ranks:
+                        continue
                 pool.append(replace(item, channel_ranks=ranks, reason="recent" if channel == "recent" else "related"))
         habit = result.habit
         if habit is not None and habit.source == "habit" and habit.support_days >= 3:
@@ -114,13 +147,27 @@ def select_rows(
                     pool.append(replace(habit, channel_ranks=(("habit", 1),), reason="inferred"))
     candidates = list(fuse_candidates(tuple(pool)))
     features = {_key(item): text_features(item.private_text or item.description) for item in candidates}
-    coverage = {_key(item): lexical.coverage(item.private_text or item.description) if lexical else 0.0
+    coverage = {_key(item): weighted.coverage(item.private_text or item.description)
+                if (weighted := lexicals[item.source]) is not None else 0.0
                 for item in candidates}
+    fused: dict[tuple[str, str, int], float] | None = None
+    if score_fusion_enabled() and any(result is not None and result.vector_scores is not None for result in sources.values()):
+        alpha = _number("FUSION_ALPHA", 0.7)
+        threshold = _number("FUSION_THRESHOLD", 0.0)
+        fused = {}
+        for item in candidates:
+            key = _key(item)
+            result = sources.get(item.source)
+            cosine = _snapshot_cosine(item, result) if result is not None else None
+            lex = coverage[key]
+            fused[key] = alpha * cosine + (1 - alpha) * lex if cosine is not None else lex
+        candidates = [item for item in candidates if fused[_key(item)] >= threshold]
 
     def relevance(item: RecommendationCandidate) -> float:
         tier = max(0, min(2, item.workspace_tier))
         utility = max(-0.1, min(0.1, item.utility)) if isfinite(item.utility) else 0.0
-        return rrf_score(item) * 60 + 0.30 * coverage[_key(item)] + 0.12 * (2 - tier) + utility
+        score = fused[_key(item)] if fused is not None else rrf_score(item) * 60 + 0.30 * coverage[_key(item)]
+        return score + 0.12 * (2 - tier) + utility
 
     candidates.sort(key=lambda item: (-relevance(item), _key(item)))
     candidates = candidates[:_POOL_LIMIT]

@@ -7,15 +7,17 @@ votes. This is a lexical heuristic, not named-entity recognition or semantics.
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import unicodedata
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import log1p
 
-from .query import retrieval_terms
+from .query import QueryPlan, retrieval_terms
 
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _ASCII = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
@@ -70,13 +72,16 @@ class LexicalQuery:
     # identical masks. An ASCII word contributes three character units.
     positions: tuple[tuple[int, int], ...]
     semantic_anchors: tuple[str, ...] = ()
+    idf_positions: tuple[tuple[int, float], ...] = ()
 
     @classmethod
-    def from_text(cls, text: str, *, word_split: bool = True) -> LexicalQuery:
+    def from_text(cls, text: str, *, word_split: bool = True, use_switches: bool = False) -> LexicalQuery:
         """``word_split=False`` keeps character trigrams for sources without a pair index."""
         raw = unicodedata.normalize("NFKC", str(text)[:900])
         normalized = raw.casefold()
         mixed = bool(_CJK.search(raw))
+        english = use_switches and os.getenv("ASTRA_CONTEXT_INDEX_STOPWORDS") == "english"
+        mixed_anchors = mixed and (not use_switches or os.getenv("ASTRA_CONTEXT_INDEX_MIXED_ANCHORS") != "identifiers")
         anchor_words = []
         semantic_words = []
         literals = list(re.finditer(r"`[^`]+`|\"[^\"]+\"|'[^']+'", raw))
@@ -85,7 +90,7 @@ class LexicalQuery:
             term = word.casefold()
             if len(term) < 2 or not re.search(r"[a-z]", term) or term in _REQUEST_WORDS:
                 continue
-            if not retrieval_terms(term):
+            if not retrieval_terms(term, english_stopwords=english):
                 continue
             # An output artifact is not necessarily mentioned by the history
             # being summarized (e.g. "把今天的经验更新进 skill").
@@ -99,12 +104,14 @@ class LexicalQuery:
             literal = any(span.start() < match.start() and match.end() < span.end() for span in literals)
             if identifier or literal:
                 semantic_words.append(term)
-            if mixed or identifier or literal:
+            if mixed_anchors or identifier or literal:
                 anchor_words.append(term)
         anchors = tuple(dict.fromkeys(anchor_words))[:12]
         # Preserve explicit targets even after a long Chinese query reaches
         # the gram cap. The total SQL term budget is still twelve.
-        terms = tuple(dict.fromkeys((*anchors, *retrieval_terms(raw, word_split=word_split))))[:12]
+        terms = tuple(dict.fromkeys((*anchors, *retrieval_terms(
+            raw, word_split=word_split, english_stopwords=english,
+        ))))[:12]
         characters: dict[int, int] = {}
         positions: Counter[int] = Counter()
         for index, term in enumerate(terms):
@@ -135,7 +142,28 @@ class LexicalQuery:
         return " + ".join(f"(({mask} & {1 << i}) != 0)" for i in range(len(self.terms))) or "0"
 
     def coverage_sql(self, mask: str) -> str:
-        return " + ".join(f"(({mask} & {bits}) != 0) * {weight}" for bits, weight in self.positions) or "0"
+        positions = self.idf_positions or self.positions
+        return " + ".join(f"(({mask} & {bits}) != 0) * {weight}" for bits, weight in positions) or "0"
+
+    def with_idf(
+        self, connection: sqlite3.Connection, rows: str, column: str,
+        where: str = "1", parameters: tuple[object, ...] = (),
+    ) -> LexicalQuery:
+        """Count term occurrences in the source's eligible population using its LIKE mask."""
+        if not self.terms:
+            return self
+        counts = ", ".join(f"count(CASE WHEN {column} LIKE ? ESCAPE '\\' THEN 1 END)" for _ in self.terms)
+        n, *frequencies = connection.execute(
+            f"SELECT count(*), {counts} FROM {rows} WHERE {where}",
+            (*(_like(term) for term in self.terms), *parameters),
+        ).fetchone()
+        idf = [log1p((n - df + 0.5) / (df + 0.5)) for df in frequencies]
+        positions = []
+        for bits, units in self.positions:
+            covering = [weight for index, weight in enumerate(idf) if bits & (1 << index)]
+            positions.append((bits, units * sum(covering) / len(covering)))
+        weight_sum = sum(weight for _, weight in positions)
+        return replace(self, idf_positions=tuple((bits, weight / weight_sum) for bits, weight in positions))
 
     def anchor_sql(self, column: str) -> tuple[str, tuple[str, ...]]:
         # GLOB is literal for identifier underscores; padding supplies word
@@ -221,10 +249,21 @@ class LexicalQuery:
     def coverage(self, text: str) -> float:
         normalized = _coverage_text(text)
         mask = sum(1 << i for i, term in enumerate(self.terms) if term in normalized)
+        if self.idf_positions:
+            return sum(weight for bits, weight in self.idf_positions if mask & bits)
         return self._coverage_ratio(sum(weight for bits, weight in self.positions if mask & bits))
 
     def _coverage_ratio(self, matched_weight: int) -> float:
         return matched_weight / max(1, sum(weight for _, weight in self.positions))
+
+
+def idf_enabled() -> bool:
+    return os.getenv("ASTRA_CONTEXT_INDEX_LEXICAL_WEIGHTING") == "idf"
+
+
+def time_only_recent(plan: QueryPlan, lexical: LexicalQuery) -> bool:
+    return (os.getenv("ASTRA_CONTEXT_INDEX_TIME_ONLY") == "recent"
+            and bool(plan.time_start or plan.time_end) and not lexical.terms)
 
 
 class LexicalCoverageBatch:

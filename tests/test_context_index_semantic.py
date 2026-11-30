@@ -95,6 +95,22 @@ def test_production_broker_finds_paraphrases_and_shares_one_query_encoding(archi
     assert "Semantic session: available" in broker.format_last_trace()
 
 
+def test_query_instruction_reaches_the_broker_encoder_but_not_the_document_encoder(archive, monkeypatch, tmp_path):
+    instruction = (
+        "Instruct: Given a message a user sent to their personal assistant, retrieve the user's own memories "
+        "and earlier conversation messages that help respond to it\nQuery:"
+    )
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_QUERY_INSTRUCTION", "on")
+    rebuild_source(archive.session, tmp_path / "documents.db", "session", backend=archive.encoder)
+    assert archive.encoder.calls and all(not text.startswith("Instruct: ") for call in archive.encoder.calls for text in call)
+    archive.encoder.calls.clear()
+    broker = create_context_index_broker(SimpleNamespace(mode="session", char_budget=900), Path.cwd())
+    pack = asyncio.run(broker.build(QUERY, "prefixed", "current", WORKSPACE, NOW, frozenset(),
+                                   memory_path=archive.memory.path))
+    assert pack.rows
+    assert archive.encoder.calls == [(instruction + plan_query(QUERY, NOW).query,)]
+
+
 @pytest.mark.parametrize("source", ["session", "memory"])
 def test_semantic_handles_reject_changed_canonical_versions(archive, source):
     result = recommend(archive, source)

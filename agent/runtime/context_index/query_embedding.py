@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+import os
 import threading
 import time
 from collections.abc import Sequence
@@ -10,6 +11,17 @@ from . import embedder
 
 _slots = threading.BoundedSemaphore(2)
 current_embedding: ContextVar["QueryEmbedding | None"] = ContextVar("context_index_embedding", default=None)
+
+QUERY_INSTRUCTION = (
+    "Given a message a user sent to their personal assistant, retrieve the user's own memories and earlier "
+    "conversation messages that help respond to it"
+)
+
+
+def query_encoding_input(query: str) -> str:
+    if os.getenv("ASTRA_CONTEXT_INDEX_QUERY_INSTRUCTION") == "on":
+        return f"Instruct: {QUERY_INSTRUCTION}\nQuery:{query}"
+    return query
 
 
 class QueryEmbedding:

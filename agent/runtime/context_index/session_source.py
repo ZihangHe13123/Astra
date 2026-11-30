@@ -16,7 +16,7 @@ from .models import (
     SourceResult,
 )
 from .sqlite_reader import observe_stage, open_readonly, set_read_window
-from .lexical import LexicalQuery, PairIndex
+from .lexical import LexicalQuery, PairIndex, idf_enabled
 from .query import QueryPlan
 from .workspace import WorkspaceIdentity
 
@@ -413,9 +413,14 @@ class SessionRecommendationSource:
                         "deadline" if _is_deadline(exc) else "database_error"
                     )
 
+                weighted = None
                 try:
                     with observe_stage(stages, "relevance"):
                         relevance_reader = self._native_relevance_rows if plan is not None else self._relevance_rows
+                        options = {}
+                        if plan is not None and idf_enabled():
+                            weighted = self._idf_lexical(connection, query, current_message_id, bounded_active_fingerprints)
+                            options["lexical"] = weighted
                         relevance_rows = self._observe(
                             _eligible_rows(
                                 relevance_reader(
@@ -426,6 +431,7 @@ class SessionRecommendationSource:
                                     current_message_id,
                                     bounded_active_fingerprints,
                                     has_workspace_key="workspace_key" in session_columns,
+                                    **options,
                                 ),
                                 workspace,
                                 resolved_session_id or "",
@@ -457,6 +463,7 @@ class SessionRecommendationSource:
                         for name in ("relevance_omitted", "recency_omitted")
                         if name in channel_errors
                     ),
+                    lexical=weighted,
                 )
         except FileNotFoundError:
             return SourceResult(stages=tuple(stages), availability="absent")
@@ -561,6 +568,19 @@ class SessionRecommendationSource:
             params = (current_session_id,)
         return guards, params
 
+    def _idf_lexical(self, connection: sqlite3.Connection, query: str, current_message_id: int | None,
+                     active_fingerprints: frozenset[str]) -> LexicalQuery:
+        lexical = LexicalQuery.from_text(query, use_switches=True)
+        guards, _ = self._pool_guards()
+        eligible = f"m.role IN ('user', 'assistant') {guards} AND m.id != ?"
+        if active_fingerprints:
+            connection.create_function("context_index_outside_active", 1,
+                                       lambda text: content_fingerprint(text) not in active_fingerprints,
+                                       deterministic=True)
+            eligible += " AND context_index_outside_active(m.content)"
+        return lexical.with_idf(connection, "messages AS m JOIN sessions AS s ON s.id = m.session_id",
+                                "m.content", eligible, (current_message_id or 0,))
+
     def _relevance_rows(
         self,
         connection: sqlite3.Connection,
@@ -654,8 +674,10 @@ class SessionRecommendationSource:
         current_message_id: int | None,
         active_fingerprints: frozenset[str],
         has_workspace_key: bool,
+        *,
+        lexical: LexicalQuery | None = None,
     ) -> list[sqlite3.Row]:
-        lexical = LexicalQuery.from_text(query)
+        lexical = lexical or LexicalQuery.from_text(query, use_switches=True)
         terms = lexical.terms
         if not terms:
             return []

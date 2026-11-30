@@ -20,6 +20,7 @@ from .session_source import (
 )
 from .sqlite_reader import database_error_category, observe_stage, open_readonly, set_read_window
 from .vector_index import default_vectors_db_path, vector_search
+from .selection import score_fusion_enabled
 from .workspace import WorkspaceIdentity
 from ..activity_store import _redact_text
 from ..memory_records import holds_at
@@ -56,6 +57,7 @@ class SemanticReader:
             return SourceResult("disabled")
         if not self.ready():
             return SourceResult("cold")
+        vector_scores = None
         try:
             with observe_stage(stages, "snapshot"):
                 rows, matrix = read_snapshot(self.vector_path, source, path)
@@ -68,24 +70,30 @@ class SemanticReader:
                 encoded = query.get()
             if encoded is None:
                 return SourceResult("cold")
+            if score_fusion_enabled():
+                vector_scores = {}
             # Drop out-of-window vectors before top-k; later canonical checks also
             # reject changed/deleted evidence, and do not spend the result quota.
             indices = [i for i, row in enumerate(rows) if plan.contains(row[2]) and row[3] <= plan.cutoff]
             if not indices:
-                return SourceResult("available")
+                return SourceResult("available", vector_scores=vector_scores)
             with observe_stage(stages, "search"):
                 # The ordered filter selects every row on ordinary unbounded
                 # recall. Reuse the immutable snapshot instead of copying it.
                 subset = matrix if len(indices) == len(rows) else matrix[indices]
                 metadata = {rows[i][0]: rows[i][1] for i in indices}
-                hits = vector_search(encoded, subset, list(metadata), k=len(metadata))
+                if vector_scores is None:
+                    hits = vector_search(encoded, subset, list(metadata), k=len(metadata))
+                else:
+                    hits = vector_search(encoded, subset, list(metadata), k=len(metadata), include_nonpositive=True)
+                    vector_scores.update((key, (metadata[key], similarity)) for key, similarity in hits)
             hits = [(key, score) for key, score in hits if score >= minimum_similarity()]
-            lexical = LexicalQuery.from_text(plan.query)
+            lexical = LexicalQuery.from_text(plan.query, use_switches=True)
             active = active | {content_fingerprint(plan.original)}
             reader = self._sessions if source == "session" else self._records
             with observe_stage(stages, "validate"):
                 candidates = reader(path, hits, metadata, plan, workspace, session_id, active, lexical)
-            return SourceResult("available", relevance=tuple(
+            return SourceResult("available", vector_scores=vector_scores, relevance=tuple(
                 replace(item, channel_ranks=((f"{source}-vector", rank),))
                 for rank, item in enumerate(candidates, 1)
             ))
@@ -94,10 +102,10 @@ class SemanticReader:
         except sqlite3.OperationalError as exc:
             # Old activity-only vector DBs have no evidence table yet.
             if "no such table" in str(exc):
-                return SourceResult("absent")
-            return SourceResult("error", error_category=database_error_category(exc))
+                return SourceResult("absent", vector_scores=vector_scores)
+            return SourceResult("error", error_category=database_error_category(exc), vector_scores=vector_scores)
         except (sqlite3.DatabaseError, _IncompatibleSchema, ValueError, TypeError, ImportError):
-            return SourceResult("error", error_category="database_error")
+            return SourceResult("error", error_category="database_error", vector_scores=vector_scores)
 
     @staticmethod
     def _sessions(path, hits, revisions, plan, workspace, session_id, active, lexical):

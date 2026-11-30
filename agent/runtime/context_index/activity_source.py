@@ -30,9 +30,9 @@ from .models import (
 )
 from .sqlite_reader import ReadBudget, observe_stage, open_readonly, set_read_window
 from .query import QueryPlan, lexical_match_sql
-from .lexical import LexicalQuery
-from .selection import fuse_candidates
-from .query_embedding import current_embedding
+from .lexical import LexicalQuery, idf_enabled
+from .selection import fuse_candidates, score_fusion_enabled
+from .query_embedding import current_embedding, query_encoding_input
 from .workspace import WorkspaceIdentity
 
 _CHANNEL_LIMIT = 12
@@ -312,7 +312,7 @@ class ActivityRecommendationReader:
                 self._vector_version = version
             return self._vector_ids or [], self._vector_matrix, self._vector_hashes
 
-    def _embed_hits(self, query: str) -> list[tuple[str, float, str]]:
+    def _embed_hits(self, query: str, *, all_scores: bool = False) -> list[tuple[str, float, str]]:
         """Encode/search an immutable snapshot; return the encoded content revision."""
         ids, matrix, hashes = self._vector_snapshot()
         if not ids:
@@ -322,11 +322,15 @@ class ActivityRecommendationReader:
             return []
         shared = current_embedding.get()
         vector = shared.get() if shared is not None else None
-        encoded = [vector] if vector is not None else (None if shared is not None else embedder.encode([query]))
+        encoded = ([vector] if vector is not None
+                   else None if shared is not None else embedder.encode([query_encoding_input(query)]))
         if not encoded:
             return []
-        hits = _vector_index.vector_search(encoded[0], matrix, ids, k=_EMBED_TOP_K)
-        return [(cid, score, hashes[cid]) for cid, score in hits if score >= _EMBED_MIN_SIMILARITY]
+        if all_scores:
+            hits = _vector_index.vector_search(encoded[0], matrix, ids, k=len(ids), include_nonpositive=True)
+        else:
+            hits = _vector_index.vector_search(encoded[0], matrix, ids, k=_EMBED_TOP_K)
+        return [(cid, score, hashes[cid]) for cid, score in hits if all_scores or score >= _EMBED_MIN_SIMILARITY]
 
     def _fetch_vector_rows(
         self,
@@ -367,8 +371,9 @@ class ActivityRecommendationReader:
         # Preserve native literal identifiers (e.g. error_code or a-b); parsing
         # the already prepared terms again changes matches and scan cost.
         # No pair index here: two-character words would force a full scan.
-        lexical = LexicalQuery.from_text(query, word_split=False) if plan is not None else None
+        lexical = LexicalQuery.from_text(query, word_split=False, use_switches=True) if plan is not None else None
         lexical_query = lexical.terms if lexical is not None else query
+        score_fusion = score_fusion_enabled()
         budget = None
         try:
             with open_readonly(self._database_path, self._deadline_ms) as connection:
@@ -434,11 +439,21 @@ class ActivityRecommendationReader:
                 embed_job = None
                 if _embedder._enabled() and query.strip() and _EMBED_SLOTS.acquire(blocking=False):
                     try:
-                        embed_job = _EMBED_POOL.submit(contextvars.copy_context().run, self._embed_hits, query)
+                        options = {"all_scores": True} if score_fusion else {}
+                        embed_job = _EMBED_POOL.submit(contextvars.copy_context().run, self._embed_hits, query, **options)
                         embed_job.add_done_callback(lambda _done: _EMBED_SLOTS.release())
                     except RuntimeError:
                         _EMBED_SLOTS.release()
                         embed_job = None  # 进程退出竞态：静默走纯词法
+                if lexical is not None and idf_enabled():
+                    with budget.stage("idf"):
+                        eligible_rows = []
+                        for kind in ("summary", "event"):
+                            table, content, timestamp, _ = self._native_fields(kind)
+                            eligible_rows.append(
+                                f"SELECT {content} AS content FROM {table} AS s WHERE {self._native_window(timestamp)}"
+                            )
+                        lexical = lexical.with_idf(connection, "(" + " UNION ALL ".join(eligible_rows) + ")", "content")
                 try:
                     with budget.stage("summary", 0.75):
                         summary_relevance = self._observe(
@@ -478,10 +493,14 @@ class ActivityRecommendationReader:
                     if not has_event_epoch:
                         channel_errors.append("recency_omitted")
                 embedding_relevance: list[tuple[str, sqlite3.Row]] = []
+                vector_scores = None
                 if embed_job is not None:
                     try:
                         with budget.pause_for_compute(), observe_stage(budget.stages, "vector_wait"):
                             hits = embed_job.result(timeout=_VECTOR_WAIT_SECONDS)
+                        if score_fusion and hits:
+                            vector_scores = {cid: (revision, cosine) for cid, cosine, revision in hits}
+                            hits = [hit for hit in hits[:_EMBED_TOP_K] if hit[1] >= _EMBED_MIN_SIMILARITY]
                         if hits:
                             with budget.stage("vector_validate"):
                                 embedding_relevance = self._observe(self._fetch_vector_rows(connection, hits))
@@ -515,6 +534,8 @@ class ActivityRecommendationReader:
                     recency=recency,
                     habit=habit,
                     cache_state=cache_state,
+                    lexical=lexical if lexical is not None and lexical.idf_positions else None,
+                    vector_scores=vector_scores,
                     error_category=(
                         "deadline" if "deadline" in channel_errors
                         else ("recency_omitted" if "recency_omitted" in channel_errors
@@ -613,12 +634,7 @@ class ActivityRecommendationReader:
         )
 
     @staticmethod
-    def _native_relevance(
-        connection: sqlite3.Connection, lexical: LexicalQuery, kind: str,
-    ) -> list[tuple[str, sqlite3.Row]]:
-        """Linear posting-list recall, with coverage and workspace before LIMIT."""
-        if not lexical.terms:
-            return []
+    def _native_fields(kind: str) -> tuple[str, str, str, str]:
         if kind == "summary":
             table, content, timestamp = "activity_summaries", "s.content", "s.period_end"
             tier = "context_activity_summary_tier(s.content)"
@@ -626,6 +642,21 @@ class ActivityRecommendationReader:
             table, timestamp = "activity_events", "s.occurred_at"
             content = "(s.app_name || ' ' || s.window_title || ' ' || s.url_search_text || ' ' || s.selection_text || ' ' || s.searchable_text)"
             tier = "context_activity_event_tier(s.app_name, s.window_title, s.url_search_text, s.searchable_text)"
+        return table, content, timestamp, tier
+
+    @staticmethod
+    def _native_window(timestamp: str) -> str:
+        return (f"context_activity_timestamp({timestamp}) BETWEEN context_index_after() AND context_index_before() "
+                "AND context_activity_timestamp(s.imported_at) <= context_index_cutoff()")
+
+    @classmethod
+    def _native_relevance(
+        cls, connection: sqlite3.Connection, lexical: LexicalQuery, kind: str,
+    ) -> list[tuple[str, sqlite3.Row]]:
+        """Linear posting-list recall, with coverage and workspace before LIMIT."""
+        if not lexical.terms:
+            return []
+        table, content, timestamp, tier = cls._native_fields(kind)
         masks, params = lexical.indexed_masks_sql(table + "_fts")
         if masks:
             from_clause = f"query_masks AS q JOIN {table} AS s ON s.rowid = q.id"
@@ -654,8 +685,7 @@ class ActivityRecommendationReader:
             f"SELECT q.id, -({lexical.coverage_sql('q.query_match_mask')}) AS native_query_rank "
             f"FROM matched AS q JOIN {table} AS s ON s.rowid = q.id "
             f"WHERE ({lexical.count_sql('q.query_match_mask')}) >= ? "
-            f"AND context_activity_timestamp({timestamp}) BETWEEN context_index_after() AND context_index_before() "
-            "AND context_activity_timestamp(s.imported_at) <= context_index_cutoff()), "
+            f"AND {cls._native_window(timestamp)}), "
             "selected AS MATERIALIZED ("
             f"SELECT q.*, {tier} AS workspace_tier FROM scored AS q JOIN {table} AS s ON s.rowid = q.id "
             f"ORDER BY workspace_tier, native_query_rank, context_activity_timestamp({timestamp}) DESC, s.rowid DESC LIMIT ?) "

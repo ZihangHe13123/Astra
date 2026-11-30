@@ -1,7 +1,10 @@
 """Value objects shared by context-index producers and consumers."""
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from .lexical import LexicalQuery
 
 ContextSource = Literal["session", "activity", "habit", "memory"]
 TrustLabel = Literal["historical_context", "untrusted_observation", "inferred_pattern"]
@@ -56,6 +59,8 @@ class SourceResult:
     error_category: str = ""
     diagnostics: tuple[str, ...] = ()
     stages: tuple[RetrievalStage, ...] = ()
+    lexical: "LexicalQuery | None" = field(default=None, repr=False)
+    vector_scores: dict[str, tuple[str, float]] | None = field(default=None, repr=False)
 
     @property
     def all_candidates(self) -> tuple[RecommendationCandidate, ...]:
