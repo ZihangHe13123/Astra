@@ -110,6 +110,15 @@ def open_readonly(
     path: Path, deadline_ms: int = 75, *, cancelled: Callable[[], bool] | None = None,
 ) -> Iterator[sqlite3.Connection]:
     """Open an existing SQLite database without creating or mutating it."""
+    with open_readonly_with_deadline(path, deadline_ms, cancelled=cancelled, register_window=True) as (db, _):
+        yield db
+
+
+@contextmanager
+def open_readonly_with_deadline(
+    path: Path, deadline_ms: int, *, register_window: bool, cancelled: Callable[[], bool] | None = None,
+) -> Iterator[tuple[sqlite3.Connection, float]]:
+    """Share the SQLite progress deadline with work done between statements."""
     database_path = Path(path)
     if not database_path.is_file():
         raise FileNotFoundError(database_path)
@@ -124,14 +133,15 @@ def open_readonly(
         # to 128 MiB; SQLite preserves WAL visibility and falls back to normal
         # reads beyond this limit or on platforms without mmap support.
         connection.execute("PRAGMA mmap_size=134217728")
-        set_read_window(connection)
+        if register_window:
+            set_read_window(connection)
         deadline = time.perf_counter() + max(0, deadline_ms) / 1000
         connection.set_progress_handler(
             lambda: int((cancelled is not None and cancelled()) or time.perf_counter() >= deadline),
             1000,
         )
         try:
-            yield connection
+            yield connection, deadline
         finally:
             connection.set_progress_handler(None, 0)
     finally:
