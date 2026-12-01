@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Computer Use helper: Swift changes must compile in release mode before commit.
+# Computer Use helper: Swift changes must compile in release mode before commit. Any staged
+# change under native/macos-computer-helper/ or its path dependency native/appshot-core/,
+# renames and deletions included, triggers the check.
 #
 # This hook deliberately does NOT assemble or install the .app bundle. Installing it
 # (scripts/build_macos_computer_helper.sh) replaces .astra/bin/AstraMacComputerHelper.app,
@@ -31,7 +33,7 @@ if [[ -z "$tree" ]]; then
   exit 1
 fi
 
-if ! staged="$(git -C "$tree" diff --cached --name-only --diff-filter=ACM -- native/macos-computer-helper/)"; then
+if ! staged="$(git -C "$tree" diff --cached --name-only -- native/macos-computer-helper/ native/appshot-core/)"; then
   printf '[pre-commit] BLOCKED: cannot list the staged changes in %s.\n' "$tree" >&2
   exit 1
 fi
