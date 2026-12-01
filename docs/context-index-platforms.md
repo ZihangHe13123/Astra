@@ -205,8 +205,13 @@ Score fusion computes `fused = α·cos + (1 − α)·lexical coverage`. A candid
 without a stored vector uses its lexical coverage as the score. A request
 without a query vector uses reciprocal-rank fusion (RRF). This covers cold
 starts, encoding timeouts, backends that are still warming up, and
-`ASTRA_CONTEXT_INDEX_EMBEDDING=off`. Setting `ASTRA_CONTEXT_INDEX_FUSION=rrf`
-also selects RRF. Activity vector recall uses its own cosine floor of 0.25.
+`ASTRA_CONTEXT_INDEX_EMBEDDING=off`.
+
+The Activity vector channel admits summaries with cosine similarity of at
+least 0.25. Under the defaults, when a query vector is available, Activity
+candidates from every channel participate in score fusion, including recent
+activity. The selector drops candidates whose fused score falls below 0.55.
+Activity quality evidence comes from the synthetic Activity regression check.
 
 Calibration and holdout confirmation used
 `mlx:mlx-community/Qwen3-Embedding-4B-mxfp8` (the value of
@@ -214,7 +219,30 @@ Calibration and holdout confirmation used
 llama.cpp GGUF, including the Windows default `Qwen3-Embedding-4B-Q4_K_M`,
 and other embedding models is pending. Before using a different model or
 running on Windows, run the [quality replay](native-memory-recommendation.md#quality-replay)
-or apply the rollback settings below.
+or apply the full B0+ rollback below.
+
+### Restore rank fusion only
+
+```dotenv
+ASTRA_CONTEXT_INDEX_FUSION=rrf
+```
+
+Use this setting to diagnose fusion behavior. It selects rank fusion with the
+current session and record cosine floor of 0.60. That combination (A1-060)
+failed four guardrails in the warm development replay.
+
+- ② False injection on refusal cases rose from 78.12% to 82.29%.
+- ⑤ The category guardrail failed on `scope_isolation`, where false injection
+  rose from 89.58% to 97.92%.
+- ⑦ Mean injected tokens rose from 188.24 to 239.36.
+- ⑨ Recall was 58.63% at archive size 500 and 51.75% at size 2,000, a gap of
+  6.88 percentage points at the displayed precision.
+
+### Restore the full B0+ configuration
+
+Set all four values to restore the retrieval behavior from before M1.2. This
+configuration matched B0+ row by row on the development set under the replay
+comparison rules.
 
 ```dotenv
 ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY=0.75

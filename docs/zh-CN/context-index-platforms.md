@@ -96,9 +96,28 @@ python -m agent.runtime.context_index.semantic_indexer
 | `ASTRA_CONTEXT_INDEX_FUSION_ALPHA` | `0.8` | 余弦相似度在融合分数中的权重 |
 | `ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD` | `0.55` | 丢弃融合分数低于此值的候选 |
 
-融合公式为 `fused = α·cos + (1 − α)·词法覆盖率`。没有存储向量的候选直接按词法覆盖率计分。没有查询向量时使用 RRF 排名融合，包括冷启动、编码超时、后端尚未就绪和设置 `ASTRA_CONTEXT_INDEX_EMBEDDING=off` 的请求。设置 `ASTRA_CONTEXT_INDEX_FUSION=rrf` 也会启用排名融合。活动来源使用独立的 0.25 余弦门槛。
+融合公式为 `fused = α·cos + (1 − α)·词法覆盖率`。没有存储向量的候选直接按词法覆盖率计分。没有查询向量时使用 RRF 排名融合，包括冷启动、编码超时、后端尚未就绪和设置 `ASTRA_CONTEXT_INDEX_EMBEDDING=off` 的请求。
 
-校准和保留集确认使用的模型为 `mlx:mlx-community/Qwen3-Embedding-4B-mxfp8`，即 `embedding_identity()` 的返回值，向量为 2,560 维。llama.cpp 的 GGUF 模型（含 Windows 默认的 `Qwen3-Embedding-4B-Q4_K_M`）和其他嵌入模型仍待验证。换模型或在 Windows 上使用前，请先跑[质量回放（英文）](../native-memory-recommendation.md#quality-replay)，或应用下面的回退配置。
+活动向量通道接纳余弦相似度达到 0.25 的摘要。默认配置中，有查询向量时，各通道的活动候选都参加分数融合，包括 recent 候选。选择器会丢弃融合分数低于 0.55 的候选。活动来源的质量证据来自合成查询的回归检查。
+
+校准和保留集确认使用的模型为 `mlx:mlx-community/Qwen3-Embedding-4B-mxfp8`，即 `embedding_identity()` 的返回值，向量为 2,560 维。llama.cpp 的 GGUF 模型（含 Windows 默认的 `Qwen3-Embedding-4B-Q4_K_M`）和其他嵌入模型仍待验证。换模型或在 Windows 上使用前，请先跑[质量回放（英文）](../native-memory-recommendation.md#quality-replay)，或应用下面的完整 B0+ 回退配置。
+
+### 只恢复 RRF
+
+```dotenv
+ASTRA_CONTEXT_INDEX_FUSION=rrf
+```
+
+此设置用于单独排查融合。选择恢复排名融合，会话和结构化记忆的向量门槛仍为 0.60。开发集热态上，该组合（A1-060）有四项护栏未通过。
+
+- ② 应拒答误注入从 78.12% 升至 82.29%。
+- ⑤ 类别护栏中的 `scope_isolation` 误注入从 89.58% 升至 97.92%。
+- ⑦ 平均注入 tokens 从 188.24 升至 239.36。
+- ⑨ 规模 500 的召回为 58.63%，规模 2000 为 51.75%，按显示精度相差 6.88 个百分点。
+
+### 完整恢复 B0+
+
+设齐四项即可恢复 M1.2 之前的检索行为。这组配置已按回放比较规则在开发集上与 B0+ 逐行核对。
 
 ```dotenv
 ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY=0.75
