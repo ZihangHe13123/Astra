@@ -71,6 +71,10 @@ for ACL, policy and source-installation boundaries and the manual smoke test.
   synthetic paste and checks the rendered lines. Clicks now send a full
   synthetic pointer and mouse sequence. Page version 12 advertises
   `codeEditor` and `pointerClick` in snapshot capabilities.
+- Version 0.4.3 adds a fixed top-frame Monaco writer for textarea and EditContext
+  editors. It receives only a temporary target token and the replacement text.
+  The receipt reports model readback or the fallback paste route. An unchanged
+  paste can be pending on a browser permission prompt. Read before writing again.
 - In 0.3.3, the worker announces its actual controller operations before the
   unchanged protocol-1 ready frame. Astra combines those capabilities with the
   page helper's capabilities, rather than assuming page support means the
@@ -102,7 +106,9 @@ for ACL, policy and source-installation boundaries and the manual smoke test.
   internal browser pages are rejected. Navigation binds permission to origin;
   cross-origin changes revoke the tab grant. Same-origin navigation invalidates
   references. Detach/regrant and worker restarts also invalidate references.
-- Page code runs in the isolated world. Snapshot references use `ref:<id>` in the
+- Page operations run in the isolated world by default. Only the fixed Monaco
+  writer runs once in the top frame's main world for a prepared fill/type.
+  Snapshot references use `ref:<id>` in the
   selector field. Metadata-only snapshots check live URL without invalidating
   references. Writes require the approved `expectedOrigin` on the wire and check it against
   the current grant and live page. Grant replacement cancels an older request.

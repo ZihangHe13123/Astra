@@ -132,7 +132,11 @@ Browser Control **0.4.1** 支持 `browser_upload`，在已授权标签页中选�
 
 使用 `browser_fill(selector="ref:<returned ref>", text="complete value")` 填入完整内容，再使用 `after` 的新 ref。`browser_read` 只读一个目标且不使 ref 失效。CSS 必须在所有可访问 frame 中唯一匹配，不采用首个匹配。`browser_type` 仍是替换语义并核对目标。包括观察在内的操作按标签页串行；排队后过期的 ref 在修改前失败，不改指其他字段，不同标签页相互独立。
 
-Monaco、CodeMirror 5 和 6、Ace 的快照都为每个编辑器提供一个可编辑 ref。`browser_fill` 和 `browser_type` 通过一次合成粘贴整体替换文档。只有带行号的渲染行完整且与输入逐字一致时才核对成功。长文档或折行可能使可见行不完整，制表符会阻止精确核对，后台标签可能要等重绘后才能核对。粘贴未核对时，按回执的 continuation 读取编辑器。
+Monaco、CodeMirror 5 和 6、Ace 的快照都为每个编辑器提供一个可编辑 ref。fill/type 派发前核对当前渲染文本和建立 ref 时的文本。滚动到其他行也可能需要重新观察，渲染区域之外的改动可能无法发现。
+
+Browser Control 0.4.3 支持顶层文档中的 Monaco，包括使用 EditContext 的版本。扩展复核标签授权和来源后，在 MAIN world 仅运行一次固定函数，只传一次性 DOM 标记的 token 和本次文本。标记在使用或清理时删除，不安装监听器或全局变量。`editor.route="api"` 的 verified 回执来自 Monaco 模型的全文读回，包括屏幕之外的行。结果只用于本次写入回执。只读或参数无效时停止；适配器在写入前不可用时，重新检查原目标后才退回一次粘贴。写入后结果不明时报 `unknown_outcome`，禁止回退和重放。
+
+CodeMirror、Ace、子 frame 和 CDP 后端使用隔离世界的粘贴路线。长文档和折行可能只覆盖部分文本，制表符阻止精确核对，后台标签可能推迟核对。粘贴后渲染文本仍为旧值时，`editor.verification="pending"` 表示这次粘贴可能稍后才生效。Monaco 可能在等浏览器的剪贴板权限询问。请用户回答弹窗（选「阻止」可保护剪贴板），再读编辑器。渲染文本仍与待定记录相同时，对同一编辑器的再次写入会被拒绝。
 
 原生输入 setter 派发 input/change。普通 contenteditable 使用目标所属文档的 selection 和原生编辑命令，插入转义后的纯文本及明确换行；不使用 TinyMCE.activeEditor、全局粘贴、系统按键、浏览器激活或调试器焦点模拟。标签页和 Edge 在后台时，页面仍可能需要内部元素焦点。
 

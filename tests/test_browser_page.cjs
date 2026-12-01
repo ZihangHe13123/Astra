@@ -831,10 +831,10 @@ for(const operation of ['check','click']) {
   });
 }
 
-test('snapshot advertises code editor and pointer click support on page version 12',async t=>{
+test('snapshot advertises code editor and pointer click support on page version 13',async t=>{
   const w=fixture('');t.after(()=>w.close());
   const {capabilities}=await w.__astraBrowserPage('snapshot');
-  assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick,capabilities.pageVersion],[true,true,12]);
+  assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick,capabilities.pageVersion],[true,true,13]);
 });
 
 test('pointer hit uses the target shadow root and follows hosts for inside hits',async t=>{
@@ -1088,4 +1088,9 @@ test('adapter fallback from a CSS target also respects an intervening pending pa
   const r=await f.call('editor_adapter_finish',{token:prepared.token,result:{phase:'pre',reason:'api_unavailable'}});
   assert.equal(r.status,'error');assert.match(r.message,/earlier paste/);
   assert.equal(f.state.keys.length,2);assert.equal(f.root.hasAttribute(marker),false);
+});
+
+test('snapshot advertises the fixed Monaco adapter capability',async t=>{
+  const w=fixture('');t.after(()=>w.close());
+  assert.equal((await w.__astraBrowserPage('snapshot')).capabilities.monacoAdapter,true);
 });

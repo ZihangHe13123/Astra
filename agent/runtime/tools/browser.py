@@ -1254,7 +1254,7 @@ def register_browser_tools(
     register(ToolDef(
         name="browser_fill",
         description=("替换指定输入框/同源 iframe 富文本框的全部文本，并读回该目标验证。"
-            "代码编辑器（Monaco/CodeMirror/Ace）以一次粘贴整体替换；只有全部行都显示在编辑器里时才 verified。"
+            "代码编辑器：Monaco 优先通过页面自身的编辑器接口整体替换并读回核对，不可用时退回一次粘贴；CodeMirror/Ace 以一次粘贴整体替换。粘贴可能在等浏览器权限询问，未核对时按回执去读，不要重写。"
             "先用 scope=editable 快照，根据题目/框架上下文选择最新 ref:<id>；同名框不能用模糊选择器。"
             "后台执行，不激活浏览器或使用系统剪贴板。verified 仅证明字段内容，页面保存状态须另查。"
             "失败或 unknown_outcome 时先读取，禁止盲目重试或系统粘贴。"),

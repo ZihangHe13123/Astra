@@ -91,7 +91,7 @@ YOLO 可跳过 Astra 的普通操作审批，不会替扩展授予网站权限�
 
 - 长页面优先用 browser_read 读取已定位的内容容器，引用或唯一 CSS 应来自已观察的页面结构。只读到题头不等于核实了答案或展开状态。工具输出截断且已保存完整结果时，先在保存文件中定位所需片段；若页面快照本身未包含目标内容，则读取页面上的目标容器，不反复刷新同一份全页快照。offset/limit 分页的是匹配元素，不能当作正文分页。
 - 先根据已读题目/字段形成目标与值的对应关系，按题或阶段汇报。成功 fill 的 `verified=true` 已包含目标读回；没有新疑点时不再为同一字段调用 read/snapshot。已有 after refs 足够时直接继续下一项。
-- 选择题或混合表单优先 `browser_snapshot(scope="form", include_text=false)`：groups 提供题干，elements 的 group 对应 groups.id，保留 checked、frameRef 和新 refs；按 nextOffset 分页。编辑器用 editable。代码编辑器条目带 editor 字段，fill 整体替换；没有 verified 时按回执的 continuation 去读，不要重写。单类控件可用 role_filter。after 沿用观察选项；最终结果正文用 scope=all,include_text=true。输出不完整时先筛选/分页或 `browser_read(selector="ref:实际组引用")`，必要时再读取保存文件；Python 不是必需恢复步骤。
+- 选择题或混合表单优先 `browser_snapshot(scope="form", include_text=false)`：groups 提供题干，elements 的 group 对应 groups.id，保留 checked、frameRef 和新 refs；按 nextOffset 分页。编辑器用 editable。代码编辑器条目带 editor 字段。顶层 Monaco（含 EditContext）优先通过模型接口整体替换并读回；接口在写入前不可用可退回一次粘贴。CodeMirror、Ace 和 CDP 使用粘贴。pending 时可能在等浏览器权限询问，请用户处理后按 continuation 读取，不要重写。单类控件可用 role_filter。after 沿用观察选项；最终结果正文用 scope=all,include_text=true。输出不完整时先筛选/分页或 `browser_read(selector="ref:实际组引用")`，必要时再读取保存文件；Python 不是必需恢复步骤。
 - 区分真正的答案选项与同为 checkbox 角色的「Flag question」控件，结合已观察的题目、标签及控件身份匹配，不按过滤列表的序号盲点。
 - 若 groups/context 只有 Question N 等编号，不能确定题意，先用 scope=all,include_text=true 读取正文；不凭编号或选项猜题干。
 - 短时测验优先先读题并确定答案，然后一次 `browser_check` 批量设置（最多 20 项）；同名选项按 group 题干与 frameRef 匹配。不要逐题 click→snapshot。目标已满足时 check 跳过输入，每个未满足目标最多点击一次，并等待有限的只读状态回执。失败根据 completed、failedIndex、results 检查已完成项，不整体重放。

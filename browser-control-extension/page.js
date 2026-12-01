@@ -1,7 +1,7 @@
 /* Inject only into an isolated world. No page-supplied code is evaluated. */
 (() => {
   'use strict';
-  const VERSION = 12;
+  const VERSION = 13;
   if (globalThis.__astraBrowserPageVersion === VERSION) return;
   globalThis.__astraBrowserPage?.('invalidate', {});
   globalThis.__astraBrowserPageVersion = VERSION;
@@ -291,7 +291,7 @@
     lastOptions={scope,role_filter,frame_ref,offset,limit,include_text};
     const result={url:location.href.slice(0,4096),title:document.title.slice(0,1000),snapshotId,text:include_text?data.text:'',textIncluded:include_text,...(include_text ? {textTruncated:data.textTruncated} : {}),
       capabilities:{check:true,checkBatchLimit:20,checkViaClick:true,pageVersion:VERSION,formSnapshot:true,
-        codeEditor:true,pointerClick:true,upload:typeof globalThis.__astraCreateFileUpload==='function' && typeof DataTransfer==='function'},frames:data.frames.map(frameInfo),scope,offset,totalMatches:selected.length,nextOffset:null,elements:[],limitations:data.limitations};
+        codeEditor:true,pointerClick:true,monacoAdapter:true,upload:typeof globalThis.__astraCreateFileUpload==='function' && typeof DataTransfer==='function'},frames:data.frames.map(frameInfo),scope,offset,totalMatches:selected.length,nextOffset:null,elements:[],limitations:data.limitations};
     const groups=new Map();
     if(scope==='form') result.groups=[];
     for(const target of selected.slice(offset,offset+limit)) {

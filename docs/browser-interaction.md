@@ -319,12 +319,29 @@ replace semantics and now also verifies the target. Operations serialize per tab
 including observation; queued stale refs fail before mutation rather than being
 resolved to another field. Different tabs remain independent.
 
-Monaco, CodeMirror 5 and 6, and Ace expose one editable ref per editor. Both
-`browser_fill` and `browser_type` replace the document with one synthetic paste.
-Verification requires the complete numbered render to match the input. Long
-documents and wrapped lines can leave coverage partial. Tabs prevent an exact
-comparison. A background tab can defer verification until it redraws. For an
-unverified paste, follow the receipt's continuation and read the editor.
+Monaco, CodeMirror 5 and 6, and Ace expose one editable ref per editor. A fill
+or type compares the current rendered text with the text observed for that ref.
+Scrolling to different lines can require a fresh snapshot. Changes outside the
+rendered area can escape this check.
+
+Browser Control 0.4.3 can replace a top-frame Monaco document through its model
+API, including editors with an EditContext input. After rechecking the tab grant
+and origin, the extension invokes one fixed main-world function with only a
+one-time DOM marker token and the replacement text. The marker is removed on
+use or cleanup. The adapter installs no listener or global. A verified
+`editor.route="api"` receipt means Monaco's model reported the expected text,
+including lines outside the viewport. That readback is evidence for this write
+only. Readonly and invalid arguments stop the write. An unavailable adapter
+can fall back to one paste after the original target passes preflight again.
+An uncertain model write returns `unknown_outcome` and cannot trigger a paste.
+
+CodeMirror, Ace, child frames and the CDP backend use the isolated paste route.
+Long or wrapped renders can be partial, tabs prevent exact comparison, and a
+hidden tab can defer verification. If a paste leaves the render unchanged,
+`editor.verification="pending"` means it may still be applied. Monaco may be
+waiting for a clipboard permission prompt. Ask the user to answer it (Block
+keeps the clipboard private), then read the editor. Further writes to that
+editor are refused while its rendered text still matches the pending record.
 
 Native input setters dispatch input/change. Ordinary contenteditable insertion uses the
 selected element's own document selection and native editing command with escaped
