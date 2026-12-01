@@ -1439,6 +1439,31 @@ func textDispatchRangeMismatchOmitsFailureDiagnostics(witnessThrows: Bool) throw
     }
 }
 
+@Test func boundFocusMismatchLogsOnlyRolesAndValidationFlags() throws {
+    let logURL = URL(fileURLWithPath: "/tmp/astra-sipp-diagnostics.log")
+    let start = (try? logURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+    var reads = 0
+    let fixture = KeyboardExecutorFixture(continuingTextFocus: { _, wanted in
+        reads += 1
+        let option = KeyboardFocusAuthority(identityToken: "ax:other", bounds: wanted.bounds,
+            role: "AXRow", subrole: "AXOutlineRow")
+        return KeyboardTextContinuationObservation(focus: .authority(reads == 1 ? wanted : option),
+            observationRequired: false)
+    })
+    let result = try executeDispatchTest(fixture, action: .type(text: "xy", elementRef: "field"))
+    #expect(result.error == .unknownOutcome)
+    #expect(result.outcomes.first?.inputDiagnostics?.cause == .inputFocusRequired)
+    #expect(fixture.poster.events.map(\.event) == [.unicodeKeyDown([120]), .unicodeKeyUp([120])])
+
+    let handle = try FileHandle(forReadingFrom: logURL)
+    defer { try? handle.close() }
+    try handle.seek(toOffset: UInt64(start))
+    let appended = String(decoding: try handle.readToEnd() ?? Data(), as: UTF8.self)
+    let expected = "KEY-VALIDATE bound focus mismatch wantedRole=AXTextArea wantedSubrole=nil"
+        + " observedRole=AXRow observedSubrole=AXOutlineRow sameIdentity=false geometryTrusted=true textTransition=true"
+    #expect(appended.split(separator: "\n").contains { $0.hasSuffix(" " + expected) })
+}
+
 private final class KeyboardExecutorFixture {
     let application = PIDTargetApplication(bundleIdentifier: "com.example.Editor", version: "1.2.3")
     let expectedFocus: KeyboardFocusAuthority

@@ -784,11 +784,11 @@ final class ForegroundKeyboardExecutor {
                 // action starts, or for the field a bound action names, accept
                 // geometry changes for that exact AX identity and role inside
                 // the still-validated window.
+                let textTransition: Bool
+                if allowTextGeometryTransition, case .text = action.payload { textTransition = true }
+                else { textTransition = false }
                 func matches(_ wanted: KeyboardFocusAuthority) -> Bool {
                     if wanted == currentFocus { return true }
-                    let textTransition: Bool
-                    if allowTextGeometryTransition, case .text = action.payload { textTransition = true }
-                    else { textTransition = false }
                     guard textTransition || boundField != nil else { return false }
                     return wanted.identityToken == currentFocus.identityToken &&
                         wanted.role == currentFocus.role && wanted.subrole == currentFocus.subrole &&
@@ -807,6 +807,10 @@ final class ForegroundKeyboardExecutor {
                 }
                 if let targetKeyboardFocus = action.targetKeyboardFocus {
                     guard try matches(targetKeyboardFocus) || acceptDeliveredKeyTransition() else {
+                        logActionRejected("KEY-VALIDATE bound focus mismatch wantedRole=\(targetKeyboardFocus.role)"
+                            + " wantedSubrole=\(targetKeyboardFocus.subrole ?? "nil") observedRole=\(currentFocus.role)"
+                            + " observedSubrole=\(currentFocus.subrole ?? "nil") sameIdentity=\(targetKeyboardFocus.identityToken == currentFocus.identityToken)"
+                            + " geometryTrusted=\(observation.confirmsTextGeometry(in: expected.focusedAXBounds)) textTransition=\(textTransition)")
                         throw ActionExecutionError.inputFocusRequired
                     }
                 } else {
