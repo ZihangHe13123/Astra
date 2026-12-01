@@ -15,9 +15,14 @@
 <a id="link" data-control href="#response">Show response</a>
 <label><input id="box" data-control type="checkbox">Select once</label>
 <div id="response">Response</div>
+<div id="shadow-host"></div>
 <script>
 'use strict';
 const get=id=>document.getElementById(id);
+const shadow=get('shadow-host').attachShadow({mode:'open'});
+const shadowButton=document.createElement('button');
+shadowButton.id='shadow-button';shadowButton.textContent='Shadow button';shadow.append(shadowButton);
+shadowButton.onclick=()=>shadowButton.dataset.clicked='true';
 for(const el of document.querySelectorAll('[data-control]')) {
   el.dataset.clicks=0;el.dataset.changes=0;
   el.addEventListener('click',()=>el.dataset.clicks++);

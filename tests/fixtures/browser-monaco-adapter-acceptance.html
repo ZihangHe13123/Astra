@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Monaco model and clipboard acceptance</title>
+<style>body {margin:0} .host {position:relative;width:700px;height:420px}</style>
+<button id="outside">Outside editor</button>
+<div class="host" id="first"></div>
+<div class="host" id="second" hidden></div>
+<button id="inspect" hidden>Inspect models</button>
+<button id="undo" hidden>Undo once</button>
+<button id="change" hidden>Change the observed target</button>
+<output id="oracle" hidden></output>
+<script>
+(async()=>{
+  const params=new URLSearchParams(location.search);
+  const scenario=params.get('scenario'), crlf=scenario==='crlf';
+  const base='/vendor/node_modules/'+(params.get('version')==='0.58.0'?'monaco-058':'monaco-editor')+'/min/vs';
+  const byId=id=>document.getElementById(id);
+  const script=document.createElement('script');script.src=base+'/loader.js';
+  await new Promise((resolve,reject)=>{script.onload=resolve;script.onerror=reject;document.head.append(script);});
+  require.config({paths:{vs:base}});
+  await new Promise((resolve,reject)=>require(['vs/editor/editor.main'],resolve,reject));
+  const api=window.monaco.editor;
+  const changes=[0,0], real=[];
+  function create(index,value) {
+    const host=byId(index?'second':'first');host.hidden=false;
+    const ed=api.create(host,{value,language:'cpp',ariaLabel:index?'Second code':'First code'});
+    ed.getDomNode().id='code-'+index;
+    ed.onDidChangeModelContent(()=>changes[index]++);
+    real[index]=ed;
+  }
+  create(0,['class Original {','    // before','};'].join(crlf?'\r\n':'\n'));
+  if(scenario==='two') create(1,'// second editor');
+  if(typeof api.getEditors!=='function') throw Error('Monaco has no getEditors');
+  for(const ed of real) {
+    const node=ed.getDomNode();
+    if(!node.matches('.monaco-editor') || api.getEditors().filter(item=>item.getDomNode()===node).length!==1)
+      throw Error('Editor DOM node does not exactly match its root');
+  }
+  // The oracle retains the real instances before installing any fixture doubles.
+  const genuine=real[0];
+  let pastes=0;
+  document.addEventListener('paste',()=>pastes++,true);
+  byId('inspect').onclick=()=>{
+    byId('oracle').dataset.state=JSON.stringify({focus:document.activeElement.id,pastes,
+      models:real.map((ed,i)=>{const model=ed.getModel(), end=model.getFullModelRange(), pos=ed.getPosition();
+        return {text:model.getValue(1),eol:model.getEOL(),line:pos.lineNumber,column:pos.column,
+          atEnd:pos.lineNumber===end.endLineNumber && pos.column===end.endColumn,changes:changes[i]};})});
+  };
+  byId('undo').onclick=async()=>{await genuine.getModel().undo();byId('undo').dataset.done='yes';};
+  byId('change').onclick=()=>{
+    if(scenario==='rebuild') {genuine.dispose();create(0,'// replacement editor');}
+    if(scenario==='setModel') genuine.setModel(api.createModel('// different model','cpp'));
+    if(scenario==='applyEdits') genuine.getModel().applyEdits([{range:genuine.getModel().getFullModelRange(),text:'// user edit'}]);
+  };
+  function replaceGetEditors(getEditors) {
+    Object.defineProperty(window,'monaco',{configurable:true,value:{editor:{EditorOption:api.EditorOption,getEditors}}});
+  }
+  if(scenario==='noGlobal' && !delete window.monaco) throw Error('Fixture could not remove the Monaco global');
+  if(scenario==='getEditorsThrows') replaceGetEditors(()=>{throw Error('fixture getEditors');});
+  if(scenario==='executeEditsThrows') genuine.executeEdits=()=>{throw Error('fixture executeEdits');};
+  if(scenario==='forged') {
+    // Fixed test double for this fixture's single known input. The oracle above
+    // continues to read the real editor regardless of the reported result.
+    const text='fixture claimed value';
+    const model={getFullModelRange:()=>({endLineNumber:1,endColumn:text.length+1}),getValue:()=>text};
+    const double={getDomNode:()=>genuine.getDomNode(),getModel:()=>model,getOption:()=>false,
+      pushUndoStop(){},executeEdits:()=>true,setSelection(){},revealPosition(){}};
+    replaceGetEditors(()=>[double]);
+  }
+  byId('outside').focus({preventScroll:true});
+  await document.fonts.ready;
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  document.documentElement.dataset.fixture='ready';
+})().catch(error=>{document.documentElement.dataset.fixture=String(error);});
+</script>
+</html>

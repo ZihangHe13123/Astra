@@ -1094,3 +1094,16 @@ test('snapshot advertises the fixed Monaco adapter capability',async t=>{
   const w=fixture('');t.after(()=>w.close());
   assert.equal((await w.__astraBrowserPage('snapshot')).capabilities.monacoAdapter,true);
 });
+
+test('fixed adapter leaves no global or event listener in the page',async t=>{
+  const f=await modelFixture(t);
+  const proto=f.w.EventTarget.prototype, listen=proto.addEventListener;
+  const installed=[];
+  proto.addEventListener=function(name,...args){installed.push(name);return listen.call(this,name,...args);};
+  const globals=Reflect.ownKeys(f.w);
+  try {
+    const r=f.write();assert.equal(r.phase,'post');
+    assert.deepEqual(Reflect.ownKeys(f.w),globals);assert.deepEqual(installed,[]);
+    assert.equal(f.root.hasAttribute(marker),false);
+  } finally {proto.addEventListener=listen;}
+});

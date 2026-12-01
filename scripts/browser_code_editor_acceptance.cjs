@@ -8,10 +8,10 @@ const http=require('node:http');
 const path=require('node:path');
 const {parseArgs}=require('node:util');
 
-const {values:args}=parseArgs({options:{
+const args=require.main===module?parseArgs({options:{
   'vendor-dir':{type:'string'}, 'page-js':{type:'string'}, 'playwright':{type:'string'},
   'executable-path':{type:'string'}, baseline:{type:'boolean',default:false},
-}});
+}}).values:{};
 const root=path.join(__dirname,'..');
 const editorFixture='browser-code-editor-acceptance.html', pointerFixture='browser-pointer-click-acceptance.html';
 const solution=[
@@ -36,8 +36,8 @@ const selectors={
   ace:['.ace_editor','textarea.ace_text-input','.ace_text-layer .ace_line','.ace_gutter-cell','.ace_scroller'],
 };
 
-async function serve(vendor,helper) {
-  const routes=new Map([['/page.js',helper],...[editorFixture,pointerFixture].map(name=>
+async function serve(vendor,helper,fixtures=[editorFixture,pointerFixture]) {
+  const routes=new Map([['/page.js',helper],...fixtures.map(name=>
     ['/'+name,path.join(root,'tests','fixtures',name)])]);
   const types={'.html':'text/html; charset=utf-8','.js':'text/javascript','.mjs':'text/javascript',
     '.css':'text/css','.ttf':'font/ttf','.woff2':'font/woff2'};
@@ -221,4 +221,5 @@ async function main() {
     } finally {await browser.close();}
   } finally {await new Promise(resolve=>server.close(resolve));}
 }
-main().catch(error=>{console.error(error);process.exitCode=1;});
+module.exports={serve,cases,editorFixture,pointerFixture};
+if(require.main===module) main().catch(error=>{console.error(error);process.exitCode=1;});
