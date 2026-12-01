@@ -59,7 +59,7 @@ HTTP 客户端复用连接、绕过继承的代理设置，并检查输入顺序
 
 模型可主动调用原生 `context_inspect`，读取当前轮的推荐数量、预算、各条目的检索通道和有效句柄。它不加载模型、不读取档案，也不改变或重新执行检索。上一轮摘要单独显示，只含元数据；每轮最多四条推荐并不会改变 `context_open` 最多打开三个句柄的限制。详情见[注入检查（英文）](../native-memory-recommendation.md#inspecting-an-injection)。
 
-会话读取保持只读。局部匹配按共同的查询字符覆盖规则排序，会话和原生活动检索复用 trigram 索引，会话检索另用字符对索引查找两字中文词，并在限量前应用精确目标的边界条件。两端使用 Python 和 SQLite，无需新增服务；字符对表由 Session Recall 在首次使用时于自身的存档中建立。有查询向量时，选择器融合余弦相似度和词法覆盖率。独立语义任务超时时，已完成的文本结果仍可使用。
+会话读取保持只读。局部匹配按共同的查询字符覆盖规则排序，会话和原生活动检索复用 trigram 索引，会话检索另用字符对索引查找两字中文词，并在限量前应用精确目标的边界条件。两端使用 Python 和 SQLite，无需新增服务；字符对表由 Session Recall 在首次使用时于自身的存档中建立。选择器按请求对应的配置档工作。独立语义任务超时时，已完成的文本结果仍可使用。
 
 上面的预算参数属于本机调优，两端默认会话预算仍为 75 ms、汇总器预算为 200 ms。活动检索会在其 75 ms 读取预算内为后续独立通道预留时间，并保留中断前已完成的结果。诊断分别报告档案错误、语义错误和允许展示的阶段计时；读取超时不能直接证明嵌入后端不可用。
 
@@ -87,20 +87,20 @@ python -m agent.runtime.context_index.semantic_indexer
 
 ## 检索默认值与回退
 
-这些默认值适用于所有嵌入后端。Astra 会在检索时读取环境变量的覆盖值。
+这两档配置适用于所有嵌入后端。规划结果的 `include_recent` 为真时使用时间档，例如带时间窗、续做或询问刚才发生的事。其余请求和没有规划的调用使用默认档。
 
-| 设置 | 默认值 | 含义 |
-| --- | --- | --- |
-| `ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY` | `0.60` | 会话和结构化记忆向量候选的最低余弦相似度 |
-| `ASTRA_CONTEXT_INDEX_FUSION` | `score` | 有查询向量时按融合分数选择 |
-| `ASTRA_CONTEXT_INDEX_FUSION_ALPHA` | `0.8` | 余弦相似度在融合分数中的权重 |
-| `ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD` | `0.55` | 丢弃融合分数低于此值的候选 |
+| 档名 | 会话与记忆余弦门槛 | 融合 | α | 融合阈值 |
+| --- | --- | --- | --- | --- |
+| `time_anchored` | 0.75 | `rrf` | 0.7 | 0 |
+| `default` | 0.60 | `score` | 0.8 | 0.55 |
+
+显式设置的环境变量逐项覆盖两档的对应值。四项为 `ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY`、`ASTRA_CONTEXT_INDEX_FUSION`、`ASTRA_CONTEXT_INDEX_FUSION_ALPHA` 和 `ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD`。`/context-index why` 显示档名、生效值、覆盖项和实际融合路径。
 
 融合公式为 `fused = α·cos + (1 − α)·词法覆盖率`。没有存储向量的候选直接按词法覆盖率计分。没有查询向量时使用 RRF 排名融合，包括冷启动、编码超时、后端尚未就绪和设置 `ASTRA_CONTEXT_INDEX_EMBEDDING=off` 的请求。
 
-活动向量通道接纳余弦相似度达到 0.25 的摘要。默认配置中，有查询向量时，各通道的活动候选都参加分数融合，包括 recent 候选。选择器会丢弃融合分数低于 0.55 的候选。活动来源的质量证据来自合成查询的回归检查。
+活动向量通道接纳余弦相似度达到 0.25 的摘要。请求走分数融合时，各通道的活动候选都参与评分，包括 recent 候选。选择器会丢弃低于该请求融合阈值的候选，默认档阈值为 0.55。活动来源的质量证据来自合成查询的回归检查。
 
-校准和保留集确认使用的模型为 `mlx:mlx-community/Qwen3-Embedding-4B-mxfp8`，即 `embedding_identity()` 的返回值，向量为 2,560 维。llama.cpp 的 GGUF 模型（含 Windows 默认的 `Qwen3-Embedding-4B-Q4_K_M`）和其他嵌入模型仍待验证。换模型或在 Windows 上使用前，请先跑[质量回放（英文）](../native-memory-recommendation.md#quality-replay)，或应用下面的完整 B0+ 回退配置。
+默认档的四项取值在开发集选出，并在所有请求统一使用这组取值的保留集运行中得到确认。两次都用 `mlx:mlx-community/Qwen3-Embedding-4B-mxfp8`，即 `embedding_identity()` 的返回值，向量为 2,560 维。按请求分流的验证范围为开发集对照和合成活动检查。llama.cpp 的 GGUF 模型（含 Windows 默认的 `Qwen3-Embedding-4B-Q4_K_M`）和其他嵌入模型仍待验证。换模型或在 Windows 上使用前，请先跑[质量回放（英文）](../native-memory-recommendation.md#quality-replay)，或应用下面的完整 B0+ 回退配置。
 
 ### 只恢复 RRF
 
@@ -108,7 +108,7 @@ python -m agent.runtime.context_index.semantic_indexer
 ASTRA_CONTEXT_INDEX_FUSION=rrf
 ```
 
-此设置用于单独排查融合。选择恢复排名融合，会话和结构化记忆的向量门槛仍为 0.60。开发集热态上，该组合（A1-060）有四项护栏未通过。
+此设置用于单独排查融合。两档都使用排名融合，默认档的会话和结构化记忆向量门槛仍为 0.60，时间档为 0.75。此前 A1-060 对所有请求统一使用 RRF 和 0.60 门槛，在开发集热态上有四项护栏未通过。
 
 - ② 应拒答误注入从 78.12% 升至 82.29%。
 - ⑤ 类别护栏中的 `scope_isolation` 误注入从 89.58% 升至 97.92%。

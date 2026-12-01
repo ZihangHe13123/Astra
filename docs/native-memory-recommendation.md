@@ -140,11 +140,16 @@ vector candidates retain their existing semantic eligibility.
 These heuristics can still miss paraphrases and can match broadly worded
 questions; nonempty results alone are not evidence of useful answers.
 
-Source channels keep separate ranks. With a query vector, the default selector
-computes `fused = 0.8·cos + 0.2·lexical coverage` and drops candidates below
-0.55. Candidates without stored vectors use lexical coverage as their score.
-With no query vector or with `ASTRA_CONTEXT_INDEX_FUSION=rrf`, the selector uses
-`sum(1 / (60 + rank))`, counting each candidate at most once per channel. The
+Source channels keep separate ranks. The `time_anchored` tier applies when the
+query plan sets `include_recent`. Its cosine floor, fusion mode, alpha, and
+fusion threshold are `0.75 / rrf / 0.7 / 0`. Other requests use the `default`
+tier with `0.60 / score / 0.8 / 0.55`. Each explicit environment override
+applies to that setting in both tiers. With a query vector and score fusion,
+the selector computes `fused = α·cos + (1 − α)·lexical coverage`, then drops
+candidates below the configured fusion threshold. Candidates without stored
+vectors use their lexical coverage as the score. A request without a query
+vector uses RRF. RRF computes `sum(1 / (60 + rank))`, counting each candidate
+at most once per channel. The
 rank-based path also considers task-term overlap. Both paths consider workspace
 proximity and penalize redundant text with MMR. The selector returns zero to
 four entries by default. Recency does not fill unused slots on an independent
@@ -294,12 +299,14 @@ canonical scan. If the backend is busy or unavailable, maintenance retries on a
 later cycle and queries retain their text fallback. No Activity recording or
 source-archive synchronization is started.
 
-The session and structured-record minimum cosine defaults to 0.60. Set
-`ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY` to adjust it within 0.3–1.0. Activity
-vector recall uses a separate floor of 0.25. Cosine depends on the model.
+Set `ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY` to override the session and
+structured-record floor within 0.3–1.0 in either tier. Activity vector recall
+uses a separate floor of 0.25. When score fusion applies, Activity candidates
+also use the request's fusion threshold. Cosine depends on the model.
 See [retrieval defaults and rollback](context-index-platforms.md#retrieval-defaults-and-rollback)
-for the model used in calibration and holdout confirmation, the full rollback
-settings, and validation guidance for other models and Windows.
+for the full rollback and model guidance. The holdout confirmed uniform use
+of the default values. Request-level routing has development comparison and
+synthetic Activity evidence.
 
 ## Model memory and multiple sessions
 
@@ -358,7 +365,7 @@ cost roughly 4 GiB even with one shared owner.
 
 ## Feedback and observability
 
-`/context-index why` explains the latest intent, decision, source availability,
+`/context-index why` explains the latest intent, decision, retrieval strategy, source availability,
 selected entries, submission state, and estimated cost. Structured events are
 kept outside normal model-visible session history:
 

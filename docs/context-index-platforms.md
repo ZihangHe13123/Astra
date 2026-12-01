@@ -117,9 +117,8 @@ lists, session also a character-pair index for two-character Chinese words,
 and both apply literal-target boundaries before limits. These paths use Python
 and SQLite on both platforms with no added service; Session Recall builds the
 pair table in its own archive on first use.
-When a query vector is available, the selector combines cosine similarity and
-lexical coverage with score fusion. Completed text results remain available
-when independent semantic tasks time out.
+Selection uses the retrieval tier for the request. Completed text results
+remain available when independent semantic tasks time out.
 The budget overrides above are local tuning; the shared defaults remain 75ms
 for sessions and 200ms for the broker on both platforms. Activity reserves part
 of its 75ms read allowance for independent later channels, retaining completed
@@ -191,15 +190,21 @@ for shared budgets, explicit feedback, and regression commands.
 
 ## Retrieval defaults and rollback
 
-These settings apply to every embedding backend. Astra reads the environment
-overrides during retrieval.
+These settings apply to every embedding backend. Plans with `include_recent`
+set use the time-anchored tier. This includes requests with a planned time
+window, requests to resume work, and queries about what just happened. Other
+requests and calls without a plan use the default tier.
 
-| Setting | Default | Effect |
-| --- | --- | --- |
-| `ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY` | `0.60` | Minimum cosine similarity for session and structured-record vector candidates |
-| `ASTRA_CONTEXT_INDEX_FUSION` | `score` | Select by fused score when a query vector is available |
-| `ASTRA_CONTEXT_INDEX_FUSION_ALPHA` | `0.8` | Weight of cosine similarity in the fused score |
-| `ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD` | `0.55` | Discard candidates whose fused score is below this value |
+| Tier | Session and record cosine floor | Fusion | α | Fusion threshold |
+| --- | --- | --- | --- | --- |
+| `time_anchored` | 0.75 | `rrf` | 0.7 | 0 |
+| `default` | 0.60 | `score` | 0.8 | 0.55 |
+
+Each explicit environment variable overrides its corresponding setting in
+both tiers. The four variables are `ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY`,
+`ASTRA_CONTEXT_INDEX_FUSION`, `ASTRA_CONTEXT_INDEX_FUSION_ALPHA`, and
+`ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD`. `/context-index why` reports the tier,
+effective settings, override names, and fusion path used for the request.
 
 Score fusion computes `fused = α·cos + (1 − α)·lexical coverage`. A candidate
 without a stored vector uses its lexical coverage as the score. A request
@@ -208,14 +213,18 @@ starts, encoding timeouts, backends that are still warming up, and
 `ASTRA_CONTEXT_INDEX_EMBEDDING=off`.
 
 The Activity vector channel admits summaries with cosine similarity of at
-least 0.25. Under the defaults, when a query vector is available, Activity
-candidates from every channel participate in score fusion, including recent
-activity. The selector drops candidates whose fused score falls below 0.55.
-Activity quality evidence comes from the synthetic Activity regression check.
+least 0.25. When the request uses score fusion, Activity candidates from every
+channel participate, including recent activity. The selector drops candidates
+whose fused score falls below the request's threshold, 0.55 in the default
+tier. Activity quality evidence comes from the synthetic Activity regression
+check.
 
-Calibration and holdout confirmation used
-`mlx:mlx-community/Qwen3-Embedding-4B-mxfp8` (the value of
-`embedding_identity()`) with 2,560-dimensional vectors. Validation for
+The default tier's four values were selected on the development set and
+confirmed on the holdout using the same configuration for every request.
+Those runs used `mlx:mlx-community/Qwen3-Embedding-4B-mxfp8` (the value of
+`embedding_identity()`) with 2,560-dimensional vectors. Evidence for the
+request-level split is limited to development-set comparisons and the
+synthetic Activity check. Validation for
 llama.cpp GGUF, including the Windows default `Qwen3-Embedding-4B-Q4_K_M`,
 and other embedding models is pending. Before using a different model or
 running on Windows, run the [quality replay](native-memory-recommendation.md#quality-replay)
@@ -227,9 +236,10 @@ or apply the full B0+ rollback below.
 ASTRA_CONTEXT_INDEX_FUSION=rrf
 ```
 
-Use this setting to diagnose fusion behavior. It selects rank fusion with the
-current session and record cosine floor of 0.60. That combination (A1-060)
-failed four guardrails in the warm development replay.
+Use this setting to diagnose fusion behavior. It selects rank fusion in both
+tiers. The session and record cosine floor stays at 0.60 in `default` and
+0.75 in `time_anchored`. The earlier A1-060 run applied RRF and a 0.60 floor
+uniformly. It failed four guardrails in the warm development replay.
 
 - ② False injection on refusal cases rose from 78.12% to 82.29%.
 - ⑤ The category guardrail failed on `scope_isolation`, where false injection
