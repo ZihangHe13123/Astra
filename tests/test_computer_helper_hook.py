@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,87 @@ def test_running_the_hook_never_touches_the_live_helper_bundle() -> None:
     )
     assert completed.returncode == 0, completed.stderr[-2000:]
     assert _bundle_state() == before, "an empty commit must not rewrite the live helper binary"
+
+
+# Records each call as "<arguments>|<GIT_DIR>|<GIT_INDEX_FILE>" and fails on request.
+FAKE_SWIFT = """#!/bin/sh
+printf '%s|%s|%s\\n' "$*" "${GIT_DIR-unset}" "${GIT_INDEX_FILE-unset}" >>"$FAKE_SWIFT_CALLS"
+echo "fake swift build output"
+exit "${FAKE_SWIFT_STATUS:-0}"
+"""
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the hook compile-checks the helper only on macOS")
+def test_hook_builds_the_committing_tree_never_the_checkout_holding_the_hook(tmp_path: Path) -> None:
+    # core.hooksPath is an absolute path into one checkout, shared by every linked worktree.
+    # Here it points at this checkout while commits happen in a separate repository and its
+    # linked worktree, so building anything but the committing tree shows up in the calls.
+    bin_dir, temp_dir = tmp_path / "bin", tmp_path / "tmp"
+    bin_dir.mkdir()
+    temp_dir.mkdir()
+    fake_swift = bin_dir / "swift"
+    fake_swift.write_text(FAKE_SWIFT, encoding="utf-8")
+    fake_swift.chmod(0o755)
+    calls = tmp_path / "swift-calls.txt"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(
+        PATH=f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+        TMPDIR=str(temp_dir),
+        FAKE_SWIFT_CALLS=str(calls),
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_AUTHOR_NAME="Hook Test",
+        GIT_AUTHOR_EMAIL="hook@example.invalid",
+        GIT_COMMITTER_NAME="Hook Test",
+        GIT_COMMITTER_EMAIL="hook@example.invalid",
+    )
+
+    def git(cwd: Path, *args: str, status: str = "0") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args], cwd=cwd, env=dict(env, FAKE_SWIFT_STATUS=status),
+            capture_output=True, text=True, check=False,
+        )
+
+    main, worktree = (tmp_path / "main").resolve(), (tmp_path / "worktree").resolve()
+    source = Path("native/macos-computer-helper/Sources/Helper.swift")
+    (main / source).parent.mkdir(parents=True)
+    (main / source).write_text("let value = 0\n", encoding="utf-8")
+    (main / "README").write_text("readme\n", encoding="utf-8")
+    for args in (("init", "-q"), ("add", "-A"), ("commit", "-q", "--no-verify", "-m", "init"),
+                 ("worktree", "add", "-q", "--detach", str(worktree))):
+        assert git(main, *args).returncode == 0
+
+    def commit(tree: Path, path: Path, text: str, status: str = "0") -> tuple[subprocess.CompletedProcess[str], bool]:
+        calls.unlink(missing_ok=True)
+        (tree / path).write_text(text, encoding="utf-8")
+        assert git(tree, "add", str(path)).returncode == 0
+        before = git(tree, "rev-parse", "HEAD").stdout
+        result = git(tree, "-c", f"core.hooksPath={HOOK_PATH.parent}", "commit", "-q", "-m", text, status=status)
+        return result, git(tree, "rev-parse", "HEAD").stdout != before
+
+    def built(tree: Path) -> list[str]:
+        # Git's repository-local variables must not reach SwiftPM's own git commands.
+        return [f"build -c release --package-path {tree / 'native/macos-computer-helper'}|unset|unset"]
+
+    result, committed = commit(worktree, source, "let value = 1\n")
+    assert result.returncode == 0 and committed, result.stderr
+    assert calls.read_text(encoding="utf-8").splitlines() == built(worktree)
+
+    result, committed = commit(worktree, source, "let value = 2\n", status="1")
+    assert result.returncode != 0 and not committed
+    assert calls.read_text(encoding="utf-8").splitlines() == built(worktree)
+    logs = sorted(temp_dir.glob("astra-precommit-build.*.log"))
+    assert len(logs) == 1 and f"BLOCKED: the helper in {worktree} " in result.stderr
+    assert f"log: {logs[0]} " in result.stderr and "fake swift build output" in result.stderr
+    assert f"--package-path {worktree / 'native/macos-computer-helper'}\n" in logs[0].read_text(encoding="utf-8")
+    assert git(worktree, "reset", "-q", "--hard").returncode == 0  # drop the blocked change
+
+    result, committed = commit(main, source, "let value = 3\n")
+    assert result.returncode == 0 and committed, result.stderr
+    assert calls.read_text(encoding="utf-8").splitlines() == built(main)
+
+    result, committed = commit(worktree, Path("README"), "changed\n")
+    assert result.returncode == 0 and committed and not calls.exists()
 
 
 def _appshot_test_binary() -> Path:

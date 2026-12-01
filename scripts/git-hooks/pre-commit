@@ -9,12 +9,33 @@
 #
 # Install a helper on purpose instead:  bash scripts/build_macos_computer_helper.sh --install
 # (then re-grant Screen Recording once for the new cdhash.)
+#
+# Which tree is built: when core.hooksPath is an absolute path into the main checkout, every
+# linked worktree runs that checkout's copy of this file, so the hook never derives a tree
+# from its own location. It checks the working tree that is committing (Git runs hooks from
+# that tree's root) and builds it into that tree's own git-ignored
+# native/macos-computer-helper/.build, SwiftPM's default, as a manual `swift build` there
+# would. A linked worktree keeps its own build cache, which goes away with the worktree, and
+# a commit there never reads or writes the main checkout's .build. If the committing tree
+# cannot be determined or built, the commit is blocked; there is no fallback to another
+# checkout.
+#
+# Git exports GIT_DIR and GIT_INDEX_FILE to hooks in linked worktrees. A fresh worktree's
+# first build resolves SwiftPM dependencies with git, which would then act on the
+# committing repository, so the build runs without Git's repository-local variables.
 set -euo pipefail
 
-repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+tree="$(git rev-parse --show-toplevel 2>/dev/null)" || tree=""
+if [[ -z "$tree" ]]; then
+  printf '[pre-commit] BLOCKED: cannot determine the committing working tree from %s.\n' "$(pwd -P)" >&2
+  exit 1
+fi
 
-if ! git -C "$repo_root" diff --cached --name-only --diff-filter=ACM \
-  | grep -q '^native/macos-computer-helper/'; then
+if ! staged="$(git -C "$tree" diff --cached --name-only --diff-filter=ACM -- native/macos-computer-helper/)"; then
+  printf '[pre-commit] BLOCKED: cannot list the staged changes in %s.\n' "$tree" >&2
+  exit 1
+fi
+if [[ -z "$staged" ]]; then
   exit 0
 fi
 
@@ -23,12 +44,37 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 0
 fi
 
-printf '%s\n' '[pre-commit] compile-checking macOS Computer Use helper (release, no install)...'
-if ! swift build -c release --package-path "$repo_root/native/macos-computer-helper" \
-  >/tmp/astra-precommit-build.log 2>&1; then
-  printf '%s\n' '[pre-commit] BLOCKED: helper failed to compile. See /tmp/astra-precommit-build.log:' >&2
-  tail -20 /tmp/astra-precommit-build.log >&2
+package="$tree/native/macos-computer-helper"
+# One log per committing tree, so parallel commits in different worktrees never mix logs.
+tree_key="$(printf '%s' "$tree" | cksum | cut -d ' ' -f 1)"
+log_dir="${TMPDIR:-/tmp}"
+log="${log_dir%/}/astra-precommit-build.${tree##*/}.${tree_key}.log"
+
+printf '[pre-commit] compile-checking macOS Computer Use helper in %s (release, no install)...\n' "$tree"
+if ! printf 'tree: %s\ncommand: swift build -c release --package-path %q\n\n' "$tree" "$package" >"$log"; then
+  printf '[pre-commit] BLOCKED: cannot write the build log %s for %s.\n' "$log" "$tree" >&2
   exit 1
 fi
-printf '%s\n' '[pre-commit] helper compiles. (Bundle not rebuilt; live helper and its TCC grant untouched.)'
+# shellcheck disable=SC2046  # the variable names are meant to be split into words
+if ! (
+  unset $(git rev-parse --local-env-vars)
+  exec swift build -c release --package-path "$package"
+) >>"$log" 2>&1; then
+  {
+    printf '[pre-commit] BLOCKED: the helper in %s failed its release build: a compile error, or the\n' "$tree"
+    printf '[pre-commit] build could not run (a fresh worktree first resolves SwiftPM dependencies into its\n'
+    printf '[pre-commit] .build, from ~/Library/Caches/org.swift.swiftpm or the network). No other checkout was built.\n'
+    # Warnings follow the errors in SwiftPM output, so show the error lines when there are any.
+    if grep -q 'error:' "$log"; then
+      printf '[pre-commit] log: %s (error lines below)\n' "$log"
+      grep -m 20 'error:' "$log" | cut -c 1-300
+    else
+      printf '[pre-commit] log: %s (last 20 lines below)\n' "$log"
+      tail -n 20 "$log"
+    fi
+    printf '[pre-commit] rerun by hand: swift build -c release --package-path %q\n' "$package"
+  } >&2
+  exit 1
+fi
+printf '[pre-commit] helper compiles in %s. (Bundle not rebuilt; live helper and its TCC grant untouched.)\n' "$tree"
 exit 0
