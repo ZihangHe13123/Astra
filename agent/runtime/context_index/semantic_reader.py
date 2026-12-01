@@ -26,12 +26,15 @@ from ..activity_store import _redact_text
 from ..memory_records import holds_at
 
 
+_DEFAULT_MINIMUM_SIMILARITY = 0.60
+
+
 def minimum_similarity() -> float:
     try:
-        value = float(os.getenv("ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY", "0.75"))
-        return min(1.0, max(0.3, value)) if value == value else 0.75
+        value = float(os.getenv("ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY", str(_DEFAULT_MINIMUM_SIMILARITY)))
+        return min(1.0, max(0.3, value)) if value == value else _DEFAULT_MINIMUM_SIMILARITY
     except ValueError:
-        return 0.75
+        return _DEFAULT_MINIMUM_SIMILARITY
 
 
 class SemanticReader:

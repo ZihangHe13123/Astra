@@ -111,7 +111,7 @@ def test_explicit_recent_desktop_recall_is_not_restricted_to_repository():
     assert not select_rows(SourceResult("absent"), result, plan_query("继续仓库修改", NOW))
 
 
-def test_rrf_rewards_two_independent_channels_without_comparing_raw_scores():
+def test_rrf_rewards_two_independent_channels_without_comparing_raw_scores(context_index_rollback):
     a = replace(candidate("a", "Astra transaction rollback", rank=-10000), channel_ranks=(("lexical", 1),))
     b = replace(candidate("b", "Astra transaction retry", rank=-0.4), channel_ranks=(("lexical", 2), ("vector", 1)))
     rows = select_rows(

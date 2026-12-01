@@ -263,8 +263,11 @@ or select a deletion in `/memory review`.
 ## Proactive Context Index
 
 The Proactive Context Index is Astra's **native, optional memory recommendation
-pipeline**. Query planning, reciprocal-rank fusion (RRF), diversity selection
-(MMR), evidence budgets, and feedback all run in Astra's Python components.
+pipeline**. Query planning, score fusion, reciprocal-rank fallback, diversity
+selection (MMR), evidence budgets, and feedback run in Astra's Python components.
+With a query vector, the defaults use a session and record cosine floor of 0.60
+and score fusion with an alpha of 0.8 and a threshold of 0.55. Requests without
+a query vector use reciprocal-rank fusion (RRF).
 It requires no external memory framework, memory server, graph database, or
 auxiliary LLM. Existing embedding backends remain optional. It is **off by
 default**, and ordinary Markdown core memory stays unchanged. It is the only

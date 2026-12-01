@@ -117,8 +117,9 @@ lists, session also a character-pair index for two-character Chinese words,
 and both apply literal-target boundaries before limits. These paths use Python
 and SQLite on both platforms with no added service; Session Recall builds the
 pair table in its own archive on first use.
-Semantic channel ranks enter the existing RRF fusion.
-Independent semantic tasks cannot discard completed text results on timeout.
+When a query vector is available, the selector combines cosine similarity and
+lexical coverage with score fusion. Completed text results remain available
+when independent semantic tasks time out.
 The budget overrides above are local tuning; the shared defaults remain 75ms
 for sessions and 200ms for the broker on both platforms. Activity reserves part
 of its 75ms read allowance for independent later channels, retaining completed
@@ -169,11 +170,7 @@ is not a guarantee about time from startup to availability. The four-snapshot
 cache limit remains unchanged; changed database/WAL versions invalidate it.
 Only a ready backend is used by maintenance; a busy batch leaves queries on
 their text fallback. Restart Astra after first building the file. Set
-`ASTRA_CONTEXT_INDEX_EMBEDDING=off` for text-only operation. The session/record
-cosine floor defaults to `ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY=0.75`;
-this is calibrated on the Mac MLX fixture, not a universal probability or a
-verified GGUF threshold. Use the public quality replay on Windows before
-changing the local threshold. The Activity threshold is unchanged.
+`ASTRA_CONTEXT_INDEX_EMBEDDING=off` for text-only operation.
 
 The indexer loads the project `.env`. HTTP model identities use separate default
 vector filenames; stored metadata also rejects mismatched model identities even
@@ -191,3 +188,40 @@ uses only an already warmed embedding instance and has bounded encoding
 concurrency; it never loads a model as a side effect of a query. A cold or busy
 backend uses the lexical path. See [native memory recommendation](native-memory-recommendation.md)
 for shared budgets, explicit feedback, and regression commands.
+
+## Retrieval defaults and rollback
+
+These settings apply to every embedding backend. Astra reads the environment
+overrides during retrieval.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY` | `0.60` | Minimum cosine similarity for session and structured-record vector candidates |
+| `ASTRA_CONTEXT_INDEX_FUSION` | `score` | Select by fused score when a query vector is available |
+| `ASTRA_CONTEXT_INDEX_FUSION_ALPHA` | `0.8` | Weight of cosine similarity in the fused score |
+| `ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD` | `0.55` | Discard candidates whose fused score is below this value |
+
+Score fusion computes `fused = α·cos + (1 − α)·lexical coverage`. A candidate
+without a stored vector uses its lexical coverage as the score. A request
+without a query vector uses reciprocal-rank fusion (RRF). This covers cold
+starts, encoding timeouts, backends that are still warming up, and
+`ASTRA_CONTEXT_INDEX_EMBEDDING=off`. Setting `ASTRA_CONTEXT_INDEX_FUSION=rrf`
+also selects RRF. Activity vector recall uses its own cosine floor of 0.25.
+
+Calibration and holdout confirmation used
+`mlx:mlx-community/Qwen3-Embedding-4B-mxfp8` (the value of
+`embedding_identity()`) with 2,560-dimensional vectors. Validation for
+llama.cpp GGUF, including the Windows default `Qwen3-Embedding-4B-Q4_K_M`,
+and other embedding models is pending. Before using a different model or
+running on Windows, run the [quality replay](native-memory-recommendation.md#quality-replay)
+or apply the rollback settings below.
+
+```dotenv
+ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY=0.75
+ASTRA_CONTEXT_INDEX_FUSION=rrf
+ASTRA_CONTEXT_INDEX_FUSION_ALPHA=0.7
+ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD=0
+```
+
+Alpha and the fusion threshold affect score fusion only. The block records all
+four settings for a complete rollback.

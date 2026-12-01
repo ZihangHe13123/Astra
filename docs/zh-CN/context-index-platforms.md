@@ -59,7 +59,7 @@ HTTP 客户端复用连接、绕过继承的代理设置，并检查输入顺序
 
 模型可主动调用原生 `context_inspect`，读取当前轮的推荐数量、预算、各条目的检索通道和有效句柄。它不加载模型、不读取档案，也不改变或重新执行检索。上一轮摘要单独显示，只含元数据；每轮最多四条推荐并不会改变 `context_open` 最多打开三个句柄的限制。详情见[注入检查（英文）](../native-memory-recommendation.md#inspecting-an-injection)。
 
-会话读取保持只读。局部匹配按共同的查询字符覆盖规则排序，会话和原生活动检索复用 trigram 索引，会话检索另用字符对索引查找两字中文词，并在限量前应用精确目标的边界条件。两端使用 Python 和 SQLite，无需新增服务；字符对表由 Session Recall 在首次使用时于自身的存档中建立。语义通道参与原有 RRF 排名融合；独立语义任务超时不会丢弃已完成的文本结果。
+会话读取保持只读。局部匹配按共同的查询字符覆盖规则排序，会话和原生活动检索复用 trigram 索引，会话检索另用字符对索引查找两字中文词，并在限量前应用精确目标的边界条件。两端使用 Python 和 SQLite，无需新增服务；字符对表由 Session Recall 在首次使用时于自身的存档中建立。有查询向量时，选择器融合余弦相似度和词法覆盖率。独立语义任务超时时，已完成的文本结果仍可使用。
 
 上面的预算参数属于本机调优，两端默认会话预算仍为 75 ms、汇总器预算为 200 ms。活动检索会在其 75 ms 读取预算内为后续独立通道预留时间，并保留中断前已完成的结果。诊断分别报告档案错误、语义错误和允许展示的阶段计时；读取超时不能直接证明嵌入后端不可用。
 
@@ -79,8 +79,32 @@ python -m agent.runtime.context_index.semantic_indexer
 
 已启用推荐且向量文件存在时，启动会预热所选后端，并每 30 秒维护每个来源最多 16 条变化记录。内核锁保证同一向量文件同时只有一个后台维护者，每编码一条就提交进度。维护只使用就绪后端，忙碌时查询仍可退回文本路径。首次建好索引后重启 Astra；设置 `ASTRA_CONTEXT_INDEX_EMBEDDING=off` 可仅使用文本检索。
 
-会话/记录的余弦相似度阈值默认是 `ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY=0.75`。这是基于 Mac MLX 测试样本校准的值，不是通用概率，也不是已经验证的 GGUF 阈值。在 Windows 修改阈值前应运行公开的质量回放；活动来源阈值不受此项改变影响。
-
 索引器加载项目 `.env`。HTTP 模型标识对应独立的默认向量文件名；即使向量维度相同，文件元数据也会拒绝模型标识不匹配。让 `ASTRA_EMBEDDING_MODEL` 与实际模型和量化版本一致，更换时使用新标识/路径。没有元数据的旧 MLX 索引仅允许由 MLX 读取，不能通过显式路径覆盖让 GGUF 后端复用它。
 
 修改 `.env` 后重启 Astra，重新加载进程级后端和偏好。推荐管线在两个平台上均为 Astra 原生实现；查询只使用已预热实例，编码并发受限，冷启动或忙碌时使用文本路径。共享预算、反馈和回归命令见[原生记忆推荐（英文）](../native-memory-recommendation.md)。
+
+<a id="retrieval-defaults-and-rollback"></a>
+
+## 检索默认值与回退
+
+这些默认值适用于所有嵌入后端。Astra 会在检索时读取环境变量的覆盖值。
+
+| 设置 | 默认值 | 含义 |
+| --- | --- | --- |
+| `ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY` | `0.60` | 会话和结构化记忆向量候选的最低余弦相似度 |
+| `ASTRA_CONTEXT_INDEX_FUSION` | `score` | 有查询向量时按融合分数选择 |
+| `ASTRA_CONTEXT_INDEX_FUSION_ALPHA` | `0.8` | 余弦相似度在融合分数中的权重 |
+| `ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD` | `0.55` | 丢弃融合分数低于此值的候选 |
+
+融合公式为 `fused = α·cos + (1 − α)·词法覆盖率`。没有存储向量的候选直接按词法覆盖率计分。没有查询向量时使用 RRF 排名融合，包括冷启动、编码超时、后端尚未就绪和设置 `ASTRA_CONTEXT_INDEX_EMBEDDING=off` 的请求。设置 `ASTRA_CONTEXT_INDEX_FUSION=rrf` 也会启用排名融合。活动来源使用独立的 0.25 余弦门槛。
+
+校准和保留集确认使用的模型为 `mlx:mlx-community/Qwen3-Embedding-4B-mxfp8`，即 `embedding_identity()` 的返回值，向量为 2,560 维。llama.cpp 的 GGUF 模型（含 Windows 默认的 `Qwen3-Embedding-4B-Q4_K_M`）和其他嵌入模型仍待验证。换模型或在 Windows 上使用前，请先跑[质量回放（英文）](../native-memory-recommendation.md#quality-replay)，或应用下面的回退配置。
+
+```dotenv
+ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY=0.75
+ASTRA_CONTEXT_INDEX_FUSION=rrf
+ASTRA_CONTEXT_INDEX_FUSION_ALPHA=0.7
+ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD=0
+```
+
+α 和融合阈值只在分数融合时生效。这里列出全部四项，便于完整回退。

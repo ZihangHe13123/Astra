@@ -1,8 +1,4 @@
-"""Astra-native reciprocal-rank fusion and maximal-marginal-relevance selection.
-
-RRF fuses channel ranks, never BM25 and cosine values. MMR penalizes redundant
-evidence. These are local algorithms, with no external memory framework.
-"""
+"""Astra-native score fusion, reciprocal-rank fallback, and MMR selection."""
 
 from __future__ import annotations
 
@@ -20,7 +16,7 @@ _POOL_LIMIT = 40
 
 
 def score_fusion_enabled() -> bool:
-    return os.getenv("ASTRA_CONTEXT_INDEX_FUSION") == "score"
+    return os.getenv("ASTRA_CONTEXT_INDEX_FUSION", "score") == "score"
 
 
 def _number(option: str, default: float) -> float:
@@ -29,6 +25,11 @@ def _number(option: str, default: float) -> float:
     except ValueError:
         return default
     return value if isfinite(value) else default
+
+
+def fusion_settings() -> tuple[bool, float, float]:
+    """Return score-fusion enablement, alpha, and threshold for the current call."""
+    return score_fusion_enabled(), _number("FUSION_ALPHA", 0.8), _number("FUSION_THRESHOLD", 0.55)
 
 
 def _key(candidate: RecommendationCandidate) -> tuple[str, str, int]:
@@ -150,9 +151,8 @@ def select_rows(
                 if (weighted := lexicals[item.source]) is not None else 0.0
                 for item in candidates}
     fused: dict[tuple[str, str, int], float] | None = None
-    if score_fusion_enabled() and any(result is not None and result.vector_scores is not None for result in sources.values()):
-        alpha = _number("FUSION_ALPHA", 0.7)
-        threshold = _number("FUSION_THRESHOLD", 0.0)
+    score_fusion, alpha, threshold = fusion_settings()
+    if score_fusion and any(result is not None and result.vector_scores is not None for result in sources.values()):
         fused = {}
         for item in candidates:
             key = _key(item)

@@ -173,12 +173,12 @@ def test_full_semantic_selection_reuses_immutable_snapshot(archive, monkeypatch,
     original = semantic_reader.vector_search
     seen = []
 
-    def search(query, selected, ids, *, k):
+    def search(query, selected, ids, *, k, include_nonpositive=False):
         seen.append(True)
         assert ids == [row[0] for row in rows]
         assert np.shares_memory(selected, matrix)
         assert not selected.flags.writeable
-        return original(query, selected, ids, k=k)
+        return original(query, selected, ids, k=k, include_nonpositive=include_nonpositive)
 
     monkeypatch.setattr(semantic_reader, "vector_search", search)
     assert [item.private_text for item in recommend(archive, source).relevance] == [TEXT]
@@ -186,7 +186,7 @@ def test_full_semantic_selection_reuses_immutable_snapshot(archive, monkeypatch,
 
 
 @pytest.mark.parametrize("target", [0.749995, 0.750005])
-def test_semantic_threshold_uses_accurate_wide_vector_cosines(archive, monkeypatch, tmp_path, target):
+def test_semantic_threshold_uses_accurate_wide_vector_cosines(archive, monkeypatch, tmp_path, target, context_index_rollback):
     import numpy as np
 
     vector = np.full(4096, .001, dtype=np.float32)
@@ -205,7 +205,6 @@ def test_semantic_threshold_uses_accurate_wide_vector_cosines(archive, monkeypat
     encoder = WideEncoder()
     archive.vectors = tmp_path / "wide-vectors.db"
     monkeypatch.setattr(embedder, "ready_embedder", lambda: encoder)
-    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY", "0.75")
     rebuild_source(archive.session, archive.vectors, "session", backend=encoder)
     result = recommend(archive, "session")
     assert not result.error_category
@@ -240,10 +239,10 @@ def test_partial_semantic_selection_keeps_vector_ids_and_time_scope(archive, mon
     original = semantic_reader.vector_search
     seen = []
 
-    def search(query, matrix, ids, *, k):
+    def search(query, matrix, ids, *, k, include_nonpositive=False):
         seen.append(True)
         assert set(ids) == expected_ids and matrix.shape[0] == len(expected_ids)
-        return original(query, matrix, ids, k=k)
+        return original(query, matrix, ids, k=k, include_nonpositive=include_nonpositive)
 
     monkeypatch.setattr(semantic_reader, "vector_search", search)
     result = recommend(archive, "session", plan=plan)
