@@ -28,7 +28,7 @@ from .models import (
     SourceResult,
 )
 from .ranking import ContextHandleRegistry, INDEX_TOKEN_BUDGET, render_selection, _normalized
-from .selection import fusion_path, select_rows
+from .selection import fusion_path, merge_source_hits, select_rows
 from .query import DEFAULT_MAX_ITEMS, QueryPlan, plan_query
 from .diagnostics import CHANNELS, ERROR_CATEGORIES, format_retrieval_strategy, trace_metadata
 from .retrieval_config import RetrievalConfig, RetrievalStrategy, resolve_retrieval_config
@@ -563,13 +563,7 @@ class ContextIndexBroker:
                     trace.semantic_stages[source] = semantic.stages
                     if semantic.error_category:
                         trace.semantic_errors[source] = _bounded_error(semantic.error_category)
-                    lexical = results[source]
-                    # Preserve lexical ranks before combining incomparable native
-                    # BM25/coverage and cosine scores. Fusion reads channel ranks.
-                    ranked = tuple(replace(item, channel_ranks=item.channel_ranks or ((source + "-lexical", rank),))
-                                   for rank, item in enumerate(lexical.relevance, 1))
-                    results[source] = replace(lexical, relevance=ranked + semantic.relevance,
-                                              vector_scores=semantic.vector_scores)
+                    results[source] = merge_source_hits(source, results[source], semantic)
                 except Exception:
                     trace.semantic_status[source] = "error"
                     trace.semantic_errors[source] = "source_error"

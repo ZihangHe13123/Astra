@@ -54,6 +54,13 @@ def _order(candidate: RecommendationCandidate) -> tuple:
     return (rank if isfinite(rank) else float("inf"), -candidate.timestamp, _key(candidate))
 
 
+def merge_source_hits(source: str, lexical: SourceResult, semantic: SourceResult) -> SourceResult:
+    """Keep each channel's native rank before giving the candidates to fusion."""
+    ranked = tuple(replace(item, channel_ranks=item.channel_ranks or ((source + "-lexical", rank),))
+                   for rank, item in enumerate(lexical.relevance, 1))
+    return replace(lexical, relevance=ranked + semantic.relevance, vector_scores=semantic.vector_scores)
+
+
 def fuse_candidates(candidates: tuple[RecommendationCandidate, ...]) -> tuple[RecommendationCandidate, ...]:
     merged: dict[tuple, RecommendationCandidate] = {}
     for item in candidates:
@@ -86,6 +93,25 @@ def _snapshot_cosine(item: RecommendationCandidate, result: SourceResult) -> flo
     key = str(item.locator.secondary) if item.locator.kind == "session_message" else item.locator.primary
     hit = result.vector_scores.get(key)
     return hit[1] if hit is not None and hit[0] == item.revision else None
+
+
+def score_candidate(
+    item: RecommendationCandidate, result: SourceResult | None, lexical: LexicalQuery | None,
+    config: RetrievalConfig, path: Fusion,
+) -> tuple[float, bool]:
+    """Return relevance and whether the candidate clears the fusion threshold."""
+    coverage = lexical.coverage(item.private_text or item.description) if lexical is not None else 0.0
+    if path == "score":
+        cosine = _snapshot_cosine(item, result) if result is not None else None
+        alpha = config.fusion_alpha
+        score = alpha * cosine + (1 - alpha) * coverage if cosine is not None else coverage
+        passed = score >= config.fusion_threshold
+    else:
+        score = rrf_score(item) * 60 + 0.30 * coverage
+        passed = True
+    tier = max(0, min(2, item.workspace_tier))
+    utility = max(-0.1, min(0.1, item.utility)) if isfinite(item.utility) else 0.0
+    return score + 0.12 * (2 - tier) + utility, passed
 
 
 def select_rows(
@@ -155,31 +181,17 @@ def select_rows(
                 if (text_features(plan.query) & text_features(habit.description)
                         and (lexical is None or lexical.matches_anchors(habit.description))):
                     pool.append(replace(habit, channel_ranks=(("habit", 1),), reason="inferred"))
-    candidates = list(fuse_candidates(tuple(pool)))
-    features = {_key(item): text_features(item.private_text or item.description) for item in candidates}
-    coverage = {_key(item): weighted.coverage(item.private_text or item.description)
-                if (weighted := lexicals[item.source]) is not None else 0.0
-                for item in candidates}
-    fused: dict[tuple[str, str, int], float] | None = None
-    if fusion_path(config, *sources.values()) == "score":
-        alpha = config.fusion_alpha
-        fused = {}
-        for item in candidates:
-            key = _key(item)
-            result = sources.get(item.source)
-            cosine = _snapshot_cosine(item, result) if result is not None else None
-            lex = coverage[key]
-            fused[key] = alpha * cosine + (1 - alpha) * lex if cosine is not None else lex
-        candidates = [item for item in candidates if fused[_key(item)] >= config.fusion_threshold]
-
-    def relevance(item: RecommendationCandidate) -> float:
-        tier = max(0, min(2, item.workspace_tier))
-        utility = max(-0.1, min(0.1, item.utility)) if isfinite(item.utility) else 0.0
-        score = fused[_key(item)] if fused is not None else rrf_score(item) * 60 + 0.30 * coverage[_key(item)]
-        return score + 0.12 * (2 - tier) + utility
-
-    candidates.sort(key=lambda item: (-relevance(item), _key(item)))
+    path = fusion_path(config, *sources.values())
+    relevance: dict[tuple[str, str, int], float] = {}
+    candidates = []
+    for item in fuse_candidates(tuple(pool)):
+        value, passed = score_candidate(item, sources.get(item.source), lexicals[item.source], config, path)
+        if passed:
+            relevance[_key(item)] = value
+            candidates.append(item)
+    candidates.sort(key=lambda item: (-relevance[_key(item)], _key(item)))
     candidates = candidates[:_POOL_LIMIT]
+    features = {_key(item): text_features(item.private_text or item.description) for item in candidates}
     chosen: list[RecommendationCandidate] = []
     seen: set[str] = set()
     limit = min(6, max(0, plan.max_items)) if plan else 4
@@ -191,7 +203,7 @@ def select_rows(
                 (len(words & features[_key(other)]) / max(1, len(words | features[_key(other)])) for other in chosen),
                 default=0.0,
             )
-            return (-(relevance(item) - 0.65 * redundancy), _key(item))
+            return (-(relevance[_key(item)] - 0.65 * redundancy), _key(item))
 
         item = min(candidates, key=score)
         candidates.remove(item)

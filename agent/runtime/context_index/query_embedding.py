@@ -24,6 +24,20 @@ def query_encoding_input(query: str) -> str:
     return query
 
 
+def encode_search_query(backend: embedder.Embedder, query: str, deadline: float) -> Sequence[float] | None:
+    """Wait for a shared slot, releasing it only after the worker's encode returns."""
+    remaining = deadline - time.perf_counter()
+    if remaining <= 0 or not _slots.acquire(timeout=remaining):
+        raise TimeoutError
+    try:
+        if time.perf_counter() >= deadline:
+            raise TimeoutError
+        rows = backend.encode([query_encoding_input(query)])
+        return rows[0] if rows else None
+    finally:
+        _slots.release()
+
+
 class QueryEmbedding:
     def __init__(self, query: str, budget_seconds: float = 0.2) -> None:
         self.query = query

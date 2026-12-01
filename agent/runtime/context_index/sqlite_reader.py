@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from math import ceil
 from pathlib import Path
 from urllib.parse import quote
 
@@ -17,6 +18,13 @@ class ReadDeadlineExceeded(sqlite3.OperationalError):
     """A budget expiration has the same machine-readable category as SQLite's progress interrupt."""
     sqlite_errorcode = sqlite3.SQLITE_INTERRUPT
     sqlite_errorname = "SQLITE_INTERRUPT"
+
+
+def remaining_read_ms(deadline: float) -> int:
+    remaining = deadline - time.perf_counter()
+    if remaining <= 0:
+        raise ReadDeadlineExceeded("Read budget expired")
+    return ceil(remaining * 1000)
 
 
 def database_error_category(exc: BaseException) -> str:

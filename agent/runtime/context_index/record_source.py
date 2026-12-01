@@ -60,6 +60,16 @@ def _eligible_metadata(raw: str, workspace: str | None = None, *, respect_scope:
     )
 
 
+def searchable_record(row: sqlite3.Row, workspace: WorkspaceIdentity, cutoff: float) -> bool:
+    """Check a canonical record's eligibility at the time it is being used."""
+    return (
+        row["status"] == "active"
+        and _eligible_metadata(row["metadata_json"], workspace.root or None, workspace_key=workspace.key)
+        and _epoch(row["valid_from"]) <= cutoff
+        and holds_at(row["valid_until"], cutoff)
+    )
+
+
 class RecordSource:
     """Request-scoped records with canonical version checks for evidence opens."""
 

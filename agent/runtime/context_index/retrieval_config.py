@@ -9,15 +9,9 @@ from .query import QueryPlan
 
 Fusion = Literal["rrf", "score"]
 
-_MINIMUM_SIMILARITY = "ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY"
-_FUSION = "ASTRA_CONTEXT_INDEX_FUSION"
-_FUSION_ALPHA = "ASTRA_CONTEXT_INDEX_FUSION_ALPHA"
-_FUSION_THRESHOLD = "ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD"
-
-
 @dataclass(frozen=True)
 class RetrievalConfig:
-    tier: Literal["default", "time_anchored"]
+    tier: Literal["default", "time_anchored", "memory_search"]
     minimum_similarity: float
     fusion: Fusion
     fusion_alpha: float
@@ -29,10 +23,14 @@ _DEFAULT = RetrievalConfig("default", 0.60, "score", 0.8, 0.55)
 _TIME_ANCHORED = RetrievalConfig("time_anchored", 0.75, "rrf", 0.7, 0.0)
 
 
-def _resolve(defaults: RetrievalConfig, environ: Mapping[str, str]) -> RetrievalConfig:
+def apply_retrieval_overrides(
+    defaults: RetrievalConfig, environ: Mapping[str, str], *,
+    prefix: str = "ASTRA_CONTEXT_INDEX_", minimum_name: str = "MEMORY_MIN_SIMILARITY",
+) -> RetrievalConfig:
     overrides: list[str] = []
 
-    def number(name: str, fallback: float, *, similarity: bool = False) -> float:
+    def number(option: str, fallback: float, *, similarity: bool = False) -> float:
+        name = prefix + option
         raw = environ.get(name)
         if raw is None:
             return fallback
@@ -49,24 +47,26 @@ def _resolve(defaults: RetrievalConfig, environ: Mapping[str, str]) -> Retrieval
         overrides.append(name)
         return value
 
-    minimum = number(_MINIMUM_SIMILARITY, defaults.minimum_similarity, similarity=True)
+    minimum = number(minimum_name, defaults.minimum_similarity, similarity=True)
     fusion = defaults.fusion
-    raw_fusion = environ.get(_FUSION)
+    fusion_name = prefix + "FUSION"
+    raw_fusion = environ.get(fusion_name)
     if raw_fusion in ("rrf", "score"):
         fusion = "score" if raw_fusion == "score" else "rrf"
-        overrides.append(_FUSION)
-    alpha = number(_FUSION_ALPHA, defaults.fusion_alpha)
-    threshold = number(_FUSION_THRESHOLD, defaults.fusion_threshold)
+        overrides.append(fusion_name)
+    alpha = number("FUSION_ALPHA", defaults.fusion_alpha)
+    threshold = number("FUSION_THRESHOLD", defaults.fusion_threshold)
     return RetrievalConfig(defaults.tier, minimum, fusion, alpha, threshold, tuple(overrides))
 
 
 def resolve_retrieval_config(plan: QueryPlan | None, environ: Mapping[str, str]) -> RetrievalConfig:
     """Apply explicit overrides to the tier selected by the request's plan."""
-    return _resolve(_TIME_ANCHORED if plan is not None and plan.include_recent else _DEFAULT, environ)
+    defaults = _TIME_ANCHORED if plan is not None and plan.include_recent else _DEFAULT
+    return apply_retrieval_overrides(defaults, environ)
 
 
 def retrieval_config_metadata(environ: Mapping[str, str]) -> dict[str, dict[str, object]]:
-    return {tier.tier: asdict(_resolve(tier, environ)) for tier in (_DEFAULT, _TIME_ANCHORED)}
+    return {tier.tier: asdict(apply_retrieval_overrides(tier, environ)) for tier in (_DEFAULT, _TIME_ANCHORED)}
 
 
 @dataclass(frozen=True)
