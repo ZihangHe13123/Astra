@@ -37,7 +37,8 @@ class SearchSettings:
 
 
 def search_settings(environ: Mapping[str, str]) -> SearchSettings:
-    mode = "hybrid" if environ.get(PREFIX + "MODE") == "hybrid" else "lexical"
+    embedding_off = environ.get(embedder.ENV_SWITCH, "on").strip().lower() in embedder._FALSY
+    mode = "lexical" if embedding_off or environ.get(PREFIX + "MODE") == "lexical" else "hybrid"
     ranking = apply_retrieval_overrides(_DEFAULT, environ, prefix=PREFIX, minimum_name="MIN_SIMILARITY")
     # R2 is the comparison arm. The normal hybrid recipe uses R1.
     relaxation = "r2" if mode == "hybrid" and environ.get(PREFIX + "RELAXATION") == "r2" else "r1"

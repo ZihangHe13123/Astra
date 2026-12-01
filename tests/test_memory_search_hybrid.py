@@ -67,6 +67,48 @@ async def search(registry, query=QUERY):
     return response, *traces[0]
 
 
+@pytest.mark.parametrize("mode", [None, "hybrid", "", "LEXICAL", " lexical ", "other"])
+def test_default_search_uses_b_for_unset_or_unrecognized_mode(archive, monkeypatch, mode):
+    record = add(archive)
+    assert index(archive) == 1
+    if mode is None:
+        monkeypatch.delenv("ASTRA_MEMORY_SEARCH_MODE")
+    else:
+        monkeypatch.setenv("ASTRA_MEMORY_SEARCH_MODE", mode)
+    response, lookup, _ = asyncio.run(search(archive.registry, "ceramic drinkware"))
+    assert not response["error"] and record.record_id[:8] in response["output"]
+    assert lookup.settings.mode == "hybrid" and lookup.settings.relaxation == "r1"
+    ranking = lookup.settings.ranking
+    assert (ranking.fusion, ranking.minimum_similarity, ranking.fusion_alpha, ranking.fusion_threshold) == (
+        "rrf", 0.75, 0.7, 0.0,
+    )
+    assert lookup.fusion == "rrf" and lookup.vector is not None and lookup.vector.status == "available"
+    assert archive.encoder.calls == ["ceramic drinkware"]
+
+
+@pytest.mark.parametrize("off", ["off", "0", "false", "no", "", " OFF "])
+def test_disabled_embeddings_have_the_same_output_as_explicit_lexical(archive, monkeypatch, off):
+    record = add(archive)
+    assert index(archive) == 1
+    monkeypatch.setenv("ASTRA_MEMORY_SEARCH_MODE", "lexical")
+    expected = {}
+    for query in (QUERY, "amber lantern"):
+        response, lookup, _ = asyncio.run(search(archive.registry, query))
+        assert not response["error"] and lookup.settings.mode == "lexical" and lookup.vector is None
+        expected[query] = response["output"]
+    assert record.record_id[:8] in expected[QUERY]
+    assert expected["amber lantern"] == (
+        "No saved memory mentions 'amber lantern'. Try other words, or session_search for earlier conversations."
+    )
+    monkeypatch.setenv("ASTRA_MEMORY_SEARCH_MODE", "hybrid")
+    monkeypatch.setenv(embedder.ENV_SWITCH, off)
+    for query, text in expected.items():
+        response, lookup, _ = asyncio.run(search(archive.registry, query))
+        assert not response["error"] and response["output"] == text
+        assert lookup.settings.mode == "lexical" and lookup.vector is None
+    assert archive.encoder.calls == []
+
+
 def add(archive, text=CONTENT, **kwargs):
     return archive.store.add_record(kind="observation", content=text, **kwargs)
 

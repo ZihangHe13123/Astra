@@ -16,7 +16,7 @@ from .models import EvidenceResult, RecommendationCandidate, SourceLocator, Sour
 from .lexical import LexicalQuery, idf_enabled, time_only_recent
 from .query import QueryPlan
 from .session_source import content_fingerprint
-from .sqlite_reader import open_readonly
+from .sqlite_reader import database_error_category, open_readonly
 from .workspace import WorkspaceIdentity
 
 
@@ -164,9 +164,7 @@ class RecordSource:
         except FileNotFoundError:
             return SourceResult("absent")
         except sqlite3.DatabaseError as exc:
-            # The read deadline aborts the statement through the progress handler.
-            timed_out = isinstance(exc, sqlite3.OperationalError) and "interrupted" in str(exc).lower()
-            return SourceResult("error", error_category="timeout" if timed_out else "database_error")
+            return SourceResult("error", error_category=database_error_category(exc))
 
     def open(self, locator: SourceLocator, window: int, plan: QueryPlan | None = None) -> EvidenceResult:
         empty = EvidenceResult("memory", "historical_context", "Astra memory unavailable", ())
