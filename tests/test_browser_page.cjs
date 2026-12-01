@@ -848,3 +848,29 @@ test('pointer hit uses the target shadow root and follows hosts for inside hits'
   f.doc.elementFromPoint=()=>button;
   assert.equal((await f.click('#host')).pointer.hit,'inside');
 });
+
+for(const kind of Object.keys(editorDOM)) {
+  test(kind+' rejects writes through refs whose rendered text changed',async t=>{
+    const f=codeFixture(t,kind);
+    for(const monacoAdapter of [false,true]) {
+      const ref=await f.ref();
+      f.state.doc+=' changed';f.render();
+      const r=await f.call('fill',{ref,text:'replacement',monacoAdapter});
+      assert.equal(r.status,'stale_snapshot');
+      assert.equal(r.message,'Editor content or view changed since it was observed; observe again');
+      assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
+      assert.deepEqual([f.state.pastes,f.state.keys.length],[0,0]);
+    }
+  });
+}
+test('after refs remember the full rendered text beyond the returned value limit',async t=>{
+  const f=codeFixture(t);
+  const result=await f.call('fill',{ref:await f.ref(),text:'first'});
+  const ref=result.after.elements.find(e=>e.editor).ref;
+  f.state.doc='x'.repeat(12000)+'A';f.render();
+  assert.equal((await f.call('type',{ref,text:'second'})).status,'stale_snapshot');
+  const longRef=await f.ref();
+  f.state.doc='x'.repeat(12000)+'B';f.render();
+  assert.equal((await f.call('fill',{ref:longRef,text:'third'})).status,'stale_snapshot');
+  assert.equal(f.state.pastes,1);
+});

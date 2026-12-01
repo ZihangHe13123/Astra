@@ -317,6 +317,7 @@
       }
       if(target.editor) {
         const {text,coverage}=renderedEditor(target.editor);
+        target.observedRendered=text;
         info.editor={kind:target.editor.kind,coverage};
         info.value=text.slice(0,12000);info.valueTruncated=coverage!=='complete' || text.length>12000;
       } else if(editable(target.el) || target.el.tagName==='SELECT') {const text=value(target.el);info.value=text.slice(0,12000);info.valueTruncated=text.length>12000;}
@@ -567,6 +568,8 @@
       }
       const before=signature(), identity=targetInfo(described);
       const beforeValue=filling ? (editor?renderedEditor(editor).text:value(el)) : '';
+      if(filling && editor && target.observedRendered!==undefined && target.observedRendered!==beforeValue)
+        throw failure('stale_snapshot','Editor content or view changed since it was observed; observe again');
       const expected=filling?args.text.replace(/\r\n?/g,'\n'):'';
       if(filling && editor) {
         editor.proxy.focus({preventScroll:true});
