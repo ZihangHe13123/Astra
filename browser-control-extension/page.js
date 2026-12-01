@@ -412,9 +412,14 @@
     const rect=el.getClientRects()[0] || el.getBoundingClientRect();
     const x=rect.left+rect.width/2, y=rect.top+rect.height/2;
     const inViewport=x>=0 && y>=0 && x<view.innerWidth && y<view.innerHeight;
-    const hit=inViewport && doc.elementFromPoint?.(x,y);
-    return {x,y,inViewport,hit:!hit?'none':hit===el?'target':el.contains(hit)?'inside':'other',
-      pointerEvents:typeof view.PointerEvent==='function'};
+    const root=el.getRootNode();
+    const hitRoot=root instanceof view.ShadowRoot?root:doc;
+    const node=inViewport && hitRoot.elementFromPoint?.(x,y);
+    let hit=node?'other':'none';
+    for(let ancestor=node;ancestor;ancestor=parent(ancestor)) {
+      if(ancestor===el) {hit=node===el?'target':'inside';break;}
+    }
+    return {x,y,inViewport,hit,pointerEvents:typeof view.PointerEvent==='function'};
   }
   function dispatchClick(target,point) {
     const {el}=target, doc=el.ownerDocument, boundGeneration=generation;

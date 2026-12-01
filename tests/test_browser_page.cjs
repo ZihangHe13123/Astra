@@ -836,3 +836,15 @@ test('snapshot advertises code editor and pointer click support on page version 
   const {capabilities}=await w.__astraBrowserPage('snapshot');
   assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick,capabilities.pageVersion],[true,true,12]);
 });
+
+test('pointer hit uses the target shadow root and follows hosts for inside hits',async t=>{
+  const f=pointerFixture(t,'<div id="host"></div>');
+  const host=f.doc.querySelector('#host'), shadow=host.attachShadow({mode:'open'});
+  shadow.innerHTML='<button id="deep">Go</button>';
+  const button=shadow.querySelector('button');
+  shadow.elementFromPoint=()=>button;
+  f.doc.elementFromPoint=()=>host;
+  assert.equal((await f.click('#deep')).pointer.hit,'target');
+  f.doc.elementFromPoint=()=>button;
+  assert.equal((await f.click('#host')).pointer.hit,'inside');
+});
