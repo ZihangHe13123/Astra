@@ -459,7 +459,16 @@ def register_browser_tools(
                     + ("Only whitespace differs; inspect whether that difference matters for this field. " if comparison.get("whitespace_equivalent") else "Inspect the actual value for missing or changed content. ")
                     + "Do not repeat the fill automatically; application saving is a separate check."
                 )
-            if payload.get("status") == "unsupported_operation":
+            editor = payload.get("editor")
+            if (expected_text is not None and isinstance(editor, dict) and isinstance(editor.get("verification"), str)
+                    and payload.get("verified") is not True and payload.get("status") != "verification_failed"):
+                payload["continuation"] = {"next_step": "read_editor", "repeat_input": False,
+                    "instruction": (
+                        "The editor received the text as one paste, but its full content could not be checked "
+                        f"({editor['verification']}). Do not paste again or rewrite it through another channel. "
+                        "Read this editor ref with browser_read once the tab is visible or the editor is scrolled; report any difference."
+                    )}
+            elif payload.get("status") == "unsupported_operation":
                 payload["continuation"] = {"next_step": "use_available_channel", "repeat_input": False,
                     "instruction": payload.get("recovery_hint", "This operation is unavailable; do not change CSS/ref syntax or retry it.")}
             elif payload.get("status") == "stale_snapshot":
@@ -1238,6 +1247,7 @@ def register_browser_tools(
     register(ToolDef(
         name="browser_fill",
         description=("替换指定输入框/同源 iframe 富文本框的全部文本，并读回该目标验证。"
+            "代码编辑器（Monaco/CodeMirror/Ace）以一次粘贴整体替换；只有全部行都显示在编辑器里时才 verified。"
             "先用 scope=editable 快照，根据题目/框架上下文选择最新 ref:<id>；同名框不能用模糊选择器。"
             "后台执行，不激活浏览器或使用系统剪贴板。verified 仅证明字段内容，页面保存状态须另查。"
             "失败或 unknown_outcome 时先读取，禁止盲目重试或系统粘贴。"),

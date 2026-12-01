@@ -1284,3 +1284,47 @@ def test_fill_reports_whitespace_comparison_without_upgrading_failed_verificatio
     assert '"whitespace_equivalent": ' + json.dumps(equivalent) in result['error']
     if not truncated:
         assert 'do not claim all fields matched' in result['recovery_hint']
+
+
+@pytest.mark.parametrize("reason", ["partial", "unavailable", "tabs", "deferred"])
+def test_editor_fill_continues_with_a_read_after_an_unverified_paste(checked_registry, reason):
+    reg, backend, _manager, tab_id = checked_registry
+
+    async def fill(selector, **kwargs):
+        backend.calls.append(selector)
+        return json.dumps({
+            "status": "observed", "verified": False, "value": "rendered",
+            "valueTruncated": reason in ("partial", "unavailable"),
+            "editor": {"kind": "monaco", "verification": reason},
+            "after": {"url": "https://example.test/form", "elements": []},
+        })
+
+    backend.interactive_fill = fill
+    result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "full text"}))
+    assert not result.get("error"), result
+    payload = json.loads(result["output"].split("): ", 1)[1])
+    assert backend.calls == ["ref:a"]
+    assert payload["continuation"] == {
+        "next_step": "read_editor", "repeat_input": False,
+        "instruction": (
+            "The editor received the text as one paste, but its full content could not be checked "
+            f"({reason}). Do not paste again or rewrite it through another channel. "
+            "Read this editor ref with browser_read once the tab is visible or the editor is scrolled; report any difference."
+        ),
+    }
+
+
+def test_partial_editor_render_has_no_exact_value_comparison(checked_registry):
+    reg, backend, _manager, tab_id = checked_registry
+
+    async def fill(selector, **kwargs):
+        return json.dumps({
+            "status": "observed", "verified": False, "value": "same text", "valueTruncated": True,
+            "editor": {"kind": "cm6", "coverage": "partial", "verification": "partial"},
+            "after": {"url": "https://example.test/form", "elements": []},
+        })
+
+    backend.interactive_fill = fill
+    result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "same text"}))
+    payload = json.loads(result["output"].split("): ", 1)[1])
+    assert payload["value_comparison"]["exact_match"] is None

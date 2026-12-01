@@ -461,3 +461,202 @@ test('option lists are bounded in reads and failures',async t=>{
     assert.ok(r.options.every(o=>o.label.length<=120));
   }
 });
+
+const editorDOM = {
+  monaco: ['monaco-editor', '<textarea class="inputarea"></textarea>', 'view-lines', 'div', 'view-line', 'margin-view-overlays', 'line-numbers', 'monaco-scrollable-element editor-scrollable'],
+  cm5: ['CodeMirror', '<textarea></textarea>', 'CodeMirror-code', 'pre', 'CodeMirror-line', 'CodeMirror-code', 'CodeMirror-linenumber', 'CodeMirror-scroll'],
+  cm6: ['cm-editor', '<div class="cm-content" contenteditable="true"></div>', 'cm-content', 'div', 'cm-line', 'cm-lineNumbers', 'cm-gutterElement', 'cm-scroller'],
+  ace: ['ace_editor', '<textarea class="ace_text-input" style="opacity:0"></textarea>', 'ace_text-layer', 'div', 'ace_line', 'gutter', 'ace_gutter-cell', 'ace_scroller'],
+};
+
+function codeFixture(t, kind='monaco', options={}) {
+  const [rootClass, proxyHTML, linesClass, lineTag, lineClass, gutterClass, numberClass, viewportClass] = editorDOM[kind];
+  const w=fixture('<div id="editor" aria-label="Code" class="'+rootClass+'"'+(kind==='monaco'?' role="code"':'')+'></div>');
+  t.after(()=>w.close());
+  const doc=w.document, root=doc.querySelector('#editor');
+  function child(parent, tag, cls) {
+    const el=doc.createElement(tag);el.className=cls;parent.append(el);return el;
+  }
+  const viewport=child(root,'div',viewportClass);
+  viewport.innerHTML=proxyHTML;
+  const proxy=viewport.firstElementChild;
+  proxy.id='proxy';
+  proxy.setAttribute('aria-label',kind==='ace'?'Cursor at row 1':'Source');
+  const lines=kind==='cm6'?proxy:child(viewport,'div',linesClass);
+  const gutter=child(viewport,'div',gutterClass);
+  const button=child(root,'button','find');
+  button.textContent='Find';
+  const state={doc:'old code',keys:[],pastes:0,setters:0,commands:0};
+  const rect=(top,height)=>({top,bottom:top+height,height,width:200,left:0,right:200});
+  viewport.getBoundingClientRect=()=>rect(options.viewportTop??0,options.height??120);
+  function render() {
+    lines.replaceChildren();gutter.replaceChildren();
+    const values=state.doc.replace(/\t/g,'    ').split('\n');
+    values.forEach((line,i)=>{
+      const el=child(lines,lineTag,lineClass);el.textContent=line;
+      el.getBoundingClientRect=()=>rect(i*20,20);
+      if (options.missingNumber && i===values.length-1 || options.noNumbers) return;
+      const number=child(gutter,'div',numberClass);
+      number.textContent=String(i+(options.first??1));
+      number.getBoundingClientRect=()=>rect(i*20+(options.gutterOffset??0),20);
+    });
+  }
+  render();
+  const descriptor=Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype,'value');
+  Object.defineProperty(w.HTMLTextAreaElement.prototype,'value',{...descriptor,set(text){state.setters++;descriptor.set.call(this,text);}});
+  doc.execCommand=()=>{state.commands++;return true;};
+  w.DataTransfer??=class {
+    constructor(){this.data=new Map();}
+    setData(mime,data){this.data.set(mime,data);}
+    getData(mime){return this.data.get(mime)||'';}
+  };
+  w.ClipboardEvent??=class extends w.Event {
+    constructor(type,init){super(type,init);this.clipboardData=init.clipboardData;}
+  };
+  Object.defineProperty(w.navigator,'platform',{value:options.platform??'MacIntel',configurable:true});
+  if(options.hidden) Object.defineProperty(doc,'visibilityState',{value:'hidden'});
+  let selected=false;
+  for(const type of ['keydown','keyup']) proxy.addEventListener(type,event=>{
+    state.keys.push([type,event.key,event.code,event.keyCode,event.which,event.metaKey,event.ctrlKey,
+      event.bubbles,event.cancelable,event.composed]);
+    if(type==='keydown') {
+      const mac=(options.expectedKey??'meta')==='meta';
+      selected=proxy.getRootNode().activeElement===proxy && event.key==='a' && event.metaKey===mac && event.ctrlKey!==mac;
+      event.preventDefault();
+    }
+  });
+  proxy.addEventListener('paste',event=>{
+    state.pastes++;event.preventDefault();
+    if(proxy.getRootNode().activeElement!==proxy) return;
+    const pasted=event.clipboardData.getData('text/plain');
+    state.doc=selected?pasted:state.doc+pasted;
+    if(!options.hidden) render();
+  });
+  async function ref() {
+    const snap=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+    return snap.elements.find(e=>e.id==='editor'||e.id==='proxy')?.ref;
+  }
+  return {w,root,proxy,state,render,ref,call:w.__astraBrowserPage};
+}
+
+test('Monaco fill verifies the document behind the input proxy',async t=>{
+  const f=codeFixture(t);
+  const r=await f.call('fill',{ref:await f.ref(),text:'new code'});
+  assert.deepEqual({verified:r.verified,readback:r.value,document:f.state.doc},
+    {verified:true,readback:'new code',document:'new code'});
+});
+
+for(const kind of Object.keys(editorDOM)) {
+  test(kind+' snapshot binds the root once and read returns rendered lines',async t=>{
+    const f=codeFixture(t,kind);
+    f.state.doc='one\u00a0two\n\u200bthree';f.render();
+    for(const scope of ['all','form','editable']) {
+      const snap=await f.call('snapshot',{scope});
+      const editors=snap.elements.filter(e=>e.editor);
+      assert.equal(editors.length,1);
+      const [entry]=editors;
+      assert.equal(entry.editor.kind,kind);assert.equal(entry.editor.coverage,'complete');
+      assert.equal(entry.id,'editor');assert.equal(entry.tag,'div');assert.equal(entry.role,'textbox');
+      assert.equal(entry.editable,true);assert.equal(entry.name,kind==='ace'?'Code':'Source');
+      assert.equal(entry.value,'one two\nthree');assert.equal(entry.valueTruncated,false);
+      assert.equal(snap.elements.some(e=>e.id==='proxy'),false);
+      assert.equal(snap.elements.some(e=>e.name==='Find'),scope!=='editable');
+      const read=await f.call('read',{ref:entry.ref,offset:4});
+      assert.equal(read.target.editor.kind,kind);assert.equal(read.editor.coverage,'complete');
+      assert.equal(read.value,'two\nthree');assert.equal(read.valueOffset,4);assert.equal(read.valueTruncated,false);
+    }
+  });
+  test(kind+' replaces once per fill or type with the platform keys and one paste',async t=>{
+    const f=codeFixture(t,kind,{platform:'Win32',expectedKey:'ctrl'});
+    for(const op of ['fill','type']) {
+      const before=f.state.doc, result=await f.call(op,{ref:await f.ref(),text:op+'\r\none\rtwo'});
+      assert.equal(result.status,op==='fill'?'verified':'observed');assert.equal(result.verified,true);
+      assert.equal(result.beforeValue,before);assert.equal(result.value,op+'\none\ntwo');
+      assert.equal(result.editor.coverage,'complete');assert.equal(f.state.doc,result.value);
+      assert.equal(f.w.document.activeElement,f.proxy);
+    }
+    const keys=['a','KeyA',65,65,false,true,true,true,true];
+    assert.deepEqual(f.state.keys,[['keydown',...keys],['keyup',...keys],['keydown',...keys],['keyup',...keys]]);
+    assert.deepEqual([f.state.setters,f.state.commands,f.state.pastes],[0,0,2]);
+  });
+}
+
+test('editor select-all mismatch reports verification_failed even when paste was cancelled',async t=>{
+  const f=codeFixture(t,'monaco',{platform:'MacIntel',expectedKey:'ctrl'});
+  const r=await f.call('fill',{ref:await f.ref(),text:'suffix'});
+  assert.equal(r.status,'verification_failed');assert.equal(r.verified,false);
+  assert.equal(r.editor.coverage,'complete');assert.equal(r.value,'old codesuffix');
+  assert.equal(f.state.pastes,1);
+});
+
+for(const [reason,options] of Object.entries({
+  'no spare row':{height:40},'first number is 2':{first:2},'line count differs':{missingNumber:true},
+  'misaligned gutter':{gutterOffset:3},'first row clipped':{viewportTop:1},'no line numbers':{noNumbers:true},
+})) {
+  test('editor coverage with '+reason,async t=>{
+    const f=codeFixture(t,'cm5',options);
+    const r=await f.call('fill',{ref:await f.ref(),text:'one\ntwo'});
+    const coverage=options.noNumbers?'unavailable':'partial';
+    assert.equal(r.status,'observed');assert.equal(r.verified,false);
+    assert.equal(r.valueTruncated,true);assert.equal(r.editor.coverage,coverage);
+    assert.equal(r.editor.verification,coverage);assert.equal(r.value,f.state.doc);
+    const read=await f.call('read',{ref:r.after.elements[0].ref,offset:4});
+    assert.equal(read.editor.coverage,coverage);assert.equal(read.value,'two');assert.equal(read.valueTruncated,true);
+  });
+}
+test('hidden editor defers verification of a stale complete render',async t=>{
+  const f=codeFixture(t,'monaco',{hidden:true});
+  const r=await f.call('fill',{ref:await f.ref(),text:'updated'});
+  assert.equal(r.status,'observed');assert.equal(r.verified,false);assert.equal(r.editor.verification,'deferred');
+  assert.equal(r.editor.coverage,'complete');assert.equal(r.value,'old code');assert.equal(f.state.doc,'updated');
+});
+test('editor tabs take precedence over a complete render',async t=>{
+  const f=codeFixture(t);
+  const r=await f.call('fill',{ref:await f.ref(),text:'\tindent'});
+  assert.equal(r.status,'observed');assert.equal(r.verified,false);assert.equal(r.editor.verification,'tabs');
+  assert.equal(r.value,'    indent');assert.equal(f.state.doc,'\tindent');
+});
+for(const condition of ['focus refused','readonly','aria-readonly','contenteditable=false','ClipboardEvent','DataTransfer']) {
+  test('editor preflight does not dispatch with '+condition,async t=>{
+    const f=codeFixture(t,condition==='contenteditable=false'?'cm6':'monaco');
+    const ref=await f.ref();
+    if(condition==='focus refused') f.proxy.focus=()=>{};
+    else if(condition==='readonly') f.proxy.setAttribute('readonly','');
+    else if(condition==='aria-readonly') f.proxy.setAttribute('aria-readonly','true');
+    else if(condition==='contenteditable=false') f.proxy.setAttribute('contenteditable','false');
+    else f.w[condition]=undefined;
+    const r=await f.call('fill',{ref,text:'untouched'});
+    assert.equal(r.status,'error');
+    assert.match(r.message,condition==='focus refused'?/Editor refused internal focus/:
+      condition==='DataTransfer'||condition==='ClipboardEvent'?/clipboard|paste|DataTransfer/i:/readonly/i);
+    assert.deepEqual([f.state.doc,f.state.keys.length,f.state.pastes,f.state.setters,f.state.commands],
+      ['old code',0,0,0,0]);
+    // Readonly checks also belong to the editor root when addressed by unique CSS.
+    const byRoot=await f.call('fill',{selector:'#editor',text:'untouched'});
+    assert.equal(byRoot.message,r.message);
+  });
+}
+test('editor rejects invisible or disabled roots and over-limit text before input',async t=>{
+  const f=codeFixture(t);
+  const ref=await f.ref();
+  for(const attr of ['hidden','inert']) {
+    f.root.setAttribute(attr,'');
+    assert.equal((await f.call('fill',{ref,text:'bad'})).status,'error');
+    f.root.removeAttribute(attr);
+  }
+  assert.equal((await f.call('fill',{ref,text:'x'.repeat(12001)})).status,'error');
+  assert.deepEqual([f.state.keys.length,f.state.pastes,f.state.setters],[0,0,0]);
+});
+
+test('nested editor roots own their proxies and lines, and other textareas still work',async t=>{
+  const f=codeFixture(t,'cm5');
+  f.root.insertAdjacentHTML('afterbegin','<div class="CodeMirror" id="inner"><textarea aria-label="Inner"></textarea></div>');
+  const search=f.w.document.createElement('textarea');search.id='search';f.root.append(search);
+  const s=await f.call('snapshot',{scope:'editable',role_filter:'textbox'});
+  assert.deepEqual(Array.from(s.elements,e=>e.id),['editor','inner','search']);
+  assert.equal(s.elements[0].value,'old code');assert.equal(s.elements[1].name,'Inner');
+  const r=await f.call('fill',{selector:'#proxy',text:'outer'});
+  assert.equal(r.verified,true);assert.equal(f.state.doc,'outer');
+  assert.equal((await f.call('fill',{selector:'#search',text:'query'})).value,'query');
+  assert.equal(search.value,'query');
+});

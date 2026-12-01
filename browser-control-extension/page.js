@@ -18,6 +18,53 @@
   const contentEditable = el => el.isContentEditable || ['','true','plaintext-only'].includes(el.getAttribute('contenteditable'));
   const editable = el => contentEditable(el) || el.tagName === 'TEXTAREA' ||
     (el.tagName === 'INPUT' && ['text','search','email','url','tel','number'].includes(el.type));
+  const editors = {
+    monaco: {root:'.monaco-editor',proxy:'textarea.inputarea',lines:'.view-lines .view-line',
+      numbers:'.margin-view-overlays .line-numbers',viewport:'.monaco-scrollable-element.editor-scrollable'},
+    cm5: {root:'.CodeMirror',proxy:'textarea',lines:'.CodeMirror-code pre.CodeMirror-line',
+      numbers:'.CodeMirror-code .CodeMirror-linenumber',viewport:'.CodeMirror-scroll'},
+    cm6: {root:'.cm-editor',proxy:'.cm-content',lines:'.cm-content .cm-line',
+      numbers:'.cm-lineNumbers .cm-gutterElement',viewport:'.cm-scroller'},
+    ace: {root:'.ace_editor',proxy:'textarea.ace_text-input',lines:'.ace_text-layer .ace_line',
+      numbers:'.ace_gutter-cell',viewport:'.ace_scroller'},
+  };
+  const editorRoots=Object.values(editors).map(spec=>spec.root).join(',');
+  function codeEditor(el) {
+    if(!el.matches(editorRoots+',textarea,.cm-content')) return null;
+    const root=el.closest(editorRoots);
+    if(!root) return null;
+    const [kind,spec]=Object.entries(editors).find(([,spec])=>root.matches(spec.root));
+    if(el!==root && !el.matches(spec.proxy)) return null;
+    const proxy=[...root.querySelectorAll(spec.proxy)].find(node=>node.closest(editorRoots)===root);
+    return proxy && (el===root || el===proxy) ? {kind,root,proxy} : null;
+  }
+  function editorReadonly({kind,proxy}) {
+    return proxy.hasAttribute('readonly') || proxy.getAttribute('aria-readonly')==='true' ||
+      (kind==='cm6' && proxy.getAttribute('contenteditable')==='false');
+  }
+  function editorName({kind,root,proxy},limit) {
+    return (kind!=='ace' && name(proxy,limit)) || name(root,limit);
+  }
+  function renderedEditor({kind,root}) {
+    const spec=editors[kind], view=root.ownerDocument.defaultView;
+    const hasLayout=node=>node.closest(editorRoots)===root && node.getClientRects().length &&
+      view.getComputedStyle(node).visibility!=='hidden';
+    const rows=selector=>[...root.querySelectorAll(selector)].filter(hasLayout)
+      .map(node=>({rect:node.getBoundingClientRect(),text:node.textContent}))
+      .sort((a,b)=>a.rect.top-b.rect.top);
+    const lines=rows(spec.lines), numbers=rows(spec.numbers).filter(row=>/^[+-]?\d+$/.test(row.text.trim()));
+    const viewport=[...root.querySelectorAll(spec.viewport)].find(hasLayout)?.getBoundingClientRect();
+    let coverage='unavailable';
+    if(numbers.length && viewport) {
+      const last=lines.at(-1)?.rect;
+      const complete=lines.length===numbers.length && numbers.every((row,i)=>
+        Number(row.text)===i+1 && Math.abs(lines[i].rect.top-row.rect.top)<=2) &&
+        lines[0].rect.top>=viewport.top && last.bottom+last.height<=viewport.bottom;
+      coverage=complete?'complete':'partial';
+    }
+    const text=lines.map(row=>row.text.replace(/\u00a0/g,' ').replace(/\u200b/g,'')).join('\n');
+    return {text,coverage};
+  }
   function value(el) {
     if(contentEditable(el)) {
       // TinyMCE represents an empty editor with a single bogus BR in a block.
@@ -148,7 +195,12 @@
       }
       if (node.nodeType!==1 || ['SCRIPT','STYLE','NOSCRIPT','TEMPLATE'].includes(node.tagName) || (secret(node) && !fileInput(node))) return;
       if (fileInput(node)) elements.push({el:node,frame});
-      else if (visible(node) && node.matches(interactive) && !['presentation','none'].includes(role(node))) elements.push({el:node,frame});
+      else if (node.matches(interactive+','+editorRoots) && visible(node)) {
+        const editor=codeEditor(node);
+        if(editor) {
+          if(node===editor.root) elements.push({el:node,frame,editor});
+        } else if(node.matches(interactive) && !['presentation','none'].includes(role(node))) elements.push({el:node,frame});
+      }
       if (visible(node) && node.matches('iframe,frame')) {
         try {
           if(opaqueSandbox(node)) throw new Error('opaque sandbox');
@@ -173,8 +225,11 @@
       id:frame.owner?.id.slice(0,200) || '',name:frame.owner?.name?.slice(0,200) || '',title:frame.owner?.title.slice(0,200) || '',context:frame.owner ? context(frame.owner) : ''};
   }
   function targetInfo(target) {
-    const {el,frame}=target;
-    return {frameRef:frame.frameRef,role:role(el),name:name(el),tag:el.tagName.toLowerCase(),id:el.id.slice(0,200),context:context(el),disabled:disabled(el),editable:editable(el),readonly:Boolean(el.readOnly || el.getAttribute('aria-readonly')==='true'),...choiceState(el),...fileInfo(el)};
+    const {el,frame,editor}=target;
+    return {frameRef:frame.frameRef,role:editor?'textbox':role(el),name:editor?editorName(editor):name(el),
+      tag:el.tagName.toLowerCase(),id:el.id.slice(0,200),context:context(el),disabled:disabled(el),
+      editable:!!editor || editable(el),readonly:editor?editorReadonly(editor):Boolean(el.readOnly || el.getAttribute('aria-readonly')==='true'),
+      ...(editor?{editor:{kind:editor.kind}}:{}),...choiceState(el),...fileInfo(el)};
   }
   function choiceState(el) {
     if(el.tagName==='INPUT' && ['checkbox','radio'].includes(el.type))
@@ -218,13 +273,15 @@
     const data=scan();
     if(frame_ref && !data.frames.some(f=>f.frameRef===frame_ref)) throw failure('stale_snapshot','Frame reference expired; request a fresh unscoped snapshot');
     const fields=new Set(['textbox','checkbox','radio','combobox','file']);
-    const formFrames=new Set(data.elements.filter(t=>fields.has(role(t.el))).map(t=>t.frame));
-    const selected=data.elements.filter(t=>(scope!=='editable' || editable(t.el)) &&
-      (scope!=='form' || fields.has(role(t.el)) || (role(t.el)==='button' &&
+    const fieldRole=t=>t.editor?'textbox':role(t.el);
+    const fieldEditable=t=>!!t.editor || editable(t.el);
+    const formFrames=new Set(data.elements.filter(t=>fields.has(fieldRole(t))).map(t=>t.frame));
+    const selected=data.elements.filter(t=>(scope!=='editable' || fieldEditable(t)) &&
+      (scope!=='form' || fields.has(fieldRole(t)) || (role(t.el)==='button' &&
         (formFrames.has(t.frame) || t.el.closest('[role="dialog"],dialog')) && !t.el.closest('nav,[role="navigation"],aside'))) &&
-      (!role_filter || role(t.el)===role_filter) && (!frame_ref || t.frame.frameRef===frame_ref));
+      (!role_filter || fieldRole(t)===role_filter) && (!frame_ref || t.frame.frameRef===frame_ref));
     // Editable targets remain discoverable even when editor toolbars fill the page.
-    if(scope==='all') selected.sort((a,b)=>Number(editable(b.el))-Number(editable(a.el)));
+    if(scope==='all') selected.sort((a,b)=>Number(fieldEditable(b))-Number(fieldEditable(a)));
     const snapshotId=session+':'+(++sequence);
     observer.disconnect();refs=new Map();
     for(const root of data.roots) observer.observe(root,{childList:true,subtree:true});
@@ -239,12 +296,13 @@
       if(scope==='form') {
         // Keep actionable identity/state, without repeating default flags and
         // group prompts on every option. Group refs are readable like any ref.
-        const fullName=name(target.el,1001);
-        info={ref,frameRef:target.frame.frameRef,role:role(target.el),name:fullName.slice(0,1000),
+        const fullName=target.editor?editorName(target.editor,1001):name(target.el,1001);
+        info={ref,frameRef:target.frame.frameRef,role:info.role,name:fullName.slice(0,1000),
+          ...(target.editor?{editable:true,tag:info.tag}:{}),
           ...(fullName.length>1000 ? {nameTruncated:true} : {}),
           ...(target.el.id ? {id:target.el.id.slice(0,200)} : {}),...choiceState(target.el),...fileInfo(target.el),
           ...(disabled(target.el) ? {disabled:true} : {}),
-          ...(target.el.readOnly || target.el.getAttribute('aria-readonly')==='true' ? {readonly:true} : {})};
+          ...(info.readonly ? {readonly:true} : {})};
         const group=formGroup(target.el);
         if(group) {
           if(!groups.has(group)) {
@@ -255,7 +313,11 @@
           info.group=groups.get(group);
         } else if(context(target.el)) info.context=context(target.el);
       }
-      if(editable(target.el) || target.el.tagName==='SELECT') {const text=value(target.el);info.value=text.slice(0,12000);info.valueTruncated=text.length>12000;}
+      if(target.editor) {
+        const {text,coverage}=renderedEditor(target.editor);
+        info.editor={kind:target.editor.kind,coverage};
+        info.value=text.slice(0,12000);info.valueTruncated=coverage!=='complete' || text.length>12000;
+      } else if(editable(target.el) || target.el.tagName==='SELECT') {const text=value(target.el);info.value=text.slice(0,12000);info.valueTruncated=text.length>12000;}
       result.elements.push(info);
     }
     if(location.href.length>4096) result.limitations.push('URL truncated at 4096 characters.');
@@ -310,6 +372,39 @@
       port2.postMessage(null);
     });
   }
+  function pasteEditor({proxy},text) {
+    const view=proxy.ownerDocument.defaultView;
+    const mac=/Mac|iPhone|iPad|iPod/.test(view.navigator.platform);
+    for(const type of ['keydown','keyup']) proxy.dispatchEvent(new view.KeyboardEvent(type,{
+      key:'a',code:'KeyA',keyCode:65,which:65,metaKey:mac,ctrlKey:!mac,bubbles:true,cancelable:true,composed:true,
+    }));
+    const data=new view.DataTransfer();
+    data.setData('text/plain',text);
+    proxy.dispatchEvent(new view.ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true,composed:true}));
+  }
+  async function readAfterPaste(editor,expected) {
+    const doc=editor.root.ownerDocument, view=doc.defaultView;
+    const deadline=view.performance.now()+1000;
+    let previous;
+    for(;;) {
+      if(doc.visibilityState!=='hidden') {
+        await new Promise(resolve=>{
+          const frame=view.requestAnimationFrame(finish);
+          const timer=view.setTimeout(finish,Math.max(0,deadline-view.performance.now()));
+          doc.addEventListener('visibilitychange',finish);
+          function finish() {
+            view.cancelAnimationFrame(frame);view.clearTimeout(timer);
+            doc.removeEventListener('visibilitychange',finish);resolve();
+          }
+        });
+      }
+      await nextTask();
+      const current=renderedEditor(editor);
+      if(current.text===expected || doc.visibilityState==='hidden' || view.performance.now()>=deadline ||
+         (previous?.text===current.text && previous.coverage===current.coverage)) return current;
+      previous=current;
+    }
+  }
   async function run(operation,args={}) {
     if(operation==='invalidate'){uploadEngine?.abort();generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
     let dispatched=false;
@@ -349,23 +444,31 @@
         if(!ref && !args.selector && !args.text && !args.urlContains) throw new Error('A wait condition is required');
         return {matched:(!target || visible(target.el)) && (!args.text || scan().text.includes(args.text)) && (!args.urlContains || location.href.includes(args.urlContains))};
       }
-      const {el,frame}=target, view=el.ownerDocument.defaultView;
+      const {frame}=target, filling=['type','fill'].includes(operation);
+      const editor=codeEditor(target.el);
+      const el=editor && (filling || operation==='read') ? editor.root : target.el;
+      const described={el,frame,editor:editor?.root===el?editor:null};
+      const view=el.ownerDocument.defaultView;
       if(operation==='read' && fileInput(el)) return {status:'observed',target:targetInfo(target),...fileInfo(el)};
       if(!visible(el)) throw new Error('Target is not visible');
       for(let f=frame; f.owner; f=f.parent) if(!visible(f.owner)) throw new Error('Containing frame is not visible');
       if(secret(el)) throw new Error('Password, file and hidden inputs are not supported');
       if(operation==='read') {
-        const text=value(el), offset=args.offset ?? 0;
+        const rendered=editor?renderedEditor(editor):null;
+        const text=rendered?.text ?? value(el), offset=args.offset ?? 0;
         if(!Number.isInteger(offset) || offset<0) throw new Error('offset must be a non-negative integer');
-        return {status:'observed',target:targetInfo(target),value:text.slice(offset,offset+12000),valueTruncated:text.length>offset+12000,
+        return {status:'observed',target:targetInfo(described),value:text.slice(offset,offset+12000),
+          valueTruncated:text.length>offset+12000 || !!rendered && rendered.coverage!=='complete',
+          ...(rendered?{editor:{kind:editor.kind,coverage:rendered.coverage}}:{}),
           valueOffset:offset,valueLength:text.length,...selectOptions(el,100)};
       }
       if(disabled(el)) throw new Error('Target is disabled');
-      const filling=['type','fill'].includes(operation);
       if(filling) {
         if(typeof args.text!=='string' || args.text.length>12000) throw new Error('Text must be a string of at most 12000 characters');
-        if(el.readOnly || el.getAttribute('aria-readonly')==='true') throw new Error('Target is readonly');
-        if(!editable(el)) throw new Error('Target is not editable');
+        if(editor ? editorReadonly(editor) : el.readOnly || el.getAttribute('aria-readonly')==='true') throw new Error('Target is readonly');
+        if(!editor && !editable(el)) throw new Error('Target is not editable');
+        if(editor && (typeof view.ClipboardEvent!=='function' || typeof view.DataTransfer!=='function'))
+          throw new Error('Editor paste requires ClipboardEvent and DataTransfer');
       }
       let option, matchedBy='value';
       if(operation==='select') {
@@ -383,10 +486,17 @@
           (option ? 'that option is disabled' : labelled>1 ? 'several options share this label; use a value' : 'no option has this value or exact label')+
           '. Choose from options.',...selectOptions(el,100)};
       }
-      const before=signature(), beforeValue=filling ? value(el) : '', identity=targetInfo(target);
+      const before=signature(), identity=targetInfo(described);
+      const beforeValue=filling ? (editor?renderedEditor(editor).text:value(el)) : '';
+      const expected=filling?args.text.replace(/\r\n?/g,'\n'):'';
+      if(filling && editor) {
+        editor.proxy.focus({preventScroll:true});
+        if(editor.proxy.getRootNode().activeElement!==editor.proxy) throw new Error('Editor refused internal focus');
+      }
       // No replay is safe after this boundary, including event-handler exceptions.
       dispatched=true;
       if(operation==='click') el.click();
+      else if(filling && editor) pasteEditor(editor,expected);
       else if(filling && contentEditable(el)) {
         // Selection belongs to this exact Document. This does not activate the tab,
         // browser window or system clipboard, unlike OS keyboard/paste fallbacks.
@@ -410,11 +520,26 @@
         el.dispatchEvent(new view.Event('input',{bubbles:true,composed:true}));
         el.dispatchEvent(new view.Event('change',{bubbles:true,composed:true}));
       }
-      await nextTask();
+      const rendered=filling && editor ? await readAfterPaste(editor,expected) : null;
+      if(!rendered) await nextTask();
       if(filling) {
         forgetRemoved(observer.takeRecords());
         if(!validTarget(target) || (ref && refs.get(ref)!==target)) throw new Error('Target changed during fill');
-        const actual=value(el), verified=actual===args.text.replace(/\r\n?/g,'\n');
+        if(rendered) {
+          const {text,coverage}=rendered;
+          let status='observed', verified=false, reason;
+          if(expected.includes('\t')) reason='tabs';
+          else if(coverage==='complete' && text===expected) {
+            verified=true;
+            if(operation==='fill') status='verified';
+          } else if(el.ownerDocument.visibilityState==='hidden') reason='deferred';
+          else if(coverage==='complete') status='verification_failed';
+          else reason=coverage;
+          return {status,verified,target:identity,editor:{kind:editor.kind,coverage,...(reason?{verification:reason}:{})},
+            beforeValue:beforeValue.slice(0,12000),value:text.slice(0,12000),valueTruncated:coverage!=='complete' || text.length>12000,
+            after:afterSnapshot()};
+        }
+        const actual=value(el), verified=actual===expected;
         return {status:verified?(operation==='type'?'observed':'verified'):'verification_failed',verified,target:identity,
           beforeValue:beforeValue.slice(0,12000),value:actual.slice(0,12000),valueTruncated:actual.length>12000,
           message:verified?'Target value read back and matched; application save must be checked separately':'Target value did not match; inspect before deciding next action',after:afterSnapshot()};
