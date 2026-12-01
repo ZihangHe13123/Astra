@@ -5266,6 +5266,46 @@ def test_refused_replacement_is_selected_and_typed_under_the_same_approval(regis
     assert len(requests) == 1  # one approval, for the batch that runs
 
 
+def test_rewritten_replacement_text_dispatch_uses_helper_index(registry, manager, backend, monkeypatch):
+    from agent.runtime.macos_computer import HelperApplicationError
+
+    field = "snapshot-1:field"
+    backend.snapshot_ax_tree_override = {"role": "AXWindow",
+        "observation_capabilities": ["replace_text_v1", "auto_takeover_v1", "focus_consent_v1"],
+        "children": [{"role": "AXTextField", "element_ref": field, "label": "Address",
+                      "value": "old", "bounds": {"x": 10, "y": 10, "width": 50, "height": 20}}]}
+    original_plan = backend.plan_actions
+
+    async def refuse_replace(target, snapshot_id, actions, interaction_mode):
+        if any(action.replace for action in actions):
+            raise HelperApplicationError(ComputerError(ComputerErrorCode.BACKGROUND_ACTION_UNSUPPORTED, "refused"))
+        return await original_plan(target, snapshot_id, actions, interaction_mode)
+
+    monkeypatch.setattr(backend, "plan_actions", refuse_replace)
+    monkeypatch.setattr("agent.runtime.tools.computer.enabled_pid_actions", lambda *_: frozenset({"press", "text"}))
+    backend.act_result = ComputerActionResult(result={"last_acknowledged_action": 0, "outcomes": [
+        {"index": 0, "ok": True}, {"index": 1, "ok": False, "error_code": "unknown_outcome",
+         "input_diagnostics": {"stage": "key_down", "cause": "helper_failed", "input_may_have_started": True,
+                               "cleanup_failed": False, "dispatched_characters": 3, "uncertain_characters": 1}},
+    ]}, error=ComputerError(ComputerErrorCode.UNKNOWN_OUTCOME, "uncertain"))
+    registry.set_approval_handler(lambda _: asyncio.sleep(0, result="once"))
+    register(registry, manager)
+    focus(registry)
+    snap = json.loads(run(registry.execute("computer_snapshot", {}))["fresh_output"])
+    result = run(registry.execute("computer_act", {"snapshot_id": snap["snapshot_id"], "actions": [
+        {"type": "type", "element_ref": field, "replace": True, "text": "example.com"},
+    ]}))
+    [act] = [value for name, value in backend.calls if name == "act"]
+    assert act[1] == [{"type": "keypress", "key": "a", "modifiers": ["command"], "element_ref": field},
+                      {"type": "type", "element_ref": field, "text": "example.com"}]
+    assert result["code"] == "unknown_outcome"
+    first, second = result["details"]["outcomes"]
+    assert "text_dispatch" not in first
+    assert second["index"] == 1
+    assert second["text_dispatch"] == {"consistent": True, "dispatched_characters": 3, "uncertain_characters": 1,
+                                       "dispatched_tail": "exa", "uncertain_text": "m", "undispatched_head": "ple.com"}
+
+
 def test_keyboard_replacement_across_two_fields_requires_separate_observations(registry, manager, backend, monkeypatch):
     from agent.runtime.macos_computer import HelperApplicationError
 

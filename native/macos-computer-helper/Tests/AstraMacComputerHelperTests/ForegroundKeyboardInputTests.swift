@@ -1313,6 +1313,132 @@ private func encodedKeyTransition(_ outcome: ActionOutcome?) -> JSONValue? {
     return fields["key_transition"]
 }
 
+private let dispatchSample = "🙂👨‍👩‍👧‍👦e\u{301}\r\n\ta" + String(repeating: "\u{301}", count: 25) + "z"
+
+private func executeDispatchTest(_ fixture: KeyboardExecutorFixture, action: NativeAction,
+                                 witness: AXKeyboardRangeWitness? = nil) throws -> PIDTargetedActionResult {
+    let entry = keyboardEntry(action, targetKeyboardFocus: fixture.expectedFocus)
+    let plan = try fixture.executor.preflight(expected: fixture.guardValue, application: fixture.application,
+        marker: fixture.lease.marker, entries: [entry])
+    return fixture.executor.executePrepared(sourceIndex: 0, from: plan, expected: fixture.guardValue,
+        lease: fixture.lease, rangeWitness: witness)
+}
+
+private func checkTextDispatch(_ result: PIDTargetedActionResult, stage: KeyboardFailureStage,
+                               started: Bool, dispatched: Int, uncertain: Int) throws {
+    let diagnostics = try #require(result.outcomes.first?.inputDiagnostics)
+    #expect(diagnostics.stage == stage)
+    #expect(diagnostics.inputMayHaveStarted == started)
+    guard case let .object(fields) = diagnostics.asJSON() else { Issue.record("missing diagnostics"); return }
+    #expect(fields["dispatched_characters"] == .number(Double(dispatched)))
+    #expect(fields["uncertain_characters"] == .number(Double(uncertain)))
+}
+
+@Test func textDispatchCountsAtFirstThirdAndFifthChunk() throws {
+    let first = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    first.validator.failureAt = 2 // Preflight passed, first key down has not run.
+    let type = NativeAction.type(text: dispatchSample)
+    try checkTextDispatch(executeDispatchTest(first, action: type),
+        stage: .beforeKeyDown, started: false, dispatched: 0, uncertain: 0)
+
+    let third = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    third.poster.startedFailingCalls = [4] // The tab key down may have been posted.
+    try checkTextDispatch(executeDispatchTest(third, action: type),
+        stage: .keyDown, started: true, dispatched: 12, uncertain: 1)
+
+    let fifth = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    fifth.poster.afterPost = { if $0 == 9 { fifth.secureInput.enabled = true } }
+    try checkTextDispatch(executeDispatchTest(fifth, action: type),
+        stage: .afterKeyUp, started: true, dispatched: 40, uncertain: 0)
+}
+
+@Test func textDispatchUsesTheFailingChunksOwnInputStartedFlag() throws {
+    let first = KeyboardExecutorFixture()
+    first.poster.failingCalls = [0]
+    try checkTextDispatch(executeDispatchTest(first, action: .type(text: "x")),
+        stage: .keyDown, started: false, dispatched: 0, uncertain: 0)
+
+    let second = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    second.poster.failingCalls = [2]
+    try checkTextDispatch(executeDispatchTest(second, action: .type(text: dispatchSample)),
+        stage: .keyDown, started: true, dispatched: 10, uncertain: 0)
+}
+
+@Test func textDispatchAtUserPauseInSecondChunk() throws {
+    let fixture = KeyboardExecutorFixture(activity: KeyboardActivity(pauseOnEventCall: 3),
+        experimentalUnicodeChunkGraphemes: 8)
+    let result = try executeDispatchTest(fixture, action: .type(text: dispatchSample))
+    #expect(result.cooperativeError == .userActivityPaused)
+    try checkTextDispatch(result, stage: .beforeKeyDown, started: true, dispatched: 10, uncertain: 0)
+}
+
+@Test func textDispatchAtReleaseFailureAndPauseAfterRelease() throws {
+    let release = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    release.poster.failingCalls = [3] // Second chunk's key up.
+    try checkTextDispatch(executeDispatchTest(release, action: .type(text: dispatchSample)),
+        stage: .keyUp, started: true, dispatched: 10, uncertain: 2)
+
+    let pause = KeyboardExecutorFixture(activity: KeyboardActivity(pauseOnEventCall: 4),
+        experimentalUnicodeChunkGraphemes: 8)
+    let result = try executeDispatchTest(pause, action: .type(text: dispatchSample))
+    #expect(result.cooperativeError == .userActivityPaused)
+    try checkTextDispatch(result, stage: .afterKeyUp, started: true, dispatched: 12, uncertain: 0)
+}
+
+@Test func textDispatchAtRangeWitnessHandoff() throws {
+    let fixture = KeyboardExecutorFixture()
+    let action = try NativeAction.parse(.object(["type": .string("type"), "element_ref": .string("field"),
+        "target_text": .string("old"), "text": .string("e\u{301}🙂")]))
+    let result = try executeDispatchTest(fixture, action: action, witness: AXKeyboardRangeWitness(
+        beforeInput: {}, afterInput: { fixture.activity.paused = true; return true }))
+    #expect(result.cooperativeError == .userActivityPaused && result.error == .unknownOutcome)
+    try checkTextDispatch(result, stage: .afterKeyUp, started: true, dispatched: 3, uncertain: 0)
+}
+
+@Test(arguments: [false, true])
+func textDispatchRangeMismatchOmitsFailureDiagnostics(witnessThrows: Bool) throws {
+    let fixture = KeyboardExecutorFixture()
+    let action = try NativeAction.parse(.object(["type": .string("type"), "element_ref": .string("field"),
+        "target_text": .string("old"), "text": .string("new")]))
+    let result = try executeDispatchTest(fixture, action: action, witness: AXKeyboardRangeWitness(
+        beforeInput: {}, afterInput: { if witnessThrows { throw ActionExecutionError.staleSnapshot }; return false }))
+    #expect(result.error == nil && result.lastAcknowledgedAction == 0)
+    #expect(result.outcomes.first?.asJSON() == .object(["index": .number(0), "ok": .bool(true),
+        "effect_verification": .string("unverified"), "observation_required": .bool(true)]))
+}
+
+@Test func textDispatchKeypressOmitsCharacterCounts() throws {
+    let fixture = KeyboardExecutorFixture()
+    fixture.poster.startedFailingCalls = [0]
+    let result = try executeDispatchTest(fixture, action: .keypress(key: "return"))
+    let diagnostics = try #require(result.outcomes.first?.inputDiagnostics)
+    guard case let .object(fields) = diagnostics.asJSON() else { Issue.record("missing diagnostics"); return }
+    #expect(fields["dispatched_characters"] == nil && fields["uncertain_characters"] == nil)
+}
+
+@Test func textDispatchChunksPreserveGraphemeBoundariesAndScalarPrefixes() throws {
+    let fixture = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    let result = try executeDispatchTest(fixture, action: .type(text: dispatchSample))
+    #expect(result.outcomes.first?.ok == true)
+    let chunks = fixture.poster.events.compactMap { posted -> String? in
+        switch posted.event {
+        case let .unicodeKeyDown(units): return String(decoding: units, as: UTF16.self)
+        case .virtualKeyDown(36, .maskShift): return "\r\n"
+        default: return nil
+        }
+    }
+    let lengths = chunks.map { $0.unicodeScalars.count }
+    #expect(lengths == [10, 2, 1, 26, 1])
+    #expect(lengths.reduce(0, +) == dispatchSample.unicodeScalars.count)
+    var prefix = ""
+    var characterCount = 0
+    for chunk in chunks {
+        prefix += chunk
+        characterCount += chunk.count
+        #expect(prefix.utf8.elementsEqual(dispatchSample.prefix(characterCount).utf8))
+    }
+}
+
 private final class KeyboardExecutorFixture {
     let application = PIDTargetApplication(bundleIdentifier: "com.example.Editor", version: "1.2.3")
     let expectedFocus: KeyboardFocusAuthority

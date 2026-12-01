@@ -767,19 +767,26 @@ class ComputerAction:
 
 @dataclass(frozen=True)
 class KeyboardFailureDiagnostics:
-    """Bounded execution evidence; never proof of an application's effect."""
+    """Keyboard execution evidence. Text counts use Unicode scalars of the original input.
+
+    dispatched_characters counts completed key pairs' text. uncertain_characters counts
+    the following chunk when its events may have started. Application edits can differ.
+    """
 
     stage: str
     cause: str
     input_may_have_started: bool
     cleanup_failed: bool
+    dispatched_characters: int | None = None
+    uncertain_characters: int | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> KeyboardFailureDiagnostics:
         _require_object(value, "input diagnostics")
         fields = {"stage", "cause", "input_may_have_started", "cleanup_failed"}
-        if set(value) != fields:
-            raise ValueError("input diagnostics require only the fixed execution fields")
+        counts = {"dispatched_characters", "uncertain_characters"}
+        if set(value) not in (fields, fields | counts):
+            raise ValueError("input diagnostics require the execution fields and an optional pair of text counts")
         if not isinstance(value["stage"], str) or value["stage"] not in {
             "before_key_down", "key_down", "before_key_up", "key_up", "after_key_up",
         }:
@@ -799,14 +806,28 @@ class KeyboardFailureDiagnostics:
             value["cleanup_failed"] or value["stage"] in {"before_key_up", "key_up", "after_key_up"}
         ):
             raise ValueError("input diagnostics contradict the input boundary")
+        if "dispatched_characters" in value:
+            dispatched = _exact_integer(value["dispatched_characters"], "dispatched_characters",
+                                        minimum=0, maximum=MAX_TEXT_CHARACTERS)
+            uncertain = _exact_integer(value["uncertain_characters"], "uncertain_characters",
+                                       minimum=0, maximum=MAX_TEXT_CHARACTERS)
+            if dispatched + uncertain > MAX_TEXT_CHARACTERS:
+                raise ValueError("text dispatch counts exceed the action text limit")
+            if not value["input_may_have_started"] and (dispatched or uncertain):
+                raise ValueError("text dispatch counts require input to have started")
+            if value["stage"] in {"before_key_down", "after_key_up"} and uncertain:
+                raise ValueError("uncertain characters contradict the key event stage")
         return cls(**value)
 
     def to_mapping(self) -> dict[str, Any]:
-        return {
+        result = {
             "stage": self.stage, "cause": self.cause,
             "input_may_have_started": self.input_may_have_started,
             "cleanup_failed": self.cleanup_failed,
         }
+        if self.dispatched_characters is not None and self.uncertain_characters is not None:
+            result.update(dispatched_characters=self.dispatched_characters, uncertain_characters=self.uncertain_characters)
+        return result
 
 
 KEY_TRANSITIONS = frozenset({"sheet_parent", "attached_sheet", "new_window"})

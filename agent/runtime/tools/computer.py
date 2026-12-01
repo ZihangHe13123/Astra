@@ -994,8 +994,10 @@ def _application_failure(error) -> ToolFailure:
     )
 
 
-def _action_failure(error, result: Mapping[str, object] | None) -> ToolFailure:
-    details = _model_action_metadata(result)
+def _action_failure(
+    error, result: Mapping[str, object] | None, actions: Sequence[ComputerAction] | None = None,
+) -> ToolFailure:
+    details = _model_action_metadata(result, actions)
     acknowledgement = details.get("last_acknowledged_action")
     outcomes = details.get("outcomes")
     do_not_repeat = (
@@ -1992,10 +1994,34 @@ def _safe_action_metadata(value: Mapping[str, object] | None) -> dict[str, Any]:
     return safe
 
 
-def _model_action_metadata(value: Mapping[str, object] | None) -> dict[str, Any]:
+def _text_dispatch_preview(
+    actions: Sequence[ComputerAction] | None, index: int | None, dispatched: int, uncertain: int,
+) -> dict[str, Any]:
+    action = actions[index] if actions is not None and index is not None and 0 <= index < len(actions) else None
+    text = action.text if action is not None and action.type == "type" else None
+    counts = {"dispatched_characters": dispatched, "uncertain_characters": uncertain}
+    end = dispatched + uncertain
+    if text is None or end > len(text):
+        logger.warning("Inconsistent text dispatch index=%s dispatched_characters=%d uncertain_characters=%d",
+                       index, dispatched, uncertain)
+        return {"consistent": False, **counts}
+    return {"consistent": True, **counts, "dispatched_tail": text[max(0, dispatched - 24):dispatched],
+            "uncertain_text": text[dispatched:end], "undispatched_head": text[end:end + 24]}
+
+
+def _model_action_metadata(
+    value: Mapping[str, object] | None, actions: Sequence[ComputerAction] | None = None,
+) -> dict[str, Any]:
     safe = _safe_action_metadata(value)
     acknowledgement = safe.get("last_acknowledged_action")
     outcomes = safe.get("outcomes")
+    if isinstance(outcomes, list):
+        for item in outcomes:
+            diagnostics = item.get("input_diagnostics", {})
+            if "dispatched_characters" in diagnostics:
+                item["text_dispatch"] = _text_dispatch_preview(
+                    actions, item.get("index"), diagnostics["dispatched_characters"], diagnostics["uncertain_characters"],
+                )
     acknowledged = (
         isinstance(acknowledgement, int) and acknowledgement >= 0
     ) or (
@@ -2245,6 +2271,7 @@ def _public_snapshot_payload(
     *,
     scope: str,
     action_result: Mapping[str, object] | None = None,
+    actions: Sequence[ComputerAction] | None = None,
     verified_state: ComputerVerifiedAppState | None = None,
     subtree_ref: str | None = None,
     prior_ax_tree: Any = None,
@@ -2397,7 +2424,7 @@ def _public_snapshot_payload(
             snapshot.payload["target_window_bounds"]
         )
     if action_result is not None:
-        safe_action_result = _model_action_metadata(action_result)
+        safe_action_result = _model_action_metadata(action_result, actions)
         payload["action_result"] = safe_action_result
         if safe_action_result.get("status") == "action_acknowledged":
             payload["message"] = (
@@ -3459,6 +3486,7 @@ def register_computer_tools(
         *,
         scope: str,
         action_result: Mapping[str, object] | None = None,
+        actions: Sequence[ComputerAction] | None = None,
         action_observation: Mapping[str, str] | None = None,
         observed_window_transition: Mapping[str, object] | None = None,
         verified_state: ComputerVerifiedAppState | None = None,
@@ -3476,6 +3504,7 @@ def register_computer_tools(
                 snapshot,
                 scope=scope,
                 action_result=action_result,
+                actions=actions,
                 verified_state=verified_state,
                 subtree_ref=subtree_ref,
                 prior_ax_tree=prior_ax_tree,
@@ -4302,7 +4331,7 @@ def register_computer_tools(
                                      if same_window else None)
                             observation = await snapshot_result(
                                 state.snapshot, scope="target_window", verified_state=state,
-                                action_result=action_result,
+                                action_result=action_result, actions=prepared.actions,
                                 choice_verification=goals,
                                 action_observation=observe_action_effect(
                                     before_tree, state.snapshot.payload.get("ax_tree"), normalized,
@@ -4363,7 +4392,7 @@ def register_computer_tools(
             return "Do not repeat this action batch. Capture a fresh snapshot and inspect the current state."
 
         async def report_action_failure(error, receipt):
-            failure = _action_failure(error, receipt)
+            failure = _action_failure(error, receipt, prepared.actions)
             if manager.handed_off:
                 return replace(failure, details={**failure.details, **resume_recovery()},
                                recovery_hint="Do not repeat this action batch. After the user yields control, use the supplied computer_resume arguments; do not enumerate replacement refs.")
@@ -4626,7 +4655,7 @@ def register_computer_tools(
                             and has_wps_panel_capability(prepared.policy_context or {}, action_tree)
                         )
                         observation = await snapshot_result(
-                            fresh, scope="target_window", action_result=result.result,
+                            fresh, scope="target_window", action_result=result.result, actions=prepared.actions,
                             action_observation=action_observation,
                             before_encoding=None if prepared.present_result else finish_takeover,
                             choice_verification=goals,
@@ -4653,7 +4682,7 @@ def register_computer_tools(
                         async with asyncio.timeout_at(observation_deadline):
                             refreshed = await manager.snapshot("target_window", expected_target_binding=before_binding)
                             updated = await snapshot_result(
-                                refreshed, scope="target_window", action_result=result.result,
+                                refreshed, scope="target_window", action_result=result.result, actions=prepared.actions,
                                 action_observation=action_observation, choice_verification=goals,
                             )
                             if updated.private.get("image_data_urls"):
@@ -4717,7 +4746,7 @@ def register_computer_tools(
                         details={
                             "observation_status": "post_action_observation_pending",
                             **cause,
-                            "action_result": _model_action_metadata(result.result),
+                            "action_result": _model_action_metadata(result.result, prepared.actions),
                             "window_transition": dict(covering),
                         },
                     )
@@ -4745,7 +4774,7 @@ def register_computer_tools(
                         "observation_status": "post_action_observation_pending",
                         **unavailable.details,
                         **cause,
-                        "action_result": _model_action_metadata(result.result),
+                        "action_result": _model_action_metadata(result.result, prepared.actions),
                         **windows,
                     },
                 )
@@ -4780,7 +4809,7 @@ def register_computer_tools(
                 details={
                     "observation_status": "post_action_observation_pending",
                     **cause,
-                    "action_result": _model_action_metadata(result.result),
+                    "action_result": _model_action_metadata(result.result, prepared.actions),
                     **({"window_transition": recovery} if recovery is not None else {}),
                 },
             )

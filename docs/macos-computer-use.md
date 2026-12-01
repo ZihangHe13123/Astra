@@ -81,6 +81,26 @@ text input, `input_may_have_started` includes earlier characters in that action.
 Old outcomes without diagnostics remain valid; updated native and Python
 components should be delivered together.
 
+A failed or paused `type` can also report `dispatched_characters` and
+`uncertain_characters`. Both count Unicode scalars in the original text.
+The first counts chunks whose key down and key up were dispatched. The second
+counts the next chunk if its events may have started. A chunk that definitely
+never started contributes zero even when an earlier chunk completed. CRLF counts
+as two scalars in one chunk. The application can auto-indent, insert a matching
+bracket or redirect a key to a completion menu, so its contents require observation.
+A handoff during range verification reports the full dispatched count and zero
+uncertain. A plain range mismatch returns a successful `unverified` observation
+checkpoint and omits failure diagnostics.
+
+The model's `text_dispatch` uses the action actually sent to the helper. When
+`consistent` is true, `dispatched_tail` shows up to 24 scalars ending at the
+dispatched count, `uncertain_text` shows the entire uncertain chunk, and
+`undispatched_head` shows up to 24 scalars after it. The two inner boundaries
+align with whole graphemes. The outer preview limits can split a grapheme.
+An inconsistent action or length yields `consistent=false` and just the counts.
+These previews support observation only. Install the matching Python and helper
+versions together and restart Astra after installing the helper.
+
 If an earlier action in a batch may have changed the application, the batch and
 failed action both report `unknown_outcome`; keyboard diagnostics preserve the
 underlying cause. Do not infer a prohibited key from this error or replay the

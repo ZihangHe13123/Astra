@@ -322,6 +322,7 @@ final class ForegroundKeyboardExecutor {
             var observationRequired = false
             var effect: ActionEffectVerification?
             var keyTransition: KeyTransition?
+            var dispatched = 0
             switch action.payload {
             case let .key(down, up):
                 let foreground = expected.interactionMode == .foregroundTakeover
@@ -347,6 +348,7 @@ final class ForegroundKeyboardExecutor {
             case let .text(characters):
                 var inputStarted = false
                 for units in characters {
+                    let scalarCount = String(decoding: units, as: UTF16.self).unicodeScalars.count
                     do {
                         // Chromium editors ignore a standalone Unicode LF.
                         // Shift-Return inserts a line break without selecting
@@ -367,18 +369,23 @@ final class ForegroundKeyboardExecutor {
                         )
                         observationRequired = observationRequired || performance.observationRequired
                         inputStarted = true
+                        dispatched += scalarCount
                     } catch let failure as KeyboardPerformFailure {
                         throw KeyboardPerformFailure(
                             error: failure.error,
                             inputStarted: inputStarted || failure.inputStarted,
                             cleanupFailed: failure.cleanupFailed,
-                            stage: failure.stage
+                            stage: failure.stage,
+                            textDispatch: textDispatchCounts(completed: dispatched, chunk: scalarCount,
+                                stage: failure.stage, chunkStarted: failure.inputStarted)
                         )
                     } catch let pause as KeyboardPauseFailure {
                         throw KeyboardPauseFailure(
                             inputStarted: inputStarted || pause.inputStarted,
                             cleanupFailed: pause.cleanupFailed,
-                            stage: pause.stage
+                            stage: pause.stage,
+                            textDispatch: textDispatchCounts(completed: dispatched, chunk: scalarCount,
+                                stage: pause.stage, chunkStarted: pause.inputStarted)
                         )
                     }
                 }
@@ -393,7 +400,8 @@ final class ForegroundKeyboardExecutor {
                     try activity.assertNotPaused(lease: lease)
                     verified = matches && now() <= deadline
                 } catch {
-                    throw KeyboardPauseFailure(inputStarted: true, cleanupFailed: false, stage: .afterKeyUp)
+                    throw KeyboardPauseFailure(inputStarted: true, cleanupFailed: false, stage: .afterKeyUp,
+                        textDispatch: (dispatched, 0))
                 }
                 effect = verified ? .verified : .unverified
                 observationRequired = observationRequired || !verified
@@ -411,7 +419,8 @@ final class ForegroundKeyboardExecutor {
                 outcomes: [ActionOutcome(index: sourceIndex, ok: false, error: error,
                     inputDiagnostics: KeyboardFailureDiagnostics(
                         stage: pause.stage, cause: nil, userActivityPaused: true,
-                        inputMayHaveStarted: pause.inputStarted, cleanupFailed: pause.cleanupFailed
+                        inputMayHaveStarted: pause.inputStarted, cleanupFailed: pause.cleanupFailed,
+                        dispatchedCharacters: pause.textDispatch?.dispatched, uncertainCharacters: pause.textDispatch?.uncertain
                     ))],
                 lastAcknowledgedAction: -1,
                 error: error,
@@ -426,7 +435,8 @@ final class ForegroundKeyboardExecutor {
                 outcomes: [ActionOutcome(index: sourceIndex, ok: false, error: reported,
                     inputDiagnostics: KeyboardFailureDiagnostics(
                         stage: failure.stage, cause: failure.error, userActivityPaused: false,
-                        inputMayHaveStarted: failure.inputStarted, cleanupFailed: failure.cleanupFailed
+                        inputMayHaveStarted: failure.inputStarted, cleanupFailed: failure.cleanupFailed,
+                        dispatchedCharacters: failure.textDispatch?.dispatched, uncertainCharacters: failure.textDispatch?.uncertain
                     ))],
                 lastAcknowledgedAction: -1,
                 error: reported,
@@ -854,10 +864,19 @@ final class ForegroundKeyboardExecutor {
     }
 }
 
+private typealias TextDispatchCounts = (dispatched: Int, uncertain: Int)
+
+private func textDispatchCounts(completed: Int, chunk: Int, stage: KeyboardFailureStage,
+                                chunkStarted: Bool) -> TextDispatchCounts {
+    if stage == .afterKeyUp { return (completed + chunk, 0) }
+    return (completed, chunkStarted ? chunk : 0)
+}
+
 private struct KeyboardPauseFailure: Error {
     let inputStarted: Bool
     let cleanupFailed: Bool
     var stage: KeyboardFailureStage = .beforeKeyDown
+    var textDispatch: TextDispatchCounts? = nil
 }
 
 private struct KeyboardPerformFailure: Error {
@@ -865,6 +884,7 @@ private struct KeyboardPerformFailure: Error {
     let inputStarted: Bool
     let cleanupFailed: Bool
     var stage: KeyboardFailureStage = .beforeKeyDown
+    var textDispatch: TextDispatchCounts? = nil
 }
 
 private func keyboardFiniteRect(_ rect: CGRect) -> Bool {
