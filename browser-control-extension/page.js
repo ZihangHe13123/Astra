@@ -437,7 +437,7 @@
       const Constructor=usePointer?view.PointerEvent:view.MouseEvent;
       const allowed=node.dispatchEvent(new Constructor(type,{
         view,clientX:point.x,clientY:point.y,screenX:point.x+view.screenX,screenY:point.y+view.screenY,
-        button:down || up || click?0:-1,buttons:down?1:0,detail:click || type==='mousedown' || type==='mouseup'?1:0,
+        button:usePointer && !down && !up && !click?-1:0,buttons:down?1:0,detail:click || type==='mousedown' || type==='mouseup'?1:0,
         bubbles:!enterLeave,cancelable:!enterLeave,composed:!enterLeave,
         relatedTarget:related?.ownerDocument===node.ownerDocument?related:null,
         ...(usePointer?{pointerId:1,pointerType:'mouse',isPrimary:true}:{}),

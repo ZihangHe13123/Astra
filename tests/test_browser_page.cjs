@@ -705,7 +705,7 @@ test('pointer click uses the first rect and delivers the full sequence and event
     const enter=e.type.endsWith('enter');
     assert.deepEqual([e.view===w,e.clientX,e.clientY,e.screenX,e.screenY],[true,40,25,540,125],e.type);
     assert.deepEqual([e.bubbles,e.cancelable,e.composed],[!enter,!enter,!enter],e.type);
-    assert.equal(e.button,/over|enter|move/.test(e.type)?-1:0,e.type);
+    assert.equal(e.button,['pointerover','pointerenter','pointermove'].includes(e.type)?-1:0,e.type);
     assert.equal(e.buttons,e.type.endsWith('down')?1:0,e.type);
     assert.equal(e.detail,['mousedown','mouseup','click'].includes(e.type)?1:0,e.type);
     if(e.type.startsWith('pointer')||e.type==='click') {
@@ -744,7 +744,7 @@ test('pointer transitions use the common ancestor, same target, disconnection an
     'pointerleave@left','mouseleave@left','pointerover@b','pointerenter@right','pointerenter@b',
     'mouseover@b','mouseenter@right','mouseenter@b']);
   assert.deepEqual(events.filter(e=>e.type.endsWith('leave')).map(e=>[e.bubbles,e.cancelable,e.composed,e.button]),
-    Array.from({length:4},()=>[false,false,false,-1]));
+    [-1,0,-1,0].map(button=>[false,false,false,button]));
   assert.deepEqual(await move('right'),['pointerout@b','mouseout@b','pointerleave@b','mouseleave@b','pointerover@right','mouseover@right']);
   assert.deepEqual(await move('right'),[]);
   assert.deepEqual(await move('b'),['pointerout@right','mouseout@right','pointerover@b','pointerenter@b','mouseover@b','mouseenter@b']);
