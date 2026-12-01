@@ -811,14 +811,23 @@ struct KeyboardFailureDiagnostics: Equatable {
     let userActivityPaused: Bool
     let inputMayHaveStarted: Bool
     let cleanupFailed: Bool
+    /// Original Unicode scalars whose key pairs completed or whose current chunk may have started.
+    /// These counts describe dispatched events, independently of what the application inserted.
+    var dispatchedCharacters: Int? = nil
+    var uncertainCharacters: Int? = nil
 
     func asJSON() -> JSONValue {
-        .object([
+        var fields: [String: JSONValue] = [
             "stage": .string(stage.rawValue),
             "cause": .string(userActivityPaused ? "user_activity_paused" : (cause ?? .helperFailed).rawValue),
             "input_may_have_started": .bool(inputMayHaveStarted),
             "cleanup_failed": .bool(cleanupFailed),
-        ])
+        ]
+        if let dispatchedCharacters, let uncertainCharacters {
+            fields["dispatched_characters"] = .number(Double(dispatchedCharacters))
+            fields["uncertain_characters"] = .number(Double(uncertainCharacters))
+        }
+        return .object(fields)
     }
 }
 

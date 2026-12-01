@@ -1477,7 +1477,15 @@ final class ForegroundPlanExecutor {
                             inputDiagnostics: current.inputDiagnostics, axErrorRaw: current.axErrorRaw
                         )
                     } else {
-                        outcomes.append(ActionOutcome(index: entry.sourceIndex, ok: false, error: .unknownOutcome))
+                        let keyboard = entry.backend == .foregroundKeyboard || entry.backend == .pidKeyboard
+                        let count = entry.source.kind == .type ? 0 : nil
+                        let diagnostics = keyboard ? KeyboardFailureDiagnostics(
+                            stage: .beforeKeyDown, cause: result.error, userActivityPaused: false,
+                            inputMayHaveStarted: false, cleanupFailed: false,
+                            dispatchedCharacters: count, uncertainCharacters: count
+                        ) : nil
+                        outcomes.append(ActionOutcome(index: entry.sourceIndex, ok: false, error: .unknownOutcome,
+                            inputDiagnostics: diagnostics))
                     }
                 }
                 return PIDTargetedActionResult(

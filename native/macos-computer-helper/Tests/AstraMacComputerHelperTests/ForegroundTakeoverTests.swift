@@ -2538,6 +2538,20 @@ private func runRelocatedBoundType(
     #expect(fixture.poster.events == [.virtualKeyDown(0, .maskCommand), .virtualKeyUp(0, .maskCommand)])
 }
 
+@Test func relocatedBoundTypeRetainsCauseBeforeFirstCharacter() throws {
+    let fixture = MixedForegroundKeyboardFixture(keyboardEnabled: true, genericForeground: true)
+    let result = try runRelocatedBoundType(fixture, leaveFieldAtLookup: true)
+    #expect(result.error == .unknownOutcome && result.lastAcknowledgedAction == 0)
+    #expect(fixture.poster.events == [.virtualKeyDown(0, .maskCommand), .virtualKeyUp(0, .maskCommand)])
+    let outcome = try #require(result.outcomes.last)
+    #expect(outcome.index == 1 && outcome.error == .unknownOutcome)
+    #expect(outcome.inputDiagnostics?.asJSON() == .object([
+        "stage": .string("before_key_down"), "cause": .string("stale_snapshot"),
+        "input_may_have_started": .bool(false), "cleanup_failed": .bool(false),
+        "dispatched_characters": .number(0), "uncertain_characters": .number(0),
+    ]))
+}
+
 @Test func relocatedBoundTypeFirstInputRequiresSnapshotGeometry() throws {
     let fixture = MixedForegroundKeyboardFixture(keyboardEnabled: true, genericForeground: true)
     let result = try runRelocatedBoundType(fixture, afterSelectAll: false)
