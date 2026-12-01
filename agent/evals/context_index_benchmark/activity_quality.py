@@ -25,7 +25,7 @@ from agent.runtime.context_index.factory import create_context_index_broker
 from agent.runtime.context_index.models import RecommendationCandidate, SourceResult
 from agent.runtime.context_index.query import QueryPlan, plan_query
 from agent.runtime.context_index.query_embedding import query_encoding_input
-from agent.runtime.context_index.retrieval_config import RetrievalConfig
+from agent.runtime.context_index.retrieval_config import RetrievalConfig, retrieval_config_metadata
 from agent.runtime.context_index.semantic_index import canonical_items, rebuild_source
 from agent.runtime.context_index.vector_indexer import SUMMARY_ENCODE_CHARS, _TRUNCATION_MARK, rebuild
 from agent.runtime.context_index.workspace import WorkspaceIdentity
@@ -159,7 +159,7 @@ def _case(archive: Archive, case: Json, planned: QueryPlan) -> Json:
             frozenset(), memory_path=archive.memory,
         ))
         trace = broker.last_trace
-        if trace is None or trace.decision == "error":
+        if trace is None or trace.decision == "error" or trace.retrieval_strategy is None:
             raise RuntimeError(f"{case['id']}: Context Index failed")
         activity_warm = any(stage.name == "vector_wait" and not stage.error_category
                             for stage in trace.source_stages.get("activity", ()))
@@ -179,6 +179,7 @@ def _case(archive: Archive, case: Json, planned: QueryPlan) -> Json:
             "injected": injected,
             "sources": {source: counts[source] for source in SOURCES},
             "activity_candidates": activity_candidates,
+            "retrieval_strategy": trace.retrieval_strategy.metadata(),
         }
 
 
@@ -243,6 +244,8 @@ def replay(fixture: Json, backend) -> Json:
         "embedding": {"identity": embedder.embedding_identity(), "dimensions": dimensions.pop(),
                       "cached_inputs": len(cached.vectors)},
         "mode": "all", "state": "warm", "settings": {"rollback": ROLLBACK, "default": {}},
+        "meta": {"thresholds": {"rollback": retrieval_config_metadata(ROLLBACK),
+                                "default": retrieval_config_metadata({})}},
         "cases": observations, **_summary(observations),
     }
 
