@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Pointer click acceptance</title>
+<button id="press" data-control aria-expanded="false">Pointer menu</button>
+<div id="press-menu" hidden>Pointer menu open</div>
+<button id="down" data-control aria-expanded="false">Mouse dropdown</button>
+<div id="down-menu" hidden>Dropdown open</div>
+<div id="hover-parent">
+  <button id="hover" data-control aria-expanded="false">Hover menu</button>
+  <div id="hover-menu" hidden>Hover menu open</div>
+</div>
+<button id="button" data-control>Click counter</button>
+<output id="count">0</output>
+<a id="link" data-control href="#response">Show response</a>
+<label><input id="box" data-control type="checkbox">Select once</label>
+<div id="response">Response</div>
+<script>
+'use strict';
+const get=id=>document.getElementById(id);
+for(const el of document.querySelectorAll('[data-control]')) {
+  el.dataset.clicks=0;el.dataset.changes=0;
+  el.addEventListener('click',()=>el.dataset.clicks++);
+}
+function menu(id,listener,type) {
+  listener.addEventListener(type,()=>{
+    get(id).dataset.changes++;
+    get(id).setAttribute('aria-expanded','true');
+    get(id+'-menu').hidden=false;
+  });
+}
+menu('press',get('press'),'pointerdown');
+menu('down',get('down'),'mousedown');
+menu('hover',get('hover-parent'),'mouseenter');
+get('button').addEventListener('click',()=>{get('count').value=++get('button').dataset.changes;});
+window.addEventListener('hashchange',()=>get('link').dataset.changes++);
+get('box').addEventListener('change',()=>get('box').dataset.changes++);
+</script>
+</html>
