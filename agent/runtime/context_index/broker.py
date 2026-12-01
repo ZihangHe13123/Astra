@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import secrets
 import time
@@ -27,9 +28,10 @@ from .models import (
     SourceResult,
 )
 from .ranking import ContextHandleRegistry, INDEX_TOKEN_BUDGET, render_selection, _normalized
-from .selection import select_rows
+from .selection import fusion_path, select_rows
 from .query import DEFAULT_MAX_ITEMS, QueryPlan, plan_query
-from .diagnostics import CHANNELS, ERROR_CATEGORIES, trace_metadata
+from .diagnostics import CHANNELS, ERROR_CATEGORIES, format_retrieval_strategy, trace_metadata
+from .retrieval_config import RetrievalConfig, RetrievalStrategy, resolve_retrieval_config
 from .record_source import RecordSource
 from .session_source import _public_summary
 from .feedback import FeedbackStore, item_key, scope_key, OUTCOMES
@@ -84,6 +86,7 @@ class _ActivitySource(Protocol):
         workspace: WorkspaceIdentity,
         now: float | datetime,
         plan: QueryPlan | None = None,
+        config: RetrievalConfig | None = None,
     ) -> SourceResult: ...
 
     def open(self, locator: Any, window: int, plan: QueryPlan | None = None) -> EvidenceResult: ...
@@ -327,6 +330,7 @@ class ContextIndexBroker:
         plan: QueryPlan, memory_path: Path | None, active_text: str, archive_session_key: str,
     ) -> ContextIndexPack:
         started = time.monotonic()
+        config = resolve_retrieval_config(plan, os.environ)
         trace = ContextIndexTrace(
             request_id=request_id,
             session_id=session_id,
@@ -334,6 +338,7 @@ class ContextIndexBroker:
             workspace_label=_safe_label(workspace.label),
             max_items=plan.max_items,
             char_budget=self.char_budget,
+            retrieval_strategy=RetrievalStrategy(config),
         )
         try:
             self._plans[request_token] = plan
@@ -355,7 +360,7 @@ class ContextIndexBroker:
                 workspace,
                 now,
                 active_fingerprints,
-                trace, plan, record_source,
+                trace, plan, record_source, config,
             )
             if not self._owns_generation(request_id, request_token, generation):
                 return ContextIndexPack(request_id=request_id, rendered="")
@@ -398,7 +403,8 @@ class ContextIndexBroker:
                     )
 
                 session_result, activity_result, memory_result = (adjusted(result) for result in results)
-            selected = self._select_rows(session_result, activity_result, plan, memory_result)
+            selected = self._select_rows(session_result, activity_result, plan, memory_result, config)
+            trace.retrieval_strategy = RetrievalStrategy(config, fusion_path(config, session_result, activity_result, memory_result))
             trace.selected_count = len(selected)
             if not self._owns_generation(request_id, request_token, generation):
                 return ContextIndexPack(request_id=request_id, rendered="")
@@ -478,14 +484,14 @@ class ContextIndexBroker:
         workspace: WorkspaceIdentity,
         now: float | datetime,
         active_fingerprints: frozenset[str],
-        trace: ContextIndexTrace, plan: QueryPlan, record_source: RecordSource | None,
+        trace: ContextIndexTrace, plan: QueryPlan, record_source: RecordSource | None, config: RetrievalConfig,
     ) -> tuple[SourceResult, SourceResult, SourceResult]:
         token = current_embedding.set(QueryEmbedding(
             query_encoding_input(user_text), self.source_deadline_seconds or _SOURCE_DEADLINE_SECONDS,
         ))
         try:
             return await self._read_sources_shared(
-                user_text, archive_session_key, workspace, now, active_fingerprints, trace, plan, record_source,
+                user_text, archive_session_key, workspace, now, active_fingerprints, trace, plan, record_source, config,
             )
         finally:
             current_embedding.reset(token)
@@ -493,7 +499,7 @@ class ContextIndexBroker:
     async def _read_sources_shared(
         self, user_text: str, archive_session_key: str, workspace: WorkspaceIdentity, now: float | datetime,
         active_fingerprints: frozenset[str], trace: ContextIndexTrace, plan: QueryPlan,
-        record_source: RecordSource | None,
+        record_source: RecordSource | None, config: RetrievalConfig,
     ) -> tuple[SourceResult, SourceResult, SourceResult]:
         jobs: dict[str, asyncio.Task[SourceResult]] = {
             "session": asyncio.create_task(
@@ -516,6 +522,7 @@ class ContextIndexBroker:
                     workspace,
                     now,
                     plan,
+                    config,
                 )
             )
         if record_source is not None:
@@ -526,7 +533,8 @@ class ContextIndexBroker:
                 archives["memory"] = record_source.path
             for source, path in archives.items():
                 jobs[source + "_vector"] = asyncio.create_task(asyncio.to_thread(
-                    self.semantic_reader.recommend, source, path, plan, workspace, archive_session_key, active_fingerprints,
+                    self.semantic_reader.recommend, source, path, plan, workspace, archive_session_key,
+                    active_fingerprints, config,
                 ))
         elif self.semantic_reader is not None:
             from .embedder import _enabled
@@ -936,6 +944,8 @@ class ContextIndexBroker:
         if workspace:
             lines.append(f"Workspace: {workspace}")
         lines.extend((f"Decision: {trace.decision}", f"Intent: {trace.intent}", f"Candidates: {trace.candidate_count}"))
+        if trace.retrieval_strategy is not None:
+            lines.append(format_retrieval_strategy(trace.retrieval_strategy))
         lines.append(f"Selected: {trace.selected_count}; displayed: {len(trace.displayed)}; maximum: {trace.max_items}")
         omissions = trace_metadata(trace)["render_omissions"]
         assert isinstance(omissions, dict)

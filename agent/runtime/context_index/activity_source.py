@@ -7,6 +7,7 @@ import contextvars
 from functools import lru_cache
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -31,7 +32,8 @@ from .models import (
 from .sqlite_reader import ReadBudget, observe_stage, open_readonly, set_read_window
 from .query import QueryPlan, lexical_match_sql
 from .lexical import LexicalQuery, idf_enabled
-from .selection import fuse_candidates, score_fusion_enabled
+from .selection import fuse_candidates
+from .retrieval_config import RetrievalConfig, resolve_retrieval_config
 from .query_embedding import current_embedding, query_encoding_input
 from .workspace import WorkspaceIdentity
 
@@ -365,6 +367,7 @@ class ActivityRecommendationReader:
         workspace: WorkspaceIdentity,
         now: float | datetime,
         plan: QueryPlan | None = None,
+        config: RetrievalConfig | None = None,
     ) -> SourceResult:
         if plan is not None and not plan.should_recall:
             return SourceResult("disabled")
@@ -373,7 +376,8 @@ class ActivityRecommendationReader:
         # No pair index here: two-character words would force a full scan.
         lexical = LexicalQuery.from_text(query, word_split=False, use_switches=True) if plan is not None else None
         lexical_query = lexical.terms if lexical is not None else query
-        score_fusion = score_fusion_enabled()
+        config = config or resolve_retrieval_config(plan, os.environ)
+        score_fusion = config.fusion == "score"
         budget = None
         try:
             with open_readonly(self._database_path, self._deadline_ms) as connection:

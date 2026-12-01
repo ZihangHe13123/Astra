@@ -10,13 +10,14 @@ from .models import RecommendationCandidate, SourceResult
 from .lexical import LexicalQuery
 from .query import QueryPlan, text_features
 from .ranking import _normalized
+from .retrieval_config import Fusion, RetrievalConfig, resolve_retrieval_config
 
 _RRF_K = 60
 _POOL_LIMIT = 40
 
 
 def score_fusion_enabled() -> bool:
-    return os.getenv("ASTRA_CONTEXT_INDEX_FUSION", "score") == "score"
+    return resolve_retrieval_config(None, os.environ).fusion == "score"
 
 
 def _number(option: str, default: float) -> float:
@@ -29,7 +30,14 @@ def _number(option: str, default: float) -> float:
 
 def fusion_settings() -> tuple[bool, float, float]:
     """Return score-fusion enablement, alpha, and threshold for the current call."""
-    return score_fusion_enabled(), _number("FUSION_ALPHA", 0.8), _number("FUSION_THRESHOLD", 0.55)
+    config = resolve_retrieval_config(None, os.environ)
+    return config.fusion == "score", config.fusion_alpha, config.fusion_threshold
+
+
+def fusion_path(config: RetrievalConfig, *sources: SourceResult | None) -> Fusion:
+    if config.fusion == "score" and any(source is not None and source.vector_scores is not None for source in sources):
+        return "score"
+    return "rrf"
 
 
 def _key(candidate: RecommendationCandidate) -> tuple[str, str, int]:
@@ -85,10 +93,12 @@ def select_rows(
     activity_result: SourceResult,
     plan: QueryPlan | None = None,
     memory_result: SourceResult | None = None,
+    config: RetrievalConfig | None = None,
 ) -> tuple[RecommendationCandidate, ...]:
     """Select zero to four complementary records across all eligible sources."""
     if plan is not None and not plan.should_recall:
         return ()
+    config = config or resolve_retrieval_config(plan, os.environ)
     lexical = LexicalQuery.from_text(plan.query, use_switches=True) if plan else None
     sources = {"session": session_result, "activity": activity_result, "memory": memory_result}
     lexicals = {name: result.lexical if result and result.lexical is not None else lexical
@@ -151,8 +161,8 @@ def select_rows(
                 if (weighted := lexicals[item.source]) is not None else 0.0
                 for item in candidates}
     fused: dict[tuple[str, str, int], float] | None = None
-    score_fusion, alpha, threshold = fusion_settings()
-    if score_fusion and any(result is not None and result.vector_scores is not None for result in sources.values()):
+    if fusion_path(config, *sources.values()) == "score":
+        alpha = config.fusion_alpha
         fused = {}
         for item in candidates:
             key = _key(item)
@@ -160,7 +170,7 @@ def select_rows(
             cosine = _snapshot_cosine(item, result) if result is not None else None
             lex = coverage[key]
             fused[key] = alpha * cosine + (1 - alpha) * lex if cosine is not None else lex
-        candidates = [item for item in candidates if fused[_key(item)] >= threshold]
+        candidates = [item for item in candidates if fused[_key(item)] >= config.fusion_threshold]
 
     def relevance(item: RecommendationCandidate) -> float:
         tier = max(0, min(2, item.workspace_tier))

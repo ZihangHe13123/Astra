@@ -116,7 +116,7 @@ def test_safe_opened_maps_real_broker_statuses_back_to_displayed_sources() -> No
             return EvidenceResult("session", "historical_context", "safe", ("safe",))
 
     class EmptyActivity:
-        def recommend(self, query, workspace, now, plan=None):
+        def recommend(self, query, workspace, now, plan=None, config=None):
             del query, workspace, now
             return SourceResult(availability="available")
 

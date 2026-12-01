@@ -20,21 +20,14 @@ from .session_source import (
 )
 from .sqlite_reader import database_error_category, observe_stage, open_readonly, set_read_window
 from .vector_index import default_vectors_db_path, vector_search
-from .selection import score_fusion_enabled
+from .retrieval_config import RetrievalConfig, resolve_retrieval_config
 from .workspace import WorkspaceIdentity
 from ..activity_store import _redact_text
 from ..memory_records import holds_at
 
 
-_DEFAULT_MINIMUM_SIMILARITY = 0.60
-
-
 def minimum_similarity() -> float:
-    try:
-        value = float(os.getenv("ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY", str(_DEFAULT_MINIMUM_SIMILARITY)))
-        return min(1.0, max(0.3, value)) if value == value else _DEFAULT_MINIMUM_SIMILARITY
-    except ValueError:
-        return _DEFAULT_MINIMUM_SIMILARITY
+    return resolve_retrieval_config(None, os.environ).minimum_similarity
 
 
 class SemanticReader:
@@ -50,12 +43,13 @@ class SemanticReader:
         return self.vectors_path or default_vectors_db_path()
 
     def recommend(self, source: str, path: Path, plan: QueryPlan, workspace: WorkspaceIdentity,
-                  session_id: str, active: frozenset[str]) -> SourceResult:
+                  session_id: str, active: frozenset[str], config: RetrievalConfig | None = None) -> SourceResult:
+        config = config or resolve_retrieval_config(plan, os.environ)
         stages: list[RetrievalStage] = []
-        result = self._recommend(source, path, plan, workspace, session_id, active, stages)
+        result = self._recommend(source, path, plan, workspace, session_id, active, stages, config)
         return replace(result, stages=tuple(stages))
 
-    def _recommend(self, source, path, plan, workspace, session_id, active, stages) -> SourceResult:
+    def _recommend(self, source, path, plan, workspace, session_id, active, stages, config: RetrievalConfig) -> SourceResult:
         if not plan.should_recall or not any(char.isalpha() for char in plan.query):
             return SourceResult("disabled")
         if not self.ready():
@@ -73,7 +67,7 @@ class SemanticReader:
                 encoded = query.get()
             if encoded is None:
                 return SourceResult("cold")
-            if score_fusion_enabled():
+            if config.fusion == "score":
                 vector_scores = {}
             # Drop out-of-window vectors before top-k; later canonical checks also
             # reject changed/deleted evidence, and do not spend the result quota.
@@ -90,7 +84,7 @@ class SemanticReader:
                 else:
                     hits = vector_search(encoded, subset, list(metadata), k=len(metadata), include_nonpositive=True)
                     vector_scores.update((key, (metadata[key], similarity)) for key, similarity in hits)
-            hits = [(key, score) for key, score in hits if score >= minimum_similarity()]
+            hits = [(key, score) for key, score in hits if score >= config.minimum_similarity]
             lexical = LexicalQuery.from_text(plan.query, use_switches=True)
             active = active | {content_fingerprint(plan.original)}
             reader = self._sessions if source == "session" else self._records

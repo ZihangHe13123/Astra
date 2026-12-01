@@ -6,6 +6,7 @@ import math
 
 from .models import ContextIndexTrace, RetrievalStage
 from .ranking import INDEX_TOKEN_BUDGET
+from .retrieval_config import RetrievalStrategy
 
 CHANNELS = frozenset({
     "session-lexical", "session-vector", "session-recent",
@@ -33,6 +34,16 @@ def _stage_metadata(values: tuple[RetrievalStage, ...]) -> list[dict[str, object
          "error": value.error_category if value.error_category in ERROR_CATEGORIES else ("source_error" if value.error_category else "")}
         for value in values[:16] if value.name in _STAGES
     ]
+
+
+def format_retrieval_strategy(strategy: RetrievalStrategy) -> str:
+    config = strategy.config
+    overrides = ", ".join(config.overrides) or "none"
+    return (
+        f"Retrieval strategy {config.tier} | minimum similarity {config.minimum_similarity} | "
+        f"fusion {config.fusion} | alpha {config.fusion_alpha} | threshold {config.fusion_threshold} | "
+        f"selection {strategy.selection_path} | overrides {overrides}"
+    )
 
 
 def trace_metadata(trace: ContextIndexTrace) -> dict[str, object]:

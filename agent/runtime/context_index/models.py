@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
+from .retrieval_config import RetrievalStrategy
+
 if TYPE_CHECKING:
     from .lexical import LexicalQuery
 
@@ -132,3 +134,4 @@ class ContextIndexTrace:
     max_items: int = 4
     char_budget: int = 900
     render_omissions: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    retrieval_strategy: RetrievalStrategy | None = None

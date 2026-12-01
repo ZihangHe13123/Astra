@@ -25,6 +25,7 @@ from agent.runtime.context_index.factory import create_context_index_broker
 from agent.runtime.context_index.models import RecommendationCandidate, SourceResult
 from agent.runtime.context_index.query import QueryPlan, plan_query
 from agent.runtime.context_index.query_embedding import query_encoding_input
+from agent.runtime.context_index.retrieval_config import RetrievalConfig
 from agent.runtime.context_index.semantic_index import canonical_items, rebuild_source
 from agent.runtime.context_index.vector_indexer import SUMMARY_ENCODE_CHARS, _TRUNCATION_MARK, rebuild
 from agent.runtime.context_index.workspace import WorkspaceIdentity
@@ -143,11 +144,12 @@ def _case(archive: Archive, case: Json, planned: QueryPlan) -> Json:
         def observe(
             session_result: SourceResult, activity_result: SourceResult,
             plan: QueryPlan | None = None, memory_result: SourceResult | None = None,
+            config: RetrievalConfig | None = None,
         ) -> tuple[RecommendationCandidate, ...]:
             if plan != planned:
                 raise RuntimeError("Query plan changed during replay")
             activity_candidates.extend(identity(item) for item in activity_result.relevance)
-            rows = select(session_result, activity_result, plan, memory_result)
+            rows = select(session_result, activity_result, plan, memory_result, config)
             selected.update((item.slot, {"source": item.source, "id": identity(item)}) for item in rows)
             return rows
 
