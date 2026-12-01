@@ -188,9 +188,56 @@ concurrency; it never loads a model as a side effect of a query. A cold or busy
 backend uses the lexical path. See [native memory recommendation](native-memory-recommendation.md)
 for shared budgets, explicit feedback, and regression commands.
 
+## Explicit memory search
+
+`memory(action="search")` defaults to hybrid recipe B. It combines lexical
+and local vector matches using reciprocal-rank fusion (RRF) and a cosine
+floor of 0.75. If strict lexical lookup finds nothing, R1 retries with a
+minimum of one matching query term. The tool returns up to eight records after
+checking their current versions, scope and validity.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ASTRA_MEMORY_SEARCH_MODE` | `hybrid` | Accepts lowercase `lexical` and `hybrid`. Unset or unrecognized values select hybrid. |
+| `ASTRA_MEMORY_SEARCH_FUSION` | `rrf` | Selects rank fusion or `score` fusion. |
+| `ASTRA_MEMORY_SEARCH_MIN_SIMILARITY` | 0.75 | Minimum cosine for vector hits. |
+| `ASTRA_MEMORY_SEARCH_FUSION_ALPHA` | 0.7 | Cosine weight for score fusion. |
+| `ASTRA_MEMORY_SEARCH_FUSION_THRESHOLD` | 0 | Minimum fused score in score mode. |
+| `ASTRA_MEMORY_SEARCH_RELAXATION` | `r1` | `r2` is for comparison experiments only. It relaxes lexical search after an empty fusion. |
+
+Set `ASTRA_MEMORY_SEARCH_MODE=lexical` to restore pre-M1.3 search results and
+ordering. The final check still drops records that changed or expired before
+the reply. Explicitly disabling embeddings with `ASTRA_CONTEXT_INDEX_EMBEDDING=off`
+also selects lexical mode and its usual empty-result message. When embeddings
+are enabled but the encoder or index is unavailable, including timeouts or read
+errors, search uses lexical results and labels an empty result as words-only.
+
+Active search and Context Index share two query-encoding slots per process.
+Inside the encoder, a nonblocking lock admits one encoding at a time. When
+requests reach that lock simultaneously, only one can use a query vector.
+The other requests use word matches for that search.
+
+Recipe B has development-set evidence only. Warm model-query reachable R@8
+rose from 33.65% to 37.41% (+3.76 percentage points, paired 95% interval
++0.77 to +6.98). B passed all 11 guardrails. Score-fusion recipe C reached
+48.87% overall and failed the `implicit_need` guardrail, where recall fell
+from 5.21% to 0%.
+
+The table gives end-to-end tool p95 in milliseconds with live single-query encoding
+on the shared MLX Qwen3-Embedding-4B-mxfp8 worker and warm synthetic development archives.
+
+| Records | Background | Lexical | Hybrid B | Increase |
+| --- | --- | ---: | ---: | ---: |
+| 500 | ordinary | 6.43 | 67.63 | +61.20 |
+| 500 | near | 6.37 | 69.29 | +62.92 |
+| 2,000 | ordinary | 12.73 | 71.44 | +58.71 |
+| 2,000 | near | 12.42 | 72.17 | +59.75 |
+
+All four model-query cells met the 100 ms limit.
+
 ## Retrieval defaults and rollback
 
-These settings apply to every embedding backend. Plans with `include_recent`
+These automatic Context Index settings apply to every embedding backend. Plans with `include_recent`
 set use the time-anchored tier. This includes requests with a planned time
 window, requests to resume work, and queries about what just happened. Other
 requests and calls without a plan use the default tier.

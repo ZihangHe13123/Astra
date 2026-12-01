@@ -28,10 +28,22 @@ Compact previews and on-demand evidence use Astra's existing Context Index and
 Ordinary Markdown core memory and current working/task context remain separate
 from historical evidence. When native recommendation is enabled, dynamic local
 records enter the same selection and budget as session/activity candidates.
-This is the only automatic recall of records. `memory(action="search")` runs
-the same `RecordSource` on the model's own query, and lowers the required term
-count to one only when no record contains two of the terms. Existing optional
-integrations are not dependencies of this pipeline.
+This is the only automatic recall of records. On demand,
+`memory(action="search")` runs `RecordSource` and a local vector
+lookup together. Recipe B (the default) uses RRF, a 0.75 cosine floor and R1
+relaxation inside the lexical lane. Explicitly disabling embeddings selects
+lexical mode. A temporarily unavailable vector lane falls back to words and
+adds an explanation to an empty result. `ASTRA_MEMORY_SEARCH_MODE=lexical`
+restores the earlier ranking and retains the final record-version check.
+Only one simultaneous encoding attempt per process can acquire the embedder's
+nonblocking lock. Other requests use word matches for that search.
+Existing optional integrations are not dependencies of this pipeline.
+
+B passed all 11 development guardrails, improving warm model-query reachable
+R@8 by 3.76 percentage points (95% interval +0.77 to +6.98). The evidence
+covers development only. Recipe C reached a higher overall R@8 and failed the
+`implicit_need` guardrail. The four live shared-MLX model-query cells measured
+p95 increases of 58.71–62.92 ms. [Active search configuration and timings](context-index-platforms.md#explicit-memory-search)
 
 ## Retrieval and budgets
 

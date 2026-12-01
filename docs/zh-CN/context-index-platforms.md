@@ -83,11 +83,43 @@ python -m agent.runtime.context_index.semantic_indexer
 
 修改 `.env` 后重启 Astra，重新加载进程级后端和偏好。推荐管线在两个平台上均为 Astra 原生实现；查询只使用已预热实例，编码并发受限，冷启动或忙碌时使用文本路径。共享预算、反馈和回归命令见[原生记忆推荐（英文）](../native-memory-recommendation.md)。
 
+<a id="explicit-memory-search"></a>
+
+## 主动记忆搜索
+
+`memory(action="search")` 默认使用混合配方 B。搜索用倒数排名融合（RRF）合并词法命中和本地向量命中，向量余弦门槛为 0.75。R1 在严格词法查不到结果时，把最低匹配词数降到一个。工具核对当前版本、作用域和有效期后，最多返回八条记忆。
+
+| 配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `ASTRA_MEMORY_SEARCH_MODE` | `hybrid` | 只认小写的 `lexical` 和 `hybrid`。未设置或值不识别时使用 hybrid。 |
+| `ASTRA_MEMORY_SEARCH_FUSION` | `rrf` | 选择排名融合或分数融合 `score`。 |
+| `ASTRA_MEMORY_SEARCH_MIN_SIMILARITY` | 0.75 | 向量命中的最低余弦相似度。 |
+| `ASTRA_MEMORY_SEARCH_FUSION_ALPHA` | 0.7 | 分数融合时余弦的权重。 |
+| `ASTRA_MEMORY_SEARCH_FUSION_THRESHOLD` | 0 | 分数融合的最低得分。 |
+| `ASTRA_MEMORY_SEARCH_RELAXATION` | `r1` | `r2` 仅供对照实验，在融合结果为空时放宽词法。 |
+
+设置 `ASTRA_MEMORY_SEARCH_MODE=lexical` 可恢复 M1.3 之前的搜索结果和顺序。返回前仍会核对记录，丢弃在此期间修订或过期的条目。显式设置 `ASTRA_CONTEXT_INDEX_EMBEDDING=off` 也会进入 lexical 模式，空结果沿用词法提示。嵌入已开启、编码器或索引暂不可用时（包括超时和读错），搜索返回词法结果，并在空结果时说明本次只按字词查询。
+
+每个进程中，主动搜索和 Context Index 共用两个查询编码名额。编码器内部使用不等待的锁，同时到达这把锁的请求中，至多一个能用上查询向量，其余请求本次只按字词查。
+
+配方 B 的证据仅来自开发集。热态模型查询的可达 R@8 从 33.65% 升到 37.41%，提高 3.76 个百分点，成对差值的 95% 区间为 +0.77 至 +6.98 个百分点。B 通过全部 11 项护栏。分数融合配方 C 的总体召回达到 48.87%，其中 `implicit_need` 从 5.21% 降至 0%，未通过该项护栏。
+
+在开发集合成档案热态下，用共享 MLX Qwen3-Embedding-4B-mxfp8 现场逐条编码模型查询，测得工具端到端 p95 如下，单位为毫秒。
+
+| 记录数 | 背景 | 词法 | 混合 B | 增量 |
+| --- | --- | ---: | ---: | ---: |
+| 500 | ordinary | 6.43 | 67.63 | +61.20 |
+| 500 | near | 6.37 | 69.29 | +62.92 |
+| 2,000 | ordinary | 12.73 | 71.44 | +58.71 |
+| 2,000 | near | 12.42 | 72.17 | +59.75 |
+
+四格增量均在 100 ms 上限内。
+
 <a id="retrieval-defaults-and-rollback"></a>
 
 ## 检索默认值与回退
 
-这两档配置适用于所有嵌入后端。规划结果的 `include_recent` 为真时使用时间档，例如带时间窗、续做或询问刚才发生的事。其余请求和没有规划的调用使用默认档。
+自动 Context Index 的两档配置适用于所有嵌入后端。规划结果的 `include_recent` 为真时使用时间档，例如带时间窗、续做或询问刚才发生的事。其余请求和没有规划的调用使用默认档。
 
 | 档名 | 会话与记忆余弦门槛 | 融合 | α | 融合阈值 |
 | --- | --- | --- | --- | --- |

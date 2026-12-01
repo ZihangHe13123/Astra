@@ -73,12 +73,25 @@ references, and observations retain provenance, confidence, and lifecycle
 metadata. Core Markdown and the saved-memory index are always visible. Other
 records reach the model in two ways: automatically only through the Context
 Index (`session` or `all` mode, below), and on demand when the model calls
-`memory(action="search")`. With the Context Index off, nothing is recalled into
-a turn. Search uses the Context Index's query rules (conversational words
+`memory(action="search")`. Disabling the Context Index turns off automatic
+recall. On-demand search uses the Context Index's query rules (conversational words
 dropped, short Chinese words kept whole, a relative date such as 上周 read as a
 time window) and lists up to eight current memories for all projects and the
-current one, best match first, each with its date. When no memory contains two
-of the query's words, memories containing any one of them are listed.
+current one, best match first, each with its date. The default hybrid search
+(recipe B) combines ranked word matches and local vector matches with RRF
+and a 0.75 cosine floor. When strict lookup is empty, R1 lowers the minimum
+to one matching query term. Set `ASTRA_MEMORY_SEARCH_MODE=lexical` to restore the
+earlier ordering. Both modes check each record again after Hindsight returns
+and drop invalid versions. Turning embeddings off selects lexical mode. A
+temporarily unavailable vector lane falls back to words and explains an empty result.
+Within one process only one simultaneous encode can acquire the encoder lock.
+The other requests use word matches for that search.
+
+B passed all 11 development guardrails. Warm model-query reachable R@8 rose
+by 3.76 percentage points (95% interval +0.77 to +6.98). This evidence covers the
+development set only. Recipe C scored higher overall and failed the `implicit_need`
+guardrail. Live shared-MLX p95 increased by 58.71–62.92 ms across the four warm
+model-query cells. [Search settings and timings](context-index-platforms.md#explicit-memory-search)
 
 Personal facts and corrections are written through the model's memory tools or
 explicit `/memory` commands. When something changes, Astra revises the memory:
