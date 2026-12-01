@@ -468,6 +468,13 @@ def register_browser_tools(
                         f"({editor['verification']}). Do not paste again or rewrite it through another channel. "
                         "Read this editor ref with browser_read once the tab is visible or the editor is scrolled; report any difference."
                     )}
+                if editor["verification"] == "pending":
+                    payload["continuation"]["instruction"] = (
+                        "The editor has not applied the paste yet and may still apply it later, for example after a browser "
+                        "permission prompt is answered. Do not paste again or write through another channel. "
+                        "If a browser prompt is showing, ask the user to answer it (Block keeps the clipboard private), "
+                        "then read this editor ref."
+                    )
             elif payload.get("status") == "unsupported_operation":
                 payload["continuation"] = {"next_step": "use_available_channel", "repeat_input": False,
                     "instruction": payload.get("recovery_hint", "This operation is unavailable; do not change CSS/ref syntax or retry it.")}

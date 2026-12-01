@@ -1328,3 +1328,29 @@ def test_partial_editor_render_has_no_exact_value_comparison(checked_registry):
     result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "same text"}))
     payload = json.loads(result["output"].split("): ", 1)[1])
     assert payload["value_comparison"]["exact_match"] is None
+
+
+def test_pending_editor_paste_directs_the_user_to_the_prompt_then_a_read(checked_registry):
+    reg, backend, _manager, tab_id = checked_registry
+
+    async def fill(selector, **kwargs):
+        backend.calls.append(selector)
+        return json.dumps({
+            "status": "observed", "verified": False, "value": "old", "valueTruncated": False,
+            "editor": {"kind": "monaco", "route": "paste", "verification": "pending"},
+            "after": {"url": "https://example.test/form", "elements": []},
+        })
+
+    backend.interactive_fill = fill
+    result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "new"}))
+    payload = json.loads(result["output"].split("): ", 1)[1])
+    assert backend.calls == ["ref:a"]
+    assert payload["continuation"] == {
+        "next_step": "read_editor", "repeat_input": False,
+        "instruction": (
+            "The editor has not applied the paste yet and may still apply it later, for example after a browser "
+            "permission prompt is answered. Do not paste again or write through another channel. "
+            "If a browser prompt is showing, ask the user to answer it (Block keeps the clipboard private), "
+            "then read this editor ref."
+        ),
+    }

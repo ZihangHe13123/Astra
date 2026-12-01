@@ -874,3 +874,33 @@ test('after refs remember the full rendered text beyond the returned value limit
   assert.equal((await f.call('fill',{ref:longRef,text:'third'})).status,'stale_snapshot');
   assert.equal(f.state.pastes,1);
 });
+
+for(const kind of Object.keys(editorDOM)) {
+  test(kind+' pending paste blocks both routes until the render changes',async t=>{
+    const f=codeFixture(t,kind);
+    let dispatched=0;
+    const hang=e=>{dispatched++;e.stopImmediatePropagation();e.preventDefault();};
+    f.proxy.addEventListener('paste',hang,true);
+    const r=await f.call('fill',{ref:await f.ref(),text:'later'});
+    assert.equal(r.status,'observed');assert.equal(r.verified,false);
+    assert.equal(r.editor.verification,'pending');assert.equal(r.editor.route,'paste');
+    for(const monacoAdapter of [false,true]) {
+      const blocked=await f.call('type',{ref:await f.ref(),text:'again',monacoAdapter});
+      assert.equal(blocked.status,'error');
+      assert.equal(blocked.message,'An earlier paste into this editor may still be pending; read the editor and check for a browser prompt before writing again');
+    }
+    assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
+    assert.equal(dispatched,1);assert.equal(f.state.keys.length,2);
+    f.proxy.removeEventListener('paste',hang,true);
+    f.state.doc='later';f.render();
+    assert.equal((await f.call('type',{ref:await f.ref(),text:'next'})).verified,true);
+    assert.equal(f.state.doc,'next');
+  });
+}
+test('invalidation clears a pending paste guard',async t=>{
+  const f=codeFixture(t);
+  f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+  assert.equal((await f.call('fill',{ref:await f.ref(),text:'one'})).editor.verification,'pending');
+  await f.call('invalidate');
+  assert.equal((await f.call('fill',{ref:await f.ref(),text:'two'})).verified,true);
+});

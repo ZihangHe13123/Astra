@@ -9,6 +9,7 @@
     byte => byte.toString(16).padStart(2, '0')).join('');
   let sequence = 0, frameSequence = 0, generation = 0, refs = new Map(), lastOptions = {};
   let previousClick=null;
+  let pendingPastes=new WeakMap();
   const documentIds = new WeakMap();
   const parent = el => el.parentElement || el.getRootNode()?.host;
   const interactive = 'a[href],button,input,textarea,select,[role],[tabindex],[contenteditable]';
@@ -486,7 +487,7 @@
     if(generation===boundGeneration) previousClick=el;
   }
   async function run(operation,args={}) {
-    if(operation==='invalidate'){uploadEngine?.abort();previousClick=null;generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
+    if(operation==='invalidate'){uploadEngine?.abort();previousClick=null;pendingPastes=new WeakMap();generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
     let dispatched=false, pointer;
     try {
       if(args.expectedOrigin && location.origin!==args.expectedOrigin) throw new Error('Page origin changed; renewed approval required');
@@ -568,9 +569,15 @@
       }
       const before=signature(), identity=targetInfo(described);
       const beforeValue=filling ? (editor?renderedEditor(editor).text:value(el)) : '';
+      if(filling && editor && pendingPastes.has(editor.root)) {
+        if(pendingPastes.get(editor.root).before===beforeValue)
+          throw new Error('An earlier paste into this editor may still be pending; read the editor and check for a browser prompt before writing again');
+        pendingPastes.delete(editor.root);
+      }
       if(filling && editor && target.observedRendered!==undefined && target.observedRendered!==beforeValue)
         throw failure('stale_snapshot','Editor content or view changed since it was observed; observe again');
       const expected=filling?args.text.replace(/\r\n?/g,'\n'):'';
+      const writeGeneration=generation;
       if(filling && editor) {
         editor.proxy.focus({preventScroll:true});
         if(editor.proxy.getRootNode().activeElement!==editor.proxy) throw new Error('Editor refused internal focus');
@@ -607,7 +614,7 @@
       if(!rendered) await nextTask();
       if(filling) {
         forgetRemoved(observer.takeRecords());
-        if(!validTarget(target) || (ref && refs.get(ref)!==target)) throw new Error('Target changed during fill');
+        if(!validTarget(target) || (ref && refs.get(ref)!==target) || (editor && generation!==writeGeneration)) throw new Error('Target changed during fill');
         if(rendered) {
           const {text,coverage}=rendered;
           let status='observed', verified=false, reason;
@@ -616,9 +623,13 @@
             verified=true;
             if(operation==='fill') status='verified';
           } else if(el.ownerDocument.visibilityState==='hidden') reason='deferred';
+          else if(text===beforeValue) {
+            reason='pending';
+            pendingPastes.set(editor.root,{before:beforeValue});
+          }
           else if(coverage==='complete') status='verification_failed';
           else reason=coverage;
-          return {status,verified,target:identity,editor:{kind:editor.kind,coverage,...(reason?{verification:reason}:{})},
+          return {status,verified,target:identity,editor:{kind:editor.kind,route:'paste',coverage,...(reason?{verification:reason}:{})},
             beforeValue:beforeValue.slice(0,12000),value:text.slice(0,12000),valueTruncated:coverage!=='complete' || text.length>12000,
             after:afterSnapshot()};
         }
