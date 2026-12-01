@@ -189,3 +189,77 @@ test('a user-granted tab that leaves its origin is not described',async()=>{
  assert.equal(r.ok,false);assert.doesNotMatch(r.error,/private\.test/);
  assert.deepEqual(f.c.state().grantedTabIds,[]);
 });
+
+const targetToken='0123456789abcdef'.repeat(2);
+const prepareResult={status:'adapter_required',adapter:'monaco',token:targetToken,dispatch_state:'not_dispatched'};
+const postResult={phase:'post',applied:true,matches:true,sameModel:true,value:'a\nb',valueTruncated:false,cursor:{line:2,column:2}};
+async function adapterControl({onPrepare,onMain,onFinish}={}) {
+  const f=fixture();f.c.enable();await f.c.grant(1);
+  const stages=[];
+  f.api.scripting.executeScript=async spec=>{
+    if(spec.files) return [];
+    const stage=spec.world==='MAIN'?'MAIN':spec.args[0];
+    stages.push({stage,spec});
+    if(stage==='editor_adapter_finish') return [{result:onFinish?await onFinish(f,spec):{status:'verified',verified:true}}];
+    if(stage==='MAIN') return onMain?onMain(f,spec):[{result:postResult}];
+    if(onPrepare) await onPrepare(f,spec);
+    return [{result:prepareResult}];
+  };
+  return {...f,stages};
+}
+for(const op of ['fill','type']) {
+  test('controller confines '+op+' to one fixed MAIN call between isolated stages',async()=>{
+    const f=await adapterControl();
+    const r=await f.req(op,1,{selector:'#code',text:'a\r\nb'});
+    assert.deepEqual(f.stages.map(s=>s.stage),[op,'MAIN','editor_adapter_finish']);
+    const [start,main,end]=f.stages.map(s=>s.spec);
+    assert.equal(start.world,'ISOLATED');assert.equal(start.args[1].monacoAdapter,true);
+    assert.deepEqual(main.target,{tabId:1,frameIds:[0]});
+    assert.equal(main.func,(await import('../monaco-adapter.mjs')).monacoAdapterWrite);
+    assert.deepEqual(main.args,[targetToken,'a\nb']);
+    assert.equal(end.world,'ISOLATED');assert.deepEqual(end.args[1],{token:targetToken,result:postResult});
+    assert.equal(r.ok,true);assert.deepEqual(r.result,{status:'verified',verified:true});
+  });
+}
+for(const failure of ['reject','empty','missing-result','null-result']) {
+  test('controller cleans up once after MAIN '+failure+' without fallback',async()=>{
+    const f=await adapterControl({onMain:()=>{
+      if(failure==='reject') throw Error('lost');
+      return failure==='empty'?[]:failure==='missing-result'?[{}]:[{result:null}];
+    }});
+    const r=await f.req('fill',1,{selector:'#code',text:'a\nb'});
+    assert.deepEqual(f.stages.map(s=>s.stage),['fill','MAIN','editor_adapter_finish']);
+    assert.deepEqual(f.stages[2].spec.args[1],{token:targetToken,result:null});
+    assert.equal(r.result.status,'unknown_outcome');assert.equal(r.result.dispatch_state,'unknown');
+    assert.equal(r.result.repeat_input,false);
+  });
+}
+for(const changed of ['grant','origin','paused','stop']) {
+  test('controller rechecks '+changed+' before MAIN',async()=>{
+    const f=await adapterControl({onPrepare:async current=>{
+      if(changed==='grant') await current.c.grant(1);
+      if(changed==='origin') current.tabs.get(1).url='https://other.test/';
+      if(changed==='paused') await current.req('handoff',1);
+      if(changed==='stop') current.c.stop();
+    }});
+    const r=await f.req('fill',1,{selector:'#code',text:'new'});
+    assert.equal(r.ok,false);assert.ok(!f.stages.some(s=>s.stage==='MAIN'));
+    assert.ok(f.stages.filter(s=>s.stage==='editor_adapter_finish').every(s=>s.spec.args[1].result===null));
+  });
+}
+test('controller cannot use a pre result to paste after authorization changed during MAIN',async()=>{
+  const f=await adapterControl({onMain:async current=>{
+    await current.req('handoff',1);
+    return [{result:{phase:'pre',reason:'api_unavailable'}}];
+  }});
+  const r=await f.req('fill',1,{selector:'#code',text:'new'});
+  assert.ok(r.ok===false||r.result.status==='unknown_outcome');
+  assert.equal(f.stages.filter(s=>s.stage==='MAIN').length,1);
+  assert.ok(f.stages.filter(s=>s.stage==='editor_adapter_finish').every(s=>s.spec.args[1].result===null));
+});
+test('ordinary fill remains isolated and adapter finish is not a public operation',async()=>{
+  const f=fixture();f.c.enable();await f.c.grant(1);
+  assert.equal((await f.req('fill',1,{selector:'input',text:'ok'})).result.status,'observed');
+  assert.ok(f.scripts.every(s=>s.world==='ISOLATED'));
+  assert.equal((await f.req('editor_adapter_finish',1,{token:targetToken,result:postResult})).ok,false);
+});

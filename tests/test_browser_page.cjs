@@ -904,3 +904,188 @@ test('invalidation clears a pending paste guard',async t=>{
   await f.call('invalidate');
   assert.equal((await f.call('fill',{ref:await f.ref(),text:'two'})).verified,true);
 });
+
+const marker='data-astra-editor-target';
+const adapterToken='0123456789abcdef0123456789abcdef';
+async function modelFixture(t) {
+  const w=fixture('<main><div id="root"></div></main><input id="focus">');
+  t.after(()=>w.close());
+  const root=w.document.querySelector('#root');
+  const state={value:'old',stops:0,edits:0};
+  const model={getFullModelRange:()=>({endLineNumber:1,endColumn:state.value.length+1}),
+    getValue:eol=>{assert.equal(eol,1);return state.value;}};
+  const editor={getDomNode:()=>root,getModel:()=>model,getOption:id=>{assert.equal(id,0);return false;},
+    pushUndoStop:()=>{state.stops++;},executeEdits:(source,[edit])=>{
+      assert.equal(source,'astra-browser-control');assert.equal(edit.forceMoveMarkers,true);
+      assert.equal(edit.range.endColumn,state.value.length+1);
+      state.value=edit.text;state.edits++;return true;
+    },setSelection:s=>{state.selection={...s};},revealPosition:p=>{state.position={...p};}};
+  const api={getEditors:()=>[editor],EditorOption:{readOnly:0}};
+  w.monaco={editor:api};
+  const {monacoAdapterWrite}=await import('../browser-control-extension/monaco-adapter.mjs');
+  const write=w.eval('('+monacoAdapterWrite.toString()+')');
+  root.setAttribute(marker,adapterToken);
+  w.document.querySelector('input').focus();
+  return {w,root,state,model,editor,api,write:(token=adapterToken,text='new')=>JSON.parse(JSON.stringify(write(token,text)))};
+}
+test('fixed adapter writes the single exact DOM match and returns only model evidence',async t=>{
+  const f=await modelFixture(t);
+  f.api.getEditors=()=>[{...f.editor,getDomNode:()=>f.root.parentNode},f.editor];
+  assert.deepEqual(f.write(),{phase:'post',applied:true,matches:true,sameModel:true,value:'new',valueTruncated:false,cursor:{line:1,column:4}});
+  assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.w.document.activeElement.id,'focus');
+  assert.deepEqual([f.state.stops,f.state.edits],[2,1]);
+  assert.deepEqual(f.state.selection,{startLineNumber:1,startColumn:4,endLineNumber:1,endColumn:4});
+  assert.deepEqual(f.state.position,{lineNumber:1,column:4});
+});
+for(const [reason,configure] of [
+  ['ambiguous',f=>{f.api.getEditors=()=>[f.editor,f.editor];}],
+  ['editor_not_found',f=>{f.api.getEditors=()=>[{...f.editor,getDomNode:()=>f.root.parentNode}];}],
+  ['target_not_found',f=>f.root.removeAttribute(marker)],
+  ['api_unavailable',f=>{delete f.api.getEditors;}],
+  ['api_unavailable',f=>{delete f.api.EditorOption.readOnly;}],
+  ['no_model',f=>{f.editor.getModel=()=>null;}],
+  ['readonly',f=>{f.editor.getOption=()=>true;}],
+]) {
+  test('fixed adapter preflight '+reason,async t=>{
+    const f=await modelFixture(t);configure(f);
+    assert.deepEqual(f.write(),{phase:'pre',reason});
+    assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.state.edits,0);
+  });
+}
+test('fixed adapter rejects invalid arguments before touching the DOM',async t=>{
+  const f=await modelFixture(t);
+  for(const [token,text] of [['bad','x'],[adapterToken.toUpperCase(),'x'],[adapterToken,4],[adapterToken,'x'.repeat(12001)],[adapterToken,'a\rb']])
+    assert.deepEqual(f.write(token,text),{phase:'pre',reason:'invalid_arguments'});
+  assert.equal(f.root.getAttribute(marker),adapterToken);assert.equal(f.state.edits,0);
+});
+for(const [method,phase] of [['pushUndoStop','pre'],['executeEdits','post']]) {
+  test('fixed adapter '+method+' exception reports '+phase,async t=>{
+    const f=await modelFixture(t);f.editor[method]=()=>{throw Error('x'.repeat(300));};
+    assert.deepEqual(f.write(),{phase,reason:'exception',message:'x'.repeat(200)});
+    assert.equal(f.root.hasAttribute(marker),false);
+  });
+}
+test('fixed adapter readback reflects the model supplied by the page',async t=>{
+  const f=await modelFixture(t);
+  f.editor.executeEdits=()=>true;f.model.getValue=()=>'new';
+  assert.equal(f.write().matches,true);assert.equal(f.state.value,'old');
+  assert.equal(f.root.hasAttribute(marker),false);
+});
+
+async function prepareAdapter(f,operation='fill',text='new') {
+  const ref=await f.ref(), focus=f.w.document.activeElement;
+  const r=await f.call(operation,{ref,text,monacoAdapter:true});
+  assert.equal(r.status,'adapter_required');assert.equal(r.adapter,'monaco');
+  assert.match(r.token,/^[a-f0-9]{32}$/);assert.equal(r.dispatch_state,'not_dispatched');
+  assert.equal(f.root.getAttribute(marker),r.token);assert.equal(f.w.document.activeElement,focus);
+  assert.deepEqual([f.state.pastes,f.state.keys.length],[0,0]);
+  return {ref,token:r.token};
+}
+const modelReceipt={phase:'post',applied:true,matches:true,sameModel:true,value:'new',valueTruncated:false,cursor:{line:1,column:4}};
+for(const operation of ['fill','type']) {
+  test('isolated '+operation+' completes from model evidence without a paste',async t=>{
+    const f=codeFixture(t);
+    const {token}=await prepareAdapter(f,operation);
+    const r=await f.call('editor_adapter_finish',{token,result:modelReceipt});
+    assert.equal(r.status,operation==='fill'?'verified':'observed');assert.equal(r.verified,true);
+    assert.equal(r.value,'new');assert.equal(r.beforeValue,'old code');assert.equal(r.valueTruncated,false);
+    assert.deepEqual({...r.editor},{kind:'monaco',route:'api',verification:'model',coverage:'complete'});
+    assert.equal(r.after.elements.find(e=>e.editor).value,'old code');
+    assert.equal(f.state.pastes,0);assert.equal(f.root.hasAttribute(marker),false);
+  });
+}
+for(const reason of ['api_unavailable','editor_not_found','target_not_found','no_model','ambiguous','exception','readonly','invalid_arguments']) {
+  test('isolated adapter finish handles pre '+reason,async t=>{
+    const f=codeFixture(t);const {token}=await prepareAdapter(f);
+    const result={phase:'pre',reason,...(reason==='exception'?{message:'failed'}:{})};
+    const r=await f.call('editor_adapter_finish',{token,result});
+    assert.equal(f.root.hasAttribute(marker),false);
+    if(['readonly','invalid_arguments'].includes(reason)) {
+      assert.equal(r.status,'error');assert.equal(f.state.pastes,0);
+      if(reason==='readonly') assert.equal(r.message,'Target is readonly');
+    } else {
+      assert.equal(r.verified,true);assert.equal(r.editor.route,'paste');
+      assert.deepEqual({...r.editor.adapter},{reason});assert.equal(f.state.pastes,1);
+    }
+  });
+}
+for(const field of ['applied','matches','sameModel']) {
+  test('isolated adapter post '+field+' false never retries',async t=>{
+    const f=codeFixture(t);const {token}=await prepareAdapter(f);
+    const r=await f.call('editor_adapter_finish',{token,result:{...modelReceipt,[field]:false,value:'readback'}});
+    assert.equal(r.status,'verification_failed');assert.equal(r.verified,false);
+    assert.equal(r.editor.route,'api');assert.equal(r.editor.verification,'model_mismatch');assert.equal(r.value,'readback');
+    assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.state.pastes,0);
+  });
+}
+test('isolated adapter loses no marker and never pastes after missing or malformed results',async t=>{
+  for(const result of [null,{}, {phase:'post',reason:'exception',message:'lost'}, {phase:'post',applied:true},
+    {phase:'pre'}, {phase:'pre',reason:'unexpected'}, {...modelReceipt,matches:'true'}]) {
+    const f=codeFixture(t);const {token}=await prepareAdapter(f);
+    const r=await f.call('editor_adapter_finish',{token,result});
+    assert.equal(r.status,'unknown_outcome');assert.equal(f.state.pastes,0);assert.equal(f.root.hasAttribute(marker),false);
+  }
+});
+for(const change of ['token','invalidate']) {
+  test('isolated adapter '+change+' preserves pre versus uncertain post',async t=>{
+    for(const pre of [true,false]) {
+      const f=codeFixture(t);let {token}=await prepareAdapter(f);
+      if(change==='token') token='0'.repeat(32);
+      else {await f.call('invalidate');assert.equal(f.root.hasAttribute(marker),false);}
+      const r=await f.call('editor_adapter_finish',{token,result:pre?{phase:'pre',reason:'api_unavailable'}:modelReceipt});
+      assert.equal(r.status,pre?'error':'unknown_outcome');assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.state.pastes,0);
+    }
+  });
+}
+test('isolated adapter fallback rechecks the original target before any input',async t=>{
+  for(const change of ['ref','hidden','disabled','readonly','render','clipboard','replacement']) {
+    const f=codeFixture(t);const {token}=await prepareAdapter(f);
+    if(change==='ref') await f.ref();
+    if(change==='hidden') f.root.hidden=true;
+    if(change==='disabled') f.root.setAttribute('inert','');
+    if(change==='readonly') f.proxy.readOnly=true;
+    if(change==='render') {f.state.doc='edited';f.render();}
+    if(change==='clipboard') f.w.DataTransfer=undefined;
+    if(change==='replacement') f.root.replaceWith(f.root.cloneNode(true));
+    const r=await f.call('editor_adapter_finish',{token,result:{phase:'pre',reason:'api_unavailable'}});
+    assert.equal(r.status,['ref','render','replacement'].includes(change)?'stale_snapshot':'error',change);
+    assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.state.pastes,0);
+  }
+});
+test('isolated adapter recognizes EditContext and keeps iframe writes on paste',async t=>{
+  const f=codeFixture(t);f.proxy.outerHTML='<div class="native-edit-context" role="textbox" aria-label="EditContext"></div>';
+  const entry=(await f.call('snapshot',{scope:'editable'})).elements[0];
+  assert.equal(entry.editor?.kind,'monaco');assert.equal(entry.name,'EditContext');
+  const r=await f.call('fill',{ref:entry.ref,text:'new',monacoAdapter:true});
+  assert.equal(r.status,'adapter_required');await f.call('invalidate');
+  const other=codeFixture(t);
+  const doc=frameForm(other.w,'child','');
+  Object.defineProperty(doc.defaultView.navigator,'platform',{value:'MacIntel'});
+  doc.defaultView.DataTransfer=other.w.DataTransfer;doc.defaultView.ClipboardEvent=other.w.ClipboardEvent;
+  doc.body.append(doc.adoptNode(other.root));
+  const pasted=await other.call('fill',{ref:await other.ref(),text:'iframe',monacoAdapter:true});
+  assert.equal(pasted.verified,true);assert.equal(pasted.editor.route,'paste');assert.equal(other.state.pastes,1);
+});
+
+test('queued adapter finish retains its pre or post boundary across invalidation',async t=>{
+  for(const result of [{phase:'pre',reason:'api_unavailable'},modelReceipt]) {
+    const f=codeFixture(t);const {token}=await prepareAdapter(f);
+    const finish=f.call('editor_adapter_finish',{token,result});
+    await f.call('invalidate');
+    assert.equal((await finish).status,result.phase==='pre'?'error':'unknown_outcome');
+    assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.state.pastes,0);
+  }
+});
+test('adapter fallback from a CSS target also respects an intervening pending paste',async t=>{
+  const f=codeFixture(t);
+  const prepared=await f.call('fill',{selector:'#proxy',monacoAdapter:true,text:'prepared'});
+  assert.equal(prepared.status,'adapter_required');
+  const second=await f.call('fill',{selector:'#editor',monacoAdapter:true,text:'another'});
+  assert.equal(second.status,'error');assert.equal(f.root.getAttribute(marker),prepared.token);
+  f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+  const intervening=await f.call('fill',{selector:'#editor',text:'possible late write'});
+  assert.equal(intervening.editor.verification,'pending');
+  const r=await f.call('editor_adapter_finish',{token:prepared.token,result:{phase:'pre',reason:'api_unavailable'}});
+  assert.equal(r.status,'error');assert.match(r.message,/earlier paste/);
+  assert.equal(f.state.keys.length,2);assert.equal(f.root.hasAttribute(marker),false);
+});

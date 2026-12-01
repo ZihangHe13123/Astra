@@ -10,6 +10,7 @@
   let sequence = 0, frameSequence = 0, generation = 0, refs = new Map(), lastOptions = {};
   let previousClick=null;
   let pendingPastes=new WeakMap();
+  let pendingAdapter=null;
   const documentIds = new WeakMap();
   const parent = el => el.parentElement || el.getRootNode()?.host;
   const interactive = 'a[href],button,input,textarea,select,[role],[tabindex],[contenteditable]';
@@ -21,7 +22,7 @@
   const editable = el => contentEditable(el) || el.tagName === 'TEXTAREA' ||
     (el.tagName === 'INPUT' && ['text','search','email','url','tel','number'].includes(el.type));
   const editors = {
-    monaco: {root:'.monaco-editor',proxy:'textarea.inputarea',lines:'.view-lines .view-line',
+    monaco: {root:'.monaco-editor',proxy:'textarea.inputarea, .native-edit-context',lines:'.view-lines .view-line',
       numbers:'.margin-view-overlays .line-numbers',viewport:'.monaco-scrollable-element.editor-scrollable'},
     cm5: {root:'.CodeMirror',proxy:'textarea',lines:'.CodeMirror-code pre.CodeMirror-line',
       numbers:'.CodeMirror-code .CodeMirror-linenumber',viewport:'.CodeMirror-scroll'},
@@ -32,7 +33,7 @@
   };
   const editorRoots=Object.values(editors).map(spec=>spec.root).join(',');
   function codeEditor(el) {
-    if(!el.matches(editorRoots+',textarea,.cm-content')) return null;
+    if(!el.matches(editorRoots+',textarea,.native-edit-context,.cm-content')) return null;
     const root=el.closest(editorRoots);
     if(!root) return null;
     const [kind,spec]=Object.entries(editors).find(([,spec])=>root.matches(spec.root));
@@ -486,10 +487,49 @@
     // still observes the result of that completed click.
     if(generation===boundGeneration) previousClick=el;
   }
-  async function run(operation,args={}) {
-    if(operation==='invalidate'){uploadEngine?.abort();previousClick=null;pendingPastes=new WeakMap();generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
+  function clearAdapter() {
+    const pending=pendingAdapter;
+    pendingAdapter=null;
+    if(pending) pending.target.editor.root.removeAttribute('data-astra-editor-target');
+    return pending;
+  }
+  async function finishAdapter({token,result,expectedOrigin}) {
+    const pending=clearAdapter();
+    const unknown={status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false};
+    if(!pending || token!==pending.token || pending.generation!==generation)
+      return result?.phase==='pre'?{status:'error',message:'编辑器适配器状态已变化，请重新观察'}:unknown;
+    if(result?.phase==='pre') {
+      const {reason}=result;
+      const allowed=['invalid_arguments','target_not_found','api_unavailable','editor_not_found','ambiguous','no_model','readonly','exception'];
+      const keys=reason==='exception'?['phase','reason','message']:['phase','reason'];
+      if(!allowed.includes(reason) || Object.keys(result).some(key=>!keys.includes(key)) ||
+         (reason==='exception' && (typeof result.message!=='string' || result.message.length>200))) return unknown;
+      if(reason==='readonly') return {status:'error',message:'Target is readonly'};
+      if(reason==='invalid_arguments') return {status:'error',message:'Invalid editor adapter arguments'};
+      // Retain the original element even for a CSS selector. A replacement
+      // that now matches the selector must never receive the fallback paste.
+      const receipt=await run(pending.operation,{ref:pending.ref,text:pending.expected,expectedOrigin},pending);
+      return {...receipt,editor:{kind:'monaco',...receipt.editor,route:'paste',adapter:{reason}}};
+    }
+    if(result?.phase!=='post' || result.reason!==undefined ||
+       ![result.applied,result.matches,result.sameModel,result.valueTruncated].every(v=>typeof v==='boolean') ||
+       typeof result.value!=='string' || result.value.length>12000 ||
+       ![result.cursor?.line,result.cursor?.column].every(v=>Number.isSafeInteger(v) && v>=1)) return unknown;
+    const verified=result.applied && result.matches && result.sameModel;
+    try {
+      await nextTask();
+      if(pending.generation!==generation) return unknown;
+      const {coverage}=renderedEditor(pending.target.editor);
+      return {status:verified?(pending.operation==='fill'?'verified':'observed'):'verification_failed',verified,
+        target:targetInfo(pending.target),editor:{kind:'monaco',route:'api',verification:verified?'model':'model_mismatch',coverage},
+        value:result.value,valueTruncated:result.valueTruncated,beforeValue:pending.beforeValue.slice(0,12000),after:afterSnapshot()};
+    } catch {return unknown;}
+  }
+  async function run(operation,args={},fallback=null) {
+    if(operation==='invalidate'){uploadEngine?.abort();clearAdapter();previousClick=null;pendingPastes=new WeakMap();generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
     let dispatched=false, pointer;
     try {
+      if(operation==='editor_adapter_finish') return await finishAdapter(args);
       if(args.expectedOrigin && location.origin!==args.expectedOrigin) throw new Error('Page origin changed; renewed approval required');
       if(operation==='snapshot') {uploadEngine?.abort();return snapshot(args);}
       if(operation.startsWith('upload_')) {
@@ -510,9 +550,9 @@
       if(!['click','type','fill','read','select','probe'].includes(operation)) throw new Error('Unsupported operation');
       const ref=args.ref || (typeof args.selector==='string' && args.selector.startsWith('ref:') ? args.selector.slice(4) : '');
       let target;
-      if(ref) {
-        forgetRemoved(observer.takeRecords());target=refs.get(ref);
-        if(!target || !validTarget(target)) throw failure('stale_snapshot','Reference expired; request a fresh snapshot');
+      if(ref || fallback) {
+        forgetRemoved(observer.takeRecords());target=fallback?fallback.target:refs.get(ref);
+        if(!target || !validTarget(target) || (ref && refs.get(ref)!==target)) throw failure('stale_snapshot','Reference expired; request a fresh snapshot');
         if(args.frame_ref && target.frame.frameRef!==args.frame_ref) throw failure('stale_snapshot','Reference belongs to a different frame');
       } else if(operation!=='probe' || args.selector) {
         if(typeof args.selector!=='string' || !args.selector) throw new Error('A ref or CSS selector is required');
@@ -527,6 +567,8 @@
       }
       const {frame}=target, filling=['type','fill'].includes(operation);
       const editor=codeEditor(target.el);
+      if(fallback && editor?.root!==fallback.target.editor.root)
+        throw failure('stale_snapshot','Editor changed before fallback; observe again');
       const el=editor && (filling || operation==='read') ? editor.root : target.el;
       const described={el,frame,editor:editor?.root===el?editor:null};
       const view=el.ownerDocument.defaultView;
@@ -548,8 +590,6 @@
         if(typeof args.text!=='string' || args.text.length>12000) throw new Error('Text must be a string of at most 12000 characters');
         if(editor ? editorReadonly(editor) : el.readOnly || el.getAttribute('aria-readonly')==='true') throw new Error('Target is readonly');
         if(!editor && !editable(el)) throw new Error('Target is not editable');
-        if(editor && (typeof view.ClipboardEvent!=='function' || typeof view.DataTransfer!=='function'))
-          throw new Error('Editor paste requires ClipboardEvent and DataTransfer');
       }
       let option, matchedBy='value';
       if(operation==='select') {
@@ -574,11 +614,23 @@
           throw new Error('An earlier paste into this editor may still be pending; read the editor and check for a browser prompt before writing again');
         pendingPastes.delete(editor.root);
       }
-      if(filling && editor && target.observedRendered!==undefined && target.observedRendered!==beforeValue)
+      const observed=fallback?fallback.beforeValue:target.observedRendered;
+      if(filling && editor && observed!==undefined && observed!==beforeValue)
         throw failure('stale_snapshot','Editor content or view changed since it was observed; observe again');
       const expected=filling?args.text.replace(/\r\n?/g,'\n'):'';
       const writeGeneration=generation;
       if(filling && editor) {
+        if(args.monacoAdapter===true && editor.kind==='monaco' && !frame.owner) {
+          if(pendingAdapter) throw new Error('An editor adapter write is already pending');
+          const token=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,'0')).join('');
+          if(!ref) target={el:editor.root,frame,editor};
+          else target.editor=editor;
+          editor.root.setAttribute('data-astra-editor-target',token);
+          pendingAdapter={token,target,ref,operation,expected,beforeValue,generation};
+          return {status:'adapter_required',adapter:'monaco',token,dispatch_state:'not_dispatched'};
+        }
+        if(typeof view.ClipboardEvent!=='function' || typeof view.DataTransfer!=='function')
+          throw new Error('Editor paste requires ClipboardEvent and DataTransfer');
         editor.proxy.focus({preventScroll:true});
         if(editor.proxy.getRootNode().activeElement!==editor.proxy) throw new Error('Editor refused internal focus');
       }
@@ -755,7 +807,8 @@
     // Revocation takes effect immediately even while a write awaits verification.
     if(operation==='invalidate') return run(operation,args);
     const boundGeneration=generation;
-    const result=pending.then(()=>boundGeneration===generation?run(operation,args):{status:'stale_snapshot',message:'Control invalidated while queued; observe again'});
+    const result=pending.then(()=>boundGeneration===generation || operation==='editor_adapter_finish'
+      ?run(operation,args):{status:'stale_snapshot',message:'Control invalidated while queued; observe again'});
     pending=result.catch(()=>{});return result;
   };
 })();
