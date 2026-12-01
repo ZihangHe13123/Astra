@@ -887,6 +887,7 @@ protocol ActionProviding: AnyObject {
     func validateSaveDestination(_ action: NativeAction) throws
     func currentTargetState() throws -> ActionTargetState
     func element(reference: String, snapshotID: String) -> ActionElement?
+    func focusedBoundTextElement(reference: String, snapshotID: String) -> ActionElement?
     func pointerElement(reference: String, snapshotID: String) -> ActionElement?
     func scrollPressTarget(
         reference: String,
@@ -914,6 +915,7 @@ extension ActionProviding {
     func validateSaveDestination(_ action: NativeAction) throws {
         if action.saveNewCopyTo != nil { throw ActionExecutionError.saveDestinationUnverified }
     }
+    func focusedBoundTextElement(reference _: String, snapshotID _: String) -> ActionElement? { nil }
     func pointerElement(reference _: String, snapshotID _: String) -> ActionElement? { nil }
     func scrollPressTarget(
         reference _: String,
@@ -1512,6 +1514,7 @@ func acquireKeyboardFocus(
 final class SystemActionPerformer: ActionProviding {
     private let state: () throws -> ActionTargetState
     private let lookup: (String, String) -> ActionElement?
+    private let focusedBoundTextLookup: ((String, String) -> ActionElement?)?
     private let pointerLookup: ((String, String) -> ActionElement?)?
     private let scrollPressLookup: ((String, String, AXScrollDirection) -> AXScrollPressTarget?)?
     private let inputPoster: any SyntheticInputPosting
@@ -1540,6 +1543,7 @@ final class SystemActionPerformer: ActionProviding {
     init(
         state: @escaping () throws -> ActionTargetState,
         lookup: @escaping (String, String) -> ActionElement?,
+        focusedBoundTextLookup: ((String, String) -> ActionElement?)? = nil,
         pointerLookup: ((String, String) -> ActionElement?)? = nil,
         scrollPressLookup: ((String, String, AXScrollDirection) -> AXScrollPressTarget?)? = nil,
         inputPoster: any SyntheticInputPosting = UnavailableSyntheticInputPoster(),
@@ -1564,6 +1568,7 @@ final class SystemActionPerformer: ActionProviding {
         self.keyboardOnlyTextProcess = keyboardOnlyTextProcess
         self.state = state
         self.lookup = lookup
+        self.focusedBoundTextLookup = focusedBoundTextLookup
         self.pointerLookup = pointerLookup
         self.scrollPressLookup = scrollPressLookup
         self.inputPoster = inputPoster
@@ -1583,6 +1588,9 @@ final class SystemActionPerformer: ActionProviding {
 
     func currentTargetState() throws -> ActionTargetState { try state() }
     func element(reference: String, snapshotID: String) -> ActionElement? { lookup(reference, snapshotID) }
+    func focusedBoundTextElement(reference: String, snapshotID: String) -> ActionElement? {
+        focusedBoundTextLookup?(reference, snapshotID)
+    }
     func pointerElement(reference: String, snapshotID: String) -> ActionElement? {
         pointerLookup?(reference, snapshotID)
     }

@@ -1409,8 +1409,20 @@ final class ForegroundPlanExecutor {
                         var witness: AXKeyboardRangeWitness?
                         var validateComposition: (() throws -> Void)?
                         if entry.source.kind == .type, let ref = entry.source.elementRef {
-                            guard let element = performer.element(reference: ref, snapshotID: expected.snapshotID)
-                            else { throw ActionExecutionError.staleSnapshot }
+                            let element: ActionElement
+                            if let original = performer.element(reference: ref, snapshotID: expected.snapshotID) {
+                                element = original
+                            } else {
+                                let allowFallback = priorNonWaitInputMayHaveStarted && entry.source.textMatch == nil
+                                guard allowFallback,
+                                      let focused = performer.focusedBoundTextElement(reference: ref, snapshotID: expected.snapshotID)
+                                else {
+                                    logActionRejected("TYPE-ELEMENT index=\(entry.sourceIndex) stale fallback=\(allowFallback ? "unavailable" : "not_allowed")")
+                                    throw ActionExecutionError.staleSnapshot
+                                }
+                                logActionRejected("TYPE-ELEMENT index=\(entry.sourceIndex) source=focused_identity")
+                                element = focused
+                            }
                             if entry.source.textMatch != nil {
                                 witness = try performer.selectedUnicodeWitness(for: entry.source, element: element)
                             }

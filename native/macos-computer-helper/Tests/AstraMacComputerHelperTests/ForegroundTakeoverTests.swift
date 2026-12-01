@@ -2478,6 +2478,81 @@ private func beginFailureConsumesPlanAndCleansUp(_ failure: TakeoverFixture.Fail
     #expect(fixture.log.values == ["keyboard_down", "keyboard_up", "keyboard_down", "keyboard_up"])
 }
 
+private func runRelocatedBoundType(
+    _ fixture: MixedForegroundKeyboardFixture,
+    afterSelectAll: Bool = true,
+    matchingText: Bool = false,
+    leaveFieldAtLookup: Bool = false
+) throws -> PIDTargetedActionResult {
+    let state = fixture.focusState
+    let original = state.value
+    let moved = KeyboardFocusAuthority(identityToken: original.identityToken,
+        bounds: original.bounds.offsetBy(dx: 0, dy: 20), role: original.role, subrole: original.subrole)
+    let move = { state.value = moved }
+    fixture.poster.onKeyboardUp = move
+    fixture.performer.strictFieldLookup = {
+        if !afterSelectAll { move() }
+        if leaveFieldAtLookup {
+            // The checkpoint allowed the moved field. Focus leaves it before the type lookup.
+            state.value = KeyboardFocusAuthority(identityToken: "ax:other", bounds: moved.bounds,
+                role: moved.role, subrole: moved.subrole)
+        }
+        return state.value == original ? ActionElement(element: nil, bounds: original.bounds,
+            role: original.role, subrole: original.subrole, actions: []) : nil
+    }
+    fixture.performer.focusedFieldLookup = {
+        guard state.value.identityToken == original.identityToken else { return nil }
+        return ActionElement(element: nil, bounds: state.value.bounds,
+            role: state.value.role, subrole: state.value.subrole, actions: [])
+    }
+    var entries: [PlannedDispatchEntry] = []
+    if afterSelectAll {
+        entries.append(PlannedDispatchEntry(sourceIndex: 0, source: .keypress(key: "a", modifiers: ["command"]),
+            backend: .foregroundKeyboard, actionClass: .text, resolved: nil, targetKeyboardFocus: original))
+    }
+    let type = matchingText
+        ? try NativeAction.parse(.object(["type": .string("type"), "element_ref": .string("field"),
+            "target_text": .string("old"), "text": .string("A中B")]))
+        : NativeAction.type(text: "A中B", elementRef: "field")
+    entries.append(PlannedDispatchEntry(sourceIndex: entries.count, source: type,
+        backend: .foregroundKeyboard, actionClass: .text, resolved: nil, targetKeyboardFocus: original))
+    return fixture.executor.run(expected: fixture.guardValue, application: fixture.application,
+        lease: fixture.activity.lease, entries: entries)
+}
+
+@Test func relocatedBoundTypePostsEveryCharacterAfterSelectAll() throws {
+    let fixture = MixedForegroundKeyboardFixture(keyboardEnabled: true, genericForeground: true)
+    let result = try runRelocatedBoundType(fixture)
+    #expect(result.error == nil && result.cooperativeError == nil)
+    #expect(result.lastAcknowledgedAction == 1 && result.outcomes.map(\.ok) == [true, true])
+    #expect(fixture.performer.focusedFieldLookups == 1)
+    #expect(fixture.poster.events == [.virtualKeyDown(0, .maskCommand), .virtualKeyUp(0, .maskCommand)]
+        + "A中B".flatMap { [.unicodeKeyDown(Array(String($0).utf16)), .unicodeKeyUp(Array(String($0).utf16))] })
+}
+
+@Test func relocatedBoundTypeStopsIfFocusLeavesDuringLookup() throws {
+    let fixture = MixedForegroundKeyboardFixture(keyboardEnabled: true, genericForeground: true)
+    let result = try runRelocatedBoundType(fixture, leaveFieldAtLookup: true)
+    #expect(result.error == .unknownOutcome && result.lastAcknowledgedAction == 0)
+    #expect(result.outcomes.last?.index == 1 && result.outcomes.last?.ok == false)
+    #expect(fixture.poster.events == [.virtualKeyDown(0, .maskCommand), .virtualKeyUp(0, .maskCommand)])
+}
+
+@Test func relocatedBoundTypeFirstInputRequiresSnapshotGeometry() throws {
+    let fixture = MixedForegroundKeyboardFixture(keyboardEnabled: true, genericForeground: true)
+    let result = try runRelocatedBoundType(fixture, afterSelectAll: false)
+    #expect(result.error == .staleSnapshot && result.lastAcknowledgedAction == -1)
+    #expect(fixture.poster.events.isEmpty && fixture.performer.focusedFieldLookups == 0)
+}
+
+@Test func relocatedBoundTypeWithTextMatchRequiresSnapshotGeometry() throws {
+    let fixture = MixedForegroundKeyboardFixture(keyboardEnabled: true, genericForeground: true)
+    let result = try runRelocatedBoundType(fixture, matchingText: true)
+    #expect(result.error == .unknownOutcome && result.lastAcknowledgedAction == 0)
+    #expect(fixture.performer.focusedFieldLookups == 0)
+    #expect(fixture.poster.events == [.virtualKeyDown(0, .maskCommand), .virtualKeyUp(0, .maskCommand)])
+}
+
 @Test func boundTextFieldEntryStopsWhenFocusMovedToAnotherField() {
     let fixture = MixedForegroundKeyboardFixture(keyboardEnabled: true, keyboardPrefixFocusChange: true)
     let bound = PlannedDispatchEntry(sourceIndex: 1, source: .keypress(key: "return", elementRef: "field"),
@@ -3405,6 +3480,7 @@ private final class MixedForegroundKeyboardFixture {
         keyboardPrefixFocusChange: Bool = false,
         failKeyboardDownBeforeInput: Bool = false,
         pauseBeforeKeyboardEvent: Bool = false,
+        genericForeground: Bool = false,
         textTransitionAt: Int? = nil
     ) {
         let focus = focusState.value
@@ -3500,6 +3576,7 @@ private final class MixedForegroundKeyboardFixture {
         let keyboardExecutor = ForegroundKeyboardExecutor(
             poster: poster,
             compatibility: registry,
+            genericForegroundEnabled: genericForeground,
             activity: activity,
             validator: validator,
             secureInput: MixedForegroundKeyboardSecureInput(),
@@ -3628,7 +3705,20 @@ private final class MixedForegroundKeyboardPerformer: ActionProviding {
         )
     }
 
-    func element(reference _: String, snapshotID _: String) -> ActionElement? { nil }
+    var strictFieldLookup: (() -> ActionElement?)?
+    var focusedFieldLookup: (() -> ActionElement?)?
+    var focusedFieldLookups = 0
+
+    func element(reference: String, snapshotID: String) -> ActionElement? {
+        guard reference == "field", snapshotID == guardValue.snapshotID else { return nil }
+        return strictFieldLookup?()
+    }
+
+    func focusedBoundTextElement(reference: String, snapshotID: String) -> ActionElement? {
+        focusedFieldLookups += 1
+        guard reference == "field", snapshotID == guardValue.snapshotID else { return nil }
+        return focusedFieldLookup?()
+    }
 
     func pointerElement(reference: String, snapshotID: String) -> ActionElement? {
         guard reference == "pointer", snapshotID == guardValue.snapshotID else { return nil }

@@ -3510,6 +3510,22 @@ final class SystemWindowObserver: WindowObserving {
                     windowBounds: snapshotContext.guardValue.bounds
                 )
             },
+            focusedBoundTextLookup: { [weak self] reference, requestedSnapshotID in
+                guard let self, requestedSnapshotID == snapshotContext.guardValue.snapshotID,
+                      let retained = snapshotContext.references[reference], retained.element != nil,
+                      retained.role == kAXTextFieldRole as String || retained.role == kAXTextAreaRole as String,
+                      let root = target.axElement,
+                      let focused = self.currentFocusedAXElement(in: AXUIElementCreateApplication(target.pid))
+                else { return nil }
+                let current = self.readActionElement(snapshotElement: retained, target: target,
+                    windowBounds: snapshotContext.guardValue.bounds) { element, _ in
+                    CFEqual(focused, element) && focusedElementBelongsToExactAXRoot(element: element, root: root, pid: target.pid)
+                }
+                guard let current, current.roleResult.status == .complete, current.roleResult.value == retained.role,
+                      current.subroleResult.status == .complete, current.subroleResult.value == retained.subrole,
+                      !current.isSecure else { return nil }
+                return current
+            },
             pointerLookup: { [weak self] reference, requestedSnapshotID in
                 guard requestedSnapshotID == snapshotContext.guardValue.snapshotID,
                       let snapshotElement = snapshotContext.references[reference]
@@ -4239,6 +4255,16 @@ final class SystemWindowObserver: WindowObserving {
         windowBounds: CGRect,
         requiresExactBounds: Bool = false
     ) -> ActionElement? {
+        readActionElement(snapshotElement: snapshotElement, target: target, windowBounds: windowBounds) { _, bounds in
+            requiresExactBounds ? pointerSafeRegionBoundsMatch(bounds, snapshotElement.bounds)
+                : approximatelyEqual(bounds, snapshotElement.bounds)
+        }
+    }
+
+    private func readActionElement(
+        snapshotElement: SnapshotElement, target: WindowTarget, windowBounds: CGRect,
+        validate: (AXUIElement, CGRect) -> Bool
+    ) -> ActionElement? {
         guard let element = snapshotElement.element,
               let globalBounds = AXNodeReader.frameAttribute(element)
         else { return nil }
@@ -4248,10 +4274,7 @@ final class SystemWindowObserver: WindowObserving {
             width: globalBounds.width,
             height: globalBounds.height
         )
-        guard requiresExactBounds
-            ? pointerSafeRegionBoundsMatch(localBounds, snapshotElement.bounds)
-            : approximatelyEqual(localBounds, snapshotElement.bounds)
-        else { return nil }
+        guard validate(element, localBounds) else { return nil }
         let role = AXNodeReader.stringAttribute(element, kAXRoleAttribute)
         if applicationMenuRole(role.value) {
             guard let root = target.axElement, axSubtreeBelongsToWindow(element, window: root, pid: target.pid)
