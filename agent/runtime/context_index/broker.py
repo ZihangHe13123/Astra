@@ -25,6 +25,7 @@ from .models import (
     ContextIndexTrace,
     EvidenceResult,
     RecommendationCandidate,
+    SourceLocator,
     SourceResult,
 )
 from .ranking import ContextHandleRegistry, INDEX_TOKEN_BUDGET, render_selection, _normalized
@@ -33,7 +34,8 @@ from .query import DEFAULT_MAX_ITEMS, QueryPlan, plan_query
 from .diagnostics import CHANNELS, ERROR_CATEGORIES, format_retrieval_strategy, trace_metadata
 from .retrieval_config import RetrievalConfig, RetrievalStrategy, resolve_retrieval_config
 from .record_source import RecordSource
-from .session_source import _public_summary
+from . import memory_chains
+from .session_source import SessionRecommendationSource, _public_summary
 from .feedback import FeedbackStore, item_key, scope_key, OUTCOMES
 from ..token_estimator import estimate_value_tokens
 from ..tool_execution import PartialResult
@@ -186,6 +188,7 @@ class ContextIndexBroker:
         self._open_tokens: dict[str, int] = {}
         self._record_sources: dict[str, RecordSource] = {}
         self._plans: dict[str, QueryPlan] = {}
+        self._chain_readers: dict[str, memory_chains.ChainReader] = {}
         self._inflight: dict[str, asyncio.Task[ContextIndexPack]] = {}
         self._waiters: dict[asyncio.Task[ContextIndexPack], int] = {}
         self._task_tokens: dict[asyncio.Task[ContextIndexPack], str] = {}
@@ -429,6 +432,16 @@ class ContextIndexBroker:
                     )
                 )
             all_rows = tuple(row for row, _candidate in issued)
+            if memory_chains.enabled() and memory_path is not None and isinstance(self.session_source, SessionRecommendationSource):
+                reader = memory_chains.ChainReader(memory_path, self.session_source.database_path, workspace, _as_datetime(now))
+                ids = [c.locator.secondary for _, c in issued if c.locator.kind == "session_message"]
+                resolution = await asyncio.to_thread(reader.resolve, ids, 30) if ids else memory_chains.ChainResult()
+                if not self._owns_generation(request_id, request_token, generation):
+                    self._expire_generation(request_id, request_token)
+                    return ContextIndexPack(request_id=request_id, rendered="")
+                self._chain_readers[request_token] = reader
+                trace.memory_chains = dict(resolution.counts)
+                all_rows = self._attach_chain_notes(issued, resolution, request_token)
             rendered_selection, visible_rows = render_selection(
                 all_rows, _as_datetime(now), self.char_budget, omissions=trace.render_omissions,
             )
@@ -447,6 +460,9 @@ class ContextIndexBroker:
                 }
                 for row in rows:
                     self._handle_requests[row.handle] = (request_id, request_token)
+                    for note in row.memory_chain:
+                        if note.handle:
+                            self._handle_requests[note.handle] = (request_id, request_token)
             trace.displayed.extend(rows)
             trace.latency_ms = (time.monotonic() - started) * 1_000
             trace.rendered_chars = len(rendered_selection)
@@ -464,6 +480,7 @@ class ContextIndexBroker:
             )
             self._registry.expire_request(request_token)
             self._plans.pop(request_token, None)
+            self._chain_readers.pop(request_token, None)
             self._record_sources.pop(request_token, None)
             self._remove_handle_mappings(request_id, request_token)
             trace.displayed.clear()
@@ -476,6 +493,25 @@ class ContextIndexBroker:
             if owns_generation:
                 self._remember(request_id, pack, trace)
             return pack
+
+    def _attach_chain_notes(
+        self, issued: Sequence[tuple[ContextIndexRow, RecommendationCandidate]],
+        resolution: memory_chains.ChainResult, request_token: str,
+    ) -> tuple[ContextIndexRow, ...]:
+        handles = {row.memory_id: row.handle for row, _ in issued if row.memory_id}
+        rows = []
+        for row, candidate in issued:
+            notes = []
+            if candidate.locator.kind == "session_message":
+                for note in resolution.notes.get(candidate.locator.secondary, ()):
+                    if note.change == "revised":
+                        if note.memory_id not in handles:
+                            locator = SourceLocator("memory_record", note.memory_id, revision=note.revision)
+                            handles[note.memory_id] = self._registry.issue_locator(request_token, "memory", locator)
+                        note = replace(note, handle=handles[note.memory_id])
+                    notes.append(note)
+            rows.append(replace(row, memory_chain=tuple(notes)) if notes else row)
+        return tuple(rows)
 
     async def _read_sources(
         self,
@@ -695,6 +731,15 @@ class ContextIndexBroker:
         self._open_calls[request_id] = self._open_calls.get(request_id, 0) + 1
         sections: list[tuple[str, str, str, tuple[str, ...]]] = []
         statuses: list[tuple[str, str]] = []
+        open_notes = memory_chains.ChainResult()
+        reader = self._chain_readers.get(request_token)
+        if reader is not None:
+            open_notes = reader.resolve((e.locator.secondary for e in entries if e and e.source == "session"), 30)
+            trace = self._traces.get(request_id)
+            if trace is not None:
+                for reason, count in open_notes.counts.items():
+                    key = "open_" + reason
+                    trace.memory_chains[key] = trace.memory_chains.get(key, 0) + count
         for handle, entry in zip(handles, entries, strict=True):
             assert entry is not None
             source = (self._record_sources.get(request_token) if entry.source == "memory" else
@@ -706,7 +751,11 @@ class ContextIndexBroker:
                 "habit": "inferred_pattern",
             }[entry.source]
             try:
-                evidence = source.open(entry.locator, bounded_window, self._plans.get(request_token)) if source is not None else None
+                notes = open_notes.notes.get(entry.locator.secondary, ())
+                if notes and isinstance(source, SessionRecommendationSource):
+                    evidence = source.open(entry.locator, bounded_window, self._plans.get(request_token), notes=notes)
+                else:
+                    evidence = source.open(entry.locator, bounded_window, self._plans.get(request_token)) if source is not None else None
             except BaseException as exc:
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     raise
@@ -890,6 +939,7 @@ class ContextIndexBroker:
         remove_pack: bool = True,
     ) -> None:
         self._registry.expire_request(request_token)
+        self._chain_readers.pop(request_token, None)
         self._record_sources.pop(request_token, None)
         self._plans.pop(request_token, None)
         self._remove_handle_mappings(request_id, request_token)
@@ -921,6 +971,7 @@ class ContextIndexBroker:
         self._open_calls.clear()
         self._open_tokens.clear()
         self._record_sources.clear()
+        self._chain_readers.clear()
         self._plans.clear()
         self._request_tokens.clear()
         self._active_request_id = ""

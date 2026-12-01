@@ -1,6 +1,9 @@
 """On-demand history: Session Recall plus the read-only observation archive."""
 
+from datetime import datetime
 import json
+from collections.abc import Iterable
+from pathlib import Path
 import sqlite3
 from typing import Any
 
@@ -40,6 +43,36 @@ def _render(payload: dict[str, Any], how_to_read_more: str, more_exist: str = ""
     return PartialResult(json.dumps({**payload, "partial": " ".join(notes)}, indent=2, ensure_ascii=False))
 
 
+def _chain_workspace():
+    from ..context_index.workspace import resolve_workspace
+    return resolve_workspace(Path.cwd())
+
+
+def _annotate_messages(sr, messages: Iterable[dict[str, Any]]) -> None:
+    from ..context_index import memory_chains
+
+    if not memory_chains.enabled():
+        return
+    users = [(row, row.get("message_id", row.get("id"))) for row in messages if row.get("role") == "user"]
+    if not users:
+        return
+    from ..memory import default_memory_path
+
+    reader = memory_chains.ChainReader(default_memory_path(), sr.db_path, _chain_workspace(), datetime.now().astimezone())
+    resolution = reader.resolve((n for _, n in users if isinstance(n, int)), 50)
+    if observer := memory_chains.chain_observer.get():
+        observer(dict(resolution.counts))
+    memory_chains.logger.debug("session_search memory chain counts %s", dict(resolution.counts))
+    for row, n in users:
+        notes = resolution.notes.get(n, ()) if isinstance(n, int) else ()
+        if notes:
+            row["later_memory"] = [
+                {"change": note.change, "date": note.date, "memory_id": note.memory_id[:8],
+                 **({"current": note.summary[:120]} if note.change == "revised" else {})}
+                for note in notes
+            ]
+
+
 def _search(query: str = "", limit: int = 3, window: int = 3,
             session_id: str = "", around_message_id: int = 0,
             scroll_window: int = 5, sort: str = "",
@@ -64,7 +97,8 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
             raise ValueError("Scroll requires session_id and a positive around_message_id, without query")
         from agent.runtime.session_recall import SCROLL_ANCHOR_CHARS
 
-        result = _get_sr().scroll(session_id, around_message_id, window=scroll_window)
+        sr = _get_sr()
+        result = sr.scroll(session_id, around_message_id, window=scroll_window)
         if not result.get("window"):
             holder = str(result.get("anchor_session_id") or "")
             return ToolFailure(
@@ -81,6 +115,7 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
                 details={"anchor_session_id": holder} if holder else {},
             )
         result.pop("anchor_session_id", None)
+        _annotate_messages(sr, result["window"])
         return _render({
             "mode": "scroll", "notice": HISTORY_NOTICE,
             **result,
@@ -121,6 +156,7 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
                     sort=sort if sort in {"newest", "oldest"} else None,
                     source_type=source_type, **hidden,
                 )
+                _annotate_messages(sr, (message for match in results for message in (match, *match.get("window_context", []))))
                 at_least = bool(getattr(results, "total_is_lower_bound", False))
                 count_key = "total_matches_at_least" if at_least else "total_matches"
                 total = int(getattr(results, "total", 0))

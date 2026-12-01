@@ -11,6 +11,7 @@ from pathlib import Path
 from ..session_recall import CJK_PAIRS_TABLE, CJK_PAIRS_THROUGH
 from .models import (
     EvidenceResult,
+    MemoryChainNote,
     RecommendationCandidate,
     SourceLocator,
     SourceResult,
@@ -334,6 +335,10 @@ class SessionRecommendationSource:
         self._deadline_ms = deadline_ms
         # Diagnostic-only channel bound for production acceptance fixtures.
         self.max_rows_observed = 0
+
+    @property
+    def database_path(self) -> Path:
+        return self._database_path
 
     def _observe(
         self, rows: Sequence[_PreparedSessionRow]
@@ -1041,7 +1046,8 @@ class SessionRecommendationSource:
                 break
         return tuple(candidates)
 
-    def open(self, locator: SourceLocator, window: int, plan: QueryPlan | None = None) -> EvidenceResult:
+    def open(self, locator: SourceLocator, window: int, plan: QueryPlan | None = None, *,
+             notes: tuple[MemoryChainNote, ...] = ()) -> EvidenceResult:
         empty = EvidenceResult(
             source="session",
             trust_label="historical_context",
@@ -1085,14 +1091,15 @@ class SessionRecommendationSource:
                     (locator.primary, anchor["msg_index"], bounded_window),
                 ).fetchall()
                 rows = list(reversed(before)) + [anchor] + list(after)
+                items = [f"{row['role']}: {str(row['content'] or '')[:_MAX_EVIDENCE_CONTENT_CHARS]}" for row in rows]
+                if notes and anchor["role"] == "user":
+                    from .memory_chains import opened_lines
+                    items[len(before)] = "\n".join([items[len(before)], *opened_lines(notes)])
                 return EvidenceResult(
                     source="session",
                     trust_label="historical_context",
                     title=_bounded_text(anchor["title"], 200) or "Historical session",
-                    items=tuple(
-                        f"{row['role']}: {str(row['content'] or '')[:_MAX_EVIDENCE_CONTENT_CHARS]}"
-                        for row in rows
-                    ),
+                    items=tuple(items),
                 )
         except (FileNotFoundError, _IncompatibleSchema, sqlite3.DatabaseError):
             return empty

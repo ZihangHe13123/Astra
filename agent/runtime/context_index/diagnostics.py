@@ -19,7 +19,10 @@ ERROR_CATEGORIES = frozenset({
     "recency_omitted", "habit_omitted", "source_timeout", "source_error", "broker_error",
 })
 _STATUSES = frozenset({"available", "absent", "error", "timeout", "disabled", "cold"})
-_OMISSIONS = frozenset({"empty_preview", "character_budget", "token_budget"})
+_OMISSIONS = frozenset({"empty_preview", "character_budget", "token_budget", "memory_chain_note"})
+_CHAIN_REASONS = frozenset({"unlinked", "absent", "deadline", "database_error", "source_error", "invalid_origin",
+                            "still_valid", "invalid_metadata", "pinned", "scope_mismatch", "conflict_pending",
+                            "future_valid_from", "future_successor", "broken_chain", "forgotten", "revised", "ended"})
 _SLOTS = frozenset(f"R{i}" for i in range(1, 7))
 _STAGES = frozenset({
     "recency", "relevance", "habit", "summary", "event", "summary_recent", "event_recent",
@@ -51,6 +54,8 @@ def trace_metadata(trace: ContextIndexTrace) -> dict[str, object]:
     return {
         "decision": trace.decision if trace.decision in {"selected", "no-match", "not-needed", "inspection", "error"} else "error",
         "intent": trace.intent if trace.intent in {"lookup", "resume", "history", "preference", "temporal", "inspect"} else "lookup",
+        **({"memory_chains": {k: max(0, v) for k, v in trace.memory_chains.items()
+                              if k.removeprefix("open_") in _CHAIN_REASONS}} if trace.memory_chains else {}),
         "candidate_count": max(0, trace.candidate_count),
         "selected_count": max(0, trace.selected_count),
         "displayed_count": len(trace.displayed[:6]),

@@ -79,6 +79,16 @@ class EvidenceResult:
 
 
 @dataclass(frozen=True)
+class MemoryChainNote:
+    change: Literal["revised", "ended"]
+    date: str
+    memory_id: str
+    summary: str = ""
+    revision: str = field(default="", repr=False)
+    handle: str = ""
+
+
+@dataclass(frozen=True)
 class ContextIndexRow:
     handle: str
     source: ContextSource
@@ -91,6 +101,7 @@ class ContextIndexRow:
     channels: tuple[str, ...] = ()
     # The record id of a structured-memory row, for usage counts.
     memory_id: str = ""
+    memory_chain: tuple[MemoryChainNote, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,3 +146,4 @@ class ContextIndexTrace:
     char_budget: int = 900
     render_omissions: dict[str, tuple[str, ...]] = field(default_factory=dict)
     retrieval_strategy: RetrievalStrategy | None = None
+    memory_chains: dict[str, int] = field(default_factory=dict)

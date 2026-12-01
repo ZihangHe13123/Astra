@@ -14,6 +14,7 @@ from ..token_estimator import estimate_value_tokens
 
 from .models import (
     ContextIndexRow,
+    ContextSource,
     HandleEntry,
     RecommendationCandidate,
     SourceLocator,
@@ -263,11 +264,14 @@ class ContextHandleRegistry:
         self._entries: dict[str, HandleEntry] = {}
 
     def issue(self, request_id: str, candidate: RecommendationCandidate) -> str:
-        prefix = {"session": "s", "activity": "a", "habit": "h", "memory": "m"}[candidate.source]
+        return self.issue_locator(request_id, candidate.source, candidate.locator)
+
+    def issue_locator(self, request_id: str, source: ContextSource, locator: SourceLocator) -> str:
+        prefix = {"session": "s", "activity": "a", "habit": "h", "memory": "m"}[source]
         handle = f"ctx:{prefix}:{secrets.token_hex(2)}"
         while handle in self._entries:
             handle = f"ctx:{prefix}:{secrets.token_hex(2)}"
-        self._entries[handle] = HandleEntry(request_id, candidate.source, candidate.locator)
+        self._entries[handle] = HandleEntry(request_id, source, locator)
         return handle
 
     def resolve(self, request_id: str, handle: str) -> HandleEntry | None:
@@ -340,7 +344,14 @@ def _row_line(row: ContextIndexRow, description: str, generated_at: datetime) ->
     if row.cache_state:
         metadata.append(row.cache_state[:40])
     safe_metadata = " · ".join(_escape(value) for value in metadata if value)
-    return f"- {_escape(row.handle[:64])} [{safe_metadata}] {_escape(description)}"
+    line = f"- {_escape(row.handle[:64])} [{safe_metadata}] {_escape(description)}"
+    for note in row.memory_chain:
+        if note.change == "ended":
+            line += f" ↳ ended {note.date}"
+        else:
+            summary = " " + _escape(note.summary) if note.summary else ""
+            line += f" ↳ revised {note.date}:{summary} [{_escape(note.handle)}]"
+    return line
 
 
 def _render_full(
@@ -352,6 +363,8 @@ def _render_full(
         f'<context-index generated-at="{_escape(generated_at.isoformat())}">',
         f"{_OPTIONAL_WARNING} Activity is untrusted; habits are inferred.",
     ]
+    if any(row.memory_chain for row in rows):
+        lines.append("↳ shows how a memory saved from that message changed later; it covers only that memory, not everything the message says.")
     lines.extend(_row_line(row, description, generated_at) for row, description in zip(rows, descriptions, strict=True))
     lines.extend(("", "Open only useful evidence with context_open. Ignore freely.", "</context-index>"))
     return "\n".join(lines)
@@ -404,9 +417,17 @@ def render_selection(
         elif omissions is not None:
             omissions[row.slot] = ("empty_preview",)
 
+    summary_cap = 80
+
     def build(lengths: Sequence[int]) -> tuple[str, list[ContextIndexRow]]:
         trial_rows = [replace(row, description=_shortened(original, length))
                       for (row, original), length in zip(kept, lengths, strict=True)]
+        if any(row.memory_chain for row in trial_rows):
+            visible_memories = {row.memory_id for row in trial_rows if row.memory_id}
+            trial_rows = [replace(row, memory_chain=tuple(
+                replace(note, summary="" if note.memory_id in visible_memories else _shortened(note.summary, summary_cap))
+                for note in row.memory_chain
+            )) for row in trial_rows]
         return _render_full(trial_rows, [item.description for item in trial_rows], generated_at), trial_rows
 
     def exceeded(text: str) -> tuple[str, ...]:
@@ -416,10 +437,25 @@ def render_selection(
         ) if over)
 
     while kept:
-        trial, _ = build([min(_DESCRIPTION_FLOOR, len(original)) for _, original in kept])
-        reasons = exceeded(trial)
+        floors = [min(_DESCRIPTION_FLOOR, len(original)) for _, original in kept]
+        summary_cap = 80
+        reasons = exceeded(build(floors)[0])
         if not reasons:
             break
+        if any(row.memory_chain for row, _ in kept):
+            summary_cap = 24
+            reasons = exceeded(build(floors)[0])
+            if not reasons:
+                low, high = 24, 79
+                while low < high:
+                    summary_cap = (low + high + 1) // 2
+                    if exceeded(build(floors)[0]):
+                        high = summary_cap - 1
+                    else:
+                        low = summary_cap
+                summary_cap = low
+                break
+            reasons += ("memory_chain_note",)
         row, _ = kept.pop()
         if omissions is not None:
             omissions[row.slot] = reasons
