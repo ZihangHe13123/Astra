@@ -8,6 +8,7 @@
   const session = Array.from(crypto.getRandomValues(new Uint8Array(16)),
     byte => byte.toString(16).padStart(2, '0')).join('');
   let sequence = 0, frameSequence = 0, generation = 0, refs = new Map(), lastOptions = {};
+  let previousClick=null;
   const documentIds = new WeakMap();
   const parent = el => el.parentElement || el.getRootNode()?.host;
   const interactive = 'a[href],button,input,textarea,select,[role],[tabindex],[contenteditable]';
@@ -405,9 +406,81 @@
       previous=current;
     }
   }
+  function clickPoint(el) {
+    const doc=el.ownerDocument, view=doc.defaultView;
+    const rect=el.getClientRects()[0] || el.getBoundingClientRect();
+    const x=rect.left+rect.width/2, y=rect.top+rect.height/2;
+    const inViewport=x>=0 && y>=0 && x<view.innerWidth && y<view.innerHeight;
+    const hit=inViewport && doc.elementFromPoint?.(x,y);
+    return {x,y,inViewport,hit:!hit?'none':hit===el?'target':el.contains(hit)?'inside':'other',
+      pointerEvents:typeof view.PointerEvent==='function'};
+  }
+  function dispatchClick(target,point) {
+    const {el}=target, doc=el.ownerDocument, boundGeneration=generation;
+    const previous=previousClick?.isConnected?previousClick:null;
+    let lastEvent;
+    function checkBeforeNextEvent() {
+      if(lastEvent && (generation!==boundGeneration || !validTarget(target))) {
+        point.stoppedAfter=lastEvent;
+        throw new Error('Target changed during click');
+      }
+    }
+    function send(node,type,related=null) {
+      checkBeforeNextEvent();
+      const view=node.ownerDocument.defaultView;
+      const pointer=point.pointerEvents && typeof view.PointerEvent==='function';
+      if(type.startsWith('pointer') && !pointer) return true;
+      const enterLeave=type.endsWith('enter') || type.endsWith('leave');
+      const down=type.endsWith('down'), up=type.endsWith('up'), click=type==='click';
+      const usePointer=type.startsWith('pointer') || (click && pointer);
+      const Constructor=usePointer?view.PointerEvent:view.MouseEvent;
+      const allowed=node.dispatchEvent(new Constructor(type,{
+        view,clientX:point.x,clientY:point.y,screenX:point.x+view.screenX,screenY:point.y+view.screenY,
+        button:down || up || click?0:-1,buttons:down?1:0,detail:click || type==='mousedown' || type==='mouseup'?1:0,
+        bubbles:!enterLeave,cancelable:!enterLeave,composed:!enterLeave,
+        relatedTarget:related?.ownerDocument===node.ownerDocument?related:null,
+        ...(usePointer?{pointerId:1,pointerType:'mouse',isPrimary:true}:{}),
+      }));
+      lastEvent=type;
+      return allowed;
+    }
+    if(previous!==el) {
+      const leaving=[], entering=[];
+      for(let node=previous;node;node=parent(node)) leaving.push(node);
+      for(let node=el;node;node=parent(node)) entering.push(node);
+      while(leaving.length && entering.length && leaving.at(-1)===entering.at(-1)) {
+        leaving.pop();entering.pop();
+      }
+      if(previous) {
+        send(previous,'pointerout',el);send(previous,'mouseout',el);
+        for(const node of leaving) {send(node,'pointerleave',el);send(node,'mouseleave',el);}
+      }
+      entering.reverse();
+      send(el,'pointerover',previous);
+      for(const node of entering) send(node,'pointerenter',previous);
+      send(el,'mouseover',previous);
+      for(const node of entering) send(node,'mouseenter',previous);
+    }
+    send(el,'pointermove');send(el,'mousemove');
+    const down=send(el,'pointerdown');
+    if(down && send(el,'mousedown')) {
+      checkBeforeNextEvent();
+      const focusable='a[href],area[href],button,input,select,textarea,iframe,summary,[tabindex],[contenteditable]:not([contenteditable="false" i])';
+      let node=el;
+      while(node && !node.matches(focusable)) node=parent(node);
+      if(node) node.focus({preventScroll:true});
+      else if(doc.activeElement!==doc.body) doc.activeElement?.blur();
+    }
+    send(el,'pointerup');
+    if(down) send(el,'mouseup');
+    send(el,'click');
+    // The click handler may remove its frame. The ordinary after snapshot
+    // still observes the result of that completed click.
+    if(generation===boundGeneration) previousClick=el;
+  }
   async function run(operation,args={}) {
-    if(operation==='invalidate'){uploadEngine?.abort();generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
-    let dispatched=false;
+    if(operation==='invalidate'){uploadEngine?.abort();previousClick=null;generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
+    let dispatched=false, pointer;
     try {
       if(args.expectedOrigin && location.origin!==args.expectedOrigin) throw new Error('Page origin changed; renewed approval required');
       if(operation==='snapshot') {uploadEngine?.abort();return snapshot(args);}
@@ -493,9 +566,10 @@
         editor.proxy.focus({preventScroll:true});
         if(editor.proxy.getRootNode().activeElement!==editor.proxy) throw new Error('Editor refused internal focus');
       }
+      if(operation==='click') pointer=clickPoint(el);
       // No replay is safe after this boundary, including event-handler exceptions.
       dispatched=true;
-      if(operation==='click') el.click();
+      if(pointer) dispatchClick(target,pointer);
       else if(filling && editor) pasteEditor(editor,expected);
       else if(filling && contentEditable(el)) {
         // Selection belongs to this exact Document. This does not activate the tab,
@@ -546,9 +620,11 @@
       }
       const changed=signature()!==before;
       return {status:changed?'observed':'no_observed_change',message:changed?'Page change observed; task success is not implied':'Action dispatched once; no page change observed',
+        ...(pointer?{pointer}:{}),
         ...(option ? {option:{value:option.value.slice(0,120),label:optionLabel(option).slice(0,120),matchedBy}} : {}),after:afterSnapshot()};
     } catch(error) {
-      return {status:dispatched?'unknown_outcome':error.status || 'error',message:dispatched?'Action may have executed; inspect target before deciding next action; do not replay automatically':String(error.message || error)};
+      return {status:dispatched?'unknown_outcome':error.status || 'error',...(pointer?{pointer}:{}),
+        message:dispatched?'Action may have executed; inspect target before deciding next action; do not replay automatically':String(error.message || error)};
     }
   }
   function resolveChoice(args) {

@@ -7,7 +7,7 @@ const path = require('node:path');
 function fixture(html, {insecure = false} = {}) {
   const dom = new JSDOM(html, {url:'https://example.org/', runScripts:'outside-only', pretendToBeVisual:true});
   // jsdom has no layout engine; supply nonzero geometry, retaining CSS visibility checks.
-  dom.window.Element.prototype.getClientRects = function(){ return [{width:100,height:20}]; };
+  dom.window.Element.prototype.getClientRects = function(){ return [new dom.window.DOMRect(0,0,100,20)]; };
   if (insecure) Object.defineProperty(dom.window.crypto, 'randomUUID', {value:undefined});
   const source = path.join(__dirname,'../browser-control-extension/page.js');
   if(fs.existsSync(source)) dom.window.eval(fs.readFileSync(source,'utf8'));
@@ -38,7 +38,7 @@ test('file controls under hidden containers remain discoverable without hiding a
 function frameForm(w, id, html) {
   const frame=w.document.createElement('iframe');frame.id=id;w.document.body.append(frame);
   const doc=frame.contentDocument;doc.body.innerHTML=html;
-  doc.defaultView.Element.prototype.getClientRects=function(){return [{width:100,height:20}]};
+  doc.defaultView.Element.prototype.getClientRects=function(){return [new doc.defaultView.DOMRect(0,0,100,20)]};
   return doc;
 }
 
@@ -171,7 +171,8 @@ test('detach and reinsert invalidates old element identity',async()=>{
 });
 test('post-dispatch exception is unknown and never retried',async()=>{
   const w=fixture('<button>Go</button>');let n=0;
-  w.document.querySelector('button').click=()=>{n++;throw new Error('Lost context')};
+  const button=w.document.querySelector('button');
+  button.click=button.dispatchEvent=()=>{n++;throw new Error('Lost context')};
   assert.equal((await w.__astraBrowserPage('click',{selector:'button'})).status,'unknown_outcome');assert.equal(n,1);w.close();
 });
 test('probe combines conditions and preserves snapshot refs',async()=>{
@@ -660,3 +661,172 @@ test('nested editor roots own their proxies and lines, and other textareas still
   assert.equal((await f.call('fill',{selector:'#search',text:'query'})).value,'query');
   assert.equal(search.value,'query');
 });
+
+const pointerSequence=['pointerover','pointerenter','mouseover','mouseenter','pointermove','mousemove',
+  'pointerdown','mousedown','pointerup','mouseup','click'];
+const transitions=['pointerout','mouseout','pointerleave','mouseleave',...pointerSequence.slice(0,4)];
+
+function pointerFixture(t, html) {
+  const w=fixture(html);t.after(()=>w.close());
+  function install(view) {
+    view.PointerEvent??=class extends view.MouseEvent {
+      constructor(type,init){super(type,init);this.pointerType=init.pointerType;this.pointerId=init.pointerId;this.isPrimary=init.isPrimary;}
+    };
+    view.Element.prototype.getClientRects=function(){return [new view.DOMRect(10,20,60,10),new view.DOMRect(0,30,300,10)];};
+    view.Element.prototype.getBoundingClientRect=function(){return new view.DOMRect(0,20,300,20);};
+    view.document.elementFromPoint=()=>null;
+  }
+  install(w);
+  return {w,doc:w.document,call:w.__astraBrowserPage,install,click:selector=>w.__astraBrowserPage('click',{selector})};
+}
+function recordEvents(target, types, record) {
+  for(const type of types) target.addEventListener(type,event=>{
+    if(event.target===target) record.push(event);
+  });
+}
+test('pointer click uses the first rect and delivers the full sequence and event flags',async t=>{
+  const f=pointerFixture(t,'<button id="parent"><span id="go">Go</span></button>');
+  const {doc,w}=f, target=doc.querySelector('#go'), button=doc.querySelector('button');
+  Object.defineProperties(w,{screenX:{value:500},screenY:{value:100}});
+  doc.elementFromPoint=(x,y)=>{assert.deepEqual([x,y],[40,25]);return target;};
+  button.focus=options=>{
+    assert.equal(options.preventScroll,true);w.HTMLElement.prototype.focus.call(button,options);
+  };
+  const events=[];
+  for(const el of [doc.documentElement,doc.body,button,target]) recordEvents(el,pointerSequence,events);
+  let downsAtParent=0;button.addEventListener('pointerdown',()=>downsAtParent++);
+  const r=await f.click('#go');
+  assert.deepEqual(events.map(e=>e.type+'@'+(e.target.id||e.target.localName)),[
+    'pointerover@go','pointerenter@html','pointerenter@body','pointerenter@parent','pointerenter@go',
+    'mouseover@go','mouseenter@html','mouseenter@body','mouseenter@parent','mouseenter@go',
+    'pointermove@go','mousemove@go','pointerdown@go','mousedown@go','pointerup@go','mouseup@go','click@go']);
+  assert.deepEqual({...r.pointer},{x:40,y:25,inViewport:true,hit:'target',pointerEvents:true});
+  for(const e of events) {
+    const enter=e.type.endsWith('enter');
+    assert.deepEqual([e.view===w,e.clientX,e.clientY,e.screenX,e.screenY],[true,40,25,540,125],e.type);
+    assert.deepEqual([e.bubbles,e.cancelable,e.composed],[!enter,!enter,!enter],e.type);
+    assert.equal(e.button,/over|enter|move/.test(e.type)?-1:0,e.type);
+    assert.equal(e.buttons,e.type.endsWith('down')?1:0,e.type);
+    assert.equal(e.detail,['mousedown','mouseup','click'].includes(e.type)?1:0,e.type);
+    if(e.type.startsWith('pointer')||e.type==='click') {
+      assert.ok(e instanceof w.PointerEvent);assert.deepEqual([e.pointerType,e.pointerId,e.isPrimary],['mouse',1,true]);
+    }
+  }
+  assert.equal(downsAtParent,1);assert.equal(doc.activeElement,button);
+});
+
+for(const cancelled of ['pointerdown','mousedown']) {
+  test('pointer click respects cancelled '+cancelled+' and still clicks once',async t=>{
+    const f=pointerFixture(t,'<input id="old"><button id="go">Go</button>');
+    const old=f.doc.querySelector('input'), go=f.doc.querySelector('button');old.focus();
+    const events=[];recordEvents(go,pointerSequence,events);
+    go.addEventListener(cancelled,e=>e.preventDefault());
+    await f.click('#go');
+    assert.deepEqual(events.map(e=>e.type),pointerSequence.filter(type=>
+      cancelled!=='pointerdown'||!['mousedown','mouseup'].includes(type)));
+    assert.equal(f.doc.activeElement,old);
+  });
+}
+test('pointer click blurs the current field when the target has no focusable ancestor',async t=>{
+  const f=pointerFixture(t,'<input><div id="plain">text</div>');
+  f.doc.querySelector('input').focus();await f.click('#plain');assert.equal(f.doc.activeElement,f.doc.body);
+});
+test('pointer transitions use the common ancestor, same target, disconnection and invalidation',async t=>{
+  const f=pointerFixture(t,'<div id="left"><button id="a">A</button></div><div id="right"><button id="b">B</button></div>');
+  const events=[];
+  for(const el of f.doc.querySelectorAll('html,body,div,button')) recordEvents(el,transitions,events);
+  async function move(id) {
+    events.length=0;await f.click('#'+id);
+    return events.map(e=>e.type+'@'+(e.target.id||e.target.localName));
+  }
+  await move('a');
+  assert.deepEqual(await move('b'),['pointerout@a','mouseout@a','pointerleave@a','mouseleave@a',
+    'pointerleave@left','mouseleave@left','pointerover@b','pointerenter@right','pointerenter@b',
+    'mouseover@b','mouseenter@right','mouseenter@b']);
+  assert.deepEqual(events.filter(e=>e.type.endsWith('leave')).map(e=>[e.bubbles,e.cancelable,e.composed,e.button]),
+    Array.from({length:4},()=>[false,false,false,-1]));
+  assert.deepEqual(await move('right'),['pointerout@b','mouseout@b','pointerleave@b','mouseleave@b','pointerover@right','mouseover@right']);
+  assert.deepEqual(await move('right'),[]);
+  assert.deepEqual(await move('b'),['pointerout@right','mouseout@right','pointerover@b','pointerenter@b','mouseover@b','mouseenter@b']);
+  f.doc.querySelector('#b').remove();
+  const fresh=['pointerover@a','pointerenter@html','pointerenter@body','pointerenter@left','pointerenter@a',
+    'mouseover@a','mouseenter@html','mouseenter@body','mouseenter@left','mouseenter@a'];
+  assert.deepEqual(await move('a'),fresh);
+  await f.call('invalidate');assert.deepEqual(await move('a'),fresh);
+});
+test('pointer crosses same-origin frame documents using each receiving realm',async t=>{
+  const f=pointerFixture(t,'<button id="top">Top</button>');
+  const frame=frameForm(f.w,'child','<button id="sub">Sub</button>');f.install(frame.defaultView);
+  const events=[];
+  for(const doc of [f.doc,frame]) for(const el of [doc.documentElement,doc.body,doc.querySelector('button')])
+    recordEvents(el,[...transitions,'click'],events);
+  await f.click('#top');events.length=0;await f.click('#sub');
+  assert.deepEqual(events.map(e=>e.type),['pointerout','mouseout','pointerleave','mouseleave','pointerleave','mouseleave',
+    'pointerleave','mouseleave','pointerover','pointerenter','pointerenter','pointerenter','mouseover','mouseenter','mouseenter','mouseenter','click']);
+  for(const e of events) {
+    const view=e.target.ownerDocument.defaultView;
+    assert.equal(e.view,view);assert.ok(e instanceof view.MouseEvent);
+  }
+});
+test('pointer receipt describes the hit while dispatch stays on the requested element',async t=>{
+  const f=pointerFixture(t,'<button id="go"><span id="child"></span></button><div id="cover"></div>');
+  const go=f.doc.querySelector('#go');let clicks=0;go.onclick=()=>clicks++;
+  for(const [hit,id] of [['inside','child'],['other','cover'],['none','missing']]) {
+    f.doc.elementFromPoint=()=>f.doc.getElementById(id);
+    assert.equal((await f.click('#go')).pointer?.hit,hit);
+  }
+  // The owning viewport can change after layout. Test the bounding-rect fallback
+  // by returning a rect for visibility and an empty list when picking the point.
+  const bounds=new f.w.DOMRect(-40,-20,10,10);
+  const snapshot=await f.call('snapshot');
+  const {ref}=snapshot.elements.find(e=>e.id==='go');
+  let calls=0;go.getClientRects=()=>{calls++;return calls===1?[bounds]:[];};
+  go.getBoundingClientRect=()=>bounds;
+  const r=await f.call('click',{ref});
+  assert.deepEqual({...r.pointer},{x:-35,y:-15,inViewport:false,hit:'none',pointerEvents:true});
+  assert.equal(clicks,4);
+});
+test('pointer click without PointerEvent emits the mouse sequence with a MouseEvent click',async t=>{
+  const f=pointerFixture(t,'<button id="go">Go</button>');f.w.PointerEvent=undefined;
+  const events=[];recordEvents(f.doc.querySelector('button'),pointerSequence,events);
+  const r=await f.click('#go');
+  assert.deepEqual(events.map(e=>e.type),['mouseover','mouseenter','mousemove','mousedown','mouseup','click']);
+  assert.ok(events.at(-1) instanceof f.w.MouseEvent);assert.equal(r.pointer.pointerEvents,false);
+});
+for(const removedAt of ['pointerdown','mouseup']) {
+  test('pointer target removal on '+removedAt+' reports the exact dispatched prefix',async t=>{
+    const f=pointerFixture(t,'<button id="go">Go</button>'), go=f.doc.querySelector('button');
+    const events=[];recordEvents(go,pointerSequence,events);
+    go.addEventListener(removedAt,()=>go.remove());
+    const r=await f.click('#go');
+    assert.equal(r.status,'unknown_outcome');assert.equal(r.pointer?.stoppedAfter,removedAt);
+    assert.deepEqual(events.map(e=>e.type),pointerSequence.slice(0,pointerSequence.indexOf(removedAt)+1));
+  });
+}
+test('removing the iframe inside click delivers once and leaves a readable top-level after ref',async t=>{
+  const f=pointerFixture(t,'<input id="top" value="still here">');
+  const doc=frameForm(f.w,'child','<button id="remove">Remove</button>');f.install(doc.defaultView);
+  let clicks=0;
+  doc.querySelector('button').onclick=()=>{clicks++;f.doc.querySelector('iframe').remove();};
+  const frames=(await f.call('snapshot')).frames;
+  const scoped=await f.call('snapshot',{frame_ref:frames.find(frame=>frame.id==='child').frameRef});
+  const r=await f.call('click',{ref:scoped.elements[0].ref});
+  assert.equal(clicks,1);assert.equal(r.status,'observed');assert.equal(r.pointer?.stoppedAfter,undefined);
+  assert.equal(r.after.scope,'all');
+  const top=r.after.elements.find(e=>e.id==='top');
+  assert.equal((await f.call('read',{ref:top.ref})).value,'still here');
+});
+test('native checkbox click toggles exactly once',async t=>{
+  const f=pointerFixture(t,'<input id="box" type="checkbox">'), box=f.doc.querySelector('input');
+  let clicks=0,changes=0;box.onclick=()=>clicks++;box.onchange=()=>changes++;
+  await f.click('#box');assert.deepEqual([clicks,changes,box.checked],[1,1,true]);
+});
+for(const operation of ['check','click']) {
+  test('checked goals via '+operation+' dispatch only one click and no pointer series',async t=>{
+    const f=pointerFixture(t,'<input id="box" type="checkbox">'), box=f.doc.querySelector('input');
+    const events=[];recordEvents(box,pointerSequence,events);
+    const goal={selector:'#box',checked:true};
+    const r=await f.call(operation,operation==='check'?goal:{choiceGoals:[goal]});
+    assert.equal(r.verified,true);assert.deepEqual(events.map(e=>e.type),['click']);assert.equal(box.checked,true);
+  });
+}
