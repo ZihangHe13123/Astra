@@ -830,3 +830,9 @@ for(const operation of ['check','click']) {
     assert.equal(r.verified,true);assert.deepEqual(events.map(e=>e.type),['click']);assert.equal(box.checked,true);
   });
 }
+
+test('snapshot advertises code editor and pointer click support on page version 12',async t=>{
+  const w=fixture('');t.after(()=>w.close());
+  const {capabilities}=await w.__astraBrowserPage('snapshot');
+  assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick,capabilities.pageVersion],[true,true,12]);
+});

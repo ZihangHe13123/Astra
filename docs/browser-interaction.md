@@ -162,6 +162,11 @@ Edge or sending global keys to compensate for approval.
 - Click/type/select validate the target before dispatch. Their result includes
   an observation status and, when available, `after`, the new snapshot. Use refs
   from that `after` directly; an extra refresh intentionally invalidates them.
+- A click dispatches synthetic pointer and mouse entry, movement, press, release
+  and click events at the center of the target's first client rect. Sites receive
+  untrusted DOM input. If the target disappears before the final click, the
+  receipt reports `unknown_outcome` and names the last event in `pointer.stoppedAfter`.
+  If the click handler removes its frame, `after` falls back to the whole page.
 - `observed` means a page/control change was observed, not that the larger task
   succeeded. Check the expected confirmation, value or navigation yourself.
 - `no_observed_change` and `unknown_outcome` are not success. Do not automatically
@@ -226,6 +231,9 @@ silently open a substitute form. A pre-attachment failure cannot be recovered wi
 snapshot/read on an unbound tab, even if a generic recovery hint suggests them.
 
 ## Current limits
+
+Synthetic events cannot activate CSS `:hover`. Sites that require
+`event.isTrusted` ignore this input.
 
 Page snapshots are bounded to 150 interactive elements, 12,000 text characters
 and a total serialization budget below 64 KiB. A snapshot whose text was cut
@@ -311,7 +319,14 @@ replace semantics and now also verifies the target. Operations serialize per tab
 including observation; queued stale refs fail before mutation rather than being
 resolved to another field. Different tabs remain independent.
 
-Native input setters dispatch input/change. Contenteditable insertion uses the
+Monaco, CodeMirror 5 and 6, and Ace expose one editable ref per editor. Both
+`browser_fill` and `browser_type` replace the document with one synthetic paste.
+Verification requires the complete numbered render to match the input. Long
+documents and wrapped lines can leave coverage partial. Tabs prevent an exact
+comparison. A background tab can defer verification until it redraws. For an
+unverified paste, follow the receipt's continuation and read the editor.
+
+Native input setters dispatch input/change. Ordinary contenteditable insertion uses the
 selected element's own document selection and native editing command with escaped
 plain text and explicit line breaks; it does not use TinyMCE.activeEditor, global
 paste, OS keyboard input, browser activation or debugger focus emulation. The

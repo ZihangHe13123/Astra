@@ -67,6 +67,10 @@ for ACL, policy and source-installation boundaries and the manual smoke test.
 - Version 0.4.1 verifies an empty replacement input after clearing when the same
   document, grant, form and unique field identity are retained. This is read-only
   result verification, with no new input or authority for the replacement node.
+- Version 0.4.2 replaces Monaco, CodeMirror 5/6 and Ace documents with one
+  synthetic paste and checks the rendered lines. Clicks now send a full
+  synthetic pointer and mouse sequence. Page version 12 advertises
+  `codeEditor` and `pointerClick` in snapshot capabilities.
 - In 0.3.3, the worker announces its actual controller operations before the
   unchanged protocol-1 ready frame. Astra combines those capabilities with the
   page helper's capabilities, rather than assuming page support means the
