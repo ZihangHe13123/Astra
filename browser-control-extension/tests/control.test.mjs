@@ -4,7 +4,7 @@ import {createControl} from '../control.mjs';
 function fixture() {
  const tabs = new Map([[1,{id:1,url:'https://example.com/a',title:'A',active:true,windowId:9}],[2,{id:2,url:'https://other.test',title:'B',active:false,windowId:9}]]);
  const removed=[], scripts=[];
- const api={tabs:{get:async id=>({...tabs.get(id)}),create:async ({url})=>{const t={id:3,url,title:'New',windowId:9,status:'complete'};tabs.set(3,t);return t;},remove:async id=>{removed.push(id);tabs.delete(id);},query:async()=>[...tabs.values()].filter(t=>t.active),captureVisibleTab:async()=> 'data:image/png;base64,AA'},windows:{get:async()=>({focused:true})},permissions:{contains:async()=>true},scripting:{executeScript:async o=>{scripts.push(o);return [{result:{status:'observed',url:tabs.get(o.target.tabId).url,elements:[]}}];}}};
+ const api={tabs:{get:async id=>({...tabs.get(id)}),create:async ({url})=>{const t={id:3,url,title:'New',windowId:9,status:'complete'};tabs.set(3,t);return t;},remove:async id=>{removed.push(id);tabs.delete(id);},query:async()=>[...tabs.values()].filter(t=>t.active),captureVisibleTab:async()=> 'data:image/png;base64,AA'},windows:{get:async()=>({focused:true})},permissions:{contains:async()=>true},scripting:{executeScript:async o=>{scripts.push(o);return [{documentId:'doc-1',result:{status:'observed',url:tabs.get(o.target.tabId).url,elements:[]}}];}}};
  const c=createControl(api);let seq=0;
  const req=(operation,tabId,args={})=>c.handle({id:String(++seq),operation,tabId,args:{expectedOrigin:tabs.get(tabId)?.url ? new URL(tabs.get(tabId).url).origin : undefined,...args}});
  return {c,req,tabs,removed,scripts,api};
@@ -200,10 +200,10 @@ async function adapterControl({onPrepare,onMain,onFinish}={}) {
     if(spec.files) return [];
     const stage=spec.world==='MAIN'?'MAIN':spec.args[0];
     stages.push({stage,spec});
-    if(stage==='editor_adapter_finish') return [{result:onFinish?await onFinish(f,spec):{status:'verified',verified:true}}];
+    if(stage==='editor_adapter_finish') return [{documentId:'doc-1',result:onFinish?await onFinish(f,spec):{status:'verified',verified:true}}];
     if(stage==='MAIN') return onMain?onMain(f,spec):[{result:postResult}];
     if(onPrepare) await onPrepare(f,spec);
-    return [{result:prepareResult}];
+    return [{documentId:'doc-1',result:prepareResult}];
   };
   return {...f,stages};
 }
@@ -216,7 +216,7 @@ for(const op of ['fill','type']) {
     assert.equal(start.world,'ISOLATED');assert.equal(start.args[1].monacoAdapter,true);
     assert.deepEqual(main.target,{tabId:1,frameIds:[0]});
     assert.equal(main.func,(await import('../monaco-adapter.mjs')).monacoAdapterWrite);
-    assert.deepEqual(main.args,[targetToken,'a\nb']);
+    assert.deepEqual(main.args,[targetToken,'a\nb',null,null]);
     assert.equal(end.world,'ISOLATED');assert.deepEqual(end.args[1],{token:targetToken,result:postResult});
     assert.equal(r.ok,true);assert.deepEqual(r.result,{status:'verified',verified:true});
   });
@@ -262,4 +262,67 @@ test('ordinary fill remains isolated and adapter finish is not a public operatio
   assert.equal((await f.req('fill',1,{selector:'input',text:'ok'})).result.status,'observed');
   assert.ok(f.scripts.every(s=>s.world==='ISOLATED'));
   assert.equal((await f.req('editor_adapter_finish',1,{token:targetToken,result:postResult})).ok,false);
+});
+
+async function observeControl({initial,onObserve,finished}={}) {
+  const f=fixture();f.c.enable();await f.c.grant(1);
+  const calls=[];
+  const pageResult=value=>[{documentId:'doc-1',result:value}];
+  f.api.scripting.executeScript=async spec=>{
+    if(spec.files)return [];
+    calls.push(spec);
+    if(spec.world==='MAIN') {
+      if(spec.func.name==='monacoAdapterObserve')return pageResult(onObserve?await onObserve():{observations:[{token:targetToken,modelId:'model',versionId:7}]});
+      return pageResult(postResult);
+    }
+    if(spec.args[0]==='editor_observe_finish')return pageResult({status:'observed'});
+    if(spec.args[0]==='editor_adapter_finish')return pageResult(finished);
+    return pageResult(typeof initial==='function'?await initial(f):initial);
+  };
+  return {...f,calls};
+}
+for(const scenario of ['snapshot','action after','adapter after']) test('controller model observation strips internal tokens from '+scenario,async()=>{
+  const snap={snapshotId:'s',editorObserve:[targetToken]};
+  const receipt={status:'verified',after:{...snap}};
+  const route=scenario==='snapshot'?'snapshot':scenario==='action after'?'click':'fill';
+  const f=await observeControl({initial:route==='snapshot'?snap:route==='click'?receipt:prepareResult,finished:receipt});
+  const r=await f.req(route,1,route==='fill'?{text:'x',ref:'s:1'}:{});
+  assert.equal(r.ok,true);
+  assert.deepEqual(r.result,route==='snapshot'?{snapshotId:'s'}:{status:'verified',after:{snapshotId:'s'}});
+  const main=f.calls.filter(s=>s.world==='MAIN' && s.func.name==='monacoAdapterObserve');
+  assert.equal(main.length,1);assert.deepEqual(main[0].args,[[targetToken]]);
+  const finish=f.calls.filter(s=>s.args[0]==='editor_observe_finish');
+  assert.equal(finish.length,1);
+  assert.deepEqual(finish[0].args[1].observations,[{token:targetToken,modelId:'model',versionId:7}]);
+});
+test('controller model observation ignores observation failure while cleaning up',async()=>{
+  const f=await observeControl({initial:{status:'observed',editorObserve:[targetToken]},onObserve:()=>{throw Error('no result');}});
+  const r=await f.req('snapshot',1);
+  assert.deepEqual(r.result,{status:'observed'});
+  assert.equal(f.calls.filter(s=>s.world==='MAIN').length,1);
+});
+test('controller model observation skips MAIN after grant changed',async()=>{
+  const f=await observeControl({initial:async current=>{await current.c.grant(1);return {status:'observed',editorObserve:[targetToken]};}});
+  const r=await f.req('snapshot',1);
+  assert.deepEqual(r.result,{status:'observed'});assert.equal(f.calls.some(s=>s.world==='MAIN'),false);
+});
+test('controller model version forwards a validated observation to write',async()=>{
+  const f=await observeControl({initial:{...prepareResult,expected:{modelId:'alpha',versionId:12}},finished:{status:'verified'}});
+  await f.req('fill',1,{text:'x',ref:'s:1'});
+  const [main]=f.calls.filter(s=>s.world==='MAIN');
+  assert.deepEqual(main.args,[targetToken,'x','alpha',12]);
+});
+test('controller model version rejects malformed expected data before MAIN',async()=>{
+  for(const expected of [{modelId:'',versionId:2},{modelId:'x',versionId:0},{modelId:'x',versionId:1,extra:0},'text']) {
+    const f=await observeControl({initial:{...prepareResult,expected},finished:{status:'verified'}});
+    const r=await f.req('fill',1,{text:'x',ref:'s:1'});
+    assert.equal(r.ok,false);assert.match(r.error,/Invalid editor adapter preparation/);
+    assert.equal(f.calls.some(s=>s.world==='MAIN'),false);
+  }
+});
+test('model observation control: plain snapshots make no MAIN calls',async()=>{
+  const f=await observeControl({initial:{status:'observed'}});
+  const r=await f.req('snapshot',1);
+  assert.deepEqual(r.result,{status:'observed'});
+  assert.equal(f.calls.filter(s=>s.world==='MAIN').length,0);
 });

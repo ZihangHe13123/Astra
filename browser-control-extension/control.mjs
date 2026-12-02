@@ -1,4 +1,4 @@
-import {monacoAdapterWrite} from './monaco-adapter.mjs';
+import {monacoAdapterObserve,monacoAdapterWrite} from './monaco-adapter.mjs';
 
 const MAX_BYTES = 1024 * 1024;
 const OPERATIONS = new Set(['upload_prepare','upload_chunk','upload_commit','upload_abort','tabs','attach','open','snapshot','click','type','fill','check','read','select','wait','screenshot','handoff','resume','close']);
@@ -84,7 +84,7 @@ export function createControl(api, {openTimeoutMs=10000}={}) {
     }
     async function isolated(op,input) {
       const results=await api.scripting.executeScript({target:{tabId:id},world:'ISOLATED',func:async (op, input, expected, grantToken) => {
-        if(op==='editor_adapter_finish' && (location.origin!==expected || globalThis.__astraBrowserGrantToken!==grantToken))
+        if((op==='editor_adapter_finish' || op==='editor_observe_finish') && (location.origin!==expected || globalThis.__astraBrowserGrantToken!==grantToken))
           return {status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false};
         if (location.origin !== expected) return {status:'error',message:'Origin changed before dispatch'};
         if (globalThis.__astraBrowserGrantToken !== grantToken) {
@@ -92,21 +92,47 @@ export function createControl(api, {openTimeoutMs=10000}={}) {
           globalThis.__astraBrowserGrantToken = grantToken;
         }
         if (location.origin !== expected) return {status:'error',message:'Origin changed before dispatch'};
-        return globalThis.__astraBrowserPage(op, {...input, expectedOrigin:expected});
+        return globalThis.__astraBrowserPage(op, {...input, expectedOrigin:expected, monacoObserve:true});
       },args:[op,input,expected,grantToken]});
       if (!results?.[0] || results[0].result === undefined) throw new Error('No page result');
-      return results[0].result;
+      return results[0];
+    }
+    async function observeResult(injection) {
+      const result=injection.result;
+      const tokens=new Set();
+      for(const snapshot of [result,result?.after]) {
+        if(!snapshot || !Object.hasOwn(snapshot,'editorObserve')) continue;
+        const batch=snapshot.editorObserve;
+        delete snapshot.editorObserve;
+        if(Array.isArray(batch) && batch.length<=20)
+          for(const value of batch) if(typeof value==='string' && value.length===32 && /^[0-9a-f]{32}$/.test(value))
+            tokens.add(value);
+      }
+      if(!tokens.size || tokens.size>20) return result;
+      try {
+        recheck(await target(id,token));
+        let observations=[];
+        try {
+          const results=await api.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:'MAIN',
+            func:monacoAdapterObserve,args:[[...tokens]]});
+          if(Array.isArray(results?.[0]?.result?.observations)) observations=results[0].result.observations;
+        } catch { /* The isolated cleanup still removes any remaining markers. */ }
+        recheck(await target(id,token));
+        await isolated('editor_observe_finish',{observations});
+      } catch { /* Observation failure leaves the original operation's receipt intact. */ }
+      return result;
     }
     recheck(await target(id,token));
     const editorWrite=operation==='fill' || operation==='type';
-    let prepared;
+    let preparation,prepared;
     try {
       // The ordinary isolated path can write immediately.
-      prepared=await isolated(operation,editorWrite?{...args,monacoAdapter:true}:args);
+      preparation=await isolated(operation,editorWrite?{...args,monacoAdapter:true,monacoObserve:true}:{...args,monacoObserve:true});
+      prepared=preparation.result;
       if(!editorWrite || prepared?.status!=='adapter_required') {
         check(token);
         if(['upload_commit','upload_abort'].includes(operation)) uploads.delete(id);
-        return prepared;
+        return observeResult(preparation);
       }
     } catch(error) {
       if(write) return {status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false,
@@ -114,22 +140,27 @@ export function createControl(api, {openTimeoutMs=10000}={}) {
       throw error;
     }
     const marker=prepared.token;
+    const model=Object.hasOwn(prepared,'expected')?prepared.expected:null;
+    const validModel=model===null || (model && typeof model==='object' && !Array.isArray(model) &&
+      Object.keys(model).length===2 && Object.hasOwn(model,'modelId') && Object.hasOwn(model,'versionId') &&
+      typeof model.modelId==='string' && model.modelId.length>0 && model.modelId.length<=200 &&
+      Number.isSafeInteger(model.versionId) && model.versionId>0);
     if(prepared.adapter!=='monaco' || prepared.dispatch_state!=='not_dispatched' ||
-       typeof marker!=='string' || !/^[0-9a-f]{32}$/.test(marker)) throw new Error('Invalid editor adapter preparation');
+       !validModel || typeof marker!=='string' || !/^[0-9a-f]{32}$/.test(marker)) throw new Error('Invalid editor adapter preparation');
     const finish=result=>isolated('editor_adapter_finish',{token:marker,result});
     // Preparation only marked the node. An authorization failure here is pre-write.
     try {recheck(await target(id,token));}
     catch(error) {await finish(null).catch(()=>{});throw error;}
     try {
       const results=await api.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:'MAIN',
-        func:monacoAdapterWrite,args:[marker,args.text.replace(/\r\n?/g,'\n')]});
+        func:monacoAdapterWrite,args:[marker,args.text.replace(/\r\n?/g,'\n'),model?.modelId ?? null,model?.versionId ?? null]});
       if(results?.[0]?.result==null) throw new Error('No editor adapter result');
       // Finishing a pre-write result can dispatch a paste. It requires the same grant.
       recheck(await target(id,token));
       const receipt=await finish(results[0].result);
-      if(receipt==null) throw new Error('No editor finish receipt');
+      if(receipt.result==null) throw new Error('No editor finish receipt');
       check(token);
-      return receipt;
+      return observeResult(receipt);
     } catch {
       await finish(null).catch(()=>{});
       return {status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false};

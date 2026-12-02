@@ -1030,7 +1030,7 @@ async function modelFixture(t) {
   t.after(()=>w.close());
   const root=w.document.querySelector('#root');
   const state={value:'old',stops:0,edits:0};
-  const model={getFullModelRange:()=>({endLineNumber:1,endColumn:state.value.length+1}),
+  const model={id:'fixture-model',getVersionId:()=>7,getFullModelRange:()=>({endLineNumber:1,endColumn:state.value.length+1}),
     getValue:eol=>{assert.equal(eol,1);return state.value;}};
   const editor={getDomNode:()=>root,getModel:()=>model,getOption:id=>{assert.equal(id,0);return false;},
     pushUndoStop:()=>{state.stops++;},executeEdits:(source,[edit])=>{
@@ -1044,7 +1044,7 @@ async function modelFixture(t) {
   const write=w.eval('('+monacoAdapterWrite.toString()+')');
   root.setAttribute(marker,adapterToken);
   w.document.querySelector('input').focus();
-  return {w,root,state,model,editor,api,write:(token=adapterToken,text='new')=>JSON.parse(JSON.stringify(write(token,text)))};
+  return {w,root,state,model,editor,api,write:(token=adapterToken,text='new',id=model.id,version=7)=>JSON.parse(JSON.stringify(write(token,text,id,version)))};
 }
 test('fixed adapter writes the single exact DOM match and returns only model evidence',async t=>{
   const f=await modelFixture(t);
@@ -1224,4 +1224,122 @@ test('fixed adapter leaves no global or event listener in the page',async t=>{
     assert.deepEqual(Reflect.ownKeys(f.w),globals);assert.deepEqual(installed,[]);
     assert.equal(f.root.hasAttribute(marker),false);
   } finally {proto.addEventListener=listen;}
+});
+
+const observeAttr='data-astra-editor-observe';
+async function observationFixture(t) {
+  const f=await modelFixture(t);
+  const {monacoAdapterObserve}=await import('../browser-control-extension/monaco-adapter.mjs');
+  assert.equal(typeof monacoAdapterObserve,'function');
+  const observe=f.w.eval('('+monacoAdapterObserve.toString()+')');
+  return {...f,observe:tokens=>JSON.parse(JSON.stringify(observe(tokens)))};
+}
+
+test('model observation is ordered and returns only identity and version',async t=>{
+  const f=await observationFixture(t), other='a'.repeat(32);
+  f.root.setAttribute(observeAttr,adapterToken);
+  f.model.id='x'.repeat(201);
+  f.model.getValue=()=>assert.fail('model contents must not be read');
+  const focus=f.w.document.activeElement;
+  assert.deepEqual(f.observe([other,adapterToken]),{observations:[
+    {token:other,reason:'target_not_found'},{token:adapterToken,modelId:'x'.repeat(200),versionId:7},
+  ]});
+  assert.equal(f.root.hasAttribute(observeAttr),false);assert.equal(f.w.document.activeElement,focus);
+  assert.deepEqual([f.state.stops,f.state.edits],[0,0]);
+});
+test('model observation rejects invalid batches before touching markers',async t=>{
+  const f=await observationFixture(t);
+  f.root.setAttribute(observeAttr,adapterToken);
+  for(const tokens of [undefined,[],[adapterToken,adapterToken],['A'.repeat(32)],['1'.repeat(33)],Array.from({length:21},(_,i)=>i.toString(16).padStart(32,'0'))]) {
+    assert.deepEqual(f.observe(tokens),{reason:'invalid_arguments'});
+    assert.equal(f.root.getAttribute(observeAttr),adapterToken);
+  }
+});
+for(const [reason,setup] of [
+  ['api_unavailable',f=>{delete f.w.monaco;}],
+  ['editor_not_found',f=>{f.editor.getDomNode=()=>f.root.parentNode;}],
+  ['ambiguous',f=>{f.api.getEditors=()=>[f.editor,f.editor];}],
+  ['no_model',f=>{f.editor.getModel=()=>null;}],
+  ['invalid_model',f=>{f.model.getVersionId=()=>Number.MAX_SAFE_INTEGER+1;}],
+  ['exception',f=>{f.api.getEditors=()=>{throw Error('x'.repeat(300));};}],
+]) test('model observation removes marker before reporting '+reason,async t=>{
+  const f=await observationFixture(t);
+  f.root.setAttribute(observeAttr,adapterToken);setup(f);
+  const expected=reason==='exception'?{reason,message:'x'.repeat(200)}:{observations:[{token:adapterToken,reason}]};
+  assert.deepEqual(f.observe([adapterToken]),expected);
+  assert.equal(f.root.hasAttribute(observeAttr),false);
+});
+for(const [title,id,version,reason] of [
+  ['missing observation',null,null,'no_observation'],['changed identity','another-model',7,'stale_model'],
+  ['changed version','fixture-model',8,'stale_model'],
+  ['half-null id',null,7,'invalid_arguments'],['half-null version','fixture-model',null,'invalid_arguments'],
+  ['empty id','',7,'invalid_arguments'],['oversized id','x'.repeat(201),7,'invalid_arguments'],
+  ['zero version','fixture-model',0,'invalid_arguments'],['fractional version','fixture-model',1.5,'invalid_arguments'],
+]) test('model version write refuses '+title+' before undo or edit',async t=>{
+  const f=await modelFixture(t);
+  assert.deepEqual(f.write(adapterToken,'new',id,version),{phase:'pre',reason});
+  assert.deepEqual([f.state.stops,f.state.edits],[0,0]);
+});
+test('model version control still reports unavailable API before a missing observation',async t=>{
+  const f=await modelFixture(t); delete f.api.getEditors;
+  assert.deepEqual(f.write(adapterToken,'new',null,null),{phase:'pre',reason:'api_unavailable'});
+});
+
+test('model observation snapshot marks only the first twenty top document Monaco roots',async t=>{
+  const f=codeFixture(t);
+  const copy=()=>f.root.cloneNode(true), doc=f.w.document;
+  const cm=doc.createElement('div');cm.className='CodeMirror';cm.innerHTML='<textarea></textarea>';doc.body.append(cm);
+  const inner=frameForm(f.w,'inside','');const framed=inner.adoptNode(copy());inner.body.append(framed);
+  for(let i=0;i<21;i++)doc.body.append(copy());
+  const plain=await f.call('snapshot',{scope:'editable'});
+  assert.equal(plain.editorObserve,undefined);
+  assert.equal(doc.querySelectorAll('['+observeAttr+']').length,0);
+  const s=await f.call('snapshot',{scope:'editable',monacoObserve:true});
+  assert.equal(s.editorObserve.length,20);assert.equal(new Set(s.editorObserve).size,20);
+  const marked=[...doc.querySelectorAll('['+observeAttr+']')];
+  assert.equal(marked.length,20);
+  for(const el of marked){assert.ok(el.matches('.monaco-editor'));assert.ok(s.editorObserve.includes(el.getAttribute(observeAttr)));}
+  assert.equal(framed.hasAttribute(observeAttr),false);assert.equal(cm.hasAttribute(observeAttr),false);
+  for(const token of s.editorObserve)assert.match(token,/^[0-9a-f]{32}$/);
+  await f.call('snapshot');assert.equal(doc.querySelectorAll('['+observeAttr+']').length,0);
+});
+test('model observation finish binds validated data to the current ref and removes marks',async t=>{
+  const f=codeFixture(t), s=await f.call('snapshot',{monacoObserve:true});
+  const token=s.editorObserve[0], ref=s.elements.find(e=>e.editor).ref;
+  assert.equal(f.root.getAttribute(observeAttr),token);
+  assert.equal((await f.call('editor_observe_finish',{observations:[{token,modelId:'m',versionId:2}]})).status,'observed');
+  assert.equal(f.root.hasAttribute(observeAttr),false);
+  const prep=await f.call('fill',{ref,text:'new',monacoAdapter:true});
+  assert.deepEqual({...prep.expected},{modelId:'m',versionId:2});
+});
+test('model observation finish ignores malformed and retired observations without binding them',async t=>{
+  const f=codeFixture(t);
+  for(const data of [{modelId:'',versionId:2},{modelId:'m',versionId:0},{modelId:'m',versionId:1,more:true},
+    {modelId:'m',versionId:3,reason:'no_model'},{modelId:'m'.repeat(201),versionId:3}]) {
+    const s=await f.call('snapshot',{monacoObserve:true}), token=s.editorObserve[0];
+    await f.call('editor_observe_finish',{observations:[{token,...data}]});
+    const ref=s.elements.find(e=>e.editor).ref;
+    const prep=await f.call('fill',{ref,text:'new',monacoAdapter:true});
+    assert.equal(prep.expected,null);assert.equal(f.root.hasAttribute(observeAttr),false);
+    await f.call('invalidate');
+  }
+  const old=await f.call('snapshot',{monacoObserve:true});
+  await f.call('invalidate');assert.equal(f.root.hasAttribute(observeAttr),false);
+  const s=await f.call('snapshot',{monacoObserve:true});
+  await f.call('editor_observe_finish',{observations:[{token:old.editorObserve[0],modelId:'old',versionId:9}]});
+  const prep=await f.call('fill',{ref:s.elements.find(e=>e.editor).ref,text:'new',monacoAdapter:true});
+  assert.equal(prep.expected,null);assert.equal(f.root.hasAttribute(observeAttr),false);
+});
+test('model observation after snapshot follows this operation flag',async t=>{
+  const f=codeFixture(t);
+  const a=await f.call('fill',{ref:await f.ref(),text:'one',monacoObserve:true});
+  assert.equal(a.after.editorObserve.length,1);assert.equal(f.root.getAttribute(observeAttr),a.after.editorObserve[0]);
+  const b=await f.call('fill',{ref:a.after.elements.find(e=>e.editor).ref,text:'two'});
+  assert.equal(b.after.editorObserve,undefined);assert.equal(f.root.hasAttribute(observeAttr),false);
+});
+for(const reason of ['stale_model','no_observation']) test('model version finish refuses '+reason+' without input',async t=>{
+  const f=codeFixture(t),{token}=await prepareAdapter(f);
+  const r=await f.call('editor_adapter_finish',{token,result:{phase:'pre',reason}});
+  assert.equal(r.status,'stale_snapshot');assert.equal(r.message,'Editor model changed since it was observed; observe again');
+  assert.deepEqual([f.state.pastes,f.state.keys.length],[0,0]);assert.equal(f.root.hasAttribute(marker),false);
 });

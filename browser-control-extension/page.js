@@ -12,6 +12,9 @@
   let pendingPastes=new WeakMap();
   const unconfirmedPasteMessage='An earlier paste into this editor has not been confirmed and may still apply, for example after a browser permission prompt is answered. Ask the user to answer or dismiss the prompt and check the editor. Writing to this editor stays blocked until it shows that paste, or until the user reloads the page or allows the tab again.';
   let pendingAdapter=null;
+  // Set only for the duration of a queued operation, including its after snapshot.
+  let observeEditors=false;
+  const observeAttr='data-astra-editor-observe', observedRoots=new Map();
   const documentIds = new WeakMap();
   const parent = el => el.parentElement || el.getRootNode()?.host;
   const interactive = 'a[href],button,input,textarea,select,[role],[tabindex],[contenteditable]';
@@ -276,7 +279,31 @@
     const text=[...new Set(chunks)].join(' ').trim();
     return {name:text.slice(0,2000),...(text.length>2000 ? {nameTruncated:true} : {})};
   }
+  function clearObservations() {
+    for(const root of observedRoots.keys()) root.removeAttribute(observeAttr);
+    observedRoots.clear();
+  }
+  function finishObservations(observations) {
+    const models=new Map();
+    if(Array.isArray(observations) && observations.length<=20) for(const item of observations) {
+      if(!item || typeof item!=='object' || Array.isArray(item) ||
+         Object.keys(item).length!==3 || !Object.hasOwn(item,'token') ||
+         !Object.hasOwn(item,'modelId') || !Object.hasOwn(item,'versionId')) continue;
+      const {token,modelId,versionId}=item;
+      if(typeof token!=='string' || token.length!==32 || !/^[0-9a-f]{32}$/.test(token) ||
+         typeof modelId!=='string' || !modelId.length || modelId.length>200 ||
+         !Number.isSafeInteger(versionId) || versionId<1) continue;
+      models.set(token,{modelId,versionId});
+    }
+    for(const target of refs.values()) {
+      if(target.observeToken && observedRoots.get(target.editor.root)===target.observeToken)
+        target.observedModel=models.get(target.observeToken) ?? null;
+    }
+    clearObservations();
+    return {status:'observed'};
+  }
   function snapshot(options={}) {
+    clearObservations();
     const {scope='all',role_filter='',frame_ref='',offset=0,limit=150,include_text=true}=options;
     if(!['all','editable','form'].includes(scope) || typeof role_filter!=='string' || typeof frame_ref!=='string' || !Number.isInteger(offset) || offset<0 || !Number.isInteger(limit) || limit<1 || limit>150 || typeof include_text!=='boolean') throw new Error('Invalid snapshot scope/filter/offset/limit/include_text');
     const data=scan();
@@ -326,11 +353,21 @@
       if(target.editor) {
         const {text,coverage}=renderedEditor(target.editor);
         target.observedRendered=text;
+        target.observedModel=null;
+        if(observeEditors && target.editor.kind==='monaco' && !target.frame.owner) {
+          const root=target.editor.root;
+          if(!observedRoots.has(root) && observedRoots.size<20) {
+            const token=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+            observedRoots.set(root,token);root.setAttribute(observeAttr,token);
+          }
+          target.observeToken=observedRoots.get(root);
+        }
         info.editor={kind:target.editor.kind,coverage};
         info.value=text.slice(0,12000);info.valueTruncated=coverage!=='complete' || text.length>12000;
       } else if(editable(target.el) || target.el.tagName==='SELECT') {const text=value(target.el);info.value=text.slice(0,12000);info.valueTruncated=text.length>12000;}
       result.elements.push(info);
     }
+    if(observedRoots.size) result.editorObserve=[...observedRoots.values()];
     if(location.href.length>4096) result.limitations.push('URL truncated at 4096 characters.');
     const overBudget=()=>{const text=JSON.stringify(result);return new Blob([text]).size>60000 || (scope==='form' && text.length>10000);};
     const pruneGroups=()=>{if(result.groups){const used=new Set(result.elements.map(e=>e.group));
@@ -350,6 +387,15 @@
       while(result.elements.length && overBudget()) {refs.delete(result.elements.pop().ref);pruneGroups();updatePagination();}
       // Frame metadata itself can exceed the transport budget on long URLs.
       if(overBudget()) for(const f of result.frames) f.url=f.url.slice(0,200);
+      // Pagination may have removed the only returned ref for a marked root.
+      if(result.editorObserve) {
+        const retained=new Set([...refs.values()].map(t=>t.observeToken));
+        for(const [root,token] of observedRoots) if(!retained.has(token)) {
+          root.removeAttribute(observeAttr);observedRoots.delete(root);
+        }
+        result.editorObserve=[...observedRoots.values()];
+        if(!result.editorObserve.length) delete result.editorObserve;
+      }
     }
     return result;
   }
@@ -509,10 +555,12 @@
       return result?.phase==='pre'?{status:'error',message:'编辑器适配器状态已变化，请重新观察'}:unknown;
     if(result?.phase==='pre') {
       const {reason}=result;
-      const allowed=['invalid_arguments','target_not_found','api_unavailable','editor_not_found','ambiguous','no_model','readonly','exception'];
+      const allowed=['invalid_arguments','target_not_found','api_unavailable','editor_not_found','ambiguous','no_model','readonly','exception','stale_model','no_observation'];
       const keys=reason==='exception'?['phase','reason','message']:['phase','reason'];
       if(!allowed.includes(reason) || Object.keys(result).some(key=>!keys.includes(key)) ||
          (reason==='exception' && (typeof result.message!=='string' || result.message.length>200))) return unknown;
+      if(reason==='stale_model' || reason==='no_observation')
+        return {status:'stale_snapshot',message:'Editor model changed since it was observed; observe again'};
       if(reason==='readonly') return {status:'error',message:'Target is readonly'};
       if(reason==='invalid_arguments') return {status:'error',message:'Invalid editor adapter arguments'};
       // Retain the original element even for a CSS selector. A replacement
@@ -536,11 +584,12 @@
     } catch {return unknown;}
   }
   async function run(operation,args={},fallback=null) {
-    if(operation==='invalidate'){uploadEngine?.abort();clearAdapter();previousClick=null;pendingPastes=new WeakMap();generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
+    if(operation==='invalidate'){uploadEngine?.abort();clearAdapter();clearObservations();previousClick=null;pendingPastes=new WeakMap();generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
     let dispatched=false, pointer, pastedEditor;
     try {
       if(operation==='editor_adapter_finish') return await finishAdapter(args);
       if(args.expectedOrigin && location.origin!==args.expectedOrigin) throw new Error('Page origin changed; renewed approval required');
+      if(operation==='editor_observe_finish') return finishObservations(args.observations);
       if(operation==='snapshot') {uploadEngine?.abort();return snapshot(args);}
       if(operation.startsWith('upload_')) {
         if(typeof globalThis.__astraCreateFileUpload!=='function') return {status:'unsupported_operation',dispatch_state:'not_dispatched',message:'Reload the updated Browser Control extension'};
@@ -638,8 +687,9 @@
           if(!ref) target={el:editor.root,frame,editor};
           else target.editor=editor;
           editor.root.setAttribute('data-astra-editor-target',token);
-          pendingAdapter={token,target,ref,operation,expected,beforeValue,generation};
-          return {status:'adapter_required',adapter:'monaco',token,dispatch_state:'not_dispatched'};
+          const observedModel=target.observedModel ?? null;
+          pendingAdapter={token,target,ref,operation,expected,observedModel,beforeValue,generation};
+          return {status:'adapter_required',adapter:'monaco',token,expected:observedModel,dispatch_state:'not_dispatched'};
         }
         if(typeof view.ClipboardEvent!=='function' || typeof view.DataTransfer!=='function')
           throw new Error('Editor paste requires ClipboardEvent and DataTransfer');
@@ -822,8 +872,13 @@
     // Revocation takes effect immediately even while a write awaits verification.
     if(operation==='invalidate') return run(operation,args);
     const boundGeneration=generation;
-    const result=pending.then(()=>boundGeneration===generation || operation==='editor_adapter_finish'
-      ?run(operation,args):{status:'stale_snapshot',message:'Control invalidated while queued; observe again'});
+    const result=pending.then(async ()=>{
+      if(boundGeneration!==generation && operation!=='editor_adapter_finish')
+        return {status:'stale_snapshot',message:'Control invalidated while queued; observe again'};
+      observeEditors=args.monacoObserve===true;
+      try {return await run(operation,args);}
+      finally {observeEditors=false;}
+    });
     pending=result.catch(()=>{});return result;
   };
 })();
