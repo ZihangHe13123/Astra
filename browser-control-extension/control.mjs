@@ -82,8 +82,10 @@ export function createControl(api, {openTimeoutMs=10000}={}) {
       approvedOrigin(args,grant,write || operation.startsWith('upload_'));
       if(grant.paused) throw new Error('Tab handed off before dispatch');
     }
-    async function isolated(op,input) {
-      const results=await api.scripting.executeScript({target:{tabId:id},world:'ISOLATED',func:async (op, input, expected, grantToken) => {
+    const documentTarget=documentId=>({tabId:id,documentIds:[documentId]});
+    async function isolated(op,input,documentId) {
+      const target=documentId===undefined?{tabId:id}:documentTarget(documentId);
+      const results=await api.scripting.executeScript({target,world:'ISOLATED',func:async (op, input, expected, grantToken) => {
         if((op==='editor_adapter_finish' || op==='editor_observe_finish') && (location.origin!==expected || globalThis.__astraBrowserGrantToken!==grantToken))
           return {status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false};
         if (location.origin !== expected) return {status:'error',message:'Origin changed before dispatch'};
@@ -108,17 +110,18 @@ export function createControl(api, {openTimeoutMs=10000}={}) {
           for(const value of batch) if(typeof value==='string' && value.length===32 && /^[0-9a-f]{32}$/.test(value))
             tokens.add(value);
       }
-      if(!tokens.size || tokens.size>20) return result;
+      const documentId=injection.documentId;
+      if(!tokens.size || tokens.size>20 || typeof documentId!=='string' || !documentId) return result;
       try {
         recheck(await target(id,token));
         let observations=[];
         try {
-          const results=await api.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:'MAIN',
+          const results=await api.scripting.executeScript({target:documentTarget(documentId),world:'MAIN',
             func:monacoAdapterObserve,args:[[...tokens]]});
           if(Array.isArray(results?.[0]?.result?.observations)) observations=results[0].result.observations;
         } catch { /* The isolated cleanup still removes any remaining markers. */ }
         recheck(await target(id,token));
-        await isolated('editor_observe_finish',{observations});
+        await isolated('editor_observe_finish',{observations},documentId);
       } catch { /* Observation failure leaves the original operation's receipt intact. */ }
       return result;
     }
@@ -147,12 +150,18 @@ export function createControl(api, {openTimeoutMs=10000}={}) {
       Number.isSafeInteger(model.versionId) && model.versionId>0);
     if(prepared.adapter!=='monaco' || prepared.dispatch_state!=='not_dispatched' ||
        !validModel || typeof marker!=='string' || !/^[0-9a-f]{32}$/.test(marker)) throw new Error('Invalid editor adapter preparation');
-    const finish=result=>isolated('editor_adapter_finish',{token:marker,result});
+    const documentId=preparation.documentId;
+    if(typeof documentId!=='string' || !documentId) {
+      // A null finish only clears an outstanding preparation. Never send a write without its document.
+      await isolated('editor_adapter_finish',{token:marker,result:null}).catch(()=>{});
+      return {status:'error',message:'Browser did not identify the document; reload the extension or update the browser'};
+    }
+    const finish=result=>isolated('editor_adapter_finish',{token:marker,result},documentId);
     // Preparation only marked the node. An authorization failure here is pre-write.
     try {recheck(await target(id,token));}
     catch(error) {await finish(null).catch(()=>{});throw error;}
     try {
-      const results=await api.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:'MAIN',
+      const results=await api.scripting.executeScript({target:documentTarget(documentId),world:'MAIN',
         func:monacoAdapterWrite,args:[marker,args.text.replace(/\r\n?/g,'\n'),model?.modelId ?? null,model?.versionId ?? null]});
       if(results?.[0]?.result==null) throw new Error('No editor adapter result');
       // Finishing a pre-write result can dispatch a paste. It requires the same grant.

@@ -214,7 +214,7 @@ for(const op of ['fill','type']) {
     assert.deepEqual(f.stages.map(s=>s.stage),[op,'MAIN','editor_adapter_finish']);
     const [start,main,end]=f.stages.map(s=>s.spec);
     assert.equal(start.world,'ISOLATED');assert.equal(start.args[1].monacoAdapter,true);
-    assert.deepEqual(main.target,{tabId:1,frameIds:[0]});
+    assert.deepEqual(main.target,{tabId:1,documentIds:['doc-1']});
     assert.equal(main.func,(await import('../monaco-adapter.mjs')).monacoAdapterWrite);
     assert.deepEqual(main.args,[targetToken,'a\nb',null,null]);
     assert.equal(end.world,'ISOLATED');assert.deepEqual(end.args[1],{token:targetToken,result:postResult});
@@ -325,4 +325,70 @@ test('model observation control: plain snapshots make no MAIN calls',async()=>{
   const r=await f.req('snapshot',1);
   assert.deepEqual(r.result,{status:'observed'});
   assert.equal(f.calls.filter(s=>s.world==='MAIN').length,0);
+});
+
+async function documentFixture({prepareId='doc-1', snapshotId='snap-doc', afterId='finish-doc', missId=false, rejectWrite=false}={}) {
+  const f=fixture();
+  f.c.enable();
+  await f.c.grant(1);
+  const calls=[];
+  f.api.scripting.executeScript=async spec=>{
+    if(spec.files) return [];
+    const stage=spec.world==='MAIN'?spec.func.name:spec.args[0];
+    calls.push({stage,target:spec.target,args:spec.args});
+    if(stage==='snapshot') return [{documentId:snapshotId,result:{elements:[],editorObserve:[targetToken]}}];
+    if(stage==='fill') return [{...(missId?{}:{documentId:prepareId}),result:prepareResult}];
+    if(stage==='monacoAdapterWrite') {
+      if(rejectWrite) throw new Error('Document no longer exists');
+      return [{documentId:prepareId,result:postResult}];
+    }
+    if(stage==='editor_adapter_finish') return [{documentId:afterId,result:spec.args[1].result===null?
+      {status:'unknown_outcome'}:{status:'verified',after:{editorObserve:[targetToken]}}}];
+    if(stage==='monacoAdapterObserve') return [{result:{observations:[{token:targetToken,modelId:'sample',versionId:1}]}}];
+    if(stage==='editor_observe_finish') return [{result:{status:'observed'}}];
+    throw new Error('Unexpected stage '+stage);
+  };
+  return {...f,calls};
+}
+
+test('document binding uses the snapshot document for both observation stages',async()=>{
+  const f=await documentFixture();
+  await f.req('snapshot',1);
+  assert.deepEqual(f.calls.map(c=>[c.stage,c.target]),[
+    ['snapshot',{tabId:1}],
+    ['monacoAdapterObserve',{tabId:1,documentIds:['snap-doc']}],
+    ['editor_observe_finish',{tabId:1,documentIds:['snap-doc']}],
+  ]);
+});
+
+test('document binding uses preparation for writing and finish, then the after snapshot document',async()=>{
+  const f=await documentFixture();
+  const r=await f.req('fill',1,{ref:'s:0',text:'new'});
+  assert.equal(r.result.status,'verified');
+  assert.deepEqual(f.calls.map(c=>[c.stage,c.target]),[
+    ['fill',{tabId:1}],
+    ['monacoAdapterWrite',{tabId:1,documentIds:['doc-1']}],
+    ['editor_adapter_finish',{tabId:1,documentIds:['doc-1']}],
+    ['monacoAdapterObserve',{tabId:1,documentIds:['finish-doc']}],
+    ['editor_observe_finish',{tabId:1,documentIds:['finish-doc']}],
+  ]);
+});
+
+for (const options of [{missId:true},{prepareId:3}]) {
+  test('document binding fails closed with a missing or invalid document ID '+JSON.stringify(options),async()=>{
+    const f=await documentFixture(options);
+    const r=await f.req('fill',1,{ref:'s:0',text:'new'});
+    assert.deepEqual(r.result,{status:'error',message:'Browser did not identify the document; reload the extension or update the browser'});
+    assert.deepEqual(f.calls.map(c=>c.stage),['fill','editor_adapter_finish']);
+    assert.equal(f.calls[1].args[1].result,null);
+  });
+}
+
+test('document binding preserves unknown outcome on a submitted write to a vanished document',async()=>{
+  const f=await documentFixture({rejectWrite:true});
+  const r=await f.req('fill',1,{ref:'s:0',text:'new'});
+  assert.deepEqual(r.result,{status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false});
+  assert.deepEqual(f.calls.map(c=>c.stage),['fill','monacoAdapterWrite','editor_adapter_finish']);
+  assert.equal(f.calls[2].args[1].result,null);
+  assert.deepEqual(f.calls.slice(1).map(c=>c.target),Array(2).fill({tabId:1,documentIds:['doc-1']}));
 });
