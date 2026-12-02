@@ -460,7 +460,14 @@ def register_browser_tools(
                     + "Do not repeat the fill automatically; application saving is a separate check."
                 )
             editor = payload.get("editor")
-            if (expected_text is not None and isinstance(editor, dict) and isinstance(editor.get("verification"), str)
+            if isinstance(editor, dict) and editor.get("verification") == "render_mismatch":
+                payload["continuation"] = {"next_step": "read_editor", "repeat_input": False,
+                    "instruction": (
+                        "The editor's own model reported the new text, but the text shown on the page differs. "
+                        "Read this editor ref before doing anything else and report what it shows. "
+                        "Do not write to it again until you have read it."
+                    )}
+            elif (expected_text is not None and isinstance(editor, dict) and isinstance(editor.get("verification"), str)
                     and payload.get("verified") is not True and payload.get("status") != "verification_failed"):
                 payload["continuation"] = {"next_step": "read_editor", "repeat_input": False,
                     "instruction": (

@@ -1390,3 +1390,29 @@ def test_unconfirmed_editor_paste_extends_existing_continuation(checked_registry
     if hint is not None:
         assert hint == instruction
     assert backend.calls == ["ref:a", "ref:a"]
+
+
+def test_editor_model_and_render_mismatch_requires_read_before_more_input(checked_registry):
+    reg, backend, _manager, tab_id = checked_registry
+
+    async def fill(selector, **kwargs):
+        backend.calls.append(selector)
+        return json.dumps({
+            "status": "observed", "verified": False, "value": "new", "valueTruncated": False,
+            "editor": {"kind": "monaco", "route": "api", "coverage": "complete",
+                       "verification": "render_mismatch", "renderCheck": "complete"},
+            "after": {"url": "https://example.test/form", "elements": []},
+        })
+
+    backend.interactive_fill = fill
+    result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "new"}))
+    payload = json.loads(result["output"].split("): ", 1)[1])
+    assert backend.calls == ["ref:a"]
+    assert payload["continuation"] == {
+        "next_step": "read_editor", "repeat_input": False,
+        "instruction": (
+            "The editor's own model reported the new text, but the text shown on the page differs. "
+            "Read this editor ref before doing anything else and report what it shows. "
+            "Do not write to it again until you have read it."
+        ),
+    }

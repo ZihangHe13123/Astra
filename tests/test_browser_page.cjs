@@ -1142,13 +1142,13 @@ async function prepareAdapter(f,operation='fill',text='new') {
 }
 const modelReceipt={phase:'post',applied:true,matches:true,sameModel:true,value:'new',valueTruncated:false,cursor:{line:1,column:4}};
 for(const operation of ['fill','type']) {
-  test('isolated '+operation+' completes from model evidence without a paste',async t=>{
+  test('isolated '+operation+' reports a complete render mismatch without a paste',async t=>{
     const f=codeFixture(t);
     const {token}=await prepareAdapter(f,operation);
     const r=await f.call('editor_adapter_finish',{token,result:modelReceipt});
-    assert.equal(r.status,operation==='fill'?'verified':'observed');assert.equal(r.verified,true);
+    assert.equal(r.status,'observed');assert.equal(r.verified,false);
     assert.equal(r.value,'new');assert.equal(r.beforeValue,'old code');assert.equal(r.valueTruncated,false);
-    assert.deepEqual({...r.editor},{kind:'monaco',route:'api',verification:'model',coverage:'complete'});
+    assert.deepEqual({...r.editor},{kind:'monaco',route:'api',verification:'render_mismatch',coverage:'complete',renderCheck:'complete'});
     assert.equal(r.after.elements.find(e=>e.editor).value,'old code');
     assert.equal(f.state.pastes,0);assert.equal(f.root.hasAttribute(marker),false);
   });
@@ -1384,3 +1384,37 @@ for(const reason of ['stale_model','no_observation']) test('model version finish
   assert.equal(r.status,'stale_snapshot');assert.equal(r.message,'Editor model changed since it was observed; observe again');
   assert.deepEqual([f.state.pastes,f.state.keys.length],[0,0]);assert.equal(f.root.hasAttribute(marker),false);
 });
+
+for (const [label,operation,text,options,renderCheck] of [
+  ['complete fill','fill','new',{},'complete'],
+  ['complete type','type','new',{},'complete'],
+  ['hidden takes precedence over tabs','fill','\tnew',{hidden:true},'deferred'],
+  ['tabs','fill','\tnew',{},'tabs'],
+  ['partial','fill','new',{first:2},'partial'],
+  ['unavailable','fill','new',{noNumbers:true},'unavailable'],
+]) {
+  test('adapter rendered check '+label,async t=>{
+    const f=codeFixture(t,'monaco',options);
+    const {token}=await prepareAdapter(f,operation,text);
+    const model={id:'fixture-model',getVersionId:()=>1,getValue:()=>f.state.doc,
+      getFullModelRange:()=>({endLineNumber:1,endColumn:f.state.doc.length+1})};
+    const editor={getDomNode:()=>f.root,getModel:()=>model,getOption:()=>false,
+      pushUndoStop(){}, setSelection(){}, revealPosition(){},
+      executeEdits(_source,[edit]){
+        f.state.doc=edit.text;
+        if(!options.hidden) f.w.requestAnimationFrame(()=>f.render());
+        return true;
+      }};
+    f.w.monaco={editor:{getEditors:()=>[editor],EditorOption:{readOnly:0}}};
+    const {monacoAdapterWrite}=await import('../browser-control-extension/monaco-adapter.mjs');
+    const result=f.w.eval('('+monacoAdapterWrite.toString()+')')(token,text,model.id,1);
+    const receipt=await f.call('editor_adapter_finish',{token,result});
+    assert.equal(receipt.status,operation==='fill'?'verified':'observed');
+    assert.equal(receipt.verified,true);
+    assert.equal(receipt.editor.route,'api');
+    assert.equal(receipt.editor.verification,'model');
+    assert.equal(receipt.editor.renderCheck,renderCheck);
+    assert.equal(receipt.value,text);
+    assert.equal(f.state.pastes,0);
+  });
+}

@@ -578,13 +578,21 @@
        ![result.applied,result.matches,result.sameModel,result.valueTruncated].every(v=>typeof v==='boolean') ||
        typeof result.value!=='string' || result.value.length>12000 ||
        ![result.cursor?.line,result.cursor?.column].every(v=>Number.isSafeInteger(v) && v>=1)) return unknown;
-    const verified=result.applied && result.matches && result.sameModel;
+    const modelMatches=result.applied && result.matches && result.sameModel;
     try {
-      await nextTask();
+      const editor=pending.target.editor;
+      if(!modelMatches) await nextTask();
+      const rendered=modelMatches ? await readAfterPaste(editor,pending.expected) : renderedEditor(editor);
       if(pending.generation!==generation) return unknown;
-      const {coverage}=renderedEditor(pending.target.editor);
-      return {status:verified?(pending.operation==='fill'?'verified':'observed'):'verification_failed',verified,
-        target:targetInfo(pending.target),editor:{kind:'monaco',route:'api',verification:verified?'model':'model_mismatch',coverage},
+      const {text,coverage}=rendered;
+      const renderCheck=editor.root.ownerDocument.visibilityState==='hidden' ? 'deferred' :
+        pending.expected.includes('\t') ? 'tabs' : coverage;
+      const renderMismatch=modelMatches && renderCheck==='complete' && text!==pending.expected;
+      const verified=modelMatches && !renderMismatch;
+      const status=!modelMatches ? 'verification_failed' : verified && pending.operation==='fill' ? 'verified' : 'observed';
+      return {status,verified,target:targetInfo(pending.target),editor:{kind:'monaco',route:'api',coverage,
+        verification:renderMismatch?'render_mismatch':modelMatches?'model':'model_mismatch',
+        ...(modelMatches?{renderCheck}:{})},
         value:result.value,valueTruncated:result.valueTruncated,beforeValue:pending.beforeValue.slice(0,12000),after:afterSnapshot()};
     } catch {return unknown;}
   }

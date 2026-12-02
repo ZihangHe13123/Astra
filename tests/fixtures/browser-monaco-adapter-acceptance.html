@@ -29,7 +29,11 @@
     ed.onDidChangeModelContent(()=>changes[index]++);
     real[index]=ed;
   }
-  create(0,['class Original {','    // before','};'].join(crlf?'\r\n':'\n'));
+  const initial = scenario?.startsWith('long300')
+    ? Array.from({length:300}, (_, i)=>'// original line '+(i+1)).join('\n')
+    : scenario==='forged' ? Array.from({length:12}, (_, i)=>'// original line '+(i+1)).join('\n')
+    : ['class Original {','    // before','};'].join(crlf?'\r\n':'\n');
+  create(0,initial);
   if(scenario==='two') create(1,'// second editor');
   if(typeof api.getEditors!=='function') throw Error('Monaco has no getEditors');
   for(const ed of real) {
@@ -39,16 +43,41 @@
   }
   // The oracle retains the real instances before installing any fixture doubles.
   const genuine=real[0];
-  let pastes=0;
+  let pastes=0,keys=0,markers=0,swap=null;
+  const countMarkers=records=>{markers+=records.filter(record=>record.oldValue===null).length;};
+  const observer=new MutationObserver(countMarkers);
+  observer.observe(document,{attributes:true,subtree:true,attributeFilter:['data-astra-editor-target'],attributeOldValue:true});
+  for(const name of ['keydown','keypress','keyup']) document.addEventListener(name,()=>keys++,true);
   document.addEventListener('paste',()=>pastes++,true);
   byId('inspect').onclick=()=>{
-    byId('oracle').dataset.state=JSON.stringify({focus:document.activeElement.id,pastes,
+    countMarkers(observer.takeRecords());
+    byId('oracle').dataset.state=JSON.stringify({focus:document.activeElement.id,pastes,keys,markers,swap,
       models:real.map((ed,i)=>{const model=ed.getModel(), end=model.getFullModelRange(), pos=ed.getPosition();
         return {text:model.getValue(1),eol:model.getEOL(),line:pos.lineNumber,column:pos.column,
           atEnd:pos.lineNumber===end.endLineNumber && pos.column===end.endColumn,changes:changes[i]};})});
   };
   byId('undo').onclick=async()=>{await genuine.getModel().undo();byId('undo').dataset.done='yes';};
   byId('change').onclick=()=>{
+    const model=genuine.getModel();
+    if(scenario==='long300-swap'||scenario==='long300-swap-view') {
+      const root=genuine.getDomNode(), proxy=root.querySelector('textarea.inputarea,.native-edit-context');
+      const viewState=scenario==='long300-swap-view'?genuine.saveViewState():null;
+      const originalId=model.id,originalText=model.getValue();
+      const replacement=api.createModel(originalText,'cpp');
+      genuine.setModel(replacement);
+      if(viewState) genuine.restoreViewState(viewState);
+      const next=genuine.getDomNode();
+      swap={identityChanged:originalId!==replacement.id,sameModelText:originalText===replacement.getValue(),
+        restoredView:!!viewState,rootChanged:root!==next,originalRootConnected:root.isConnected,
+        proxyChanged:proxy!==next.querySelector('textarea.inputarea,.native-edit-context'),originalProxyConnected:proxy?.isConnected};
+    }
+    if(scenario==='long300-edit' || scenario==='long300-refresh')
+      model.applyEdits([{range:{startLineNumber:250,startColumn:1,endLineNumber:250,endColumn:1},text:'user edit: '}]);
+    if(scenario==='noGlobal-edit' || scenario==='noGlobal-delay-edit') {
+      const last=model.getFullModelRange().getEndPosition();
+      model.applyEdits([{range:{startLineNumber:last.lineNumber,startColumn:last.column,
+        endLineNumber:last.lineNumber,endColumn:last.column},text:' user edit'}]);
+    }
     if(scenario==='rebuild') {genuine.dispose();create(0,'// replacement editor');}
     if(scenario==='setModel') genuine.setModel(api.createModel('// different model','cpp'));
     if(scenario==='applyEdits') genuine.getModel().applyEdits([{range:genuine.getModel().getFullModelRange(),text:'// user edit'}]);
@@ -56,14 +85,14 @@
   function replaceGetEditors(getEditors) {
     Object.defineProperty(window,'monaco',{configurable:true,value:{editor:{EditorOption:api.EditorOption,getEditors}}});
   }
-  if(scenario==='noGlobal' && !delete window.monaco) throw Error('Fixture could not remove the Monaco global');
+  if(scenario?.startsWith('noGlobal') && !delete window.monaco) throw Error('Fixture could not remove the Monaco global');
   if(scenario==='getEditorsThrows') replaceGetEditors(()=>{throw Error('fixture getEditors');});
   if(scenario==='executeEditsThrows') genuine.executeEdits=()=>{throw Error('fixture executeEdits');};
   if(scenario==='forged') {
     // Fixed test double for this fixture's single known input. The oracle above
     // continues to read the real editor regardless of the reported result.
     const text='fixture claimed value';
-    const model={getFullModelRange:()=>({endLineNumber:1,endColumn:text.length+1}),getValue:()=>text};
+    const model={id:genuine.getModel().id,getVersionId:()=>genuine.getModel().getVersionId(),getFullModelRange:()=>({endLineNumber:1,endColumn:text.length+1}),getValue:()=>text};
     const double={getDomNode:()=>genuine.getDomNode(),getModel:()=>model,getOption:()=>false,
       pushUndoStop(){},executeEdits:()=>true,setSelection(){},revealPosition(){}};
     replaceGetEditors(()=>[double]);
