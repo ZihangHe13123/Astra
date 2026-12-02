@@ -310,3 +310,88 @@ ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD=0
 
 Alpha and the fusion threshold affect score fusion only. The block records all
 four settings for a complete rollback.
+
+## Memory change notes
+
+When a selected user message is the source of a memory that was later revised, Context Index can append
+` ↳ since <date>: <replacement summary> [<handle>]` to its evidence row. A line in the block explains
+that the change applies to that memory from the given date. Other facts in the message and the value
+it held at an earlier time keep their original meaning. Opening the message with `context_open` adds
+an explanatory line to its evidence. In `session_search`, the matching message or a user message in
+its surrounding window can carry `later_memory` with the date, replacement ID and summary.
+
+Memory consolidation stores `archive:<message id>` together with its source session. The reader verifies
+that this identifies a user message already present in that session when the memory was saved. It follows
+the revisions to a single active replacement that is valid at lookup time and visible in the current
+workspace. A pinned replacement, a pending conflict, a forgotten record, or expiry without a current
+replacement yields no note. Records created directly with the `memory` tool lack this archive link.
+
+The stale-v1 evaluation distinguishes six ways a fact can change. Here S means a session message and
+R means a structured memory record.
+
+| Mechanism | Why the old message gets a note or stays as written |
+| --- | --- |
+| `SR>R` | The old message is the source of a record with an eligible replacement. The note points to that replacement. |
+| `S>R` | The old value appears only in a message. The new record has no older record linking that message to the revision. |
+| `S>S` | Both values appear only in messages. There is no record to follow. |
+| `SR>S` | The old message has a record that is still active. Only a later message supplies the update. |
+| `R>R` | A record was revised, but the old value has no archived message to annotate. |
+| `expired` | The fact ended without a replacement value. |
+
+Notes are enabled by default. Only lowercase `ASTRA_CONTEXT_INDEX_MEMORY_CHAINS=off` disables them.
+The switch is read on each call. The **chain lookup** during a Context Index build reads the memory
+database only when notes are enabled, the build has a memory database path, the session source is the
+local archive reader, and the selection includes a session message. This lookup happens after ranking.
+Builds and `context_open` allow 30 ms for it, and `session_search` allows 50 ms. On timeout, the
+selected evidence is returned without the notes.
+
+Notes and their explanation may add up to 280 characters and 140 estimated tokens per Context Index
+block. If the replacement has its own row, the note gives its date and handle and omits the duplicate summary. To fit the allowance,
+Astra shortens summaries first, then drops notes starting with the lowest-ranked row. Setting the
+switch to `off` restores the earlier output, with the source-message index left in place. The
+development rollback matched all 24,696 rows of the pre-feature stale-v1 replay.
+
+### Evaluation
+
+The paired difference below is the change in answer accuracy, in percentage points, on current-value
+questions with a linked revision. Brackets give 95% confidence intervals.
+
+| Synthetic dataset | Original scoring | Scoring only the final answer |
+| --- | ---: | ---: |
+| stale-v1 development | +34.03 [20.83, 47.92] | +35.07 [22.92, 47.92] |
+| stale-v1-h2 holdout | +21.53 [11.81, 32.29] | +22.22 [12.50, 32.64] |
+
+Under the original scoring rule, the changes for **past values / unchanged facts / correct abstention
+after expiry** were −0.28 / 0.00 / 0.00 points on development and +0.14 / −0.14 / 0.00 on the
+holdout. Scoring only the final answer gave −0.42 / 0.00 / 0.00 on development and
++0.14 / −0.14 / 0.00 on the holdout. Both scoring rules met the prespecified limits.
+All data were synthetic and DeepSeek Flash supplied all
+answers. End-to-end answer quality was measured for Context Index. Returning the notes in
+`context_open` and `session_search` was checked by replay.
+
+In the prior replay, selection and order matched with notes on and off, and removing the annotations
+restored the original bytes. At 2,000 records with a warm cache, holdout build p95 increased by
+2.29 ms, with zero chain timeouts.
+
+With revision notes enabled by default, all 24,696 stale-v1 development rows matched the explicit-on
+reference. With the switch set to `off`, all 24,696 matched the rollback reference. The 37,800 r2
+development rows matched the explicit-on reference. These comparisons use the prescribed whole-cell
+repeats for errors. On the first runs at scale 2,000, warm Context Index build p95 was 30.65 ms by
+default and 31.09 ms with notes off. The default recorded zero chain timeouts in 392 builds.
+
+The synthetic archive held 100,000 messages in 2,000 sessions. Each memory database contained the
+base records below plus 200 revision chains. The table gives single-thread p95 for the complete
+chain lookup, in milliseconds, over 300 calls per cell after 20 warmups. Six message IDs use the
+30 ms Context Index budget; 21 IDs use the 50 ms session search budget.
+
+| Base records | 6 IDs, indexed | 6 IDs, unindexed | 21 IDs, indexed | 21 IDs, unindexed |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 0.67 | 0.81 | 0.87 | 0.95 |
+| 10,000 | 0.70 | 1.61 | 0.87 | 1.77 |
+| 50,000 | 0.73 | 5.74 | 0.97 | 5.99 |
+| 200,000 | 0.83 | 21.79 | 1.82 | 22.54 |
+
+All eight indexed single-thread cells met the 5 ms p95 limit. With four simultaneous readers at
+200,000 base records, indexed p95 was 3.41 ms for 6 IDs and 6.00 ms for 21. Across both thread
+counts, all 4,800 paired lookups returned identical notes with and without the index, and none
+reached its deadline.

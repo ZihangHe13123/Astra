@@ -315,6 +315,10 @@ The initial preview defaults to 900 characters (at most 2,000) and a 500-token
 estimate. Context Index can return no recommendation; retrieved notes remain
 historical evidence, not current instructions or proof of a fact.
 
+A retrieved user message can carry a dated note when a memory saved from it has since been revised.
+The note applies only to that memory from the date shown. The eligibility rules, replay results and rollback setting are described in
+[memory change notes](context-index-platforms.md#memory-change-notes).
+
 ## Evaluating memory
 
 `agent/evals/memory` measures what memory puts in front of the model, using
