@@ -197,6 +197,8 @@ class MemoryRecordRepository:
                     ON memory_records(status, kind);
                 CREATE INDEX IF NOT EXISTS idx_memory_records_source_session
                     ON memory_records(source_session_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_memory_records_source_message
+                    ON memory_records(source_message_id) WHERE source_message_id <> '';
                 CREATE INDEX IF NOT EXISTS idx_memory_records_supersedes
                     ON memory_records(supersedes_id);
                 CREATE TABLE IF NOT EXISTS memory_usage (

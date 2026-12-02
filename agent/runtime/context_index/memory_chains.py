@@ -25,8 +25,16 @@ logger = logging.getLogger(__name__)
 chain_observer: ContextVar[Callable[[dict[str, int]], None] | None] = ContextVar("memory_chain_observer", default=None)
 
 
+def enabled_for(value: str | None) -> bool:
+    return value != "off"
+
+
 def enabled() -> bool:
-    return os.getenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS") == "on"
+    return enabled_for(os.getenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS"))
+
+
+def log_source_error(entry: str, exc: Exception) -> None:
+    logger.warning("%s memory chain source_error (%s)", entry, type(exc).__name__)
 
 
 @dataclass

@@ -1092,14 +1092,14 @@ class SessionRecommendationSource:
                 ).fetchall()
                 rows = list(reversed(before)) + [anchor] + list(after)
                 items = [f"{row['role']}: {str(row['content'] or '')[:_MAX_EVIDENCE_CONTENT_CHARS]}" for row in rows]
-                if notes and anchor["role"] == "user":
-                    from .memory_chains import opened_lines
-                    items[len(before)] = "\n".join([items[len(before)], *opened_lines(notes)])
-                return EvidenceResult(
-                    source="session",
-                    trust_label="historical_context",
-                    title=_bounded_text(anchor["title"], 200) or "Historical session",
-                    items=tuple(items),
-                )
         except (FileNotFoundError, _IncompatibleSchema, sqlite3.DatabaseError):
             return empty
+        if notes and anchor["role"] == "user":
+            from .memory_chains import opened_lines
+            items[len(before)] = "\n".join([items[len(before)], *opened_lines(notes)])
+        return EvidenceResult(
+            source="session",
+            trust_label="historical_context",
+            title=_bounded_text(anchor["title"], 200) or "Historical session",
+            items=tuple(items),
+        )

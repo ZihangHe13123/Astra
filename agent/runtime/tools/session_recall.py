@@ -53,23 +53,38 @@ def _annotate_messages(sr, messages: Iterable[dict[str, Any]]) -> None:
 
     if not memory_chains.enabled():
         return
-    users = [(row, row.get("message_id", row.get("id"))) for row in messages if row.get("role") == "user"]
-    if not users:
-        return
-    from ..memory import default_memory_path
+    try:
+        users = [(row, row.get("message_id", row.get("id"))) for row in messages if row.get("role") == "user"]
+        if not users:
+            return
+        from ..memory import default_memory_path
 
-    reader = memory_chains.ChainReader(default_memory_path(), sr.db_path, _chain_workspace(), datetime.now().astimezone())
-    resolution = reader.resolve((n for _, n in users if isinstance(n, int)), 50)
+        reader = memory_chains.ChainReader(default_memory_path(), sr.db_path, _chain_workspace(), datetime.now().astimezone())
+        resolution = reader.resolve((n for _, n in users if isinstance(n, int)), 50)
+        updates = []
+        for row, n in users:
+            notes = resolution.notes.get(n, ()) if isinstance(n, int) else ()
+            if notes:
+                later = [
+                    {"since": note.date, "memory_id": note.memory_id[:8], "later": note.summary[:120]}
+                    for note in notes
+                ]
+                updates.append((row, later))
+        counts = dict(resolution.counts)
+    except Exception as exc:
+        memory_chains.log_source_error("session_search", exc)
+        counts = {"source_error": 1}
+        updates = []
+
     if observer := memory_chains.chain_observer.get():
-        observer(dict(resolution.counts))
-    memory_chains.logger.debug("session_search memory chain counts %s", dict(resolution.counts))
-    for row, n in users:
-        notes = resolution.notes.get(n, ()) if isinstance(n, int) else ()
-        if notes:
-            row["later_memory"] = [
-                {"since": note.date, "memory_id": note.memory_id[:8], "later": note.summary[:120]}
-                for note in notes
-            ]
+        try:
+            observer(counts)
+        except Exception as exc:
+            memory_chains.log_source_error("session_search", exc)
+            return
+    memory_chains.logger.debug("session_search memory chain counts %s", counts)
+    for row, later in updates:
+        row["later_memory"] = later
 
 
 def _search(query: str = "", limit: int = 3, window: int = 3,

@@ -281,9 +281,10 @@ class ContextHandleRegistry:
             return None
         return entry if secrets.compare_digest(entry.request_id, request_id) else None
 
-    def expire_request(self, request_id: str) -> None:
+    def expire_request(self, request_id: str, *, keep: frozenset[str] = frozenset()) -> None:
         expired = [
-            handle for handle, entry in self._entries.items() if secrets.compare_digest(entry.request_id, request_id)
+            handle for handle, entry in self._entries.items()
+            if secrets.compare_digest(entry.request_id, request_id) and handle not in keep
         ]
         for handle in expired:
             del self._entries[handle]

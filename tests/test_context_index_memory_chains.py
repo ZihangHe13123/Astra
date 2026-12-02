@@ -393,3 +393,142 @@ def test_chain_batch_opens_each_database_once_in_read_order(world, monkeypatch):
     monkeypatch.setattr(memory_chains, "open_readonly_with_deadline", observe)
     assert world.lookup().notes
     assert visited == [world.paths.memory_db, world.archive.db_path]
+
+
+def deterministic_handles():
+    serial = iter(range(1, 200))
+    return patch("secrets.token_hex", side_effect=lambda n: format(next(serial), f"0{2*n}x"))
+
+
+@pytest.mark.parametrize("setting, expected", [(None, True), ("off", False), ("on", True), ("OFF", True),
+                                                 ("", True), (" off ", True), ("unknown", True)])
+def test_chain_switch_reads_the_current_environment(monkeypatch, setting, expected):
+    if setting is None:
+        monkeypatch.delenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", raising=False)
+    else:
+        monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", setting)
+    assert memory_chains.enabled() is expected
+
+
+def test_default_matches_explicit_on_at_all_entries(world, monkeypatch):
+    world.revised()
+
+    def capture_entries():
+        with deterministic_handles():
+            broker, pack, row = world.build()
+            return pack.rendered, broker.open([row.handle], 2), world.search()
+
+    monkeypatch.delenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS")
+    default = capture_entries()
+    assert " ↳ since " in default[0] and "since then:" in default[1] and "later_memory" in default[2]
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", "on")
+    assert capture_entries() == default
+
+
+def test_open_rereads_chain_switch_for_each_call(world, monkeypatch):
+    world.revised()
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", "off")
+    broker, pack, row = world.build()
+    assert " ↳ since " not in pack.rendered
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", "on")
+    assert "since then:" in broker.open([row.handle], 1)
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", "off")
+    plain = broker.open([row.handle], 1)
+    assert OLD in plain and "since then:" not in plain
+
+
+@pytest.mark.parametrize("stage", ["resolve", "attach", "layout"])
+def test_chain_exception_preserves_plain_selection(world, monkeypatch, caplog, stage):
+    world.revised()
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", "off")
+    with deterministic_handles():
+        _, expected, _ = world.build()
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", "on")
+    target, name = {
+        "resolve": (memory_chains.ChainReader, "resolve"),
+        "attach": (ContextIndexBroker, "_attach_chain_notes"),
+        "layout": (ranking, "_fit_chain_notes"),
+    }[stage]
+    with deterministic_handles(), patch.object(target, name, side_effect=KeyError("private diagnostic marker")):
+        broker, actual, _ = world.build()
+    assert actual.rendered == expected.rendered and actual.rows == expected.rows
+    trace = broker.last_trace
+    assert trace.decision == "selected" and trace.memory_chains == {"source_error": 1}
+    assert not trace.memory_chain_dropped
+    assert "KeyError" in caplog.text and "private diagnostic marker" not in caplog.text
+
+
+@pytest.mark.parametrize("stage", ["resolve", "format"])
+def test_context_open_returns_plain_evidence_on_chain_exception(world, monkeypatch, caplog, stage):
+    world.revised()
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", "off")
+    with deterministic_handles():
+        broker, _, row = world.build()
+        plain = broker.open([row.handle], 2)
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", "on")
+    with deterministic_handles():
+        broker, _, row = world.build()
+    target, name = (memory_chains.ChainReader, "resolve") if stage == "resolve" else (memory_chains, "opened_lines")
+    with patch.object(target, name, side_effect=IndexError("private diagnostic marker")):
+        assert broker.open([row.handle], 2) == plain
+    assert OLD in plain
+    assert broker.last_trace.memory_chains["open_source_error"] == 1
+    assert "IndexError" in caplog.text and "private diagnostic marker" not in caplog.text
+
+
+def test_session_search_chain_error_returns_plain_results_and_notifies_observer(world, monkeypatch, caplog):
+    world.revised()
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", "off")
+    plain = world.search()
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_CHAINS", "on")
+    captured = []
+    token = memory_chains.chain_observer.set(captured.append)
+    try:
+        with patch.object(memory_chains.ChainReader, "resolve", side_effect=AttributeError("private diagnostic marker")):
+            assert world.search() == plain
+    finally:
+        memory_chains.chain_observer.reset(token)
+    assert captured == [{"source_error": 1}]
+    assert "AttributeError" in caplog.text and "private diagnostic marker" not in caplog.text
+
+
+@pytest.mark.parametrize("entry", ["build", "open", "search"])
+def test_chain_cancellation_propagates(world, entry):
+    world.revised()
+    broker, _, row = world.build()
+    if entry == "open":
+        with patch.object(memory_chains, "opened_lines", side_effect=asyncio.CancelledError), pytest.raises(asyncio.CancelledError):
+            broker.open([row.handle], 1)
+    else:
+        with patch.object(memory_chains.ChainReader, "resolve", side_effect=asyncio.CancelledError), pytest.raises(asyncio.CancelledError):
+            if entry == "build":
+                world.build()
+            else:
+                world.search()
+
+
+def test_source_message_index_migration_preserves_readonly_chains(world):
+    from agent.runtime.memory_records import MemoryRecordRepository
+
+    name = "idx_memory_records_source_message"
+    repo = world.store.record_store
+    world.revised()
+    indexed = world.lookup()
+    assert indexed.notes[world.mid]
+
+    def query_plan(connection):
+        sql = ("EXPLAIN QUERY PLAN SELECT * FROM memory_records WHERE source_message_id <> '' "
+               "AND source_message_id IN (SELECT value FROM json_each(?)) ORDER BY id")
+        return " ".join(r[3] for r in connection.execute(sql, (json.dumps([f"archive:{world.mid}"]),)))
+
+    with repo._connection() as db:
+        assert (name, 1) in [(r["name"], r["partial"]) for r in db.execute("PRAGMA index_list(memory_records)")]
+        assert name in query_plan(db)
+        db.execute("DROP INDEX idx_memory_records_source_message")
+    assert world.lookup() == indexed
+    with repo._connection() as db:
+        assert name not in query_plan(db)
+    reopened = MemoryRecordRepository(repo.path)
+    with reopened._connection() as db:
+        assert name in query_plan(db)
+    assert world.lookup() == indexed

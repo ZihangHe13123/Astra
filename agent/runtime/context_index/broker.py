@@ -432,21 +432,35 @@ class ContextIndexBroker:
                     )
                 )
             all_rows = tuple(row for row, _candidate in issued)
-            if memory_chains.enabled() and memory_path is not None and isinstance(self.session_source, SessionRecommendationSource):
-                reader = memory_chains.ChainReader(memory_path, self.session_source.database_path, workspace, _as_datetime(now))
-                ids = [c.locator.secondary for _, c in issued if c.locator.kind == "session_message"]
-                resolution = await asyncio.to_thread(reader.resolve, ids, 30) if ids else memory_chains.ChainResult()
-                if not self._owns_generation(request_id, request_token, generation):
-                    self._expire_generation(request_id, request_token)
-                    return ContextIndexPack(request_id=request_id, rendered="")
-                self._chain_readers[request_token] = reader
-                trace.memory_chains = dict(resolution.counts)
-                all_rows = self._attach_chain_notes(issued, resolution, request_token)
-            rendered_selection, visible_rows = render_selection(
-                all_rows, _as_datetime(now), self.char_budget, omissions=trace.render_omissions,
-                dropped=trace.memory_chain_dropped,
-            )
-            rows = visible_rows
+            selection = None
+            generated_at = _as_datetime(now)
+            if memory_path is not None and isinstance(self.session_source, SessionRecommendationSource):
+                try:
+                    # Opening a handle reads its own switch; storing a reader performs no I/O.
+                    reader = memory_chains.ChainReader(memory_path, self.session_source.database_path, workspace, generated_at)
+                    self._chain_readers[request_token] = reader
+                    if memory_chains.enabled():
+                        ids = [c.locator.secondary for _, c in issued if c.locator.kind == "session_message"]
+                        resolution = await asyncio.to_thread(reader.resolve, ids, 30) if ids else memory_chains.ChainResult()
+                        if not self._owns_generation(request_id, request_token, generation):
+                            self._expire_generation(request_id, request_token)
+                            return ContextIndexPack(request_id=request_id, rendered="")
+                        annotated = self._attach_chain_notes(issued, resolution, request_token)
+                        selection = render_selection(
+                            annotated, generated_at, self.char_budget, omissions=trace.render_omissions,
+                            dropped=trace.memory_chain_dropped,
+                        )
+                        trace.memory_chains = dict(resolution.counts)
+                except Exception as exc:
+                    memory_chains.log_source_error("context_index", exc)
+                    self._registry.expire_request(request_token, keep=frozenset(row.handle for row in all_rows))
+                    trace.memory_chains = {"source_error": 1}
+                    trace.render_omissions.clear()
+                    trace.memory_chain_dropped.clear()
+                    selection = None
+            if selection is None:
+                selection = render_selection(all_rows, generated_at, self.char_budget, omissions=trace.render_omissions)
+            rendered_selection, rows = selection
             rendered = "" if self.mode == "shadow" else rendered_selection
 
             if not self._owns_generation(request_id, request_token, generation):
@@ -730,52 +744,62 @@ class ContextIndexBroker:
             return "invalid_request"
 
         self._open_calls[request_id] = self._open_calls.get(request_id, 0) + 1
-        sections: list[tuple[str, str, str, tuple[str, ...]]] = []
-        statuses: list[tuple[str, str]] = []
-        open_notes = memory_chains.ChainResult()
-        reader = self._chain_readers.get(request_token)
-        if reader is not None:
-            open_notes = reader.resolve((e.locator.secondary for e in entries if e and e.source == "session"), 30)
-            trace = self._traces.get(request_id)
-            if trace is not None:
-                for reason, count in open_notes.counts.items():
-                    key = "open_" + reason
-                    trace.memory_chains[key] = trace.memory_chains.get(key, 0) + count
-        for handle, entry in zip(handles, entries, strict=True):
-            assert entry is not None
-            source = (self._record_sources.get(request_token) if entry.source == "memory" else
-                      self.session_source if entry.source == "session" else self.activity_source)
-            expected_trust = {
-                "session": "historical_context",
-                "memory": "historical_context",
-                "activity": "untrusted_observation",
-                "habit": "inferred_pattern",
-            }[entry.source]
-            try:
-                notes = open_notes.notes.get(entry.locator.secondary, ())
+
+        def read_evidence(open_notes: memory_chains.ChainResult | None) -> tuple[str, list[tuple[str, str]]]:
+            sections: list[tuple[str, str, str, tuple[str, ...]]] = []
+            statuses: list[tuple[str, str]] = []
+            for handle, entry in zip(handles, entries, strict=True):
+                assert entry is not None
+                source = (self._record_sources.get(request_token) if entry.source == "memory" else
+                          self.session_source if entry.source == "session" else self.activity_source)
+                expected_trust = {
+                    "session": "historical_context",
+                    "memory": "historical_context",
+                    "activity": "untrusted_observation",
+                    "habit": "inferred_pattern",
+                }[entry.source]
+                notes = open_notes.notes.get(entry.locator.secondary, ()) if open_notes and entry.source == "session" else ()
                 if notes and isinstance(source, SessionRecommendationSource):
                     evidence = source.open(entry.locator, bounded_window, self._plans.get(request_token), notes=notes)
                 else:
-                    evidence = source.open(entry.locator, bounded_window, self._plans.get(request_token)) if source is not None else None
-            except BaseException as exc:
-                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                    raise
-                statuses.append((handle, "evidence_unavailable"))
-                continue
-            if not isinstance(evidence, EvidenceResult) or not evidence.items:
-                statuses.append((handle, "evidence_unavailable"))
-                continue
-            sections.append(
-                (
-                    handle,
-                    expected_trust,
-                    str(evidence.title)[:240],
-                    tuple(str(item)[:6_000] for item in evidence.items[:11]),
+                    try:
+                        evidence = source.open(entry.locator, bounded_window, self._plans.get(request_token)) if source is not None else None
+                    except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+                        raise
+                    except BaseException:
+                        evidence = None
+                if not isinstance(evidence, EvidenceResult) or not evidence.items:
+                    statuses.append((handle, "evidence_unavailable"))
+                    continue
+                sections.append(
+                    (
+                        handle,
+                        expected_trust,
+                        str(evidence.title)[:240],
+                        tuple(str(item)[:6_000] for item in evidence.items[:11]),
+                    )
                 )
-            )
-            statuses.append((handle, "opened"))
+                statuses.append((handle, "opened"))
+            budget = OPEN_TOKEN_BUDGET - self._open_tokens.get(request_id, 0)
+            return self._format_evidence(sections, token_budget=budget) if sections else "evidence_unavailable", statuses
 
-        result = self._format_evidence(sections, token_budget=OPEN_TOKEN_BUDGET - self._open_tokens.get(request_id, 0)) if sections else "evidence_unavailable"
+        reader = self._chain_readers.get(request_token)
+        if reader is not None and memory_chains.enabled():
+            try:
+                open_notes = reader.resolve((e.locator.secondary for e in entries if e and e.source == "session"), 30)
+                result, statuses = read_evidence(open_notes)
+                counts = dict(open_notes.counts)
+            except Exception as exc:
+                memory_chains.log_source_error("context_open", exc)
+                counts = {"source_error": 1}
+                result, statuses = read_evidence(None)
+            trace = self._traces.get(request_id)
+            if trace is not None:
+                for reason, count in counts.items():
+                    key = "open_" + reason
+                    trace.memory_chains[key] = trace.memory_chains.get(key, 0) + count
+        else:
+            result, statuses = read_evidence(None)
         statuses = [
             (handle, "budget_omitted" if status == "opened" and f'<evidence handle="{handle}"' not in result else status)
             for handle, status in statuses

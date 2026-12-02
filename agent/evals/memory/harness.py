@@ -115,6 +115,7 @@ def build_agent(
     *,
     session_name: str,
     max_iterations: int = 6,
+    start_background: bool = True,
 ) -> AgentBundle:
     """Assemble the agent the way ``agent.cli.backend`` does, under isolated state."""
     from agent.cli.context_index_preferences import ContextIndexPreferences
@@ -148,7 +149,8 @@ def build_agent(
     register_session_recall_tools(tools)
     register_time_tools(tools)
     broker = create_context_index_broker(ContextIndexPreferences(mode, 900), str(paths.workspace))
-    broker.start_background(memory_store.path)
+    if start_background:
+        broker.start_background(memory_store.path)
     register_context_index_tools(tools, broker)
     _name, system_prompt, persona_state = startup_persona(None)
     agent = ReActAgent(
