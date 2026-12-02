@@ -75,6 +75,13 @@ for ACL, policy and source-installation boundaries and the manual smoke test.
   editors. It receives only a temporary target token and the replacement text.
   The receipt reports model readback or the fallback paste route. An unchanged
   paste can be pending on a browser permission prompt. Read before writing again.
+- Version 0.4.4 binds Monaco observation and writes to Chromium document IDs and
+  checks the observed model version before writing. The receipt includes a rendered
+  cross-check. An unconfirmed paste blocks further writes to that editor until its
+  full render shows the expected text or the page grant is invalidated. Monaco
+  can cancel a pending paste when the user edits during a clipboard read. That
+  cancellation is invisible to the isolated world, so the guard stays in place
+  while the editor shows the user’s edit.
 - In 0.3.3, the worker announces its actual controller operations before the
   unchanged protocol-1 ready frame. Astra combines those capabilities with the
   page helper's capabilities, rather than assuming page support means the
@@ -106,8 +113,9 @@ for ACL, policy and source-installation boundaries and the manual smoke test.
   internal browser pages are rejected. Navigation binds permission to origin;
   cross-origin changes revoke the tab grant. Same-origin navigation invalidates
   references. Detach/regrant and worker restarts also invalidate references.
-- Page operations run in the isolated world by default. Only the fixed Monaco
-  writer runs once in the top frame's main world for a prepared fill/type.
+- Page operations run in the isolated world by default. The top-frame Monaco adapter alone
+  uses two fixed main-world functions: model identity/version observation and the
+  prepared fill/type. Both target their originating document.
   Snapshot references use `ref:<id>` in the
   selector field. Metadata-only snapshots check live URL without invalidating
   references. Writes require the approved `expectedOrigin` on the wire and check it against

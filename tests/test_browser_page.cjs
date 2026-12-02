@@ -872,10 +872,10 @@ for(const operation of ['check','click']) {
   });
 }
 
-test('snapshot advertises code editor and pointer click support on page version 13',async t=>{
+test('snapshot advertises code editor and pointer click support on page version 14',async t=>{
   const w=fixture('');t.after(()=>w.close());
   const {capabilities}=await w.__astraBrowserPage('snapshot');
-  assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick,capabilities.pageVersion],[true,true,13]);
+  assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick,capabilities.pageVersion],[true,true,14]);
 });
 
 test('pointer hit uses the target shadow root and follows hosts for inside hits',async t=>{
@@ -1418,3 +1418,8 @@ for (const [label,operation,text,options,renderCheck] of [
     assert.equal(f.state.pastes,0);
   });
 }
+
+test('snapshot advertises model observation capability',async t=>{
+  const w=fixture('');t.after(()=>w.close());
+  assert.equal((await w.__astraBrowserPage('snapshot')).capabilities.monacoObserve,true);
+});

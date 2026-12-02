@@ -132,11 +132,33 @@ Browser Control **0.4.1** 支持 `browser_upload`，在已授权标签页中选�
 
 使用 `browser_fill(selector="ref:<returned ref>", text="complete value")` 填入完整内容，再使用 `after` 的新 ref。`browser_read` 只读一个目标且不使 ref 失效。CSS 必须在所有可访问 frame 中唯一匹配，不采用首个匹配。`browser_type` 仍是替换语义并核对目标。包括观察在内的操作按标签页串行；排队后过期的 ref 在修改前失败，不改指其他字段，不同标签页相互独立。
 
-Monaco、CodeMirror 5 和 6、Ace 的快照都为每个编辑器提供一个可编辑 ref。fill/type 派发前核对当前渲染文本和建立 ref 时的文本。滚动到其他行也可能需要重新观察，渲染区域之外的改动可能无法发现。
+Monaco、CodeMirror 5/6 和 Ace 的快照提供可编辑 ref。fill/type 派发前核对当前渲染行与观察 ref 时的文本。滚动后可能需要重新观察。粘贴路线只能发现渲染区域内的变化。
 
-Browser Control 0.4.3 支持顶层文档中的 Monaco，包括使用 EditContext 的版本。扩展复核标签授权和来源后，在 MAIN world 仅运行一次固定函数，只传一次性 DOM 标记的 token 和本次文本。标记在使用或清理时删除，不安装监听器或全局变量。`editor.route="api"` 的 verified 回执来自 Monaco 模型的全文读回，包括屏幕之外的行。结果只用于本次写入回执。只读或参数无效时停止；适配器在写入前不可用时，重新检查原目标后才退回一次粘贴。写入后结果不明时报 `unknown_outcome`，禁止回退和重放。
+Browser Control 0.4.4 对顶层 Monaco（含 EditContext）还会检查模型版本。页面操作默认在 ISOLATED world 执行。扩展在每次 MAIN world 调用前重新核对标签授权和来源。只有两个固定函数，它们及对应的 ISOLATED 收尾步骤，都绑定到 Chromium 在快照或准备写入时返回的文档 ID。
 
-CodeMirror、Ace、子 frame 和 CDP 后端使用隔离世界的粘贴路线。长文档和折行可能只覆盖部分文本，制表符阻止精确核对，后台标签可能推迟核对。粘贴后渲染文本仍为旧值时，`editor.verification="pending"` 表示这次粘贴可能稍后才生效。Monaco 可能在等浏览器的剪贴板权限询问。请用户回答弹窗（选「阻止」可保护剪贴板），再读编辑器。渲染文本仍与待定记录相同时，对同一编辑器的再次写入会被拒绝。
+- `monacoAdapterObserve(tokens)` 接收快照或操作回执的 `after` 快照产生的最多 20 个一次性标记。每个编辑器返回 token、模型 ID 和版本号，或失败原因。函数不读取文档内容。
+- `monacoAdapterWrite(token, text, modelId, versionId)` 在整体替换之前核对观察到的模型与版本。模型被换掉、版本有变化（包括屏幕外的编辑），或模型可用但缺少观察时，返回 `stale_snapshot`，需要重新观察。函数返回写前拒绝原因，或写后结果，包括是否应用、是否仍为同一模型、读回是否匹配、限长的模型文本、截断标志和光标位置。
+
+临时标记用后删除，两个函数不安装消息桥、监听器或全局变量。它们的结果只用于本次观察核对和写入回执。只读或参数无效时停止写入。API 不可用时，可对原目标重新检查，再退回一次粘贴。已提交的写入如结果不明，不会重放。
+
+Monaco 报告成功后，ISOLATED world 等待渲染，并在 `editor.renderCheck` 中记录核对方式：
+
+| 值 | 含义 |
+| --- | --- |
+| `complete` | 全文可见，已逐字比较。相等时核对通过；不等时返回 `observed`、`verified:false`、`verification:"render_mismatch"`，再次写入前先读编辑器。 |
+| `deferred` | 页面已隐藏。 |
+| `tabs` | 目标含制表符，渲染不能证明原文逐字相同。 |
+| `partial` / `unavailable` | 仅部分渲染可见，或无法读取渲染。 |
+
+后三种情况的核对只依赖页面模型 API，页面可以伪造结果。该路线的 `value` 始终是模型读回的文本，包括渲染不一致时。
+
+CodeMirror、Ace、子 frame 和 CDP 后端使用粘贴。派发后凡未由完整渲染逐字确认的粘贴，回执会带 `editor.pasteUnconfirmed:true`。用户回答剪贴板权限弹窗后，粘贴仍可能补写。对同一编辑器的后续写入（包括 API 路线）须等完整渲染显示那次目标文本。仅判断粘贴是否落地时，每行内连续空格、制表符和不换行空格按一个空格比较，并忽略行尾空白和文档末尾空行。回执的精确验证仍比较原文。重新读取、快照或其它文字变化都不会解除登记；重新加载或重新允许标签页会清除登记，撤销授权会使页面控制失效，替换后的编辑器根有独立状态。
+
+在 Monaco 0.52.2 和 0.58.0 中，用户在剪贴板读取期间修改文档，会使 Monaco 取消这次粘贴，即使读取随后成功返回。隔离环境看不到 Monaco 的取消动作。只要编辑器仍显示用户的改动，后续写入就会继续被拦截，直到用户重新加载页面或重新允许标签页。
+
+拒绝消息原文如下：
+
+> An earlier paste into this editor has not been confirmed and may still apply, for example after a browser permission prompt is answered. Ask the user to answer or dismiss the prompt and check the editor. Writing to this editor stays blocked until it shows that paste, or until the user reloads the page or allows the tab again.
 
 原生输入 setter 派发 input/change。普通 contenteditable 使用目标所属文档的 selection 和原生编辑命令，插入转义后的纯文本及明确换行；不使用 TinyMCE.activeEditor、全局粘贴、系统按键、浏览器激活或调试器焦点模拟。标签页和 Edge 在后台时，页面仍可能需要内部元素焦点。
 
