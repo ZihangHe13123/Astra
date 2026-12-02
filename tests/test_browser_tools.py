@@ -1354,3 +1354,39 @@ def test_pending_editor_paste_directs_the_user_to_the_prompt_then_a_read(checked
             "then read this editor ref."
         ),
     }
+
+
+@pytest.mark.parametrize("reason", ["pending", "tabs", "partial", "unavailable", "deferred", "verification_failed"])
+def test_unconfirmed_editor_paste_extends_existing_continuation(checked_registry, reason):
+    reg, backend, _manager, tab_id = checked_registry
+    receipt = {
+        "status": "verification_failed" if reason == "verification_failed" else "observed",
+        "verified": False, "value": "old", "valueTruncated": reason in {"partial", "unavailable"},
+        "editor": {"kind": "monaco", "route": "paste"},
+        "after": {"url": "https://example.test/form", "elements": []},
+    }
+    if reason != "verification_failed":
+        receipt["editor"]["verification"] = reason
+
+    async def fill(selector, **kwargs):
+        backend.calls.append(selector)
+        return json.dumps(receipt)
+
+    backend.interactive_fill = fill
+
+    def continuation():
+        result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "new"}))
+        if reason == "verification_failed":
+            assert result["code"] == "browser_verification_failed"
+            return json.loads(result["error"].split("): ", 1)[1])["continuation"], result["recovery_hint"]
+        return json.loads(result["output"].split("): ", 1)[1])["continuation"], None
+
+    original, _ = continuation()
+    receipt["editor"]["pasteUnconfirmed"] = True
+    actual, hint = continuation()
+    instruction = (original["instruction"] + " Further writes to this editor are refused until it shows this text, "
+                   "or until the user reloads the page or allows the tab again.")
+    assert actual == {**original, "instruction": instruction}
+    if hint is not None:
+        assert hint == instruction
+    assert backend.calls == ["ref:a", "ref:a"]

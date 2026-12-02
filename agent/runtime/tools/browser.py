@@ -492,6 +492,13 @@ def register_browser_tools(
                 payload["continuation"] = {"next_step": "choose_listed_option", "repeat_input": False,
                     "instruction": "Nothing was selected. Call browser_select again with a value or the exact visible label from options"
                         + (" (only the first ones are listed)." if payload.get("optionsTruncated") else ".")}
+            if isinstance(editor, dict) and editor.get("pasteUnconfirmed") is True:
+                blocked = ("Further writes to this editor are refused until it shows this text, "
+                           "or until the user reloads the page or allows the tab again.")
+                if "continuation" in payload:
+                    payload["continuation"]["instruction"] += " " + blocked
+                else:
+                    payload["continuation"] = {"next_step": "read_editor", "repeat_input": False, "instruction": blocked}
             result = json.dumps(payload, ensure_ascii=False,
                 separators=(",", ":") if isinstance(after, dict) and after.get("scope") == "form" else None)
         message = f"[Browser] tab {tab_id} ({updated.url}): {sanitize_snapshot(result)}"

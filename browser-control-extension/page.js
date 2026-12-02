@@ -10,6 +10,7 @@
   let sequence = 0, frameSequence = 0, generation = 0, refs = new Map(), lastOptions = {};
   let previousClick=null;
   let pendingPastes=new WeakMap();
+  const unconfirmedPasteMessage='An earlier paste into this editor has not been confirmed and may still apply, for example after a browser permission prompt is answered. Ask the user to answer or dismiss the prompt and check the editor. Writing to this editor stays blocked until it shows that paste, or until the user reloads the page or allows the tab again.';
   let pendingAdapter=null;
   const documentIds = new WeakMap();
   const parent = el => el.parentElement || el.getRootNode()?.host;
@@ -67,6 +68,11 @@
     }
     const text=lines.map(row=>row.text.replace(/\u00a0/g,' ').replace(/\u200b/g,'')).join('\n');
     return {text,coverage};
+  }
+  function normalizedPaste(text) {
+    const lines=text.split('\n').map(line=>line.replace(/[ \t\u00a0]+/g,' ').trimEnd());
+    while(lines.length && lines.at(-1)==='') lines.pop();
+    return lines.join('\n');
   }
   function value(el) {
     if(contentEditable(el)) {
@@ -377,7 +383,7 @@
       port2.postMessage(null);
     });
   }
-  function pasteEditor({proxy},text) {
+  function pasteEditor({root,proxy},text) {
     const view=proxy.ownerDocument.defaultView;
     const mac=/Mac|iPhone|iPad|iPod/.test(view.navigator.platform);
     for(const type of ['keydown','keyup']) proxy.dispatchEvent(new view.KeyboardEvent(type,{
@@ -385,7 +391,10 @@
     }));
     const data=new view.DataTransfer();
     data.setData('text/plain',text);
-    proxy.dispatchEvent(new view.ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true,composed:true}));
+    const event=new view.ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true,composed:true});
+    // Once submitted, the paste can still land even if dispatch or readback fails.
+    pendingPastes.set(root,{expected:text});
+    proxy.dispatchEvent(event);
   }
   async function readAfterPaste(editor,expected) {
     const doc=editor.root.ownerDocument, view=doc.defaultView;
@@ -509,6 +518,7 @@
       // Retain the original element even for a CSS selector. A replacement
       // that now matches the selector must never receive the fallback paste.
       const receipt=await run(pending.operation,{ref:pending.ref,text:pending.expected,expectedOrigin},pending);
+      if(receipt.status==='error' && receipt.message===unconfirmedPasteMessage) return receipt;
       return {...receipt,editor:{kind:'monaco',...receipt.editor,route:'paste',adapter:{reason}}};
     }
     if(result?.phase!=='post' || result.reason!==undefined ||
@@ -527,7 +537,7 @@
   }
   async function run(operation,args={},fallback=null) {
     if(operation==='invalidate'){uploadEngine?.abort();clearAdapter();previousClick=null;pendingPastes=new WeakMap();generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
-    let dispatched=false, pointer;
+    let dispatched=false, pointer, pastedEditor;
     try {
       if(operation==='editor_adapter_finish') return await finishAdapter(args);
       if(args.expectedOrigin && location.origin!==args.expectedOrigin) throw new Error('Page origin changed; renewed approval required');
@@ -608,10 +618,12 @@
           '. Choose from options.',...selectOptions(el,100)};
       }
       const before=signature(), identity=targetInfo(described);
-      const beforeValue=filling ? (editor?renderedEditor(editor).text:value(el)) : '';
-      if(filling && editor && pendingPastes.has(editor.root)) {
-        if(pendingPastes.get(editor.root).before===beforeValue)
-          throw new Error('An earlier paste into this editor may still be pending; read the editor and check for a browser prompt before writing again');
+      const beforeRender=filling && editor ? renderedEditor(editor) : null;
+      const beforeValue=filling ? (beforeRender?beforeRender.text:value(el)) : '';
+      if(beforeRender && pendingPastes.has(editor.root)) {
+        const pending=pendingPastes.get(editor.root);
+        if(beforeRender.coverage!=='complete' || normalizedPaste(beforeValue)!==normalizedPaste(pending.expected))
+          throw new Error(unconfirmedPasteMessage);
         pendingPastes.delete(editor.root);
       }
       const observed=fallback?fallback.beforeValue:target.observedRendered;
@@ -638,7 +650,10 @@
       // No replay is safe after this boundary, including event-handler exceptions.
       dispatched=true;
       if(pointer) dispatchClick(target,pointer);
-      else if(filling && editor) pasteEditor(editor,expected);
+      else if(filling && editor) {
+        pastedEditor=editor;
+        pasteEditor(editor,expected);
+      }
       else if(filling && contentEditable(el)) {
         // Selection belongs to this exact Document. This does not activate the tab,
         // browser window or system clipboard, unlike OS keyboard/paste fallbacks.
@@ -673,15 +688,14 @@
           if(expected.includes('\t')) reason='tabs';
           else if(coverage==='complete' && text===expected) {
             verified=true;
+            pendingPastes.delete(editor.root);
             if(operation==='fill') status='verified';
           } else if(el.ownerDocument.visibilityState==='hidden') reason='deferred';
-          else if(text===beforeValue) {
-            reason='pending';
-            pendingPastes.set(editor.root,{before:beforeValue});
-          }
+          else if(text===beforeValue) reason='pending';
           else if(coverage==='complete') status='verification_failed';
           else reason=coverage;
-          return {status,verified,target:identity,editor:{kind:editor.kind,route:'paste',coverage,...(reason?{verification:reason}:{})},
+          return {status,verified,target:identity,editor:{kind:editor.kind,route:'paste',coverage,
+            ...(reason?{verification:reason}:{}),...(!verified?{pasteUnconfirmed:true}:{})},
             beforeValue:beforeValue.slice(0,12000),value:text.slice(0,12000),valueTruncated:coverage!=='complete' || text.length>12000,
             after:afterSnapshot()};
         }
@@ -696,6 +710,7 @@
         ...(option ? {option:{value:option.value.slice(0,120),label:optionLabel(option).slice(0,120),matchedBy}} : {}),after:afterSnapshot()};
     } catch(error) {
       return {status:dispatched?'unknown_outcome':error.status || 'error',...(pointer?{pointer}:{}),
+        ...(pastedEditor && pendingPastes.has(pastedEditor.root)?{editor:{kind:pastedEditor.kind,route:'paste',pasteUnconfirmed:true}}:{}),
         message:dispatched?'Action may have executed; inspect target before deciding next action; do not replay automatically':String(error.message || error)};
     }
   }

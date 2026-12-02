@@ -887,7 +887,7 @@ for(const kind of Object.keys(editorDOM)) {
     for(const monacoAdapter of [false,true]) {
       const blocked=await f.call('type',{ref:await f.ref(),text:'again',monacoAdapter});
       assert.equal(blocked.status,'error');
-      assert.equal(blocked.message,'An earlier paste into this editor may still be pending; read the editor and check for a browser prompt before writing again');
+      assert.equal(blocked.message,unconfirmedMessage);
     }
     assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
     assert.equal(dispatched,1);assert.equal(f.state.keys.length,2);
@@ -903,6 +903,124 @@ test('invalidation clears a pending paste guard',async t=>{
   assert.equal((await f.call('fill',{ref:await f.ref(),text:'one'})).editor.verification,'pending');
   await f.call('invalidate');
   assert.equal((await f.call('fill',{ref:await f.ref(),text:'two'})).verified,true);
+});
+
+
+const unconfirmedMessage='An earlier paste into this editor has not been confirmed and may still apply, for example after a browser permission prompt is answered. Ask the user to answer or dismiss the prompt and check the editor. Writing to this editor stays blocked until it shows that paste, or until the user reloads the page or allows the tab again.';
+
+for(const [reason,options,text] of [
+  ['tabs',{},'a\tb'],['deferred',{hidden:true},'replacement'],['pending',{},'replacement'],
+  ['partial',{first:2},'replacement'],['unavailable',{noNumbers:true},'replacement'],
+  ['verification_failed',{expectedKey:'ctrl'},'replacement'],
+]) {
+  test('unconfirmed paste receipt and guard: '+reason,async t=>{
+    const f=codeFixture(t,'monaco',options);
+    if(reason==='pending') f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+    const receipt=await f.call('fill',{ref:await f.ref(),text});
+    assert.equal(receipt.status,reason==='verification_failed'?'verification_failed':'observed');
+    assert.equal(receipt.editor.verification,reason==='verification_failed'?undefined:reason);
+    assert.equal(receipt.editor.pasteUnconfirmed,true);
+    f.state.doc='a manual edit';f.render();
+    for(const [operation,monacoAdapter] of [['fill',true],['type',false]]) {
+      const ref=await f.ref();
+      await f.call('read',{ref});
+      const keys=f.state.keys.length, pastes=f.state.pastes;
+      const blocked=await f.call(operation,{ref,text:'newer',monacoAdapter});
+      assert.deepEqual({...blocked},{status:'error',message:unconfirmedMessage});
+      assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
+      assert.deepEqual([f.state.keys.length,f.state.pastes],[keys,pastes]);
+    }
+  });
+}
+
+test('unconfirmed paste with matching visible text still requires complete coverage',async t=>{
+  const options={first:2};
+  const f=codeFixture(t,'monaco',options);
+  const first=await f.call('fill',{ref:await f.ref(),text:'replacement'});
+  assert.equal(first.value,'replacement');assert.equal(first.editor.coverage,'partial');
+  const blocked=await f.call('fill',{ref:await f.ref(),text:'newer',monacoAdapter:true});
+  assert.deepEqual({...blocked},{status:'error',message:unconfirmedMessage});
+  options.first=1;f.render();
+  assert.equal((await f.call('fill',{ref:await f.ref(),text:'newer',monacoAdapter:true})).status,'adapter_required');
+  assert.equal(f.state.pastes,1);
+});
+
+test('unconfirmed paste rechecks line boundaries, spaces and trailing blank lines',async t=>{
+  const f=codeFixture(t);
+  const expected='  first\u00a0  line  \r\nsecond\tword  \r\n\r\n';
+  await f.call('fill',{ref:await f.ref(),text:expected});
+  for(const wrong of ['first line\nsecond word',' first line second word',' first line\n\nsecond word']) {
+    f.state.doc=wrong;f.render();
+    assert.deepEqual({...await f.call('type',{ref:await f.ref(),text:'other'})},{status:'error',message:unconfirmedMessage});
+  }
+  f.state.doc='\tfirst\tline\nsecond\u00a0word\t';f.render();
+  const next=await f.call('type',{ref:await f.ref(),text:'next'});
+  assert.equal(next.verified,true);assert.equal(f.state.pastes,2);
+});
+
+test('unconfirmed paste releases on normalized equality even if the old render is unchanged',async t=>{
+  const f=codeFixture(t);
+  f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+  await f.call('fill',{ref:await f.ref(),text:'old  code\n'});
+  const r=await f.call('fill',{ref:await f.ref(),text:'next'});
+  assert.equal(r.verified,true);assert.equal(f.state.doc,'next');
+});
+
+test('paste guard control: verified writes need no confirmation',async t=>{
+  const f=codeFixture(t);
+  const r=await f.call('fill',{ref:await f.ref(),text:'applied'});
+  assert.equal(r.verified,true);assert.equal('pasteUnconfirmed' in r.editor,false);
+  f.state.doc='manual';f.render();
+  assert.equal((await f.call('type',{ref:await f.ref(),text:'next'})).verified,true);
+});
+
+test('paste guard control: another editor can prepare a write while the first waits',async t=>{
+  const f=codeFixture(t);
+  const other=f.root.cloneNode(true);other.id='other';f.root.after(other);
+  f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+  await f.call('fill',{selector:'#editor',text:'waiting'});
+  const r=await f.call('fill',{selector:'#other',text:'independent',monacoAdapter:true});
+  assert.equal(r.status,'adapter_required');
+  assert.equal(other.hasAttribute('data-astra-editor-target'),true);
+  assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
+});
+
+test('paste guard control: a landed paste still requires an up-to-date ref',async t=>{
+  const f=codeFixture(t);
+  f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+  const receipt=await f.call('fill',{ref:await f.ref(),text:'landed'});
+  const oldRef=receipt.after.elements.find(e=>e.editor).ref;
+  f.state.doc='landed';f.render();
+  assert.equal((await f.call('type',{ref:oldRef,text:'next'})).status,'stale_snapshot');
+  assert.equal((await f.call('type',{ref:await f.ref(),text:'next'})).verified,true);
+});
+
+
+test('unconfirmed paste survives a post-dispatch read failure',async t=>{
+  const f=codeFixture(t);
+  f.proxy.addEventListener('paste',event=>{
+    event.stopImmediatePropagation();
+    const line=f.root.querySelector('.view-line');
+    const measure=line.getBoundingClientRect;
+    line.getBoundingClientRect=()=>{line.getBoundingClientRect=measure;throw Error('render unavailable');};
+  },{capture:true,once:true});
+  const r=await f.call('fill',{ref:await f.ref(),text:'waiting'});
+  assert.equal(r.status,'unknown_outcome');assert.equal(r.editor?.pasteUnconfirmed,true);
+  assert.deepEqual({...await f.call('fill',{ref:await f.ref(),text:'another'})},{status:'error',message:unconfirmedMessage});
+});
+
+
+test('unconfirmed intervening paste returns a bare rejection from adapter fallback',async t=>{
+  const f=codeFixture(t);
+  const prep=await f.call('type',{selector:'#editor',monacoAdapter:true,text:'replacement'});
+  assert.equal(prep.status,'adapter_required');
+  f.proxy.addEventListener('paste',event=>event.stopImmediatePropagation(),{capture:true,once:true});
+  await f.call('fill',{selector:'#editor',text:'waiting'});
+  const before=[f.state.keys.length,f.state.pastes];
+  const result=await f.call('editor_adapter_finish',{token:prep.token,result:{phase:'pre',reason:'api_unavailable'}});
+  assert.deepEqual({...result},{status:'error',message:unconfirmedMessage});
+  assert.deepEqual([f.state.keys.length,f.state.pastes],before);
+  assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
 });
 
 const marker='data-astra-editor-target';
