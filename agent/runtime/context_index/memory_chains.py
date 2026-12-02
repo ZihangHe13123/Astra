@@ -197,8 +197,8 @@ class ChainReader:
 def opened_lines(notes: Iterable[MemoryChainNote]) -> list[str]:
     lines = []
     for note in notes:
-        change = f"was revised on {note.date}: {note.summary}" if note.change == "revised" else f"ended on {note.date}"
-        lines.append(
-            f"↳ A memory saved from this message {change} (#{note.memory_id[:8]}). It covers only that memory."
-        )
+        change = (f"changed on {note.date}; since then: {note.summary}" if note.change == "revised"
+                  else f"applied until {note.date}")
+        lines.append(f"↳ A memory saved from this message {change} (#{note.memory_id[:8]}). "
+                     "It covers only that memory; earlier times are unaffected.")
     return lines

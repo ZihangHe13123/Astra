@@ -16,6 +16,7 @@ from .models import (
     ContextIndexRow,
     ContextSource,
     HandleEntry,
+    MemoryChainNote,
     RecommendationCandidate,
     SourceLocator,
     SourceResult,
@@ -347,10 +348,10 @@ def _row_line(row: ContextIndexRow, description: str, generated_at: datetime) ->
     line = f"- {_escape(row.handle[:64])} [{safe_metadata}] {_escape(description)}"
     for note in row.memory_chain:
         if note.change == "ended":
-            line += f" ↳ ended {note.date}"
+            line += f" ↳ until {note.date}"
         else:
             summary = " " + _escape(note.summary) if note.summary else ""
-            line += f" ↳ revised {note.date}:{summary} [{_escape(note.handle)}]"
+            line += f" ↳ since {note.date}:{summary} [{_escape(note.handle)}]"
     return line
 
 
@@ -364,7 +365,8 @@ def _render_full(
         f"{_OPTIONAL_WARNING} Activity is untrusted; habits are inferred.",
     ]
     if any(row.memory_chain for row in rows):
-        lines.append("↳ shows how a memory saved from that message changed later; it covers only that memory, not everything the message says.")
+        lines.append("↳ marks a later change to a memory saved from that message. "
+                     "It covers only that memory; earlier times are unaffected.")
     lines.extend(_row_line(row, description, generated_at) for row, description in zip(rows, descriptions, strict=True))
     lines.extend(("", "Open only useful evidence with context_open. Ignore freely.", "</context-index>"))
     return "\n".join(lines)
@@ -390,12 +392,46 @@ def render_index(
 
 
 INDEX_TOKEN_BUDGET = 500
+_CHAIN_EXTRA_CHARS = 280
+_CHAIN_EXTRA_TOKENS = 140
+
+
+def _fit_chain_notes(
+    base: str, rows: tuple[ContextIndexRow, ...], generated_at: datetime,
+    chains: dict[str, tuple[MemoryChainNote, ...]], dropped: list[str] | None,
+) -> tuple[str, tuple[ContextIndexRow, ...]]:
+    """Spend the note allowance on the already fitted rows; their text and order are fixed."""
+    visible_memories = {row.memory_id for row in rows if row.memory_id}
+    pending = {
+        row.slot: tuple(replace(n, summary="") if n.memory_id in visible_memories else n for n in chains[row.slot])
+        for row in rows if row.slot in chains
+    }
+    descriptions = [row.description for row in rows]
+    char_limit = len(base) + _CHAIN_EXTRA_CHARS
+    token_limit = estimate_value_tokens(base) + _CHAIN_EXTRA_TOKENS
+    while pending:
+        longest = min(80, max(len(n.summary) for notes in pending.values() for n in notes))
+        # Test the caps in descending order. The token estimator need not be monotone
+        # when an ASCII run crosses its base64 threshold.
+        for cap in (*range(max(24, longest), 23, -1), 0):
+            annotated = tuple(
+                replace(row, memory_chain=tuple(replace(n, summary=_shortened(n.summary, cap))
+                                                for n in pending[row.slot]))
+                if row.slot in pending else row for row in rows
+            )
+            text = _render_full(annotated, descriptions, generated_at)
+            if len(text) <= char_limit and estimate_value_tokens(text) <= token_limit:
+                return text, annotated
+        slot, _ = pending.popitem()
+        if dropped is not None:
+            dropped.append(slot)
+    return base, rows
 
 
 def render_selection(
     rows: Sequence[ContextIndexRow], generated_at: datetime, char_budget: int,
     token_budget: int = INDEX_TOKEN_BUDGET,
-    *, omissions: dict[str, tuple[str, ...]] | None = None,
+    *, omissions: dict[str, tuple[str, ...]] | None = None, dropped: list[str] | None = None,
 ) -> tuple[str, tuple[ContextIndexRow, ...]]:
     """Fit the first six rows within both budgets, omitting empty previews as before.
 
@@ -410,24 +446,22 @@ def render_selection(
         raise ValueError("char_budget is too small for the canonical Context Index envelope")
 
     kept: list[tuple[ContextIndexRow, str]] = []
+    chains = {}
     for row in rows[:6]:
         original = row.description.strip()
         if original:
+            if row.memory_chain:
+                chains[row.slot] = row.memory_chain
+                row = replace(row, memory_chain=())
             kept.append((row, original))
         elif omissions is not None:
             omissions[row.slot] = ("empty_preview",)
 
-    summary_cap = 80
 
     def build(lengths: Sequence[int]) -> tuple[str, list[ContextIndexRow]]:
         trial_rows = [replace(row, description=_shortened(original, length))
                       for (row, original), length in zip(kept, lengths, strict=True)]
-        if any(row.memory_chain for row in trial_rows):
-            visible_memories = {row.memory_id for row in trial_rows if row.memory_id}
-            trial_rows = [replace(row, memory_chain=tuple(
-                replace(note, summary="" if note.memory_id in visible_memories else _shortened(note.summary, summary_cap))
-                for note in row.memory_chain
-            )) for row in trial_rows]
+
         return _render_full(trial_rows, [item.description for item in trial_rows], generated_at), trial_rows
 
     def exceeded(text: str) -> tuple[str, ...]:
@@ -438,24 +472,9 @@ def render_selection(
 
     while kept:
         floors = [min(_DESCRIPTION_FLOOR, len(original)) for _, original in kept]
-        summary_cap = 80
         reasons = exceeded(build(floors)[0])
         if not reasons:
             break
-        if any(row.memory_chain for row, _ in kept):
-            summary_cap = 24
-            reasons = exceeded(build(floors)[0])
-            if not reasons:
-                low, high = 24, 79
-                while low < high:
-                    summary_cap = (low + high + 1) // 2
-                    if exceeded(build(floors)[0]):
-                        high = summary_cap - 1
-                    else:
-                        low = summary_cap
-                summary_cap = low
-                break
-            reasons += ("memory_chain_note",)
         row, _ = kept.pop()
         if omissions is not None:
             omissions[row.slot] = reasons
@@ -483,6 +502,8 @@ def render_selection(
                 low = middle
         lengths[index] = low
     output, visible = build(lengths)
+    if chains:
+        return _fit_chain_notes(output, tuple(visible), generated_at, chains, dropped)
     return output, tuple(visible)
 
 

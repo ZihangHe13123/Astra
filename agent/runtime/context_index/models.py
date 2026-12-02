@@ -147,3 +147,4 @@ class ContextIndexTrace:
     render_omissions: dict[str, tuple[str, ...]] = field(default_factory=dict)
     retrieval_strategy: RetrievalStrategy | None = None
     memory_chains: dict[str, int] = field(default_factory=dict)
+    memory_chain_dropped: list[str] = field(default_factory=list)

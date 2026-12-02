@@ -444,6 +444,7 @@ class ContextIndexBroker:
                 all_rows = self._attach_chain_notes(issued, resolution, request_token)
             rendered_selection, visible_rows = render_selection(
                 all_rows, _as_datetime(now), self.char_budget, omissions=trace.render_omissions,
+                dropped=trace.memory_chain_dropped,
             )
             rows = visible_rows
             rendered = "" if self.mode == "shadow" else rendered_selection

@@ -1,6 +1,7 @@
 """Archived consolidation provenance through the real memory, broker and tool entries."""
 
 import asyncio
+from dataclasses import replace
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 import json
@@ -11,7 +12,7 @@ import pytest
 from agent.evals.memory.isolation import isolated_state, path_guard
 from agent.evals.memory.world import simulated_clock
 from agent.runtime import memory_proposals
-from agent.runtime.context_index import memory_chains
+from agent.runtime.context_index import memory_chains, ranking
 from agent.runtime.context_index.activity_source import ActivityRecommendationReader
 from agent.runtime.context_index.broker import ContextIndexBroker
 from agent.runtime.context_index.models import ContextIndexRow, MemoryChainNote
@@ -115,14 +116,14 @@ def test_consolidation_write_visible_in_all_three_entries(world):
     broker, pack, row = world.build()
     (note,) = row.memory_chain
     assert note.change == "revised" and note.memory_id == new
-    assert f" ↳ revised 2025-10-02: {NEW} [{note.handle}]" in pack.rendered
-    assert "it covers only that memory, not everything the message says." in pack.rendered
+    assert f" ↳ since 2025-10-02: {NEW} [{note.handle}]" in pack.rendered
+    assert "It covers only that memory; earlier times are unaffected." in pack.rendered
     assert NEW in broker.open([note.handle], 0)
     opened = broker.open([row.handle], 2)
     assert (
         opened.index(OLD)
         < opened.index(
-            f"↳ A memory saved from this message was revised on 2025-10-02: {NEW} (#{new[:8]}). It covers only that memory."
+            f"↳ A memory saved from this message changed on 2025-10-02; since then: {NEW} (#{new[:8]}). It covers only that memory; earlier times are unaffected."
         )
         < opened.index("repair receipt")
     )
@@ -130,7 +131,7 @@ def test_consolidation_write_visible_in_all_three_entries(world):
     messages = [m for r in matches for m in (r, *r["window_context"])]
     search_date = (START + timedelta(days=1)).astimezone(datetime.now().astimezone().tzinfo).date().isoformat()
     assert all(
-        m.get("later_memory") == [{"change": "revised", "date": search_date, "memory_id": new[:8], "current": NEW}]
+        m.get("later_memory") == [{"since": search_date, "memory_id": new[:8], "later": NEW}]
         for m in messages
         if m.get("message_id", m.get("id")) == world.mid
     )
@@ -190,8 +191,14 @@ def test_expiry_and_multiple_origins(world):
     assert not world.lookup(when - timedelta(seconds=1)).notes
     (note,) = world.lookup(when).notes[world.mid]
     assert (note.change, note.date, note.memory_id, note.summary) == ("ended", "2025-10-03", old.record_id, "")
-    _, pack, row = world.build()
-    assert len(row.memory_chain) == 1 and " ↳ ended 2025-10-03" in pack.rendered
+    broker, pack, row = world.build()
+    assert len(row.memory_chain) == 1 and " ↳ until 2025-10-03" in pack.rendered
+    assert (f"↳ A memory saved from this message applied until 2025-10-03 (#{old.record_id[:8]}). "
+            "It covers only that memory; earlier times are unaffected.") in broker.open([row.handle], 1)
+    date = when.astimezone().date().isoformat()
+    found = [m for r in json.loads(world.search())["results"] for m in (r, *r["window_context"])
+             if m.get("message_id", m.get("id")) == world.mid]
+    assert found and all(m["later_memory"] == [{"until": date, "memory_id": old.record_id[:8]}] for m in found)
 
 
 @pytest.mark.parametrize(
@@ -292,25 +299,78 @@ def test_successor_already_in_block_uses_its_row_handle():
     new = ContextIndexRow("ctx:m:1234", "memory", "R1", "Replacement text.", "related", memory_id="current")
     rendered, rows = render_selection([old, new], NOW, 900)
     assert rendered.count("Replacement text.") == 1
-    assert "revised 2025-10-02: [ctx:m:1234]" in rendered
+    assert "since 2025-10-02: [ctx:m:1234]" in rendered
     assert rows[0].memory_chain[0].summary == ""
 
 
-def test_budget_keeps_dates_and_handles_before_removing_a_row():
-    n = MemoryChainNote("revised", "2025-10-02", "ab" * 16, "w" * 145, handle="ctx:m:0005")
-    row = ContextIndexRow("ctx:s:0001", "session", "S1", "a" * 210, "related", memory_chain=(n,))
-    other = ContextIndexRow("ctx:s:0002", "session", "S2", "b" * 180, "related")
-    partial = None
-    for budget in range(400, 900):
-        omissions = {}
-        text, visible = render_selection([row, other], NOW, budget, omissions=omissions)
-        if visible and len(visible) == 1:
-            assert "memory_chain_note" in omissions["S2"]
-        if len(visible) == 2 and 24 <= len(visible[0].memory_chain[0].summary) < 80:
-            partial = text
-            assert not omissions
-            break
-    assert partial and "2025-10-02" in partial and "ctx:m:0005" in partial
+def _rows_with_notes(summaries, description="long wording " * 20):
+    return [
+        ContextIndexRow(
+            f"ctx:s:{i:04x}", "session", f"S{i + 1}", description, "related",
+            memory_chain=tuple(MemoryChainNote("revised", "2025-10-01", f"m{i}-{j}", text,
+                                                handle=f"ctx:m:{2*i+j:04x}") for j, text in enumerate(notes)),
+        ) for i, notes in enumerate(summaries)
+    ]
+
+
+def _budget_pair(rows, budget=900):
+    omissions, base_omissions, dropped = {}, {}, []
+    base, plain = render_selection([replace(r, memory_chain=()) for r in rows], NOW, budget, omissions=base_omissions)
+    text, shown = render_selection(rows, NOW, budget, omissions=omissions, dropped=dropped)
+    stripped = "\n".join(line.split(" ↳ ", 1)[0] for line in text.split("\n") if not line.startswith("↳ "))
+    assert stripped.encode() == base.encode()
+    assert tuple(replace(r, memory_chain=()) for r in shown) == plain and omissions == base_omissions
+    assert len(text) - len(base) <= 280
+    assert ranking.estimate_value_tokens(text) - ranking.estimate_value_tokens(base) <= 140
+    return text, shown, dropped, base
+
+
+def test_annotation_keeps_truncated_descriptions_and_six_rows():
+    rows = _rows_with_notes([["a replacement"], [], [], [], [], []])
+    _, shown, _, _ = _budget_pair(rows, 1150)
+    assert len(shown) == 6 and any(r.description.endswith("…") for r in shown)
+    _, fewer, _, _ = _budget_pair(rows, 520)
+    assert 0 < len(fewer) < 6 and fewer[0].description.endswith("…")
+
+
+def test_common_summary_cap_is_largest_and_dates_survive_without_summaries():
+    rows = _rows_with_notes([["w" * 90]] * 2)
+    text, shown, dropped, base = _budget_pair(rows, 2000)
+    caps = [len(r.memory_chain[0].summary) for r in shown]
+    assert not dropped and caps[0] == caps[1] and 24 <= caps[0] < 80
+    assert len(text) - len(base) + 2 > 280
+    text, shown, dropped, _ = _budget_pair(_rows_with_notes([["w" * 90]] * 3), 2000)
+    assert not dropped and all(not r.memory_chain[0].summary for r in shown)
+    assert all(f" ↳ since 2025-10-01: [{r.memory_chain[0].handle}]" in text for r in shown)
+
+
+def test_drop_lowest_annotated_slot_then_restore_summary_and_remove_empty_explanation(monkeypatch):
+    monkeypatch.setattr(ranking, "_CHAIN_EXTRA_CHARS", 205)
+    rows = _rows_with_notes([["w" * 80], [], ["z" * 80, "y" * 80]])
+    text, shown, dropped, _ = _budget_pair(rows, 2000)
+    assert dropped == ["S3"] and len(shown) == 3 and 24 < len(shown[0].memory_chain[0].summary) < 80
+    assert not shown[2].memory_chain and "earlier times are unaffected." in text
+    monkeypatch.setattr(ranking, "_CHAIN_EXTRA_CHARS", 0)
+    text, shown, dropped, base = _budget_pair(rows, 2000)
+    assert text == base and dropped == ["S3", "S1"] and not any(r.memory_chain for r in shown)
+
+
+def test_broker_records_dropped_slot_without_omitting_the_row(world, monkeypatch):
+    world.revised()
+    monkeypatch.setattr(ranking, "_CHAIN_EXTRA_CHARS", 0)
+    broker, pack, row = world.build()
+    trace = broker.last_trace
+    assert trace.memory_chain_dropped == [row.slot] and row.slot not in trace.render_omissions
+    assert row in pack.rows and not row.memory_chain and "↳" not in pack.rendered
+
+
+def test_cjk_summary_hits_token_allowance_before_characters():
+    rows = _rows_with_notes([["词" * 46], ["词" * 80]], "x" * 11)
+    text, shown, dropped, base = _budget_pair(rows, 2000)
+    cap = len(shown[1].memory_chain[0].summary)
+    assert not dropped and 46 < cap < 80
+    longer = text.replace("词" * (cap - 1) + "…", "词" * cap + "…")
+    assert len(longer) - len(base) <= 280 and ranking.estimate_value_tokens(longer) - ranking.estimate_value_tokens(base) > 140
 
 
 def test_chain_batch_opens_each_database_once_in_read_order(world, monkeypatch):
