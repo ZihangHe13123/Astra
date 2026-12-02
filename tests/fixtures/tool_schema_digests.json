@@ -43,9 +43,9 @@
   },
   "browser_fill": {
     "sha256": [
-      "728b91db112c68d2"
+      "84e2184b6cef1d86"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-02: the description gains one sentence on code editors (Browser Control extension 0.4.2 and 0.4.3): Monaco is replaced through the page's own editor API and read back, with one paste as the fallback; CodeMirror and Ace take one paste. A paste may be waiting on a browser permission prompt, so an unconfirmed write is read back by its receipt, never written again. Parameters are unchanged."
   },
   "browser_handoff": {
     "sha256": [
