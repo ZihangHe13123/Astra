@@ -283,6 +283,16 @@
     for(const root of observedRoots.keys()) root.removeAttribute(observeAttr);
     observedRoots.clear();
   }
+  function pruneObservations(snapshot) {
+    if(!snapshot?.editorObserve) return;
+    const retained=new Set([...refs.values()].map(target=>target.observeToken));
+    for(const [root,token] of observedRoots) if(!retained.has(token)) {
+      root.removeAttribute(observeAttr);
+      observedRoots.delete(root);
+    }
+    if(observedRoots.size) snapshot.editorObserve=[...observedRoots.values()];
+    else delete snapshot.editorObserve;
+  }
   function finishObservations(observations) {
     const models=new Map();
     if(Array.isArray(observations) && observations.length<=20) for(const item of observations) {
@@ -344,7 +354,9 @@
         if(group) {
           if(!groups.has(group)) {
             const id=groups.size, groupRef=snapshotId+':g'+id;
-            groups.set(group,id);refs.set(groupRef,{el:group,frame:target.frame});
+            // A form-group ref can address the same Monaco root as its editor ref.
+            const observed=observedRoots.has(group) && [...refs.values()].find(t=>t.el===group && t.observeToken);
+            groups.set(group,id);refs.set(groupRef,observed || {el:group,frame:target.frame});
             result.groups.push({id,ref:groupRef,frameRef:target.frame.frameRef,...groupPrompt(group)});
           }
           info.group=groups.get(group);
@@ -388,14 +400,7 @@
       // Frame metadata itself can exceed the transport budget on long URLs.
       if(overBudget()) for(const f of result.frames) f.url=f.url.slice(0,200);
       // Pagination may have removed the only returned ref for a marked root.
-      if(result.editorObserve) {
-        const retained=new Set([...refs.values()].map(t=>t.observeToken));
-        for(const [root,token] of observedRoots) if(!retained.has(token)) {
-          root.removeAttribute(observeAttr);observedRoots.delete(root);
-        }
-        result.editorObserve=[...observedRoots.values()];
-        if(!result.editorObserve.length) delete result.editorObserve;
-      }
+      pruneObservations(result);
     }
     return result;
   }
@@ -806,6 +811,7 @@
         if(!after.limitations.includes('Choice receipt reduced the observation; use nextOffset.'))
           after.limitations.push('Choice receipt reduced the observation; use nextOffset.');
       }
+      pruneObservations(after);
       return result;
     }
     try {

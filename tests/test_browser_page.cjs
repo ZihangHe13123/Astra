@@ -540,6 +540,47 @@ function codeFixture(t, kind='monaco', options={}) {
   return {w,root,proxy,state,render,ref,call:w.__astraBrowserPage};
 }
 
+
+test('trimmed choice receipts observe only editor roots still addressed by a ref',async t=>{
+  const f=codeFixture(t), doc=f.w.document, mark='data-astra-editor-observe';
+  const removed=f.root.cloneNode(true);
+  removed.id='trimmed';f.root.after(removed);
+  // This editor is also an accessible group for its Find button. Both refs address the same root.
+  f.root.setAttribute('role','group');f.root.setAttribute('aria-label','Code tools');
+  const filler=doc.createElement('textarea');f.root.before(filler);
+  const checks=[];
+  for(let i=0;i<12;i++) {
+    const checkbox=doc.createElement('input');checkbox.type='checkbox';checkbox.id='choice-'+i;
+    filler.before(checkbox);checks.push({selector:'#'+checkbox.id,checked:true});
+  }
+  const options={scope:'form',include_text:false,monacoObserve:true};
+  const preview=await f.call('snapshot',options);
+  // Both editor entries fit within the standalone budget. The batch outcomes will push them out.
+  filler.value='x'.repeat(9600-JSON.stringify(preview).length);
+  const snapshot=await f.call('snapshot',options);
+  assert.deepEqual(Array.from(snapshot.elements.filter(e=>e.editor),e=>e.id),['editor','trimmed']);
+  assert.equal(snapshot.groups.length,1);
+  assert.equal(snapshot.editorObserve?.length,2);
+  const result=await f.call('check',{checks,monacoObserve:true});
+  assert.equal(result.status,'verified');assert.equal(result.completed,checks.length);
+  assert.ok(result.after.limitations.includes('Choice receipt reduced the observation; use nextOffset.'));
+  assert.equal(result.after.elements.some(e=>e.editor),false);
+  const group=result.after.groups[0];
+  assert.equal((await f.call('read',{ref:group.ref})).target.id,'editor');
+  const retainedToken=f.root.getAttribute(mark);
+  assert.match(retainedToken,/^[0-9a-f]{32}$/);
+  assert.deepEqual(Array.from(result.after.editorObserve),[retainedToken]);
+  assert.equal(removed.hasAttribute(mark),false);
+  // A later finish must not clean a marker belonging to somebody else on the pruned root.
+  removed.setAttribute(mark,'external-marker');
+  const expected={modelId:'retained-model',versionId:7};
+  await f.call('editor_observe_finish',{observations:[{token:retainedToken,...expected}]});
+  assert.equal(removed.getAttribute(mark),'external-marker');
+  assert.equal(f.root.hasAttribute(mark),false);
+  const prepared=await f.call('fill',{ref:group.ref,monacoAdapter:true,text:'replacement'});
+  assert.equal(prepared.status,'adapter_required');assert.deepEqual({...prepared.expected},expected);
+});
+
 test('Monaco fill verifies the document behind the input proxy',async t=>{
   const f=codeFixture(t);
   const r=await f.call('fill',{ref:await f.ref(),text:'new code'});
