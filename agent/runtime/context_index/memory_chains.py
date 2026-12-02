@@ -188,17 +188,13 @@ class ChainReader:
             summary = MemoryStore.memory_summary(MemoryRecordRepository._from_row(end))
             return stamp, MemoryChainNote("revised", date, end["id"], summary, _revision(end)), "revised"
         if end["status"] in {"active", "expired"} and end["valid_until"] and not holds_at(end["valid_until"], cutoff):
-            stamp = instant(end["valid_until"])
-            date = datetime.fromtimestamp(stamp, self.now.tzinfo).date().isoformat()
-            return stamp, MemoryChainNote("ended", date, end["id"]), "ended"
+            return 0, None, "ended"
         return 0, None, "broken_chain"
 
 
 def opened_lines(notes: Iterable[MemoryChainNote]) -> list[str]:
-    lines = []
-    for note in notes:
-        change = (f"changed on {note.date}; since then: {note.summary}" if note.change == "revised"
-                  else f"applied until {note.date}")
-        lines.append(f"↳ A memory saved from this message {change} (#{note.memory_id[:8]}). "
-                     "It covers only that memory; earlier times are unaffected.")
-    return lines
+    return [
+        f"↳ A memory saved from this message changed on {note.date}; since then: {note.summary} (#{note.memory_id[:8]}). "
+        "It covers only that memory; earlier times are unaffected."
+        for note in notes
+    ]

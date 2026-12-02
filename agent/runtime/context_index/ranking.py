@@ -347,11 +347,8 @@ def _row_line(row: ContextIndexRow, description: str, generated_at: datetime) ->
     safe_metadata = " · ".join(_escape(value) for value in metadata if value)
     line = f"- {_escape(row.handle[:64])} [{safe_metadata}] {_escape(description)}"
     for note in row.memory_chain:
-        if note.change == "ended":
-            line += f" ↳ until {note.date}"
-        else:
-            summary = " " + _escape(note.summary) if note.summary else ""
-            line += f" ↳ since {note.date}:{summary} [{_escape(note.handle)}]"
+        summary = " " + _escape(note.summary) if note.summary else ""
+        line += f" ↳ since {note.date}:{summary} [{_escape(note.handle)}]"
     return line
 
 

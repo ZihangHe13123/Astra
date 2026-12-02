@@ -180,7 +180,7 @@ def test_terminal_version_and_future_successor(world):
 def test_expiry_and_multiple_origins(world):
     when = START + timedelta(days=2)
     with simulated_clock(START + timedelta(seconds=1)):
-        old = world.store.record_store.add(
+        world.store.record_store.add(
             kind="user_fact",
             content=OLD,
             source_session_id=world.scope,
@@ -189,16 +189,27 @@ def test_expiry_and_multiple_origins(world):
         )
     world.proposal("The metronome base remains round.")
     assert not world.lookup(when - timedelta(seconds=1)).notes
-    (note,) = world.lookup(when).notes[world.mid]
-    assert (note.change, note.date, note.memory_id, note.summary) == ("ended", "2025-10-03", old.record_id, "")
+    expired = world.lookup(when)
+    assert not expired.notes and expired.counts["ended"] == 1
     broker, pack, row = world.build()
-    assert len(row.memory_chain) == 1 and " ↳ until 2025-10-03" in pack.rendered
-    assert (f"↳ A memory saved from this message applied until 2025-10-03 (#{old.record_id[:8]}). "
-            "It covers only that memory; earlier times are unaffected.") in broker.open([row.handle], 1)
-    date = when.astimezone().date().isoformat()
+    assert not row.memory_chain and "↳" not in pack.rendered
+    assert broker.last_trace.memory_chains["ended"] == 1
+    opened = broker.open([row.handle], 1)
+    assert OLD in opened and "↳" not in opened
+    assert broker.last_trace.memory_chains["open_ended"] == 1
     found = [m for r in json.loads(world.search())["results"] for m in (r, *r["window_context"])
              if m.get("message_id", m.get("id")) == world.mid]
-    assert found and all(m["later_memory"] == [{"until": date, "memory_id": old.record_id[:8]}] for m in found)
+    assert found and all("later_memory" not in m for m in found)
+
+
+def test_expired_successor_has_no_revision_note(world):
+    _, successor = world.revised()
+    until = START + timedelta(days=3)
+    with world.store.record_store._connection() as db:
+        db.execute("UPDATE memory_records SET valid_until=? WHERE id=?", (until.isoformat(), successor))
+    assert world.lookup(until - timedelta(seconds=1)).notes[world.mid][0].memory_id == successor
+    expired = world.lookup(until)
+    assert not expired.notes and expired.counts["ended"] == 1
 
 
 @pytest.mark.parametrize(
@@ -280,14 +291,11 @@ def test_failed_batch_and_switch_off_return_same_three_outputs(world, monkeypatc
 
 def test_only_two_latest_notes_and_effective_root_omitted(world):
     for days in (1, 2, 3):
-        with simulated_clock(START + timedelta(minutes=1)):
-            world.store.record_store.add(
-                kind="user_fact",
-                content=f"Fixture permit {days}",
-                source_session_id=world.scope,
-                source_message_id=f"archive:{world.mid}",
-                valid_until=(START + timedelta(days=days)).isoformat(),
-            )
+        root = world.proposal(f"Fixture permit {days}")
+        when = START + timedelta(days=days)
+        text = f"Fixture permit {days} was renewed."
+        msg = world.archive.log_message(world.sid, "user", text, timestamp=when.timestamp())
+        world.proposal(text, old=root, days=days, message=msg)
     world.proposal("This case is still round.")
     notes = world.lookup().notes[world.mid]
     assert [n.date for n in notes] == ["2025-10-04", "2025-10-03"]

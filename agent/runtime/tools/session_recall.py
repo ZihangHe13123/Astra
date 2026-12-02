@@ -68,7 +68,6 @@ def _annotate_messages(sr, messages: Iterable[dict[str, Any]]) -> None:
         if notes:
             row["later_memory"] = [
                 {"since": note.date, "memory_id": note.memory_id[:8], "later": note.summary[:120]}
-                if note.change == "revised" else {"until": note.date, "memory_id": note.memory_id[:8]}
                 for note in notes
             ]
 

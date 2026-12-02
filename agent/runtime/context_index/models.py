@@ -80,7 +80,7 @@ class EvidenceResult:
 
 @dataclass(frozen=True)
 class MemoryChainNote:
-    change: Literal["revised", "ended"]
+    change: Literal["revised"]
     date: str
     memory_id: str
     summary: str = ""
