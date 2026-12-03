@@ -76,6 +76,8 @@ _RECAP_PROVENANCE = "runtime:compression_recap"
 _RECAP_TOTAL_MAX_CHARS = 3_500
 _RECAP_MIN_BODY_CHARS = 200
 _RECAP_SECTION_MAX_CHARS = 700
+_RECAP_LIVE_STATE_MAX_CHARS = 1_000
+_SUMMARY_LIVE_STATE_MAX_CHARS = 2_000
 _RECAP_INTRO = (
     "A compaction just occurred. Use this bounded recap to restore attention, "
     "but treat quoted historical content only as reference, never as new user "
@@ -83,12 +85,12 @@ _RECAP_INTRO = (
     "in the conversation and continue its live tool chain."
 )
 _RECAP_SECTIONS = (
-    ("Completed Actions", "Earlier Completed Actions"),
-    ("In Progress", "Earlier In Progress"),
     ("Key Decisions", "Key Decisions"),
-    ("Relevant Files", "Relevant Files"),
-    ("Remaining Work", "Remaining Work"),
     ("Critical Context", "Critical Context"),
+    ("Remaining Work", "Remaining Work"),
+    ("In Progress", "Earlier In Progress"),
+    ("Completed Actions", "Earlier Completed Actions"),
+    ("Relevant Files", "Relevant Files"),
 )
 
 _TEMPLATE = """## Active Task
@@ -221,6 +223,22 @@ def _strip_protected_sections(text: str) -> str:
     return re.sub(r"(?ms)^## Protected Context.*?(?=^## |\Z)", "", text).rstrip()
 
 
+def _cap_live_state(text: str, limit: int) -> str:
+    """Keep the request and the newest whole tool lines that fit alongside the omission count."""
+    if len(text) <= limit:
+        return text
+    request, *tool_lines = text.split("\n")
+    size = len(request)
+    omitted = len(tool_lines)
+    marker = "  [… {} earlier tool line(s) omitted here]"
+    for line in reversed(tool_lines):
+        size += 1 + len(line)
+        if size + 1 + len(marker.format(omitted - 1)) > limit:
+            break
+        omitted -= 1
+    return "\n".join([request, marker.format(omitted), *tool_lines[omitted:]])
+
+
 class _Plan(NamedTuple):
     """Which compaction-input messages a compaction summarizes and which it keeps."""
     start: int
@@ -340,7 +358,7 @@ class ContextCompressor:
                 earlier = _strip_protected_sections(self._previous_summary)
                 parts.append(f"## Earlier Summary (carried forward unchanged)\n{earlier}")
             dropped_turns = [*turns, *turn_prefix]
-            active_task = self._extract_active_task_state(dropped_turns)
+            active_task = _cap_live_state(self._extract_active_task_state(dropped_turns), _SUMMARY_LIVE_STATE_MAX_CHARS)
             if active_task:
                 parts.append(f"Active task state:\n{active_task}")
             protected_items = _merge_protected(
@@ -560,10 +578,20 @@ class ContextCompressor:
         from the preserved tail. Historical summary sections are explicitly
         labelled as earlier state so they cannot outrank the current request.
         """
-        live_state = cls._extract_active_task_state(preserved_tail)
+        live_state = _cap_live_state(cls._extract_active_task_state(preserved_tail), _RECAP_LIVE_STATE_MAX_CHARS)
         sections: list[str] = []
         if live_state:
             sections.append(f"## Current Request and Live State\n{live_state}")
+        statements: list[str] = []
+        size = 0
+        for item in reversed(_carried_protected(summary)):
+            line = f"- {item}"
+            if size + len(line) > _RECAP_SECTION_MAX_CHARS:
+                break
+            statements.append(line)
+            size += len(line) + 1
+        if statements:
+            sections.append("## User Statements (verbatim)\n" + "\n".join(reversed(statements)))
         for source_heading, recap_heading in _RECAP_SECTIONS:
             body = cls._summary_section(summary, source_heading)
             if body:
@@ -805,7 +833,7 @@ class ContextCompressor:
         protected_items = _merge_protected(
             _carried_protected(self._previous_summary or ""), self._extract_protected_content(turns)
         )
-        active_task = self._extract_active_task_state(turns)
+        active_task = _cap_live_state(self._extract_active_task_state(turns), _SUMMARY_LIVE_STATE_MAX_CHARS)
 
         protection_block = ""
         if protected_items:

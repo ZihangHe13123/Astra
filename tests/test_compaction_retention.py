@@ -164,3 +164,80 @@ def test_forced_fallback_carries_the_earlier_summary_and_protects_the_next_round
     recovered = compress(compressor, continue_history(fallback))
     assert "Summary unavailable" in llm.prompts[2] and DECISION in llm.prompts[2]
     assert summary_body(recovered).split(HEADING)[1].endswith(f"- {PREFERENCE}")
+
+
+def tool_chain(count):
+    turns = [user("Review all package checks.")]
+    for index in range(count):
+        call_id = f"call-{index}"
+        turns.extend([
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": call_id, "function": {"name": "check", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": call_id, "name": "check",
+             "content": f"result-{index:03d} " + "x" * 180},
+        ])
+    return turns
+
+
+def assert_bounded_state(state, turns, limit):
+    original = ContextCompressor._extract_active_task_state(turns).splitlines()
+    first, omitted_line, *suffix = state.splitlines()
+    assert first == original[0]
+    assert suffix and suffix == original[-len(suffix):]
+    omitted = len(original) - 1 - len(suffix)
+    assert omitted > 0 and omitted_line == f"  [… {omitted} earlier tool line(s) omitted here]"
+    assert len(state) <= limit
+
+
+def test_recap_keeps_decisions_context_and_remaining_work_after_thirty_calls():
+    headings = ["Completed Actions", "In Progress", "Key Decisions", "Relevant Files", "Remaining Work",
+                "Critical Context"]
+    summary = "\n\n".join(f"## {heading}\n{heading} detail. " + "x" * 700 for heading in headings)
+    turns = tool_chain(30)
+    recap = ContextCompressor._build_compression_recap(summary, turns, max_prompt_tokens=20_000)["content"]
+    live = recap.split("## Current Request and Live State\n")[1].split("\n\n## ")[0]
+    assert_bounded_state(live, turns, 1_000)
+    assert "result-029" in live
+    assert len(recap) <= 3_500
+    sections = [recap.index(f"## {heading}\n{heading} detail.") for heading in
+                ("Key Decisions", "Critical Context", "Remaining Work")]
+    assert sections == sorted(sections)
+
+
+def test_recap_uses_the_newest_whole_statements_in_time_order():
+    items = [f"Statement {i}: " + "p" * 140 for i in range(10)]
+    headings = ("Key Decisions", "Critical Context", "Remaining Work", "In Progress", "Completed Actions",
+                "Relevant Files")
+    summary = "\n\n".join(f"## {heading}\n{heading} detail." for heading in headings)
+    summary += f"\n\n{HEADING}\n" + "\n".join(f"- {item}" for item in items)
+    recap = ContextCompressor._build_compression_recap(summary, [user("Review all package checks.")],
+                                                       max_prompt_tokens=20_000)["content"]
+    label = "## User Statements (verbatim)\n"
+    assert label in recap
+    statements = recap.split(label)[1].split("\n\n## ")[0]
+    assert len(statements) <= 700
+    assert statements.splitlines() == [f"- {item}" for item in items[-4:]]
+    assert [line for line in recap.splitlines() if line.startswith("## ")] == [
+        "## Current Request and Live State", label.rstrip(), "## Key Decisions", "## Critical Context",
+        "## Remaining Work", "## Earlier In Progress", "## Earlier Completed Actions", "## Relevant Files",
+    ]
+
+
+@pytest.mark.parametrize("path", ["prompt", "fallback"])
+def test_active_task_state_after_one_hundred_calls_keeps_the_last_tool_lines(path):
+    turns = tool_chain(100)
+    llm = SummaryLLM()
+    compressor = ContextCompressor(llm)
+    if path == "prompt":
+        # Keep the transcript small as well so the oldest result cannot arrive through either path.
+        asyncio.run(compressor._generate_summary(turns, max_input_chars=1_000))
+        (text,) = llm.prompts
+        state = text.split("details preserved:\n")[1].split("\n\n")[0]
+    else:
+        llm.answer = RuntimeError("simulated summary failure")
+        history = [{"role": "system", "content": "system"}, *turns, user("Check the build output.")]
+        text = summary_body(compress(compressor, history))
+        state = text.split("Active task state:\n")[1]
+    assert_bounded_state(state, turns, 2_000)
+    assert "result-099" in text and "result-000" not in text
