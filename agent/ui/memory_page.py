@@ -29,9 +29,11 @@ def memory_overview(*, history: bool = False) -> dict[str, Any]:
                          for scope in _CORE_ORDER], "saved": [], "proposals": []}
     core = [{"scope": scope, "file": CORE_FILES[scope], "entries": store.list_core(scope),
              "usage": store.core_usage(scope)} for scope in _CORE_ORDER]
+    core_ids = {item["record_id"] for section in core for item in section["entries"]}
     usage = store.record_store.usage()
     saved = []
     records = store.record_store.list_records(status="" if history else "active", limit=5000)
+    records = [record for record in records if record.record_id not in core_ids]
     records.sort(key=lambda record: (record.valid_from or record.created_at, record.record_id), reverse=True)
     for record in records[:SAVED_LIMIT]:
         recalls, reads, last_used = usage.get(record.record_id, (0, 0, ""))
@@ -57,7 +59,9 @@ def apply(action: str, args: list[str]) -> str:
 
     store = MemoryStore()
     if action == "core-add" and len(args) == 2 and args[0] in CORE_FILES:
-        item = store.add_core(args[0], args[1])
+        item = store.add_core(args[0], args[1], source="user")
+        if item.get("standing"):
+            return f"已记为常驻记忆 #{item['id']}：{item['content']}"
         return f"已记在 {CORE_FILES[args[0]]}：{item['content']}"
     if action == "core-edit" and len(args) == 3:
         item = store.replace_core(args[0], expected_content=args[1], content=args[2])

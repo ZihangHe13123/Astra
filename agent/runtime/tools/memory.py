@@ -143,6 +143,15 @@ def _core_remove_request(store: MemoryStore, memory_id: str) -> dict[str, Any]:
         item = store.resolve_core(memory_id)
     except ValueError:
         item = None
+    if item is not None and item.get("standing"):
+        item_id = item["id"]
+        group = "关于你" if item["scope"] == "user" else "长期笔记"
+        return _human_request(
+            kind="memory_core_remove", title="删除一条常驻记忆", summary=f"删除常驻记忆 #{item_id}（{group}）",
+            effect="这条常驻记忆会被标为已忘记，历史保留。", question="允许删除这条常驻记忆吗？",
+            target=item["content"], scope=f"常驻记忆 · {group}", detail=f"#{item_id}",
+            arguments={"action": "core_remove", "memory_id": item_id},
+        )
     if item is not None:
         item_id = str(item["id"])
         filename = CORE_FILES[str(item["scope"])]

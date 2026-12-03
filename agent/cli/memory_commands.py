@@ -1,5 +1,7 @@
 """Shared parsing for /memory across CLI frontends."""
 
+import json
+import sqlite3
 from typing import TYPE_CHECKING
 
 from agent.runtime.memory import MemoryStore
@@ -24,6 +26,8 @@ MEMORY_USAGE = (
     "  /memory inspect [query|id]\n"
     "  /memory timeline <id>\n"
     "  /memory validate-core\n"
+    "  /memory core migrate [apply]\n"
+    "  /memory core restore [apply]\n"
     "  /memory why\n"
     "  /memory correct <id> <replacement text>\n"
     "  /memory forget <id>\n"
@@ -112,6 +116,26 @@ def _consolidation_command(
     return "\n".join(results), ""
 
 
+def _core_migration_command(store: MemoryStore, args: list[str],
+                            scheduler: "ConsolidationScheduler | None") -> tuple[str, str]:
+    if args not in (["migrate"], ["migrate", "apply"], ["restore"], ["restore", "apply"]):
+        return "", "Usage: /memory core migrate [apply] or /memory core restore [apply]"
+    apply = len(args) == 2
+    try:
+        operation = store.migrate_core if args[0] == "migrate" else store.restore_core
+        result = operation(apply=apply)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        # Filesystem and database exceptions may include paths or source text.
+        return "", json.dumps({"status": "failed", "problems": [{"code": type(exc).__name__}]})
+    fields = ("status", "resumed", "user", "memory", "user_chars", "memory_chars", "standing_chars_after",
+              "visible", "files", "problems", "active", "backups_present", "changed_since_migration")
+    output = json.dumps({key: result[key] for key in fields if key in result}, ensure_ascii=False)
+    if apply and result["status"] == "migrated" and scheduler is not None:
+        scheduler.request_standing_review()
+        output += "\nA standing review starts at the next idle moment."
+    return output, ""
+
+
 def execute_memory_command(
     store: MemoryStore,
     args: list[str],
@@ -122,6 +146,8 @@ def execute_memory_command(
 ) -> tuple[str, str]:
     action = args[0].lower() if args else "status"
     try:
+        if action == "core":
+            return _core_migration_command(store, args[1:], consolidation)
         if action in {"status", "list"}:
             status = store.status(session_id)
             return status + (f"\n{consolidation.status()}" if consolidation is not None else ""), ""
