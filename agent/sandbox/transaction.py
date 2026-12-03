@@ -110,6 +110,8 @@ def _private_directory(path: Path) -> None:
 
 
 def check_trusted_directory(path: Path, info: os.stat_result) -> None:
+    if sys.platform == "win32":
+        raise ValueError("strict control storage currently requires POSIX ownership checks")
     if (
         not stat.S_ISDIR(info.st_mode)
         or info.st_uid not in {0, os.geteuid()}
@@ -143,6 +145,8 @@ def _check_control_path(root: Path, *, create: bool = False) -> None:
 
 
 def _sync_directory(path: Path) -> None:
+    if sys.platform == "win32":
+        raise ValueError("strict control storage currently requires POSIX ownership checks")
     handle = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(handle)

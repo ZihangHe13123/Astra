@@ -92,6 +92,8 @@ def relative_name(value: str, *, source: bool = False) -> str:
 
 
 def _read_at(directory: int, name: str, remaining: int) -> File:
+    if sys.platform == "win32":
+        raise ValueError("strict snapshot admission requires POSIX no-follow directory handles")
     selected = os.stat(name, dir_fd=directory, follow_symlinks=False)
     if not stat.S_ISREG(selected.st_mode) or selected.st_nlink != 1 or stat.S_IMODE(selected.st_mode) & ~0o777:
         raise ValueError("only ordinary, unlinked files with standard permissions are supported")
@@ -125,6 +127,8 @@ def _read_at(directory: int, name: str, remaining: int) -> File:
 
 
 def capture_selected(root: Path, names: list[str], *, identities: dict | None = None) -> Snapshot:
+    if sys.platform == "win32":
+        raise ValueError("strict snapshot admission requires POSIX no-follow directory handles")
     if not (
         hasattr(os, "O_NOFOLLOW")
         and hasattr(os, "O_DIRECTORY")
@@ -195,6 +199,8 @@ def _walk(root: Path):
 
 
 def capture_tree(root: Path) -> Snapshot:
+    if sys.platform == "win32":
+        raise ValueError("strict snapshot admission requires POSIX no-follow directory handles")
     # The host holds the lease and has verified that no task worker exists.
     files: Snapshot = {}
     remaining = MAX_TOTAL
@@ -346,6 +352,8 @@ def _process_limits() -> dict[str, int]:
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        raise ValueError("strict snapshot admission requires POSIX no-follow directory handles")
     action = sys.argv[1]
     root = Path("/workspace")
     if action == "snapshot":

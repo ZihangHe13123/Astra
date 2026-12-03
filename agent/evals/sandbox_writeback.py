@@ -19,6 +19,8 @@ from .sandbox_transaction import ROOT, source_digest
 
 
 def _operator(argv: list[str], env: dict, source: Path, approve: bool) -> tuple[int, str]:
+    if sys.platform == "win32":
+        raise ValueError("the writeback evaluation requires macOS or Linux")
     import pty
     import signal
 

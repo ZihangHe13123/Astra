@@ -49,6 +49,8 @@ def mount_identity(fd: int) -> tuple[int, ...]:
 
 
 def _linux_file_flags(fd: int, *, directory: bool = False):
+    if sys.platform == "win32":
+        raise ValueError("exclusive writeback is unsupported on this platform")
     import fcntl
 
     # FS_IOC_GETFLAGS is _IOR('f', 1, long). These Linux architectures use the other
@@ -97,6 +99,8 @@ class Destination:
 
 @contextlib.contextmanager
 def destination(source: Path, path: str, parents: dict, *, learn: bool = False) -> Iterator[Destination]:
+    if sys.platform == "win32":
+        raise ValueError("exclusive writeback is unsupported on this platform")
     parts = relative_name(path, source=True).split("/")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with contextlib.ExitStack() as handles:
@@ -147,6 +151,8 @@ def destination(source: Path, path: str, parents: dict, *, learn: bool = False) 
 
 
 def file_metadata(directory: int, name: str, file_id: list[int], private: Path, *, check_ctime: bool = False) -> str:
+    if sys.platform == "win32":
+        raise ValueError("exclusive writeback is unsupported on this platform")
     with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory), "rb") as stream:
         fd = stream.fileno()
         info = os.fstat(fd)
@@ -294,6 +300,8 @@ def check_ignores(source: Path, paths: list[str], private: Path) -> None:
 
 
 def _check_new_parent(fd: int):
+    if sys.platform == "win32":
+        raise ValueError("exclusive writeback is unsupported on this platform")
     # A file prepared in private storage would not inherit this directory's default ACL.
     if sys.platform == "darwin":
         libc = ctypes.CDLL(None, use_errno=True)
@@ -335,6 +343,8 @@ def _darwin_copy(src: int, dst: int, flags: int):
 
 
 def _copy_metadata(src: int, dst: int):
+    if sys.platform == "win32":
+        raise ValueError("exclusive writeback is unsupported on this platform")
     if sys.platform == "darwin":
         _darwin_copy(src, dst, 1 | 4)  # COPYFILE_ACL | COPYFILE_XATTR
     else:
@@ -350,6 +360,8 @@ def _copy_metadata(src: int, dst: int):
 
 
 def new_file_gid(parent_fd: int) -> int:
+    if sys.platform == "win32":
+        raise ValueError("exclusive writeback is unsupported on this platform")
     _check_new_parent(parent_fd)
     if sys.platform == "linux" and any(k.startswith("security.") for k in os.listxattr(parent_fd)):
         raise ValueError("new files in a mandatory-access-labelled directory require manual application")
@@ -360,6 +372,8 @@ def new_file_gid(parent_fd: int) -> int:
 def prepare_file(
     directory: int, slot: str, candidate: File, target: Destination, original: list[int] | None
 ) -> list[int]:
+    if sys.platform == "win32":
+        raise ValueError("exclusive writeback is unsupported on this platform")
     _check_new_parent(directory)
     with contextlib.ExitStack() as stack:
         fd = os.open(slot, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)

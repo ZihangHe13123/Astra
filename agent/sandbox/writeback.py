@@ -147,6 +147,8 @@ def _claims(txn: Transaction, record: dict, paths: list[str], nonce: str, *, inc
 
 
 def _expected(record: dict, row: dict, dest: Destination, storage_mount: tuple[int, ...]):
+    if sys.platform == "win32":
+        raise ValueError("host writeback requires macOS or Linux exclusive rename support")
     dest.verify()
     path = row["path"]
     if mount_identity(dest.fd) != storage_mount:
@@ -173,6 +175,8 @@ def _expected(record: dict, row: dict, dest: Destination, storage_mount: tuple[i
 
 
 def _preflight(txn: Transaction, record: dict, ops: list[dict]):
+    if sys.platform == "win32":
+        raise ValueError("host writeback requires macOS or Linux exclusive rename support")
     source = Path(record["source"])
     handle = os.open(txn.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -323,6 +327,8 @@ def _checked_journal(record: dict) -> dict:
 
 @contextlib.contextmanager
 def _slots_fd(txn: Transaction, journal: dict):
+    if sys.platform == "win32":
+        raise ValueError("host writeback requires macOS or Linux exclusive rename support")
     root = _slots(txn, journal)
     _private_directory(root)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -643,6 +649,8 @@ def reconcile(txn: Transaction) -> dict:
 
 def release_unpublished(txn: Transaction, record: dict):
     """Discard only our private staged files after a conclusive no-publication observation."""
+    if sys.platform == "win32":
+        raise ValueError("host writeback requires macOS or Linux exclusive rename support")
     journal = _checked_journal(record)
     with _source_lock(txn, record):
         if not journal.get("releasing_unpublished"):
