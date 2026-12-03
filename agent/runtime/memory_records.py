@@ -384,24 +384,53 @@ class MemoryRecordRepository:
             "metadata_json": json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True),
         }
         with self._lock, self._connection() as db:
-            db.execute(
-                """
-                INSERT INTO memory_records(
-                    id, kind, content, source_session_id, source_message_id,
-                    created_at, last_confirmed_at, valid_from, valid_until,
-                    confidence, salience, status, supersedes_id, tags_json, metadata_json
-                ) VALUES (
-                    :id, :kind, :content, :source_session_id, :source_message_id,
-                    :created_at, :last_confirmed_at, :valid_from, :valid_until,
-                    :confidence, :salience, :status, :supersedes_id, :tags_json, :metadata_json
-                )
-                """,
-                values,
-            )
-            if metadata and metadata.get("standing"):
-                self._save_standing_change(db, values["id"], metadata)
+            self._insert(db, values, metadata)
             row = db.execute("SELECT * FROM memory_records WHERE id=?", (values["id"],)).fetchone()
             return self._from_row(row)
+
+    def _insert(self, db: sqlite3.Connection, values: dict[str, Any], metadata: dict[str, Any] | None) -> None:
+        db.execute("""
+            INSERT INTO memory_records(
+                id, kind, content, source_session_id, source_message_id, created_at, last_confirmed_at,
+                valid_from, valid_until, confidence, salience, status, supersedes_id, tags_json, metadata_json
+            ) VALUES (
+                :id, :kind, :content, :source_session_id, :source_message_id, :created_at, :last_confirmed_at,
+                :valid_from, :valid_until, :confidence, :salience, :status, :supersedes_id, :tags_json, :metadata_json
+            )
+        """, values)
+        if metadata and metadata.get("standing"):
+            self._save_standing_change(db, values["id"], metadata)
+
+    @contextmanager
+    def core_transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+        """Serialize core-file writes with migrations, including across backend instances."""
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+
+    def insert_core_migration(self, db: sqlite3.Connection, records: list[MemoryRecord], meta: dict[str, Any]) -> None:
+        for record in records:
+            values = record.to_dict()
+            values["tags_json"] = json.dumps(record.tags, ensure_ascii=False)
+            values["metadata_json"] = json.dumps(record.metadata, ensure_ascii=False, sort_keys=True)
+            self._insert(db, values, record.metadata)
+        db.execute("INSERT INTO memory_meta(key, value) VALUES ('core_migration', ?)", (json.dumps(meta),))
+
+    def roll_back_core_migration(self, db: sqlite3.Connection, records: list[MemoryRecord], meta: dict[str, Any]) -> None:
+        at = _now()
+        for record in records:
+            events = list(record.metadata.get("lifecycle_events", []))
+            events.append({"at": at, "event": "core_migration_rolled_back"})
+            metadata = {**record.metadata, "lifecycle_events": events[-30:]}
+            db.execute("UPDATE memory_records SET status='forgotten', metadata_json=? WHERE id=? AND status='active'",
+                       (json.dumps(metadata, ensure_ascii=False, sort_keys=True), record.record_id))
+        db.execute("INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('core_migration_rolled_back', ?)",
+                   (json.dumps({**meta, "rolled_back_at": at}),))
+        db.execute("DELETE FROM memory_meta WHERE key='core_migration'")
+
+    def has_meta(self, key: str) -> bool:
+        with self._lock, self._connection() as db:
+            return db.execute("SELECT 1 FROM memory_meta WHERE key=?", (key,)).fetchone() is not None
 
     def get(self, record_id: str) -> MemoryRecord | None:
         with self._lock, self._connection() as db:
