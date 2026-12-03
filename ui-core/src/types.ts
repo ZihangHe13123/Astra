@@ -313,6 +313,7 @@ export type PyEvent =
   | { type: "usage_notice"; message: string; day: string }
   // The background review and its configured destination. A command answer adds message or error.
   | { type: "memory_consolidation_status"; mode: "off" | "review" | "auto"; pending: number;
+      reasoning?: "off" | "high";
       model: string; model_label: string; destination: "" | "local" | "cloud"; endpoint_host: string;
       destination_id: string; egress: "" | "allowed" | "needed" | "not_needed";
       ready: boolean; reason: ConsolidationPauseReason; proposals?: PendingProposal[]; message?: string; error?: string }

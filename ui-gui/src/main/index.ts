@@ -318,7 +318,7 @@ function runJobs(action: unknown, value?: unknown, extra?: unknown): Promise<unk
 register("jobs", runJobs);
 /** The person's own change to their memory, from the memory page: no approval, it is theirs. */
 function runMemory(action: unknown, ...values: unknown[]): Promise<unknown> {
-  const allowed: Record<string, number> = { "core-add": 2, "core-edit": 3, "core-remove": 1, forget: 1, correct: 2, accept: 1, dismiss: 1 };
+  const allowed: Record<string, number> = { "core-add": 2, "core-edit": 3, "core-remove": 1, forget: 1, correct: 2, standing: 2, accept: 1, dismiss: 1 };
   const name = checkedString(action, "action", 20);
   if (!(name in allowed) || values.length !== allowed[name]) throw new Error("Unsupported memory change");
   const args = values.map(value => checkedString(value, "memory", 4000));

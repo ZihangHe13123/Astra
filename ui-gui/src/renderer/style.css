@@ -607,6 +607,7 @@ html[data-remote=phone] :is(.composer-foot, .approval-keys, .nav-button kbd, .ne
 .memory-row { border:1px solid var(--line); border-radius:var(--r-2); padding:8px 12px; display:flex; flex-direction:column; gap:6px; }
 .memory-row p { margin:0; overflow-wrap:anywhere; }
 .memory-row.inactive { opacity:.7; }
+.memory-tag { display:inline-block; margin-inline-start:6px; padding:1px 6px; border-radius:var(--r-2); background:var(--soft); font-size:.85em; }
 .memory-row textarea { width:100%; resize:vertical; }
 .memory-actions, .memory-add, .memory-filter { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .data-wipe { border:1px solid var(--error); border-radius:var(--r-2); padding:10px 12px; display:flex; flex-direction:column; gap:8px; }

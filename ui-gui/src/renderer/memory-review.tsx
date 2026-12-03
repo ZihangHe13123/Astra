@@ -19,6 +19,7 @@ export function reviewView(status: UIEvent | undefined) {
   const egress = status?.egress;
   return {
     mode, pending: typeof status?.pending === "number" && status.pending > 0 ? status.pending : 0,
+    reasoning: status?.reasoning === "high" ? "high" : "off",
     model: text(status?.model), modelLabel: text(status?.model_label),
     destination: destination === "local" || destination === "cloud" ? destination : "",
     endpointHost: text(status?.endpoint_host), destinationId: text(status?.destination_id),
@@ -74,6 +75,13 @@ export function MemoryReviewSettings({ status, ready, run, review, models = [] }
         <option value="">未选择</option>
         {models.filter(model => typeof model?.key === "string" && model.key).map(model =>
           <option key={model.key} value={model.key}>{model.name} · {model.provider}</option>)}
+      </select>
+    </label>
+    <label>整理时思考
+      <select aria-label="整理时思考" disabled={!ready} value={view.reasoning}
+        onChange={event => run(`/memory consolidation reasoning ${event.target.value}`)}>
+        <option value="off">关闭</option>
+        <option value="high">开启（high）</option>
       </select>
     </label>
     {view.destination === "local" && <p className="muted small">

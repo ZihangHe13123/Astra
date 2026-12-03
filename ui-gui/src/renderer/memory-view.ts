@@ -1,6 +1,8 @@
 /** What the memory page shows, from the backend's read-only `memory` query. */
 
-export type CoreEntry = { id: string; content: string; scope: string };
+export const STANDING_LABELS = { critical: "必须知道", about_user: "关于你", notes: "长期笔记" } as const;
+type StandingGroup = keyof typeof STANDING_LABELS;
+export type CoreEntry = { id: string; record_id: string; content: string; scope: string; standing?: boolean };
 export type CoreFile = {
   scope: "user" | "memory"; file: string; entries: CoreEntry[];
   usage: { chars: number; limit: number; available_chars: number; over_limit: boolean } | null;
@@ -8,20 +10,28 @@ export type CoreFile = {
 export type SavedMemory = {
   id: string; summary: string; content: string; kind: string; status: string; scope: string; saved_by_astra: boolean;
   created_at: string; valid_until: string; supersedes: string; source_session: string; uses: number; last_used_at: string;
+  standing: StandingGroup | ""; standing_shown: boolean;
 };
 export type Proposal = {
   id: number; action: string; summary: string; content: string; previous: string; memory_id: string; reason: string;
   evidence: { date: string; text: string }[];
+  standing?: StandingGroup | "none"; previous_standing?: StandingGroup | "none" | "";
 };
-export type MemoryOverview = { core: CoreFile[]; saved: SavedMemory[]; proposals: Proposal[] };
+type StandingUsage = { used: number; limit: number; hidden: number };
+export type MemoryOverview = { core: CoreFile[]; critical: CoreEntry[]; standing_usage: StandingUsage;
+  saved: SavedMemory[]; proposals: Proposal[] };
+
+export function standingUsage(usage: StandingUsage): string {
+  return `常驻段已用 ${usage.used} / ${usage.limit} 字` + (usage.hidden ? `，${usage.hidden} 条放不下暂未显示` : "");
+}
 
 export const CORE_TITLES: Record<string, { title: string; hint: string }> = {
-  user: { title: "关于你", hint: "USER.md：称呼、身份、长期偏好。每次对话都带着。" },
-  memory: { title: "长期笔记", hint: "MEMORY.md：环境、约定、工作方式。每次对话都带着。" },
+  user: { title: "关于你", hint: "称呼、身份、身边的人、长期偏好。每次对话都带着。" },
+  memory: { title: "长期笔记", hint: "环境、约定、工作方式。每次对话都带着。" },
 };
 
 const KINDS: Record<string, string> = {
-  user_fact: "关于你", preference: "偏好", observation: "观察", episode: "经历", persona: "人格", task_reference: "任务",
+  user_fact: "关于你", preference: "偏好", observation: "观察", episode: "经历", persona: "人格", task_ref: "任务",
 };
 
 export function kindLabel(kind: string) {
@@ -58,10 +68,18 @@ export function filterMemories(memories: SavedMemory[], text: string) {
     .some(value => value.toLowerCase().includes(needle)));
 }
 
-const ACTIONS: Record<string, string> = { remember: "记住", revise: "更新", forget: "忘记" };
+const ACTIONS: Record<string, string> = { remember: "记住", revise: "更新", forget: "忘记", standing: "常驻调整" };
 
 export function proposalLabel(proposal: Proposal) {
   return ACTIONS[proposal.action] || proposal.action;
+}
+
+export function proposalText(proposal: Proposal): string {
+  if (proposal.action === "standing" && proposal.standing) {
+    const next = proposal.standing === "none" ? "取消" : STANDING_LABELS[proposal.standing];
+    return `${proposal.previous} → ${next}`;
+  }
+  return proposal.summary || proposal.content || proposal.previous;
 }
 
 /** What `astra data plan` lists: each place export and wipe act on, and what stays. */

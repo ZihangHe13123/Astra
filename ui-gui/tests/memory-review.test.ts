@@ -96,19 +96,36 @@ const available = [
   { key: "local::small model", name: "small model", provider: "Local fixture" },
 ];
 
-function select(node: React.ReactNode): React.ReactElement<{ onChange: (event: React.ChangeEvent<HTMLSelectElement>) => void }> | undefined {
-  if (Array.isArray(node)) return node.map(select).find(Boolean);
-  if (!React.isValidElement<{ children?: React.ReactNode }>(node)) return undefined;
-  if (typeof node.type === "function") return select((node.type as (props: unknown) => React.ReactNode)(node.props));
-  if (node.type === "select") return node as React.ReactElement<{ onChange: (event: React.ChangeEvent<HTMLSelectElement>) => void }>;
-  return select(node.props.children);
+function select(node: React.ReactNode, label?: string): React.ReactElement<{ onChange: (event: React.ChangeEvent<HTMLSelectElement>) => void }> | undefined {
+  if (Array.isArray(node)) return node.map(child => select(child, label)).find(Boolean);
+  if (!React.isValidElement<{ children?: React.ReactNode; "aria-label"?: string }>(node)) return undefined;
+  if (typeof node.type === "function") return select((node.type as (props: unknown) => React.ReactNode)(node.props), label);
+  if (node.type === "select" && (!label || node.props["aria-label"] === label)) return node as React.ReactElement<{ onChange: (event: React.ChangeEvent<HTMLSelectElement>) => void }>;
+  return select(node.props.children, label);
 }
+
+test("the thinking selector reads the latest event and sends each consolidation reasoning command", () => {
+  let state = initialSession("thinking");
+  const sent: string[] = [];
+  for (const value of ["high", "off"]) {
+    state = projectEvent(state, status({ reasoning: value }));
+    const event = state.info.memory_consolidation_status;
+    assert.equal(reviewView(event).reasoning, value);
+    const view = section({ status: event, run: command => sent.push(command) });
+    const label = value === "high" ? "开启（high）" : "关闭";
+    assert.ok(renderToStaticMarkup(view).includes(`<option value="${value}" selected="">${label}</option>`));
+    const selector = select(view, "整理时思考");
+    assert.ok(selector);
+    selector.props.onChange({ target: { value } } as React.ChangeEvent<HTMLSelectElement>);
+  }
+  assert.deepEqual(sent, ["/memory consolidation reasoning high", "/memory consolidation reasoning off"]);
+});
 
 test("reviewView reads the persisted model and its consent state from the backend event", () => {
   const event = status({ ...remote, pending: 2 });
   const state = projectEvent(initialSession("review-model"), event);
   assert.deepEqual(reviewView(state.info.memory_consolidation_status), {
-    mode: "review", pending: 2, model: remote.model, modelLabel: remote.model_label, destination: "cloud",
+    mode: "review", pending: 2, reasoning: "off", model: remote.model, modelLabel: remote.model_label, destination: "cloud",
     endpointHost: remote.endpoint_host, destinationId: remote.destination_id, egress: "needed",
     ready: false, reason: "consent_needed",
   });
