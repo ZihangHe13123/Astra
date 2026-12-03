@@ -568,6 +568,10 @@
         return {status:'stale_snapshot',message:'Editor model changed since it was observed; observe again'};
       if(reason==='readonly') return {status:'error',message:'Target is readonly'};
       if(reason==='invalid_arguments') return {status:'error',message:'Invalid editor adapter arguments'};
+      if(pending.observedModel!==null) return {
+        status:'stale_snapshot',message:'Editor could not be checked against its observed model; observe again',
+        editor:{kind:'monaco',adapter:{reason}},
+      };
       // Retain the original element even for a CSS selector. A replacement
       // that now matches the selector must never receive the fallback paste.
       const receipt=await run(pending.operation,{ref:pending.ref,text:pending.expected,expectedOrigin},pending);

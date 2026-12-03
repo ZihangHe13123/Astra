@@ -25,7 +25,7 @@ export function monacoAdapterWrite(token, text, modelId, versionId) {
     if (editor.getOption(readOnly)) return {phase:'pre', reason:'readonly'};
 
     if (modelId === null) return {phase:'pre', reason:'no_observation'};
-    if (String(model.id) !== modelId || model.getVersionId() !== versionId)
+    if (String(model.id).slice(0,200) !== modelId || model.getVersionId() !== versionId)
       return {phase:'pre', reason:'stale_model'};
     editor.pushUndoStop();
     mutated = true;

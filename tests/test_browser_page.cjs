@@ -1276,6 +1276,22 @@ async function observationFixture(t) {
   return {...f,observe:tokens=>JSON.parse(JSON.stringify(observe(tokens)))};
 }
 
+test('observed long model ID permits the same version and refuses a changed version',async t=>{
+  const f=await observationFixture(t);
+  f.model.id='long-model'.repeat(25);
+  assert.equal(f.model.id.length,250);
+  f.root.setAttribute(observeAttr,adapterToken);
+  const {observations:[observed]}=f.observe([adapterToken]);
+  assert.deepEqual(observed,{token:adapterToken,modelId:f.model.id.slice(0,200),versionId:7});
+  const receipt=f.write(adapterToken,'replacement',observed.modelId,observed.versionId);
+  assert.equal(receipt.phase,'post');assert.equal(receipt.applied,true);assert.equal(receipt.matches,true);
+  assert.deepEqual([f.state.value,f.state.edits,f.state.stops],['replacement',1,2]);
+  f.root.setAttribute(marker,adapterToken);
+  f.model.getVersionId=()=>8;
+  assert.deepEqual(f.write(adapterToken,'unwanted',observed.modelId,observed.versionId),{phase:'pre',reason:'stale_model'});
+  assert.deepEqual([f.state.value,f.state.edits,f.state.stops],['replacement',1,2]);
+});
+
 test('model observation is ordered and returns only identity and version',async t=>{
   const f=await observationFixture(t), other='a'.repeat(32);
   f.root.setAttribute(observeAttr,adapterToken);
@@ -1378,6 +1394,30 @@ test('model observation after snapshot follows this operation flag',async t=>{
   const b=await f.call('fill',{ref:a.after.elements.find(e=>e.editor).ref,text:'two'});
   assert.equal(b.after.editorObserve,undefined);assert.equal(f.root.hasAttribute(observeAttr),false);
 });
+for(const [operation,reasons] of [
+  ['fill',['target_not_found','api_unavailable','editor_not_found','ambiguous','no_model','exception']],
+  ['type',['api_unavailable']],
+]) for(const reason of reasons) {
+  test('observed model '+operation+' refuses paste fallback for '+reason,async t=>{
+    const f=codeFixture(t);
+    const snapshot=await f.call('snapshot',{scope:'editable',monacoObserve:true});
+    const binding={modelId:'original-model',versionId:4};
+    await f.call('editor_observe_finish',{observations:[{token:snapshot.editorObserve[0],...binding}]});
+    const ref=snapshot.elements.find(item=>item.editor).ref;
+    const prep=await f.call(operation,{ref,text:'replacement',monacoAdapter:true});
+    assert.equal(prep.status,'adapter_required');assert.deepEqual({...prep.expected},binding);
+    const result={phase:'pre',reason};
+    if(reason==='exception') result.message='private page exception';
+    const receipt=await f.call('editor_adapter_finish',{token:prep.token,result});
+    assert.deepEqual(JSON.parse(JSON.stringify(receipt)),{
+      status:'stale_snapshot',message:'Editor could not be checked against its observed model; observe again',
+      editor:{kind:'monaco',adapter:{reason}},
+    });
+    assert.deepEqual([f.state.doc,f.state.pastes,f.state.keys.length],['old code',0,0]);
+    assert.equal(f.root.hasAttribute(marker),false);
+  });
+}
+
 for(const reason of ['stale_model','no_observation']) test('model version finish refuses '+reason+' without input',async t=>{
   const f=codeFixture(t),{token}=await prepareAdapter(f);
   const r=await f.call('editor_adapter_finish',{token,result:{phase:'pre',reason}});
