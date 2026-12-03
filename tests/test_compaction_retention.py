@@ -158,7 +158,7 @@ def test_forced_fallback_carries_the_earlier_summary_and_protects_the_next_round
     assert len(llm.prompts) == 2 and "Summary unavailable" in body
     assert f"## Earlier Summary (carried forward unchanged)\n{SUMMARY}" in body
     assert body.count(HEADING) == 1 and body.endswith(f"- {PREFERENCE}")
-    assert body.index(DECISION) < body.index("Active task state:") < body.index(HEADING)
+    assert body.index("Active task state:") < body.index(DECISION) < body.index(HEADING)
 
     llm.answer = "## Active Task\nReview the results."
     recovered = compress(compressor, continue_history(fallback))
@@ -335,3 +335,45 @@ def test_split_turn_prefix_summary_receives_the_early_call_arguments_and_error_t
     assert 'called: shell {"command":"pytest -k timeout"}' in prefix
     assert "FINAL-LINE-MARKER" in prefix and "SUCCESS-TAIL-MARKER" not in prefix
     assert next(m for m in compressed if m.get("tool_call_id") == "second") == turns[4]
+
+
+@pytest.mark.parametrize("destination", ["recap", "summary-prompt"])
+def test_multiline_request_stays_on_one_line_after_thirty_tool_calls(destination):
+    turns = tool_chain(30)
+    turns[0] = user("帮我做三件事：\n1. 把 A 模块的超时改成 30 秒\n2. 给 B 加重试\n3. 跑一遍全部测试")
+    expected = "User request: 帮我做三件事： 1. 把 A 模块的超时改成 30 秒 2. 给 B 加重试 3. 跑一遍全部测试"
+    llm = SummaryLLM()
+    compressor = ContextCompressor(llm)
+    if destination == "recap":
+        recap = compressor._build_compression_recap(SUMMARY, turns, max_prompt_tokens=20_000)
+        state = recap["content"].split("## Current Request and Live State\n", 1)[1].split("\n\n## ", 1)[0]
+        assert_bounded_state(state, turns, 1_000)
+    else:
+        asyncio.run(compressor._generate_summary(turns))
+        (prompt,) = llm.prompts
+        block = prompt.split("## MUST PRESERVE — Active Task State\n", 1)[1]
+        state = block.split("details preserved:\n", 1)[1]
+    assert state.splitlines()[0] == expected
+
+
+def test_request_whitespace_is_collapsed_before_the_300_character_cut():
+    prefix = "A" * 295
+    turns = [user(prefix + "\n\t    BCDEF")]
+    assert ContextCompressor._extract_active_task_state(turns) == "User request: " + prefix + " BCDE"
+
+
+def test_fallback_recap_keeps_the_earlier_critical_context_separate_from_the_active_task():
+    llm = SummaryLLM("## Key Decisions\nKeep X.\n\n## Critical Context\nport 8081")
+    compressor = ContextCompressor(llm)
+    first = compress(compressor, initial_history())
+    llm.answer = RuntimeError("simulated summary failure")
+    fallback = compress(compressor, continue_history(first))
+
+    (recap,) = [m["content"] for m in fallback if m.get("provenance") == "runtime:compression_recap"]
+    critical = recap.removesuffix("\n[END COMPRESSION RECAP]").split("## Critical Context\n", 1)[1]
+    assert critical.split("\n\n## ", 1)[0] == "port 8081"
+    body = summary_body(fallback)
+    assert (
+        body.index("Summary unavailable") < body.index("Active task state:")
+        < body.index("## Earlier Summary (carried forward unchanged)") < body.index("Keep X.") < body.index(HEADING)
+    )

@@ -376,13 +376,13 @@ class ContextCompressor:
                 f"Summary unavailable. {n_dropped} message(s) were removed "
                 f"to free context space. Continue based on recent messages below.",
             ]
-            if self._previous_summary:
-                earlier = _strip_protected_sections(self._previous_summary)
-                parts.append(f"## Earlier Summary (carried forward unchanged)\n{earlier}")
             dropped_turns = [*turns, *turn_prefix]
             active_task = _cap_live_state(self._extract_active_task_state(dropped_turns), _SUMMARY_LIVE_STATE_MAX_CHARS)
             if active_task:
                 parts.append(f"Active task state:\n{active_task}")
+            if self._previous_summary:
+                earlier = _strip_protected_sections(self._previous_summary)
+                parts.append(f"## Earlier Summary (carried forward unchanged)\n{earlier}")
             protected_items = _merge_protected(
                 _carried_protected(self._previous_summary or ""), self._extract_protected_content(dropped_turns)
             )
@@ -815,7 +815,7 @@ class ContextCompressor:
             user_content = " ".join(
                 p.get("text", "") if isinstance(p, dict) else str(p) for p in user_content
             )
-        parts.append(f"User request: {str(user_content).strip()[:300]}")
+        parts.append("User request: " + " ".join(str(user_content).split())[:300])
 
         # Collect tool results after the user request
         for msg in turns[last_user_idx + 1:]:
