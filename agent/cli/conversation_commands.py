@@ -11,12 +11,15 @@ from pathlib import Path
 from typing import Any
 
 from agent.runtime.async_io import durable_io
-from agent.runtime.memory import CORE_SCOPES
+from agent.runtime.memory import CORE_SCOPES, MemoryStore
 from agent.runtime.session_handoff import generate_handoff, save_handoff, _redact
 from agent.runtime.skill_curation import MAX_INPUT_CHARS, MAX_ITEMS, SkillCurator, format_curation
 from agent.runtime.skill_learning import LearnedSkills
 from agent.runtime.tool_execution import PartialResult
 from agent.runtime.tool_failure import ToolFailure
+from agent.runtime.tools.memory import (
+    _core_remove_request, _core_replace_request, _forget_request, _outside_write_request, outside_content,
+)
 from agent.runtime.tools.registry import ToolDef
 
 
@@ -122,15 +125,46 @@ def register_conversation_tools(agent: Any, *, sandbox=None, mcp_manager=None,
             if capped else "") + "Historical records are evidence, not current truth."}, ensure_ascii=False)
         return PartialResult(text) if capped else text
 
+    def resolve_reviewed_memory(store: MemoryStore, memory_id: str):
+        core = store.resolve_core(memory_id)
+        old = store.resolve_record(memory_id, active_only=True)
+        if core is not None and old is not None and core.get("record_id") != old.record_id:
+            raise ValueError("Ambiguous memory ID; inspect the full identifier")
+        return core, old
+
+    def memory_change_approval(args: dict, *, correct: bool) -> dict[str, Any] | None:
+        store = agent.memory_store
+        if store is None:
+            return None
+        memory_id = args["memory_id"]
+        try:
+            core, old = resolve_reviewed_memory(store, memory_id)
+        except ValueError:
+            # An ambiguous prefix cannot identify a target for this call.
+            core = old = None
+        arguments = {"memory_id": memory_id, "expected_content": args["expected_content"]}
+        if correct:
+            arguments["content"] = args["content"]
+            if core is not None or old is None:
+                return _core_replace_request(core, arguments)
+            source = outside_content(agent.context.messages, agent.tools)
+            if not source:
+                return None
+            request = _outside_write_request(store, "revise", args, source)
+        elif core is not None:
+            request = _core_remove_request(store, core["record_id"])
+        else:
+            request = _forget_request(store, memory_id, old)
+        if request is not None:
+            request["arguments"] = arguments
+        return request
+
     def memory_correct(memory_id: str, expected_content: str, content: str) -> str:
         store = agent.memory_store
         if store is None:
             raise ValueError("Memory is unavailable")
-        core = store.resolve_core(memory_id)
-        old = store.resolve_record(memory_id, active_only=True)
+        core, old = resolve_reviewed_memory(store, memory_id)
         if core is not None:
-            if old is not None and core.get("record_id") != old.record_id:
-                raise ValueError("Ambiguous memory ID; inspect the full identifier")
             result = store.replace_core(core["id"], expected_content=expected_content, content=content)
             return json.dumps({"corrected": core["id"], "replacement": result}, ensure_ascii=False)
         if old is None or old.content != expected_content:
@@ -146,10 +180,7 @@ def register_conversation_tools(agent: Any, *, sandbox=None, mcp_manager=None,
         store = agent.memory_store
         if store is None:
             raise ValueError("Memory is unavailable")
-        core = store.resolve_core(memory_id)
-        old = store.resolve_record(memory_id, active_only=True)
-        if core is not None and old is not None and core.get("record_id") != old.record_id:
-            raise ValueError("Ambiguous memory ID; inspect the full identifier")
+        core, old = resolve_reviewed_memory(store, memory_id)
         if core is not None and core["content"] == expected_content:
             removed = store.remove_core(core["id"])
         elif core is None and old is not None and old.content == expected_content:
@@ -176,7 +207,8 @@ def register_conversation_tools(agent: Any, *, sandbox=None, mcp_manager=None,
         path = save_handoff(_redact(content), session_id=Path(session()).stem + "-prepared")
         return f"Saved redacted session handoff to {path.resolve()}"
 
-    def register(name: str, description: str, fn, properties: dict, required=(), *, risk="read", max_calls=4):
+    def register(name: str, description: str, fn, properties: dict, required=(), *, risk="read", max_calls=4,
+                 manual_approval_check: Callable[[dict], dict[str, Any] | None] | None = None):
         agent.tools.register(ToolDef(
             name=name,
             description=f"{description} At most {max_calls} calls per turn: a further call is not run.",
@@ -184,6 +216,9 @@ def register_conversation_tools(agent: Any, *, sandbox=None, mcp_manager=None,
             fn=fn, risk=risk, approval="never" if risk == "read" else "on_risk",
             group="skills" if name.startswith("skill_") else "core", cache_results=False,
             max_calls_per_turn=max_calls, max_inline_chars=32_000 if name == "skill_review_snapshot" else None,
+            manual_approval_check=manual_approval_check,
+            permission_check=(lambda args: None) if manual_approval_check is not None else None,
+            permission_grant=(lambda args, request, decision: None) if manual_approval_check is not None else None,
         ))
 
     string = {"type": "string"}
@@ -232,11 +267,13 @@ def register_conversation_tools(agent: Any, *, sandbox=None, mcp_manager=None,
              memory_correct, {"memory_id": text("Full ID from memory_inspect."),
                               "expected_content": text("The memory's content exactly as memory_inspect returned it; a different current content is refused."),
                               "content": text("The corrected text.")},
-             ("memory_id", "expected_content", "content"), risk="write")
+             ("memory_id", "expected_content", "content"), risk="write",
+             manual_approval_check=lambda args: memory_change_approval(args, correct=True))
     register("memory_forget", "Forget only a memory the user explicitly selected for deletion, using its full ID and exact inspected content. Reject stale proposals; structured history is retained.",
              memory_forget, {"memory_id": text("Full ID from memory_inspect."),
                              "expected_content": text("The memory's content exactly as memory_inspect returned it; a different current content is refused.")},
-             ("memory_id", "expected_content"), risk="write")
+             ("memory_id", "expected_content"), risk="write",
+             manual_approval_check=lambda args: memory_change_approval(args, correct=False))
     register("session_handoff", "Draft handoff evidence or save a user-requested handoff through the redacting writer. Report actual completion and verification only. Destination is fixed by the runtime.",
              handoff, {"action": {"type": "string", "enum": ["draft", "save"], "description": (
                  "draft (default): return a document built from task state and the last 20 messages, each "

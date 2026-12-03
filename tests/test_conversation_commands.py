@@ -135,7 +135,20 @@ def test_snapshot_excludes_user_skills_and_supports_a_named_auto_skill(service):
     assert call(service, "skill_review_snapshot", name="manual")["error"]
 
 
-def test_memory_correction_keeps_core_scope_and_rejects_stale_content(service):
+@pytest.fixture
+def approved_memory_cards(service):
+    cards = []
+
+    async def approve(request):
+        assert request["human_only"] and request["choices"] == ["once", "deny"]
+        cards.append(request["kind"])
+        return "once"
+
+    service.tools.set_approval_handler(approve)
+    return cards
+
+
+def test_memory_correction_keeps_core_scope_and_rejects_stale_content(service, approved_memory_cards):
     entry = service.memory_store.add_core("user", "Use the old path.")
     service.memory_store.add_core("user", "Keep this preference.")
     inspect = json.loads(call(service, "memory_inspect")["output"])
@@ -145,9 +158,10 @@ def test_memory_correction_keeps_core_scope_and_rejects_stale_content(service):
     assert not result["error"], result
     assert [r["content"] for r in service.memory_store.list_core("user")] == ["Use the new path.", "Keep this preference."]
     assert call(service, "memory_correct", memory_id=entry["id"], expected_content=entry["content"], content="Again")["error"]
+    assert approved_memory_cards == ["memory_core_replace"] * 3
 
 
-def test_structured_correction_preserves_old_record_as_history(service):
+def test_structured_correction_preserves_old_record_as_history(service, approved_memory_cards):
     entry = service.memory_store.add_record(kind="observation", content="Old fact")
     result = call(service, "memory_correct", memory_id=entry.record_id, expected_content="Old fact", content="New fact")
     assert not result["error"], result
@@ -155,6 +169,7 @@ def test_structured_correction_preserves_old_record_as_history(service):
     new = json.loads(result["output"])["replacement"]
     assert service.memory_store.resolve_record(new).supersedes_id == entry.record_id
     assert call(service, "memory_correct", memory_id=entry.record_id, expected_content="Old fact", content="Again")["error"]
+    assert approved_memory_cards == ["memory_core_replace"]  # The superseded target is no longer active.
 
 
 def test_handoff_saves_redacted_content_in_fixed_directory(service):
@@ -229,12 +244,13 @@ def test_explicit_review_still_works_when_automatic_learning_is_off(service):
     assert not result["error"], result
 
 
-def test_memory_forget_checks_content_and_retains_structured_history(service):
+def test_memory_forget_checks_content_and_retains_structured_history(service, approved_memory_cards):
     item = service.memory_store.add_record(kind="observation", content="Obsolete fact")
     assert call(service, "memory_forget", memory_id=item.record_id, expected_content="Wrong")["error"]
     result = call(service, "memory_forget", memory_id=item.record_id, expected_content=item.content)
     assert not result["error"], result
     assert service.memory_store.resolve_record(item.record_id).status == "forgotten"
+    assert approved_memory_cards == ["memory_forget", "memory_forget"]
 
 
 def test_review_tools_are_not_execution_evidence():
