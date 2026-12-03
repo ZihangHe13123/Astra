@@ -167,6 +167,8 @@ _PROTECTED_ITEM_MAX = 200
 _PROTECTED_MAX_ITEMS = 10
 _PROTECTED_MIN_MSG_LEN = 8
 _PROTECTED_HEADING = "## Protected Context (verbatim — do not paraphrase)"
+# ReActAgent._tool_result_context in agent/runtime/react.py writes this first line.
+_TOOL_RESULT_HEADER = re.compile(r"^\[Tool result: (?P<name>[^|\]\n]*?) \| status: (?P<status>[^\]\n]*)\]")
 
 
 def _protected_snippet(text: str) -> str:
@@ -237,6 +239,26 @@ def _cap_live_state(text: str, limit: int) -> str:
             break
         omitted -= 1
     return "\n".join([request, marker.format(omitted), *tool_lines[omitted:]])
+
+
+def _head_tail(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    tail_start = len(text) - (limit - head)
+    return f"{text[:head]} [… {len(text) - limit} chars omitted …] {text[tail_start:]}"
+
+
+def _format_call_arguments(arguments: Any) -> str:
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError):
+            pass  # Malformed or excessively nested JSON still gives the summarizer a useful preview.
+    if isinstance(arguments, (dict, list)):
+        arguments = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+    text = " ".join(str(arguments).split())
+    return text[:300] + "…" if len(text) > 300 else text
 
 
 class _Plan(NamedTuple):
@@ -1034,21 +1056,24 @@ class ContextCompressor:
             content = str(content).strip() if content else ""
 
             if role == "tool":
-                tool_name = msg.get("name", msg.get("tool_name", "tool"))
-                tool_id = msg.get("tool_call_id", "")
-                lines.append(f"[tool] {tool_name} (id={tool_id}): {content[:300]}")
+                header = _TOOL_RESULT_HEADER.match(content)
+                if header:
+                    name, status = header.group("name", "status")
+                    body = content[header.end():].strip()
+                    lines.append(f"[tool] {name} ({status}): " + _head_tail(body, 400 if status == "success" else 1_200))
+                else:
+                    name = msg.get("name") or msg.get("tool_name") or "tool"
+                    lines.append(f"[tool] {name}: " + _head_tail(content, 400))
             elif role == "assistant":
-                tool_calls = msg.get("tool_calls")
-                if tool_calls:
-                    tc_info = ", ".join(
-                        f"{tc.get('function', {}).get('name', '?')}"
-                        for tc in tool_calls
-                    )
-                    lines.append(f"[assistant] called: {tc_info}")
                 if content:
-                    lines.append(f"[assistant] {content[:500]}")
+                    lines.append("[assistant] " + _head_tail(content, 600))
+                for call in msg.get("tool_calls") or []:
+                    function = call.get("function") or {}
+                    name = function.get("name") or call.get("name") or "?"
+                    arguments = function.get("arguments", call.get("arguments", ""))
+                    lines.append(f"[assistant] called: {name} {_format_call_arguments(arguments)}")
             else:
-                lines.append(f"[{role}] {content[:500]}")
+                lines.append(f"[{role}] " + _head_tail(content, 800))
         char_budget = _SUMMARY_INPUT_CHARS_CEILING if max_chars is None else max(0, max_chars)
         text = "\n".join(lines)
         if len(text) <= char_budget:

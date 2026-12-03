@@ -241,3 +241,97 @@ def test_active_task_state_after_one_hundred_calls_keeps_the_last_tool_lines(pat
         state = text.split("Active task state:\n")[1]
     assert_bounded_state(state, turns, 2_000)
     assert "result-099" in text and "result-000" not in text
+
+
+def transcript_turns():
+    def ending(fill, size, tail):
+        return fill * (size - len(tail)) + tail
+
+    error = ReActAgent._tool_result_context({
+        "name": "shell", "error": "test failed", "code": "E_TEST", "retryable": True,
+        "recovery_hint": "Check the final assertion.",
+        "tool_output": ending("e", 3_000, "FINAL-LINE-MARKER"),
+    })
+    success = ReActAgent._tool_result_context({
+        "name": "shell", "tool_output": ending("s", 2_000, "SUCCESS-TAIL-MARKER"),
+    })
+    return [
+        user(ending("u", 2_000, "最后，哪个测试超时了？")),
+        {"role": "assistant", "content": "先跑超时相关的测试", "reasoning_content": "private reasoning",
+         "tool_calls": [{"id": "first", "function": {"name": "shell", "arguments": {"command": "pytest -k timeout"}}}]},
+        {"role": "tool", "tool_call_id": "first", "content": error},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "second", "function": {"name": "shell", "arguments": '{ "command": "pytest -q" }'}},
+        ]},
+        {"role": "tool", "tool_call_id": "second", "content": success},
+        assistant(ending("a", 1_500, "结论：重跑后测试通过。")),
+    ]
+
+
+def format_transcript(turns):
+    return ContextCompressor(SummaryLLM())._format_turns_for_summary(turns)
+
+
+def test_transcript_keeps_the_assistant_body_before_the_call_and_arguments():
+    turns = transcript_turns()
+    assert format_transcript([turns[1], turns[3]]).splitlines() == [
+        "[assistant] 先跑超时相关的测试",
+        '[assistant] called: shell {"command":"pytest -k timeout"}',
+        '[assistant] called: shell {"command":"pytest -q"}',
+    ]
+
+
+def test_transcript_keeps_the_error_tail_and_recovery_fields():
+    text = format_transcript([transcript_turns()[2]])
+    assert text.startswith("[tool] shell (error): ")
+    assert "FINAL-LINE-MARKER\nError code: E_TEST\nRetryable: yes\nRecovery: Check the final assertion." in text
+
+
+def test_transcript_bounds_success_output_and_keeps_its_tail():
+    text = format_transcript([transcript_turns()[4]])
+    assert "SUCCESS-TAIL-MARKER" in text and " chars omitted …] " in text
+    assert text.startswith("[tool] shell (success): ") and len(text) <= 480
+
+
+def test_transcript_keeps_the_question_at_the_end_of_a_long_user_message():
+    text = format_transcript([transcript_turns()[0]])
+    assert text.endswith("最后，哪个测试超时了？") and " [… 1200 chars omitted …] " in text
+
+
+def test_transcript_keeps_the_conclusion_at_the_end_of_a_long_assistant_message():
+    text = format_transcript([transcript_turns()[-1]])
+    assert text.endswith("结论：重跑后测试通过。") and " [… 900 chars omitted …] " in text
+
+
+def test_transcript_formats_each_call_and_bounds_legacy_results():
+    turns = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"name": "lookup", "arguments": ' [ "中文", 2 ] '},
+            {"function": {"arguments": "raw\n  " + "x" * 320}},
+        ]},
+        {"role": "tool", "tool_name": "old_tool", "tool_call_id": "legacy-id", "content": "y" * 480 + "TAIL"},
+        {"role": "tool", "content": "[Tool result: shell | status: failed]\n" + "z" * 1_100},
+    ]
+    assert format_transcript(turns).splitlines() == [
+        '[assistant] called: lookup ["中文",2]',
+        "[assistant] called: ? raw " + "x" * 296 + "…",
+        "[tool] old_tool: " + "y" * 200 + " [… 84 chars omitted …] " + "y" * 196 + "TAIL",
+        "[tool] shell (failed): " + "z" * 1_100,
+    ]
+
+
+def test_split_turn_prefix_summary_receives_the_early_call_arguments_and_error_tail():
+    llm = SummaryLLM()
+    compressor = ContextCompressor(llm, tail_token_budget=10)
+    turns = transcript_turns()
+    messages = [
+        {"role": "system", "content": "system"}, user("Review the package scripts."), assistant("Reviewed."),
+        user("Investigate the timeout."), *turns[1:5],
+    ]
+    compressed = compress(compressor, messages)
+    assert len(llm.prompts) == 2
+    assert "## Split Turn Context" in summary_body(compressed)
+    prefix = llm.prompts[1].split("TURN PREFIX:\n")[1]
+    assert 'called: shell {"command":"pytest -k timeout"}' in prefix
+    assert "FINAL-LINE-MARKER" in prefix and "SUCCESS-TAIL-MARKER" not in prefix
+    assert next(m for m in compressed if m.get("tool_call_id") == "second") == turns[4]
