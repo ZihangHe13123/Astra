@@ -872,10 +872,10 @@ for(const operation of ['check','click']) {
   });
 }
 
-test('snapshot advertises code editor and pointer click support on page version 14',async t=>{
+test('snapshot advertises code editor and pointer click support on page version 15',async t=>{
   const w=fixture('');t.after(()=>w.close());
   const {capabilities}=await w.__astraBrowserPage('snapshot');
-  assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick,capabilities.pageVersion],[true,true,14]);
+  assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick,capabilities.pageVersion],[true,true,15]);
 });
 
 test('pointer hit uses the target shadow root and follows hosts for inside hits',async t=>{

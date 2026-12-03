@@ -82,6 +82,10 @@ for ACL, policy and source-installation boundaries and the manual smoke test.
   can cancel a pending paste when the user edits during a clipboard read. That
   cancellation is invisible to the isolated world, so the guard stays in place
   while the editor shows the user’s edit.
+- Version 0.4.5 checks Monaco model IDs using the same first 200 characters at
+  observation and write time. A write with an observed model never falls back
+  to paste if its preflight fails. If the editor is removed or replaced before
+  the post-write check completes, the receipt is `unknown_outcome`.
 - In 0.3.3, the worker announces its actual controller operations before the
   unchanged protocol-1 ready frame. Astra combines those capabilities with the
   page helper's capabilities, rather than assuming page support means the

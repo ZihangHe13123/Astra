@@ -1,7 +1,7 @@
 /* Inject only into an isolated world. No page-supplied code is evaluated. */
 (() => {
   'use strict';
-  const VERSION = 14;
+  const VERSION = 15;
   if (globalThis.__astraBrowserPageVersion === VERSION) return;
   globalThis.__astraBrowserPage?.('invalidate', {});
   globalThis.__astraBrowserPageVersion = VERSION;

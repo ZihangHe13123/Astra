@@ -323,7 +323,7 @@ Monaco, CodeMirror 5/6 and Ace expose editable snapshot refs. Before a fill or t
 the currently rendered lines with those observed for the ref. Scrolling can require another snapshot.
 On the paste route, this check can only detect changes in the rendered area.
 
-Browser Control 0.4.4 also checks the model of a top-frame Monaco editor, including EditContext
+Browser Control 0.4.5 also checks the model of a top-frame Monaco editor, including EditContext
 editors. Page operations run in the isolated world. The extension rechecks the tab grant and origin
 before invoking either of two fixed functions in the main world. Both functions and their isolated
 finish steps target the document ID supplied by Chromium for the originating snapshot or preparation.
@@ -333,14 +333,18 @@ finish steps target the document ID supplied by Chromium for the originating sna
   It reads no document content.
 - `monacoAdapterWrite(token, text, modelId, versionId)` checks the observed model and version before
   replacing the document. A model switch, a newer version (including an offscreen edit), or a
-  missing observation on an available model returns `stale_snapshot`. Observe again. The writer
-  reports pre-write refusal or, after editing, whether the edit applied, the model stayed the same
-  and its readback matched. It also returns bounded model text, its truncation flag and the cursor.
+  missing observation on an available model returns `stale_snapshot` and requires a fresh snapshot.
+  Observation and writing both use the first 200 characters of the model ID and the full version number.
+  The writer reports pre-write refusal or, after editing, whether the edit applied, the model
+  stayed the same and its readback matched. It also returns bounded model text, its truncation flag and the cursor.
 
 Temporary markers are removed after use. No message bridge, listener or global is installed by
 these functions. Their results serve this observation and write receipt only. Read-only editors and
-invalid arguments stop the write. An unavailable API can fall back to one paste after the original
-target passes preflight again. A submitted write with an unknown outcome is never replayed.
+invalid arguments stop the write. If the write carries an observed model and the adapter can no
+longer check it (for example, the editor vanished or the API failed), it returns `stale_snapshot`
+and asks for a fresh observation. No paste is dispatched. Without an observed model, an unavailable
+API or missing editor can fall back to one paste after the original target passes preflight again.
+A submitted write with an unknown outcome is never replayed.
 
 When Monaco reports success, the isolated world waits for rendering and sets `editor.renderCheck`:
 
@@ -351,8 +355,10 @@ When Monaco reports success, the isolated world waits for rendering and sets `ed
 | `tabs` | The target contains a tab, whose rendering cannot establish exact text. |
 | `partial` / `unavailable` | The render covers only part of the document or cannot be read. |
 
-In the last three cases verification comes solely from the page's model API and can be spoofed by
-the page. The receipt's `value` is always the model readback on this route, even on a render mismatch.
+If the editor is removed or replaced, or its ref expires before the post-write render check finishes,
+the receipt is `unknown_outcome`. In the last three table rows, verification relies solely on the
+page's model API, so the page can spoof the result. The receipt's `value` is always the model
+readback on this route, even on a render mismatch.
 
 CodeMirror, Ace, child frames and the CDP backend use paste. A dispatched paste without exact
 full-render confirmation sets `editor.pasteUnconfirmed:true`. It may still take effect after the
@@ -363,6 +369,12 @@ at the end are ignored. Exact verification still compares the original text. A r
 snapshot, or an unrelated edit leaves the guard in place. Reloading the page or allowing the tab
 again clears it. A revoked grant invalidates page control, and a replacement editor root has its own
 state.
+
+A complete render can already match the pending target under those whitespace rules before the
+paste lands. That match releases the guard. On Monaco 0.52.2 and 0.58.0, the offline check held an
+indentation-only paste and a subsequent replacement, then released both clipboard reads in order.
+The model changed exactly once, directly to the subsequent replacement. The indentation-only text
+never appeared.
 
 In Monaco 0.52.2 and 0.58.0, editing the document while the clipboard read is pending cancels that
 paste, even if the read later succeeds. The isolated world cannot see Monaco cancel it. While the
