@@ -84,8 +84,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-write-path", action="store_true", help="live: skip the write-path probes")
     parser.add_argument("--consolidation", action="store_true",
                         help="run one idle-review pass per world with --model (default deepseek-flash) and score its proposals")
+    parser.add_argument("--reasoning", choices=("off", "high"), help="consolidation thinking level (default: off)")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
+    if args.reasoning is not None and not args.consolidation:
+        parser.error("--reasoning requires --consolidation")
 
     fixture = load_fixture(args.fixture).select(args.scenario)
     modes = _modes(args.mode)
@@ -99,7 +102,8 @@ def main(argv: list[str] | None = None) -> int:
         from .consolidation import render_consolidation, run_consolidation
 
         try:
-            result = run_consolidation(fixture, state_root, model_key=args.model, progress=progress)
+            result = run_consolidation(fixture, state_root, model_key=args.model,
+                                       reasoning=args.reasoning or "off", progress=progress)
         finally:
             if not args.keep_state:
                 shutil.rmtree(state_root, ignore_errors=True)
