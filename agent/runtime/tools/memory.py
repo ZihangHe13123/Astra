@@ -6,12 +6,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from .. import memory as memory_runtime
+from ..learning_scope import learning_scope_matches
 from ..memory import (
     CONVERSATION_FIELDS, CORE_FILES, CORE_SCOPES, MEMORY_KINDS, MEMORY_SCOPES, MEMORY_SUMMARY_CHARS,
     STANDING_GROUPS, STANDING_LABELS, WORKING_FIELDS, MemoryStore, StandingSectionFull, _safe_memory_text,
     current_workspace_key,
 )
-from ..memory_records import MemoryRecord
+from ..memory_records import MemoryRecord, holds_at, instant
 from ..tool_failure import ToolFailure
 from .registry import ToolDef, ToolRegistry
 
@@ -31,10 +33,68 @@ _SEARCH_LIMIT = 8
 _SEARCH_EXTERNAL_SECONDS = 5.0
 # Local search budget. Per-turn recall keeps its shorter deadline.
 _SEARCH_READ_MS = 1000
+_LIST_STANDING = {"critical": "Must know", "about_user": "About the user", "notes": "Long-term notes"}
+_LIST_KINDS = {"preference": "Preferences", "user_fact": "Facts", "observation": "Observations", "episode": "Episodes"}
+_LIST_PAGE_ENTRIES = 40
+_LIST_PAGE_CHARS = 6000
 
 
 def _invalid(message: str, hint: str) -> ToolFailure:
     return ToolFailure(code="invalid_arguments", message=message, retryable=False, recovery_hint=hint)
+
+
+def _list_footer(page: int, total: int, more: bool) -> str:
+    next_page = f' Next: memory(action="list", page={page + 1})' if more else ""
+    return f"Page {page}/{total}.{next_page}"
+
+
+def _list_memories(store: MemoryStore, workspace: str, page: int) -> str | ToolFailure:
+    if type(page) is not int or page < 1:
+        return _invalid("list needs a positive integer page", "Start with page=1.")
+    now = datetime.now().timestamp()
+    records = [r for r in store.record_store.list_records(status="active", limit=None)
+               if holds_at(r.valid_until, now) and r.metadata.get("conflict_state") != "pending"
+               and learning_scope_matches(r.metadata) and store._in_scope(r, workspace)]
+    standing = {r.record_id: r for r in records if r.kind != "episode" and r.metadata.get("standing") in STANDING_GROUPS}
+    block, shown = store._render_standing(list(standing.values()))
+    sections: dict[str, list[str]] = {name: [] for name in (*_LIST_STANDING.values(), "Core files", *_LIST_KINDS.values(), "Other")}
+
+    def order(r: MemoryRecord) -> tuple[float, str]:
+        date = r.last_confirmed_at if r.record_id in standing else r.valid_from or r.created_at
+        return -instant(date), r.record_id
+
+    for record in sorted(records, key=order):
+        date = (record.valid_from or record.created_at)[:10]
+        line = f"- #{record.record_id[:8]} {store.memory_summary(record)}（{date}）"
+        if record.record_id in standing:
+            group = _LIST_STANDING[record.metadata["standing"]]
+            if record.record_id not in shown:
+                line += " [not shown: standing section full]"
+        else:
+            group = _LIST_KINDS.get(record.kind, "Other")
+        sections[group].append(line)
+    if store.core_migrated():
+        for scope in CORE_FILES:
+            sections["Core files"].extend(f"- #{item['id'][:8]} {store._core_summary(item['content'])}"
+                                          for item in store._file_core_items(scope))
+    if not sections["Core files"]:
+        del sections["Core files"]
+    counts = ", ".join(f"{name}: {len(lines)}" for name, lines in sections.items())
+    header = f"{counts} | Standing section: {len(block)}/{memory_runtime.STANDING_SECTION_CHARS} chars"
+    rows = [f"{name}:\n{line}" if i == 0 else line for name, lines in sections.items() for i, line in enumerate(lines)]
+    pages: list[list[str]] = [[]]
+    used = len(header) + 1
+    for i, row in enumerate(rows):
+        # One entry per page is an upper bound on the width of the final page count.
+        footer = _list_footer(len(pages), len(rows), i + 1 < len(rows))
+        if pages[-1] and (len(pages[-1]) == _LIST_PAGE_ENTRIES or used + len(row) + 1 + len(footer) > _LIST_PAGE_CHARS):
+            pages.append([])
+            used = len(header) + 1
+        pages[-1].append(row)
+        used += len(row) + 1
+    if page > len(pages):
+        return _invalid(f"Page {page} is out of range", f"Use a page from 1 to {len(pages)}.")
+    return "\n".join([header, *pages[page - 1], _list_footer(page, len(pages), page < len(pages))])
 
 
 def _current_turn(messages: list[dict]) -> tuple[int, list[dict]]:
@@ -387,7 +447,7 @@ def register_memory_tools(
                 else:
                     result = (f"Already saved as #{record.record_id[:8]}: {store.memory_summary(record)}. "
                               "Use revise to change it.")
-                if standing and not record.metadata.get("standing"):
+                if standing and record.metadata.get("standing") != standing:
                     result += "\n" + _STANDING_FULL_NOTICE
                 return result
             if not memory_id:
@@ -409,9 +469,12 @@ def register_memory_tools(
                 result = (f"Revised memory #{previous.record_id[:8] if previous else memory_id} "
                           f"as #{record.record_id[:8]}: {store.memory_summary(record)}")
                 if standing is not None:
+                    expected = None if standing == "none" else standing
                     try:
-                        store.set_standing(record.record_id, None if standing == "none" else standing, source="memory_tool")
+                        record = store.set_standing(record.record_id, expected, source="memory_tool")
                     except StandingSectionFull:
+                        pass  # The revision kept its previous group.
+                    if record.metadata.get("standing") != expected:
                         result += "\n" + _STANDING_FULL_NOTICE
                 return result
             record = store.resolve_record(memory_id, active_only=True)
@@ -437,10 +500,16 @@ def register_memory_tools(
         valid_until: str = "",
         query: str = "",
         standing: str | None = None,
+        page: int = 1,
     ) -> str | ToolFailure:
         current_session = session_id() or "default"
         if action == "status":
             return store.status(current_session)
+        if action == "list":
+            from agent.channels.router import active_channel
+
+            workspace = "" if active_channel.get() == "weixin" else (workspace_key or current_workspace_key)()
+            return _list_memories(store, workspace, page)
         if action == "search":
             return await _search(query)
         if action in {"remember", "revise", "read", "forget"}:
@@ -550,14 +619,16 @@ def register_memory_tools(
                     "type": "string",
                     "enum": ["remember", "revise", "read", "search", "forget", "status", "core_add", "core_remove",
                              "core_import",
-                             "working_update", "working_plan_set", "working_step_update", "working_clear"],
+                             "working_update", "working_plan_set", "working_step_update", "working_clear", "list"],
                     "description": (
                         "remember saves a memory; revise supersedes one; read shows one in full with its dates and "
                         "history; search looks memories up by words; forget removes one (the user approves). status lists the limits, every core entry "
                         "with its id, and this session's working fields. working_clear removes all of this "
                         "session's working fields."
+                        " list shows every saved memory in scope, grouped (standing first), a page at a time."
                     ),
                 },
+                "page": {"type": "integer", "minimum": 1, "default": 1, "description": "list: which page to show, from 1."},
                 "scope": {
                     "type": "string", "enum": [*MEMORY_SCOPES, *CORE_SCOPES],
                     "description": (

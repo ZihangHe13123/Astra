@@ -410,9 +410,9 @@
   },
   "memory": {
     "sha256": [
-      "d2dac92c9e4ed395"
+      "c2f04b658d7abaef"
     ],
-    "reason": "memory: optional standing parameter (standing layer, brief A)"
+    "reason": "memory: list action and page parameter (brief B)"
   },
   "memory_correct": {
     "sha256": [

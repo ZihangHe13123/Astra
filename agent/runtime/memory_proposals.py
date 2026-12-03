@@ -647,17 +647,19 @@ def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Pa
                                    standing=proposal.get("standing"), standing_source="consolidation",
                                    **source, **dates)
         result = f"Saved #{record.record_id[:8]}: {proposal['summary']}"
-        if proposal.get("standing") and not record.metadata.get("standing"):
+        if proposal.get("standing") and record.metadata.get("standing") != proposal["standing"]:
             result += _SAVED_WITHOUT_STANDING
     elif action == "revise":
         record = store.revise(proposal["memory_id"], content=proposal["content"],
                               summary=proposal.get("summary", ""), **source, **dates)
         result = f"Revised #{proposal['memory_id'][:8]} as #{record.record_id[:8]}: {store.memory_summary(record)}"
         if "standing" in proposal:
+            expected = None if proposal["standing"] == "none" else proposal["standing"]
             try:
-                store.set_standing(record.record_id, None if proposal["standing"] == "none" else proposal["standing"],
-                                   source="consolidation", reason=proposal.get("reason", ""))
+                record = store.set_standing(record.record_id, expected, source="consolidation", reason=proposal.get("reason", ""))
             except StandingSectionFull:
+                pass  # The revision kept its previous group.
+            if record.metadata.get("standing") != expected:
                 result += _SAVED_WITHOUT_STANDING
     elif action == "standing":
         try:
