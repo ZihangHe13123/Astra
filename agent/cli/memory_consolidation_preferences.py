@@ -57,6 +57,19 @@ def save_memory_consolidation_mode(mode: str) -> Path:
     return update_preferences(consolidation_settings_path(), lambda data: data.update(memory_consolidation=mode))
 
 
+def load_memory_consolidation_reasoning() -> str:
+    value = _read_settings(consolidation_settings_path()).get("memory_consolidation_reasoning")
+    return "high" if value == "high" else "off"
+
+
+def save_memory_consolidation_reasoning(value: str) -> Path:
+    if value not in ("off", "high"):
+        raise ValueError("memory consolidation reasoning must be off or high")
+    return update_preferences(
+        consolidation_settings_path(), lambda data: data.update(memory_consolidation_reasoning=value),
+    )
+
+
 def _model_key(settings: dict[str, Any]) -> str:
     key = settings.get(_MODEL)
     return key.strip() if isinstance(key, str) else ""

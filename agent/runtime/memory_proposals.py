@@ -101,6 +101,7 @@ Reply with JSON only:
 class ChatClient(Protocol):
     async def chat_limited(self, messages: list[dict], tools: list[dict] | None = None, *,
                            max_tokens: int, temperature: float = 0.1, disable_thinking: bool = False,
+                           reasoning_effort: str | None = None,
                            request_timeout: float | None = None, max_retries: int | None = None) -> dict: ...
 
 
@@ -403,6 +404,7 @@ def parse_proposals(
 
 async def consolidate(
     store: MemoryStore, archive: Path, client: ClientFactory, *, force: bool = False, now: datetime | None = None,
+    reasoning: str = "off",
 ) -> ConsolidationResult:
     """One pass over the next batch of new messages; the watermark moves only after a usable reply."""
     current = now or datetime.now(timezone.utc)
@@ -428,8 +430,12 @@ async def consolidate(
         with usage_context(source="memory", session="memory-consolidation"):
             if len(route) == 3 and callable(route[2]) and (reason := route[2]()):
                 return ConsolidationResult(skipped=reason)
-            reply = await llm.chat_limited(request, max_tokens=1500, temperature=0.1,
-                                           disable_thinking=True, request_timeout=90, max_retries=0)
+            if reasoning == "high":
+                reply = await llm.chat_limited(request, max_tokens=1500, temperature=0.1, disable_thinking=False,
+                                               reasoning_effort="high", request_timeout=300, max_retries=0)
+            else:
+                reply = await llm.chat_limited(request, max_tokens=1500, temperature=0.1,
+                                               disable_thinking=True, request_timeout=90, max_retries=0)
         content = str(reply.get("content", "") if isinstance(reply, dict) else reply)
         proposals = parse_proposals(content, memories, messages, store)
         if proposals is None:
@@ -553,12 +559,14 @@ class ConsolidationScheduler:
                  notify: Callable[[dict[str, Any]], None], clock: Callable[[], float] = time.monotonic,
                  run: Callable[..., Awaitable[ConsolidationResult]] = consolidate,
                  load_mode: Callable[[], str] | None = None,
-                 load_model_status: Callable[[str], ConsolidationModelStatus] | None = None):
+                 load_model_status: Callable[[str], ConsolidationModelStatus] | None = None,
+                 load_reasoning: Callable[[], str] | None = None):
         self.store, self.archive, self.client = store, archive, client
         self.mode, self.notify, self.clock, self.run = mode, notify, clock, run
         # The saved mode: another Astra window may have changed it since this one started.
         self.load_mode = load_mode
         self.load_model_status = load_model_status
+        self.load_reasoning = load_reasoning
         self.last_busy = clock()
         self.next_after = 0.0
         self.requested = False
@@ -592,7 +600,8 @@ class ConsolidationScheduler:
     async def _pass(self, forced: bool) -> None:
         started_at = datetime.now(timezone.utc)
         try:
-            result = await self.run(self.store, self.archive, self.client, force=forced)
+            options = {"reasoning": self._reasoning()} if self.load_reasoning is not None else {}
+            result = await self.run(self.store, self.archive, self.client, force=forced, **options)
         except Exception as exc:  # A failed review must never affect conversations.
             logger.warning("memory consolidation failed: %s", exc)
             result = ConsolidationResult(skipped=f"failed: {type(exc).__name__}")
@@ -649,14 +658,23 @@ class ConsolidationScheduler:
         except Exception:  # An unreadable settings file keeps the mode this window has.
             logger.debug("memory consolidation mode was not read", exc_info=True)
 
+    def _reasoning(self) -> str:
+        if self.load_reasoning is not None:
+            try:
+                return "high" if self.load_reasoning() == "high" else "off"
+            except Exception:
+                logger.debug("memory consolidation reasoning was not read", exc_info=True)
+        return "off"
+
     def status_event(self, **reply: str) -> dict[str, Any]:
         """The mode and the waiting proposals for the clients; a command's answer adds message or error."""
         self._refresh()
         pending = self.store.record_store.proposals()
         model = asdict(self.load_model_status(self.mode)) if self.load_model_status is not None else {}
         # Menus offer each waiting proposal to accept or dismiss by its number.
-        return {"type": "memory_consolidation_status", "mode": self.mode, "pending": len(pending),
-                "proposals": [_brief(item) for item in pending[:_LISTED_PROPOSALS]], **model, **reply}
+        return {"type": "memory_consolidation_status", "mode": self.mode, "reasoning": self._reasoning(),
+                "pending": len(pending), "proposals": [_brief(item) for item in pending[:_LISTED_PROPOSALS]],
+                **model, **reply}
 
     def status(self) -> str:
         self._refresh()
@@ -670,4 +688,4 @@ class ConsolidationScheduler:
             line += f"; last check: {self.last_result.skipped}"
         if self.load_model_status is not None:
             line += "\n" + self.load_model_status(self.mode).status_text()
-        return line
+        return f"{line}\nThinking: {self._reasoning()}"

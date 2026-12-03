@@ -28,9 +28,11 @@ from agent.runtime.usage import UsageLedger, install_usage_ledger, installed_usa
 class ScriptedModel:
     def __init__(self, reply):
         self.reply, self.requests = reply, []
+        self.options = []
 
     async def chat_limited(self, messages, tools=None, **options):
         self.requests.append(messages)
+        self.options.append(options)
         reply = self.reply(json.loads(messages[-1]["content"])) if callable(self.reply) else self.reply
         return {"content": reply if isinstance(reply, str) else json.dumps(reply)}
 
@@ -253,6 +255,21 @@ def test_context_index_finds_a_backfilled_memory_on_the_evidence_date(tmp_path):
     assert not today.relevance
 
 
+@pytest.mark.parametrize(("options", "disable", "timeout", "effort"), [
+    ({}, True, 90, {}),
+    ({"reasoning": "off"}, True, 90, {}),
+    ({"reasoning": "high"}, False, 300, {"reasoning_effort": "high"}),
+], ids=["default", "off", "high"])
+def test_consolidation_reasoning_request_options(tmp_path, options, disable, timeout, effort):
+    store, archive, _, _ = _world(tmp_path, CHAT)
+    model = ScriptedModel({"proposals": []})
+    assert not _run(store, archive, model, **options).skipped
+    assert model.options == [{
+        "max_tokens": 1500, "temperature": 0.1, "max_retries": 0,
+        "disable_thinking": disable, "request_timeout": timeout, **effort,
+    }]
+
+
 def test_consolidation_request_usage_has_its_own_source_and_session(tmp_path):
     store, archive, _, _ = _world(tmp_path, CHAT)
     ledger = UsageLedger(tmp_path / "usage.sqlite3")
@@ -426,6 +443,52 @@ def test_a_failed_pass_never_reaches_the_conversation(tmp_path):
     assert "failed: RuntimeError" in scheduler.status()
 
 
+def test_consolidation_reasoning_preference(tmp_path, monkeypatch):
+    from agent.cli.memory_consolidation_preferences import (
+        load_memory_consolidation_reasoning, save_memory_consolidation_reasoning,
+    )
+
+    settings = tmp_path / "settings.json"
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
+    assert load_memory_consolidation_reasoning() == "off"
+    for unknown in ("medium", True, []):
+        settings.write_text(json.dumps({"memory_consolidation_reasoning": unknown, "other": 42}), encoding="utf-8")
+        assert load_memory_consolidation_reasoning() == "off"
+    for level in ("high", "off"):
+        assert save_memory_consolidation_reasoning(level) == settings
+        assert load_memory_consolidation_reasoning() == level
+        assert json.loads(settings.read_bytes()) == {"memory_consolidation_reasoning": level, "other": 42}
+    before = settings.read_bytes()
+    with pytest.raises(ValueError):
+        save_memory_consolidation_reasoning("medium")
+    assert settings.read_bytes() == before
+
+
+def test_scheduler_uses_off_if_reasoning_cannot_be_read(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", core_dir=tmp_path / "core")
+    calls = []
+
+    def unreadable():
+        raise OSError("settings unavailable")
+
+    async def run(store, archive, client, *, force, reasoning):
+        calls.append((force, reasoning))
+        return ConsolidationResult()
+
+    scheduler = ConsolidationScheduler(store, tmp_path / "sessions.db", lambda: (None, ""),
+                                       run=run, notify=lambda event: None, load_reasoning=unreadable)
+
+    async def review():
+        scheduler.request()
+        scheduler.tick(busy=False)
+        await scheduler.task
+
+    asyncio.run(review())
+    assert calls == [(True, "off")]
+    assert "Thinking: off" in scheduler.status().splitlines()
+    assert scheduler.status_event()["reasoning"] == "off"
+
+
 def test_the_mode_is_saved_and_an_older_on_off_setting_still_reads(tmp_path, monkeypatch):
     from agent.cli.memory_consolidation_preferences import load_memory_consolidation_mode
 
@@ -475,7 +538,7 @@ def test_auto_mode_saves_and_revises_at_once_but_forgetting_waits(tmp_path, monk
     [waiting] = store.record_store.proposals()
     assert waiting["action"] == "forget"
     assert notices == [{"type": "memory_notice", "event": "proposed", "count": 1, "summary": "养了一只猫叫年糕"},
-                       {"type": "memory_consolidation_status", "mode": "auto", "pending": 1,
+                       {"type": "memory_consolidation_status", "mode": "auto", "reasoning": "off", "pending": 1,
                         "proposals": [{"id": waiting["id"], "action": "forget", "summary": "养了一只猫叫年糕"}]}]
 
 
@@ -508,10 +571,12 @@ def test_the_scheduler_follows_the_saved_mode_and_reports_it(tmp_path):
 
     asyncio.run(ticks())
     assert runs == [False] and scheduler.mode == "review"
-    assert notices[-1] == {"type": "memory_consolidation_status", "mode": "review", "pending": 0, "proposals": []}
+    assert notices[-1] == {
+        "type": "memory_consolidation_status", "mode": "review", "reasoning": "off", "pending": 0, "proposals": []}
     saved[0] = "auto"
     assert scheduler.status_event(message="ok") == {
-        "type": "memory_consolidation_status", "mode": "auto", "pending": 0, "proposals": [], "message": "ok"}
+        "type": "memory_consolidation_status", "mode": "auto", "reasoning": "off",
+        "pending": 0, "proposals": [], "message": "ok"}
 
 
 @pytest.mark.parametrize(("change_at", "applied"), [("reply", 0), ("first_apply", 1)])

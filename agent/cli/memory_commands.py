@@ -10,7 +10,10 @@ if TYPE_CHECKING:
     from agent.runtime.memory_retainer import MemoryRetainer
 
 
-CONSOLIDATION_USAGE = "/memory consolidation [off|review|auto|now|model <key>|model none|allow <destination_id>|revoke]"
+CONSOLIDATION_USAGE = (
+    "/memory consolidation [off|review|auto|now|model <key>|model none|"
+    "allow <destination_id>|revoke|reasoning off|high]"
+)
 MEMORY_USAGE = (
     "Usage:\n"
     "  /memory\n"
@@ -63,7 +66,7 @@ def _consolidation_command(
     if action == "consolidation":
         from agent.cli.memory_consolidation_preferences import (
             allow_consolidation_egress, revoke_consolidation_egress, save_consolidation_model,
-            save_memory_consolidation_mode,
+            save_memory_consolidation_mode, save_memory_consolidation_reasoning,
         )
 
         if scheduler is None:
@@ -78,6 +81,8 @@ def _consolidation_command(
             return "A memory review starts at the next idle moment.", ""
         elif choice == "model" and len(args) == 2:
             save_consolidation_model(args[1])
+        elif choice == "reasoning" and len(args) == 2:
+            save_memory_consolidation_reasoning(args[1])
         elif choice == "allow" and len(args) <= 2:
             message = allow_consolidation_egress(args[1] if len(args) == 2 else "")
             if message:

@@ -164,7 +164,7 @@ connections.is_local_url = lambda url: urlsplit(url).port not in options["cloud_
 original_chat = llm.LLMClient.chat_limited
 async def observed_chat(self, messages, *args, **kwargs):
     if messages and str(messages[0]["content"]).startswith("You maintain the saved memories"):
-        backend._send({"type": "fixture_consolidation_sending"})
+        backend._send({"type": "fixture_consolidation_sending", "options": kwargs})
         if options.get("timeout"):
             kwargs["request_timeout"] = 0.45
     return await original_chat(self, messages, *args, **kwargs)
@@ -439,6 +439,30 @@ def test_default_review_pauses_without_a_selected_model(review):
     state = run.command()
     assert (state.get("ready"), state.get("reason")) == (False, "no_model")
     review.effects()
+
+
+def test_consolidation_reasoning_command_reports_saved_level(review):
+    run = review.start()
+    assert "reasoning off|high" in run.command("reasoning")["error"]
+    for level in ("high", "off"):
+        state = run.command(f"reasoning {level}")
+        assert not state["error"] and state["reasoning"] == level
+        assert f"Thinking: {level}" in state["message"].splitlines()
+        assert json.loads(review.settings.read_bytes())["memory_consolidation_reasoning"] == level
+
+
+def test_backend_sends_high_reasoning_to_the_review_client(review):
+    review.save(**{MODEL_SETTING: MODEL, "memory_consolidation_reasoning": "high"})
+    review.seed()
+    run = review.start()
+    run.command("now")
+    sent = run.wait_stage("fixture_consolidation_sending")
+    assert run.completed()["skipped"] == ""
+    review.effects([_review_post(review.primary)], advanced=True, pending=1)
+    assert sent["options"] == {
+        "max_tokens": 1500, "temperature": 0.1, "disable_thinking": False, "reasoning_effort": "high",
+        "request_timeout": 300, "max_retries": 0,
+    }
 
 
 def test_local_consolidation_needs_no_key_or_consent(review):
