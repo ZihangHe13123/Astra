@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 CONSOLIDATION_USAGE = (
     "/memory consolidation [off|review|auto|now|model <key>|model none|"
-    "allow <destination_id>|revoke|reasoning off|high]"
+    "allow <destination_id>|revoke|reasoning off|high|standing-review]"
 )
 MEMORY_USAGE = (
     "Usage:\n"
@@ -79,6 +79,9 @@ def _consolidation_command(
         elif choice == "now":
             scheduler.request()
             return "A memory review starts at the next idle moment.", ""
+        elif choice == "standing-review" and len(args) == 1:
+            scheduler.request_standing_review()
+            return "A standing review starts at the next idle moment.", ""
         elif choice == "model" and len(args) == 2:
             save_consolidation_model(args[1])
         elif choice == "reasoning" and len(args) == 2:
