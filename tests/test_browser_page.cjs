@@ -1463,3 +1463,25 @@ test('snapshot advertises model observation capability',async t=>{
   const w=fixture('');t.after(()=>w.close());
   assert.equal((await w.__astraBrowserPage('snapshot')).capabilities.monacoObserve,true);
 });
+
+for (const applied of [true,false]) {
+  test('adapter post loses a removed editor after applied='+applied,async t=>{
+    const f=codeFixture(t);
+    const {token}=await prepareAdapter(f);
+    f.root.remove();
+    const receipt=await f.call('editor_adapter_finish',{token,result:{...modelReceipt,applied}});
+    assert.deepEqual({...receipt},{status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false});
+    assert.equal(f.state.pastes,0);
+  });
+}
+
+test('adapter post loses an expired ref even if its original editor remains connected',async t=>{
+  const f=codeFixture(t);
+  const {ref,token}=await prepareAdapter(f);
+  const freshRef=await f.ref();
+  assert.notEqual(freshRef,ref);
+  assert.equal(f.root.isConnected,true);
+  const receipt=await f.call('editor_adapter_finish',{token,result:modelReceipt});
+  assert.deepEqual({...receipt},{status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false});
+  assert.equal(f.state.pastes,0);
+});

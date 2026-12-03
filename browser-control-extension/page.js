@@ -588,6 +588,8 @@
       if(!modelMatches) await nextTask();
       const rendered=modelMatches ? await readAfterPaste(editor,pending.expected) : renderedEditor(editor);
       if(pending.generation!==generation) return unknown;
+      forgetRemoved(observer.takeRecords());
+      if(!validTarget(pending.target) || (pending.ref && refs.get(pending.ref)!==pending.target)) return unknown;
       const {text,coverage}=rendered;
       const renderCheck=editor.root.ownerDocument.visibilityState==='hidden' ? 'deferred' :
         pending.expected.includes('\t') ? 'tabs' : coverage;
