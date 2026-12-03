@@ -169,6 +169,8 @@ _PROTECTED_MIN_MSG_LEN = 8
 _PROTECTED_HEADING = "## Protected Context (verbatim — do not paraphrase)"
 _FALLBACK_PREFIX = "Summary unavailable. "
 _EARLIER_SUMMARY_HEADING = "## Earlier Summary (carried forward unchanged)"
+_SPLIT_TURN_HEADING = "## Split Turn Context"
+_SPLIT_TURN_SEPARATOR = f"\n\n---\n\n{_SPLIT_TURN_HEADING}\n"
 # ReActAgent._tool_result_context in agent/runtime/react.py writes this first line.
 _TOOL_RESULT_HEADER = re.compile(r"^\[Tool result: (?P<name>[^|\]\n]*?) \| status: (?P<status>[^\]\n]*)\]")
 
@@ -225,6 +227,22 @@ def _carried_protected(text: str) -> list[str]:
 
 def _strip_protected_sections(text: str) -> str:
     return re.sub(r"(?ms)^## Protected Context.*?(?=^## |\Z)", "", text).rstrip()
+
+
+def _separate_turn_prefix(body: str) -> tuple[str, str | None]:
+    """Read the last split section, including older summaries that lost its separator."""
+    lines = body.splitlines(keepends=True)
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].rstrip("\r\n") != _SPLIT_TURN_HEADING:
+            continue
+        old = "".join(lines[index + 1:]).strip()
+        if old:
+            before = "".join(lines[:index]).rstrip()
+            if before.rpartition("\n")[2] == "---":
+                before = before[:-3].rstrip()
+            return before, old
+        break
+    return body, None
 
 
 def _cap_live_state(text: str, limit: int) -> str:
@@ -348,14 +366,22 @@ class ContextCompressor:
         else:
             summary = f"{SUMMARY_PREFIX}\nNo prior history."
         if summary and turn_prefix:
+            body = summary.removeprefix(SUMMARY_PREFIX).strip()
+            items = _carried_protected(body)
+            body = _strip_protected_sections(body)
+            old = None
+            if not turns and self._previous_summary:
+                body, old = _separate_turn_prefix(body)
             prefix_summary = await self._generate_turn_prefix_summary(
                 turn_prefix,
                 max_tokens=max(64, summary_budget // 2),
                 max_input_chars=max(256, summary_input_chars // 2),
+                old=old,
             )
             if prefix_summary:
-                body = summary[len(SUMMARY_PREFIX):].strip()
-                combined = f"{body}\n\n---\n\n## Split Turn Context\n{prefix_summary}"
+                combined = body + _SPLIT_TURN_SEPARATOR + prefix_summary
+                if items:
+                    combined += "\n\n" + _protected_section(items)
                 self._previous_summary = combined
                 summary = f"{SUMMARY_PREFIX}\n{combined}"
             else:
@@ -1021,15 +1047,22 @@ class ContextCompressor:
         *,
         max_tokens: int,
         max_input_chars: int,
+        old: str | None = None,
     ) -> str | None:
         """Summarize only the discarded prefix of an oversized active turn."""
         content = self._format_turns_for_summary(turns, max_chars=max_input_chars)
+        merge_instruction = (
+            "An earlier compaction already summarized the start of this turn; that summary comes first "
+            "and the messages continue from where it ends. Write one summary that covers both and replaces it. "
+            if old else ""
+        )
+        earlier = f"EARLIER SUMMARY OF THIS TURN:\n{old}\n\n" if old else ""
         prompt = (
             "The following messages are the PREFIX of one active turn whose recent suffix "
-            "will remain verbatim. Summarize only what the suffix needs to continue. Do not "
+            f"will remain verbatim. {merge_instruction}Summarize only what the suffix needs to continue. Do not "
             "answer the request or invent tool outcomes. Use exactly these headings:\n\n"
             "## Original Request\n## Early Progress\n## Context for Retained Suffix\n\n"
-            f"TURN PREFIX:\n{content}"
+            f"{earlier}TURN PREFIX:\n{content}"
         )
         try:
             response = await self.llm.chat_limited(
@@ -1038,7 +1071,7 @@ class ContextCompressor:
                 temperature=0.1,
                 disable_thinking=True,
             )
-            return str(response.get("content") or "").strip() or None
+            return _strip_protected_sections(str(response.get("content") or "").strip()) or None
         except Exception as exc:
             logger.warning("Split-turn prefix summarization failed: %s", exc)
             self._failure_cooldown_until = time.monotonic() + _SUMMARY_FAILURE_COOLDOWN
