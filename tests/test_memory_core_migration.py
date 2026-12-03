@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from agent.runtime.memory import CORE_FILES, ENTRY_DELIMITER, STANDING_SECTION_CHARS, MemoryStore
+from agent.runtime.memory import CORE_FILES, ENTRY_DELIMITER, STANDING_ENTRY_CHARS, STANDING_SECTION_CHARS, MemoryStore
 
 
 @pytest.fixture
@@ -109,7 +109,7 @@ def test_migration_refusal_is_read_only_in_both_modes(store, monkeypatch, proble
         user.write_text("api_key = synthetic_fixture_only", encoding="utf-8")
     else:
         monkeypatch.setattr("agent.runtime.memory.current_workspace_key", lambda: "project-a")
-        for number in range(9):
+        for number in range(STANDING_SECTION_CHARS // STANDING_ENTRY_CHARS + 1):
             store.add_record(
                 kind="user_fact",
                 content=f"{number}" + "c" * 598,
@@ -384,7 +384,7 @@ def test_visible_usage_distinguishes_hidden_and_truncated_global_records(store):
     usage = store.core_usage("user")
     assert usage["chars"] == 700 + len("Manual oneManual two")
     assert usage["injected_chars"] == 600 + len("Manual oneManual two") and not usage["over_limit"]
-    for i in range(9):
+    for i in range(STANDING_SECTION_CHARS // STANDING_ENTRY_CHARS + 1):
         store.add_record(kind="user_fact", content=str(i) + "k" * 598, metadata={"standing": "critical"})
     usage = store.core_usage("user")
     assert usage["injected_chars"] == len("Manual oneManual two") and usage["over_limit"]

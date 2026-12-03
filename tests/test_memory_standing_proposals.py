@@ -6,7 +6,7 @@ import pytest
 
 from agent.cli.memory_commands import execute_memory_command
 from agent.runtime import memory_proposals as mp
-from agent.runtime.memory import MemoryStore
+from agent.runtime.memory import STANDING_SECTION_CHARS, MemoryStore
 from test_memory_proposals import ScriptedModel, _world
 
 
@@ -46,7 +46,8 @@ def test_request_standing_fields_prompt_and_full_content_overflow(tmp_path):
     store = MemoryStore(tmp_path / "memory.db")
     msg = mp.ArchiveMessage(1, "s", "user", "unrelated", NOW.timestamp(), "p")
     marked = [
-        store.add_record(kind="user_fact", content=word * 2500, metadata={"standing": "notes"}) for word in ("a", "b")
+        store.add_record(kind="user_fact", content=word * (STANDING_SECTION_CHARS // 2 + 100),
+                         metadata={"standing": "notes"}) for word in ("a", "b")
     ]
     store.add_record(
         kind="user_fact",

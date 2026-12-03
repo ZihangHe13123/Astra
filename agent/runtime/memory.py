@@ -14,10 +14,12 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import AbstractSet, Any, Callable, Iterable, Iterator
 
+from . import memory_records
 from .memory_records import MemoryRecord, MemoryRecordRepository, holds_at, instant
 
 
@@ -43,7 +45,7 @@ MEMORY_INDEX_LINES = 30
 STANDING_GROUPS = ("critical", "about_user", "notes")
 STANDING_LABELS = {"critical": "必须知道", "about_user": "关于你", "notes": "长期笔记", "none": "取消"}
 STANDING_ENTRY_CHARS = 600
-STANDING_SECTION_CHARS = 4800
+STANDING_SECTION_CHARS = 6000
 _STANDING_HEADINGS = {"critical": "Must know:", "about_user": "About the user:", "notes": "Long-term notes:"}
 logger = logging.getLogger(__name__)
 # A saved memory neither saved nor used for this long is reported as unused.
@@ -64,6 +66,10 @@ _SECRET_PATTERNS = (
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE),
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
 )
+
+
+class StandingSectionFull(ValueError):
+    """A standing group change would leave candidates out of the rendered section."""
 
 
 def current_workspace_key() -> str:
@@ -357,9 +363,9 @@ class MemoryStore:
                     raise ValueError(f"Core {CORE_FILES[scope]} is full ({current}/{limit} chars); remove or consolidate entries")
                 self._write_core_entries(scope, candidate)
                 return self._core_item(scope, text)
-        record, _ = self.remember(kind="user_fact" if scope == "user" else "observation",
-                                  summary=self._core_summary(text), content=text, scope="global",
-                                  standing=CORE_STANDING[scope], standing_source=source)
+        record, _ = self._save_memory(kind="user_fact" if scope == "user" else "observation",
+                                      summary=self._core_summary(text), content=text,
+                                      standing=CORE_STANDING[scope], standing_source=source, require_standing=True)
         return self._record_core_item(scope, record)
 
     def replace_core(self, memory_id: str, *, expected_content: str, content: str) -> dict:
@@ -744,6 +750,8 @@ class MemoryStore:
             if record.kind == "episode":
                 raise ValueError("An episode cannot be a standing memory")
             changed = record.metadata.get("standing") != standing
+            if changed and standing in ("about_user", "notes") and not self._standing_fits(record, standing):
+                raise self._standing_full(record)
             return self._standing_metadata(record.metadata, standing, source, reason) if changed else record.metadata
 
         record = self.record_store.update_metadata(target.record_id, update)
@@ -768,6 +776,26 @@ class MemoryStore:
         standing_source: str = "memory_tool",
     ) -> tuple[MemoryRecord, bool]:
         """Save one memory, or return the active one that already says the same; True when new."""
+        return self._save_memory(kind=kind, summary=summary, content=content, scope=scope, workspace_key=workspace_key,
+                                 standing=standing, standing_source=standing_source, source_session_id=source_session_id,
+                                 source_message_id=source_message_id, valid_from=valid_from,
+                                 last_confirmed_at=last_confirmed_at, valid_until=valid_until)
+
+    def _matching_saved_memory(self, summary: str, content: str, scope: str, workspace_key: str) -> MemoryRecord | None:
+        for record in self.record_store.list_records(status="active"):
+            if (record.metadata.get("origin") == "memory_tool"
+                    and record.metadata.get("scope", "global") == scope and self._in_scope(record, workspace_key)
+                    and (self._same_text(record.content, content)
+                         or self._same_text(str(record.metadata.get("summary") or ""), summary))):
+                return record
+        return None
+
+    def _save_memory(
+        self, *, kind: str, summary: str, content: str, standing: str | None, standing_source: str,
+        scope: str = "global", workspace_key: str = "", require_standing: bool = False,
+        source_session_id: str = "", source_message_id: str = "", valid_from: str | None = None,
+        last_confirmed_at: str | None = None, valid_until: str | None = None,
+    ) -> tuple[MemoryRecord, bool]:
         if kind not in MEMORY_KINDS:
             raise ValueError(f"kind must be one of: {', '.join(MEMORY_KINDS)}")
         if standing is not None and (kind == "episode" or standing not in STANDING_GROUPS):
@@ -780,28 +808,58 @@ class MemoryStore:
             raise ValueError("A project memory needs a project; this conversation has none")
         clean_summary = _safe_memory_text(summary, max_chars=MEMORY_SUMMARY_CHARS)
         body = _safe_memory_text(content or summary, max_chars=4000)
-        for record in self.record_store.list_records(status="active"):
-            if (record.metadata.get("origin") == "memory_tool"
-                    and record.metadata.get("scope", "global") == scope and self._in_scope(record, workspace_key)
-                    and (self._same_text(record.content, body)
-                         or self._same_text(str(record.metadata.get("summary") or ""), clean_summary))):
-                if standing is not None and record.metadata.get("standing") != standing:
-                    record = self.set_standing(record.record_id, standing, source="memory_tool")
-                return record, False
         metadata: dict[str, Any] = {"origin": "memory_tool", "summary": clean_summary, "scope": scope}
         if scope == "project":
             metadata["workspace_key"] = workspace_key
-        if standing is not None:
-            metadata = self._standing_metadata(metadata, standing, standing_source, "")
-        record = self.add_record(
-            kind=kind, content=body, source_session_id=source_session_id,
-            source_message_id=source_message_id, valid_from=valid_from,
-            last_confirmed_at=last_confirmed_at, valid_until=valid_until,
-            confidence=1.0, salience=0.7, metadata=metadata,
-        )
+        if standing is None:
+            record = self._matching_saved_memory(clean_summary, body, scope, workspace_key)
+            if record is not None:
+                return record, False
+            record = self.add_record(
+                kind=kind, content=body, source_session_id=source_session_id, source_message_id=source_message_id,
+                valid_from=valid_from, last_confirmed_at=last_confirmed_at, valid_until=valid_until,
+                confidence=1.0, salience=0.7, metadata=metadata,
+            )
+            self._changed("saved", record)
+            return record, True
+
+        # Keep the fit check and insert together so concurrent backends cannot both claim the same space.
+        with self.record_store.core_transaction() as db:
+            record = self._matching_saved_memory(clean_summary, body, scope, workspace_key)
+            created = record is None
+            if record is None:
+                now = memory_records._now()
+                record = MemoryRecord(
+                    record_id=uuid.uuid4().hex, kind=kind, content=body, source_session_id=str(source_session_id),
+                    source_message_id=str(source_message_id), created_at=now,
+                    valid_from=self.record_store._timestamp(valid_from, default=now),
+                    last_confirmed_at=self.record_store._timestamp(last_confirmed_at, default=now),
+                    valid_until=self.record_store._timestamp(valid_until), confidence=1.0, salience=0.7,
+                    status="active", supersedes_id="", tags=(), metadata=metadata,
+                )
+                if standing in ("about_user", "notes") and not self._standing_fits(record, standing):
+                    if require_standing:
+                        raise self._standing_full(record)
+                else:
+                    record = replace(record, metadata=self._standing_metadata(metadata, standing, standing_source, ""))
+                values = {**record.to_dict(), "tags_json": "[]",
+                          "metadata_json": json.dumps(record.metadata, ensure_ascii=False, sort_keys=True)}
+                self.record_store._insert(db, values, record.metadata)
+
+        if not created:
+            if record.metadata.get("standing") != standing:
+                try:
+                    record = self.set_standing(record.record_id, standing, source=standing_source)
+                except StandingSectionFull:
+                    if require_standing:
+                        raise
+                    logger.info("Standing memory not set (section full): #%s -> %s", record.record_id[:8], standing)
+            return record, False
         self._changed("saved", record)
-        if standing is not None:
+        if record.metadata.get("standing"):
             self._standing_notice(record)
+        else:
+            logger.info("Standing memory not set (section full): #%s -> %s", record.record_id[:8], standing)
         return record, True
 
     def correct_record(
@@ -900,14 +958,43 @@ class MemoryStore:
             for record in self.record_store.list_records(status="active")
         )
 
-    def standing_candidates(self, workspace_keys: set[str]) -> list[MemoryRecord]:
+    @staticmethod
+    def _standing_candidate(record: MemoryRecord, now: float) -> bool:
         from .learning_scope import learning_scope_matches
 
+        return (record.metadata.get("standing") in STANDING_GROUPS and record.kind != "episode"
+                and holds_at(record.valid_until, now) and record.metadata.get("conflict_state") != "pending"
+                and learning_scope_matches(record.metadata))
+
+    def standing_candidates(self, workspace_keys: set[str]) -> list[MemoryRecord]:
         now = instant(_now())
         return [r for r in self.record_store.list_records(status="active", limit=None)
-                if r.metadata.get("standing") in STANDING_GROUPS and r.kind != "episode"
-                and holds_at(r.valid_until, now) and r.metadata.get("conflict_state") != "pending"
-                and learning_scope_matches(r.metadata) and any(self._in_scope(r, key) for key in workspace_keys)]
+                if self._standing_candidate(r, now) and any(self._in_scope(r, key) for key in workspace_keys)]
+
+    def _standing_fits(self, record: MemoryRecord, group: str) -> bool:
+        views = {"", current_workspace_key()}
+        if record.metadata.get("scope") == "project":
+            views.add(str(record.metadata.get("workspace_key") or ""))
+        candidates = self.standing_candidates(views)
+        promoted = replace(record, metadata={**record.metadata, "standing": group})
+        eligible = self._standing_candidate(promoted, instant(_now()))
+        for view in views:
+            before = [r for r in candidates if self._in_scope(r, view)]
+            block, shown = self._render_standing(before)
+            if len(shown) != len(before) or len(block) > STANDING_SECTION_CHARS:
+                return False
+            if eligible and self._in_scope(promoted, view):
+                after = [r for r in before if r.record_id != promoted.record_id] + [promoted]
+                if len(self._render_standing(after)[1]) != len(after):
+                    return False
+        return True
+
+    def _standing_full(self, record: MemoryRecord) -> StandingSectionFull:
+        view = (str(record.metadata.get("workspace_key") or "") if record.metadata.get("scope") == "project"
+                else current_workspace_key())
+        used = len(self.standing_block(view)[0])
+        return StandingSectionFull(f"The standing section is full ({used}/{STANDING_SECTION_CHARS} chars); "
+                                   "remove or merge standing memories first")
 
     def standing_block(self, workspace_key: str = "") -> tuple[str, set[str]]:
         return self._render_standing(self.standing_candidates({workspace_key}))

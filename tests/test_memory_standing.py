@@ -3,7 +3,7 @@ import logging
 
 import pytest
 
-from agent.runtime.memory import MemoryStore
+from agent.runtime.memory import STANDING_ENTRY_CHARS, STANDING_SECTION_CHARS, MemoryStore
 
 
 @pytest.fixture
@@ -144,19 +144,20 @@ def test_standing_budget_and_index_fallback(store):
             metadata={"standing": group},
         )
 
-    critical = [add("critical", i) for i in range(1, 6)]
-    about = [add("about_user", i) for i in range(6, 10)]
-    note = add("notes", 10)
+    critical_count = STANDING_SECTION_CHARS // STANDING_ENTRY_CHARS - 3
+    critical = [add("critical", i) for i in range(1, critical_count + 1)]
+    about = [add("about_user", i) for i in range(critical_count + 1, critical_count + 5)]
+    note = add("notes", critical_count + 5)
     text, shown = store.standing_block()
-    assert len(text) <= 4800
+    assert len(text) <= STANDING_SECTION_CHARS
     assert shown == {r.record_id for r in [*critical, *about[-2:]]}
     assert "(3 more standing memories did not fit;" in text
     assert "Long-term notes:" not in text
-    assert f"shown {len(text)}/4800 chars (3 not shown)" in store.status("s")
+    assert f"shown {len(text)}/{STANDING_SECTION_CHARS} chars (3 not shown)" in store.status("s")
     assert note.record_id[:8] in store.format_core_prompt().split("<memory-index>")[1]
-    critical.extend(add("critical", i) for i in range(11, 15))
+    critical.extend(add("critical", i) for i in range(critical_count + 6, critical_count + 10))
     text, shown = store.standing_block()
-    assert len(text) > 4800 and shown == {r.record_id for r in critical}
+    assert len(text) > STANDING_SECTION_CHARS and shown == {r.record_id for r in critical}
     assert "(5 more standing memories did not fit;" in text
 
 
