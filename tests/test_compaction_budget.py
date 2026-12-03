@@ -6,6 +6,8 @@ import pytest
 
 from agent.runtime import context_compressor as cc
 from agent.runtime.context_compressor import ContextCompressor, SUMMARY_PREFIX
+from agent.runtime.token_estimator import estimate_value_tokens as tokens
+from tests.test_compaction_prefix_replay import RecordingLLM
 from tests.test_compaction_retention import (
     HEADING, PREFERENCE, SummaryLLM, assistant, initial_history, summary_body, user,
 )
@@ -144,3 +146,138 @@ def test_a_prefix_cannot_replace_the_runtime_protected_section(fail_next):
         assert body.count(HEADING) == 1 and forged not in body
         assert body.endswith(cc._protected_section([PREFERENCE]))
     assert "## Early Progress\nStarted." in summary_body(messages).split(HEADING)[0]
+
+
+class FullBudgetLLM:
+    """Record output limits and use all the requested characters, heading included."""
+
+    def __init__(self):
+        self.main_limits = []
+
+    async def chat_limited(self, messages, *, max_tokens, **kwargs):
+        if messages[-1]["content"].startswith("The following messages are the PREFIX"):
+            heading = "## Early Progress\n"
+        else:
+            self.main_limits.append(max_tokens)
+            heading = "## Key Decisions\n"
+        return {"content": heading + words(max_tokens * 4 - len(heading) - 1) + "."}
+
+
+def preference_history():
+    history = [{"role": "system", "content": words(8_000)}]
+    for index in range(10):
+        statement = f"第{index}条以后都用这项配置。" + "背景说明" * 80 + "记住，我的设置是" + "默认配置" * 17
+        history.extend([user(statement), assistant("好的。")])
+    for index in range(40):
+        history.extend([user(f"Check package {index}. " + words(2_000)), assistant(words(2_100))])
+    return [*history, user("Review the release notes.")]
+
+
+def summary_message(messages):
+    (summary,) = (m for m in messages if m["content"].startswith(SUMMARY_PREFIX))
+    return summary
+
+
+@pytest.mark.parametrize("window", [16_000, 8_000])
+def test_protected_statements_are_paid_from_the_main_output_limit(window):
+    llm = FullBudgetLLM()
+    comp = ContextCompressor(llm)
+    summary = summary_message(compress(comp, preference_history(), window))
+    items = cc._carried_protected(summary["content"])
+    assert len(items) == 10
+    budget = comp._summary_output_budget(window)
+    remaining = budget - tokens("\n\n" + cc._protected_section(items))
+    floor = max(64, budget // 4)
+    if window == 16_000:
+        assert remaining >= floor and llm.main_limits == [remaining]
+    else:
+        assert remaining < floor and llm.main_limits == [floor]
+
+
+def test_without_protected_statements_the_main_output_limit_is_unchanged():
+    llm = FullBudgetLLM()
+    comp = ContextCompressor(llm)
+    messages = [{"role": "system", "content": "system"}, user("Review the scripts."),
+                assistant("Reviewed."), user("Check the release notes.")]
+    summary = summary_message(compress(comp, messages, 16_000))
+    assert HEADING not in summary["content"]
+    assert llm.main_limits == [comp._summary_output_budget(16_000)]
+
+
+@pytest.mark.parametrize("idle", [False, True], ids=["replay", "idle-prepare"])
+def test_replayed_summary_pays_for_the_protected_section(idle):
+    class BudgetRecordingLLM(RecordingLLM):
+        def __init__(self):
+            super().__init__()
+            self.output_limits = []
+
+        async def chat_limited(self, messages, tools=None, *, max_tokens, **kwargs):
+            self.output_limits.append(max_tokens)
+            return await super().chat_limited(messages, tools, max_tokens=max_tokens, **kwargs)
+
+    llm = BudgetRecordingLLM()
+    comp = ContextCompressor(llm)
+    messages = initial_history()
+    replay = {"messages": messages, "tools": [], "limit": 16_000}
+    if idle:
+        assert asyncio.run(comp.prepare(messages, 16_000, replay)) is not None
+    else:
+        asyncio.run(comp.compress(messages, 16_000, force=True, replay=replay))
+    ((request, _tools),) = llm.limited
+    assert request[:-1] == messages and "Context checkpoint request" in request[-1]["content"]
+    budget = comp._summary_output_budget(16_000)
+    assert llm.output_limits == [budget - tokens("\n\n" + cc._protected_section([PREFERENCE]))]
+
+
+@pytest.mark.parametrize("window", [16_000, 24_000])
+def test_full_summary_with_ten_statements_fits_its_output_allowance(window):
+    comp = ContextCompressor(FullBudgetLLM())
+    summary = summary_message(compress(comp, preference_history(), window))
+    assert len(cc._carried_protected(summary["content"])) == 10 and SPLIT not in summary["content"]
+    assert tokens(summary) <= comp._summary_output_budget(window) + tokens(SUMMARY_PREFIX + "\n") + 16
+
+
+def test_six_full_split_summaries_fit_the_main_and_prefix_allowances():
+    comp = ContextCompressor(FullBudgetLLM())
+    window = 32_000
+    budget = comp._summary_output_budget(window)
+    limit = budget + tokens(SUMMARY_PREFIX + "\n") + max(64, budget // 2) + tokens(SEPARATOR) + 16
+    messages = initial_history()
+    for k in range(6):
+        messages = compress(comp, [*messages, *tool_steps(30 * k, 30, 4_000)], window)
+        summary = summary_message(messages)
+        assert summary["content"].count(SPLIT) == 1
+        assert tokens(summary) <= limit
+
+
+@pytest.mark.parametrize("room", [700, 150], ids=["fit-whole-message", "omit-short-body"])
+def test_assembly_fits_the_recap_by_its_estimated_tokens(room):
+    summary = "## Key Decisions\n" + "决定" * 350 + "\n\n## Critical Context\n" + "条件" * 350
+    history = [{"role": "system", "content": words(20_000)}, user("Review the packages."),
+               assistant("Done."), user("Review the final result.")]
+
+    def assemble(window):
+        out = compress(ContextCompressor(SummaryLLM(summary)), history, window)
+        bare = [m for m in out if m.get("provenance") != "runtime:compression_recap"]
+        return bare, out[len(bare):]
+
+    reference, (original,) = assemble(150_000)
+    assert tokens(original) > room
+    _, exact_fit = assemble(tokens(reference) + 2_048 + tokens(original))
+    assert exact_fit == [original]
+    window = tokens(reference) + 2_048 + room
+    bare, recaps = assemble(window)
+    assert bare == reference and window - min(window // 4, max(2_048, window // 16)) - tokens(bare) == room
+    if room == 150:
+        assert recaps == []
+    else:
+        (recap,) = recaps
+        assert tokens(recap) <= room < len(recap["content"])
+        suffix = "\n" + cc.COMPRESSION_RECAP_SUFFIX
+        assert recap["content"].endswith(suffix)
+        assert original["content"].startswith(recap["content"].removesuffix(suffix))
+
+
+def test_reading_a_legacy_protected_statement_bounds_the_middle():
+    item = "起" + "中" * 498 + "终"
+    assert cc._carried_protected(f"{HEADING}\n- {item}") == [item[:98] + " … " + item[-98:]]

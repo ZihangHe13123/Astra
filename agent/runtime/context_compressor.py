@@ -221,7 +221,10 @@ def _carried_protected(text: str) -> list[str]:
             if in_section:
                 items.clear()
         elif in_section and line.startswith("- "):
-            items.append(line[2:])
+            item = line[2:]
+            if len(item) > _PROTECTED_ITEM_MAX:
+                item = item[:98] + " … " + item[-98:]
+            items.append(item)
     return items
 
 
@@ -259,6 +262,10 @@ def _cap_live_state(text: str, limit: int) -> str:
             break
         omitted -= 1
     return "\n".join([request, marker.format(omitted), *tool_lines[omitted:]])
+
+
+def _safety_budget_tokens(window: int) -> int:
+    return min(window // 4, max(_MIN_SAFETY_BUDGET, window // 16))
 
 
 def _head_tail(text: str, limit: int) -> str:
@@ -575,10 +582,14 @@ class ContextCompressor:
         compressed = self._truncate_tool_args(compressed)
         compressed = self._sanitize_tool_pairs(compressed)
 
+        room = None
+        if max_prompt_tokens > 0:
+            room = max_prompt_tokens - _safety_budget_tokens(max_prompt_tokens) - estimate_value_tokens(compressed)
         recap = self._build_compression_recap(
             summary,
             compressed[compress_start + 1:],
             max_prompt_tokens=max_prompt_tokens,
+            room=room,
         )
         if recap:
             compressed.append(recap)
@@ -624,6 +635,7 @@ class ContextCompressor:
         preserved_tail: list[dict],
         *,
         max_prompt_tokens: int,
+        room: int | None = None,
     ) -> dict | None:
         """Create one bounded tail observation after successful compaction.
 
@@ -659,25 +671,27 @@ class ContextCompressor:
         ) + 5
         total_budget = _RECAP_TOTAL_MAX_CHARS
         if max_prompt_tokens > 0:
-            # The compressor already reserves up to 25% of tiny windows for
-            # schema/estimation overhead. Keep recap inside that same reserve;
-            # on very small windows, omit it rather than reintroduce overflow.
             total_budget = min(total_budget, max_prompt_tokens)
         body_budget = total_budget - wrapper_overhead
         if body_budget < _RECAP_MIN_BODY_CHARS:
             return None
-        wrapper = (
-            f"{COMPRESSION_RECAP_PREFIX}\n"
-            f"{_RECAP_INTRO}\n\n"
-            f"{body[:body_budget]}\n"
-            f"{COMPRESSION_RECAP_SUFFIX}"
-        )
-        return {
-            "role": "user",
-            "content": wrapper,
-            "provenance": _RECAP_PROVENANCE,
-            "metadata": {"synthetic": True, "kind": "compression_recap"},
-        }
+        body = body[:body_budget]
+        while True:
+            recap = {
+                "role": "user",
+                "content": f"{COMPRESSION_RECAP_PREFIX}\n{_RECAP_INTRO}\n\n{body}\n{COMPRESSION_RECAP_SUFFIX}",
+                "provenance": _RECAP_PROVENANCE,
+                "metadata": {"synthetic": True, "kind": "compression_recap"},
+            }
+            excess = 0 if room is None else estimate_value_tokens(recap) - room
+            if excess <= 0:
+                return recap
+            # Each removed character saves at most two estimated tokens (text and punctuation).
+            # Skip only lengths that cannot fit: a shortened base64 run can cost more tokens.
+            keep = len(body) - (excess + 1) // 2
+            if keep < _RECAP_MIN_BODY_CHARS:
+                return None
+            body = body[:keep]
 
     # ------------------------------------------------------------------
     # Boundary helpers
@@ -704,7 +718,7 @@ class ContextCompressor:
             return self.tail_token_budget
         # Reserve model-window space for the generated summary plus tool schema
         # and estimation error.  The reserve itself must fit tiny windows.
-        safety = min(max_prompt_tokens // 4, max(_MIN_SAFETY_BUDGET, max_prompt_tokens // 16))
+        safety = _safety_budget_tokens(max_prompt_tokens)
         available = (
             max_prompt_tokens
             - head_tokens
@@ -931,6 +945,9 @@ class ContextCompressor:
             )
 
         output_tokens = self.summary_max_tokens if max_tokens is None else max_tokens
+        if protected_items:
+            protected_tokens = estimate_value_tokens("\n\n" + _protected_section(protected_items))
+            output_tokens = max(64, output_tokens // 4, output_tokens - protected_tokens)
         summary = (
             await self._summary_from_replay(replay, protection_block, output_tokens, replay_only=replay_only)
             if replay is not None else None

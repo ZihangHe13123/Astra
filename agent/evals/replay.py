@@ -360,7 +360,9 @@ class ReplayRunner:
         # Keep the replay window small enough to force compaction but large
         # enough to exercise the bounded recap path. Extremely tiny windows
         # intentionally omit recap to preserve the hard prompt budget.
-        context.max_prompt_tokens = 1_000
+        # The recap uses only the space left after the system message, summary and retained
+        # messages, so allow 2,000 tokens for the work profile with its roughly 840-token system message.
+        context.max_prompt_tokens = 2_000
         await context.compress_if_needed(force=True)
         return context
 
