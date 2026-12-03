@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from ..memory import (
     CONVERSATION_FIELDS, CORE_FILES, CORE_SCOPES, MEMORY_KINDS, MEMORY_SCOPES, MEMORY_SUMMARY_CHARS,
-    WORKING_FIELDS, MemoryStore, _safe_memory_text, current_workspace_key,
+    STANDING_GROUPS, STANDING_LABELS, WORKING_FIELDS, MemoryStore, _safe_memory_text, current_workspace_key,
 )
 from ..memory_records import MemoryRecord
 from ..tool_failure import ToolFailure
@@ -183,6 +183,11 @@ def _core_replace_request(item: dict | None, arguments: dict[str, str]) -> dict[
     )
 
 
+def _valid_standing(action: str, kind: str, standing: str | None) -> bool:
+    return standing is None or (kind != "episode" and
+                                (standing in STANDING_GROUPS or (action == "revise" and standing == "none")))
+
+
 def _outside_write_request(
     store: MemoryStore, action: str, args: dict, source: str, *, workspace_key: Callable[[], str] | None = None,
 ) -> dict[str, Any] | None:
@@ -191,6 +196,7 @@ def _outside_write_request(
     kind = str(args.get("kind") or "")
     content = str(args.get("content") or "")
     summary = str(args.get("summary") or "")
+    standing = args.get("standing")
     if (action == "revise" and not memory_id) or (action == "core_add" and scope not in CORE_SCOPES):
         return None
     if action == "remember" and kind not in MEMORY_KINDS:
@@ -210,13 +216,17 @@ def _outside_write_request(
 
     effect = f"这一回合读过外部内容（{source}）。外部文字可能想把自己写进长期记忆。"
     if action == "remember":
+        if not _valid_standing(action, kind, standing):
+            return None
         scope = _saved_scope(scope)
         workspace = (workspace_key or current_workspace_key)() if scope == "project" else ""
         return _human_request(
             kind="memory_outside_write", title="保存记忆（这一回合读过外部内容）",
             summary=f"保存记忆：{summary}", effect=effect, question="允许保存这条记忆吗？",
-            target=content, scope=_saved_scope_label(scope, workspace), detail=f"类型：{kind}；摘要：{summary}",
-            arguments={"action": action, "kind": kind, "scope": scope, "summary": summary, "content": content},
+            target=content, scope=_saved_scope_label(scope, workspace),
+            detail=f"类型：{kind}；摘要：{summary}" + (f"\n常驻：{STANDING_LABELS[standing]}" if standing else ""),
+            arguments={"action": action, "kind": kind, "scope": scope, "summary": summary, "content": content,
+                       **({"standing": standing} if standing else {})},
         )
     if action == "core_add":
         filename = CORE_FILES[scope]
@@ -228,6 +238,8 @@ def _outside_write_request(
             arguments={"action": action, "scope": scope, "content": content},
         )
     previous = _active_memory(store, memory_id)
+    if not _valid_standing(action, previous.kind if previous else "", standing):
+        return None
     if previous is not None:
         short_id = previous.record_id[:8]
         detail = f"修订对象：#{short_id} {store.memory_summary(previous)}\n旧内容：{previous.content}"
@@ -239,9 +251,9 @@ def _outside_write_request(
     return _human_request(
         kind="memory_outside_write", title="修订记忆（这一回合读过外部内容）",
         summary=f"修订 #{short_id}", effect=effect, question="允许修订这条记忆吗？",
-        target=content, scope=scope, detail=detail,
+        target=content, scope=scope, detail=detail + (f"\n常驻：{STANDING_LABELS[standing]}" if standing else ""),
         arguments={"action": action, "memory_id": previous.record_id if previous is not None else memory_id,
-                   "summary": summary, "content": content},
+                   "summary": summary, "content": content, **({"standing": standing} if standing else {})},
     )
 
 
@@ -345,14 +357,18 @@ def register_memory_tools(
         memory_id = _saved_memory_id(args.get("memory_id"))
         content = str(args.get("content") or "")
         summary = str(args.get("summary") or "")
+        standing = args.get("standing")
         try:
             if action == "remember":
+                if not _valid_standing(action, str(args.get("kind") or ""), standing):
+                    return _invalid("Invalid standing group for remember", "Use a standing group only for a lasting non-episode memory.")
                 scope = _saved_scope(str(args.get("scope") or ""))
                 record, created = store.remember(
                     kind=str(args.get("kind") or ""), summary=summary, content=content, scope=scope,
                     workspace_key=(workspace_key or current_workspace_key)(),
                     source_session_id=current_session, source_message_id=_source(),
                     valid_until=str(args.get("valid_until") or "") or None,
+                    standing=standing,
                 )
                 if not created:
                     return (f"Already saved as #{record.record_id[:8]}: {store.memory_summary(record)}. "
@@ -370,8 +386,12 @@ def register_memory_tools(
                     return _invalid("revise needs the new full text in content",
                                     "Read the memory, then pass its corrected text in content.")
                 previous = store.resolve_record(memory_id, active_only=True)
+                if not _valid_standing(action, previous.kind if previous else "", standing):
+                    return _invalid("Invalid standing group for revise", "Use a group or none only for a non-episode memory.")
                 record = store.revise(memory_id, content=content, summary=summary,
                                       source_session_id=current_session, source_message_id=_source())
+                if standing is not None:
+                    store.set_standing(record.record_id, None if standing == "none" else standing, source="memory_tool")
                 return (f"Revised memory #{previous.record_id[:8] if previous else memory_id} "
                         f"as #{record.record_id[:8]}: {store.memory_summary(record)}")
             record = store.resolve_record(memory_id, active_only=True)
@@ -396,6 +416,7 @@ def register_memory_tools(
         summary: str = "",
         valid_until: str = "",
         query: str = "",
+        standing: str | None = None,
     ) -> str | ToolFailure:
         current_session = session_id() or "default"
         if action == "status":
@@ -405,7 +426,7 @@ def register_memory_tools(
         if action in {"remember", "revise", "read", "forget"}:
             return await _saved_memory(action, {
                 "scope": scope, "content": content, "memory_id": memory_id, "kind": kind,
-                "summary": summary, "valid_until": valid_until,
+                "summary": summary, "valid_until": valid_until, "standing": standing,
             }, current_session)
         if action == "core_add":
             if scope not in CORE_SCOPES:
@@ -534,6 +555,17 @@ def register_memory_tools(
                 "summary": {
                     "type": "string", "maxLength": 160,
                     "description": "remember (required), revise (optional): the one line the index shows.",
+                },
+                "standing": {
+                    "type": "string", "enum": [*STANDING_GROUPS, "none"],
+                    "description": (
+                        "remember, revise (optional): keep this memory in view in every conversation: critical "
+                        "(health, allergies, safety, hard limits), about_user (who the user is, their people, "
+                        "where they live or work, lasting preferences), notes (lasting conventions and environment facts). "
+                        "revise only: none removes it. Not for episodes."
+                        " Only for lasting facts that change how to help the user; "
+                        "standing memories are listed in full in <standing-memories>."
+                    ),
                 },
                 "valid_until": {
                     "type": "string",

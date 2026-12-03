@@ -410,9 +410,9 @@
   },
   "memory": {
     "sha256": [
-      "4c60b22c31a0ca55"
+      "d2dac92c9e4ed395"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "memory: optional standing parameter (standing layer, brief A)"
   },
   "memory_correct": {
     "sha256": [
