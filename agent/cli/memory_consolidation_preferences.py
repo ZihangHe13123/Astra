@@ -223,7 +223,7 @@ def consolidation_route() -> ConsolidationRoute:
     profile = entry.profile
     client = LLMClient(LLMConfig(
         provider=profile.provider, model=entry.model_id, api_key=selection.api_key, base_url=entry.base_url,
-        capabilities=profile.capabilities, **profile.generation_settings(),
+        capabilities=profile.capabilities, follow_redirects=False, **profile.generation_settings(),
     ))
     return client, status.model_label, still_allowed
 

@@ -1,4 +1,5 @@
 """Real backend IPC: /memory consolidation is a setting answered with a status, even during a reply."""
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -741,8 +742,25 @@ def test_transport_compatibility_fallback_resends_after_revocation(review, key, 
     review.effects([first_post])
 
 
-@pytest.mark.xfail(strict=True, raises=TransportConsentGap,
-                   reason="The OpenAI-compatible SDK follows method-preserving redirects without a consent check")
+@pytest.mark.parametrize(("options", "status", "target_posts"), [
+    ({}, 503, 1), ({"follow_redirects": False}, 307, 0),
+], ids=["default", "disabled"])
+def test_llm_client_redirect_policy(review, options, status, target_posts):
+    from openai import APIStatusError
+
+    from agent.runtime.llm import LLMClient, LLMConfig
+
+    review.primary.response = "redirect"
+    review.primary.redirect = review.url(review.other, "/v1/chat/completions")
+    review.other.response = "unavailable"
+    client = LLMClient(LLMConfig(base_url=review.url(review.primary), api_key="fixture", **options))
+    with pytest.raises(APIStatusError) as error:
+        asyncio.run(client.chat_limited([{"role": "system", "content": REVIEW_PREFIX}], max_tokens=64, max_retries=0))
+    assert error.value.status_code == status
+    assert len(review.primary.posts) == 1
+    assert len(review.other.posts) == target_posts
+
+
 def test_transport_redirect_can_send_to_another_endpoint(review):
     consent = review.consent("test", review.url(review.primary))
     review.save(**{MODEL_SETTING: MODEL, EGRESS: consent})
@@ -750,9 +768,7 @@ def test_transport_redirect_can_send_to_another_endpoint(review):
     review.primary.response = "redirect"
     review.primary.redirect = review.url(review.other, "/v1/chat/completions")
     run = review.start(cloud=True)
-    run.now()
-    if review.other.reviews:
-        review.effects([_review_post(review.primary), _review_post(review.other)], advanced=True, pending=1)
-        assert review.other.reviews[0][1] == review.primary.reviews[0][1]
-        raise TransportConsentGap("The other endpoint received the archived message batch")
+    result = run.now()
+    assert review.other.reviews == []
+    assert result["skipped"].startswith("failed:")
     review.effects([_review_post(review.primary)])
