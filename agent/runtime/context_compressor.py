@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -163,6 +164,61 @@ _PREFERENCE_RE = re.compile(
 _PROTECTED_ITEM_MAX = 200
 _PROTECTED_MAX_ITEMS = 10
 _PROTECTED_MIN_MSG_LEN = 8
+_PROTECTED_HEADING = "## Protected Context (verbatim — do not paraphrase)"
+
+
+def _protected_snippet(text: str) -> str:
+    """Keep the first and last preference matches in a single normalized statement."""
+    if len(text) <= _PROTECTED_ITEM_MAX:
+        return text
+    matches = _PREFERENCE_RE.finditer(text)
+    first = last = next(matches).start()
+    for match in matches:
+        last = match.start()
+    start = max(0, first - 30)
+    if last - first < 100:
+        return text[start:start + _PROTECTED_ITEM_MAX].strip()
+    end_start = max(last - 30, start + 98)
+    return text[start:start + 98].strip() + " … " + text[end_start:end_start + 98].strip()
+
+
+def _latest_protected(newest_first: Iterable[str]) -> list[str]:
+    """Stop at the newest ten distinct statements and return them in time order."""
+    latest: dict[str, str] = {}
+    for item in newest_first:
+        latest.setdefault(item[:80].lower(), item)
+        if len(latest) == _PROTECTED_MAX_ITEMS:
+            break
+    return list(reversed(latest.values()))
+
+
+def _merge_protected(carried: list[str], new: list[str]) -> list[str]:
+    return _latest_protected(reversed(carried + new))
+
+
+def _protected_section(items: list[str]) -> str:
+    return "\n".join([
+        _PROTECTED_HEADING,
+        "User statements, oldest first; a later one overrides an earlier one.",
+        *(f"- {item}" for item in items),
+    ])
+
+
+def _carried_protected(text: str) -> list[str]:
+    items: list[str] = []
+    in_section = False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            in_section = line.rstrip() == _PROTECTED_HEADING
+            if in_section:
+                items.clear()
+        elif in_section and line.startswith("- "):
+            items.append(line[2:])
+    return items
+
+
+def _strip_protected_sections(text: str) -> str:
+    return re.sub(r"(?ms)^## Protected Context.*?(?=^## |\Z)", "", text).rstrip()
 
 
 class _Plan(NamedTuple):
@@ -280,16 +336,20 @@ class ContextCompressor:
                 f"Summary unavailable. {n_dropped} message(s) were removed "
                 f"to free context space. Continue based on recent messages below.",
             ]
-            # The LLM path protects explicit user preferences / active task
-            # state; the static fallback must not silently drop them either.
-            protected_items = self._extract_protected_content([*turns, *turn_prefix])
-            if protected_items:
-                items_text = "\n".join(f"- {item}" for item in protected_items)
-                parts.append(f"Preserved user preferences & corrections (verbatim):\n{items_text}")
-            active_task = self._extract_active_task_state([*turns, *turn_prefix])
+            if self._previous_summary:
+                earlier = _strip_protected_sections(self._previous_summary)
+                parts.append(f"## Earlier Summary (carried forward unchanged)\n{earlier}")
+            dropped_turns = [*turns, *turn_prefix]
+            active_task = self._extract_active_task_state(dropped_turns)
             if active_task:
                 parts.append(f"Active task state:\n{active_task}")
+            protected_items = _merge_protected(
+                _carried_protected(self._previous_summary or ""), self._extract_protected_content(dropped_turns)
+            )
+            if protected_items:
+                parts.append(_protected_section(protected_items))
             summary = "\n\n".join(parts)
+            self._previous_summary = summary.removeprefix(SUMMARY_PREFIX).strip()
 
         return self._assemble(source_messages, compress_start, compress_end, split_turn_start, summary,
                               max_prompt_tokens=max_prompt_tokens, trigger=trigger)
@@ -650,7 +710,7 @@ class ContextCompressor:
         return len(str(content))
 
     # ------------------------------------------------------------------
-    # Protected content extraction & validation
+    # Protected content and active task extraction
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -661,31 +721,20 @@ class ContextCompressor:
         inference, matching the project's conservative auto-retain policy.
         Returns a deduplicated list of short verbatim snippets.
         """
-        items: list[str] = []
-        seen: set[str] = set()
-        for msg in turns:
-            if msg.get("role") != "user" or _is_synthetic_user_turn(msg):
-                continue
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                content = " ".join(
-                    p.get("text", "") if isinstance(p, dict) else str(p) for p in content
-                )
-            content = str(content).strip()
-            if len(content) < _PROTECTED_MIN_MSG_LEN:
-                continue
-            if not _PREFERENCE_RE.search(content):
-                continue
-            # Truncate very long messages to the protected budget
-            snippet = content[:_PROTECTED_ITEM_MAX].strip()
-            key = snippet[:80].lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            items.append(snippet)
-            if len(items) >= _PROTECTED_MAX_ITEMS:
-                break
-        return items
+        def newest_first() -> Iterator[str]:
+            for msg in reversed(turns):
+                if msg.get("role") != "user" or _is_synthetic_user_turn(msg):
+                    continue
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    content = " ".join(
+                        p.get("text", "") if isinstance(p, dict) else str(p) for p in content
+                    )
+                text = " ".join(str(content).split())
+                if len(text) >= _PROTECTED_MIN_MSG_LEN and _PREFERENCE_RE.search(text):
+                    yield _protected_snippet(text)
+
+        return _latest_protected(newest_first())
 
     @staticmethod
     def _extract_active_task_state(turns: list[dict]) -> str:
@@ -733,31 +782,6 @@ class ContextCompressor:
 
         return "\n".join(parts)
 
-    @staticmethod
-    def _validate_protected_survival(summary: str, protected_items: list[str]) -> list[str]:
-        """Check which protected items survived in the summary via 3-gram overlap.
-
-        Returns the list of items that did NOT survive and need appending.
-        """
-        if not protected_items:
-            return []
-
-        def trigrams(text: str) -> set[str]:
-            normalized = re.sub(r"\s+", " ", text.lower().strip())
-            return {normalized[i:i+3] for i in range(len(normalized) - 2)} if len(normalized) >= 3 else {normalized}
-
-        summary_grams = trigrams(summary)
-        missing: list[str] = []
-        for item in protected_items:
-            item_grams = trigrams(item)
-            if not item_grams:
-                continue
-            overlap = len(item_grams & summary_grams) / len(item_grams)
-            # Require at least 60% 3-gram overlap to consider it survived
-            if overlap < 0.6:
-                missing.append(item)
-        return missing
-
     # ------------------------------------------------------------------
     # Summary generation
     # ------------------------------------------------------------------
@@ -778,7 +802,9 @@ class ContextCompressor:
         content = self._format_turns_for_summary(turns, max_chars=max_input_chars)
 
         # Phase 0: Extract protected content BEFORE summarization
-        protected_items = self._extract_protected_content(turns)
+        protected_items = _merge_protected(
+            _carried_protected(self._previous_summary or ""), self._extract_protected_content(turns)
+        )
         active_task = self._extract_active_task_state(turns)
 
         protection_block = ""
@@ -786,10 +812,11 @@ class ContextCompressor:
             items_text = "\n".join(f"  - {item}" for item in protected_items)
             protection_block += (
                 f"\n\n## MUST PRESERVE VERBATIM — User Preferences & Corrections\n"
-                f"The following user statements are EXPLICIT preferences, corrections, "
-                f"or directives. They MUST appear VERBATIM (word-for-word, same language) "
-                f"in the summary under '## Critical Context'. Do NOT paraphrase, soften, "
-                f"or convert them to third-person speculation:\n{items_text}\n"
+                f"The runtime appends the user statements below word for word at the end of the summary "
+                f"under '{_PROTECTED_HEADING}', oldest first; a later statement overrides an earlier one. "
+                f"Do not write that section yourself and do not copy the statements into other sections; "
+                f"where one changes the task or a decision, reflect that in '## Active Task' or '## Key Decisions'.\n"
+                f"{items_text}\n"
             )
         if active_task:
             protection_block += (
@@ -804,7 +831,7 @@ class ContextCompressor:
                 f"You are updating a context compaction summary. A previous compaction "
                 f"produced the summary below. New conversation turns have occurred since "
                 f"then and need to be incorporated.\n\n"
-                f"PREVIOUS SUMMARY:\n{self._previous_summary}\n\n"
+                f"PREVIOUS SUMMARY:\n{_strip_protected_sections(self._previous_summary)}\n\n"
                 f"NEW TURNS TO INCORPORATE:\n{content}\n"
                 f"{protection_block}\n"
                 f"Update the summary using this exact structure. PRESERVE all existing "
@@ -841,17 +868,9 @@ class ContextCompressor:
             if not summary:
                 return None
 
-            # Phase 2.5: Post-validation — append any protected items that
-            # the LLM paraphrased away or dropped entirely.
-            missing = self._validate_protected_survival(summary, protected_items)
-            if missing:
-                logger.info("Protected content validation: %d/%d items missing, appending",
-                            len(missing), len(protected_items))
-                missing_block = "\n".join(f"- {item}" for item in missing)
-                summary += (
-                    f"\n\n## Protected Context (verbatim — do not paraphrase)\n"
-                    f"{missing_block}"
-                )
+            summary = _strip_protected_sections(summary)
+            if protected_items:
+                summary += "\n\n" + _protected_section(protected_items)
 
             self._previous_summary = summary
             self._failure_cooldown_until = 0.0

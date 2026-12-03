@@ -366,36 +366,6 @@ class TestExtractActiveTaskState:
 
 
 # ---------------------------------------------------------------------------
-# _validate_protected_survival tests
-# ---------------------------------------------------------------------------
-
-class TestValidateProtectedSurvival:
-    def test_all_survived(self):
-        summary = "用户喜欢简洁的界面，偏好简约风格"
-        items = ["我喜欢简洁的界面", "偏好简约风格"]
-        missing = ContextCompressor._validate_protected_survival(summary, items)
-        assert len(missing) == 0
-
-    def test_detects_missing(self):
-        summary = "用户有一些界面偏好"
-        items = ["我喜欢简洁的界面"]
-        missing = ContextCompressor._validate_protected_survival(summary, items)
-        assert len(missing) == 1
-        assert missing[0] == "我喜欢简洁的界面"
-
-    def test_empty_items(self):
-        missing = ContextCompressor._validate_protected_survival("any summary", [])
-        assert missing == []
-
-    def test_partial_overlap_survives(self):
-        # 60%+ overlap should count as survived
-        summary = "Critical Context: 我喜欢简洁的界面，以后都用这个"
-        items = ["我喜欢简洁的界面，以后都用这个"]
-        missing = ContextCompressor._validate_protected_survival(summary, items)
-        assert len(missing) == 0
-
-
-# ---------------------------------------------------------------------------
 # End-to-end compression with protection
 # ---------------------------------------------------------------------------
 
@@ -446,7 +416,7 @@ class TestCompressionProtection:
         assert "简洁的界面" in result
 
     def test_surviving_items_not_duplicated(self):
-        """When LLM preserves the preference verbatim, no extra section."""
+        """The runtime keeps one protected copy even if the model quotes the user."""
         llm = ParaphrasingLLM(
             "## Active Task\nNone\n## Critical Context\n"
             "用户明确说：我喜欢简洁的界面，以后开发都用这个"
@@ -459,7 +429,9 @@ class TestCompressionProtection:
         ]
         result = run(compressor._generate_summary(turns))
         assert result is not None
-        assert "Protected Context" not in result
+        heading = "## Protected Context (verbatim — do not paraphrase)"
+        assert result.count(heading) == 1
+        assert result.split(heading)[1].count(turns[0]["content"]) == 1
 
     def test_full_compress_preserves_preferences(self):
         """End-to-end: compress() output contains user preferences.
