@@ -9,7 +9,7 @@ const {parseArgs}=require('node:util');
 const {serve,cases,editorFixture,pointerFixture}=require('./browser_code_editor_acceptance.cjs');
 const {values:args}=parseArgs({options:{
   'vendor-dir':{type:'string'},'extension-dir':{type:'string'},playwright:{type:'string'},
-  'executable-path':{type:'string'},suite:{type:'string',default:'all'},
+  'executable-path':{type:'string'},suite:{type:'string',default:'all'},closing:{type:'string'},
 }});
 const root=path.resolve(__dirname,'..');
 const extension=path.resolve(args['extension-dir']||path.join(root,'browser-control-extension'));
@@ -43,6 +43,10 @@ async function loadAdapter() {
 
 function installClipboard(mode) {
   if(!window.isSecureContext || !navigator.clipboard) throw Error('Secure clipboard fixture required');
+  const waiting=[];
+  if(mode==='manual') document.addEventListener('fixture-release-clipboard',()=>{
+    for(const release of waiting.splice(0)) release();
+  });
   for(const name of ['read','readText']) {
     Object.defineProperty(navigator.clipboard,name,{configurable:true,value(){
       const key=name==='read'?'clipboardRead':'clipboardReadText';
@@ -52,6 +56,13 @@ function installClipboard(mode) {
       const resolved=()=>{data.clipboardResolved=String(Number(data.clipboardResolved||0)+1);return [];};
       if(mode==='allow') return Promise.resolve().then(resolved);
       if(mode==='hang') return new Promise(()=>{});
+      if(mode==='manual') {
+        const ticket=Number(data.clipboardRead||0)+Number(data.clipboardReadText||0);
+        return new Promise(release=>waiting.push(release)).then(()=>{
+          data.clipboardReturnOrder=[data.clipboardReturnOrder,ticket].filter(Boolean).join(',');
+          return resolved();
+        });
+      }
       return new Promise(resolve=>setTimeout(resolve,2000)).then(resolved);
     }});
   }
@@ -97,6 +108,26 @@ function installFixtureWorker(createControl, adapters) {
       calls.length=0;
       const response=await control.handle({id,tabId,operation:op,args:{...input,expectedOrigin:allowedOrigin}});
       return {response,calls};
+    },
+    async recordFinishTime() {
+      // Test fixture only. Record when the real isolated operation settles, using
+      // the renderer's clock and the original promise; no delay or replacement result.
+      await chrome.scripting.executeScript({target:{tabId},world:'ISOLATED',func:()=>{
+        const original=globalThis.__astraBrowserPage;
+        globalThis.__astraBrowserPage=(op,args)=>{
+          const result=original(op,args);
+          if(op==='editor_adapter_finish') {
+            globalThis.__astraBrowserPage=original;
+            result.then(()=>{
+              const oracle=document.getElementById('oracle');
+              const events=JSON.parse(oracle.dataset.chronology||'[]');
+              events.push({event:'isolated-finish-settled',ms:performance.now()});
+              oracle.dataset.chronology=JSON.stringify(events);
+            });
+          }
+          return result;
+        };
+      }});
     },
     async invalidate() {
       await chrome.scripting.executeScript({target:{tabId},world:'ISOLATED',func:()=>globalThis.__astraBrowserPage('invalidate',{})});
@@ -177,7 +208,8 @@ async function withPage(env,route,mode,run) {
     const painted=()=>evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r())))');
     const invalidate=()=>env.worker.evaluate(()=>globalThis.fixture.invalidate());
     const lastDispatch=()=>dispatches.at(-1)?.calls??[];
-    await run({page,evaluate,stages,action,ref,state,reads,clickFixture,painted,invalidate,lastDispatch});
+    const recordFinishTime=()=>env.worker.evaluate(()=>globalThis.fixture.recordFinishTime());
+    await run({page,evaluate,stages,action,ref,state,reads,clickFixture,painted,invalidate,lastDispatch,recordFinishTime});
     for(const {calls,params} of dispatches) validateDispatch(calls,params);
     if(args.suite!=='controls' && route.startsWith(monacoFixture)) {
       for(const {calls} of dispatches) if(calls[1]?.name==='snapshot')
@@ -205,6 +237,7 @@ async function monacoCase(world,version,scenario,mode) {
     status:receipt.status,verified:receipt.verified??null,verification:receipt.editor?.verification??null,
     adapterReason:receipt.editor?.adapter?.reason??null,coverage:receipt.editor?.coverage??null,
     renderCheck:receipt.editor?.renderCheck??null,pasteUnconfirmed:receipt.editor?.pasteUnconfirmed??false,
+    docSha256:require('node:crypto').createHash('sha256').update(model.text).digest('hex'),
     valueMatches:receipt.value===expected,docMatches:model.text===expected,unchanged:model.text===atWrite.models[index].text,
     changes:model.changes-atWrite.models[index].changes,atEnd:model.atEnd,focusUnchanged:before.focus===after.focus,
     pastes:after.pastes,reads:await reads(),elapsedMs,calls};
@@ -229,9 +262,10 @@ async function monacoCase(world,version,scenario,mode) {
       assert.equal(row.unchanged,true);assert.equal(row.pasteUnconfirmed,true);
       if(mode==='hang') {
         const again=await action('fill',{ref:await ref(id),text:'second'});
-        row.secondReceipt={status:again.status,route:again.editor?.route??null,verification:again.editor?.verification??null,
+        row.secondReceipt={...receiptFields(again,stages),
           renderCheck:again.editor?.renderCheck??null,pasteUnconfirmed:again.editor?.pasteUnconfirmed??false,
-          docUnchanged:(await state()).models[index].text===atWrite.models[index].text,pastes:(await state()).pastes,reads:await reads()};
+          actualDocument:(await state()).models[index].text,docUnchanged:(await state()).models[index].text===atWrite.models[index].text,
+          pastes:(await state()).pastes,reads:await reads()};
         row.secondStatus=again.status;assert.equal(again.status,'error');assert.match(again.message,/earlier paste/);
         assert.deepEqual(stages,pasteStages);assert.equal((await state()).pastes,1);assert.equal(await reads(),row.reads);
       } else {
@@ -240,9 +274,9 @@ async function monacoCase(world,version,scenario,mode) {
         row.lateMatches=settled.models[index].text===expected;row.lateChanges=settled.models[index].changes-atWrite.models[index].changes;
         assert.equal(row.lateMatches,true);assert.equal(row.lateChanges,1);assert.equal(settled.pastes,1);
         const next=await action('fill',{ref:await ref(id),text:'second'});
-        row.secondReceipt={status:next.status,route:next.editor?.route??null,verification:next.editor?.verification??null,
+        row.secondReceipt={...receiptFields(next,stages),
           renderCheck:next.editor?.renderCheck??null,pasteUnconfirmed:next.editor?.pasteUnconfirmed??false,
-          pastes:(await state()).pastes,reads:await reads()};
+          actualDocument:(await state()).models[index].text,pastes:(await state()).pastes,reads:await reads()};
         row.secondStatus=next.status;assert.equal(next.editor?.verification,'pending');assert.equal(next.editor?.pasteUnconfirmed,true);
         await new Promise(resolve=>setTimeout(resolve,3000));
         const last=await state();assert.equal(last.models[index].text,'second');assert.equal(last.pastes,2);
@@ -309,7 +343,7 @@ async function hardeningCase(world,version,scenario,mode) {
   async function fill(tag,target,text) {
     const receipt=await action('fill',{ref:target,text});
     const actual=await current(),oracle=await state();
-    steps.push({tag,status:receipt.status,route:receipt.editor?.route??null,
+    steps.push({tag,adapterReason:receipt.editor?.adapter?.reason??null,status:receipt.status,route:receipt.editor?.route??null,
       verified:receipt.verified??null,verification:receipt.editor?.verification??null,
       renderCheck:receipt.editor?.renderCheck??null,pasteUnconfirmed:receipt.editor?.pasteUnconfirmed??false,
       docMatches:actual===text,docLines:actual.split('\n').length,
@@ -428,6 +462,105 @@ async function hardeningCase(world,version,scenario,mode) {
   } finally {output(row);}
 }
 
+function normalizedPaste(text) {
+  const lines=text.split('\n').map(line=>line.replace(/[ \t\u00a0]+/g,' ').trimEnd());
+  while(lines.length && lines.at(-1)==='') lines.pop();
+  return lines.join('\n');
+}
+
+function receiptFields(receipt,calls) {
+  return {status:receipt.status,verified:receipt.verified??null,route:receipt.editor?.route??null,
+    verification:receipt.editor?.verification??null,renderCheck:receipt.editor?.renderCheck??null,
+    pasteUnconfirmed:receipt.editor?.pasteUnconfirmed??false,adapterReason:receipt.editor?.adapter?.reason??null,
+    mainWrites:calls.filter(s=>s==='MAIN:monacoAdapterWrite').length,calls:[...calls]};
+}
+
+async function manualReindent(world,version) {
+  const {state,ref,action,reads,stages,page}=world;
+  const original='class Original {\n    // before\n};';
+  const reindented=original.replace(/^ +/gm,spaces=>spaces+spaces);
+  const last='// third write';
+  const row={editor:'Monaco '+version,content:'noGlobal-manual-reindent',clipboard:'manual',steps:[]};
+  const settled=()=>page.evaluate(()=>Number(document.documentElement.dataset.clipboardResolved||0));
+  try {
+    assert.notEqual(original,reindented);assert.equal(normalizedPaste(original),normalizedPaste(reindented));
+    const atStart=await state();assert.equal(atStart.models[0].text,original);assert.deepEqual(atStart.documents,[]);
+    for(const [tag,text] of [['W2',reindented],['W3',last]]) {
+      const receipt=await action('fill',{ref:await ref('code-0'),text});
+      const actual=await state();
+      const step={tag,...receiptFields(receipt,stages),actualDocument:actual.models[0].text,
+        pastes:actual.pastes,reads:await reads(),resolved:await settled()};
+      row.steps.push(step);
+      assert.equal(step.route,'paste');assert.equal(step.adapterReason,'api_unavailable');
+      assert.equal(step.pasteUnconfirmed,true);assert.equal(step.verification,'pending');
+      assert.equal(step.actualDocument,original);assert.ok(step.reads>=1);assert.equal(step.resolved,0);
+    }
+    const count=await reads();
+    await page.evaluate(()=>document.dispatchEvent(new Event('fixture-release-clipboard')));
+    await page.waitForFunction(n=>Number(document.documentElement.dataset.clipboardResolved||0)===n,count);
+    await new Promise(resolve=>setTimeout(resolve,3000));
+    const actual=await state();
+    const order=await page.evaluate(()=>document.documentElement.dataset.clipboardReturnOrder.split(',').map(Number));
+    Object.assign(row,{reads:await reads(),resolved:await settled(),returnOrder:order,pastes:actual.pastes,
+      documents:actual.documents,changes:actual.models[0].changes,actualDocument:actual.models[0].text,
+      docSha256:require('node:crypto').createHash('sha256').update(actual.models[0].text).digest('hex')});
+    assert.equal(row.resolved,row.reads);assert.deepEqual(order,Array.from({length:count},(_,i)=>i+1));
+    assert.equal(row.actualDocument,last);assert.equal(row.changes,1);
+    assert.deepEqual(row.documents,[last]);assert.ok(!row.documents.includes(reindented));
+  } finally {
+    if(!row.documents) {
+      const actual=await state();
+      Object.assign(row,{reads:await reads(),resolved:await settled(),documents:actual.documents,
+        changes:actual.models[0].changes,actualDocument:actual.models[0].text});
+    }
+    output(row);
+  }
+}
+
+async function closingWrite(world,version,scenario,mode) {
+  const {state,action,stages,reads,clickFixture,painted,page,lastDispatch}=world;
+  const rebuild=scenario==='rebuild-after-write';
+  const targetText=rebuild?'// replacement in the original editor':longReplacement;
+  const row={editor:'Monaco '+version,content:scenario,clipboard:mode};
+  try {
+    const initial=await state(), original=initial.models[0].text;
+    const snapshot=await action('snapshot',{scope:'editable',include_text:false});
+    const target=snapshot.elements.find(e=>e.id==='code-0');assert.ok(target);
+    if(!rebuild) {assert.equal(target.editor.coverage,'partial');assert.equal(original.split('\n').length,300);}
+    await clickFixture('change');await painted();
+    if(rebuild) await world.recordFinishTime();
+    const expected=original.split('\n');
+    if(!rebuild) expected[249]='user edit: '+expected[249];
+    const preservedText=expected.join('\n');
+    assert.equal((await state()).models[0].text,preservedText);
+    const receipt=await action('fill',{ref:target.ref,text:targetText});
+    const results=lastDispatch(), main=results.find(call=>call.name==='monacoAdapterWrite');
+    const after=await state(), actual=after.models[0].text;
+    Object.assign(row,receiptFields(receipt,stages),{message:receipt.message??null,
+      mainPhase:main?.phase??null,mainReason:main?.reason??null,observedModel:
+      typeof main?.mainArgs?.[2]==='string'&&Number.isSafeInteger(main?.mainArgs?.[3]),
+      actualDocument:actual,docSha256:require('node:crypto').createHash('sha256').update(actual).digest('hex'),
+      docMatches:actual===targetText,preserved:actual===preservedText,pastes:after.pastes,reads:await reads(),
+      changes:after.models[0].changes,markerRemaining:await page.locator('[data-astra-editor-target],[data-astra-editor-observe]').count()});
+    assert.ok(row.observedModel);assert.equal(row.mainWrites,1);
+    if(rebuild) {
+      row.chronology=await page.evaluate(()=>JSON.parse(document.getElementById('oracle').dataset.chronology||'[]'));
+      assert.deepEqual(row.chronology.map(e=>e.event),
+        ['main-write-stack-returned','replacement-created','isolated-finish-settled'],'Rebuild outside the specified interval');
+      assert.ok(row.chronology.every((event,i,times)=>i===0||event.ms>=times[i-1].ms));
+      assert.equal(main.phase,'post');assert.equal(receipt.status,'unknown_outcome');
+      assert.equal(receipt.dispatch_state,'unknown');assert.equal(receipt.repeat_input,false);
+    } else {
+      const reason=scenario==='long300-edit-noGlobal'?'api_unavailable':'exception';
+      assert.equal(main.phase,'pre');assert.equal(main.reason,reason);
+      assert.equal(receipt.status,'stale_snapshot');assert.equal(receipt.editor.adapter.reason,reason);
+      assert.equal(receipt.message,'Editor could not be checked against its observed model; observe again');
+    }
+    assert.equal(row.preserved,true);assert.equal(row.pastes,0);assert.equal(row.reads,0);
+    assert.equal(row.markerRemaining,0);
+  } finally {output(row);}
+}
+
 async function main() {
   assert.ok(args['vendor-dir'],'--vendor-dir is required');
   assert.ok(['all','hardening','controls'].includes(args.suite));
@@ -438,7 +571,10 @@ async function main() {
   const ext=path.join(tmp,'extension');await fs.mkdir(ext);
   const failures=[];
   async function check(label,fn) {
-    try {await fn();}catch(error){failures.push(label);output({failed:label,message:error.message,location:error.stack?.split('\n').find(l=>l.includes(' at '))});}
+    try {await fn();}catch(error){
+      failures.push(label);output({failed:label,message:error.message,location:error.stack?.split('\n').find(l=>l.includes(' at '))});
+      if((args.suite==='all' && !args.closing) || error.message.includes('Rebuild outside the specified interval')) throw error;
+    }
   }
   try {
     for(const file of ['manifest.json','page.js','file-upload.js','monaco-adapter.mjs','control.mjs'])
@@ -456,6 +592,20 @@ async function main() {
       const cdp=await context.browser().newBrowserCDPSession();
       const env={context,cdp,worker,extensionId:new URL(worker.url()).hostname,origin};
       output({browser:(await cdp.send('Browser.getVersion')).product,suite:args.suite});
+      if(args.suite==='all' && (!args.closing || args.closing==='D')) {
+        for(const version of versions) await withPage(env,monacoFixture+'?version='+version+'&scenario=noGlobal-manual-reindent',
+          'manual',world=>manualReindent(world,version));
+      }
+      if(args.suite==='all' && (!args.closing || args.closing==='ABC')) {
+        const checks=[['long300-edit-noGlobal','allow'],['long300-edit-throws','allow'],['rebuild-after-write','hang']];
+        for(const version of versions) for(const [scenario,mode] of checks)
+          await check([version,scenario,mode],()=>withPage(env,monacoFixture+'?version='+version+'&scenario='+scenario,
+            mode,world=>closingWrite(world,version,scenario,mode)));
+      }
+      if(args.closing) {
+        assert.ok(['D','ABC'].includes(args.closing));
+        output({failed:failures.length});assert.equal(failures.length,0,'Closing fixture acceptance failures');return;
+      }
       const run=(v,s,c)=>withPage(env,monacoFixture+'?version='+v+'&scenario='+s,c,w=>monacoCase(w,v,s,c));
       if(args.suite==='all') for(const v of versions) {
         for(const s of Object.keys(inputs)) for(const c of modes) await check([v,s,c],()=>run(v,s,c));
