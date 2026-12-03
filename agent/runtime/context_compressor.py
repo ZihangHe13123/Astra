@@ -167,6 +167,8 @@ _PROTECTED_ITEM_MAX = 200
 _PROTECTED_MAX_ITEMS = 10
 _PROTECTED_MIN_MSG_LEN = 8
 _PROTECTED_HEADING = "## Protected Context (verbatim — do not paraphrase)"
+_FALLBACK_PREFIX = "Summary unavailable. "
+_EARLIER_SUMMARY_HEADING = "## Earlier Summary (carried forward unchanged)"
 # ReActAgent._tool_result_context in agent/runtime/react.py writes this first line.
 _TOOL_RESULT_HEADER = re.compile(r"^\[Tool result: (?P<name>[^|\]\n]*?) \| status: (?P<status>[^\]\n]*)\]")
 
@@ -373,16 +375,19 @@ class ContextCompressor:
             n_dropped = compress_end - compress_start
             parts = [
                 SUMMARY_PREFIX,
-                f"Summary unavailable. {n_dropped} message(s) were removed "
+                f"{_FALLBACK_PREFIX}{n_dropped} message(s) were removed "
                 f"to free context space. Continue based on recent messages below.",
             ]
             dropped_turns = [*turns, *turn_prefix]
             active_task = _cap_live_state(self._extract_active_task_state(dropped_turns), _SUMMARY_LIVE_STATE_MAX_CHARS)
             if active_task:
                 parts.append(f"Active task state:\n{active_task}")
-            if self._previous_summary:
-                earlier = _strip_protected_sections(self._previous_summary)
-                parts.append(f"## Earlier Summary (carried forward unchanged)\n{earlier}")
+            earlier = _strip_protected_sections(self._previous_summary or "")
+            if earlier.startswith(_FALLBACK_PREFIX):
+                # Only the carried summary outlives a fallback's own task state.
+                _, _, earlier = earlier.partition(f"\n{_EARLIER_SUMMARY_HEADING}\n")
+            if earlier:
+                parts.append(f"{_EARLIER_SUMMARY_HEADING}\n{earlier}")
             protected_items = _merge_protected(
                 _carried_protected(self._previous_summary or ""), self._extract_protected_content(dropped_turns)
             )
