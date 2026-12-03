@@ -181,12 +181,12 @@ def execute_memory_command(
             old = store.resolve_record(args[1], active_only=True)
             if old is None:
                 return "", f"Active structured memory #{args[1]} not found."
-            replacement = store.supersede_record(
+            replacement = store.correct_record(
                 old.record_id,
                 content=" ".join(args[2:]),
+                expected_content=old.content,
+                retained_by="explicit-user-correction",
                 source_session_id=session_id,
-                confidence=1.0,
-                metadata={"retained_by": "explicit-user-correction"},
             )
             return (
                 f"Corrected structured memory #{old.record_id}; replacement is "

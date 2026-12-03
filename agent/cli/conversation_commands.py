@@ -169,10 +169,10 @@ def register_conversation_tools(agent: Any, *, sandbox=None, mcp_manager=None,
             return json.dumps({"corrected": core["id"], "replacement": result}, ensure_ascii=False)
         if old is None or old.content != expected_content:
             raise ValueError("Memory changed or is no longer active; inspect it before correcting")
-        replacement = store.supersede_record(old.record_id, content=content,
-                                             expected_content=expected_content,
-                                             source_session_id=Path(session()).stem,
-                                             metadata={"retained_by": "user-reviewed-correction"})
+        replacement = store.correct_record(
+            old.record_id, content=content, expected_content=expected_content,
+            source_session_id=Path(session()).stem, retained_by="user-reviewed-correction",
+        )
         return json.dumps({"corrected": old.record_id, "replacement": replacement.record_id,
                            "content": replacement.content}, ensure_ascii=False)
 

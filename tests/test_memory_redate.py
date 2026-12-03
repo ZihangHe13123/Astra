@@ -8,6 +8,8 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from agent.runtime.memory import MemoryStore
 from agent.runtime.session_recall import SessionRecall
 
@@ -117,7 +119,8 @@ def test_cli_previews_and_redates_only_eligible_records_with_a_restorable_backup
     assert _records(memory) == expected
 
 
-def test_cli_redates_revision_without_a_proposal_summary(tmp_path):
+@pytest.mark.parametrize("record_shape", ["legacy", "current"])
+def test_cli_redates_revision_without_a_proposal_summary(tmp_path, record_shape):
     memory = tmp_path / "memory.db"
     store = MemoryStore(memory)
     archive = SessionRecall(tmp_path / "sessions.db")
@@ -131,8 +134,11 @@ def test_cli_redates_revision_without_a_proposal_summary(tmp_path):
 
     original, _ = store.remember(kind="preference", summary="会议地点")
     content = "会议改在南楼"
-    revised = store.revise(original.record_id, content=content, summary="", source_message_id=f"archive:{first_id}")
-    assert store.memory_summary(revised) == store.memory_summary(original)
+    # Revisions made before 2026-12-03 kept the old summary when the proposal had none.
+    summary = store.memory_summary(original) if record_shape == "legacy" else ""
+    revised = store.revise(original.record_id, content=content, summary=summary,
+                           source_message_id=f"archive:{first_id}")
+    assert store.memory_summary(revised) == (summary or content)
 
     dated = [{"message_id": first_id, "at": first.isoformat()},
              {"message_id": latest_id, "at": latest.isoformat()}]

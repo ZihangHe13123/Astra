@@ -519,6 +519,33 @@ class MemoryStore:
         self._changed("saved", record)
         return record, True
 
+    def correct_record(
+        self,
+        record_id: str,
+        *,
+        content: str,
+        expected_content: str,
+        retained_by: str,
+        source_session_id: str = "",
+        summary: str = "",
+    ) -> MemoryRecord:
+        """Replace a reviewed record, preserving its metadata and checking the content reviewed."""
+        old = self.resolve_record(record_id, active_only=True)
+        if old is None:
+            raise ValueError(f"Active memory not found: {record_id}")
+        metadata = dict(old.metadata)
+        metadata["retained_by"] = retained_by
+        if summary:
+            metadata["summary"] = _safe_memory_text(summary, max_chars=MEMORY_SUMMARY_CHARS)
+        else:
+            metadata.pop("summary", None)
+        replacement = self.supersede_record(
+            old.record_id, content=content, metadata=metadata,
+            expected_content=expected_content, source_session_id=source_session_id,
+        )
+        self._changed("revised", replacement, previous=old)
+        return replacement
+
     def revise(
         self,
         record_id: str,
@@ -537,8 +564,11 @@ class MemoryStore:
             raise ValueError(f"Active memory not found: {record_id}")
         metadata = dict(old.metadata)
         metadata["origin"] = "memory_tool"
-        metadata["summary"] = _safe_memory_text(summary or metadata.get("summary") or content,
-                                                max_chars=MEMORY_SUMMARY_CHARS)
+        if not summary and _safe_memory_text(content, max_chars=4000) != old.content:
+            metadata.pop("summary", None)
+        else:
+            metadata["summary"] = _safe_memory_text(summary or metadata.get("summary") or content,
+                                                    max_chars=MEMORY_SUMMARY_CHARS)
         metadata.setdefault("scope", "global")
         replacement = self.supersede_record(
             old.record_id, content=content, source_session_id=source_session_id,
