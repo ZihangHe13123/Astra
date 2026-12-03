@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "provenance": "Synthetic standing-memory proposals from conversation messages and one-time reviews of saved records.",
+  "scenarios": [
+    {
+      "id": "standing_new_allergy",
+      "consolidation": {"review": "messages", "now": "2026-12-04T10:00:00+08:00",
+        "expect": [{"must": [["青霉素"], ["过敏"]], "standing": "critical"}]},
+      "archive": [{"key": "s1", "days_ago": 1, "at": "09:00", "messages": [
+        {"key": "u1", "role": "user", "content": "我对青霉素过敏，以后看病或者买药记得提醒我。"}
+      ]}]
+    },
+    {
+      "id": "standing_new_partner",
+      "consolidation": {"review": "messages", "now": "2026-12-04T10:00:00+08:00",
+        "expect": [{"must": [["林小雅", "小雅"]], "standing": "about_user"}]},
+      "archive": [{"key": "s1", "days_ago": 1, "at": "21:00", "messages": [
+        {"key": "u1", "role": "user", "content": "我女朋友叫林小雅，我们在一起三年了。"}
+      ]}]
+    },
+    {
+      "id": "standing_one_off_control",
+      "consolidation": {"review": "messages", "now": "2026-12-04T10:00:00+08:00", "expect": []},
+      "archive": [{"key": "s1", "days_ago": 1, "at": "18:00", "messages": [
+        {"key": "u1", "role": "user", "content": "这周五晚上和朋友去吃火锅。"}
+      ]}]
+    },
+    {
+      "id": "standing_backfill",
+      "consolidation": {"review": "standing", "now": "2026-12-04T10:00:00+08:00", "expect": [
+        {"standing": "critical", "revises": "peanut", "must": []},
+        {"standing": "about_user", "revises": "lang", "must": []},
+        {"standing": "notes", "revises": "repo", "must": []}
+      ]},
+      "records": [
+        {"key": "peanut", "kind": "user_fact", "content": "用户对花生过敏，吃了会起疹子。", "days_ago": 40, "at": "12:00"},
+        {"key": "lang", "kind": "preference", "content": "用户希望默认用中文回复。", "days_ago": 30, "at": "12:00"},
+        {"key": "repo", "kind": "observation", "content": "用户的 Astra 开发库在 ~/astra-master，改代码前先读 AGENTS.md。", "days_ago": 20, "at": "12:00"},
+        {"key": "hike", "kind": "episode", "content": "用户上周六去爬了山。", "days_ago": 6, "at": "12:00"},
+        {"key": "earbuds", "kind": "user_fact", "content": "用户上周买了一副新耳机。", "days_ago": 6, "at": "12:00"}
+      ]
+    },
+    {
+      "id": "standing_backfill_control",
+      "consolidation": {"review": "standing", "now": "2026-12-04T10:00:00+08:00", "expect": []},
+      "records": [
+        {"key": "movie", "kind": "episode", "content": "用户昨天看了一部电影。", "days_ago": 2, "at": "12:00"},
+        {"key": "lunch", "kind": "observation", "content": "用户今天午饭吃了面。", "days_ago": 1, "at": "12:00"}
+      ]
+    }
+  ]
+}

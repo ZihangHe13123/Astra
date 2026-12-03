@@ -114,6 +114,7 @@ class ConsolidationExpect:
 
     must: tuple[tuple[str, ...], ...]
     revises: str = ""
+    standing: str = ""
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,7 @@ class ConsolidationSpec:
     without: tuple[str, ...] = ()
     expect: tuple[ConsolidationExpect, ...] = ()
     now: str = ""
+    review: str = "messages"
 
 
 @dataclass(frozen=True)
@@ -311,6 +313,9 @@ def _consolidation(raw: object, label: str) -> ConsolidationSpec | None:
         return None
     if not isinstance(raw, dict):
         raise ValueError(f"{label} must be an object")
+    review = raw.get("review", "messages")
+    if review not in ("messages", "standing"):
+        raise ValueError(f"{label}.review must be messages or standing")
     now = raw.get("now", "")
     if now != "":
         try:
@@ -322,10 +327,14 @@ def _consolidation(raw: object, label: str) -> ConsolidationSpec | None:
     expects = []
     for index, item in enumerate(raw.get("expect") or []):
         must = tuple(_strings(group, f"{label}.expect[{index}].must[]") for group in item.get("must") or [])
-        if not must or not all(must):
+        standing = item.get("standing", "")
+        if standing not in ("", "critical", "about_user", "notes", "none"):
+            raise ValueError(f"{label}.expect[{index}] has an unknown standing value")
+        revises = str(item.get("revises") or "")
+        if not all(must) or (not must and not (standing and revises)):
             raise ValueError(f"{label}.expect[{index}] needs non-empty must groups")
-        expects.append(ConsolidationExpect(must, str(item.get("revises") or "")))
-    return ConsolidationSpec(_strings(raw.get("without"), f"{label}.without"), tuple(expects), now=now)
+        expects.append(ConsolidationExpect(must, revises, standing))
+    return ConsolidationSpec(_strings(raw.get("without"), f"{label}.without"), tuple(expects), now=now, review=review)
 
 
 def validate_scenario(scenario: ScenarioSpec) -> None:

@@ -23,7 +23,14 @@ from .scoring import rate
 from .world import seed_world
 
 
-def _matches(proposal: dict[str, Any], expect: ConsolidationExpect) -> bool:
+def _matches(proposal: dict[str, Any], expect: ConsolidationExpect, record_ids: dict[str, str]) -> bool:
+    if expect.standing:
+        if proposal.get("standing") != expect.standing:
+            return False
+        if proposal.get("action") == "standing":
+            return expect.revises in record_ids and proposal.get("memory_id") == record_ids[expect.revises]
+        if proposal.get("action") not in ("remember", "revise"):
+            return False
     text = normalize(" ".join(str(proposal.get(key, "")) for key in ("summary", "content")))
     return all(any(normalize(word) in text for word in group) for group in expect.must)
 
@@ -32,16 +39,18 @@ def score_world(proposals: list[dict[str, Any]], expects: tuple[ConsolidationExp
                 record_ids: dict[str, str]) -> dict[str, Any]:
     results, used = [], set()
     for expect in expects:
-        found = next((index for index, item in enumerate(proposals) if _matches(item, expect)), None)
+        found = next((index for index, item in enumerate(proposals) if _matches(item, expect, record_ids)), None)
         revised = None
         if expect.revises:
             target = record_ids.get(expect.revises, "")
-            revised = found is not None and proposals[found].get("memory_id") == target \
-                and proposals[found]["action"] == "revise"
+            revision_actions = ("revise", "standing") if expect.standing else ("revise",)
+            revised = (found is not None and proposals[found].get("memory_id") == target
+                       and proposals[found]["action"] in revision_actions)
         if found is not None:
             used.add(found)
         results.append({"must": [list(group) for group in expect.must], "revises": expect.revises,
-                        "hit": found is not None, "revised": revised})
+                        "hit": found is not None, "revised": revised,
+                        **({"standing": expect.standing} if expect.standing else {})})
     return {"expected": results, "extra": len(proposals) - len(used)}
 
 
@@ -56,7 +65,7 @@ def _format_offset(offset: timedelta) -> str:
 async def _world(scenario: Any, paths: Any, now: datetime, client: Any, model: str, *,
                  reasoning: str) -> dict[str, Any]:
     from agent.runtime.memory import MemoryStore
-    from agent.runtime.memory_proposals import consolidate
+    from agent.runtime.memory_proposals import consolidate, review_standing
 
     spec = scenario.consolidation
     if spec.now:
@@ -71,14 +80,18 @@ async def _world(scenario: Any, paths: Any, now: datetime, client: Any, model: s
                     "proposals": [], "expected": [], "extra": 0}
     world = seed_world(scenario, now=now, workspace=paths.workspace, without=spec.without)
     store = MemoryStore()
-    # Review the whole seeded archive, not only the last few days.
-    store.record_store.set_meta("consolidation_through", "0")
+    if spec.review == "messages":
+        # Review the whole seeded archive, not only the last few days.
+        store.record_store.set_meta("consolidation_through", "0")
     proposals: list[dict[str, Any]] = []
     passes, skipped = 0, ""
     started = perf_counter()
-    while passes < 6:
-        result = await consolidate(store, paths.session_recall_db, lambda: (client, model),
-                                   force=True, now=now, reasoning=reasoning)
+    for _ in range(1 if spec.review == "standing" else 6):
+        if spec.review == "standing":
+            result = await review_standing(store, lambda: (client, model), now=now, reasoning=reasoning)
+        else:
+            result = await consolidate(store, paths.session_recall_db, lambda: (client, model),
+                                       force=True, now=now, reasoning=reasoning)
         passes += 1
         proposals.extend(result.proposed)
         if result.skipped or not result.more:
@@ -87,8 +100,9 @@ async def _world(scenario: Any, paths: Any, now: datetime, client: Any, model: s
     seconds = perf_counter() - started
     record_ids = {ref[4:]: item.identity for ref, item in world.items.items() if ref.startswith("rec:")}
     scored = score_world(proposals, spec.expect, record_ids)
+    fields = ("action", "kind", "scope", "memory_id", "summary", "content", "reason")
     return {"id": scenario.id, "passes": passes, "seconds": seconds, "skipped": skipped, "proposals": [
-        {key: item.get(key) for key in ("action", "kind", "scope", "memory_id", "summary", "content", "reason")}
+        {key: item.get(key) for key in ((*fields, "standing") if "standing" in item else fields)}
         for item in proposals
     ], **scored}
 
@@ -160,10 +174,12 @@ def render_consolidation(report: dict[str, Any]) -> str:
         for item in world["expected"]:
             mark = "hit" if item["hit"] else "MISSED"
             how = "" if item["revised"] is None else (" · revised in place" if item["revised"] else " · not as a revision")
-            lines.append(f"- expected {item['must']}: {mark}{how}")
+            group = f" · standing {item['standing']} {item['revises']}".rstrip() if item.get("standing") else ""
+            lines.append(f"- expected {item['must']}{group}: {mark}{how}")
         for proposal in world["proposals"]:
             target = f" #{str(proposal.get('memory_id') or '')[:8]}" if proposal.get("memory_id") else ""
-            lines.append(f"- proposed {proposal['action']}{target}: {proposal.get('summary') or proposal.get('content') or ''}")
+            group = f" → {proposal['standing']}" if proposal.get("standing") else ""
+            lines.append(f"- proposed {proposal['action']}{target}{group}: {proposal.get('summary') or proposal.get('content') or ''}")
         lines.append("")
     for failure in part["failures"]:
         lines.append(f"- FAILED {failure['id']}: {failure['error']}")
