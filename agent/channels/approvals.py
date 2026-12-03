@@ -170,6 +170,13 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
         target = target[:_TARGET_CHARS] + "…"
     reason = str(request.get("agent_reason") or request.get("reason") or "").strip()
     lines = [f"需要你批准：{title.strip()}"]
+    memory_card = str(request.get("kind") or "").startswith("memory_")
+    if memory_card:
+        summary = hide_credentials(str(request.get("approval_summary") or "")).strip()
+        if summary:
+            lines.append("对象：" + (summary[:200] + "…" if len(summary) > 200 else summary))
+        if scope := str(request.get("scope") or "").strip():
+            lines.append(f"范围：{scope}")
     category = str(request.get("consequential") or "")
     if category:
         lines.append(f"{LABELS.get(category, '高影响')}类操作：每次都会单独问你，之前给过的授权不覆盖它。")
@@ -209,6 +216,12 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
     ) if choice in choices]
     lines.append(f"回复{'，'.join(replies)}；{minutes} 分钟内没回复就不执行。")
     prompt = "\n".join(lines) + footer
+    if memory_card and draft is None and (len(prompt) > limit or len(prompt.encode("utf-8")) > _CHAT_PROMPT_BYTES):
+        # Keep the voting instructions and card number together when a long memory fills the message.
+        ending = "…\n" + lines[-1] + footer
+        body = "\n".join(lines[:-1])[:max(0, limit - len(ending))]
+        budget = max(0, _CHAT_PROMPT_BYTES - len(ending.encode("utf-8")))
+        prompt = body.encode("utf-8")[:budget].decode("utf-8", errors="ignore") + ending
     if draft is not None:
         if len(prompt) > limit or len(prompt) > _CHAT_PROMPT_BYTES:
             return desktop_draft, False
@@ -283,7 +296,7 @@ async def await_chat_approval(
                     if allocate_code is not None:
                         registration.code = allocate_code(message)
                     reply_code = registration.code
-                    if has_draft:
+                    if has_draft or str(request.get("kind") or "").startswith("memory_"):
                         private = not message.is_group and bool(message.sender_id) and message.sender_id == message.conversation_id
                         prompt, can_send = _chat_offer(request, timeout, private=private,
                             limit=getattr(approver, "approval_prompt_limit", _CHAT_PROMPT_BYTES), reply_code=reply_code)
