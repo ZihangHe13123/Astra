@@ -109,8 +109,9 @@ def _safe_state_text(
 
 def _safe_memory_text(value: str, *, max_chars: int, allow_empty: bool = False) -> str:
     text = _safe_state_text(value, max_chars=max_chars, allow_empty=allow_empty)
-    if "§" in text:
-        raise ValueError("Memory content cannot contain the entry delimiter (§)")
+    # Only a standalone § separates core entries, so check the raw input where line breaks are still visible.
+    if any(line.strip() == "§" for line in re.split(r"\r\n|\r|\n", str(value))):
+        raise ValueError("Memory content cannot contain a line holding only §, which separates core entries")
     return text
 
 

@@ -36,9 +36,7 @@ def test_plan_update_replaces_complete_session_plan(tmp_path: Path):
     ]
 
 
-def test_plan_section_symbols_round_trip_without_relaxing_core_memory(tmp_path):
-    from agent.runtime.memory import _safe_memory_text
-
+def test_plan_section_symbols_round_trip_while_core_delimiter_lines_are_rejected(tmp_path):
     store, registry = setup_plan(tmp_path)
     result = asyncio.run(registry.execute("plan_update", {
         "goal": "Review §2",
@@ -51,8 +49,8 @@ def test_plan_section_symbols_round_trip_without_relaxing_core_memory(tmp_path):
     reloaded = MemoryStore(tmp_path / "memory.db")
     assert reloaded.get_working("session-a")["goal"] == "Review §2"
     assert store.get_working("session-a")["steps"][0]["text"] == "Read §2.1"
-    with pytest.raises(ValueError, match="entry delimiter"):
-        _safe_memory_text("Core § entry", max_chars=600)
+    with pytest.raises(ValueError, match="line holding only §"):
+        store.add_core("memory", "Core\n§\nentry")
 
 
 def test_plan_step_that_is_too_long_is_reported_as_plan_text(tmp_path: Path):

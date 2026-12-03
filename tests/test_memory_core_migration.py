@@ -32,6 +32,57 @@ def seed(store):
     return contents(store)
 
 
+def test_inline_section_sign_round_trips_in_core_file(store):
+    entries = ["First convention", "Refer to § 4 of the handbook.", "Last convention"]
+    for entry in entries:
+        store.add_core("memory", entry)
+
+    assert paths(store)["memory"].read_text(encoding="utf-8") == ENTRY_DELIMITER.join(entries) + "\n"
+    reopened = MemoryStore(store.path, core_dir=store.core_dir)
+    assert [item["content"] for item in reopened.list_core("memory")] == entries
+
+
+@pytest.mark.parametrize("space", [" ", "\u2028"], ids=["space", "unicode-line-separator"])
+def test_remember_preserves_inline_section_sign_in_summary_and_content(store, space):
+    summary = "Refer to § 4"
+    record, created = store.remember(kind="observation", summary=summary, content=f"See{space}§{space}4 for details.")
+
+    assert created
+    saved = store.record_store.get(record.record_id)
+    assert saved.metadata["summary"] == summary and saved.content == "See § 4 for details."
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["First\n§\nLast", "First\r\n § \r\nLast", "First\r\t§\t\rLast", " § "],
+    ids=["lf", "crlf-spaces", "cr-tabs", "only-line"],
+)
+def test_standalone_section_sign_is_rejected_in_core_and_saved_memory(store, value):
+    error = "^Memory content cannot contain a line holding only §, which separates core entries$"
+    with pytest.raises(ValueError, match=error):
+        store.add_core("memory", value)
+    with pytest.raises(ValueError, match=error):
+        store.remember(kind="observation", summary="Valid summary", content=value)
+    with pytest.raises(ValueError, match=error):
+        store.remember(kind="observation", summary=value, content="Valid body")
+    assert paths(store)["memory"].read_bytes() == b"" and not store.record_store.list_records()
+
+
+def test_migration_preserves_inline_section_sign_in_standing_block(store):
+    entries = ["校对时查阅 § 4 的修订说明。", "Keep the approved copy."]
+    path = paths(store)["memory"]
+    path.write_text(ENTRY_DELIMITER.join(entries) + "\n", encoding="utf-8")
+    original = path.read_bytes()
+
+    preview = store.migrate_core(apply=False)
+    assert preview["status"] == "ready" and preview["visible"] == "2/2"
+    assert path.read_bytes() == original and not store.core_migrated()
+    result = store.migrate_core(apply=True)
+    assert result["status"] == "migrated" and result["visible"] == "2/2"
+    block, shown = store.standing_block()
+    assert len(shown) == len(entries) and all(entry in block for entry in entries)
+
+
 def test_core_preview_counts_only_and_never_mutates(store):
     before = seed(store)
     expected = {s: store._read_core_entries(s) for s in CORE_FILES}
