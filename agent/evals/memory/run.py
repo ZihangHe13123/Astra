@@ -79,6 +79,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scenario", action="append", help="limit to scenario id(s)")
     parser.add_argument("--keep-state", type=Path, help="seed into this directory and keep it for inspection")
     parser.add_argument("--live", action="store_true", help="answer with the configured model (opt-in, costs tokens)")
+    parser.add_argument("--migrate-core", action="store_true",
+                        help="live: migrate each seeded world's core files before building its agent")
     parser.add_argument("--model", help="live: model catalog key (default: LLM_MODEL or the persisted selection)")
     parser.add_argument("--max-iterations", type=int, default=8, help="live: ReAct iteration limit per turn")
     parser.add_argument("--skip-write-path", action="store_true", help="live: skip the write-path probes")
@@ -87,6 +89,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reasoning", choices=("off", "high"), help="consolidation thinking level (default: off)")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
+    if args.migrate_core and (not args.live or args.consolidation):
+        parser.error("--migrate-core requires --live and cannot be used with --consolidation")
     if args.reasoning is not None and not args.consolidation:
         parser.error("--reasoning requires --consolidation")
 
@@ -122,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
 
             report: dict[str, Any] = run_live(
                 fixture, modes, state_root, model_key=args.model, max_iterations=args.max_iterations,
-                include_write_path=not args.skip_write_path, progress=progress,
+                include_write_path=not args.skip_write_path, migrate_core=args.migrate_core, progress=progress,
             )
         else:
             report = run_offline(fixture, modes, state_root, progress=progress)

@@ -125,8 +125,16 @@ def _reset_session_search_singleton() -> None:
 
 async def _live_scenario(
     scenario: ScenarioSpec, mode: str, paths: StatePaths, now: datetime, client: Any, max_iterations: int,
+    *, migrate_core: bool = False,
 ) -> dict[str, Any]:
     world = seed_world(scenario, now=now, workspace=paths.workspace)
+    if migrate_core:
+        from agent.runtime.memory import MemoryStore
+
+        migration = MemoryStore(paths.memory_db).migrate_core(apply=True)
+        if migration["status"] == "refused":
+            codes = ", ".join(problem["code"] for problem in migration["problems"])
+            raise ValueError(f"core migration refused: {codes}")
     recorder = RequestRecorder()
     bundle = build_agent(mode, RecordingLLM(client, recorder), recorder, paths,
                          session_name=f"session_live_{scenario.id}", max_iterations=max_iterations)
@@ -211,12 +219,13 @@ def run_live(
     model_key: str | None = None,
     max_iterations: int = 8,
     include_write_path: bool = True,
+    migrate_core: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     config, resolved = resolve_live_config(model_key)
     return asyncio.run(_run_live(
         fixture, modes, Path(state_root).resolve(), config, resolved,
-        max_iterations=max_iterations, include_write_path=include_write_path, progress=progress,
+        max_iterations=max_iterations, include_write_path=include_write_path, migrate_core=migrate_core, progress=progress,
     ))
 
 
@@ -229,6 +238,7 @@ async def _run_live(
     *,
     max_iterations: int,
     include_write_path: bool,
+    migrate_core: bool,
     progress: Callable[[str], None] | None,
 ) -> dict[str, Any]:
     # One event loop and one client for the whole run: provider connections and
@@ -237,7 +247,7 @@ async def _run_live(
 
     client = LLMClient(config)
     now = datetime.now().astimezone()
-    report: dict[str, Any] = {"model": model, "modes": {}, "isolation": {"violations": []}}
+    report: dict[str, Any] = {"model": model, "migrate_core": migrate_core, "modes": {}, "isolation": {"violations": []}}
     for mode in modes:
         scenarios: list[dict[str, Any]] = []
         write_path: list[dict[str, Any]] = []
@@ -251,7 +261,8 @@ async def _run_live(
                 _reset_session_search_singleton()
                 try:
                     if kind == "scenario":
-                        scenarios.append(await _live_scenario(job, mode, paths, now, client, max_iterations))
+                        scenarios.append(await _live_scenario(job, mode, paths, now, client, max_iterations,
+                                                              migrate_core=migrate_core))
                     else:
                         write_path.append(await _live_write_path(job, mode, paths, client, max_iterations))
                 except Exception as exc:  # noqa: BLE001 - one failed world must not discard the others
