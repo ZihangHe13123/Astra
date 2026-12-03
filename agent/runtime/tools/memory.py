@@ -8,7 +8,8 @@ from typing import Any, Callable
 
 from ..memory import (
     CONVERSATION_FIELDS, CORE_FILES, CORE_SCOPES, MEMORY_KINDS, MEMORY_SCOPES, MEMORY_SUMMARY_CHARS,
-    STANDING_GROUPS, STANDING_LABELS, WORKING_FIELDS, MemoryStore, _safe_memory_text, current_workspace_key,
+    STANDING_GROUPS, STANDING_LABELS, WORKING_FIELDS, MemoryStore, StandingSectionFull, _safe_memory_text,
+    current_workspace_key,
 )
 from ..memory_records import MemoryRecord
 from ..tool_failure import ToolFailure
@@ -21,6 +22,8 @@ _UNSHOWN_FIELDS = ("goal", "plan", "progress", "artifacts")
 # Writes that persist across conversations, and what can bring outside text into a turn.
 _DURABLE_WRITES = frozenset({"remember", "revise", "core_add"})
 _DEFAULT_SCOPE = "memory"
+_STANDING_FULL_NOTICE = ("Saved, but not kept in view: the standing section is full. "
+                         "Remove or merge standing memories first.")
 _DELIVERED = frozenset({"delegate", "peer_message", "background_run", "background_completion"})
 _INGESTING_GROUPS = frozenset({"web", "browser", "mail", "calendar"})
 # A search shows this many memories, and waits this long for Hindsight's.
@@ -379,10 +382,14 @@ def register_memory_tools(
                     valid_until=str(args.get("valid_until") or "") or None,
                     standing=standing,
                 )
-                if not created:
-                    return (f"Already saved as #{record.record_id[:8]}: {store.memory_summary(record)}. "
-                            "Use revise to change it.")
-                return f"Saved memory #{record.record_id[:8]} ({record.kind}, {scope}): {store.memory_summary(record)}"
+                if created:
+                    result = f"Saved memory #{record.record_id[:8]} ({record.kind}, {scope}): {store.memory_summary(record)}"
+                else:
+                    result = (f"Already saved as #{record.record_id[:8]}: {store.memory_summary(record)}. "
+                              "Use revise to change it.")
+                if standing and not record.metadata.get("standing"):
+                    result += "\n" + _STANDING_FULL_NOTICE
+                return result
             if not memory_id:
                 return _invalid(f"{action} needs memory_id", "Pass the id shown in the memory index.")
             if action == "read":
@@ -399,10 +406,14 @@ def register_memory_tools(
                     return _invalid("Invalid standing group for revise", "Use a group or none only for a non-episode memory.")
                 record = store.revise(memory_id, content=content, summary=summary,
                                       source_session_id=current_session, source_message_id=_source())
+                result = (f"Revised memory #{previous.record_id[:8] if previous else memory_id} "
+                          f"as #{record.record_id[:8]}: {store.memory_summary(record)}")
                 if standing is not None:
-                    store.set_standing(record.record_id, None if standing == "none" else standing, source="memory_tool")
-                return (f"Revised memory #{previous.record_id[:8] if previous else memory_id} "
-                        f"as #{record.record_id[:8]}: {store.memory_summary(record)}")
+                    try:
+                        store.set_standing(record.record_id, None if standing == "none" else standing, source="memory_tool")
+                    except StandingSectionFull:
+                        result += "\n" + _STANDING_FULL_NOTICE
+                return result
             record = store.resolve_record(memory_id, active_only=True)
             if record is None or not store.forget_record(record.record_id):
                 raise ValueError(f"Active memory not found: {memory_id}")

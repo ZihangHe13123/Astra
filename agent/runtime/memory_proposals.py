@@ -37,7 +37,7 @@ from .instance_lock import InstanceAlreadyRunning, InstanceLock
 from .learning_scope import learning_scope_matches
 from .memory import (
     MEMORY_KINDS, MEMORY_SCOPES, MEMORY_SUMMARY_CHARS, STANDING_GROUPS, STANDING_LABELS, STANDING_SECTION_CHARS,
-    MemoryStore, _safe_memory_text, current_workspace_key,
+    MemoryStore, StandingSectionFull, _safe_memory_text, current_workspace_key,
 )
 from .memory_records import MemoryRecord, holds_at, instant
 from .session_recall import configured_session_recall_path
@@ -90,7 +90,7 @@ Standing memories are kept in view in every conversation with their full text. A
 - On remember or revise, add "standing" when the memory belongs there. On revise, "standing": "none" removes it, and leaving it out keeps the current one.
 - standing: change only the group of a saved memory, at most 3 per review; it needs no evidence.
 - A standing memory shows "confirmed", the date it was last confirmed. When a later message changes it, revise it.
-- standing_overflow_chars, when present, is how far the standing section is over its budget: propose merging standing memories or setting less important ones to "none".
+- standing_overflow_chars, when present, is how far the standing section is over its budget: propose merging standing memories or setting less important ones to "none". A promotion that does not fit is not applied.
 
 Rules:
 - Evidence is the ids of the person's own messages (role "user"). Assistant messages are context only.
@@ -109,9 +109,11 @@ Reply with JSON only:
  {"action": "standing", "memory_id": "9c0d1e2f", "standing": "critical|about_user|notes|none", "reason": "..."}
 ]}"""
 
-_STANDING_REVIEW_INSTRUCTIONS = """Review the saved memories as reference data. Return only standing proposals for lasting facts that change how to help the person. Never promote an episode, a one-off event, a plan or small talk.
-Prioritize critical (health, allergies, safety and hard limits, where a mistake could harm the person), then about_user (who the person is, the people in their life and how they relate, where they live or work, lasting preferences), then notes (lasting conventions and facts about their environment the assistant needs every time). Aim to keep the full standing text within 4,800 characters.
-Reply with JSON only: {"proposals": [{"action":"standing","memory_id":"...","standing":"critical|about_user|notes|none","reason":"..."}]}. Return an empty list if no group should change."""
+_STANDING_REVIEW_INSTRUCTIONS = f"""Review the saved memories as reference data. Return only standing proposals for lasting facts that change how to help the person. Never promote an episode, a one-off event, a plan or small talk.
+Prioritize critical (health, allergies, safety and hard limits, where a mistake could harm the person), then about_user (who the person is, the people in their life and how they relate, where they live or work, lasting preferences), then notes (lasting conventions and facts about their environment the assistant needs every time). Aim to keep the full standing text within {STANDING_SECTION_CHARS:,} characters. Promotions that do not fit are not applied.
+Reply with JSON only: {{"proposals": [{{"action":"standing","memory_id":"...","standing":"critical|about_user|notes|none","reason":"..."}}]}}. Return an empty list if no group should change."""
+
+_SAVED_WITHOUT_STANDING = " (saved without standing: the standing section is full)"
 
 
 class ChatClient(Protocol):
@@ -397,6 +399,8 @@ def _standing_proposals(items: list, memories: dict[str, MemoryRecord], targeted
         targeted.add(target.record_id)
         if not backfill and len(changes) == 3:
             break
+    priority = ("none", *STANDING_GROUPS)
+    changes.sort(key=lambda change: priority.index(change[0]["standing"]))
     return changes
 
 
@@ -643,16 +647,25 @@ def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Pa
                                    standing=proposal.get("standing"), standing_source="consolidation",
                                    **source, **dates)
         result = f"Saved #{record.record_id[:8]}: {proposal['summary']}"
+        if proposal.get("standing") and not record.metadata.get("standing"):
+            result += _SAVED_WITHOUT_STANDING
     elif action == "revise":
         record = store.revise(proposal["memory_id"], content=proposal["content"],
                               summary=proposal.get("summary", ""), **source, **dates)
-        if "standing" in proposal:
-            store.set_standing(record.record_id, None if proposal["standing"] == "none" else proposal["standing"],
-                               source="consolidation", reason=proposal.get("reason", ""))
         result = f"Revised #{proposal['memory_id'][:8]} as #{record.record_id[:8]}: {store.memory_summary(record)}"
+        if "standing" in proposal:
+            try:
+                store.set_standing(record.record_id, None if proposal["standing"] == "none" else proposal["standing"],
+                                   source="consolidation", reason=proposal.get("reason", ""))
+            except StandingSectionFull:
+                result += _SAVED_WITHOUT_STANDING
     elif action == "standing":
-        store.set_standing(proposal["memory_id"], None if proposal["standing"] == "none" else proposal["standing"],
-                           source="consolidation", reason=proposal.get("reason", ""))
+        try:
+            store.set_standing(proposal["memory_id"], None if proposal["standing"] == "none" else proposal["standing"],
+                               source="consolidation", reason=proposal.get("reason", ""))
+        except StandingSectionFull:
+            store.record_store.decide_proposal(proposal["id"], "dismissed")
+            return f"P{proposal['id']} was not applied: the standing section is full."
         result = _standing_description(proposal)
     else:
         store.forget_record(proposal["memory_id"])
