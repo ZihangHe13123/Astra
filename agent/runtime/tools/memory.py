@@ -73,10 +73,9 @@ def _list_memories(store: MemoryStore, workspace: str, page: int) -> str | ToolF
         else:
             group = _LIST_KINDS.get(record.kind, "Other")
         sections[group].append(line)
-    if store.core_migrated():
-        for scope in CORE_FILES:
-            sections["Core files"].extend(f"- #{item['id'][:8]} {store._core_summary(item['content'])}"
-                                          for item in store._file_core_items(scope))
+    for scope in CORE_FILES:
+        sections["Core files"].extend(f"- #{item['id'][:8]} {store._core_summary(item['content'])}"
+                                      for item in store._file_core_items(scope))
     if not sections["Core files"]:
         del sections["Core files"]
     counts = ", ".join(f"{name}: {len(lines)}" for name, lines in sections.items())
@@ -506,10 +505,7 @@ def register_memory_tools(
         if action == "status":
             return store.status(current_session)
         if action == "list":
-            from agent.channels.router import active_channel
-
-            workspace = "" if active_channel.get() == "weixin" else (workspace_key or current_workspace_key)()
-            return _list_memories(store, workspace, page)
+            return _list_memories(store, (workspace_key or current_workspace_key)(), page)
         if action == "search":
             return await _search(query)
         if action in {"remember", "revise", "read", "forget"}:

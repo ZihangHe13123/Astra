@@ -27,6 +27,10 @@ def listing(registry, **args):
     return result["output"]
 
 
+def entry_ids(text):
+    return {line.removeprefix("- #")[:8] for line in text.splitlines() if line.startswith("- #")}
+
+
 def test_list_groups_scope_and_undated_core_file(world):
     store, registry = world
     store.migrate_core(apply=True)
@@ -61,13 +65,72 @@ def test_list_groups_scope_and_undated_core_file(world):
     assert all(f"{content}（2026-02-03）" in output for _, content, _ in data)
     assert output.index("Only this project") < output.index("Automatic old observation")
     assert all(value not in output for value in ("Other project", "Expired entry", "Conflicted entry", "Other learning scope", "Forgotten entry"))
+    assert output.endswith("Page 1/1.") and "Next:" not in output
+
+
+@pytest.mark.parametrize("migrated", [False, True], ids=["before-migration", "after-migration"])
+def test_list_pages_include_every_id_in_the_workspace_core_prompt(world, migrated):
+    store, registry = world
+    store.add_core("memory", "Original core convention")
+    store.add_core("user", "Original core preference")
+    if migrated:
+        assert store.migrate_core(apply=True)["status"] == "migrated"
+        for name in ("MEMORY.md", "USER.md"):
+            (store.core_dir / name).write_text(f"Manual entry in {name}\n", encoding="utf-8")
+    standing, _ = store.remember(kind="preference", summary="Standing convention", standing="notes")
+    project, _ = store.remember(kind="episode", summary="Project decision", scope="project", workspace_key="project-a")
+    for i in range(40):
+        store.add_record(kind="observation", content=f"Legacy observation {i}")
+
+    prompt_ids = entry_ids(store.format_core_prompt("project-a"))
+    files = [entry for scope in ("memory", "user") for entry in store._file_core_items(scope)]
+    assert len(files) == 2
+    assert {entry["id"][:8] for entry in files} | {standing.record_id[:8], project.record_id[:8]} <= prompt_ids
+    first = listing(registry)
+    second = listing(registry, page=2)
+    assert first.endswith('Page 1/2. Next: memory(action="list", page=2)') and second.endswith("Page 2/2.")
+    assert project.record_id[:8] in entry_ids(second)
+    assert prompt_ids <= entry_ids(first) | entry_ids(second)
+    assert all(f"- #{entry['id'][:8]} {entry['content']}" in first.splitlines() for entry in files)
+
+
+def test_weixin_lists_the_same_workspace_as_the_host_and_search(tmp_path, monkeypatch):
+    host = tmp_path / "personal-thread"
+    host.mkdir()
+    monkeypatch.chdir(host)
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_EMBEDDING", "off")
+    workspace = memory.current_workspace_key()
+    assert workspace
+    store = MemoryStore(tmp_path / "memory.db")
+    project, _ = store.remember(kind="preference", summary="Tidepool project convention", standing="notes",
+                                scope="project", workspace_key=workspace)
+    registry = ToolRegistry()
+    register_memory_tools(registry, store, session_id=lambda: "s")
+    normal = listing(registry)
+    assert project.record_id[:8] in entry_ids(normal)
+    assert f"Standing section: {len(store.standing_block(workspace)[0])}/" in normal.splitlines()[0]
     token = active_channel.set("weixin")
     try:
+        search = call(registry, action="search", query="Tidepool")
         weixin = listing(registry)
     finally:
         active_channel.reset(token)
-    assert "Observations: 1" in weixin.splitlines()[0] and "Only this project" not in weixin
-    assert "Automatic old observation" in weixin and "Page 1/1." in weixin and "Next:" not in weixin
+    assert not search["error"] and f"#{project.record_id[:8]}" in search["output"]
+    assert weixin.encode() == normal.encode()
+
+
+@pytest.mark.parametrize("workspace", ["", "project-a"], ids=["global-only", "project-a"])
+def test_list_only_includes_project_memories_from_the_resolved_workspace(tmp_path, workspace):
+    store = MemoryStore(tmp_path / "memory.db")
+    common, _ = store.remember(kind="user_fact", summary="Global fact")
+    local, _ = store.remember(kind="user_fact", summary="First project", scope="project", workspace_key="project-a")
+    store.remember(kind="user_fact", summary="Second project", scope="project", workspace_key="project-b")
+    registry = ToolRegistry()
+    register_memory_tools(registry, store, session_id=lambda: "s", workspace_key=lambda: workspace)
+    expected = {common.record_id[:8]}
+    if workspace == "project-a":
+        expected.add(local.record_id[:8])
+    assert entry_ids(listing(registry)) == expected
 
 
 def test_standing_order_and_hidden_marker_match_the_rendered_section(world, monkeypatch):
