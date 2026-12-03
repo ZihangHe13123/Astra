@@ -160,6 +160,16 @@ test("another Astra session's message is a notice, never the user's words", () =
   assert.equal(state.messages[0].role, "system");
 });
 
+test("standing memory notices show the change and its origin", () => {
+  const base = { type: "memory_notice", event: "standing", memory_id: "0123456789abcdef",
+    summary: "常用中文", kind: "preference", scope: "global" } as const;
+  let state = projectEvent(initialSession("a"), { ...base, standing: "critical", previous_standing: "" });
+  state = projectEvent(state, { ...base, standing: "", previous_standing: "about_user", origin: "consolidation" });
+  assert.deepEqual(state.messages.map(m => m.content), [
+    "常驻记忆：设为「必须知道」：常用中文（#01234567）", "记忆整理 · 常驻记忆：取消「关于你」：常用中文（#01234567）",
+  ]);
+});
+
 test("saved memories and the ones a turn recalls are shown as notices", () => {
   let state = projectEvent(initialSession("a"), { type: "memory_notice", event: "saved", memory_id: "0123456789abcdef", summary: "Prefers file:line citations", kind: "preference", scope: "global" });
   state = projectEvent(state, { type: "memory_notice", event: "revised", memory_id: "fedcba9876543210", summary: "Parking moved to B2", kind: "user_fact", scope: "project", previous_id: "0123456789abcdef" });

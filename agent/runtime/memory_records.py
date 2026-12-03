@@ -8,10 +8,10 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from agent.runtime.sqlite_wal import enable_wal
 from agent.runtime.time_utils import user_zone
@@ -398,15 +398,44 @@ class MemoryRecordRepository:
                 """,
                 values,
             )
-        record = self.get(values["id"])
-        if record is None:
-            raise RuntimeError("memory record insert was not persisted")
-        return record
+            if metadata and metadata.get("standing"):
+                self._save_standing_change(db, values["id"], metadata)
+            row = db.execute("SELECT * FROM memory_records WHERE id=?", (values["id"],)).fetchone()
+            return self._from_row(row)
 
     def get(self, record_id: str) -> MemoryRecord | None:
         with self._lock, self._connection() as db:
             row = db.execute("SELECT * FROM memory_records WHERE id=?", (str(record_id),)).fetchone()
         return self._from_row(row) if row else None
+
+    @staticmethod
+    def _save_standing_change(db: sqlite3.Connection, record_id: str, metadata: dict[str, Any]) -> None:
+        events = metadata.get("lifecycle_events")
+        if not isinstance(events, list) or not events or not isinstance(events[-1], dict):
+            return
+        event = events[-1]
+        if event.get("event") == "standing" and {"at", "source", "to"} <= event.keys():
+            change = {"at": event["at"], "source": event["source"], "memory_id": record_id, "to": event["to"]}
+            db.execute("INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('standing_last_change', ?)",
+                       (json.dumps(change, ensure_ascii=False),))
+
+    def update_metadata(
+        self, record_id: str, metadata: dict[str, Any] | Callable[[MemoryRecord], dict[str, Any]],
+    ) -> MemoryRecord:
+        """Update an active record in place. A transform sees the latest committed metadata."""
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM memory_records WHERE id=? AND status='active'", (record_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Active memory not found: {record_id}")
+            record = self._from_row(row)
+            updated = metadata(record) if callable(metadata) else metadata
+            if record.metadata != updated:
+                db.execute("UPDATE memory_records SET metadata_json=? WHERE id=?",
+                           (json.dumps(updated, ensure_ascii=False, sort_keys=True), record_id))
+                if record.metadata.get("standing") != updated.get("standing"):
+                    self._save_standing_change(db, record_id, updated)
+            return replace(record, metadata=updated)
 
     def list_records(self, *, status: str = "", limit: int | None = 1000) -> list[MemoryRecord]:
         """List records without invoking FTS ranking.
