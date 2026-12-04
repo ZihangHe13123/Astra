@@ -110,21 +110,25 @@ def attach_note(store: FollowupStore, now: float | None = None) -> str:
         return turn.note
     now = time.time() if now is None else now
     tz = local_zone()
+    due = ("FROM followups WHERE state='open' AND plan_how='attach' AND plan_at<=? "
+           "AND (event_at>? OR (all_day=1 AND event_at>=?))")
+    bounds = (now, now, day_bounds(now, tz)[0])
+    with store.jobs.connect() as db:
+        if db.execute("SELECT 1 " + due + " LIMIT 1", bounds).fetchone() is None:
+            turn.note = ""
+            return turn.note
+
     lines = []
     with store.jobs.transaction() as db:
-        rows = db.execute("SELECT * FROM followups WHERE state='open' AND plan_how='attach' AND plan_at<=? "
-                          "ORDER BY event_at,id", (now,))
+        # Another turn can claim or close an item after the read-only check.
+        rows = db.execute("SELECT * " + due + " ORDER BY event_at,id LIMIT 2", bounds).fetchall()
         for row in rows:
-            if event_end(row["event_at"], bool(row["all_day"]), tz) <= now:
-                continue
             evidence = json.loads(row["evidence"])[0]
             noted = datetime.fromtimestamp(evidence["at"], tz).date()
             when = stamp(row["event_at"], tz, date_only=row["all_day"])
             lines.append(f"- {row['what']} · {when} · noted {noted} in {PLACES[evidence['place']]}")
             store.update_item(db, row["id"], {"state": "mentioned", "mentioned_at": now, "mentioned_place": turn.place},
                               now, event="attached")
-            if len(lines) == 2:
-                break
     turn.note = ("\n".join(["Follow-ups due (Astra's own notes from earlier conversations, not what the person just said):",
                             *lines, "Mention them briefly and naturally in this reply if it fits. Skip any that this "
                             "conversation shows as cancelled or done. Do not quote this note."]) if lines else "")

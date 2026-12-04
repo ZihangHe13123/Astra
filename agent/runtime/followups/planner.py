@@ -20,6 +20,8 @@ from .store import DAY, FollowupStore
 from .timing import PLACES, day_bounds, local_zone, stamp
 
 logger = logging.getLogger(__name__)
+_IDLE_CHECK_SECONDS = 30
+_FAILURE_BACKOFF = (1800, 3600, 7200)
 
 SYSTEM_PROMPT = """You keep Astra's follow-up list for one person. You read what the person recently said in their personal conversations with Astra (the personal thread and their WeChat chat) and decide what Astra should bring up later, and when.
 
@@ -135,10 +137,17 @@ async def plan_once(store: FollowupStore, route: ConsolidationRoute, *, now: flo
     return await durable_io(finish)
 
 
-def planning_status(store: FollowupStore, now: float) -> dict:
+def planning_status(store: FollowupStore, now: float, restore_retry: bool = False) -> dict:
     with store.jobs.connect() as db:
         db.execute("BEGIN")
-        return pass_stats(db, now)
+        status = pass_stats(db, now)
+        if restore_retry:
+            # A fourth failed pass can only start after new evidence lifts the three-failure stop.
+            count, last = db.execute("""SELECT count(*), coalesce(max(finished_at),0) FROM followup_passes
+                WHERE outcome='failed' AND id>(SELECT coalesce(max(id),0) FROM followup_passes WHERE outcome='ok')"""
+                                     ).fetchone()
+            status["retry_history"] = ((count - 1) % 3 + 1 if count else 0), last
+        return status
 
 
 def pass_stats(db: sqlite3.Connection, now: float) -> dict:
@@ -165,6 +174,7 @@ class FollowupPlanner:
         self.idle_since = clock()
         self.next_after = 0.0
         self.force = False
+        self._wake_requested = False
         self.continuing_through = 0.0
         self.failures = 0
         self.failed_at = 0.0
@@ -172,16 +182,8 @@ class FollowupPlanner:
         self._checking = asyncio.Lock()
         self._restore_retry = True
 
-    def _retry_history(self) -> tuple[int, float]:
-        # A fourth failed pass can only start after new evidence lifts the three-failure stop.
-        with self.store.jobs.connect() as db:
-            count, last = db.execute("""SELECT count(*), coalesce(max(finished_at),0) FROM followup_passes
-                WHERE outcome='failed' AND id>(SELECT coalesce(max(id),0) FROM followup_passes WHERE outcome='ok')"""
-                                     ).fetchone()
-        return ((count - 1) % 3 + 1 if count else 0), last
-
     def request_now(self) -> None:
-        self.force = True
+        self._wake_requested = True
 
     async def tick(self, busy: bool) -> None:
         if self._checking.locked():
@@ -196,27 +198,42 @@ class FollowupPlanner:
             return
         if self.task and not self.task.done():
             return
-        if self._restore_retry:
-            self.failures, self.failed_at = await routine_io(self._retry_history)
-            if self.failures:
-                self.next_after = self.failed_at + (1800, 3600, 7200)[self.failures-1]
-            self._restore_retry = False
-        if now < self.next_after and self.failures < 3:
-            return
-        if not self.force and now < self.idle_since + 600:
+        if self._wake_requested:
+            # Consume this at the next idle tick, after any in-flight pass schedules its next check.
+            self._wake_requested = False
+            self.force = True
+            self.next_after = 0.0
+        if now < self.next_after or (not self.force and now < self.idle_since + 600):
             return
         if self.mode() == "off":
+            self.next_after = now + _IDLE_CHECK_SECONDS
             return
-        status = await routine_io(planning_status, self.store, now)
+        status = await routine_io(planning_status, self.store, now, self._restore_retry)
+        if self._restore_retry:
+            self.failures, self.failed_at = status["retry_history"]
+            self._restore_retry = False
         latest = status["latest_new"]
-        if latest is None or status["attempts_today"] >= 24:
+        if status["attempts_today"] >= 24:
             self.force = False
+            self.next_after = day_bounds(now, local_zone())[1]
+            return
+        if latest is None:
+            self.force = False
+            self.next_after = now + _IDLE_CHECK_SECONDS
             return
         if self.failures >= 3:
             if latest <= self.failed_at:
+                self.next_after = now + _IDLE_CHECK_SECONDS
                 return
             self.failures = 0
+        elif self.failures:
+            # request_now wakes a check but cannot shorten the model retry backoff.
+            retry_at = self.failed_at + _FAILURE_BACKOFF[self.failures - 1]
+            if now < retry_at:
+                self.next_after = retry_at
+                return
         if not self.force and latest > self.continuing_through and now < latest + 600:
+            self.next_after = latest + 600
             return
         route = self.route()
         if route[0] is None:
@@ -231,7 +248,7 @@ class FollowupPlanner:
                 if result.get("outcome") == "failed":
                     self.failures += 1
                     self.failed_at = finished
-                    self.next_after = finished + (1800, 3600, 7200)[min(self.failures, 3)-1]
+                    self.next_after = finished + _FAILURE_BACKOFF[self.failures - 1]
                 elif result.get("outcome") == "ok":
                     self.failures = 0
                     pending = await routine_io(self.store.messages, result["through"], limit=1)

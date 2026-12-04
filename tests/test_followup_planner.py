@@ -152,6 +152,140 @@ def test_failures_keep_cursor_and_revocation_prevents_dispatch(store):
         assert [r[0] for r in db.execute("SELECT outcome FROM followup_passes")] == ["failed"]
 
 
+@pytest.mark.parametrize("state", ["empty", "off", "daily_cap", "stopped"])
+def test_idle_ticks_bound_settings_and_database_reads(store, monkeypatch, state):
+    from agent.cli.followup_preferences import load_followups_mode, set_preference
+    from agent.runtime.followups import planner as planning
+
+    clock = [NOW - 600]
+    settings_reads, status_reads = [], []
+    script = Script({})
+    route = Mock(return_value=(script, "fake", lambda: ""))
+    status = planning.planning_status
+    if state == "off":
+        set_preference("off")
+        store.record_message("personal", "约定", at=NOW - 1200)
+    elif state == "stopped":
+        store.record_message("personal", "约定", at=NOW - 4 * 3600)
+    with store.jobs.transaction() as db:
+        if state == "daily_cap":
+            for _ in range(24):
+                store.record_pass(db, started_at=NOW - 600, finished_at=NOW - 600, outcome="ok")
+        elif state == "stopped":
+            for i in range(3):
+                store.record_pass(db, started_at=NOW - 3 * 3600 + i, finished_at=NOW - 3 * 3600 + i, outcome="failed")
+
+    def read_mode():
+        settings_reads.append(clock[0])
+        # Bound the real file/SQLite I/O on a regression as well as in normal runs.
+        if clock[0] < NOW + 7200:
+            assert len(settings_reads) <= 240
+        return load_followups_mode()
+
+    def read_status(*args):
+        status_reads.append(clock[0])
+        if clock[0] < NOW + 7200:
+            assert len(status_reads) <= 240
+        return status(*args)
+
+    connections = Mock(wraps=store.jobs.connect)
+    monkeypatch.setattr(store.jobs, "connect", connections)
+    monkeypatch.setattr(planning, "planning_status", read_status)
+    planner = planning.FollowupPlanner(store, route=route, mode=read_mode, clock=lambda: clock[0])
+
+    async def run():
+        for index in range(2 * 3600 * 4):
+            clock[0] = NOW + index / 4
+            await planner.tick(False)
+        route.assert_not_called()
+        assert not script.requests and settings_reads[0] == NOW
+        assert connections.call_count == len(status_reads)
+        assert all(b - a >= 30 for a, b in zip(settings_reads, settings_reads[1:]))
+        if state == "off":
+            assert not status_reads
+        else:
+            assert status_reads == settings_reads
+        if state == "daily_cap":
+            midnight = ts("2026-12-05 00:00")
+            store.record_message("weixin", "下一批", at=NOW + 7200)
+            clock[0] = midnight - 0.25
+            await planner.tick(False)
+            assert settings_reads == status_reads == [NOW]
+            clock[0] = midnight
+            await planner.tick(False)
+            assert planner.task is not None
+            await planner.task
+            assert settings_reads == status_reads == [NOW, midnight]
+            assert len(script.requests) == 1
+
+    asyncio.run(run())
+
+
+def test_recent_message_is_checked_at_its_ten_minute_deadline(store, monkeypatch):
+    from agent.runtime.followups import planner as planning
+
+    clock = [NOW - 600]
+    latest = NOW - 5
+    store.record_message("weixin", "约定", at=latest)
+    script = Script({})
+    check = Mock(wraps=planning.planning_status)
+    monkeypatch.setattr(planning, "planning_status", check)
+    mode = Mock(return_value="on")
+    planner = planning.FollowupPlanner(store, route=lambda: (script, "fake", lambda: ""), mode=mode, clock=lambda: clock[0])
+
+    async def run():
+        clock[0] = NOW
+        for _ in range(int((latest + 600 - NOW) * 4)):
+            await planner.tick(False)
+            clock[0] += 0.25
+        assert mode.call_count == check.call_count == 1 and not script.requests
+        await planner.tick(False)
+        assert planner.task is not None
+        await planner.task
+        assert mode.call_count == check.call_count == 2 and len(script.requests) == 1
+
+    asyncio.run(run())
+
+
+def test_request_now_wakes_the_next_idle_tick_after_route_or_batch_waits(store):
+    from agent.runtime.followups.planner import FollowupPlanner
+
+    clock = [NOW]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Held(Script):
+        async def chat_limited(self, messages, **options):
+            entered.set()
+            await release.wait()
+            return await super().chat_limited(messages, **options)
+
+    script = Held({})
+    route = Mock(return_value=(None, "no_model", ""))
+    store.record_message("personal", "新约定", at=NOW)
+    planner = FollowupPlanner(store, route=route, clock=lambda: clock[0])
+
+    async def run():
+        planner.request_now()
+        await planner.tick(False)
+        route.assert_called_once()
+        route.return_value = (script, "fake", lambda: "")
+        planner.request_now()
+        clock[0] += 0.25
+        await planner.tick(False)
+        assert planner.task is not None
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        store.record_message("personal", "又一条", at=clock[0])
+        planner.request_now()  # The finishing pass will schedule a 120-second batch wait.
+        release.set()
+        await planner.task
+        clock[0] += 0.25
+        await planner.tick(False)
+        await planner.task
+        assert [len(payload["new_messages"]) for payload, _ in script.requests] == [1, 1]
+
+    asyncio.run(run())
+
+
 def test_scheduler_idle_batch_wait_failures_pause_and_request_now(store):
     from agent.runtime.followups.planner import FollowupPlanner
 

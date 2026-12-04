@@ -162,6 +162,24 @@ def test_fire_checks_interaction_daily_cap_quiet_and_local_event_end(store, case
     assert store.jobs.jobs() == []
 
 
+def test_attachment_with_no_eligible_item_returns_while_another_writer_holds_the_lock(store):
+    from agent.runtime.followups.delivery import attach_note
+    from agent.runtime.followups.turns import followup_turn
+
+    seed(store, what="还没到提及时间", plan_how="attach", plan_at=NOW + 1)
+    seed(store, what="已到钟点", plan_how="attach", event_at=NOW)
+    seed(store, what="昨天的全天事件", all_day=True, plan_how="attach", event_at=ts("2026-12-03 00:00"))
+    seed(store, what="单独推送", plan_how="push")
+    # This independent connection keeps BEGIN IMMEDIATE until attach_note has returned.
+    with store.jobs.transaction(), followup_turn("personal"):
+        assert attach_note(store, NOW) == ""
+
+    today = seed(store, what="今天的全天事件", all_day=True, plan_how="attach", event_at=ts("2026-12-04 00:00"))
+    with followup_turn("personal"):
+        assert "今天的全天事件" in attach_note(store, NOW)
+    assert store.item(today)["state"] == "mentioned"
+
+
 def test_personal_and_weixin_share_atomic_two_item_attachment_and_repeated_provider_reads(store):
     from agent.runtime.followups.delivery import attach_note
     from agent.runtime.followups.turns import followup_turn
