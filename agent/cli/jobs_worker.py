@@ -6,11 +6,16 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import signal
 import sys
 import threading
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agent.runtime.llm import LLMClient
 
 from agent.runtime.jobs.store import MAX_OUTPUT, NO_UPDATE, SERIES_WINDOW, STOPPED_EARLY, JobStore
 from agent.runtime.usage import (
@@ -28,6 +33,38 @@ SERIES_OUTPUT_CHARS = 3000
 WEB_TOOLS = frozenset({"search_web", "fetch_url", "search_status"})
 
 
+async def _close_client(client: LLMClient) -> None:
+    provider_client = getattr(client.provider, "client", None)
+    close = getattr(provider_client, "close", None)
+    if callable(close):
+        result = close()
+        if asyncio.iscoroutine(result):
+            await result
+
+
+async def _write_followup(store: JobStore, run: dict, client: LLMClient, progress: Path) -> None:
+    from agent.runtime.followups.delivery import WORKER_PROMPT, worker_text
+    from agent.runtime.usage import usage_context
+
+    request = [{"role": "system", "content": WORKER_PROMPT},
+               {"role": "user", "content": worker_text(store, run["spec"]["followup_id"])}]
+    output, usage = "", {}
+    # One model response, with no tools or saved conversation. The working directory stays empty.
+    try:
+        with usage_context(source="job", session=f"job:{run['job_id']}"):
+            async with asyncio.timeout(run["spec"]["timeout_seconds"]):
+                async for event in client.chat_stream(request):
+                    progress.touch()
+                    if event["type"] == "done":
+                        output = str(event.get("content") or "")[:MAX_OUTPUT]
+                        usage = event.get("usage") or {}
+        quiet = re.sub(r"^[`*.\s]+|[`*.\s]+$", "", output) == "SKIP"
+        store.finish(run["id"], "completed" if output.strip() else "failed", output=output, quiet=quiet,
+                     detail="" if output.strip() else "scheduled_check_returned_no_result", usage=usage)
+    finally:
+        await _close_client(client)
+
+
 async def run_check(store: JobStore, run: dict) -> None:
     # Import and resolve provider configuration only after home/ownership is fixed.
     from agent.cli.connections import is_local_url
@@ -43,6 +80,7 @@ async def run_check(store: JobStore, run: dict) -> None:
     from agent.sandbox.local import LocalSandbox
 
     spec = run["spec"]
+    followup = spec["kind"] == "followup"
     root = store.run_dir(run["id"])
     progress = root / "progress"
     progress.touch()
@@ -70,6 +108,14 @@ async def run_check(store: JobStore, run: dict) -> None:
     config = LLMConfig(provider=profile.provider, model=profile.model_id or entry.key,
                        api_key=key, base_url=profile.base_url, context_limit=profile.context_limit,
                        capabilities=profile.capabilities, **profile.generation_settings())
+    try:
+        install_usage_ledger(UsageLedger(preferences=UsagePreferences(default_settings_path())))
+    except Exception:  # noqa: BLE001 - accounting is optional; the check is not
+        install_usage_ledger(None)
+    if followup:
+        config.max_retries = 0
+        await _write_followup(store, run, LLMClient(config), progress)
+        return
     sandbox = LocalSandbox(timeout=30, workdir=spec["workdir"])
     source = ToolRegistry(artifact_dir=root / "tool-results")
     register_file_tools(source, workdir=spec["workdir"], sandbox=sandbox)
@@ -122,10 +168,6 @@ async def run_check(store: JobStore, run: dict) -> None:
     stopped_early = ""
     last_progress = 0.0
     # This run's model requests count toward today's usage and budget, as a scheduled job's.
-    try:
-        install_usage_ledger(UsageLedger(preferences=UsagePreferences(default_settings_path())))
-    except Exception:  # noqa: BLE001 - accounting is optional; the check is not
-        install_usage_ledger(None)
     usage_tokens = set_usage_context(source="job", session=f"job:{run['job_id']}")
     try:
         text = f"Original user request:\n{spec['original_request']}\n\nScheduled check:\n{spec['prompt']}"
@@ -200,12 +242,7 @@ async def run_check(store: JobStore, run: dict) -> None:
         agent.end_session("scheduled_job_finished")
         await agent.close_external_memory()
         await sandbox.close()
-        provider_client = getattr(client.provider, "client", None)
-        close = getattr(provider_client, "close", None)
-        if callable(close):
-            result = close()
-            if asyncio.iscoroutine(result):
-                await result
+        await _close_client(client)
 
 
 async def run_with_shutdown(store: JobStore, run: dict) -> None:

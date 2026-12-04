@@ -22,8 +22,8 @@ def _evidence(rows: list[dict]) -> str:
 
 
 class FollowupStore:
-    def __init__(self, home: Path):
-        self.jobs = JobStore(home)
+    def __init__(self, home: Path | JobStore):
+        self.jobs = home if isinstance(home, JobStore) else JobStore(home)
 
     @staticmethod
     def prune_evidence(db: sqlite3.Connection, now: float) -> None:
@@ -93,6 +93,9 @@ class FollowupStore:
         return bool(changed)
 
     def close_item(self, db: sqlite3.Connection, identity: str, reason: str, now: float) -> bool:
+        db.execute("""UPDATE jobs SET state='removed' WHERE state='enabled' AND id=(
+                   SELECT job_id FROM followups WHERE id=? AND state='firing')
+                   AND NOT EXISTS (SELECT 1 FROM runs WHERE job_id=jobs.id)""", (identity,))
         return self.update_item(db, identity, {"state": "closed", "closed_reason": reason}, now,
                                 event="closed", reason=reason)
 

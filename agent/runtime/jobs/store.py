@@ -305,13 +305,37 @@ class JobStore:
             spec["trigger"] = trigger
         if series:
             spec["series"] = series
-        identity = uuid.uuid4().hex
         with self.transaction() as db:
-            db.execute("INSERT INTO jobs (id,name,spec,state,next_at,interval_seconds,grace_seconds,created_at,"
-                       "active_since) VALUES (?,?,?,'enabled',?,?,?,?,?)",
-                       (identity, spec["name"], json.dumps(spec), next_at, interval_seconds, grace_seconds, now, now))
+            identity = self._insert_job(db, spec, next_at, interval_seconds, grace_seconds, now)
         self._sync_active()
         return self.job(identity)
+
+    @staticmethod
+    def _insert_job(db: sqlite3.Connection, spec: dict, next_at: float, interval: float, grace: float,
+                    now: float) -> str:
+        identity = uuid.uuid4().hex
+        db.execute("INSERT INTO jobs (id,name,spec,state,next_at,interval_seconds,grace_seconds,created_at,"
+                   "active_since) VALUES (?,?,?,'enabled',?,?,?,?,?)",
+                   (identity, spec["name"], json.dumps(spec), next_at, interval, grace, now, now))
+        return identity
+
+    def add_followup(self, db: sqlite3.Connection, item: sqlite3.Row, now: float, *, today: bool) -> str:
+        """Create the internal one-shot in the transaction that claims its item."""
+        directory = self.root / "followup-empty"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if directory.is_symlink() or any(directory.iterdir()):
+            raise ValueError("The follow-up workspace must be an empty directory.")
+        label = f"跟进事项 {item['id']}"
+        spec = {"kind": "followup", "followup_id": item["id"], "name": item["what"], "prompt": label,
+                "original_request": f"{label}：{item['what']}", "workdir": str(directory), "model": "",
+                "max_iterations": 2, "timeout_seconds": 300, "idle_seconds": 120, "notify": "always",
+                "web": False, "mail": False, "read_calendar": False, "targets": ["desktop"] if today else []}
+        return self._insert_job(db, spec, now, 0, 3600, now)
+
+    def followup_closed(self, identity: str) -> bool:
+        with self.connect() as db:
+            row = db.execute("SELECT state FROM followups WHERE id=?", (identity,)).fetchone()
+        return row is None or row["state"] == "closed"
 
     @staticmethod
     def _schedule(calendar: dict | None, interval_seconds: float, next_at: float | None,
@@ -716,7 +740,10 @@ class JobStore:
                 # Quiet results and records of missed slots stay in the inbox only.
                 if run["quiet"] or (run["state"] == "skipped" and run["skipped_count"]):
                     continue
-                for target in (*json.loads(run["spec"]).get("targets", PUSH_TARGETS), THREAD_TARGET):
+                spec = json.loads(run["spec"])
+                if spec["kind"] == "followup" and run["state"] != "completed":
+                    continue
+                for target in (*spec.get("targets", PUSH_TARGETS), THREAD_TARGET):
                     db.execute("INSERT OR IGNORE INTO pushes (run_id,target,state,next_try,updated_at) "
                                "VALUES (?,?,'pending',?,?)", (run["id"], target, now, now))
         if pending:

@@ -14,6 +14,7 @@ from dataclasses import replace
 from typing import Any, NamedTuple, Protocol
 from pathlib import Path
 
+from agent.runtime.followups.turns import followup_turn
 from agent.core.msg import ContentBlock, Msg
 from agent.runtime import conversation_folder
 from agent.runtime.tools.grants import enter_grant_space, leave_grant_space
@@ -97,7 +98,7 @@ class AgentChannelRouter:
                  model_for: Callable[[str], Any] | None = None, tasks: Any = None,
                  work_settings: Callable[[], Mapping[str, Any]] | None = None,
                  archive: ChannelArchive | None = None,
-                 on_weixin_message: Callable[[AgentContext, ChannelMessage], None] | None = None):
+                 on_weixin_message: Callable[[AgentContext, ChannelMessage], str | None] | None = None):
         self.agent = agent
         self.turn_lock = turn_lock
         self.session_root = Path(session_root)
@@ -380,8 +381,9 @@ class AgentChannelRouter:
             hidden_token = None
             try:
                 self._use_turn_settings(saved, restricted)
+                followup_place = ""
                 if self.on_weixin_message is not None and message.channel == "weixin" and not message.is_group:
-                    self.on_weixin_message(context, message)
+                    followup_place = self.on_weixin_message(context, message) or ""
                 content = message.text
                 if message.is_group and message.sender_name:
                     content = f"[QQ 群成员 {message.sender_name}]\n{content}"
@@ -423,27 +425,28 @@ class AgentChannelRouter:
                     # session_search must not hand this turn its own request back.
                     hidden_token = hide_turn_messages(await self._archive_message(
                         session_name, context, "user", msg.get_text() or "(empty message)"))
-                async for event in self.agent.reply_stream(msg):
-                    if event.get("type") == "chunk":
-                        chunk = str(event.get("content") or "")
-                        chunks.append(chunk)
-                        phase_chunks.append(chunk)
-                        if archive_turn:
-                            archive_chunks.append(chunk)
-                    elif event.get("type") == "tool_calls":
-                        # A ReAct tool call closes the current assistant phase.
-                        # Send its prose now instead of holding every phase until
-                        # the entire tool/task loop completes.
-                        await flush_phase()
-                    elif event.get("type") == "error":
-                        chunk = f"[Error: {event.get('message', 'Request failed')}]"
-                        if event.get("recoverable"):
-                            # The runtime discarded a response and asked again, or stopped the tools and
-                            # answers from what it has. That is for the person only if no answer follows.
-                            notice = chunk
-                        elif not chunks:
+                with followup_turn(followup_place):
+                    async for event in self.agent.reply_stream(msg):
+                        if event.get("type") == "chunk":
+                            chunk = str(event.get("content") or "")
                             chunks.append(chunk)
                             phase_chunks.append(chunk)
+                            if archive_turn:
+                                archive_chunks.append(chunk)
+                        elif event.get("type") == "tool_calls":
+                            # A ReAct tool call closes the current assistant phase.
+                            # Send its prose now instead of holding every phase until
+                            # the entire tool/task loop completes.
+                            await flush_phase()
+                        elif event.get("type") == "error":
+                            chunk = f"[Error: {event.get('message', 'Request failed')}]"
+                            if event.get("recoverable"):
+                                # The runtime discarded a response and asked again, or stopped the tools and
+                                # answers from what it has. That is for the person only if no answer follows.
+                                notice = chunk
+                            elif not chunks:
+                                chunks.append(chunk)
+                                phase_chunks.append(chunk)
                 if notice and not chunks:
                     chunks.append(notice)
                     phase_chunks.append(notice)

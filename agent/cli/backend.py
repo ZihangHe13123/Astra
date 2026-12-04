@@ -105,6 +105,7 @@ from agent.cli.history import history_tool_results
 from agent.runtime.event_stream import RuntimeEventStream
 from agent.runtime.event_writer import OrderedEventWriter
 from agent.cli.followup_ingress import PersonalMessages
+from agent.runtime.followups.turns import followup_turn, personal_turn_place, weixin_turn_place
 from agent.runtime.async_io import durable_io, routine_io
 from agent.runtime.latency import RuntimeProfiler, current_profiler, profile_request
 from agent.runtime.user_questions import UserQuestionBroker
@@ -1353,20 +1354,23 @@ async def _main(startup_started: float):
 
     personal_messages = PersonalMessages(state_dir())
 
-    def remember_human_message(context: AgentContext, text: str) -> None:
+    def remember_human_message(context: AgentContext, text: str, *, original_input: bool = False) -> None:
         if context.session_path:
             scope = (context.session_path, context.branch_id)
             latest_human_messages[scope] = text
             tools.clear_private_reads(scope)
-            if channel_host and personal_thread and not active_channel.get() and Path(context.session_path).stem == "personal":
+            if (original_input and channel_host and personal_thread and not active_channel.get()
+                    and Path(context.session_path).stem == "personal"):
                 personal_messages.accept("personal", text)
 
-    def remember_weixin_message(context: AgentContext, message: ChannelMessage) -> None:
+    def remember_weixin_message(context: AgentContext, message: ChannelMessage) -> str:
         manager = channel_manager_holder.get("manager")
         adapter = manager.weixin() if manager is not None else None
-        if adapter is not None and not message.is_group and message.sender_id and message.sender_id == adapter.owner():
+        place = weixin_turn_place(message, adapter.owner() or "") if adapter is not None else ""
+        if place:
             remember_human_message(context, message.text)
             personal_messages.accept("weixin", message.text)
+        return place
 
     def capture_approval_snapshot(request: dict, tool: ToolDef, args: dict) -> ReviewInput | None:
         generation = tools.approval_generation if tools.approval_tier == "auto" else None
@@ -2916,10 +2920,13 @@ async def _main(startup_started: float):
     followup_planner = None
     if channel_host and personal_thread:
         from agent.cli.followup_preferences import followup_route, load_followups_mode, load_reasoning
+        from agent.runtime.followups.delivery import attach_note
         from agent.runtime.followups.planner import FollowupPlanner
         from agent.runtime.followups.store import FollowupStore
 
-        followup_planner = FollowupPlanner(FollowupStore(state_dir()), route=followup_route,
+        followup_store = FollowupStore(state_dir())
+        agent.runtime_turn_context_provider = lambda: attach_note(followup_store)
+        followup_planner = FollowupPlanner(followup_store, route=followup_route,
                                           mode=load_followups_mode, reasoning=load_reasoning)
     if channel_host:
         # WeChat and QQ turns run here, and they send files back.
@@ -2982,9 +2989,9 @@ async def _main(startup_started: float):
     _reply_done = False  # True once {"type": "done"} is sent; post-processing may still run
     _response_regenerating = False
     # Messages sent into a running turn as steering: (its request id, message, text).
-    steering_inputs: list[tuple[str, Msg, str]] = []
+    steering_inputs: list[tuple[str, Msg, str, bool]] = []
     # Accepted messages that still wait for a turn of their own, oldest first.
-    waiting_inputs: list[tuple[Msg, str, dict | None]] = []
+    waiting_inputs: list[tuple[Msg, str, dict | None, bool]] = []
 
     def _not_run(msg: Msg, reason: str) -> None:
         sid = msg.metadata.get("submission_id")
@@ -3003,11 +3010,11 @@ async def _main(startup_started: float):
         undelivered = agent.take_undelivered_steering(request_id)
         sent = [item for item in steering_inputs if item[0] == request_id]
         steering_inputs[:] = [item for item in steering_inputs if item[0] != request_id]
-        late = [(msg, text, None) for _, msg, text in sent if text in undelivered]
+        late = [(msg, text, None, original) for _, msg, text, original in sent if text in undelivered]
         if not cancelled:
             waiting_inputs.extend(late)
             return
-        for msg, _, _ in [*late, *waiting_inputs]:
+        for msg, _, _, _ in [*late, *waiting_inputs]:
             _not_run(msg, "回复已停止，这条消息没有交给 Astra；需要时请重新发送。")
         waiting_inputs.clear()
 
@@ -3015,8 +3022,8 @@ async def _main(startup_started: float):
         # Called as a turn ends, with no await before the next starts, so no
         # message, wakeup or restart can come between them.
         while waiting_inputs:
-            msg, text, resume_task = waiting_inputs.pop(0)
-            if _start_message(msg, text, resume_task=resume_task):
+            msg, text, resume_task, original = waiting_inputs.pop(0)
+            if _start_message(msg, text, resume_task=resume_task, original_input=original):
                 return
             _not_run(msg, "这条消息没能开始新的一轮；请重新发送。")
 
@@ -3044,19 +3051,20 @@ async def _main(startup_started: float):
     launching = {"messages": 0}
 
     async def _launch_message(msg: Msg, input_text: str, resume_task: dict | None = None, *,
-                              human_text: str | None = None) -> bool:
+                              human_text: str | None = None, original_input: bool = False) -> bool:
         # Launching awaits before the turn starts; a background wake started meanwhile
         # would turn this message into steering for an automatic turn.
         launching["messages"] += 1
         try:
-            accepted = await _launch_message_now(msg, input_text, resume_task)
+            accepted = await _launch_message_now(msg, input_text, resume_task, original_input=original_input)
             if accepted and msg.sender == "user" and human_text is not None:
-                remember_human_message(_window().context, human_text)
+                remember_human_message(_window().context, human_text, original_input=original_input)
             return accepted
         finally:
             launching["messages"] -= 1
 
-    async def _launch_message_now(msg: Msg, input_text: str, resume_task: dict | None = None) -> bool:
+    async def _launch_message_now(msg: Msg, input_text: str, resume_task: dict | None = None, *,
+                                  original_input: bool = False) -> bool:
         nonlocal active_task, active_task_id, goal_turn_generation, _reply_done
         if _response_regenerating or not _response_head_current():
             return False
@@ -3075,7 +3083,7 @@ async def _main(startup_started: float):
         while True:
             if waiting_inputs:
                 # Earlier messages still wait for their own turns; this one goes after them.
-                waiting_inputs.append((msg, input_text, resume_task))
+                waiting_inputs.append((msg, input_text, resume_task, original_input))
                 return True
             if active_task is None or active_task.done():
                 break
@@ -3083,7 +3091,7 @@ async def _main(startup_started: float):
                 # Auto-steering: user typed while the agent is working.
                 # Inject as a mid-run correction instead of rejecting.
                 if agent.queue_steering(input_text, request_id=active_request_id):
-                    steering_inputs.append((active_request_id, msg, input_text))
+                    steering_inputs.append((active_request_id, msg, input_text, original_input))
                 voice.stop()
                 _send({"type": "steering", "message": f"Steering injected into running task {active_task_id}.", "text": input_text})
                 return True
@@ -3114,9 +3122,10 @@ async def _main(startup_started: float):
                 _send({"type": "tool_result", "name": "resume",
                        "output": f"Resuming task {resume_task['id']} from its iteration checkpoint.",
                        "error": "", "code": ""})
-        return _start_message(msg, input_text, resume_task=resume_task)
+        return _start_message(msg, input_text, resume_task=resume_task, original_input=original_input)
 
-    def _start_message(msg: Msg, input_text: str, resume_task: dict | None = None, *, appshot_turn_owned: bool = False) -> bool:
+    def _start_message(msg: Msg, input_text: str, resume_task: dict | None = None, *, appshot_turn_owned: bool = False,
+                       original_input: bool = False) -> bool:
         nonlocal active_task, active_task_id, active_request_id, active_task_persisted, active_wakeup, goal_turn_generation, _reply_done
         if _response_regenerating or not _response_head_current():
             return False
@@ -3187,7 +3196,9 @@ async def _main(startup_started: float):
                         nonlocal streaming
                         streaming = True
 
-                    await _stream_reply(msg, appshot_turn_owned=appshot_turn_owned, on_enter=enter_stream)
+                    place = personal_turn_place(original_input, Path(window_context.session_path).stem)
+                    with followup_turn(place):
+                        await _stream_reply(msg, appshot_turn_owned=appshot_turn_owned, on_enter=enter_stream)
                 except (asyncio.CancelledError, Exception) as exc:
                     if streaming:
                         raise
@@ -3244,9 +3255,9 @@ async def _main(startup_started: float):
         return await prepare_appshot_message(agent, msg)
 
     def _launch_appshot(msg: Msg, text: str) -> bool:
-        accepted = _start_message(msg, text, appshot_turn_owned=True)
+        accepted = _start_message(msg, text, appshot_turn_owned=True, original_input=True)
         if accepted:
-            remember_human_message(_window().context, text)
+            remember_human_message(_window().context, text, original_input=True)
         return accepted
 
     appshot_admission = AppshotAdmission(
@@ -4716,7 +4727,7 @@ async def _main(startup_started: float):
                     msg = Msg(sender="user", role="user", content=build_user_message_content(text, max_bytes=max_bytes))
                     if sid:
                         msg.metadata["submission_id"] = sid
-                    accepted = await _launch_message(msg, text, human_text=text)
+                    accepted = await _launch_message(msg, text, human_text=text, original_input=True)
                 except Exception as exc:
                     accepted = False
                     _send({"type": "error", "message": str(exc)})
@@ -4743,7 +4754,7 @@ async def _main(startup_started: float):
                     if sid:
                         msg.metadata["submission_id"] = sid
                     accepted = await _launch_message(msg, f"/image {cmd.get('path', '')} {cmd.get('prompt', '')}".strip(),
-                                                     human_text=str(cmd.get("prompt") or ""))
+                                                     human_text=str(cmd.get("prompt") or ""), original_input=True)
                 except Exception as e:
                     accepted = False
                     _send({"type": "error", "message": str(e)})
