@@ -47,11 +47,12 @@ def test_v5_upgrade_preserves_jobs_runs_and_push_receipts(tmp_path):
     with jobs.transaction() as db:
         for table in TABLES:
             db.execute(f"DROP TABLE IF EXISTS {table}")
+        db.execute("ALTER TABLE runs DROP COLUMN meta")
         db.execute("PRAGMA user_version=5")
     for _ in range(2):
         jobs = JobStore(home)
         with jobs.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 7
             assert set(TABLES) <= {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert before == (jobs.job(job["id"]), jobs.run(run["id"]), jobs.pushes(run["id"]))
 

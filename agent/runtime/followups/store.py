@@ -27,6 +27,8 @@ class FollowupStore:
 
     @staticmethod
     def prune_evidence(db: sqlite3.Connection, now: float) -> None:
+        db.execute("UPDATE followups SET question='',known='',last_report='' WHERE state='closed' AND updated_at<=? "
+                   "AND (question!='' OR known!='' OR last_report!='')", (now - 30 * DAY,))
         rows = db.execute("SELECT id,evidence FROM followups WHERE state='closed' AND updated_at<=? "
                           "AND json_type(evidence,'$[0].text') IS NOT NULL", (now - 30 * DAY,))
         for row in rows.fetchall():
