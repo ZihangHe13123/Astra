@@ -11,6 +11,8 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
+from .session_journal import JournalState, SessionWriteConflict, session_journal
+
 
 DEFAULT_SESSION_DATA = {
     "system_prompt": "",
@@ -57,8 +59,10 @@ class SessionStore:
         self.branch_id, self.legacy_path = self._branches.resolve(branch_id)
         self.session_scope = branch_scope(self.logical_path, self.branch_id)
         self.jsonl_path = self.legacy_path.with_suffix(".jsonl")
+        self._journal = session_journal(self.legacy_path)
+        self.write_conflicted = False
         self.snapshot_path = self.legacy_path.with_name(f"{self.legacy_path.stem}.snapshot.json")
-        self.header_path = self.legacy_path.with_name(f"{self.legacy_path.stem}.header.json")
+        self.header_path = self.header_path_for(self.legacy_path)
         self.diagnostic_path = (
             self.legacy_path.parent
             / ".artifacts"
@@ -102,6 +106,11 @@ class SessionStore:
         if self.branch_id != "main":
             for related in self.related_paths(include_branches=False):
                 self._branches._safe(related)
+
+    @staticmethod
+    def header_path_for(head_path: Path) -> Path:
+        """The header file of a head file (`legacy_path`; the logical path for main)."""
+        return head_path.with_name(f"{head_path.stem}.header.json")
 
     @property
     def exists(self) -> bool:
@@ -266,6 +275,23 @@ class SessionStore:
             return None, False
 
     def load(self, *, readonly: bool = False) -> dict[str, Any]:
+        with self._journal.lock:
+            return self._load(readonly=readonly)
+
+    def observe_staged_load(self) -> None:
+        """Use the validated candidate's preloaded state for writing."""
+        with self._journal.lock:
+            if self._cached_signature is not None and self._journal.seen != self._journal.state():
+                # Use the signature that was read. A newer local save may already
+                # have refreshed the journal while the candidate was validated.
+                self._journal.seen = self._journal_state(self._cached_signature)
+
+    @staticmethod
+    def _journal_state(storage: tuple[tuple[int, int, int] | None, ...]) -> JournalState:
+        log, legacy = storage[:2]
+        return log[:2] if log else None, legacy[:2] if legacy else None
+
+    def _load(self, *, readonly: bool) -> dict[str, Any]:
         custom_recover = type(self).recover_interrupted is not SessionStore.recover_interrupted
         if not readonly and custom_recover:
             self.recover_interrupted()
@@ -302,6 +328,8 @@ class SessionStore:
         sig_after_replay = self._storage_signature()
         stable_read = complete and sig_after_replay == sig_before
         if stable_read:
+            if not readonly:
+                self._journal.seen = self._journal_state(sig_after_replay)
             self._cached_message_count = len(data["messages"])
             self._cached_signature = sig_after_replay
         else:
@@ -331,6 +359,15 @@ class SessionStore:
         return data
 
     def save(self, data: dict[str, Any], append_from: int = 0, snapshot: bool = False) -> None:
+        with self._journal.lock:
+            if self._journal.changed(self._journal.state()):
+                self.write_conflicted = True
+                raise SessionWriteConflict(self.logical_path, data)
+            self._save(data, append_from, snapshot)
+            self._journal.seen = self._journal.state()
+            self.write_conflicted = False
+
+    def _save(self, data: dict[str, Any], append_from: int, snapshot: bool) -> None:
         self.legacy_path.parent.mkdir(parents=True, exist_ok=True)
         pre_start_sig = self._storage_signature()
         self.ensure_started()
@@ -423,6 +460,20 @@ class SessionStore:
         expected_jsonl_sig: tuple[int, int, int] | None = None,
         **payload: Any,
     ) -> tuple[int, tuple[int, int, int] | None]:
+        with self._journal.lock:
+            pre_sig = self._storage_signature()
+            if self._journal.changed(self._journal_state(pre_sig)):
+                # Leave the foreign journal and the last trusted observation alone.
+                return 0, None
+            return self._write_lifecycle(event_type, expected_jsonl_sig=expected_jsonl_sig, **payload)
+
+    def _write_lifecycle(
+        self,
+        event_type: str,
+        *,
+        expected_jsonl_sig: tuple[int, int, int] | None,
+        **payload: Any,
+    ) -> tuple[int, tuple[int, int, int] | None]:
         pre_sig = self._storage_signature()
         cache_valid = (
             self._cached_message_count is not None
@@ -432,6 +483,8 @@ class SessionStore:
         event = {"type": event_type, "recorded_at": time.time(), **payload}
         written = self._append_jsonl([json.dumps(event, ensure_ascii=False, default=str)])
         post_sig = self._storage_signature()
+        if self._same_file_grew_by(pre_sig[0], post_sig[0], written) and post_sig[1] == pre_sig[1]:
+            self._journal.seen = self._journal_state(post_sig)
         if cache_valid:
             if self._same_file_grew_by(pre_sig[0], post_sig[0], written) and post_sig[1:] == pre_sig[1:]:
                 self._cached_signature = post_sig

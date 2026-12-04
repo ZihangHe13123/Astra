@@ -203,13 +203,21 @@ struct CatalogAXWindowRecord {
     let bounds: CGRect
     let title: BoundedAXStringResult
     var windowID: CGWindowID? = nil
+    var coveredSavePanel = false
+    var overwriteParent: (element: AXUIElement, windowID: CGWindowID)?
 }
 
-func catalogAXWindowRecords(pid: pid_t) -> [CatalogAXWindowRecord] {
-    (completeObservedAXWindows(AXUIElementCreateApplication(pid)) ?? []).compactMap {
+func catalogAXWindowRecords(pid: pid_t, knownSavePanels: [AXUIElement] = []) -> [CatalogAXWindowRecord] {
+    var sheet: AXUIElement?, panel: AXUIElement?
+    let windows = completeObservedAXWindows(AXUIElementCreateApplication(pid), knownSavePanels: knownSavePanels) { child, parent in
+        sheet = child
+        panel = parent
+    } ?? []
+    let parentIdentity = panel.flatMap { element in observedAXBackingWindowID(element).map { (element, $0) } }
+    return windows.compactMap {
         guard observedAXPID($0) == pid, let bounds = AXNodeReader.frameAttribute($0) else { return nil }
         return CatalogAXWindowRecord(element: $0, bounds: bounds, title: accessibilityWindowName($0),
-                                     windowID: observedAXWindowID($0))
+            windowID: observedAXWindowID($0), coveredSavePanel: $0 == panel, overwriteParent: $0 == sheet ? parentIdentity : nil)
     }
 }
 
@@ -253,17 +261,71 @@ func requestsSheetRoles(_ payload: JSONValue) -> Bool {
     return options["sheet_roles"] == .bool(true)
 }
 
+/// AX and ScreenCaptureKit can sample opposite sides of the sheet animation.
+/// Publish the exception only as one complete, exact pair in this generation.
+func completeOverwriteCatalogPairs(_ windows: [JSONValue], overwriteSheets: Set<String>,
+                                   removeTarget: (String) -> Void) -> [JSONValue] {
+    var parents = Set<String>()
+    var children: [String: [String]] = [:]
+    for case let .object(row) in windows {
+        if row["binding_reason"] == .string("covered_by_save_panel_overwrite"), case let .string(id)? = row["window_identity_ref"] {
+            parents.insert(id)
+        }
+        if case let .string(ref)? = row["window_ref"], overwriteSheets.contains(ref),
+           row["bindable"] == .bool(true), row["role"] == .string(kAXSheetRole),
+           case let .string(parent)? = row["parent_window_identity_ref"] {
+            children[parent, default: []].append(ref)
+        }
+    }
+    return windows.map { window in
+        guard case var .object(row) = window, case let .string(ref)? = row["window_ref"] else { return window }
+        if row["binding_reason"] == .string("covered_by_save_panel_overwrite"), case let .string(id)? = row["window_identity_ref"] {
+            if children[id]?.count == 1 { return window }
+        } else if overwriteSheets.contains(ref) {
+            if case let .string(parent)? = row["parent_window_identity_ref"], parents.contains(parent),
+               children[parent] == [ref] { return window }
+        } else { return window }
+        removeTarget(ref)
+        row["bindable"] = .bool(false)
+        row["binding_status"] = .string("ax_window_unmatched")
+        row["binding_reason"] = .string("no_ax_candidate")
+        for key in ["window_identity_ref", "parent_window_identity_ref", "role"] { row.removeValue(forKey: key) }
+        return .object(row)
+    }
+}
+
+func requestsNestedOverwritePanels(_ payload: JSONValue) -> Bool {
+    guard requestsSheetRoles(payload), case let .object(options) = payload else { return false }
+    return options["nested_save_panel_overwrite"] == .bool(true)
+}
+
 /// Protocol v4 clients validate every window key, so extensions are sent only on request.
 func catalogForClient(_ catalog: JSONValue, payload: JSONValue) -> JSONValue {
     let includeFocusedDialogs = requestsFocusedDialogRelations(payload)
     let includeSheetRoles = requestsSheetRoles(payload)
-    if includeFocusedDialogs && includeSheetRoles { return catalog }
+    let includeNested = requestsNestedOverwritePanels(payload)
+    if includeFocusedDialogs && includeSheetRoles && includeNested { return catalog }
     let includeSheetRelations = requestsCatalogRelations(payload)
     guard case var .object(result) = catalog, case let .array(apps)? = result["apps"] else { return catalog }
     result["apps"] = .array(apps.map { app in
         guard case var .object(fields) = app, case let .array(windows)? = fields["windows"] else { return app }
+        let covered = Set(windows.compactMap { window -> String? in
+            guard case let .object(row) = window, row["binding_reason"] == .string("covered_by_save_panel_overwrite"),
+                  case let .string(id)? = row["window_identity_ref"] else { return nil }
+            return id
+        })
         fields["windows"] = .array(windows.map { window in
             guard case var .object(values) = window else { return window }
+            if !includeNested, !covered.isEmpty {
+                let parent: String
+                if case let .string(id)? = values["parent_window_identity_ref"] { parent = id } else { parent = "" }
+                if values["binding_reason"] == .string("covered_by_save_panel_overwrite") || covered.contains(parent) {
+                    for key in ["window_identity_ref", "parent_window_identity_ref", "role"] { values.removeValue(forKey: key) }
+                    values["bindable"] = .bool(false)
+                    values["binding_status"] = .string("ax_window_unmatched")
+                    values["binding_reason"] = .string("no_ax_candidate")
+                }
+            }
             if !includeFocusedDialogs { values.removeValue(forKey: "focused_dialog_document_identity_ref") }
             if !includeSheetRoles { values.removeValue(forKey: "role") }
             if !includeSheetRelations {

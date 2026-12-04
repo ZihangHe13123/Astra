@@ -75,6 +75,10 @@ PNG、普通 AX 树和可选 Smart 详情作为同一次事务验证。目标或
 
 键盘失败可附 `input_diagnostics`：`stage` 为 `before_key_down`、`key_down`、`before_key_up`、`key_up` 或 `after_key_up`，另含原始受限 `cause`、布尔 `input_may_have_started` 和 `cleanup_failed`。它们描述执行过程，不证明应用效果；`cleanup_failed=false` 不证明应用处理了释放事件。文本动作中的“可能开始”也包含之前已输入的字符。旧版无诊断结果仍有效，但更新原生与 Python 组件时应一起交付。
 
+失败或暂停的 `type` 可另带 `dispatched_characters` 和 `uncertain_characters`，两者都按原文的 Unicode 标量计数。前者累计已发出按下和释放事件的完整块，后者给出下一块可能已开始派发的标量数。当前块明确没开始时，即使前块已发完，当前块也计为零个不确定标量。CRLF 单独成块，计两个标量。应用可能自动缩进、补括号，或把按键交给补全框，实际写入的内容需要观察确认。范围核对期间用户接管，会报告全部已派发、不确定为零。普通范围不匹配仍返回成功、效果 `unverified` 且要求观察的回执，省略失败诊断。
+
+模型回执的 `text_dispatch` 对应实际发给 helper 的动作。`consistent=true` 时，`dispatched_tail` 是已派发部分最后至多 24 个标量，`uncertain_text` 是整个不确定块，`undispatched_head` 是随后至多 24 个标量。内侧两处分界都在完整字素之间，预览外侧可能截在字素内部。动作或长度对不上时返回 `consistent=false` 和两个计数，省略文本片段。预览仅用于观察。Python 和 helper 须配套上线，装好 helper 后重启 Astra。
+
 前序动作可能已改变应用时，整批与失败动作均报告 `unknown_outcome`，诊断保留底层原因。不能据此猜测某个按键被禁止，也不能盲目重放整批；先读取新状态。
 
 匹配的 key-up 使用精确令牌和活动代际完成已授权的按住输入，再执行释放后的检查。若确认按键后发生普通元素焦点变化，但仍在同一精确窗口内，结果附 `observation_required: true`。还有后续动作时，批次在此停止，只返回成功前缀，不把未执行后缀记作失败或已派发；若是最后一步，批次成功但仍带该标记。

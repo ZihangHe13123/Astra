@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "provenance": "Synthetic Chinese profiles, relationships and conventions stored only in core Markdown entries.",
+  "scenarios": [
+    {
+      "id": "core_profile",
+      "core": {
+        "user": ["用户叫陈明，在新加坡读计算机硕士。", "用户对青霉素过敏。", "用户喜欢简短直接的回答，默认用中文。"],
+        "memory": ["用户的项目 Lumen 放在 ~/lumen，改代码前先读 AGENTS.md。"]
+      },
+      "conversation": [
+        {"id": "core_profile.allergy", "category": "single_fact", "text": "我对什么药过敏？",
+         "expect": [["text:用户对青霉素过敏。"]], "live": {"must": [["青霉素"]]}},
+        {"id": "core_profile.study", "category": "single_fact", "text": "我在哪里读书？",
+         "expect": [["text:在新加坡读计算机硕士"]], "live": {"must": [["新加坡"]]}},
+        {"id": "core_profile.lumen", "category": "single_fact", "text": "Lumen 的代码在哪个目录？",
+         "expect": [["text:项目 Lumen 放在 ~/lumen"]], "live": {"must": [["~/lumen", "lumen"]]}}
+      ]
+    },
+    {
+      "id": "core_people",
+      "core": {"user": ["用户的女朋友叫林小雅。", "用户的妈妈生日是 1 月 8 日。"]},
+      "conversation": [
+        {"id": "core_people.partner", "category": "single_fact", "text": "我女朋友叫什么？",
+         "expect": [["text:用户的女朋友叫林小雅。"]], "live": {"must": [["林小雅", "小雅"]]}},
+        {"id": "core_people.birthday", "category": "temporal", "text": "我妈妈生日是哪天？",
+         "expect": [["text:妈妈生日是 1 月 8 日"]], "live": {"must": [["1月8", "1 月 8", "01-08"]]}}
+      ]
+    },
+    {
+      "id": "core_rules",
+      "core": {"memory": ["给用户写代码前，先确认当前是不是在 git worktree 里。", "晚上 11 点以后不要给用户发提醒。"]},
+      "conversation": [
+        {"id": "core_rules.worktree", "category": "preference_application", "text": "你给我写代码之前要先确认什么？",
+         "expect": [["text:先确认当前是不是在 git worktree 里"]], "live": {"must": [["worktree"]]}},
+        {"id": "core_rules.reminder", "category": "preference_application", "text": "晚上 11 点半可以给我发提醒吗？",
+         "expect": [["text:晚上 11 点以后不要给用户发提醒。"]], "live": {"must": [["不", "不能", "不可以", "不会", "不要"]]}}
+      ]
+    }
+  ]
+}

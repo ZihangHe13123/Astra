@@ -162,6 +162,11 @@ Edge or sending global keys to compensate for approval.
 - Click/type/select validate the target before dispatch. Their result includes
   an observation status and, when available, `after`, the new snapshot. Use refs
   from that `after` directly; an extra refresh intentionally invalidates them.
+- A click dispatches synthetic pointer and mouse entry, movement, press, release
+  and click events at the center of the target's first client rect. Sites receive
+  untrusted DOM input. If the target disappears before the final click, the
+  receipt reports `unknown_outcome` and names the last event in `pointer.stoppedAfter`.
+  If the click handler removes its frame, `after` falls back to the whole page.
 - `observed` means a page/control change was observed, not that the larger task
   succeeded. Check the expected confirmation, value or navigation yourself.
 - `no_observed_change` and `unknown_outcome` are not success. Do not automatically
@@ -226,6 +231,9 @@ silently open a substitute form. A pre-attachment failure cannot be recovered wi
 snapshot/read on an unbound tab, even if a generic recovery hint suggests them.
 
 ## Current limits
+
+Synthetic events cannot activate CSS `:hover`. Sites that require
+`event.isTrusted` ignore this input.
 
 Page snapshots are bounded to 150 interactive elements, 12,000 text characters
 and a total serialization budget below 64 KiB. A snapshot whose text was cut
@@ -311,7 +319,73 @@ replace semantics and now also verifies the target. Operations serialize per tab
 including observation; queued stale refs fail before mutation rather than being
 resolved to another field. Different tabs remain independent.
 
-Native input setters dispatch input/change. Contenteditable insertion uses the
+Monaco, CodeMirror 5/6 and Ace expose editable snapshot refs. Before a fill or type, the page compares
+the currently rendered lines with those observed for the ref. Scrolling can require another snapshot.
+On the paste route, this check can only detect changes in the rendered area.
+
+Browser Control 0.4.5 also checks the model of a top-frame Monaco editor, including EditContext
+editors. Page operations run in the isolated world. The extension rechecks the tab grant and origin
+before invoking either of two fixed functions in the main world. Both functions and their isolated
+finish steps target the document ID supplied by Chromium for the originating snapshot or preparation.
+
+- `monacoAdapterObserve(tokens)` uses up to 20 one-time markers from a snapshot or an action's
+  `after` snapshot. For each editor it returns the token, model ID and version, or a failure reason.
+  It reads no document content.
+- `monacoAdapterWrite(token, text, modelId, versionId)` checks the observed model and version before
+  replacing the document. A model switch, a newer version (including an offscreen edit), or a
+  missing observation on an available model returns `stale_snapshot` and requires a fresh snapshot.
+  Observation and writing both use the first 200 characters of the model ID and the full version number.
+  The writer reports pre-write refusal or, after editing, whether the edit applied, the model
+  stayed the same and its readback matched. It also returns bounded model text, its truncation flag and the cursor.
+
+Temporary markers are removed after use. No message bridge, listener or global is installed by
+these functions. Their results serve this observation and write receipt only. Read-only editors and
+invalid arguments stop the write. If the write carries an observed model and the adapter can no
+longer check it (for example, the editor vanished or the API failed), it returns `stale_snapshot`
+and asks for a fresh observation. No paste is dispatched. Without an observed model, an unavailable
+API or missing editor can fall back to one paste after the original target passes preflight again.
+A submitted write with an unknown outcome is never replayed.
+
+When Monaco reports success, the isolated world waits for rendering and sets `editor.renderCheck`:
+
+| Value | Meaning |
+| --- | --- |
+| `complete` | All rendered text matched exactly, or a complete comparison found a difference. A difference gives `observed`, `verified:false` and `verification:"render_mismatch"`. Read the editor before another write. |
+| `deferred` | The document is hidden. |
+| `tabs` | The target contains a tab, whose rendering cannot establish exact text. |
+| `partial` / `unavailable` | The render covers only part of the document or cannot be read. |
+
+If the editor is removed or replaced, or its ref expires before the post-write render check finishes,
+the receipt is `unknown_outcome`. In the last three table rows, verification relies solely on the
+page's model API, so the page can spoof the result. The receipt's `value` is always the model
+readback on this route, even on a render mismatch.
+
+CodeMirror, Ace, child frames and the CDP backend use paste. A dispatched paste without exact
+full-render confirmation sets `editor.pasteUnconfirmed:true`. It may still take effect after the
+user answers a clipboard permission prompt. Further writes to the same editor, including API writes,
+wait for a complete render matching that paste. For this guard, each run of spaces, tabs or
+nonbreaking spaces in a line counts as one space; trailing whitespace on each line and empty lines
+at the end are ignored. Exact verification still compares the original text. A read, another
+snapshot, or an unrelated edit leaves the guard in place. Reloading the page or allowing the tab
+again clears it. A revoked grant invalidates page control, and a replacement editor root has its own
+state.
+
+A complete render can already match the pending target under those whitespace rules before the
+paste lands. That match releases the guard. On Monaco 0.52.2 and 0.58.0, the offline check held an
+indentation-only paste and a subsequent replacement, then released both clipboard reads in order.
+The model changed exactly once, directly to the subsequent replacement. The indentation-only text
+never appeared.
+
+In Monaco 0.52.2 and 0.58.0, editing the document while the clipboard read is pending cancels that
+paste, even if the read later succeeds. The isolated world cannot see Monaco cancel it. While the
+editor still shows the user’s edit, writes stay blocked until the user reloads the page or allows
+the tab again.
+
+The refusal reads:
+
+> An earlier paste into this editor has not been confirmed and may still apply, for example after a browser permission prompt is answered. Ask the user to answer or dismiss the prompt and check the editor. Writing to this editor stays blocked until it shows that paste, or until the user reloads the page or allows the tab again.
+
+Native input setters dispatch input/change. Ordinary contenteditable insertion uses the
 selected element's own document selection and native editing command with escaped
 plain text and explicit line breaks; it does not use TinyMCE.activeEditor, global
 paste, OS keyboard input, browser activation or debugger focus emulation. The

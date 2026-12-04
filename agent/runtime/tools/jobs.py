@@ -27,12 +27,14 @@ DESCRIPTION = (
     "add, update, resume, remove and run are each shown to the person for approval. Times are the person's "
     "local time; schedule with time (+days), every_minutes, at, or after_minutes, or start it on an event with "
     "on_new_mail or on_new_file instead. quiet sets the hours when "
-    "check results wait instead of being pushed (quiet_hours), also with approval."
+    "check results wait instead of being pushed (quiet_hours), also with approval. "
+    "list also returns followups: things Astra noted from the person's own messages and will bring up by itself; "
+    "pause with a followup id (f...) stops one, without approval."
 )
 
 PARAMETERS = {"type": "object", "properties": {
     "action": {"type": "string", "enum": list(ACTIONS)},
-    "job_id": {"type": "string", "description": "The job to change, from list."},
+    "job_id": {"type": "string", "description": "The job to change, from list. A followup id (f...) works only with pause."},
     "name": {"type": "string", "maxLength": 120, "description": "Short name the person will recognise."},
     "kind": {"type": "string", "enum": ["check", "reminder"], "default": "check"},
     "prompt": {"type": "string", "maxLength": 4000,
@@ -283,6 +285,14 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
         action = args.get("action")
         if action not in ACTIONS:
             raise ValueError("Unknown action.")
+        ident = str(args.get("job_id") or "")
+        if re.fullmatch(r"f[0-9a-f]{12}", ident):
+            if action != "pause":
+                raise ValueError("A follow-up ID works only with pause.")
+            from agent.runtime.followups.store import FollowupStore
+            if FollowupStore(store()).item(ident)["state"] == "closed":
+                raise ValueError("This follow-up is already closed.")
+            return
         catch_up = args.get("catch_up_minutes")
         if catch_up is not None and (isinstance(catch_up, bool) or not isinstance(catch_up, (int, float))
                                      or not 1 <= catch_up <= 1440):
@@ -307,7 +317,7 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
         elif action != "list":
             if not args.get("job_id"):
                 raise ValueError(f"{action} needs a job_id from list.")
-            job = store().job(str(args["job_id"]))
+            job = store().user_job(str(args["job_id"]))
             if action == "update":
                 if args.get("on_new_mail") or args.get("on_new_file"):
                     raise ValueError("To start a job on an event, add a new one; update keeps the kind of start.")
@@ -376,8 +386,18 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
         jobs_store = store()
         now = _now()
         if action == "list":
-            return json.dumps({"jobs": [_summary(job) for job in jobs_store.jobs() if job["state"] != "removed"]},
+            from agent.runtime.followups.store import FollowupStore
+            from agent.runtime.followups.view import item_view
+            return json.dumps({"jobs": [_summary(job) for job in jobs_store.jobs()
+                                        if job["state"] != "removed" and job["spec"]["kind"] != "followup"],
+                               "followups": [item_view(i) for i in FollowupStore(jobs_store).list_items(now)["open"]]},
                               ensure_ascii=False)
+        if action == "pause" and re.fullmatch(r"f[0-9a-f]{12}", job_id):
+            from agent.runtime.followups.store import FollowupStore
+            with jobs_store.transaction() as db:
+                if not FollowupStore(jobs_store).close_item(db, job_id, "dismissed", now):
+                    raise ValueError("Unknown or closed follow-up ID.")
+            return json.dumps({"id": job_id, "state": "已结束", "reason": "不用跟了"}, ensure_ascii=False)
         authority = request().strip()
         if action not in _UNGUARDED and not authority:
             raise ValueError("Scheduling needs the person's own request in this conversation.")

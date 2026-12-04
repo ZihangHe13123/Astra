@@ -2,42 +2,79 @@
 
 import asyncio
 import json
-from datetime import datetime, timezone
+import logging
+import os
+import random
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
+import pytest
 
 from agent.cli.memory_commands import execute_memory_command
+from agent.cli.usage_commands import execute_usage_command
+from agent.runtime import memory_proposals
+from agent.runtime.context_index.query import plan_query
+from agent.runtime.context_index.record_source import RecordSource
+from agent.runtime.context_index.workspace import WorkspaceIdentity
 from agent.runtime.memory import MemoryStore
 from agent.runtime.memory_proposals import (
     FOLLOW_UP_SECONDS, IDLE_SECONDS, ConsolidationResult, ConsolidationScheduler, consolidate,
 )
 from agent.runtime.session_recall import SessionRecall
+from agent.runtime.usage import UsageLedger, install_usage_ledger, installed_usage_ledger, report_usage
 
 
 class ScriptedModel:
     def __init__(self, reply):
         self.reply, self.requests = reply, []
+        self.options = []
 
     async def chat_limited(self, messages, tools=None, **options):
         self.requests.append(messages)
+        self.options.append(options)
         reply = self.reply(json.loads(messages[-1]["content"])) if callable(self.reply) else self.reply
         return {"content": reply if isinstance(reply, str) else json.dumps(reply)}
 
 
-def _world(tmp_path, lines):
+def _world(tmp_path, lines, *, timestamps=None):
+    return _workspace_world(tmp_path, [("repo-a", lines)], timestamps=timestamps)
+
+
+def _workspace_world(tmp_path, chats, *, timestamps=None):
     store = MemoryStore(tmp_path / "memory.db", core_dir=tmp_path / "core")
     changes = []
     store.on_change = changes.append
     recall = SessionRecall(tmp_path / "sessions.db")
     recall.init_db()
-    session = recall.get_or_create_session("chat-1", title="chat-1", workspace_key="repo-a")
     ids = {}
-    for key, role, text in lines:
-        ids[key] = recall.log_message(session, role, text)
+    for number, (workspace, lines) in enumerate(chats, 1):
+        name = f"chat-{number}"
+        session = recall.get_or_create_session(name, title=name, workspace_key=workspace)
+        for key, role, text in lines:
+            at = (timestamps or {}).get(key)
+            ids[key] = recall.log_message(session, role, text, timestamp=at.timestamp() if at is not None else None)
+    recall.close()
     return store, tmp_path / "sessions.db", ids, changes
 
 
 def _run(store, archive, model, **options):
     return asyncio.run(consolidate(store, archive, lambda: (model, "scripted"), **options))
+
+
+def _run_auto(store, archive, model):
+    notices = []
+    scheduler = ConsolidationScheduler(store, archive, lambda: (model, "scripted"), mode="auto",
+                                       notify=notices.append)
+
+    async def review():
+        scheduler.request()
+        scheduler.tick(busy=False)
+        assert scheduler.task is not None
+        await scheduler.task
+
+    asyncio.run(review())
+    return notices
 
 
 CHAT = [
@@ -48,6 +85,210 @@ CHAT = [
     ("u3", "user", "帮我看看这段报错。"),
     ("u4", "user", "谢谢，没事了。"),
 ]
+
+
+def test_auto_leaves_old_backfilled_evidence_for_review_but_applies_fresh_evidence(tmp_path):
+    now = datetime.now(timezone.utc)
+    store, archive, ids, _ = _world(tmp_path, [
+        ("reviewed", "user", "此前完成了一轮整理。"), *CHAT,
+    ], timestamps={"u2": now - timedelta(days=10)})
+    # A later import can add old messages after the last successful review's watermark.
+    store.record_store.set_meta("consolidation_through", str(ids["reviewed"]))
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "user_fact", "summary": "车位换到 B2 层 47 号", "evidence": [ids["u2"]]},
+        {"action": "remember", "kind": "preference", "summary": "前端项目用 pnpm", "evidence": [ids["u1"]]},
+    ]})
+
+    _run_auto(store, archive, model)
+
+    assert [item["summary"] for item in store.record_store.proposals()] == ["车位换到 B2 层 47 号"]
+    assert [record.content for record in store.record_store.list_records(status="active")] == ["前端项目用 pnpm"]
+
+
+def test_remember_uses_precise_evidence_range_and_actual_write_time(tmp_path):
+    earliest = datetime.now(timezone.utc) - timedelta(days=2, microseconds=123)
+    latest = earliest + timedelta(days=1, microseconds=456)
+    store, archive, ids, _ = _world(tmp_path, CHAT, timestamps={"u1": earliest, "u2": latest})
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "preference", "summary": "项目工作偏好", "evidence": [ids["u2"], ids["u1"]]},
+    ]})
+    assert _run(store, archive, model).proposed
+    [proposal] = store.record_store.proposals()
+
+    before = datetime.now(timezone.utc)
+    output, error = execute_memory_command(store, ["accept", "all"], session_id="s")
+    after = datetime.now(timezone.utc)
+
+    assert output.startswith("Saved #") and not error
+    [record] = store.record_store.list_records(status="active")
+    assert datetime.fromisoformat(record.valid_from) == earliest
+    assert datetime.fromisoformat(record.last_confirmed_at) == latest
+    assert before <= datetime.fromisoformat(record.created_at) <= after
+    assert [datetime.fromisoformat(ref["at"]) for ref in proposal["evidence"]] == [latest, earliest]
+
+
+def test_proposal_listing_annotates_the_evidence_date(tmp_path):
+    evidence = datetime.now(timezone.utc) - timedelta(days=2)
+    store, archive, ids, _ = _world(tmp_path, CHAT, timestamps={"u1": evidence})
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "preference", "summary": "前端项目用 pnpm", "evidence": [ids["u1"]]},
+    ]})
+    assert _run(store, archive, model).proposed
+
+    listing, error = execute_memory_command(store, ["proposals"], session_id="s")
+
+    assert not error
+    assert f"前端项目用 pnpm（据 {evidence.astimezone():%m-%d} 的消息）" in listing
+
+
+def test_future_evidence_is_capped_at_acceptance(tmp_path):
+    now = datetime.now(timezone.utc)
+    past, future = now - timedelta(days=1), now + timedelta(days=1)
+    store, archive, ids, _ = _world(tmp_path, CHAT, timestamps={"u1": past, "u2": future})
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "preference", "summary": "项目工作偏好", "evidence": [ids["u1"], ids["u2"]]},
+    ]})
+    assert _run(store, archive, model).proposed
+
+    before = datetime.now(timezone.utc)
+    output, error = execute_memory_command(store, ["accept", "all"], session_id="s")
+
+    assert output.startswith("Saved #") and not error
+    [record] = store.record_store.list_records(status="active")
+    assert datetime.fromisoformat(record.valid_from) == past
+    assert before <= datetime.fromisoformat(record.last_confirmed_at) <= datetime.fromisoformat(record.created_at)
+
+
+def test_revise_dates_both_versions_with_the_latest_evidence(tmp_path, monkeypatch):
+    latest = datetime.now(timezone.utc) - timedelta(days=1)
+    earliest = latest - timedelta(hours=5)
+    store, archive, ids, _ = _world(tmp_path, CHAT, timestamps={"u1": latest, "u2": earliest})
+    with monkeypatch.context() as patch:
+        patch.setattr("agent.runtime.memory_records._now", lambda: (latest - timedelta(days=5)).isoformat())
+        parking, _ = store.remember(kind="user_fact", summary="车位在 B1 层 12 号")
+    model = ScriptedModel({"proposals": [
+        {"action": "revise", "memory_id": parking.record_id[:8], "summary": "车位在 B2 层 47 号",
+         "content": "车位换到 B2 层 47 号。", "evidence": [ids["u2"], ids["u1"]]},
+    ]})
+    assert _run(store, archive, model).proposed
+
+    before = datetime.now(timezone.utc)
+    output, error = execute_memory_command(store, ["accept", "all"], session_id="s")
+
+    assert output.startswith("Revised #") and not error
+    [record] = store.record_store.list_records(status="active")
+    retired = store.record_store.get(parking.record_id)
+    assert retired is not None and retired.status == "superseded"
+    assert datetime.fromisoformat(retired.valid_until) == latest
+    assert datetime.fromisoformat(record.valid_from) == datetime.fromisoformat(record.last_confirmed_at) == latest
+    assert before <= datetime.fromisoformat(record.created_at) <= datetime.now(timezone.utc)
+
+
+def test_auto_leaves_revisions_and_forgets_based_on_older_statements_pending(tmp_path):
+    evidence = datetime.now(timezone.utc) - timedelta(days=1)
+    store, archive, ids, changes = _world(tmp_path, CHAT, timestamps={"u1": evidence, "u2": evidence})
+    parking, _ = store.remember(kind="user_fact", summary="车位在 B1 层 12 号")
+    badge, _ = store.remember(kind="user_fact", summary="周末使用旧门禁卡")
+    changes.clear()
+    model = ScriptedModel({"proposals": [
+        {"action": "revise", "memory_id": parking.record_id[:8], "summary": "车位在 B2 层 47 号",
+         "content": "车位换到 B2 层 47 号。", "evidence": [ids["u2"]]},
+        {"action": "forget", "memory_id": badge.record_id[:8], "evidence": [ids["u1"]]},
+    ]})
+
+    _run_auto(store, archive, model)
+
+    assert [item["action"] for item in store.record_store.proposals()] == ["revise", "forget"]
+    assert {record.record_id for record in store.record_store.list_records(status="active")} == {
+        parking.record_id, badge.record_id,
+    }
+    assert changes == []
+
+
+def test_accept_legacy_evidence_looks_up_the_archive_and_uses_now_if_missing(tmp_path, monkeypatch):
+    evidence = datetime.now(timezone.utc) - timedelta(days=10, microseconds=987)
+    store, archive, ids, _ = _world(tmp_path, CHAT, timestamps={"u1": evidence})
+    monkeypatch.setenv("ASTRA_SESSION_RECALL_DB", str(archive))
+    store.record_store.add_proposals([
+        ({"action": "remember", "kind": "preference", "scope": "global", "summary": "前端项目用 pnpm",
+          "content": "前端项目用 pnpm"},
+         [{"message_id": ids["u1"], "session": "chat-1", "date": "2026-10-01"}]),
+        ({"action": "remember", "kind": "user_fact", "scope": "global", "summary": "周末使用旧门禁卡",
+          "content": "周末使用旧门禁卡"},
+         [{"message_id": 10000, "session": "chat-1", "date": "2026-10-01"}]),
+    ], model="scripted")
+
+    before = datetime.now(timezone.utc)
+    output, error = execute_memory_command(store, ["accept", "all"], session_id="s")
+    after = datetime.now(timezone.utc)
+
+    assert not error and output.count("Saved #") == 2
+    records = {record.content: record for record in store.record_store.list_records(status="active")}
+    found = records["前端项目用 pnpm"]
+    missing = records["周末使用旧门禁卡"]
+    assert datetime.fromisoformat(found.valid_from) == datetime.fromisoformat(found.last_confirmed_at) == evidence
+    assert before <= datetime.fromisoformat(missing.valid_from) <= after
+    assert missing.valid_from == missing.last_confirmed_at
+
+
+def test_context_index_finds_a_backfilled_memory_on_the_evidence_date(tmp_path):
+    now = datetime.now().astimezone()
+    evidence = (now - timedelta(days=10)).replace(hour=12, minute=0, second=0, microsecond=0)
+    store, archive, ids, _ = _world(tmp_path, CHAT, timestamps={"u2": evidence})
+    store.record_store.set_meta("consolidation_through", str(ids["a1"]))
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "user_fact", "summary": "车位在 B2 层 47 号", "evidence": [ids["u2"]]},
+    ]})
+    assert _run(store, archive, model, force=True).proposed
+    output, error = execute_memory_command(store, ["accept", "all"], session_id="s")
+    assert output.startswith("Saved #") and not error
+    [record] = store.record_store.list_records(status="active")
+    reader = RecordSource(store.path)
+    cutoff = datetime.now().astimezone()
+    workspace = WorkspaceIdentity("repo-a", "", "repo-a")
+
+    dated = reader.recommend(plan_query(f"{evidence:%Y-%m-%d} B2 车位", cutoff), workspace, frozenset())
+    today = reader.recommend(plan_query("今天 B2 车位", cutoff), workspace, frozenset())
+
+    assert not dated.error_category and not today.error_category
+    assert [item.identity for item in dated.relevance] == [record.record_id]
+    assert not today.relevance
+
+
+@pytest.mark.parametrize(("options", "disable", "timeout", "effort"), [
+    ({}, True, 90, {}),
+    ({"reasoning": "off"}, True, 90, {}),
+    ({"reasoning": "high"}, False, 300, {"reasoning_effort": "high"}),
+], ids=["default", "off", "high"])
+def test_consolidation_reasoning_request_options(tmp_path, options, disable, timeout, effort):
+    store, archive, _, _ = _world(tmp_path, CHAT)
+    model = ScriptedModel({"proposals": []})
+    assert not _run(store, archive, model, **options).skipped
+    assert model.options == [{
+        "max_tokens": 1500, "temperature": 0.1, "max_retries": 0,
+        "disable_thinking": disable, "request_timeout": timeout, **effort,
+    }]
+
+
+def test_consolidation_request_usage_has_its_own_source_and_session(tmp_path):
+    store, archive, _, _ = _world(tmp_path, CHAT)
+    ledger = UsageLedger(tmp_path / "usage.sqlite3")
+    previous = installed_usage_ledger()
+    install_usage_ledger(ledger)
+
+    def reply(request):
+        report_usage("scripted-provider", "scripted", {"prompt_tokens": 12, "completion_tokens": 3})
+        return {"proposals": []}
+
+    try:
+        assert not _run(store, archive, ScriptedModel(reply)).skipped
+        output, error = execute_usage_command("")
+    finally:
+        install_usage_ledger(previous)
+
+    assert ledger.day()["sources"] == {"memory": 15}
+    assert ledger.session("memory-consolidation") == {"prompt": 12, "completion": 3, "requests": 1}
+    assert not error and "记忆整理 15" in output
 
 
 def test_a_pass_proposes_changes_that_only_apply_when_accepted(tmp_path):
@@ -202,6 +443,52 @@ def test_a_failed_pass_never_reaches_the_conversation(tmp_path):
     assert "failed: RuntimeError" in scheduler.status()
 
 
+def test_consolidation_reasoning_preference(tmp_path, monkeypatch):
+    from agent.cli.memory_consolidation_preferences import (
+        load_memory_consolidation_reasoning, save_memory_consolidation_reasoning,
+    )
+
+    settings = tmp_path / "settings.json"
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
+    assert load_memory_consolidation_reasoning() == "off"
+    for unknown in ("medium", True, []):
+        settings.write_text(json.dumps({"memory_consolidation_reasoning": unknown, "other": 42}), encoding="utf-8")
+        assert load_memory_consolidation_reasoning() == "off"
+    for level in ("high", "off"):
+        assert save_memory_consolidation_reasoning(level) == settings
+        assert load_memory_consolidation_reasoning() == level
+        assert json.loads(settings.read_bytes()) == {"memory_consolidation_reasoning": level, "other": 42}
+    before = settings.read_bytes()
+    with pytest.raises(ValueError):
+        save_memory_consolidation_reasoning("medium")
+    assert settings.read_bytes() == before
+
+
+def test_scheduler_uses_off_if_reasoning_cannot_be_read(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", core_dir=tmp_path / "core")
+    calls = []
+
+    def unreadable():
+        raise OSError("settings unavailable")
+
+    async def run(store, archive, client, *, force, reasoning):
+        calls.append((force, reasoning))
+        return ConsolidationResult()
+
+    scheduler = ConsolidationScheduler(store, tmp_path / "sessions.db", lambda: (None, ""),
+                                       run=run, notify=lambda event: None, load_reasoning=unreadable)
+
+    async def review():
+        scheduler.request()
+        scheduler.tick(busy=False)
+        await scheduler.task
+
+    asyncio.run(review())
+    assert calls == [(True, "off")]
+    assert "Thinking: off" in scheduler.status().splitlines()
+    assert scheduler.status_event()["reasoning"] == "off"
+
+
 def test_the_mode_is_saved_and_an_older_on_off_setting_still_reads(tmp_path, monkeypatch):
     from agent.cli.memory_consolidation_preferences import load_memory_consolidation_mode
 
@@ -226,12 +513,15 @@ def test_the_mode_is_saved_and_an_older_on_off_setting_still_reads(tmp_path, mon
     assert execute_memory_command(store, ["consolidation", "always"], session_id="s", consolidation=scheduler)[1]
 
 
-def test_auto_mode_saves_and_revises_at_once_but_forgetting_waits(tmp_path):
+def test_auto_mode_saves_and_revises_at_once_but_forgetting_waits(tmp_path, monkeypatch):
     store, archive, ids, changes = _world(tmp_path, [
         *CHAT, ("u5", "user", "我已经不养猫了，把那条忘掉吧。"),
     ])
-    parking, _ = store.remember(kind="user_fact", summary="车位在 B1 层 12 号")
-    cat, _ = store.remember(kind="user_fact", summary="养了一只猫叫年糕")
+    with monkeypatch.context() as patch:
+        confirmed = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        patch.setattr("agent.runtime.memory_records._now", lambda: confirmed)
+        parking, _ = store.remember(kind="user_fact", summary="车位在 B1 层 12 号")
+        cat, _ = store.remember(kind="user_fact", summary="养了一只猫叫年糕")
     changes.clear()
     model = ScriptedModel({"proposals": [
         {"action": "remember", "kind": "preference", "scope": "global", "summary": "前端项目用 pnpm",
@@ -240,16 +530,7 @@ def test_auto_mode_saves_and_revises_at_once_but_forgetting_waits(tmp_path):
          "content": "车位换到 B2 层 47 号。", "evidence": [ids["u2"]]},
         {"action": "forget", "memory_id": cat.record_id[:8], "evidence": [ids["u5"]]},
     ]})
-    notices = []
-    scheduler = ConsolidationScheduler(store, archive, lambda: (model, "scripted"), mode="auto",
-                                       notify=notices.append)
-
-    async def review():
-        scheduler.request()
-        scheduler.tick(busy=False)
-        await scheduler.task
-
-    asyncio.run(review())
+    notices = _run_auto(store, archive, model)
     assert [(change["event"], change.get("origin")) for change in changes] == [
         ("saved", "consolidation"), ("revised", "consolidation")]
     assert store.record_store.get(parking.record_id).status == "superseded"
@@ -257,7 +538,7 @@ def test_auto_mode_saves_and_revises_at_once_but_forgetting_waits(tmp_path):
     [waiting] = store.record_store.proposals()
     assert waiting["action"] == "forget"
     assert notices == [{"type": "memory_notice", "event": "proposed", "count": 1, "summary": "养了一只猫叫年糕"},
-                       {"type": "memory_consolidation_status", "mode": "auto", "pending": 1,
+                       {"type": "memory_consolidation_status", "mode": "auto", "reasoning": "off", "pending": 1,
                         "proposals": [{"id": waiting["id"], "action": "forget", "summary": "养了一只猫叫年糕"}]}]
 
 
@@ -290,10 +571,50 @@ def test_the_scheduler_follows_the_saved_mode_and_reports_it(tmp_path):
 
     asyncio.run(ticks())
     assert runs == [False] and scheduler.mode == "review"
-    assert notices[-1] == {"type": "memory_consolidation_status", "mode": "review", "pending": 0, "proposals": []}
+    assert notices[-1] == {
+        "type": "memory_consolidation_status", "mode": "review", "reasoning": "off", "pending": 0, "proposals": []}
     saved[0] = "auto"
     assert scheduler.status_event(message="ok") == {
-        "type": "memory_consolidation_status", "mode": "auto", "pending": 0, "proposals": [], "message": "ok"}
+        "type": "memory_consolidation_status", "mode": "auto", "reasoning": "off",
+        "pending": 0, "proposals": [], "message": "ok"}
+
+
+@pytest.mark.parametrize(("change_at", "applied"), [("reply", 0), ("first_apply", 1)])
+def test_auto_pass_reads_the_saved_mode_before_applying_each_proposal(tmp_path, monkeypatch, change_at, applied):
+    from agent.cli.memory_consolidation_preferences import load_memory_consolidation_mode, save_memory_consolidation_mode
+
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    save_memory_consolidation_mode("auto")
+    store, archive, ids, changes = _world(tmp_path, CHAT)
+
+    def answer(_request):
+        if change_at == "reply":
+            save_memory_consolidation_mode("review")
+        return {"proposals": [
+            {"action": "remember", "kind": "preference", "summary": "Uses pnpm", "evidence": [ids["u1"]]},
+            {"action": "remember", "kind": "user_fact", "summary": "Parks in B2", "evidence": [ids["u2"]]},
+        ]}
+
+    def saved(change):
+        changes.append(change)
+        if change_at == "first_apply" and len(changes) == 1:
+            save_memory_consolidation_mode("review")
+
+    store.on_change = saved
+    model = ScriptedModel(answer)
+    scheduler = ConsolidationScheduler(store, archive, lambda: (model, "scripted"), mode="auto",
+                                       load_mode=load_memory_consolidation_mode, notify=lambda event: None)
+
+    async def run():
+        scheduler.request()
+        scheduler.tick(busy=False)
+        assert scheduler.task is not None
+        await scheduler.task
+
+    asyncio.run(run())
+    assert len(changes) == applied
+    assert len(store.record_store.proposals()) == 2 - applied
+    assert len(model.requests) == 1
 
 
 def test_only_one_astra_reviews_at_a_time(tmp_path):
@@ -303,3 +624,307 @@ def test_only_one_astra_reviews_at_a_time(tmp_path):
     with InstanceLock(store.path.with_name(store.path.name + ".consolidation.lock")):
         model = ScriptedModel({"proposals": []})
         assert "another Astra" in _run(store, archive, model, force=True).skipped and not model.requests
+
+
+def _newer_memories(store, count):
+    return [
+        store.add_record(kind="preference", content=f"周末烘焙笔记编号 {number:04d}")
+        for number in range(count)
+    ]
+
+
+def _saved_memories_in(model):
+    return json.loads(model.requests[0][-1]["content"])["saved_memories"]
+
+
+def test_old_relevant_memory_is_shown_and_can_be_revised(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, [
+        ("switch", "user", "我已经换成 iPhone 了，安卓手机送人了"), *CHAT,
+    ])
+    past = (datetime.now(timezone.utc) - timedelta(days=100)).isoformat()
+    phone = store.add_record(kind="user_fact", content="用户用安卓手机", valid_from=past, last_confirmed_at=past)
+    model_name = store.add_record(kind="observation", content="安卓手机", valid_from=past)
+    newer = _newer_memories(store, 198)
+    model = ScriptedModel({"proposals": [
+        {"action": "revise", "memory_id": phone.record_id[:8], "summary": "用户改用 iPhone",
+         "content": "用户已将安卓手机送人，换成了 iPhone。", "evidence": [ids["switch"]]},
+    ]})
+
+    _run_auto(store, archive, model)
+
+    visible = [item["id"] for item in _saved_memories_in(model)]
+    assert visible[:2] == [model_name.record_id[:8], phone.record_id[:8]]
+    assert visible[2:] == [record.record_id[:8] for record in reversed(newer[-78:])]
+    [accepted] = store.record_store.proposals(status="accepted")
+    assert accepted["memory_id"] == phone.record_id
+    assert store.record_store.get(phone.record_id).status == "superseded"
+
+
+def test_remember_deduplicates_against_hidden_content_and_pinned_summaries(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, [
+        ("habit", "user", "收到，餐具还是老规矩。会议时还是把设备静音。"), *CHAT,
+    ])
+    old = store.add_record(kind="preference", content="玻璃水杯优先")
+    similar = store.add_record(kind="preference", content="逛书店时，周六上午去", metadata={"summary": "周末安排"})
+    _newer_memories(store, 998)
+    pinned = store.add_record(kind="user_fact", content="会议时把设备静音",
+                              metadata={"pinned": True, "summary": "会议设备静音"})
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "preference", "summary": summary, "evidence": [ids["habit"]]}
+        for summary in ("玻璃水杯优先", "逛书店时周六上午去", "会议设备静音")
+    ]})
+
+    result = _run(store, archive, model)
+
+    visible = {item["id"] for item in _saved_memories_in(model)}
+    assert visible.isdisjoint(record.record_id[:8] for record in (old, similar, pinned))
+    assert not result.proposed
+    assert not store.record_store.proposals()
+
+
+def test_old_related_memory_is_selected_despite_date_words(tmp_path):
+    store, archive, _, _ = _world(tmp_path, [
+        ("switch", "user", "我上周已经换成 iPhone 了，安卓手机送人了"), *CHAT,
+    ])
+    past = (datetime.now(timezone.utc) - timedelta(days=100)).isoformat()
+    phone = store.add_record(kind="preference", content="用户用安卓手机", valid_from=past,
+                             metadata={"scope": "project", "workspace_key": "repo-a"})
+    _newer_memories(store, 80)
+    model = ScriptedModel({"proposals": []})
+
+    _run(store, archive, model)
+
+    assert _saved_memories_in(model)[0]["id"] == phone.record_id[:8]
+
+
+def test_review_shows_only_global_and_batch_project_memories(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    global_memory = store.add_record(kind="preference", content="喜欢喝绿茶")
+    project = store.add_record(kind="user_fact", content="仓库 A 的测试用 pytest -q",
+                               metadata={"scope": "project", "workspace_key": "repo-a"})
+    other = store.add_record(kind="user_fact", content="仓库 O 的测试用 tox",
+                             metadata={"scope": "project", "workspace_key": "repo-other"})
+    model = ScriptedModel({"proposals": [
+        {"action": "revise", "memory_id": other.record_id[:8], "summary": "仓库 O 改用 pytest",
+         "content": "仓库 O 的测试用 pytest", "evidence": [ids["u3"]]},
+    ]})
+
+    result = _run(store, archive, model)
+
+    assert {item["id"] for item in _saved_memories_in(model)} == {global_memory.record_id[:8], project.record_id[:8]}
+    assert not result.proposed
+    assert not store.record_store.proposals()
+    assert store.record_store.get(other.record_id).status == "active"
+
+
+def test_remember_deduplicates_only_within_its_save_scope(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    other_project = {"scope": "project", "workspace_key": "repo-other"}
+    store.add_record(kind="preference", content="前端项目用 pnpm", metadata=other_project)
+    store.add_record(kind="user_fact", content="用户的车位在 B2 层 47 号，周末去游泳",
+                     metadata={**other_project, "summary": "用车和周末安排"})
+    store.add_record(kind="preference", content="以后用中文回复")
+    store.add_record(kind="preference", content="仓库 A 用 ruff",
+                     metadata={"scope": "project", "workspace_key": "repo-a"})
+    [other_pending] = store.record_store.add_proposals([
+        ({"action": "remember", "kind": "preference", "summary": "提交前跑测试", **other_project}, []),
+    ], model="scripted")
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "preference", "scope": scope, "summary": summary, "evidence": [ids[ref]]}
+        for scope, summary, ref in [
+            ("project", "前端项目用 pnpm", "u1"),
+            ("global", "车位在 B2 层 47 号", "u2"),
+            ("project", "以后用中文回复", "u1"),
+            ("project", "仓库 A 用 ruff", "u3"),
+            ("project", "提交前跑测试", "u4"),
+        ]
+    ]})
+
+    _run(store, archive, model)
+
+    pending = [item for item in store.record_store.proposals() if item["id"] != other_pending]
+    assert [(item["scope"], item["workspace_key"], item["summary"]) for item in pending] == [
+        ("project", "repo-a", "前端项目用 pnpm"),
+        ("global", "", "车位在 B2 层 47 号"),
+        ("project", "repo-a", "提交前跑测试"),
+    ]
+
+
+def test_project_memories_require_same_project_revision_and_forget_evidence(tmp_path):
+    store, archive, ids, _ = _workspace_world(tmp_path, [
+        ("repo-a", [("a1", "user", "仓库 A 的依赖管理改用 uv。"), ("a2", "user", "仓库 A 的 Travis 还在用。")]),
+        ("repo-b", [("b1", "user", "仓库 B 不用 Travis，也改用 uv。"),
+                    ("b2", "user", "仓库 B 的测试改用 pytest，我也换到 Linux 了。")]),
+    ])
+    project_a = {"scope": "project", "workspace_key": "repo-a"}
+    poetry = store.add_record(kind="user_fact", content="仓库 A 用 poetry 管理依赖", metadata=project_a)
+    travis = store.add_record(kind="user_fact", content="仓库 A 的 CI 用 Travis", metadata=project_a)
+    unittest = store.add_record(kind="user_fact", content="仓库 B 的测试用 unittest",
+                                metadata={"scope": "project", "workspace_key": "repo-b"})
+    macos = store.add_record(kind="user_fact", content="用户用 macOS")
+    model = ScriptedModel({"proposals": [
+        {"action": "revise", "memory_id": poetry.record_id[:8], "content": "仓库 A 改用 uv", "evidence": [ids["b1"]]},
+        {"action": "forget", "memory_id": travis.record_id[:8], "evidence": [ids["b1"]]},
+        {"action": "revise", "memory_id": poetry.record_id[:8], "content": "仓库 A 改用 uv", "evidence": [ids["a1"]]},
+        {"action": "revise", "memory_id": unittest.record_id[:8], "content": "仓库 B 改用 pytest",
+         "evidence": [ids["b2"]]},
+        {"action": "revise", "memory_id": macos.record_id[:8], "content": "用户用 Linux", "evidence": [ids["b2"]]},
+    ]})
+
+    _run(store, archive, model)
+
+    pending = store.record_store.proposals()
+    assert [(item["action"], item["memory_id"], item["evidence"][0]["message_id"]) for item in pending] == [
+        ("revise", poetry.record_id, ids["a1"]),
+        ("revise", unittest.record_id, ids["b2"]),
+        ("revise", macos.record_id, ids["b2"]),
+    ]
+
+
+def test_project_remember_requires_evidence_from_one_project(tmp_path):
+    store, archive, ids, _ = _workspace_world(tmp_path, [
+        ("repo-a", [("a1", "user", "仓库 A 用 pnpm。"), ("a2", "user", "仓库 A 之后继续使用 pnpm。")]),
+        ("repo-b", [("b1", "user", "仓库 B 也用 pnpm。")]),
+        ("", [("n1", "user", "家里路由器搬到书房了。"), ("n2", "user", "Astra 的测试统一用 pytest。")]),
+    ])
+    model = ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "user_fact", "scope": scope, "summary": summary,
+         "evidence": [ids[key] for key in keys]}
+        for scope, summary, keys in [
+            ("project", "两个仓库都用 pnpm", ("a1", "b1")),
+            ("project", "Astra 的测试统一用 pytest", ("n2",)),
+            ("global", "家里路由器在书房", ("n1",)),
+            ("project", "仓库 A 用 pnpm", ("a2",)),
+            ("project", "书房路由器供仓库 A 使用", ("a1", "n1")),
+        ]
+    ]})
+
+    _run(store, archive, model)
+
+    assert [(item["scope"], item["workspace_key"], item["summary"]) for item in store.record_store.proposals()] == [
+        ("global", "", "家里路由器在书房"),
+        ("project", "repo-a", "仓库 A 用 pnpm"),
+    ]
+
+
+def _review_home(tmp_path, monkeypatch):
+    home = tmp_path / "home-folder"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return os.path.normcase(str(Path.home().resolve())).casefold()
+
+
+def test_review_request_names_projects_by_folder_only(tmp_path, monkeypatch):
+    home = _review_home(tmp_path, monkeypatch)
+    store, archive, _, _ = _workspace_world(tmp_path, [
+        ("/tmp/client-x/app", [("a1", "user", "先看测试。"), ("a2", "assistant", "收到。")]),
+        ("/srv/work/app", [("b1", "user", "这里有一个新任务。")]),
+        (home, [("h1", "user", "我喜欢喝绿茶。")]),
+        ("", [("n1", "user", "下周再聊。")]),
+    ])
+    store.add_record(kind="preference", content="喜欢喝绿茶")
+    store.add_record(kind="user_fact", content="使用 pnpm 管理依赖",
+                     metadata={"scope": "project", "workspace_key": "/tmp/client-x/app"})
+    model = ScriptedModel({"proposals": []})
+
+    _run(store, archive, model)
+
+    request = model.requests[0]
+    payload = json.loads(request[-1]["content"])
+    assert [item["project"] for item in payload["saved_memories"]] == ["", "app-2"]
+    assert [item["project"] for item in payload["messages"]] == ["app-2", "app-2", "app", "home", ""]
+    assert list(payload["saved_memories"][0]) == ["id", "date", "kind", "scope", "project", "summary"]
+    assert list(payload["messages"][0]) == ["id", "date", "role", "project", "text"]
+    request_text = "\n".join(message["content"] for message in request)
+    for fragment in ("/srv/work", "/tmp/client-x", "home-folder", home, str(tmp_path)):
+        assert fragment not in request_text
+        assert json.dumps(fragment, ensure_ascii=False)[1:-1] not in request_text
+
+
+def test_review_request_project_names_stay_distinct(tmp_path, monkeypatch):
+    home = _review_home(tmp_path, monkeypatch)
+    keys = ["/srv/work/app", "/tmp/client-x/app", "/projects/app-2", "/data/home", home]
+    texts = ["继续...", "检查测试。", "参考 /projects/app-2/README.md。", "另一个项目。", "家目录里的对话。"]
+    store, archive, _, _ = _workspace_world(tmp_path, [
+        (key, [(str(index), "user", text)]) for index, (key, text) in enumerate(zip(keys, texts))
+    ])
+    model = ScriptedModel({"proposals": []})
+
+    _run(store, archive, model)
+
+    messages = json.loads(model.requests[0][-1]["content"])["messages"]
+    projects = [message["project"] for message in messages]
+    assert projects == ["app", "app-3", "app-2", "home-2", "home"]
+    assert len(set(projects)) == len(keys)
+    assert [message["text"] for message in messages] == texts
+
+
+def test_relevance_uses_one_user_message_and_only_reviewable_memories(tmp_path):
+    store, archive, _, _ = _world(tmp_path, [
+        ("notes", "user", "vector piano"),
+        ("banner", "user", "banner"),
+        ("envelope", "user", "envelope"),
+        ("other_user", "user", "杏仁 绿茶"),
+        ("assistant", "assistant", "vector piano banner envelope"),
+    ])
+    split = store.add_record(kind="preference", content="vector piano banner envelope ledger")
+    half = store.add_record(kind="preference", content="杏仁 绿茶 红枣 山药")
+    pinned = store.add_record(kind="preference", content="杏仁 绿茶", metadata={"pinned": True})
+    pending = store.add_record(kind="preference", content="杏仁 绿茶", metadata={"conflict_state": "pending"})
+    _newer_memories(store, 80)
+    model = ScriptedModel({"proposals": []})
+
+    _run(store, archive, model)
+
+    visible = [item["id"] for item in _saved_memories_in(model)]
+    assert visible[0] == half.record_id[:8]  # Exactly 0.5 is eligible.
+    assert set(visible).isdisjoint(record.record_id[:8] for record in (split, pinned, pending))
+
+
+def test_review_selection_stays_bounded_at_a_thousand_memories_and_400_messages(tmp_path, monkeypatch, caplog):
+    randomizer = random.Random(20261128)
+    vocabulary = [f"v{number:02d}" for number in range(16)]
+    relevant_summaries = [
+        f"Manual for kit-{number:03d} and tray-{number:03d}: walnut dividers, recessed labels, spare brass clips."
+        for number in range(45)
+    ]
+    archive_messages = [
+        (f"note-{number}", "user", " ".join(randomizer.sample(vocabulary, 8)))
+        for number in range(355)
+    ] + [
+        (f"kit-{number}", "user", summary) for number, summary in enumerate(relevant_summaries)
+    ]
+    store, archive, _, _ = _world(tmp_path, archive_messages)
+    relevant = [store.add_record(kind="preference", content=summary) for summary in relevant_summaries]
+    for number in range(955):
+        store.add_record(
+            kind="preference",
+            content=" ".join(randomizer.sample(vocabulary, 12)) + f" reading-{number:04d} "
+                    + "借阅笔记记下图书名字，方便返回目录查找原文或者把页码抄在纸上。" * 6,
+        )
+    model = ScriptedModel({"proposals": []})
+    original = memory_proposals.reviewed_memories
+    selection_ms = []
+
+    def timed_selection(*args, **kwargs):
+        started = time.perf_counter()
+        selected = original(*args, **kwargs)
+        selection_ms.append((time.perf_counter() - started) * 1000)
+        return selected
+
+    monkeypatch.setattr(memory_proposals, "reviewed_memories", timed_selection)
+    with caplog.at_level(logging.INFO, logger=memory_proposals.__name__):
+        _run(store, archive, model)
+
+    visible = _saved_memories_in(model)
+    assert len(json.loads(model.requests[0][-1]["content"])["messages"]) == 400
+    assert len(visible) == len({item["id"] for item in visible}) == 80
+    assert sum(len(item["summary"]) for item in visible) <= 12800
+    [elapsed] = selection_ms
+    print(f"Memory review selection for 1000 memories and 400 messages: {elapsed:.1f} ms")
+    assert elapsed < 200
+    assert {item["id"] for item in visible[:40]} <= {record.record_id[:8] for record in relevant}
+    assert [event.message for event in caplog.records if event.name == memory_proposals.__name__] == [
+        "Memory consolidation selection: selected=80 relevant=40 active=1000",
+    ]

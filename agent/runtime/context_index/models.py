@@ -1,7 +1,12 @@
 """Value objects shared by context-index producers and consumers."""
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+from .retrieval_config import RetrievalStrategy
+
+if TYPE_CHECKING:
+    from .lexical import LexicalQuery
 
 ContextSource = Literal["session", "activity", "habit", "memory"]
 TrustLabel = Literal["historical_context", "untrusted_observation", "inferred_pattern"]
@@ -56,6 +61,8 @@ class SourceResult:
     error_category: str = ""
     diagnostics: tuple[str, ...] = ()
     stages: tuple[RetrievalStage, ...] = ()
+    lexical: "LexicalQuery | None" = field(default=None, repr=False)
+    vector_scores: dict[str, tuple[str, float]] | None = field(default=None, repr=False)
 
     @property
     def all_candidates(self) -> tuple[RecommendationCandidate, ...]:
@@ -72,6 +79,16 @@ class EvidenceResult:
 
 
 @dataclass(frozen=True)
+class MemoryChainNote:
+    change: Literal["revised"]
+    date: str
+    memory_id: str
+    summary: str = ""
+    revision: str = field(default="", repr=False)
+    handle: str = ""
+
+
+@dataclass(frozen=True)
 class ContextIndexRow:
     handle: str
     source: ContextSource
@@ -84,6 +101,7 @@ class ContextIndexRow:
     channels: tuple[str, ...] = ()
     # The record id of a structured-memory row, for usage counts.
     memory_id: str = ""
+    memory_chain: tuple[MemoryChainNote, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -127,3 +145,6 @@ class ContextIndexTrace:
     max_items: int = 4
     char_budget: int = 900
     render_omissions: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    retrieval_strategy: RetrievalStrategy | None = None
+    memory_chains: dict[str, int] = field(default_factory=dict)
+    memory_chain_dropped: list[str] = field(default_factory=list)

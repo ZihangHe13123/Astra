@@ -88,28 +88,58 @@ def instance_workspace(instance: dict[str, Any], work_root: Path) -> Path:
 
 
 def clone_and_checkout(instance: dict[str, Any], work_root: Path, *, force: bool = False) -> Path:
-    workspace = instance_workspace(instance, work_root)
-    if force and workspace.exists():
-        shutil.rmtree(workspace, ignore_errors=True)
+    instance_id = instance["instance_id"]
+    root = work_root.resolve()
+    workspace = instance_workspace(instance, root)
+    if workspace.is_symlink():
+        raise RuntimeError(f"checkout refused for {instance_id}: workspace is a symbolic link")
+    workspace = workspace.resolve()
+    if workspace == root or workspace.parent != root:
+        raise RuntimeError(f"checkout refused for {instance_id}: workspace must be a direct child of the evaluation root")
+
+    def git(*args: str) -> str:
+        try:
+            result = _run(["git", *args], cwd=workspace)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            detail = exc.stderr if isinstance(exc, subprocess.TimeoutExpired) and exc.stderr else str(exc)
+            if isinstance(detail, bytes):
+                detail = detail.decode(errors="replace")
+            raise RuntimeError(f"git {args[0]} failed for {instance_id}: {detail.strip()[-2000:]}") from exc
+        if result.returncode != 0:
+            raise RuntimeError(f"git {args[0]} failed for {instance_id}: {result.stderr.strip()[-2000:]}")
+        return result.stdout
+
+    def verify_repository_root() -> None:
+        if Path(git("rev-parse", "--show-toplevel").strip()) != workspace:
+            raise RuntimeError(f"checkout refused for {instance_id}: workspace is not its own Git repository root")
+
+    if workspace.exists():
+        verify_repository_root()
+        if force:
+            shutil.rmtree(workspace, ignore_errors=True)
     if not (workspace / ".git").exists():
-        workspace.parent.mkdir(parents=True, exist_ok=True)
-        clone_error = ""
+        root.mkdir(parents=True, exist_ok=True)
         for attempt, command in enumerate((
             ["git", "clone", "--filter=blob:none", f"https://github.com/{instance['repo']}.git", str(workspace)],
             ["git", "clone", f"https://github.com/{instance['repo']}.git", str(workspace)],
         ), start=1):
-            clone = _run(command, cwd=work_root, timeout=1200.0)
+            clone = _run(command, cwd=root, timeout=1200.0)
             if clone.returncode == 0:
                 break
-            clone_error = clone.stderr.strip()
             shutil.rmtree(workspace, ignore_errors=True)
             if attempt == 2:
-                raise RuntimeError(
-                    f"clone failed for {instance['instance_id']}: {clone_error[-2000:]}"
-                )
-    checkout = _run(["git", "checkout", "--detach", str(instance["base_commit"])], cwd=workspace)
-    if checkout.returncode != 0:
-        raise RuntimeError(f"checkout failed for {instance['instance_id']}: {checkout.stderr.strip()}")
+                raise RuntimeError(f"clone failed for {instance_id}: {clone.stderr.strip()[-2000:]}")
+        verify_repository_root()
+
+    base_commit = str(instance["base_commit"])
+    git("checkout", "--detach", "--force", base_commit)
+    git("reset", "--hard", base_commit)
+    git("clean", "-ffdx")
+    head = git("rev-parse", "HEAD").strip()
+    if head != base_commit:
+        raise RuntimeError(f"checkout verification failed for {instance_id}: expected {base_commit}, found {head}")
+    if git("status", "--porcelain", "--ignored"):
+        raise RuntimeError(f"checkout verification failed for {instance_id}: workspace still contains changes")
     return workspace
 
 
@@ -121,9 +151,6 @@ def apply_test_patch(instance: dict[str, Any], workspace: Path) -> None:
     try:
         check = _run(["git", "apply", "--check", str(patch_path)], cwd=workspace)
         if check.returncode != 0:
-            reverse_check = _run(["git", "apply", "--reverse", "--check", str(patch_path)], cwd=workspace)
-            if reverse_check.returncode == 0:
-                return  # already applied by an earlier dry-run
             raise RuntimeError(f"test patch apply failed: {check.stderr.strip()}")
         result = _run(["git", "apply", "--verbose", str(patch_path)], cwd=workspace)
         if result.returncode != 0:
@@ -286,7 +313,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rounds", type=int, default=1, help="repetitions per instance")
     parser.add_argument("--work-root", default=str(PROJECT_ROOT / ".tmp" / "swebench"), help="checkout root")
     parser.add_argument("--dry-run", action="store_true", help="prepare and judge baseline without calling the model")
-    parser.add_argument("--skip-install", action="store_true", help="do not pip install the repository")
+    parser.add_argument(
+        "--skip-install", action="store_true",
+        help="skip pip install only for repositories without in-place builds (git clean -ffdx removes those artifacts)",
+    )
     parser.add_argument("--force", action="store_true", help="recreate existing checkouts")
     args = parser.parse_args(argv)
 

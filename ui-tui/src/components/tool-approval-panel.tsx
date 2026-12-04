@@ -123,7 +123,7 @@ export function ToolApprovalPanel({
     wrapDisclosure(approvalDisclosureLines(request), contentWidth), [request, contentWidth]);
   const heightLimit = maxHeight ?? (requiresDisclosure ? Math.max(1, stdout.rows - 2) : undefined);
   const fullShortcuts = inputFenced ? "输入边界未确认：N 拒绝，Ctrl+C 取消；先按 Ctrl+X，再单独选择。此时不启用 YOLO"
-    : requiresDisclosure ? choices + " ·" : choices + "   [Ctrl+Y] YOLO";
+    : requiresDisclosure || request.human_only ? choices + " ·" : choices + "   [Ctrl+Y] YOLO";
   const bodyBudget = (footerRows: number) => heightLimit === undefined ? undefined :
     Math.max(1, heightLimit - 3 - footerRows - (expanded ? 1 : 0));
   const draftBudget = bodyBudget(wrapToolResult(fullShortcuts, contentWidth).length) ?? 0;
@@ -169,6 +169,9 @@ export function ToolApprovalPanel({
           <Text bold color={theme.text}>
             <Text color={theme.warning}>{explanationLabel}</Text>{explanation}
           </Text>
+          {request.human_only && !saveAs && factValue(view.facts, "边界") && (
+            <Text color={theme.muted}>{wrapToolResult(`边界：${factValue(view.facts, "边界")}`, contentWidth).join("\n")}</Text>
+          )}
           {factLines.map((line, index) => (
             <Text key={`${request.request_id}-fact-${index}`} color={theme.muted} wrap="truncate-end">
               {truncateDisplay(line, contentWidth)}

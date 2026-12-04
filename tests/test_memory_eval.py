@@ -6,12 +6,12 @@ import asyncio
 import json
 import os
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
-from agent.evals.memory.fixture import CATEGORIES, NO_EVIDENCE_CATEGORIES, LiveSpec, TurnSpec, load_fixture
+from agent.evals.memory.fixture import CATEGORIES, FIXTURE, NO_EVIDENCE_CATEGORIES, LiveSpec, TurnSpec, load_fixture
 from agent.evals.memory.harness import OfflineLLM, RequestRecorder, build_agent, run_offline, run_turn
 from agent.evals.memory.injection import diff_request, fresh_segments, message_text, prefix_stability
 from agent.evals.memory.isolation import isolated_state, path_guard, resolved_state_locations
@@ -309,3 +309,120 @@ def test_consolidation_tier_scores_proposals_against_the_world_it_seeded(tmp_pat
     # The parking record was left out and nothing proposed it; the rent was revised in place.
     assert [(item["hit"], item["revised"]) for item in world["expected"]] == [(False, None), (True, True)]
     assert world["extra"] == 0 and "MISSED" in consolidation.render_consolidation(report)
+
+
+FIXED_NOW = "2026-12-04T10:00:00+08:00"
+
+
+def test_consolidation_dates_fixture():
+    fixture = load_fixture(FIXTURE.with_name("consolidation-dates-v1.json"))
+    schedules = {
+        "date_move_next_month": (1, "09:30"), "date_visa_expiry": (2, "20:00"),
+        "date_weekly_class": (1, "09:00"), "date_left_job": (2, "21:00"), "date_birthday": (3, "12:00"),
+        "date_one_off_appointment": (1, "08:00"), "date_hypothetical": (1, "08:30"),
+    }
+    worlds = {scenario.id: scenario for scenario in fixture.scenarios}
+    assert worlds.keys() == schedules.keys()
+    for key, scenario in worlds.items():
+        assert scenario.consolidation.now == FIXED_NOW
+        assert datetime.fromisoformat(scenario.consolidation.now).utcoffset() == timedelta(hours=8)
+        [session] = scenario.archive
+        assert (session.days_ago, session.at) == schedules[key]
+        assert [message.role for message in session.messages] == ["user"]
+    assert {key for key in worlds if not worlds[key].consolidation.expect} == {
+        "date_one_off_appointment", "date_hypothetical",
+    }
+    [job] = worlds["date_left_job"].records
+    assert (job.key, job.kind, job.days_ago) == ("job", "user_fact", 31)
+    assert worlds["date_left_job"].consolidation.expect[0].revises == job.key
+
+
+@pytest.mark.parametrize("invalid", ["2026-12-04T10:00:00", "invalid-date", None])
+def test_consolidation_fixture_rejects_invalid_now(tmp_path, invalid):
+    path = tmp_path / "invalid.json"
+    path.write_text(json.dumps({"schema_version": 1, "scenarios": [
+        {"id": "bad_clock", "consolidation": {"now": invalid}},
+    ]}), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"bad_clock\.consolidation\.now"):
+        load_fixture(path)
+
+
+@pytest.mark.parametrize(("args", "error"), [
+    (["--reasoning", "high"], "--reasoning requires --consolidation"),
+    (["--reasoning", "off"], "--reasoning requires --consolidation"),
+    (["--consolidation", "--reasoning", "medium"], "invalid choice"),
+])
+def test_consolidation_reasoning_cli_rejects_invalid_arguments(args, error, capsys, monkeypatch):
+    from agent.evals.memory import run
+
+    monkeypatch.setattr(run, "load_fixture", lambda _: pytest.fail("invalid arguments reached fixture loading"))
+    with pytest.raises(SystemExit) as caught:
+        run.main(args)
+    assert caught.value.code == 2 and error in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("args", "level", "offset_hours"), [
+    ([], "off", 8), (["--reasoning", "high"], "high", 8), (["--reasoning", "off"], "off", -8),
+], ids=["default", "high", "offset-mismatch"])
+def test_consolidation_cli_world_clock_and_scoring(tmp_path, monkeypatch, args, level, offset_hours):
+    from agent.evals.memory import consolidation, live, run
+    from agent.runtime.memory_proposals import ConsolidationResult
+
+    fixture = tmp_path / "clocks.json"
+    fixture.write_text(json.dumps({"schema_version": 1, "scenarios": [
+        {"id": "fixed_fact", "consolidation": {"now": FIXED_NOW, "expect": [{"must": [["fixture fact"]]}]}},
+        {"id": "fixed_control", "consolidation": {"now": FIXED_NOW}},
+        {"id": "run_control", "consolidation": {}},
+    ]}), encoding="utf-8")
+    seeded, passes, offset_checks = {}, [], []
+    clock = 0.0
+
+    def host_offset(moment):
+        offset_checks.append(moment.isoformat())
+        return timedelta(hours=offset_hours)
+
+    def seed(scenario, **options):
+        nonlocal clock
+        clock += 10
+        seeded[scenario.id] = options["now"]
+        return seed_world(scenario, **options)
+
+    async def review(store, archive, client, *, force, now, reasoning):
+        nonlocal clock
+        assert force
+        passes.append((now, reasoning))
+        clock += 1.25
+        if len(passes) % 2:
+            return ConsolidationResult(more=True)
+        return ConsolidationResult([{"action": "remember", "summary": "fixture fact"}])
+
+    monkeypatch.setattr(live, "resolve_live_config", lambda key: (None, "scripted"))
+    monkeypatch.setattr("agent.runtime.llm.LLMClient", lambda config: object())
+    monkeypatch.setattr("agent.runtime.memory_proposals.consolidate", review)
+    monkeypatch.setattr(consolidation, "seed_world", seed)
+    monkeypatch.setattr(consolidation, "host_offset_at", host_offset, raising=False)
+    monkeypatch.setattr(consolidation, "perf_counter", lambda: clock, raising=False)
+
+    out = tmp_path / "report.json"
+    before = datetime.now(timezone.utc)
+    assert run.main(["--consolidation", "--quiet", "--fixture", str(fixture), "--out", str(out), *args]) == 0
+    part = json.loads(out.read_bytes())["consolidation"]
+    assert part["failures"] == [] and part["reasoning"] == level
+    assert offset_checks == [FIXED_NOW, FIXED_NOW]
+    assert before <= seeded["run_control"] <= datetime.now(timezone.utc)
+    assert passes == [(moment, level) for moment in seeded.values() for _ in range(2)]
+    worlds = {world["id"]: world for world in part["worlds"]}
+    summary = part["summary"]
+    assert summary["worlds"] == len(seeded)
+    for key in seeded:
+        assert (worlds[key]["passes"], worlds[key]["seconds"]) == (2, 2.5)
+    if offset_hours == 8:
+        assert [seeded[key].isoformat() for key in ("fixed_fact", "fixed_control")] == [FIXED_NOW, FIXED_NOW]
+        assert (summary["expected"], summary["hit"], summary["control_proposals"]) == (1, 1.0, 2)
+    else:
+        assert list(seeded) == ["run_control"]
+        assert (summary["expected"], summary["hit"], summary["control_proposals"]) == (0, None, 1)
+        for key in ("fixed_fact", "fixed_control"):
+            assert (worlds[key]["passes"], worlds[key]["seconds"]) == (0, 0)
+            reason = worlds[key]["skipped"]
+            assert "-08:00" in reason and "+08:00" in reason and reason in out.with_suffix(".md").read_text()

@@ -275,10 +275,9 @@ class BarModeController:
             self._apply_output_contract()
         return changed
 
-    def _bar_context(self, path: str | Path) -> AgentContext:
-        if self._work_context is None:
-            raise RuntimeError("Work context is not parked")
-        work = self._work_context
+    def _bar_context(
+        self, path: str | Path, work: AgentContext,
+    ) -> tuple[AgentContext, tuple[BarDrink, BarAmbiance, LyraGlass, BarShift]]:
         prompt = bar_mode_prompt(self._output_mode)
         bar = AgentContext(
             system_prompt=prompt,
@@ -306,15 +305,16 @@ class BarModeController:
         # Saved bar sessions keep their conversation, but always receive the
         # current mode contract after prompt revisions.
         bar.set_system_prompt(prompt)
-        self._drink = self._load_state(path, bar.messages)
-        return bar
+        return bar, self._load_state(path, bar.messages)
 
     @staticmethod
     def _drink_state_path(path: str | Path) -> Path:
         session = Path(path)
         return session.parent / ".state" / f"{session.stem}.json"
 
-    def _load_state(self, path: str | Path, messages: list[dict] | None = None) -> BarDrink:
+    def _load_state(
+        self, path: str | Path, messages: list[dict] | None = None,
+    ) -> tuple[BarDrink, BarAmbiance, LyraGlass, BarShift]:
         state_path = self._drink_state_path(path)
         try:
             loaded = json.loads(state_path.read_text(encoding="utf-8"))
@@ -354,7 +354,7 @@ class BarModeController:
         ambiance_raw = data.get("ambiance")
         ambiance_data: dict = ambiance_raw if isinstance(ambiance_raw, dict) else {}
         ambiance_revision = max(0, int(ambiance_data.get("revision", 0) or 0))
-        self._ambiance = BarAmbiance(
+        ambiance = BarAmbiance(
             weather=str(ambiance_data.get("weather", "rain")) if ambiance_data.get("weather") in BAR_WEATHERS else "rain",
             power=str(ambiance_data.get("power", "stable")) if ambiance_data.get("power") in BAR_POWER_STATES else "stable",
             music=str(ambiance_data.get("music", "low_synth")) if ambiance_data.get("music") in BAR_MUSIC_STATES else "low_synth",
@@ -368,7 +368,7 @@ class BarModeController:
         lyra_data: dict = lyra_raw if isinstance(lyra_raw, dict) else {}
         lyra_revision = max(0, int(lyra_data.get("revision", 0) or 0))
         lyra_fill = max(0, min(3, int(lyra_data.get("fill", 0) or 0)))
-        self._lyra_glass = LyraGlass(
+        lyra_glass = LyraGlass(
             name=str(lyra_data.get("name", ""))[:48],
             note=str(lyra_data.get("note", ""))[:80],
             fill=lyra_fill,
@@ -384,14 +384,14 @@ class BarModeController:
         turn_count = max(0, int(shift_data.get("turn_count", fallback_turns) or 0))
         phase = bar_phase_for_turn(turn_count)
         shift_revision = max(0, int(shift_data.get("revision", 0) or 0))
-        self._shift = BarShift(
+        shift = BarShift(
             turn_count=turn_count,
             phase=phase,
             revision=shift_revision,
             acknowledged_revision=max(0, min(shift_revision, int(shift_data.get("acknowledged_revision", shift_revision) or 0))),
             previous_phase=str(shift_data.get("previous_phase", phase))[:24],
         )
-        return drink
+        return drink, ambiance, lyra_glass, shift
 
     def _save_drink(self) -> None:
         if not self.active or not self.agent.context.session_path:
@@ -791,8 +791,10 @@ class BarModeController:
             return False
 
         work = self.agent.context
-        self.agent.end_session("bar_enter")
+        # Prepare the next session and its scene before ending the current one.
         work.save()
+        bar, scene = self._bar_context(path, work)
+        self.agent.end_session("bar_enter")
         self._work_context = work
         self._work_memory_store = self.agent.memory_store
         self._work_external_memory_provider = self.agent.external_memory_provider
@@ -806,7 +808,8 @@ class BarModeController:
         self._work_finalize_after_tools_provider = self.agent.finalize_after_tools_provider
         self._work_forced_tool_name = self.agent.forced_tool_name
 
-        self.agent.context = self._bar_context(path)
+        self.agent.context = bar
+        self._drink, self._ambiance, self._lyra_glass, self._shift = scene
         self.agent.begin_session()
         self.agent.memory_store = None
         self.agent.external_memory_provider = None
@@ -823,19 +826,21 @@ class BarModeController:
         return True
 
     def switch(self, path: str | Path) -> None:
-        if not self.active:
+        if self._work_context is None:
             raise RuntimeError("Bar mode is not active")
-        self.agent.end_session("session_switch")
         self.agent.context.save()
-        self.agent.context = self._bar_context(path)
+        bar, scene = self._bar_context(path, self._work_context)
+        self.agent.end_session("session_switch")
+        self.agent.context = bar
+        self._drink, self._ambiance, self._lyra_glass, self._shift = scene
         self.agent.begin_session()
 
     def leave(self) -> bool:
         if not self.active or self._work_context is None:
             return False
 
-        self.agent.end_session("bar_leave")
         self.agent.context.save()
+        self.agent.end_session("bar_leave")
         self.agent.context = self._work_context
         self.agent.begin_session()
         self.agent.memory_store = self._work_memory_store

@@ -3482,3 +3482,51 @@ final class BundleTestArtifactSyscalls: ArtifactSyscalls {
     #expect(observe(editor, owner: true, role: "AXSecureTextField") == .secure)
     #expect(observe(editor, owner: true, enabled: false).authority == nil)
 }
+
+@Test func confirmedOverwriteMasksAndRestoresTheSameParentInTheWindowCatalog() throws {
+    let panel = AXUIElementCreateApplication(991), confirm = AXUIElementCreateApplication(992)
+    let panelFrame = CGRect(x: 10, y: 20, width: 500, height: 300)
+    let childFrame = CGRect(x: 40, y: 40, width: 210, height: 100)
+    var covered = false
+    var animating = false
+    func surface(_ id: CGWindowID, _ frame: CGRect, _ title: String) -> CatalogSCWindow {
+        CatalogSCWindow(pid: 999, windowID: id, bounds: frame, isOnScreen: true, title: title,
+                        applicationName: "Test", bundleID: "com.example.editor", appVersion: "1",
+                        isTerminated: false, isRegularApplication: true)
+    }
+    let observer = SystemWindowObserver(permissions: StaticPermissions(), catalogWindows: {
+        (covered ? [surface(43, animating ? childFrame.offsetBy(dx: 9, dy: 12) : childFrame, "")] : []) + [surface(42, panelFrame, "Save")]
+    }, catalogAXWindows: { _ in
+        var p = CatalogAXWindowRecord(element: panel, bounds: panelFrame, title: .init(value: "Save", status: .complete), windowID: 42)
+        guard covered else { return [p] }
+        p.coveredSavePanel = true
+        let c = CatalogAXWindowRecord(element: confirm, bounds: childFrame, title: .init(value: nil, status: .complete),
+                                      windowID: 43, overwriteParent: (panel, 42))
+        return [c, p]
+    })
+    func rows(_ result: JSONValue) throws -> [[String: Any]] {
+        let all = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(result)) as? [String: Any])
+        let apps = try #require(all["apps"] as? [[String: Any]])
+        return try #require(apps.first?["windows"] as? [[String: Any]])
+    }
+    let initial = try #require(try rows(observer.apps()).first?["window_identity_ref"] as? String)
+    covered = true
+    let catalog = try observer.apps()
+    let masked = try rows(catalog)
+    let child = try #require(masked.first { $0["title"] as? String == "" })
+    let outer = try #require(masked.first { $0["title"] as? String == "Save" })
+    #expect(child["parent_window_identity_ref"] as? String == initial && child["bindable"] as? Bool == true)
+    #expect(outer["window_identity_ref"] as? String == initial && outer["bindable"] as? Bool == false)
+    let legacy = try rows(catalogForClient(catalog, payload: .object(["window_catalog_relations": .bool(true), "sheet_roles": .bool(true)])))
+    #expect(legacy.allSatisfy { $0["window_identity_ref"] == nil && $0["bindable"] as? Bool == false })
+    animating = true
+    let moving = try rows(observer.apps())
+    #expect(moving.allSatisfy { $0["bindable"] as? Bool == false && $0["window_identity_ref"] == nil })
+    #expect(moving.allSatisfy { $0["parent_window_identity_ref"] == nil })
+    animating = false
+    let settled = try rows(observer.apps())
+    #expect(settled.first { $0["title"] as? String == "" }?["parent_window_identity_ref"] as? String == initial)
+    covered = false
+    let restored = try #require(try rows(observer.apps()).first)
+    #expect(restored["window_identity_ref"] as? String == initial && restored["bindable"] as? Bool == true)
+}

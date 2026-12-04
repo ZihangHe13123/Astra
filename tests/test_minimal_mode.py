@@ -17,9 +17,11 @@ from agent.runtime.minimal_mode import (
     MinimalModeController,
 )
 from agent.runtime.react import ReActAgent
+from agent.runtime.session_store import SessionStore
+from agent.runtime.tools.registry import ToolRegistry
 
 
-class _FakeTools:
+class _FakeTools(ToolRegistry):
     """Registry-shaped surface for token-cost estimation."""
 
     def to_openai_tools(self, names=None, groups=None):
@@ -203,6 +205,77 @@ def test_minimal_mode_switches_and_persists_named_sessions(tmp_path: Path, monke
     assert ctl.enter(first) is True
     assert [message["content"] for message in agent.context.messages] == ["first minimal prompt"]
     assert ctl.leave() is True
+
+
+@pytest.mark.parametrize("operation", ["enter", "switch", "leave"])
+def test_save_failure_does_not_end_or_swap_session(controller, monkeypatch, operation) -> None:
+    ctl, agent, minimal_path = controller
+    if operation != "enter":
+        assert ctl.enter(minimal_path) is True
+    current = agent.context
+    ended = list(agent._ended)
+    begun = agent._begun
+    switches = list(agent._sandbox.switches)
+    closes = agent._sandbox.wsl_closes
+
+    def fail_save(**_kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(current, "save", fail_save)
+        with pytest.raises(OSError, match="disk full"):
+            getattr(ctl, operation)(*(() if operation == "leave" else (minimal_path,)))
+
+    assert agent.context is current
+    assert ctl.active is (operation != "enter")
+    assert agent._ended == ended
+    assert agent._begun == begun
+    assert agent._sandbox.switches == switches
+    assert agent._sandbox.wsl_closes == closes
+    if ctl.active:
+        assert ctl.leave() is True
+
+
+def test_failed_entry_preserves_work_runtime_and_can_be_retried(controller, tmp_path) -> None:
+    ctl, agent, minimal_path = controller
+    work_fields = vars(agent).copy()
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(OSError):
+        ctl.enter(blocked / "minimal.json")
+
+    assert ctl.active is False
+    assert vars(agent) == work_fields
+    assert agent._ended == []
+    assert agent._sandbox.mode == "local"
+    assert agent._sandbox.switches == ["docker", "local"]
+    assert ctl.enter(minimal_path) is True
+    assert ctl.leave() is True
+    assert agent.context is work_fields["context"]
+
+
+def test_failed_switch_keeps_current_minimal_session_running(controller, tmp_path) -> None:
+    ctl, agent, minimal_path = controller
+    assert ctl.enter(minimal_path) is True
+    current = agent.context
+    current.add_user("unfinished task")
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(OSError):
+        ctl.switch(blocked / "minimal.json")
+
+    assert ctl.active is True
+    assert agent.context is current
+    assert agent._ended == ["minimal_enter"]
+    assert agent._begun == 1
+    target = tmp_path / "next.json"
+    ctl.switch(target)
+    assert agent.context.session_path == str(target)
+    saved = SessionStore(minimal_path).load()
+    assert saved is not None
+    assert saved["messages"][0]["content"] == "unfinished task"
 
 
 def test_leave_restores_every_parked_field(

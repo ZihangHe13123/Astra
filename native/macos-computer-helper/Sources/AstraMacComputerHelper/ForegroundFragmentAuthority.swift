@@ -277,8 +277,10 @@ private func validReference(_ value: String) -> Bool {
 extension DispatchPlan {
     func foregroundFragmentRequirements(actions: [NativeAction]) -> [ForegroundFragmentActionRequirement]? {
         guard actions.count == backends.count else { return nil }
-        return zip(actions, backends).map { action, backend in
+        let requirements = zip(actions, backends).compactMap { action, backend -> ForegroundFragmentActionRequirement? in
             switch backend {
+            case .axOpen:
+                return nil
             case .axPress:
                 return ForegroundFragmentActionRequirement(
                     backend: backend,
@@ -316,5 +318,6 @@ extension DispatchPlan {
                 return ForegroundFragmentActionRequirement(backend: backend, actionClass: .text, intent: intent)
             }
         }
+        return requirements.count == actions.count ? requirements : nil
     }
 }

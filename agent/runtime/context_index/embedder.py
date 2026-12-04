@@ -12,12 +12,14 @@ from __future__ import annotations
 import logging
 import atexit
 import importlib
+from ipaddress import ip_address
 import math
 import os
 import sys
 import threading
 import time
 from typing import Callable, Protocol, Sequence
+from urllib.parse import urlsplit
 
 ENV_SWITCH = "ASTRA_CONTEXT_INDEX_EMBEDDING"
 MODEL_ID = "mlx-community/Qwen3-Embedding-4B-mxfp8"
@@ -177,6 +179,17 @@ def _enabled() -> bool:
 def ready_embedder() -> Embedder | None:
     """Read the warm instance without starting a model load on a query path."""
     return _instance if _enabled() else None
+
+
+def uses_external_endpoint(backend: Embedder) -> bool:
+    """Check the ready client's destination before sending a local-only query."""
+    if not isinstance(backend, Embedder) or not isinstance(backend._backend, _HttpBackend):
+        return False
+    try:
+        host = urlsplit(backend._backend.url).hostname
+        return host != "localhost" and (host is None or not ip_address(host).is_loopback)
+    except ValueError:
+        return True
 
 
 def get_embedder(backend_factory: Callable[[], _EmbeddingBackend] | None = None) -> Embedder | None:

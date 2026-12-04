@@ -3510,6 +3510,61 @@ def test_bar_mode_parks_external_memory_provider_and_disables_sync(monkeypatch, 
     assert agent.context is work_context
 
 
+@pytest.mark.parametrize("operation", ["enter", "switch", "leave"])
+def test_bar_mode_save_failure_does_not_end_or_swap_session(monkeypatch, tmp_path, operation):
+    from agent.cli import sessions as session_helpers
+    from agent.runtime.bar_mode import BarModeController
+
+    monkeypatch.setattr(session_helpers, "SESSION_DIR", tmp_path / ".sessions")
+    agent = ReActAgent("agent", Mock(), ToolRegistry(), memory_store=Mock())
+    mode = BarModeController(agent)
+    bar_path = session_helpers.bar_session_path("bar_isolated")
+    if operation != "enter":
+        assert mode.enter(bar_path) is True
+    current = agent.context
+    end = Mock()
+    begin = Mock()
+    monkeypatch.setattr(agent, "end_session", end)
+    monkeypatch.setattr(agent, "begin_session", begin)
+
+    def fail_save(**_kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(current, "save", fail_save)
+        with pytest.raises(OSError, match="disk full"):
+            getattr(mode, operation)(*(() if operation == "leave" else (bar_path,)))
+
+    assert agent.context is current
+    assert mode.active is (operation != "enter")
+    end.assert_not_called()
+    begin.assert_not_called()
+
+
+def test_bar_mode_failed_entry_preserves_work_and_can_be_retried(monkeypatch, tmp_path):
+    from agent.cli import sessions as session_helpers
+    from agent.runtime.bar_mode import BarModeController
+
+    monkeypatch.setattr(session_helpers, "SESSION_DIR", tmp_path / ".sessions")
+    memory = Mock()
+    agent = ReActAgent("agent", Mock(), ToolRegistry(), memory_store=memory)
+    work = agent.context
+    mode = BarModeController(agent)
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+
+    with pytest.raises(OSError):
+        mode.enter(blocked / "bar.json")
+
+    assert mode.active is False
+    assert agent.context is work
+    assert agent.memory_store is memory
+    assert mode.enter(session_helpers.bar_session_path("bar_isolated")) is True
+    assert mode.leave() is True
+    assert agent.context is work
+    assert agent.memory_store is memory
+
+
 def test_bar_turn_commits_reply_and_scene_actions_atomically(tmp_path):
     from agent.runtime.bar_mode import BarModeController
     from agent.runtime.tools.bar import register_bar_tools

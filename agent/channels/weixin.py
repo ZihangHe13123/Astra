@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -34,10 +35,11 @@ import time
 import unicodedata
 import uuid
 import wave
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -51,7 +53,7 @@ from agent.runtime.json_preferences import update_preferences
 from agent.runtime.network import active_proxy_for_url
 from agent.runtime.paths import state_path
 
-from .approvals import ChatApproval, approval_reply
+from .approvals import ChatApproval, ChatApprovalOutcome, approval_reply
 from .base import ChannelAdapter, ChannelImage, ChannelMessage, MessageHandler
 from .config import WeixinConfig
 from .keep_awake import KeepAwake
@@ -65,6 +67,8 @@ _APP_ID = "bot"
 _CHANNEL_VERSION = "2.2.0"
 _APP_CLIENT_VERSION = (2 << 16) | (2 << 8) | 0
 _LONG_POLL_MS = 35_000
+_POLL_CLOCK_SKEW_SECONDS = 2
+_APPROVAL_CLOCK_MARGIN_MS = 2_000
 _API_SECONDS = 15.0
 _SESSION_EXPIRED = -14
 _RATE_LIMITED = -2
@@ -79,6 +83,9 @@ _CDN_HOSTS = frozenset({
     "res.wx.qq.com", "mmbiz.qpic.cn", "mmbiz.qlogo.cn",
 })
 _SEEN_LIMIT = 512
+_LATE_APPROVAL_SECONDS = 300.0
+_APPROVAL_CODE_RESERVE_SECONDS = 86_400
+_APPROVAL_CODE_COUNT = 10_000
 _SEND_ATTEMPTS = 4
 # How often a backend that polls checks whether the desktop's channel host wants the channel,
 # and how long it then keeps answering what it already took from WeChat before handing over.
@@ -266,11 +273,41 @@ class WeixinStore:
         self._write("context-tokens.json", dict(tokens))
 
 
+@dataclass(frozen=True)
+class _IlinkTiming:
+    started_ms: int
+    returned_ms: int
+    elapsed_seconds: float
+
+
+class _IlinkResponse(dict):
+    """Keep HTTP timing and Date separate from fields supplied in the JSON body."""
+
+    def __init__(self, data: dict, date: str | None, timing: _IlinkTiming | None = None) -> None:
+        super().__init__(data)
+        self.timing = timing
+        self.has_date = date is not None
+        self.server_second: int | None = None
+        if date is None:
+            return
+        try:
+            parsed = parsedate_to_datetime(date)
+            if parsed.tzinfo is not None:
+                self.server_second = int(parsed.timestamp())
+        except (ValueError, TypeError, OSError, OverflowError):
+            pass
+
+
+def _server_second(reply: dict) -> int | None:
+    return reply.server_second if isinstance(reply, _IlinkResponse) else None
+
+
 class IlinkClient:
     """HTTP calls of the iLink Bot API. Redirects are refused; errors never name the token."""
 
     def __init__(self, *, base_url: str | None = None, cdn_url: str | None = None,
                  transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self.server_second: int | None = None
         self.base_url = (base_url or os.getenv("ASTRA_WEIXIN_BASE_URL") or ILINK_BASE_URL).rstrip("/")
         self.cdn_url = (cdn_url or os.getenv("ASTRA_WEIXIN_CDN_URL") or CDN_BASE_URL).rstrip("/")
         proxy = active_proxy_for_url(self.base_url) if transport is None else None
@@ -308,9 +345,15 @@ class IlinkClient:
     async def _post(self, account: WeixinAccount, endpoint: str, payload: dict, timeout: float = _API_SECONDS) -> dict:
         body = json.dumps({**payload, "base_info": {"channel_version": _CHANNEL_VERSION}},
                           ensure_ascii=False, separators=(",", ":"))
+        started_ms = time.time_ns() // 1_000_000
+        started_at = time.monotonic()
         response = await self._http.post(f"{account.base_url.rstrip('/')}/{endpoint}", content=body.encode("utf-8"),
                                          headers=self._headers(account.token), timeout=timeout)
-        return self._decode(response, endpoint)
+        elapsed = time.monotonic() - started_at
+        timing = _IlinkTiming(started_ms, time.time_ns() // 1_000_000, elapsed)
+        reply = _IlinkResponse(self._decode(response, endpoint), response.headers.get("Date"), timing)
+        self.server_second = reply.server_second
+        return reply
 
     async def bot_qrcode(self) -> tuple[str, str]:
         """The code to poll and the link WeChat must scan (encode the link, not the bare code)."""
@@ -768,6 +811,73 @@ def typing_pause(text: str) -> float:
     return min(2.5, 0.5 + len(text) / 25)
 
 
+@dataclass
+class _WeixinApprovalQueue:
+    # Dict order is registration order. The head owns the wire until its presentation ends.
+    cards: dict[ChatApproval, asyncio.Event] = field(default_factory=dict)
+    notices: asyncio.Lock = field(default_factory=asyncio.Lock)
+    announced: int = 0
+
+
+@dataclass
+class _WeixinOffer:
+    """A delivery window for one card. Closing it releases the waiting turn and its message."""
+
+    peer: tuple[str, str]
+    owner: ChatApproval | None
+    send_after: int | None
+    reject_late: Callable[[str, str], None] | None
+    outcome: ChatApprovalOutcome
+    code: str
+    delivered_second: int | None = None
+    send_after_source: str | None = None
+    sendmessage_started_ms: int | None = None
+    sendmessage_returned_ms: int | None = None
+    sendmessage_has_date: bool = False
+    attempted: bool = False
+    failed: bool = False
+    # Local sendmessage return time and monotonic observation of the first subsequent message.
+    next_message: tuple[int, float] | None = None
+
+    def accepts_late_word(self, written_ms: int | None, received_at: float, *, clock_guard_ok: bool) -> bool:
+        if self.failed or not self.outcome.unanswered:
+            return False
+        if self.next_message is None:
+            return True
+        sent_ms, observed_at = self.next_message
+        if written_ms is None:
+            return received_at < observed_at
+        return clock_guard_ok and written_ms < sent_ms - _APPROVAL_CLOCK_MARGIN_MS
+
+    def sent_before(self, reply_ms: int) -> bool:
+        return (self.sendmessage_returned_ms is not None
+                and reply_ms > self.sendmessage_returned_ms + _APPROVAL_CLOCK_MARGIN_MS)
+
+    def reply_precedes_send(self, reply_ms: int) -> bool:
+        return (self.sendmessage_started_ms is not None
+                and reply_ms < self.sendmessage_started_ms - _APPROVAL_CLOCK_MARGIN_MS)
+
+
+def _reply_second(written_second: int | None, received_second: int | None, poll_elapsed: float) -> int | None:
+    """Legacy Date comparison reported in the diagnostic log."""
+    if written_second is None or received_second is None:
+        return None
+    # A Date can mark the beginning of the poll. Round up for its whole-second precision.
+    upper = received_second + math.ceil(poll_elapsed) + _POLL_CLOCK_SKEW_SECONDS
+    return written_second if written_second <= upper else None
+
+
+def _previous_offer(recent: list[_WeixinOffer], reply_ms: int | None) -> _WeixinOffer | None:
+    # Newest first. An undated or overlapping delivery prevents attribution across it.
+    if reply_ms is not None:
+        for offer in recent:
+            if offer.sent_before(reply_ms):
+                return offer
+            if not offer.reply_precedes_send(reply_ms):
+                break
+    return None
+
+
 class WeixinAdapter(ChannelAdapter):
     name = "weixin"
 
@@ -775,11 +885,13 @@ class WeixinAdapter(ChannelAdapter):
                  client: IlinkClient | None = None, keep_awake: KeepAwake | None = None,
                  owner_retry: float = 30.0, failure_delays: tuple[float, float] = (2.0, 30.0),
                  pause: Callable[[str], float] = typing_pause, priority: bool = False,
-                 settings: Callable[[], WeixinConfig] | None = None) -> None:
+                 settings: Callable[[], WeixinConfig] | None = None,
+                 on_release: Callable[[], Awaitable[None]] | None = None) -> None:
         super().__init__(handler)
         self.config = config
         # The saved settings (channels.json), followed while the channel runs; None keeps ``config`` as given.
         self._settings = settings
+        self._on_release = on_release
         self.store = store or WeixinStore()
         self._client = client
         self._keep_awake = keep_awake if keep_awake is not None else KeepAwake("Astra WeChat channel online")
@@ -811,7 +923,15 @@ class WeixinAdapter(ChannelAdapter):
         self._pause = pause
         self._tickets: dict[str, tuple[str, float]] = {}
         # Approvals waiting for the person's 同意/拒绝, by sender, and chats whose "typing…" is paused meanwhile.
-        self._approvals: dict[str, ChatApproval] = {}
+        self._approvals: dict[str, _WeixinOffer] = {}
+        self._approval_queues: dict[str, _WeixinApprovalQueue] = {}
+        # All delivery addresses still identify numbered replies and replies received during the next card.
+        self._approval_history: deque[tuple[float, _WeixinOffer]] = deque(maxlen=_SEEN_LIMIT)
+        # Do not reuse a printed number if its reply record was evicted early.
+        self._retired_approval_codes: deque[tuple[float, tuple[str, str], str]] = deque()
+        self._poll_second: int | None = None
+        self._poll_timing: _IlinkTiming | None = None
+        self._poll_has_date = False
         self._typing_paused: set[str] = set()
 
     @property
@@ -972,8 +1092,12 @@ class WeixinAdapter(ChannelAdapter):
                 self._state = "online"
                 ended = await self._poll(account, yield_to_host=not hosting)
             finally:
-                await self._settle_writes()
-                self._release()
+                try:
+                    await self._settle_writes()
+                    if self._on_release is not None:
+                        await self._on_release()
+                finally:
+                    self._release()
             if ended == "expired":
                 self._state = "expired"
                 self._error = "微信登录已失效，请重新扫码登录。"
@@ -1024,9 +1148,13 @@ class WeixinAdapter(ChannelAdapter):
                 suggested = response.get("longpolling_timeout_ms")
                 if isinstance(suggested, int) and suggested > 0:
                     timeout_ms = suggested
+                self._poll_second = _server_second(response)
+                self._poll_timing = response.timing if isinstance(response, _IlinkResponse) else None
+                self._poll_has_date = isinstance(response, _IlinkResponse) and response.has_date
+                received_at = time.monotonic()
                 taken = [{"message": message, "started": False} for message in response.get("msgs") or []
                          # An answer to a waiting approval cannot queue behind the turn that waits for it.
-                         if isinstance(message, dict) and not await self._answered_approval(message)]
+                         if isinstance(message, dict) and not await self._answered_approval(message, received_at)]
                 new_cursor = str(response.get("get_updates_buf") or "")
                 if taken or (new_cursor and new_cursor != self._cursor):
                     # Saved with the cursor that passes them: WeChat does not send them again, and a stop
@@ -1216,53 +1344,318 @@ class WeixinAdapter(ChannelAdapter):
     def approval_prompt_limit(self) -> int:
         return self.config.max_output_chars
 
-    async def ask_approval(self, message: ChannelMessage, prompt: str, answer: ChatApproval) -> bool:
-        """Reserve before any I/O. A competing request stays desktop-only, never queued."""
+    def allocate_approval_code(self, message: ChannelMessage) -> str:
         sender = message.sender_id
-        if not sender or message is not answer.message or answer.closed or sender in self._approvals:
+        account = self._account
+        peer = (account.account_id if account is not None else "", sender)
+        cutoff = time.monotonic() - _APPROVAL_CODE_RESERVE_SECONDS
+        while self._retired_approval_codes and self._retired_approval_codes[0][0] <= cutoff:
+            self._retired_approval_codes.popleft()
+        used = {code for _, recipient, code in self._retired_approval_codes if recipient == peer}
+        queue = self._approval_queues.get(sender)
+        if queue is not None:
+            used.update(card.code for card in queue.cards)
+        start = secrets.randbelow(_APPROVAL_CODE_COUNT)
+        for offset in range(_APPROVAL_CODE_COUNT):
+            code = f"{(start + offset) % _APPROVAL_CODE_COUNT:04d}"
+            if code not in used:
+                return code
+        raise WeixinError("no recent WeChat approval number is available")
+
+    def _dequeue_approval(self, sender: str, owner: ChatApproval) -> None:
+        queue = self._approval_queues.get(sender)
+        if queue is None or owner not in queue.cards:
+            return
+        was_head = next(iter(queue.cards)) is owner
+        queue.cards.pop(owner).set()
+        if was_head:
+            queue.announced = 0
+            while queue.cards:
+                candidate, ready = next(iter(queue.cards.items()))
+                ready.set()
+                if candidate.can_present:
+                    break
+                del queue.cards[candidate]
+        if not queue.cards:
+            del self._approval_queues[sender]
+
+    async def _announce_approval_queue(self, sender: str, queue: _WeixinApprovalQueue) -> None:
+        async with queue.notices:
+            active = self._approvals.get(sender)
+            if self._approval_queues.get(sender) is not queue or active is None or active.owner is None:
+                return
+            head = active.owner
+            if (not head.delivered or not head.can_present or not self.running or self._account is None
+                    or active.peer != (self._account.account_id, sender)):
+                return
+            count = sum(1 for card in queue.cards if card is not head and card.can_present)
+            if count != queue.announced:
+                queue.announced = count
+                if count:
+                    await self._approval_notice(sender, f"后面还有 {count} 张待批")
+
+    async def ask_approval(self, message: ChannelMessage, prompt: str, answer: ChatApproval) -> bool:
+        """Queue in arrival order. Only the current, unanswered head can send a prompt."""
+        sender = message.sender_id
+        if not sender or message is not answer.message or not answer.can_present:
             return False
-        self._approvals[sender] = answer
-        self._typing_paused.add(sender)
-        await self._typing(sender, _TYPING_STOP)
         account, client = self._account, self._client
-        if account is None or client is None:
-            raise WeixinError("the WeChat channel is not online")
-        await self._send_piece(client, account, sender, prompt)
-        answer.delivered = True
+        if not answer.code:
+            answer.code = self.allocate_approval_code(message)
+        queue = self._approval_queues.setdefault(sender, _WeixinApprovalQueue())
+        if answer in queue.cards:
+            return False
+        ready = queue.cards[answer] = asyncio.Event()
+        if len(queue.cards) > 1:
+            try:
+                await self._announce_approval_queue(sender, queue)
+                await ready.wait()
+            except asyncio.CancelledError:
+                self._dequeue_approval(sender, answer)
+                raise
+        if not answer.can_present or next(iter(queue.cards), None) is not answer:
+            self._dequeue_approval(sender, answer)
+            return False
+        if (not self.running or account is None or client is None
+                or self._account is not account or self._client is not client):
+            self._dequeue_approval(sender, answer)
+            raise WeixinError("the WeChat channel is no longer online for this approval")
+
+        offer = _WeixinOffer((account.account_id, sender), answer, self._poll_second, answer.reject_late,
+                             answer.outcome, answer.code)
+        if offer.send_after is not None:
+            offer.send_after_source = "registration_poll_date"
+        self._approvals[sender] = offer
+        self._typing_paused.add(sender)
+        try:
+            await self._typing(sender, _TYPING_STOP)
+            if not answer.can_present or not self.running or self._account is not account or self._client is not client:
+                return False
+            before_send = client.server_second if isinstance(client, IlinkClient) else None
+            if before_send is not None and (offer.send_after is None or before_send > offer.send_after):
+                offer.send_after = before_send
+                offer.send_after_source = "pre_send_client_server_second"
+            offer.attempted = True
+            offer.sendmessage_started_ms = time.time_ns() // 1_000_000
+            receipt = await self._send_piece(client, account, sender, prompt)
+            timing = receipt.timing if isinstance(receipt, _IlinkResponse) else None
+            if timing is not None:
+                offer.sendmessage_started_ms = timing.started_ms
+            offer.sendmessage_returned_ms = timing.returned_ms if timing is not None else time.time_ns() // 1_000_000
+            offer.delivered_second = _server_second(receipt)
+            offer.sendmessage_has_date = isinstance(receipt, _IlinkResponse) and receipt.has_date
+            answer.mark_delivered()
+            self._note_conversation_message(offer.peer, receipt)
+        finally:
+            if not answer.delivered:
+                # Release the registration and FIFO immediately. Only an explicit
+                # card number can refer back to an unconfirmed send.
+                offer.failed = True
+                self._retire_offer(sender, offer)
+                self._dequeue_approval(sender, answer)
+        await self._announce_approval_queue(sender, queue)
         return True
 
     async def end_approval(self, owner: ChatApproval, notice: str = "") -> None:
         sender = owner.message.sender_id
-        if self._approvals.get(sender) is not owner or owner.ending:
+        if owner.ending:
             return
         owner.closed = owner.ending = True
+        offer = self._approvals.get(sender)
+        if offer is None or offer.owner is not owner:
+            self._dequeue_approval(sender, owner)
+            queue = self._approval_queues.get(sender)
+            if queue is not None:
+                await self._announce_approval_queue(sender, queue)
+            return
         try:
             account, client = self._account, self._client
-            if notice and account is not None and client is not None:
+            if notice and owner.delivered and account is not None and client is not None:
                 await self._send_piece(client, account, sender, notice)
             await self._typing(sender, _TYPING_START)
         finally:
-            del self._approvals[sender]
-            self._typing_paused.discard(sender)
+            if self._approvals.get(sender) is offer:
+                self._retire_offer(sender, offer)
+            finished = owner.outcome.finished
+            if owner.delivered and finished is not None and not finished.done():
+                # A vote at the deadline may still be committing. Keep its FIFO
+                # position, without blocking backend cancellation or receipt delivery.
+                finished.add_done_callback(lambda _: self._dequeue_approval(sender, owner))
+            else:
+                self._dequeue_approval(sender, owner)
 
-    async def _answered_approval(self, message: dict) -> bool:
+    def _retire_offer(self, sender: str, offer: _WeixinOffer) -> None:
+        del self._approvals[sender]
+        self._typing_paused.discard(sender)
+        offer.owner = None
+        if offer.attempted:
+            closed_at = time.monotonic()
+            self._approval_history.append((closed_at, offer))
+            if len(offer.code) == 4:
+                self._retired_approval_codes.append((closed_at, offer.peer, offer.code))
+
+    def _recent_offers(self, peer: tuple[str, str]) -> list[_WeixinOffer]:
+        cutoff = time.monotonic() - _LATE_APPROVAL_SECONDS
+        while self._approval_history and self._approval_history[0][0] <= cutoff:
+            self._approval_history.popleft()
+        return [offer for closed_at, offer in reversed(self._approval_history)
+                if closed_at > cutoff and offer.peer == peer]
+
+    def _note_conversation_message(self, peer: tuple[str, str], receipt: dict) -> None:
+        timing = receipt.timing if isinstance(receipt, _IlinkResponse) else None
+        returned_ms = timing.returned_ms if timing is not None else time.time_ns() // 1_000_000
+        after = (returned_ms, time.monotonic())
+        offers = self._recent_offers(peer)
+        active = self._approvals.get(peer[1])
+        if active is not None and active.peer == peer and active.outcome.unanswered:
+            offers.append(active)
+        for offer in offers:
+            if offer.outcome.unanswered and offer.next_message is None:
+                offer.next_message = after
+
+    async def _approval_notice(self, sender: str, text: str) -> None:
+        if self._account is not None and self._client is not None:
+            try:
+                await self._send_piece(self._client, self._account, sender, text)
+            except (WeixinError, httpx.HTTPError, OSError):
+                logger.warning("weixin approval reply notice was not delivered")
+
+    async def _answered_approval(self, message: dict, received_at: float | None = None) -> bool:
+        if received_at is None:
+            received_at = time.monotonic()
         sender = str(message.get("from_user_id") or "").strip()
-        answer = self._approvals.get(sender)
-        if answer is None or message.get("room_id") or message.get("chat_room_id"):
+        account = self._account
+        if (not sender or account is None or sender == account.account_id
+                or sender not in (self.config.allow_users or (account.user_id,))
+                or message.get("to_user_id") not in (None, "", account.account_id)
+                or message.get("group_id") or message.get("room_id") or message.get("chat_room_id")):
             return False
-        items = [item for item in message.get("item_list") or [] if isinstance(item, dict)]
-        if len(items) != 1 or items[0].get("type") != _ITEM_TEXT or items[0].get("ref_msg"):
+        items = message.get("item_list")
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
             return False
-        decision = approval_reply(str((items[0].get("text_item") or {}).get("text") or ""))
-        if decision is None or self._seen_before(str(message.get("message_id") or "")):
+        item = items[0]
+        if item.get("type") != _ITEM_TEXT or item.get("ref_msg") or not isinstance(item.get("text_item"), dict):
             return False
-        # The answer carries a fresh reply token; what follows in this turn is sent with it.
+        text = str(item["text_item"].get("text") or "").strip()
+        tagged = re.fullmatch(r"(.+?)\s*[#＃]([0-9]{4}|[0-9a-fA-F]{12})", text)
+        decision = approval_reply(tagged[1] if tagged else text)
+        if decision is None:
+            return False
+
+        peer = (account.account_id, sender)
+        active = self._approvals.get(sender)
+        if active and active.peer != peer:
+            active = None
+        poll_second = self._poll_second
+        poll_timing = self._poll_timing
+        poll_has_date = self._poll_has_date
+        stamp = message.get("create_time_ms")
+        written_ms = stamp if type(stamp) is int and stamp >= 10**12 else None
+        clock_guard_ok = (written_ms is not None and poll_timing is not None
+                          and written_ms <= poll_timing.returned_ms + _APPROVAL_CLOCK_MARGIN_MS)
+        reply_ms = written_ms if clock_guard_ok else None
+        delivered = active.delivered_second if active is not None else None
+        send_after = active.send_after if active is not None else None
+        send_source = active.send_after_source if active is not None else None
+        send_started = active.sendmessage_started_ms if active is not None else None
+        send_returned = active.sendmessage_returned_ms if active is not None else None
+        send_has_date = active is not None and active.sendmessage_has_date
+
+        def routed(handled: bool, branch: str) -> bool:
+            if not tagged:
+                written_second = written_ms // 1000 if written_ms is not None else None
+                poll_elapsed = poll_timing.elapsed_seconds if poll_timing is not None else 0.0
+                date_reply_second = _reply_second(written_second, poll_second, poll_elapsed)
+                logger.info(
+                    "weixin bare approval poll_date_second=%s create_time_ms=%s getupdates_started_ms=%s "
+                    "getupdates_returned_ms=%s getupdates_elapsed_ms=%s delivered_second=%s send_after=%s "
+                    "send_after_source=%s sendmessage_started_ms=%s sendmessage_returned_ms=%s "
+                    "reply_upper_ok=%s delivered_before_reply=%s send_after_le_delivered=%s "
+                    "getupdates_has_date=%s sendmessage_has_date=%s reply_after_card_ms=%s clock_guard_ok=%s branch=%s",
+                    poll_second, stamp if type(stamp) is int else None,
+                    poll_timing.started_ms if poll_timing is not None else None,
+                    poll_timing.returned_ms if poll_timing is not None else None,
+                    round(poll_elapsed * 1000) if poll_timing is not None else None, delivered, send_after,
+                    send_source, send_started, send_returned,
+                    (date_reply_second is not None) if written_second is not None and poll_second is not None else None,
+                    delivered < written_second if delivered is not None and written_second is not None else None,
+                    send_after <= delivered if send_after is not None and delivered is not None else None,
+                    poll_has_date, send_has_date,
+                    written_ms - send_returned if written_ms is not None and send_returned is not None else None,
+                    clock_guard_ok, branch,
+                )
+            return handled
+
+        recent = self._recent_offers(peer)
+        if (not tagged and active is not None and active.outcome.human_reply_pending
+                and not active.outcome.state):
+            return routed(False, "human_commit_chat")
+        # A human vote owns the decision as soon as the host accepts it, even while SQLite is busy.
+        if active is not None and (active.outcome.human_reply_pending or active.outcome.state
+                                   or (active.owner is not None and active.owner.ending)):
+            recent.insert(0, active)
+            active = None
+        if active is None and not recent and not tagged:
+            return routed(False, "no_card_chat")
+        target = None
+        if tagged:
+            code = tagged[2].lower()
+            if active is not None and active.code == code:
+                target = active
+            else:
+                target = next((card for card in recent if card.code == code), None)
+        elif active is None:
+            target = _previous_offer(recent, reply_ms)
+            if target is None and len(recent) == 1 and reply_ms is None:
+                target = recent[0]
+            if not (target or recent[0]).accepts_late_word(written_ms, received_at, clock_guard_ok=clock_guard_ok):
+                return routed(False, "closed_card_chat")
+        elif reply_ms is not None and active.sent_before(reply_ms):
+            target = active
+        elif reply_ms is not None and active.reply_precedes_send(reply_ms):
+            target = _previous_offer(recent, reply_ms)
+            if target is None or not target.accepts_late_word(written_ms, received_at, clock_guard_ok=clock_guard_ok):
+                return routed(False, "previous_card_chat")
+
+        identity = str(message.get("message_id") or "")
+        if identity in self._seen:
+            return routed(True, "duplicate")
+        # Persisting the reply token can yield to desktop resolution and registration of a new card.
         await self._remember_token(sender, message)
-        if (self._approvals.get(sender) is not answer or (decision != "deny" and not answer.delivered)
-                or answer(decision) is False):
-            # A draft that cannot be reviewed here can still be denied in chat.
-            return True
-        logger.info("weixin approval answered in the chat: %s", decision)
+        addressed = target or active or (recent[0] if recent else None)
+        if not tagged and addressed is not None and (
+                addressed.failed or (addressed.outcome.human_reply_pending and not addressed.outcome.state)
+                or (addressed.outcome.state
+                    and not addressed.accepts_late_word(written_ms, received_at, clock_guard_ok=clock_guard_ok))):
+            return routed(False, "card_changed_chat")
+        if self._seen_before(identity):
+            return routed(True, "duplicate")
+        if target is not None:
+            owner = target.owner
+            if (target is active and owner is not None and not owner.closed and not target.outcome.state
+                    and self._approvals.get(sender) is target):
+                if owner.delivered:
+                    accepted = owner(decision, identity) is not False
+                    return routed(True, "accepted" if accepted else "vote_rejected")
+                return routed(True, "delivery_pending")
+            if target.failed and not target.outcome.state and not target.outcome.resolving:
+                await self._approval_notice(sender, "这张审批尚未确认送达微信，请在桌面查看并作答。")
+                return routed(True, "unconfirmed_delivery")
+            if target.reject_late:
+                target.reject_late(decision, identity)
+        if (target is not None or active is None or active.owner is None or active.owner.closed
+                or self._approvals.get(sender) is not active):
+            notice = "这张审批已经结束，需要重新请求。"
+            branch = "closed_card"
+        elif active.owner.delivered:
+            notice = ("无法确定答复对应哪张审批。请核对当前卡片后重新回复原选项，"
+                      f"并在末尾加上 #{active.code}。空格可省略，也可以用全角＃。")
+            branch = "requires_code"
+        else:
+            notice = "当前审批无法接收这条答复，请等审批卡送达后重新回复。"
+            branch = "delivery_pending"
+        routed(True, branch)
+        await self._approval_notice(sender, notice)
         return True
 
     async def _remember_token(self, sender: str, message: dict) -> None:
@@ -1281,7 +1674,7 @@ class WeixinAdapter(ChannelAdapter):
         sender = str(message.get("from_user_id") or "").strip()
         if not sender or sender == account.account_id or self._seen_before(str(message.get("message_id") or "")):
             return
-        if message.get("room_id") or message.get("chat_room_id"):
+        if message.get("group_id") or message.get("room_id") or message.get("chat_room_id"):
             logger.info("weixin group message ignored")
             return
         allowed = config.allow_users or ((account.user_id,) if account.user_id else ())
@@ -1528,7 +1921,8 @@ class WeixinAdapter(ChannelAdapter):
         for index, piece in enumerate(pieces):
             if index:
                 await asyncio.sleep(self._pause(piece))
-            await self._send_piece(client, account, to, piece)
+            receipt = await self._send_piece(client, account, to, piece)
+            self._note_conversation_message((account.account_id, to), receipt)
 
     async def send_job_text(self, to: str, text: str, store: JobStore, run_id: str) -> None:
         account, client = self._account, self._client
@@ -1543,7 +1937,8 @@ class WeixinAdapter(ChannelAdapter):
             if not await asyncio.to_thread(store.reserve_piece, run_id, plan, index, to):
                 continue
             try:
-                await self._send_piece(client, account, to, piece)
+                receipt = await self._send_piece(client, account, to, piece)
+                self._note_conversation_message((account.account_id, to), receipt)
             except (WeixinRejected, httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):
                 await asyncio.to_thread(store.settle_piece, run_id, index, False, to)
                 raise
@@ -1588,16 +1983,16 @@ class WeixinAdapter(ChannelAdapter):
             raise TimeoutError("WeChat did not confirm the file message") from exc
         return {"status": "sent", "kind": {_MEDIA_IMAGE: "image", _MEDIA_VIDEO: "video"}.get(media, "file")}
 
-    async def _send_piece(self, client: IlinkClient, account: WeixinAccount, to: str, piece: str) -> None:
-        await self._send_items(client, account, to, [{"type": _ITEM_TEXT, "text_item": {"text": piece}}])
+    async def _send_piece(self, client: IlinkClient, account: WeixinAccount, to: str, piece: str) -> dict:
+        return await self._send_items(client, account, to, [{"type": _ITEM_TEXT, "text_item": {"text": piece}}])
 
-    async def _send_items(self, client: IlinkClient, account: WeixinAccount, to: str, items: list[dict]) -> None:
+    async def _send_items(self, client: IlinkClient, account: WeixinAccount, to: str, items: list[dict]) -> dict:
         token = self._tokens.get(to, "")
         for attempt in range(_SEND_ATTEMPTS):
             response = await client.send_items(account, to, items, token)
             code = response.get("errcode") or response.get("ret") or 0
             if not code:
-                return
+                return response
             note = str(response.get("errmsg") or response.get("msg") or "").lower()
             if code == _SESSION_EXPIRED and token:
                 # A stale reply token: WeChat still takes the message without it.

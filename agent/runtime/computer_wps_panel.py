@@ -31,6 +31,8 @@ _BUTTONS = {
     "cancel": "dismiss_find",
 }
 _SEARCH_FINISHED = {"已完成对文档的搜索。", "已完成对文档的搜索", "finished searching the document."}
+_SEARCH_NOTICES = _SEARCH_FINISHED | {"无法找到您所查找的内容。", "无法找到您所查找的内容"}
+_WINDOW_BUTTONS = {"AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton"}
 
 
 def _label(value) -> str:
@@ -123,6 +125,49 @@ def has_wps_panel_capability(context: Mapping, tree) -> bool:
         and isinstance(tree, Mapping)
         and "wps_panel_ax_value_v1" in observation_capabilities(tree)
     )
+
+
+def wps_find_dialog(context: Mapping, tree) -> bool:
+    return (context.get("metadata_trusted") is True and context.get("bundle_id") == BUNDLE
+            and context.get("app_version") == VERSION and isinstance(tree, Mapping)
+            and tree.get("role") == "AXWindow" and tree.get("subrole") == "AXDialog"
+            and _name(tree) in _FIND_TITLES)
+
+
+def search_finished_button(context: Mapping, tree) -> str:
+    """Return the sole confirmation in a complete, recognised WPS search notice."""
+    if (context.get("metadata_trusted") is not True or context.get("bundle_id") != BUNDLE
+            or context.get("app_version") != VERSION or context.get("window_title")
+            or not isinstance(tree, Mapping) or tree.get("role") != "AXWindow" or tree.get("subrole") != "AXDialog"
+            or tree.get("title") or tree.get("label") or tree.get("observation_scope") != "window"):
+        return ""
+    messages, buttons = [], []
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        # The helper appends the application's menu bar to full-window observations.
+        # Its controls are not children of the native dialog.
+        pending.extend(child for child in _children(node) if node is not tree or child.get("role") != "AXMenuBar")
+        if node.get("children_truncated") or node.get("truncated") or node.get("omitted_children"):
+            return ""
+        role = node.get("role")
+        if role == "AXStaticText":
+            message = str(node.get("value") or node.get("title") or node.get("label") or "").strip().casefold()
+            if message:
+                messages.append(message)
+        elif role == "AXButton":
+            if node.get("title"):
+                buttons.append(node)
+            elif node.get("subrole") not in _WINDOW_BUTTONS or node.get("label") or node.get("value"):
+                return ""
+        elif node is not tree and role not in {"AXImage", "AXGroup"}:
+            return ""
+    if len(messages) != 1 or messages[0] not in _SEARCH_NOTICES or len(buttons) != 1:
+        return ""
+    button = buttons[0]
+    title = str(button["title"]).strip().casefold()
+    ref = button.get("element_ref")
+    return ref if title in {"确定", "好", "ok"} and isinstance(ref, str) else ""
 
 
 def addresses_single_replace(action: ComputerAction, context: Mapping, tree) -> bool:

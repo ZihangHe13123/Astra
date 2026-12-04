@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
+from collections.abc import Callable
 
 from agent.runtime.jobs.calendar import quiet_hours, set_quiet_hours, zone
 from agent.runtime.jobs.store import DEFAULT_TARGETS, NOTIFY_POLICIES, JobStore, finite
@@ -76,6 +77,11 @@ def jobs_parser() -> JobParser:
                         help="maximum lateness in seconds, from 1 to 86400: a run missed by more is skipped")
     update.add_argument("--series", help="the series shared with related checks, or empty to leave it")
     update.add_argument("--request", default="", help="why it changed, kept with the job's authorization")
+    followups = commands.add_parser("followups", help="view and manage personal follow-ups")
+    followups.add_argument("operation", nargs="?", default="status", choices=(
+        "status", "on", "off", "model", "reasoning", "research", "allow", "revoke", "list", "dismiss", "now", "stats"))
+    followups.add_argument("value", nargs="?")
+    followups.add_argument("--days", type=int, help="trial statistics window, 1–90 days (default 14)")
     commands.add_parser("list", help="show jobs and their schedules")
     for action in ("show", "pause", "resume", "remove", "run"):
         item = commands.add_parser(action)
@@ -127,8 +133,38 @@ def _with_times(job: dict) -> None:
         job["next_at_local"] = datetime.fromtimestamp(job["next_at"], zone(calendar["tz"])).isoformat()
 
 
+def followups_command(home: Path, operation: str, value: str | None, request_now: Callable[[], None] | None) -> dict:
+    from agent.cli import followup_preferences as prefs
+    from agent.runtime.followups.planner import planning_status
+    from agent.runtime.followups.store import FollowupStore
+
+    if (operation in ("allow", "reasoning", "research", "model", "dismiss")) != (value is not None):
+        raise ValueError("Invalid argument for followups " + operation)
+    store = FollowupStore(home)
+    now = time.time()
+    if operation == "list":
+        from agent.runtime.followups.view import item_view
+        return {group: [item_view(i) for i in items] for group, items in store.list_items(now).items()}
+    if operation == "dismiss":
+        with store.jobs.transaction() as db:
+            if not value or not store.close_item(db, value, "dismissed", now):
+                raise ValueError("Unknown or closed follow-up ID.")
+    elif operation == "now":
+        if request_now is None:
+            raise ValueError("Only the personal conversation backend can start follow-up planning.")
+        request_now()
+    elif operation != "status":
+        prefs.set_preference(operation, value or "")
+    status = {**prefs.preferences(), **planning_status(store, now)}
+    status.pop("latest_new")
+    if operation == "revoke" and status["grant_source"] == "consolidation":
+        status["message"] = prefs.INHERITED_NOTICE
+    return status
+
+
 def execute_jobs_command(argv: list[str], *, home: Path | None = None,
-                         workdir: Path | None = None, allow_execution: bool = False) -> tuple[str, str]:
+                         workdir: Path | None = None, allow_execution: bool = False,
+                         request_followups: Callable[[], None] | None = None) -> tuple[str, str]:
     parser = jobs_parser()
     if not argv or argv in (["help"], ["--help"], ["-h"]):
         return parser.format_help(), ""
@@ -139,6 +175,18 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
         return (child or parser).format_help(), ""
     try:
         args = parser.parse_args(argv)
+        if args.action == "followups":
+            if args.operation == "stats" and args.value is None:
+                from agent.runtime.followups.stats import stats
+
+                value = stats(home or state_dir(), 14 if args.days is None else args.days)
+            else:
+                if args.days is not None or args.operation == "stats":
+                    raise ValueError("Use followups stats [--days N].")
+                value = followups_command(home or state_dir(), args.operation, args.value, request_followups)
+            return json.dumps(value, ensure_ascii=False, indent=2), ""
+        if args.action in ("update", "pause", "resume", "remove", "run"):
+            JobStore(home or state_dir()).user_job(args.id)
         if args.action == "run" and args.queue:
             return json.dumps(JobStore(home if home is not None else state_dir()).request_run(args.id),
                               ensure_ascii=False, indent=2), ""
@@ -206,7 +254,7 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
                                  targets=targets, grace_seconds=args.catch_up, series=args.series)
             _with_times(value)
         elif args.action == "list":
-            value = store.jobs()
+            value = [j for j in store.jobs() if j["spec"]["kind"] != "followup"]
             for job in value:
                 _with_times(job)
         elif args.action == "show":
@@ -227,7 +275,7 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
         elif args.action == "inbox":
             if args.read:
                 store.mark_read(args.read)
-            value = store.inbox(limit=args.limit)
+            value = store.inbox(limit=args.limit, include_internal=False)
         else:
             from agent.runtime.jobs.scheduler import tick
 

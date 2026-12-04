@@ -1,6 +1,7 @@
 """Saved memories: written by the model with provenance, revised not overwritten, indexed with dates."""
 
 import asyncio
+from datetime import datetime, timezone
 
 from agent.core.msg import ContentBlock, Msg
 from agent.runtime.memory import MEMORY_INDEX_LINES, MemoryStore
@@ -30,10 +31,13 @@ def _index(store, workspace="repo-a"):
 
 def test_a_remembered_preference_is_saved_with_provenance_and_listed_with_its_date(tmp_path):
     store, registry, changes, _ = _setup(tmp_path)
+    before = datetime.now(timezone.utc)
     result = _call(registry, action="remember", kind="preference", summary="Cite file:line in answers",
                    content="The user asked for file:line references so they can click through.")
     assert not result["error"], result["error"]
     [record] = store.record_store.list_records(status="active")
+    assert record.valid_from == record.last_confirmed_at == record.created_at
+    assert before <= datetime.fromisoformat(record.created_at) <= datetime.now(timezone.utc)
     assert record.source_session_id == "session-1" and record.source_message_id == "0"
     assert record.metadata["summary"] == "Cite file:line in answers" and record.metadata["scope"] == "global"
     assert f"#{record.record_id[:8]} {record.created_at[:10]} preference: Cite file:line in answers" in _index(store)
@@ -56,6 +60,7 @@ def test_revising_keeps_the_old_memory_superseded_and_lists_only_the_new_one(tmp
     store, registry, changes, _ = _setup(tmp_path)
     _call(registry, action="remember", kind="user_fact", summary="Parks on level B1")
     old = store.record_store.list_records(status="active")[0]
+    before = datetime.now(timezone.utc)
     result = _call(registry, action="revise", memory_id=old.record_id[:8], content="Parks on level B2 since October",
                    summary="Parks on level B2")
     assert not result["error"], result["error"]
@@ -64,6 +69,8 @@ def test_revising_keeps_the_old_memory_superseded_and_lists_only_the_new_one(tmp
     index = _index(store)
     assert "Parks on level B2" in index and "B1" not in index
     [current] = store.record_store.list_records(status="active")
+    assert previous.valid_until == current.valid_from == current.last_confirmed_at == current.created_at
+    assert before <= datetime.fromisoformat(current.created_at) <= datetime.now(timezone.utc)
     assert current.supersedes_id == old.record_id
     detail = _call(registry, action="read", memory_id=current.record_id[:8])["output"]
     assert "Parks on level B2 since October" in detail and old.record_id[:12] in detail

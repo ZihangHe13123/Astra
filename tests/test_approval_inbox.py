@@ -116,7 +116,9 @@ def test_restart_marks_waiting_requests_orphaned_without_granting(tmp_path):
     inbox.create({"tool_name": "shell", "risk": "execute"}, request_id="approval-2")
     inbox.resolve("approval-2", "deny")
 
-    orphaned = inbox.recover_orphaned()
+    assert inbox.recover_orphaned() == []
+    inbox.close()  # the original waiting backend is gone
+    orphaned = ApprovalInbox(inbox.path).recover_orphaned()
 
     assert [item.request_id for item in orphaned] == ["approval-1"]
     assert orphaned[0].state == "orphaned"
@@ -230,3 +232,51 @@ def test_non_takeover_action_classes_keep_legacy_string_bounding():
     })
 
     assert safe["arguments"] == {"action_classes": "custom-action"}
+
+
+def test_only_creating_instance_can_settle_a_pending_row(tmp_path):
+    original = ApprovalInbox(tmp_path / "approvals.db")
+    another = ApprovalInbox(original.path)
+    record = original.create({"tool_name": "read_file"}, session_id="fixture")
+    assert another.resolve(record.request_id, "once") is None
+    assert another.cancel(record.request_id) is None
+    assert another.get(record.request_id) == record
+    assert original.resolve(record.request_id, "once").state == "approved"
+    original.close()
+
+
+def test_owner_and_source_never_enter_replay_or_user_options(tmp_path):
+    inbox = ApprovalInbox(tmp_path / "approvals.db")
+    record = inbox.create({"owner_instance_id": "untrusted", "choices": ["once", "timed_out", "deny"]})
+    assert record.owner_instance_id != "untrusted" and record.owner_file_id
+    assert record.public()["choices"] == ["once", "deny"]
+    assert not {"owner_instance_id", "owner_file_id", "audit_session", "audit_branch"} & record.public().keys()
+    assert inbox.resolve(record.request_id, "timed_out").state == "denied"
+    inbox.close()
+
+
+def test_migration_preserves_legacy_columns_values_and_terminal_states(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE approval_requests(
+            request_id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '',
+            surface TEXT NOT NULL DEFAULT 'tui', channel TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+            decision TEXT NOT NULL DEFAULT '', request_json TEXT NOT NULL, created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL, resolved_at TEXT)""")
+        for state in ("pending", "approved", "denied", "cancelled", "orphaned"):
+            db.execute("INSERT INTO approval_requests(request_id,state,request_json,created_at,updated_at)"
+                       " VALUES (?,?, '{}','past','past')", (state, state))
+        old_columns = list(db.execute("PRAGMA table_info(approval_requests)"))
+        old_rows = list(db.execute("SELECT * FROM approval_requests ORDER BY request_id"))
+    inbox = ApprovalInbox(path)
+    assert inbox.recover_orphaned() == []
+    with sqlite3.connect(path) as db:
+        columns = list(db.execute("PRAGMA table_info(approval_requests)"))
+        assert columns[:len(old_columns)] == old_columns
+        added = columns[len(old_columns):]
+        assert added and all(not not_null and default is None for _, _, _, not_null, default, _ in added)
+        rows = list(db.execute("SELECT * FROM approval_requests ORDER BY request_id"))
+        assert [r[:len(old_columns)] for r in rows] == old_rows
+        assert all(value is None for r in rows for value in r[len(old_columns):])

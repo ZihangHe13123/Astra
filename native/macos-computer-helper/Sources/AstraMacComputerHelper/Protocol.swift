@@ -20,7 +20,7 @@ extension DispatchPlanSummary {
         plannedPIDActionClasses ?? actionClasses.filter { actionClass in
             switch actionClass {
             case .click, .doubleClick, .scroll, .drag: true
-            case .press, .text: false
+            case .press, .open, .text: false
             }
         }
     }
@@ -561,6 +561,7 @@ final class Dispatcher {
                     "window_catalog_relations": .bool(true),
                     "focused_dialog_relations": .bool(true),
                     "sheet_roles": .bool(true),
+                    "nested_save_panel_overwrite": .bool(true),
                     "permissions": .object([
                         "accessibility": .bool(permissions.accessibilityTrusted),
                         "screen_recording": .bool(permissions.screenRecordingAllowed),
@@ -583,6 +584,7 @@ final class Dispatcher {
             var keys: Set<String> = extended ? ["takeover_ref", "window_catalog_relations"] : ["takeover_ref"]
             if extended && requestsFocusedDialogRelations(request.payload) { keys.insert("focused_dialog_relations") }
             if extended && requestsSheetRoles(request.payload) { keys.insert("sheet_roles") }
+            if extended && requestsNestedOverwritePanels(request.payload) { keys.insert("nested_save_panel_overwrite") }
             guard let values = exactPayload(request.payload, keys: keys),
                   let takeoverRef = boundedReference(values["takeover_ref"])
             else { return Self.failure(requestID: request.requestID, message: "\(request.operation) requires takeover_ref") }

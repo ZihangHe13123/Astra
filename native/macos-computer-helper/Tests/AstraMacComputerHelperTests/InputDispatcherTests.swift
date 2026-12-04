@@ -2646,7 +2646,7 @@ private final class InputDispatcherSyntheticPosterSpy: SyntheticInputPosting {
     let target = WindowTarget(appRef: "app", windowRef: "dialog", pid: pid, windowID: context.guardValue.windowID,
                               bounds: context.guardValue.bounds, title: "New Folder", axElement: window)
     let panel = try #require(WPSPanelSnapshot.capture(
-        tree: SerializedAXTree(root: root, nodeCount: 2, jsonByteCount: 200), target: target, front: pid + 10,
+        tree: SerializedAXTree(root: root, nodeCount: 2, jsonByteCount: 200), target: target, frontmostPID: { pid + 10 },
         identifier: { _ in nil }, readValue: { _ in "" }, isModal: { CFEqual($0, window) }
     ))
     let reference = name.elementRef.wireValue
@@ -3269,4 +3269,216 @@ private final class FlippingSelectedTextWriter: AXSelectedTextWriting {
     #expect(memory.ignoresSelectedTextWrites(pid: 11))
     let retry = try dispatcher.plan(actions: actions, context: context)
     #expect(retry.backends == [.foregroundKeyboard])
+}
+
+
+private func wpsFolderDispatcher(
+    app: PIDTargetApplication = PIDTargetApplication(bundleIdentifier: "com.kingsoft.wpsoffice.mac", version: "12.1.26026"),
+    registry: PIDInputCompatibilityRegistry = PIDInputCompatibilityRegistry(bytes: wpsAXOpenRegistryTestData()),
+    path: SaveRowPath? = nil, finderChild: AXUIElement? = nil,
+    actions: @escaping () -> [String] = { ["AXOpen"] },
+    perform: @escaping (AXUIElement, CFString) -> AXError = { _, _ in .failure }
+) -> InputDispatcher {
+    let element = AXUIElementCreateApplication(11)
+    let state = ActionTargetState(pid: 11, windowID: 22, bounds: CGRect(x: 0, y: 0, width: 100, height: 100), axIdentity: 33)
+    let lookup: (String, String) -> ActionElement? = { ref, snapshot in
+        guard ref == "folder", snapshot == "snapshot" else { return nil }
+        var item = ActionElement(element: element, bounds: CGRect(x: 10, y: 10, width: 35, height: 30),
+                             role: "AXGroup", subrole: nil, actions: actions())
+        item.saveRowPath = path
+        item.directoryOpenChild = finderChild
+        return item
+    }
+    let performer = SystemActionPerformer(state: { state }, lookup: lookup, pointerLookup: lookup, performAXAction: perform)
+    return InputDispatcher(performer: performer, application: app, syntheticPolicy: SyntheticInputPlanningPolicy(
+        pointerCapability: .available, keyboardCapability: .unavailable, registry: registry
+    ))
+}
+
+@Test func eligibleWPSDoubleClickPlansSemanticBackgroundAXOpen() throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    let plan = try wpsFolderDispatcher().plan(actions: [.doubleClick(elementRef: "folder")], context: context)
+    #expect(plan.backends.map(\.rawValue) == ["ax_open"])
+    #expect(plan.actionClasses.map(\.rawValue) == ["open"])
+    #expect(!plan.requiresTakeover)
+    #expect(plan.pidActionClasses.isEmpty && plan.syntheticRequirements.isEmpty)
+}
+
+@Test(arguments: ["ax", "cg", "unchanged"])
+func refusedAXPressChecksForObservableWindowChangesAndKeepsTheNativeError(evidence: String) throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    let element = AXUIElementCreateApplication(11)
+    let target = ActionElement(
+        element: element, bounds: CGRect(x: 10, y: 10, width: 25, height: 25),
+        role: "AXButton", subrole: nil, actions: ["AXPress"]
+    )
+    let window = AXMutationSignature.Window(role: "AXWindow", subrole: nil, frame: context.guardValue.bounds, sheets: [])
+    let newSheet = AXMutationSignature.Window(role: "AXSheet", subrole: nil,
+        frame: CGRect(x: 10, y: 10, width: 75, height: 60), sheets: [])
+    var pressed = 0
+    var time: TimeInterval = 0
+    var witnessedReads: [(Int, TimeInterval)] = []
+    let observer = AXMutationObserver(read: { valueTarget, _ in
+        #expect(valueTarget == nil)
+        witnessedReads.append((pressed, time))
+        if evidence == "cg" && time >= 0.2 {
+            // A timeout reading AXWindows does not disguise new same-PID CG evidence.
+            return AXMutationSignature(windows: nil, onScreenWindowIDs: [22, 24], value: nil)
+        }
+        return AXMutationSignature(windows: evidence == "ax" && time >= 0.2 ? [window, newSheet] : [window],
+                                   onScreenWindowIDs: [22], value: nil)
+    }, clock: { time }, sleep: { time += $0 })
+    let performer = SystemActionPerformer(state: {
+        ActionTargetState(pid: 11, windowID: 22, bounds: context.guardValue.bounds, axIdentity: 33)
+    }, lookup: { _, _ in target }, performAXAction: { _, action in
+        #expect(action as String == "AXPress")
+        pressed += 1
+        return .attributeUnsupported
+    }, axMutationObserver: observer)
+    let dispatcher = InputDispatcher(performer: performer)
+    let plan = try dispatcher.plan(actions: [.click(elementRef: "button")], context: context)
+    let result = try dispatcher.execute(plan, context: context)
+    let expected: ActionExecutionError = evidence == "unchanged" ? .accessibilityActionRefused : .unknownOutcome
+
+    #expect(pressed == 1)
+    #expect(result.error == expected && result.lastAcknowledgedAction == -1)
+    #expect(result.outcomes.first?.asJSON() == .object([
+        "index": .number(0), "ok": .bool(false), "error_code": .string(expected.rawValue),
+        "ax_error_raw": .number(-25205),
+    ]))
+    #expect(witnessedReads.first?.0 == 0 && witnessedReads.dropFirst().allSatisfy { $0.0 == 1 })
+    #expect(time == (evidence == "unchanged" ? 0.6 : 0.2))
+}
+
+@Test(arguments: [ResolvedActionMethod.accessibilityIncrement, .accessibilityDecrement])
+func refusedAXAdjustmentChecksItsBoundValueEvenWhenWindowsAreUnchanged(method: ResolvedActionMethod) throws {
+    let element = AXUIElementCreateApplication(11)
+    var calls = 0
+    var time: TimeInterval = 0
+    let observer = AXMutationObserver(read: { valueTarget, _ in
+        #expect(valueTarget.map { CFEqual($0, element) } == true)
+        return AXMutationSignature(windows: [], onScreenWindowIDs: [22], value: .number(calls == 0 ? 10 : 11))
+    }, clock: { time }, sleep: { time += $0 })
+    let performer = SystemActionPerformer(state: {
+        ActionTargetState(pid: 11, windowID: 22, bounds: .zero, axIdentity: 33)
+    }, lookup: { _, _ in nil }, performAXAction: { _, _ in
+        calls += 1
+        return .actionUnsupported
+    }, axMutationObserver: observer)
+    let action = ResolvedAction(source: .scroll(deltaY: 1, elementRef: "value"), method: method,
+                                screenPoint: nil, endScreenPoint: nil, element: element)
+    do {
+        _ = try performer.perform(action)
+        Issue.record("a refused adjustment with an observed effect must be uncertain")
+    } catch let failure as ActionPerformFailure {
+        #expect(failure.inputStarted)
+        #expect(failure.error == .unknownOutcome)
+        #expect(failure.axErrorRaw == -25206)
+    }
+    #expect(calls == 1 && time == 0.1)
+}
+
+@Test(arguments: ["missing_action", "other_app", "other_version", "missing_registry", "coordinates", "single_click"])
+func ineligibleWPSFolderActivationRetainsPointerPlan(caseName: String) throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    let app = PIDTargetApplication(
+        bundleIdentifier: caseName == "other_app" ? "com.example.editor" : "com.kingsoft.wpsoffice.mac",
+        version: caseName == "other_version" ? "12.1.26027" : "12.1.26026"
+    )
+    let registry = caseName == "missing_registry"
+        ? PIDInputCompatibilityRegistry() : PIDInputCompatibilityRegistry(bytes: wpsAXOpenRegistryTestData())
+    let dispatcher = wpsFolderDispatcher(app: app, registry: registry, actions: {
+        caseName == "missing_action" ? ["AXPress"] : ["AXOpen"]
+    })
+    let action: NativeAction = switch caseName {
+    case "coordinates": try NativeAction.parse(.object([
+        "type": .string("double_click"), "x": .number(20), "y": .number(20),
+        "target_element_ref": .string("folder"),
+    ]))
+    case "single_click": .click(elementRef: "folder")
+    default: .doubleClick(elementRef: "folder")
+    }
+    let plan = try dispatcher.plan(actions: [action], context: context)
+    #expect(plan.backends == [.pidPointer])
+    #expect(plan.requiresTakeover || plan.cooperativeError != nil)
+}
+
+@Test(arguments: [AXError.success, .attributeUnsupported, .actionUnsupported, .cannotComplete])
+func wpsAXOpenExecutesOnceAndRequiresObservationForAcceptedAXResults(axError: AXError) throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    var calls: [String] = []
+    let dispatcher = wpsFolderDispatcher { _, action in calls.append(action as String); return axError }
+    let plan = try dispatcher.plan(actions: [.doubleClick(elementRef: "folder")], context: context)
+    let result = try dispatcher.execute(plan, context: context, validatePanelActivity: {})
+    #expect(calls == ["AXOpen"])
+    if axError == .success || axError == .attributeUnsupported {
+        #expect(result.error == nil && result.lastAcknowledgedAction == 0)
+        #expect(result.outcomes == [
+            ActionOutcome(index: 0, ok: true, error: nil, effectVerification: .unverified, observationRequired: true)
+        ])
+    } else {
+        let expected: ActionExecutionError = axError == .actionUnsupported ? .accessibilityActionRefused : .unknownOutcome
+        #expect(result.error == expected && result.lastAcknowledgedAction == -1)
+    }
+}
+
+@Test(arguments: [true, false])
+func wpsAXOpenStopsBeforeDispatchWhenActivityOrCurrentActionInvalidatesAuthority(activityChanged: Bool) throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    var allowedActions = ["AXOpen"]
+    var calls = 0
+    let dispatcher = wpsFolderDispatcher(actions: { allowedActions }) { _, _ in calls += 1; return .success }
+    let plan = try dispatcher.plan(actions: [.doubleClick(elementRef: "folder")], context: context)
+    if !activityChanged { allowedActions = [] }
+    let result = try dispatcher.execute(plan, context: context, validatePanelActivity: {
+        if activityChanged { throw ActionExecutionError.observationRequired }
+    })
+    #expect(result.error == (activityChanged ? .observationRequired : .staleSnapshot))
+    #expect(result.lastAcknowledgedAction == -1 && calls == 0)
+}
+
+@Test(arguments: ["directory", "file", "absent"])
+func standardSaveBrowserRowCanOpenAnUnprofiledAppsObservedDirectory(kind: String) throws {
+    let path = kind == "absent" ? nil : SaveRowPath(path: "/private/tmp/Test", kind: kind)
+    let planner = wpsFolderDispatcher(app: PIDTargetApplication(bundleIdentifier: "com.apple.TextEdit", version: "1"),
+                                      registry: PIDInputCompatibilityRegistry(), path: path)
+    let plan = try planner.plan(actions: [.doubleClick(elementRef: "folder")],
+                                context: DispatchContext(guardValue: inputDispatcherBackgroundGuard()))
+    #expect(plan.backends == (kind == "directory" ? [.axOpen] : [.pidPointer]))
+    if kind == "directory" {
+        #expect(!plan.requiresTakeover && plan.pidActionClasses.isEmpty)
+    }
+}
+
+@Test func aDirectoryRowWithNoLongerReadableURLStopsBeforeBackgroundDispatch() throws {
+    let context = DispatchContext(guardValue: inputDispatcherBackgroundGuard())
+    var calls = 0
+    let dispatcher = wpsFolderDispatcher(path: SaveRowPath(path: "/private/tmp/Test", kind: "directory")) { _, _ in
+        calls += 1
+        return .success
+    }
+    let plan = try dispatcher.plan(actions: [.doubleClick(elementRef: "folder")], context: context)
+    let result = try dispatcher.execute(plan, context: context, validatePanelActivity: {})
+    #expect(result.error == .staleSnapshot && result.lastAcknowledgedAction == -1)
+    #expect(calls == 0)
+}
+
+@Test(arguments: ["list", "column", "file", "package", "twoCandidates", "deeper", "changedURL", "otherApp"])
+func finderFolderActivationRequiresTheCurrentLocalDirectoryAndReceiver(_ fixture: String) throws {
+    let file = AXUIElementCreateApplication(51)
+    let recorded = SaveRowPath(path: "/private/tmp/one", kind: "directory", finderListFilename: file)
+    var live: SaveRowPath? = recorded
+    if fixture == "changedURL" { live = SaveRowPath(path: "/private/tmp/two", kind: "directory", finderListFilename: file) }
+    if ["twoCandidates", "deeper"].contains(fixture) { live = nil }
+    if ["file", "package"].contains(fixture) { live = SaveRowPath(path: recorded.path, kind: "file", finderListFilename: file) }
+    let matches = recorded.matchesDirectory(live)
+    let direct = fixture == "column"
+    let app = PIDTargetApplication(bundleIdentifier: fixture == "otherApp" ? "com.example.editor" : "com.apple.finder", version: "1")
+    let planner = wpsFolderDispatcher(app: app, registry: PIDInputCompatibilityRegistry(),
+                                      path: matches ? recorded : nil, finderChild: matches && !direct ? file : nil,
+                                      actions: { direct ? ["AXOpen"] : [] })
+    let plan = try planner.plan(actions: [.doubleClick(elementRef: "folder")],
+                                context: DispatchContext(guardValue: inputDispatcherBackgroundGuard()))
+    #expect(plan.backends == (["list", "column"].contains(fixture) ? [.axOpen] : [.pidPointer]))
+    if ["list", "column"].contains(fixture) { #expect(!plan.requiresTakeover && plan.pidActionClasses.isEmpty) }
 }

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .message_source import message_source_ref
+from .session_journal import session_journal
 
 _GUARD = threading.RLock()
 _ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -57,6 +58,25 @@ def _checked_id(value: Any) -> str:
 def _logical(path: str | Path) -> Path:
     value = Path(path)
     return value if value.suffix == ".json" else value.with_suffix(".json")
+
+
+def branch_state_absent(path: str | Path) -> bool:
+    """Whether `resolve()` would select main at the logical path without reading any branch state.
+
+    True only when there is no `.branches` entry, or `.branches` is a real directory without one for
+    this conversation. Any other state (an entry, a link, an unreadable path) needs `resolve()`.
+    """
+    logical = _logical(path)
+    branches = logical.parent / ".branches"
+    try:
+        if not stat.S_ISDIR(branches.lstat().st_mode):
+            return False
+        (branches / logical.stem).lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def branch_scope(path: str | Path, branch_id: str) -> str:
@@ -499,7 +519,11 @@ class ConversationBranches:
             seed = copy.deepcopy(data)
             seed["messages"] = normalized_seed
             seed.update(runtime_context_projection={}, system_prompt_projection={}, last_prompt_tokens=0)
-            self._atomic_json(self._head_path(candidate_id), seed)
+            head = self._head_path(candidate_id)
+            journal = session_journal(head)
+            with journal.lock:
+                self._atomic_json(head, seed)
+                journal.seen = journal.state()
             candidate_choices = copy.deepcopy(choices[:position]) + [{"group_id": group_id, "version_id": version_id}]
             manifest["branches"][candidate_id] = {"id": candidate_id, "parent": branch_id, "choices": candidate_choices,
                                                   "status": "generating", "pid": os.getpid(), "owner": _WRITER_INSTANCE,

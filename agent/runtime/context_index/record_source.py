@@ -10,13 +10,17 @@ from pathlib import Path
 
 from ..activity_store import _redact_text
 from ..learning_scope import learning_scope_matches
+from ..memory_records import holds_at
 
 from .models import EvidenceResult, RecommendationCandidate, SourceLocator, SourceResult
-from .lexical import LexicalQuery
+from .lexical import LexicalQuery, idf_enabled, time_only_recent
 from .query import QueryPlan
 from .session_source import content_fingerprint
-from .sqlite_reader import open_readonly
+from .sqlite_reader import database_error_category, open_readonly, open_readonly_with_deadline, remaining_read_ms
 from .workspace import WorkspaceIdentity
+
+
+_IN_IDS = "id IN (SELECT value FROM json_each(?))"
 
 
 def _epoch(value: str) -> float:
@@ -49,47 +53,107 @@ def _eligible_metadata(raw: str, workspace: str | None = None, *, respect_scope:
     )
 
 
+def searchable_record(row: sqlite3.Row, workspace: WorkspaceIdentity, cutoff: float) -> bool:
+    """Check a canonical record's eligibility at the time it is being used."""
+    return (
+        row["status"] == "active"
+        and _eligible_metadata(row["metadata_json"], workspace.root or None, workspace_key=workspace.key)
+        and _epoch(row["valid_from"]) <= cutoff
+        and holds_at(row["valid_until"], cutoff)
+    )
+
+
+def _eligible_ids(
+    db: sqlite3.Connection, plan: QueryPlan, workspace: WorkspaceIdentity, deadline: float,
+    *, recent: bool, idf_active: frozenset[str],
+) -> tuple[list[str], list[str]]:
+    # Fetch one aggregate: stepping a cursor or calling a Python SQL function
+    # for every record makes concurrent readers contend for the interpreter.
+    columns = "id, created_at, last_confirmed_at, valid_from, valid_until, metadata_json"
+    if idf_active:
+        columns += ", content"
+    packed = db.execute(f"SELECT json_group_array(json_array({columns})) FROM memory_records "
+                        "WHERE status = 'active'").fetchone()[0]
+    ids: list[str] = []
+    idf_ids: list[str] = []
+    dated: list[tuple[float, str]] = []
+    for index, row in enumerate(json.loads(packed)):
+        if index % 256 == 0:
+            remaining_read_ms(deadline)
+        key, created, confirmed, valid_from, valid_until, metadata = row[:6]
+        timestamp = _epoch(confirmed)
+        if not (_epoch(created) <= plan.cutoff and plan.contains(timestamp)
+                and _epoch(valid_from) <= plan.cutoff and holds_at(valid_until, plan.cutoff)
+                and _eligible_metadata(metadata, workspace.root or None, workspace_key=workspace.key)):
+            continue
+        if recent:
+            dated.append((-timestamp, key))
+        else:
+            ids.append(key)
+            if idf_active and content_fingerprint(row[6]) not in idf_active:
+                idf_ids.append(key)
+    if recent:
+        dated.sort()
+        ids = [key for _, key in dated[:40]]
+    remaining_read_ms(deadline)
+    return ids, idf_ids if idf_active else ids
+
+
 class RecordSource:
     """Request-scoped records with canonical version checks for evidence opens."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, deadline_ms: int = 75):
+        """``deadline_ms`` bounds one read; a search the model asked for can afford longer than a turn's recall."""
         self.path = path
+        self.deadline_ms = deadline_ms
         self._versions: dict[str, str] = {}
         self._workspace: str | None = None
         self._workspace_key = ""
+        self._idf: tuple[tuple[QueryPlan, WorkspaceIdentity, frozenset[str], LexicalQuery], LexicalQuery] | None = None
 
     def recommend(self, plan: QueryPlan, workspace: WorkspaceIdentity, active: frozenset[str], *,
                   minimum: int | None = None) -> SourceResult:
         """``minimum`` lowers how many query terms a record must contain, for a search the model asked for."""
         self._workspace = workspace.root or None
         self._workspace_key = workspace.key
-        lexical = LexicalQuery.from_text(plan.query)
-        if not lexical.terms or not plan.should_recall:
+        lexical = LexicalQuery.from_text(plan.query, use_switches=True)
+        recent = time_only_recent(plan, lexical)
+        if not plan.should_recall or not (lexical.terms or recent):
             return SourceResult("available")
         try:
-            with open_readonly(self.path) as db:
-                db.create_function("memory_epoch", 1, _epoch, deterministic=True)
-                db.create_function("memory_eligible", 1, lambda raw: _eligible_metadata(
-                    raw, self._workspace, workspace_key=self._workspace_key), deterministic=True)
-                mask, params = lexical.mask_sql("content")
-                anchors, anchor_params = lexical.anchor_sql("content")
-                rows = db.execute(
-                    f"""WITH matched AS MATERIALIZED (
-                        SELECT *, ({mask}) AS query_match_mask FROM memory_records WHERE status = 'active'
-                        AND memory_epoch(created_at) <= ?
-                        AND memory_epoch(last_confirmed_at) <= ?
-                        AND memory_epoch(last_confirmed_at) >= ?
-                        AND (? = 0 OR memory_epoch(last_confirmed_at) < ?)
-                        AND memory_epoch(valid_from) <= ?
-                        AND (valid_until = '' OR memory_epoch(valid_until) > ?)
-                        AND memory_eligible(metadata_json)
-                        AND ({anchors}) AND query_match_mask != 0)
-                        SELECT *, ({lexical.coverage_sql('query_match_mask')}) AS query_coverage
-                        FROM matched WHERE ({lexical.count_sql('query_match_mask')}) >= ?
-                        ORDER BY query_coverage DESC, salience DESC, last_confirmed_at DESC, id ASC LIMIT 40""",
-                    (*params, plan.cutoff, plan.cutoff, plan.time_start, plan.time_end, plan.time_end,
-                     plan.cutoff, plan.cutoff, *anchor_params, lexical.minimum if minimum is None else minimum),
-                ).fetchall()
+            with open_readonly_with_deadline(self.path, self.deadline_ms, register_window=False) as (db, deadline):
+                db.execute("BEGIN")
+                use_idf = not recent and idf_enabled()
+                ids, idf_ids = _eligible_ids(db, plan, workspace, deadline, recent=recent,
+                                             idf_active=active if use_idf else frozenset())
+                packed_ids = json.dumps(ids)
+                if recent:
+                    rows = db.execute(
+                        "SELECT r.*, 0 AS query_coverage FROM json_each(?) AS ids "
+                        "JOIN memory_records AS r ON r.id = ids.value ORDER BY ids.key",
+                        (packed_ids,),
+                    ).fetchall()
+                else:
+                    if use_idf:
+                        # A tool's one-term fallback uses the same request and population.
+                        key = (plan, workspace, active, lexical)
+                        if minimum is not None and self._idf is not None and self._idf[0] == key:
+                            lexical = self._idf[1]
+                        else:
+                            population = json.dumps(idf_ids) if active else packed_ids
+                            lexical = lexical.with_idf(db, "memory_records", "content", _IN_IDS, (population,))
+                            self._idf = (key, lexical)
+                    mask, params = lexical.mask_sql("content")
+                    anchors, anchor_params = lexical.anchor_sql("content")
+                    rows = db.execute(
+                        f"""WITH matched AS MATERIALIZED (
+                            SELECT *, ({mask}) AS query_match_mask FROM memory_records WHERE {_IN_IDS}
+                            AND ({anchors}) AND query_match_mask != 0)
+                            SELECT *, ({lexical.coverage_sql('query_match_mask')}) AS query_coverage
+                            FROM matched WHERE ({lexical.count_sql('query_match_mask')}) >= ?
+                            ORDER BY query_coverage DESC, salience DESC, last_confirmed_at DESC, id ASC LIMIT 40""",
+                        (*params, packed_ids, *anchor_params, lexical.minimum if minimum is None else minimum),
+                    ).fetchall()
             candidates = []
             for row in rows:
                 content = str(row["content"])
@@ -118,11 +182,14 @@ class RecordSource:
                     )
                 )
             candidates.sort(key=lambda item: (item.native_query_rank, -item.timestamp, item.identity))
-            return SourceResult("available", relevance=tuple(candidates[:12]))
+            ranked = tuple(candidates[:12])
+            if recent:
+                return SourceResult("available", recency=ranked)
+            return SourceResult("available", relevance=ranked, lexical=lexical if lexical.idf_positions else None)
         except FileNotFoundError:
             return SourceResult("absent")
-        except sqlite3.DatabaseError:
-            return SourceResult("error", error_category="database_error")
+        except sqlite3.DatabaseError as exc:
+            return SourceResult("error", error_category=database_error_category(exc))
 
     def open(self, locator: SourceLocator, window: int, plan: QueryPlan | None = None) -> EvidenceResult:
         empty = EvidenceResult("memory", "historical_context", "Astra memory unavailable", ())
@@ -130,7 +197,7 @@ class RecordSource:
         if locator.kind != "memory_record" or not expected:
             return empty
         try:
-            with open_readonly(self.path) as db:
+            with open_readonly(self.path, self.deadline_ms) as db:
                 row = db.execute(
                     "SELECT * FROM memory_records WHERE id = ? AND status = 'active'", (locator.primary,)
                 ).fetchone()

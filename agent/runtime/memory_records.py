@@ -8,12 +8,13 @@ import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from agent.runtime.sqlite_wal import enable_wal
+from agent.runtime.time_utils import user_zone
 
 
 MEMORY_KINDS = ("persona", "user_fact", "preference", "episode", "observation", "task_ref")
@@ -49,6 +50,46 @@ DROP TRIGGER IF EXISTS memory_records_au;
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def instant(value: str) -> float:
+    """An ISO timestamp's epoch, using the user's timezone when no offset is present."""
+    moment = datetime.fromisoformat(value.strip())
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=user_zone())
+    return moment.timestamp()  # A naive value left here is the system's local time.
+
+
+def validity_end(value: str | None) -> float | None:
+    """Epoch at which a ``valid_until`` value stops holding, or ``None`` when open-ended.
+
+    A bare date holds through the end of that day in the user's timezone
+    (``AGENT_TIMEZONE``, else the system's). A timestamp keeps its own
+    precision. An unreadable value has already ended, so it never keeps a
+    memory in view.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        if _DATE_ONLY.fullmatch(text):
+            day = date.fromisoformat(text)
+            if day == date.max:
+                return float("inf")
+            next_day = datetime.combine(day + timedelta(days=1), datetime.min.time(), user_zone())
+            return next_day.timestamp()
+        return instant(text)
+    except (OSError, OverflowError, ValueError):
+        return float("-inf")
+
+
+def holds_at(valid_until: str | None, now_epoch: float) -> bool:
+    """Whether a memory with this ``valid_until`` still holds at the given epoch."""
+    end = validity_end(valid_until)
+    return end is None or end > now_epoch
 
 
 def _json_object(raw: str) -> dict[str, Any]:
@@ -118,6 +159,7 @@ class MemoryRecordRepository:
     def _connection(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
+        db.create_function("memory_holds", 2, holds_at, deterministic=True)
         db.execute("PRAGMA busy_timeout=10000")
         db.execute("PRAGMA foreign_keys=ON")
         try:
@@ -155,6 +197,8 @@ class MemoryRecordRepository:
                     ON memory_records(status, kind);
                 CREATE INDEX IF NOT EXISTS idx_memory_records_source_session
                     ON memory_records(source_session_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_memory_records_source_message
+                    ON memory_records(source_message_id) WHERE source_message_id <> '';
                 CREATE INDEX IF NOT EXISTS idx_memory_records_supersedes
                     ON memory_records(supersedes_id);
                 CREATE TABLE IF NOT EXISTS memory_usage (
@@ -312,6 +356,7 @@ class MemoryRecordRepository:
         source_session_id: str = "",
         source_message_id: str = "",
         valid_from: str | None = None,
+        last_confirmed_at: str | None = None,
         valid_until: str | None = None,
         confidence: float = 1.0,
         salience: float = 0.5,
@@ -328,7 +373,7 @@ class MemoryRecordRepository:
             "source_session_id": str(source_session_id),
             "source_message_id": str(source_message_id),
             "created_at": now,
-            "last_confirmed_at": now,
+            "last_confirmed_at": self._timestamp(last_confirmed_at, default=now),
             "valid_from": self._timestamp(valid_from, default=now),
             "valid_until": self._timestamp(valid_until),
             "confidence": self._score(confidence, "confidence"),
@@ -339,47 +384,107 @@ class MemoryRecordRepository:
             "metadata_json": json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True),
         }
         with self._lock, self._connection() as db:
-            db.execute(
-                """
-                INSERT INTO memory_records(
-                    id, kind, content, source_session_id, source_message_id,
-                    created_at, last_confirmed_at, valid_from, valid_until,
-                    confidence, salience, status, supersedes_id, tags_json, metadata_json
-                ) VALUES (
-                    :id, :kind, :content, :source_session_id, :source_message_id,
-                    :created_at, :last_confirmed_at, :valid_from, :valid_until,
-                    :confidence, :salience, :status, :supersedes_id, :tags_json, :metadata_json
-                )
-                """,
-                values,
+            self._insert(db, values, metadata)
+            row = db.execute("SELECT * FROM memory_records WHERE id=?", (values["id"],)).fetchone()
+            return self._from_row(row)
+
+    def _insert(self, db: sqlite3.Connection, values: dict[str, Any], metadata: dict[str, Any] | None) -> None:
+        db.execute("""
+            INSERT INTO memory_records(
+                id, kind, content, source_session_id, source_message_id, created_at, last_confirmed_at,
+                valid_from, valid_until, confidence, salience, status, supersedes_id, tags_json, metadata_json
+            ) VALUES (
+                :id, :kind, :content, :source_session_id, :source_message_id, :created_at, :last_confirmed_at,
+                :valid_from, :valid_until, :confidence, :salience, :status, :supersedes_id, :tags_json, :metadata_json
             )
-        record = self.get(values["id"])
-        if record is None:
-            raise RuntimeError("memory record insert was not persisted")
-        return record
+        """, values)
+        if metadata and metadata.get("standing"):
+            self._save_standing_change(db, values["id"], metadata)
+
+    @contextmanager
+    def core_transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+        """Serialize core-file writes with migrations, including across backend instances."""
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+
+    def insert_core_migration(self, db: sqlite3.Connection, records: list[MemoryRecord], meta: dict[str, Any]) -> None:
+        for record in records:
+            values = record.to_dict()
+            values["tags_json"] = json.dumps(record.tags, ensure_ascii=False)
+            values["metadata_json"] = json.dumps(record.metadata, ensure_ascii=False, sort_keys=True)
+            self._insert(db, values, record.metadata)
+        db.execute("INSERT INTO memory_meta(key, value) VALUES ('core_migration', ?)", (json.dumps(meta),))
+
+    def roll_back_core_migration(self, db: sqlite3.Connection, records: list[MemoryRecord], meta: dict[str, Any]) -> None:
+        at = _now()
+        for record in records:
+            events = list(record.metadata.get("lifecycle_events", []))
+            events.append({"at": at, "event": "core_migration_rolled_back"})
+            metadata = {**record.metadata, "lifecycle_events": events[-30:]}
+            db.execute("UPDATE memory_records SET status='forgotten', metadata_json=? WHERE id=? AND status='active'",
+                       (json.dumps(metadata, ensure_ascii=False, sort_keys=True), record.record_id))
+        db.execute("INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('core_migration_rolled_back', ?)",
+                   (json.dumps({**meta, "rolled_back_at": at}),))
+        db.execute("DELETE FROM memory_meta WHERE key='core_migration'")
+
+    def has_meta(self, key: str) -> bool:
+        with self._lock, self._connection() as db:
+            return db.execute("SELECT 1 FROM memory_meta WHERE key=?", (key,)).fetchone() is not None
 
     def get(self, record_id: str) -> MemoryRecord | None:
         with self._lock, self._connection() as db:
             row = db.execute("SELECT * FROM memory_records WHERE id=?", (str(record_id),)).fetchone()
         return self._from_row(row) if row else None
 
-    def list_records(self, *, status: str = "", limit: int = 1000) -> list[MemoryRecord]:
+    @staticmethod
+    def _save_standing_change(db: sqlite3.Connection, record_id: str, metadata: dict[str, Any]) -> None:
+        events = metadata.get("lifecycle_events")
+        if not isinstance(events, list) or not events or not isinstance(events[-1], dict):
+            return
+        event = events[-1]
+        if event.get("event") == "standing" and {"at", "source", "to"} <= event.keys():
+            change = {"at": event["at"], "source": event["source"], "memory_id": record_id, "to": event["to"]}
+            db.execute("INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('standing_last_change', ?)",
+                       (json.dumps(change, ensure_ascii=False),))
+
+    def update_metadata(
+        self, record_id: str, metadata: dict[str, Any] | Callable[[MemoryRecord], dict[str, Any]],
+    ) -> MemoryRecord:
+        """Update an active record in place. A transform sees the latest committed metadata."""
+        with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM memory_records WHERE id=? AND status='active'", (record_id,)).fetchone()
+            if row is None:
+                raise ValueError(f"Active memory not found: {record_id}")
+            record = self._from_row(row)
+            updated = metadata(record) if callable(metadata) else metadata
+            if record.metadata != updated:
+                db.execute("UPDATE memory_records SET metadata_json=? WHERE id=?",
+                           (json.dumps(updated, ensure_ascii=False, sort_keys=True), record_id))
+                if record.metadata.get("standing") != updated.get("standing"):
+                    self._save_standing_change(db, record_id, updated)
+            return replace(record, metadata=updated)
+
+    def list_records(self, *, status: str = "", limit: int | None = 1000) -> list[MemoryRecord]:
         """List records without invoking FTS ranking.
 
         Core Block assembly needs a complete, deterministic view rather than a
         query-ranked recall result capped at the normal prompt recall limit.
+        Pass None for a complete scan.
         """
         clean_status = str(status).strip().lower()
         if clean_status and clean_status not in MEMORY_STATUSES:
             raise ValueError(f"Unknown memory status: {status}")
-        limit = max(1, min(int(limit), 5000))
         sql = "SELECT * FROM memory_records"
         params: list[Any] = []
         if clean_status:
             sql += " WHERE status=?"
             params.append(clean_status)
-        sql += " ORDER BY created_at, id LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY created_at, id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(1, min(int(limit), 5000)))
         with self._lock, self._connection() as db:
             rows = db.execute(sql, params).fetchall()
         return [self._from_row(row) for row in rows]
@@ -433,7 +538,7 @@ class MemoryRecordRepository:
         if not match:
             return []
         kind_sql = ""
-        params: list[Any] = [match, now, now]
+        params: list[Any] = [match, now, instant(now)]
         if kinds:
             kind_sql = f" AND r.kind IN ({','.join('?' for _ in kinds)})"
             params.extend(kinds)
@@ -446,15 +551,15 @@ class MemoryRecordRepository:
                 WHERE memory_records_fts MATCH ?
                   AND r.status = 'active'
                   AND r.valid_from <= ?
-                  AND (r.valid_until = '' OR r.valid_until > ?)
+                  AND memory_holds(r.valid_until, ?)
                 """ + kind_sql + " ORDER BY bm25(memory_records_fts), r.salience DESC LIMIT ?",
                 params,
             ).fetchall()
         return [self._from_row(row) for row in rows]
 
     def _recall_like(self, query: str, kinds: tuple[str, ...], limit: int, now: str) -> list[MemoryRecord]:
-        clauses = ["status = 'active'", "valid_from <= ?", "(valid_until = '' OR valid_until > ?)"]
-        params: list[Any] = [now, now]
+        clauses = ["status = 'active'", "valid_from <= ?", "memory_holds(valid_until, ?)"]
+        params: list[Any] = [now, instant(now)]
         if query:
             # Short trigram terms and environments without FTS still need a
             # deterministic local fallback without an embedding service.
@@ -486,6 +591,9 @@ class MemoryRecordRepository:
         content: str,
         source_session_id: str = "",
         source_message_id: str = "",
+        valid_from: str | None = None,
+        last_confirmed_at: str | None = None,
+        previous_valid_until: str | None = None,
         confidence: float = 1.0,
         salience: float | None = None,
         tags: Iterable[str] | None = None,
@@ -512,14 +620,15 @@ class MemoryRecordRepository:
                     confidence, salience, status, supersedes_id, tags_json, metadata_json
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 'active', ?, ?, ?)""",
                 (replacement_id, old.kind, str(content), str(source_session_id), str(source_message_id),
-                 now, now, now, self._score(confidence, "confidence"),
+                 now, self._timestamp(last_confirmed_at, default=now), self._timestamp(valid_from, default=now),
+                 self._score(confidence, "confidence"),
                  old.salience if salience is None else self._score(salience, "salience"), old.record_id,
                  json.dumps(self._tags(old.tags if tags is None else tags), ensure_ascii=False),
                  json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True)),
             )
             db.execute(
                 "UPDATE memory_records SET status='superseded', valid_until=? WHERE id=? AND status='active'",
-                (now, old.record_id),
+                (self._timestamp(previous_valid_until, default=now), old.record_id),
             )
         replacement = self.get(replacement_id)
         if replacement is None:

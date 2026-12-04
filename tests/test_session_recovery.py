@@ -73,6 +73,7 @@ def test_existing_writer_preserves_new_message_after_damaged_tail(tmp_path, tail
     with store.jsonl_path.open("ab") as handle:
         handle.write(tail)
     before = store.jsonl_path.read_bytes()
+    assert store.load()["messages"] == data["messages"]
     data["messages"].append({"role": "user", "content": "new complete message"})
     store.save(data, append_from=2)
     assert SessionStore(store.logical_path).load(readonly=True)["messages"] == data["messages"]
@@ -83,6 +84,7 @@ def test_complete_final_record_without_newline_is_preserved_before_append(tmp_pa
     store, data = saved_conversation(tmp_path, False)
     store.jsonl_path.write_bytes(store.jsonl_path.read_bytes().rstrip(b"\n"))
     before = store.jsonl_path.read_bytes()
+    assert store.load()["messages"] == data["messages"]
     data["messages"].append({"role": "user", "content": "new complete message"})
     store.save(data, append_from=2)
     assert SessionStore(store.logical_path).load()["messages"] == data["messages"]

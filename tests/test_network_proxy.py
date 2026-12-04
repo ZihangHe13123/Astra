@@ -92,13 +92,13 @@ def test_llm_provider_switches_between_live_proxy_and_direct(monkeypatch):
         LLMConfig(base_url="https://api.deepseek.com", api_key="test-key")
     )
     asyncio.run(provider._ensure_client_route())
-    assert http_clients[0] == {"trust_env": False, "proxy": "http://127.0.0.1:7890"}
+    assert http_clients[0] == {"trust_env": False, "proxy": "http://127.0.0.1:7890", "follow_redirects": True}
 
     route[0] = None
     asyncio.run(provider._ensure_client_route())
 
     assert provider._proxy_url is None
-    assert http_clients[1] == {"trust_env": False}
+    assert http_clients[1] == {"trust_env": False, "follow_redirects": True}
     assert provider._client is sdk_clients[1]
 
 

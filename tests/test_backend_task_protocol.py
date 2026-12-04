@@ -489,6 +489,8 @@ class _ApprovalOpenAIHandler(BaseHTTPRequestHandler):
         self.rfile.read(length)
         call_number = getattr(self.server, "call_number", 0) + 1
         self.server.call_number = call_number
+        if call_number > 1 and (gate := getattr(self.server, "allow_followup", None)) is not None:
+            gate.wait(12)
         base = {
             "id": f"chatcmpl-approval-{call_number}",
             "object": "chat.completion.chunk",
@@ -500,6 +502,10 @@ class _ApprovalOpenAIHandler(BaseHTTPRequestHandler):
                 "path": str(self.server.target_path),
                 "content": self.server.target_content,
             })
+            calls = getattr(self.server, "approval_calls", None) or [{
+                "index": 0, "id": getattr(self.server, "call_id", "call-write-approval"), "type": "function",
+                "function": {"name": "write_file", "arguments": arguments},
+            }]
             self._sse([
                 {
                     **base,
@@ -507,12 +513,7 @@ class _ApprovalOpenAIHandler(BaseHTTPRequestHandler):
                         "index": 0,
                         "delta": {
                             "role": "assistant",
-                            "tool_calls": [{
-                                "index": 0,
-                                "id": "call-write-approval",
-                                "type": "function",
-                                "function": {"name": "write_file", "arguments": arguments},
-                            }],
+                            "tool_calls": calls,
                         },
                         "finish_reason": None,
                     }],
@@ -2014,7 +2015,7 @@ def test_backend_cancel_clears_pending_approval_without_side_effects(tmp_path: P
             lambda event: event.get("type") == "approval_response_rejected"
             and event.get("request_id") == approval["request_id"]
         )
-        assert "no longer attached" in rejected["reason"]
+        assert "这张审批已经结束，需要重新请求" in rejected["reason"]
         assert not target.exists()
         persisted_after_rejection = ApprovalInbox(tmp_path / "approvals.db").get(
             approval["request_id"]

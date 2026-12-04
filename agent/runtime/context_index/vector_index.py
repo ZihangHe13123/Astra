@@ -175,8 +175,9 @@ def vector_search(
     ids: Sequence[str],
     *,
     k: int,
+    include_nonpositive: bool = False,
 ) -> list[tuple[str, float]]:
-    """Cosine top-k, descending; non-positive similarities are dropped."""
+    """Cosine top-k, descending."""
     import numpy as np
 
     if not isinstance(matrix, np.ndarray):
@@ -197,5 +198,5 @@ def vector_search(
     return [
         (ids[int(index)], float(scores[int(index)]))
         for index in order
-        if scores[int(index)] > 0.0
+        if include_nonpositive or scores[int(index)] > 0.0
     ]

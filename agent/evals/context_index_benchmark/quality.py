@@ -13,6 +13,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -23,7 +24,8 @@ from agent.runtime.context_index import embedder
 from agent.runtime.context_index.activity_source import ActivityRecommendationReader
 from agent.runtime.context_index.broker import ContextIndexBroker
 from agent.runtime.context_index.semantic_index import ENCODE_CHARS, rebuild_source
-from agent.runtime.context_index.semantic_reader import SemanticReader, minimum_similarity
+from agent.runtime.context_index.semantic_reader import SemanticReader
+from agent.runtime.context_index.retrieval_config import retrieval_config_metadata
 from agent.runtime.context_index.session_source import SessionRecommendationSource, _identity
 from agent.runtime.context_index.workspace import WorkspaceIdentity
 from agent.runtime.memory import MemoryStore
@@ -162,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     result = {
         "schema_version": 1, "fixture_sha256": hashlib.sha256(args.fixture.read_bytes()).hexdigest(),
         "independent_scenarios": len(fixture["scenarios"]), "provenance": fixture["provenance"],
+        "meta": {"thresholds": retrieval_config_metadata(os.environ)},
         "lexical": report(replay(fixture["scenarios"])),
     }
     if args.semantic:
@@ -173,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
             texts.extend(_redact_text(text)[:ENCODE_CHARS] for text in (scenario["content"], *scenario["distractors"]))
             texts.extend(scenario[kind] for kind in KINDS)
         cached = CachedEncoder(backend, texts)
-        result["embedding"] = {"identity": embedder.embedding_identity(), "minimum_similarity": minimum_similarity(),
+        result["embedding"] = {"identity": embedder.embedding_identity(),
                                "query_encoding": "live warm backend" if args.live_query_encoding else
                                "precomputed actual backend outputs; latency excludes model encoding"}
         result["hybrid"] = report(replay(fixture["scenarios"], backend=cached,

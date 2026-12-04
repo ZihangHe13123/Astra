@@ -5266,6 +5266,46 @@ def test_refused_replacement_is_selected_and_typed_under_the_same_approval(regis
     assert len(requests) == 1  # one approval, for the batch that runs
 
 
+def test_rewritten_replacement_text_dispatch_uses_helper_index(registry, manager, backend, monkeypatch):
+    from agent.runtime.macos_computer import HelperApplicationError
+
+    field = "snapshot-1:field"
+    backend.snapshot_ax_tree_override = {"role": "AXWindow",
+        "observation_capabilities": ["replace_text_v1", "auto_takeover_v1", "focus_consent_v1"],
+        "children": [{"role": "AXTextField", "element_ref": field, "label": "Address",
+                      "value": "old", "bounds": {"x": 10, "y": 10, "width": 50, "height": 20}}]}
+    original_plan = backend.plan_actions
+
+    async def refuse_replace(target, snapshot_id, actions, interaction_mode):
+        if any(action.replace for action in actions):
+            raise HelperApplicationError(ComputerError(ComputerErrorCode.BACKGROUND_ACTION_UNSUPPORTED, "refused"))
+        return await original_plan(target, snapshot_id, actions, interaction_mode)
+
+    monkeypatch.setattr(backend, "plan_actions", refuse_replace)
+    monkeypatch.setattr("agent.runtime.tools.computer.enabled_pid_actions", lambda *_: frozenset({"press", "text"}))
+    backend.act_result = ComputerActionResult(result={"last_acknowledged_action": 0, "outcomes": [
+        {"index": 0, "ok": True}, {"index": 1, "ok": False, "error_code": "unknown_outcome",
+         "input_diagnostics": {"stage": "key_down", "cause": "helper_failed", "input_may_have_started": True,
+                               "cleanup_failed": False, "dispatched_characters": 3, "uncertain_characters": 1}},
+    ]}, error=ComputerError(ComputerErrorCode.UNKNOWN_OUTCOME, "uncertain"))
+    registry.set_approval_handler(lambda _: asyncio.sleep(0, result="once"))
+    register(registry, manager)
+    focus(registry)
+    snap = json.loads(run(registry.execute("computer_snapshot", {}))["fresh_output"])
+    result = run(registry.execute("computer_act", {"snapshot_id": snap["snapshot_id"], "actions": [
+        {"type": "type", "element_ref": field, "replace": True, "text": "example.com"},
+    ]}))
+    [act] = [value for name, value in backend.calls if name == "act"]
+    assert act[1] == [{"type": "keypress", "key": "a", "modifiers": ["command"], "element_ref": field},
+                      {"type": "type", "element_ref": field, "text": "example.com"}]
+    assert result["code"] == "unknown_outcome"
+    first, second = result["details"]["outcomes"]
+    assert "text_dispatch" not in first
+    assert second["index"] == 1
+    assert second["text_dispatch"] == {"consistent": True, "dispatched_characters": 3, "uncertain_characters": 1,
+                                       "dispatched_tail": "exa", "uncertain_text": "m", "undispatched_head": "ple.com"}
+
+
 def test_keyboard_replacement_across_two_fields_requires_separate_observations(registry, manager, backend, monkeypatch):
     from agent.runtime.macos_computer import HelperApplicationError
 
@@ -7063,6 +7103,76 @@ def test_successful_takeover_ends_before_screenshot_encoding(registry, manager, 
     assert result["error"] == ""
     assert observed == [True]
     assert sum(name == "takeover_end" for name, _ in backend.calls) == 1
+
+
+@pytest.mark.parametrize("case", ["refresh", "refresh_failed", "non_wps", "present"])
+def test_wps_post_takeover_panel_refresh(registry, manager, backend, monkeypatch, case):
+    backend.catalog_bundle_id = "com.apple.TextEdit" if case == "non_wps" else "com.kingsoft.wpsoffice.mac"
+    backend.catalog_app_version = "12.1.26026"
+    backend.catalog_window_title = "Save As"
+    backend.plan_pid_action_classes = ()
+    node = {
+        "role": "AXCheckBox", "element_ref": "snapshot-1:box", "label": "Hide extension",
+        "checked": False, "value": 0, "bounds": {"x": 0, "y": 0, "width": 40, "height": 20},
+    }
+    backend.snapshot_ax_tree_override = {
+        "role": "AXWindow", "subrole": "AXDialog", "title": "Save As",
+        "observation_capabilities": [
+            "wps_panel_ax_value_v1", "focus_consent_v1", "focus_presentation_v2", "checked_click_v1",
+        ],
+        "children": [node],
+    }
+    registry.set_approval_handler(lambda _request: asyncio.sleep(0, result="once"))
+    register(registry, manager)
+    focus(registry)
+    initial = json.loads(run(registry.execute("computer_snapshot", {}))["fresh_output"])
+    before_binding = manager.snapshot_target_binding
+    captures = []
+    original = manager.snapshot
+    original_backend_snapshot = backend.snapshot
+
+    async def capture_backend(*args, **kwargs):
+        if case == "refresh_failed" and captures[-1][2]:
+            raise ComputerSessionError("snapshot_failed")
+        return await original_backend_snapshot(*args, **kwargs)
+
+    async def capture(scope, *, expected_target_binding=None, **kwargs):
+        ended = any(name == "takeover_end" for name, _ in backend.calls)
+        captures.append((scope, expected_target_binding, ended))
+        # The action succeeds during takeover. The later observation disagrees
+        # so accidentally recomputing either piece of evidence is observable.
+        sequence = len(captures) + 1
+        backend.snapshot_ax_tree_override = {
+            **backend.snapshot_ax_tree_override,
+            "children": [{
+                **node, "element_ref": f"snapshot-{sequence}:box", "checked": not ended, "value": int(not ended),
+            }],
+        }
+        return await original(scope, expected_target_binding=expected_target_binding, **kwargs)
+
+    monkeypatch.setattr(backend, "snapshot", capture_backend)
+    monkeypatch.setattr(manager, "snapshot", capture)
+    result = run(registry.execute("computer_act", {
+        "snapshot_id": initial["snapshot_id"], "interaction_mode": "foreground_takeover",
+        "present_result": case == "present",
+        "actions": [{"type": "click", "element_ref": node["element_ref"], "checked": True}],
+    }))
+    assert not result["error"], result
+    payload = json.loads(result["fresh_output"])
+    assert payload["action_observation"] == {"status": "changed", "evidence": "matching_control_value_changed"}
+    assert payload["choice_verification"]["status"] == "verified"
+    assert sum(name == "act" for name, _ in backend.calls) == 1
+    assert sum(name == "takeover_end" for name, _ in backend.calls) == 1
+    refreshes = case in {"refresh", "refresh_failed"}
+    assert captures == [("target_window", before_binding, False)] + (
+        [("target_window", before_binding, True)] if refreshes else []
+    )
+    sequence = 3 if case == "refresh" else 2
+    assert payload["snapshot_id"] == f"snapshot-{sequence}"
+    assert payload["ax_tree"]["children"][0]["element_ref"] == f"snapshot-{sequence}:box"
+    if case == "refresh_failed":
+        assert "refresh failed" in payload["recovery_hint"].lower()
+        assert "computer_snapshot" in payload["recovery_hint"]
 
 
 def test_image_search_base64_encodes_only_final_candidate(monkeypatch):
@@ -9704,3 +9814,63 @@ def test_bound_wps_dialog_button_routes_without_borrowing(registry, manager, bac
     assert result["computer_receipt"]["mode"] == expected_mode
     assert len(cards) == 1
     assert sum(name == "takeover_begin" for name, _ in backend.calls) == int(expected_mode == "foreground_takeover")
+
+
+@pytest.mark.parametrize(("children", "expected"), [
+    ([{"role": "AXStaticText", "value": "sampleuser", "label": "Home"}], "click sampleuser"),
+    ([{"role": "AXTextField", "value": "", "label": "Projects", "title": "Folder"}], "click Projects"),
+    ([{"role": "AXStaticText", "title": "A" * 81}], "click " + "A" * 80),
+    ([{"role": "AXStaticText", "value": "Home"}, {"role": "AXTextField", "value": "Work"}], "click"),
+])
+def test_approval_summary_names_unlabeled_rows_from_one_text_child(registry, manager, backend, children, expected):
+    backend.catalog_bundle_id = "com.kingsoft.wpsoffice.mac"
+    backend.catalog_window_title = "Locations"
+    backend.snapshot_ax_tree_override = {
+        "role": "AXWindow",
+        "children": [{"role": "AXRow", "element_ref": "sidebar-row", "children": children}],
+    }
+    register(registry, manager)
+    focus(registry)
+    snapshot = json.loads(run(registry.execute("computer_snapshot", {}))["fresh_output"])
+    cards = []
+
+    async def deny(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    result = run(registry.execute("computer_act", {
+        "snapshot_id": snapshot["snapshot_id"], "actions": [{"type": "click", "element_ref": "sidebar-row"}],
+    }))
+    assert result["code"] == "approval_denied"
+    assert [card["operation"] for card in cards] == [expected]
+
+
+def test_unlabeled_row_display_name_does_not_change_policy(registry, manager, backend, monkeypatch):
+    from agent.runtime.tools import computer as computer_tools
+
+    backend.catalog_bundle_id = "com.kingsoft.wpsoffice.mac"
+    row = {"role": "AXRow", "element_ref": "sidebar-row"}
+    original = computer_tools.classify_computer_batch
+    classifications = []
+
+    def classify(context, *args, **kwargs):
+        decision = original(context, *args, **kwargs)
+        classifications.append((decision.risk.value, decision.reasons))
+        return decision
+
+    monkeypatch.setattr(computer_tools, "classify_computer_batch", classify)
+    register(registry, manager)
+    focus(registry)
+    registry.set_approval_handler(lambda _card: asyncio.sleep(0, result="deny"))
+    for value in ("sampleuser", "Export PDF"):
+        backend.snapshot_ax_tree_override = {
+            "role": "AXWindow",
+            "children": [{**row, "children": [{"role": "AXStaticText", "value": value}]}],
+        }
+        snapshot = json.loads(run(registry.execute("computer_snapshot", {}))["fresh_output"])
+        result = run(registry.execute("computer_act", {
+            "snapshot_id": snapshot["snapshot_id"], "actions": [{"type": "click", "element_ref": "sidebar-row"}],
+        }))
+        assert result["code"] == "approval_denied"
+    assert classifications == [("ordinary", frozenset()), ("ordinary", frozenset())]

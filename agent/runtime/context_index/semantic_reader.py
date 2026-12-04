@@ -1,6 +1,7 @@
 """Semantic candidates revalidated against their canonical, read-only archives."""
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -12,24 +13,21 @@ from .lexical import LexicalQuery
 from .models import RecommendationCandidate, RetrievalStage, SourceLocator, SourceResult
 from .query import QueryPlan
 from .query_embedding import current_embedding
-from .record_source import _eligible_metadata, _epoch, _revision
+from .record_source import _epoch, _revision, searchable_record
 from .semantic_index import read_snapshot
 from .session_source import (
     SessionRecommendationSource, _IncompatibleSchema, _eligible_rows, _validate_schema,
     content_fingerprint, session_revision,
 )
-from .sqlite_reader import database_error_category, observe_stage, open_readonly, set_read_window
+from .sqlite_reader import database_error_category, observe_stage, open_readonly, remaining_read_ms, set_read_window
 from .vector_index import default_vectors_db_path, vector_search
+from .retrieval_config import RetrievalConfig, resolve_retrieval_config
 from .workspace import WorkspaceIdentity
 from ..activity_store import _redact_text
 
 
 def minimum_similarity() -> float:
-    try:
-        value = float(os.getenv("ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY", "0.75"))
-        return min(1.0, max(0.3, value)) if value == value else 0.75
-    except ValueError:
-        return 0.75
+    return resolve_retrieval_config(None, os.environ).minimum_similarity
 
 
 class SemanticReader:
@@ -45,46 +43,71 @@ class SemanticReader:
         return self.vectors_path or default_vectors_db_path()
 
     def recommend(self, source: str, path: Path, plan: QueryPlan, workspace: WorkspaceIdentity,
-                  session_id: str, active: frozenset[str]) -> SourceResult:
+                  session_id: str, active: frozenset[str], config: RetrievalConfig | None = None, *,
+                  query_vector: Sequence[float] | None = None, deadline: float | None = None,
+                  exclude_original: bool = True) -> SourceResult:
+        config = config or resolve_retrieval_config(plan, os.environ)
         stages: list[RetrievalStage] = []
-        result = self._recommend(source, path, plan, workspace, session_id, active, stages)
+        result = self._recommend(source, path, plan, workspace, session_id, active, stages, config,
+                                 query_vector, deadline, exclude_original)
         return replace(result, stages=tuple(stages))
 
-    def _recommend(self, source, path, plan, workspace, session_id, active, stages) -> SourceResult:
-        if not plan.should_recall or not any(char.isalpha() for char in plan.query):
-            return SourceResult("disabled")
-        if not self.ready():
-            return SourceResult("cold")
+    def _recommend(self, source, path, plan, workspace, session_id, active, stages, config: RetrievalConfig,
+                   query_vector, deadline, exclude_original) -> SourceResult:
+        if query_vector is None:
+            if not plan.should_recall or not any(char.isalpha() for char in plan.query):
+                return SourceResult("disabled")
+            if not self.ready():
+                return SourceResult("cold")
+        vector_scores = None
         try:
             with observe_stage(stages, "snapshot"):
-                rows, matrix = read_snapshot(self.vector_path, source, path)
+                if deadline is None:
+                    rows, matrix = read_snapshot(self.vector_path, source, path)
+                else:
+                    rows, matrix = read_snapshot(
+                        self.vector_path, source, path, deadline_ms=remaining_read_ms(deadline),
+                        cancelled=lambda: time.perf_counter() >= deadline,
+                    )
             if not rows:
                 return SourceResult("absent")
-            query = current_embedding.get()
-            if query is None:
-                return SourceResult("cold")
-            with observe_stage(stages, "encode"):
-                encoded = query.get()
+            encoded = query_vector
             if encoded is None:
-                return SourceResult("cold")
+                query = current_embedding.get()
+                if query is None:
+                    return SourceResult("cold")
+                with observe_stage(stages, "encode"):
+                    encoded = query.get()
+                if encoded is None:
+                    return SourceResult("cold")
+            if config.fusion == "score":
+                vector_scores = {}
             # Drop out-of-window vectors before top-k; later canonical checks also
             # reject changed/deleted evidence, and do not spend the result quota.
             indices = [i for i, row in enumerate(rows) if plan.contains(row[2]) and row[3] <= plan.cutoff]
             if not indices:
-                return SourceResult("available")
+                return SourceResult("available", vector_scores=vector_scores)
             with observe_stage(stages, "search"):
                 # The ordered filter selects every row on ordinary unbounded
                 # recall. Reuse the immutable snapshot instead of copying it.
                 subset = matrix if len(indices) == len(rows) else matrix[indices]
                 metadata = {rows[i][0]: rows[i][1] for i in indices}
-                hits = vector_search(encoded, subset, list(metadata), k=len(metadata))
-            hits = [(key, score) for key, score in hits if score >= minimum_similarity()]
-            lexical = LexicalQuery.from_text(plan.query)
-            active = active | {content_fingerprint(plan.original)}
-            reader = self._sessions if source == "session" else self._records
+                if vector_scores is None:
+                    hits = vector_search(encoded, subset, list(metadata), k=len(metadata))
+                else:
+                    hits = vector_search(encoded, subset, list(metadata), k=len(metadata), include_nonpositive=True)
+                    vector_scores.update((key, (metadata[key], similarity)) for key, similarity in hits)
+            hits = [(key, score) for key, score in hits if score >= config.minimum_similarity]
+            lexical = LexicalQuery.from_text(plan.query, use_switches=True)
+            if exclude_original:
+                active = active | {content_fingerprint(plan.original)}
             with observe_stage(stages, "validate"):
-                candidates = reader(path, hits, metadata, plan, workspace, session_id, active, lexical)
-            return SourceResult("available", relevance=tuple(
+                if source == "session":
+                    candidates = self._sessions(path, hits, metadata, plan, workspace, session_id, active, lexical)
+                else:
+                    candidates = self._records(path, hits, metadata, plan, workspace, session_id, active, lexical,
+                                               deadline=deadline)
+            return SourceResult("available", vector_scores=vector_scores, relevance=tuple(
                 replace(item, channel_ranks=((f"{source}-vector", rank),))
                 for rank, item in enumerate(candidates, 1)
             ))
@@ -93,10 +116,10 @@ class SemanticReader:
         except sqlite3.OperationalError as exc:
             # Old activity-only vector DBs have no evidence table yet.
             if "no such table" in str(exc):
-                return SourceResult("absent")
-            return SourceResult("error", error_category=database_error_category(exc))
+                return SourceResult("absent", vector_scores=vector_scores)
+            return SourceResult("error", error_category=database_error_category(exc), vector_scores=vector_scores)
         except (sqlite3.DatabaseError, _IncompatibleSchema, ValueError, TypeError, ImportError):
-            return SourceResult("error", error_category="database_error")
+            return SourceResult("error", error_category="database_error", vector_scores=vector_scores)
 
     @staticmethod
     def _sessions(path, hits, revisions, plan, workspace, session_id, active, lexical):
@@ -134,11 +157,11 @@ class SemanticReader:
         return candidates
 
     @staticmethod
-    def _records(path, hits, revisions, plan, workspace, session_id, active, lexical):
+    def _records(path, hits, revisions, plan, workspace, session_id, active, lexical, *, deadline: float | None = None):
         del session_id
         candidates = []
-        with open_readonly(path, deadline_ms=60) as db:
-            until = time.perf_counter() + 0.06
+        with open_readonly(path, deadline_ms=60 if deadline is None else remaining_read_ms(deadline)) as db:
+            until = time.perf_counter() + 0.06 if deadline is None else deadline
             for offset in range(0, len(hits), 64):
                 if time.perf_counter() >= until:
                     break
@@ -149,12 +172,10 @@ class SemanticReader:
                 canonical = {str(row["id"]): row for row in rows}
                 for key, score in batch:
                     row = canonical.get(key)
-                    if row is None or _revision(row) != revisions[key] or not _eligible_metadata(row["metadata_json"], workspace.root or None, workspace_key=workspace.key):
+                    if row is None or _revision(row) != revisions[key] or not searchable_record(row, workspace, plan.cutoff):
                         continue
                     timestamp = _epoch(row["last_confirmed_at"])
-                    if (not plan.contains(timestamp) or _epoch(row["created_at"]) > plan.cutoff
-                            or _epoch(row["valid_from"]) > plan.cutoff
-                            or (row["valid_until"] and _epoch(row["valid_until"]) <= plan.cutoff)):
+                    if not plan.contains(timestamp) or _epoch(row["created_at"]) > plan.cutoff:
                         continue
                     content = str(row["content"])
                     if content_fingerprint(content) in active or not lexical.matches_anchors(content, semantic=True):

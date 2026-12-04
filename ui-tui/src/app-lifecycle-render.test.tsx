@@ -497,6 +497,21 @@ test("yolo commands preserve a live reply and its busy state", async () => {
   } finally { h.app.unmount(); }
 });
 
+test("the terminal switches to and displays the trial tier during a reply", async () => {
+  const h = await setup();
+  try {
+    await h.submit("first");
+    h.child.event({ type: "chunk", content: "LIVE TRIAL REPLY" });
+    await settle();
+    await h.submit("/approval auto");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/approval auto" });
+    h.child.event({ type: "yolo_status", yolo: false, tier: "auto" });
+    await settle();
+    assert.match(h.frame(), /AUTO \(trial\)/);
+    assert.match(h.frame(), /LIVE TRIAL REPLY/);
+  } finally { h.app.unmount(); }
+});
+
 test("restart drains a live reply, acknowledges delivery, and restores once", async () => {
   const h = await setup();
   try {
@@ -525,6 +540,18 @@ test("restart drains a live reply, acknowledges delivery, and restores once", as
     h.child.emit("exit", 42);
     await settle();
     assert.equal(children.length, before + 1);
+  } finally { h.app.unmount(); }
+});
+
+test("pending restart allows approval commands and still blocks new work", async () => {
+  const h = await setup();
+  try {
+    h.child.event({ type: "restart_status", state: "draining", request_id: "a".repeat(32), message: "Waiting for completion" });
+    await settle();
+    await h.submit("/approval manual");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/approval manual" });
+    await h.submit("new work");
+    assert.equal(h.child.commands.filter(c => c.text === "new work").length, 0);
   } finally { h.app.unmount(); }
 });
 

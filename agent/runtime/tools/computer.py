@@ -55,6 +55,7 @@ from ..computer_policy import (
 )
 from ..computer_protocol import (
     ALLOWED_MODIFIERS,
+    KEY_TRANSITIONS,
     MAX_ACTIONS,
     MAX_COORDINATE_MAGNITUDE,
     MAX_DURATION_MS,
@@ -75,20 +76,28 @@ from ..computer_protocol import (
     ComputerSnapshotTextDetailMode,
     decode_text_detail_envelope,
     focus_loan_deadline_cap_ms,
+    is_ax_error_raw,
     validate_snapshot_payload,
 )
 from ..computer_routing import computer_route_advice
 from ..computer_save_as_intent import (
     SAVE_AS_BOUNDARY,
     SAVE_AS_COVERED_REASONS,
+    SAVE_AS_SCROLL_ROLES,
     SAVE_AS_SHEET_REASONS,
+    VERIFIED_SAVE_DIRECTORY,
     _SaveAsIntent,
     _SaveAsSource,
     resolve_save_as_destination,
+    save_as_folder_destination,
+    save_as_navigation_item,
     save_as_sheet_actions,
 )
 from ..computer_saved_document import ApprovedCopy, ReplacementProof, is_document_save, paragraph_changes
-from ..computer_wps_panel import addresses_single_replace, find_fields, has_wps_panel_capability, wps_panel_action_kind
+from ..computer_wps_panel import (
+    BUNDLE as WPS_BUNDLE, VERSION as WPS_VERSION, addresses_single_replace,
+    find_fields, has_wps_panel_capability, search_finished_button, wps_find_dialog, wps_panel_action_kind,
+)
 from ..computer_text import contains_credentials
 from ..macos_computer import HelperApplicationError, HelperTransportError
 from ..macos_computer_compatibility import (
@@ -574,6 +583,7 @@ class _PreparedComputerAct:
     failure: ToolFailure | None = None
     approved: bool = False
     present_result: bool = False
+    background_menu_opener: bool = False
     focus_consent: Mapping[str, int] | None = None
     loan_at_entry: _ForegroundLoan | None = None
     write_lease_at_entry: _BackgroundWriteLease | None = None
@@ -596,6 +606,8 @@ class _PreparedComputerAct:
     save_as_opening: tuple[_SaveAsSource, Path] | None = None
     proposed_save_as_intent: _SaveAsIntent | None = None
     covered_save_as_intent: _SaveAsIntent | None = None
+    save_as_navigation_destination: Path | None = None
+    save_as_intent_at_approval: _SaveAsIntent | None = None
     proposed_readback: ApprovedCopy | None = None
     readback_epoch: int = -1
     text_readback_offer: ApprovedCopy | None = None
@@ -629,6 +641,41 @@ def _observed_save_panel_destination(panel: Mapping[str, Any], elements: Mapping
     return directory, filename
 
 
+def _attached_save_panel_identity(context: Mapping[str, Any], source_window: str) -> bool:
+    return bool(context.get("window_role") == "AXSheet"
+                and str(context.get("window_ref") or "").strip()
+                and str(context.get("window_title") or "").strip()
+                and source_window and context.get("parent_window_identity_ref") == source_window)
+
+
+def _system_save_panel_batch(
+    actions: tuple[ComputerAction, ...], action_classes: tuple[str, ...],
+    context: Mapping[str, Any], tree: Mapping[str, Any], panel: Mapping[str, Any],
+) -> bool:
+    """Match only the background AX operations demonstrated on a native Save As sheet."""
+    classes = set()
+    for action in actions:
+        if not action.element_ref or action.x is not None or action.y is not None or action.modifiers:
+            return False
+        item = context.get("elements", {}).get(action.element_ref, {})
+        if action.type == "double_click":
+            row = save_as_navigation_item(tree, action.element_ref)
+            if (not row or row.get("local_kind") != "directory" or not row.get("local_path")
+                    or "AXOpen" not in item.get("actions", ())):
+                return False
+            classes.add("open")
+        elif action.type == "type" and action.replace and action.element_ref == panel.get("filename_element_ref"):
+            classes.add("text")
+        elif action.type == "click" and item.get("role") == "AXButton" and "AXPress" in item.get("actions", ()):
+            save = action.save_new_copy_to is not None and action.element_ref == panel.get("commit_element_ref")
+            if not save and str(item.get("title") or item.get("label") or "").strip().casefold() not in {"取消", "cancel"}:
+                return False
+            classes.add("press")
+        else:
+            return False
+    return bool(classes) and classes == set(action_classes)
+
+
 def _save_panel_commit(action: ComputerAction, panel: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
     commit = panel.get("commit_element_ref")
     if action.type in {"click", "double_click"}:
@@ -639,6 +686,8 @@ def _save_panel_commit(action: ComputerAction, panel: Mapping[str, Any], context
             return button.get("index") == action.element_index
         return any(hit is button for hit in trusted_action_elements(context, action.to_mapping()))
     if action.type != "keypress" or action.key != "return" or action.modifiers:
+        return False
+    if context.get("save_panel_overwrite"):
         return False
     target = action.element_ref or context.get("focused_element_ref")
     return bool(action.save_new_copy_to or (target and target in (commit, panel.get("filename_element_ref"))))
@@ -945,8 +994,10 @@ def _application_failure(error) -> ToolFailure:
     )
 
 
-def _action_failure(error, result: Mapping[str, object] | None) -> ToolFailure:
-    details = _model_action_metadata(result)
+def _action_failure(
+    error, result: Mapping[str, object] | None, actions: Sequence[ComputerAction] | None = None,
+) -> ToolFailure:
+    details = _model_action_metadata(result, actions)
     acknowledgement = details.get("last_acknowledged_action")
     outcomes = details.get("outcomes")
     do_not_repeat = (
@@ -1271,6 +1322,7 @@ class LocalComputerRuntime:
         recovery_window_identity_ref: str | None = None,
         expected_focused_dialog_document_identity_ref: str | None = None,
         presentation_ref: str | None = None,
+        accept_recovery_snapshot: Callable[[ComputerSnapshot], bool] | None = None,
     ) -> ComputerVerifiedAppState:
         self._helper_started = True
         return await (await self._ensure_manager()).get_app_state(
@@ -1282,6 +1334,7 @@ class LocalComputerRuntime:
             recovery_window_identity_ref=recovery_window_identity_ref,
             expected_focused_dialog_document_identity_ref=expected_focused_dialog_document_identity_ref,
             presentation_ref=presentation_ref,
+            **({"accept_recovery_snapshot": accept_recovery_snapshot} if accept_recovery_snapshot is not None else {}),
         )
 
     async def invalidate_app_state_attempt_authority(self) -> None:
@@ -1889,7 +1942,7 @@ def _preflight_current_snapshot_artifacts(
 
 
 def _safe_action_metadata(value: Mapping[str, object] | None) -> dict[str, Any]:
-    """Keep only protocol acknowledgement metadata, never helper diagnostics."""
+    """Keep protocol acknowledgement metadata and fixed, bounded error diagnostics."""
     if not isinstance(value, Mapping):
         return {}
     safe: dict[str, Any] = {}
@@ -1918,6 +1971,8 @@ def _safe_action_metadata(value: Mapping[str, object] | None) -> dict[str, Any]:
                 item["ok"] = ok
             if isinstance(error_code, str) and error_code in known_codes:
                 item["error_code"] = error_code
+            if ok is False and is_ax_error_raw(raw.get("ax_error_raw")):
+                item["ax_error_raw"] = raw["ax_error_raw"]
             effect = raw.get("effect_verification")
             if ok is True and isinstance(effect, str) and effect in known_effects:
                 item["effect_verification"] = effect
@@ -1930,16 +1985,43 @@ def _safe_action_metadata(value: Mapping[str, object] | None) -> dict[str, Any]:
                     item["input_diagnostics"] = diagnostics.to_mapping()
             if ok is True and raw.get("observation_required") is True:
                 item["observation_required"] = True
+                transition = raw.get("key_transition")
+                if effect == "unverified" and isinstance(transition, str) and transition in KEY_TRANSITIONS:
+                    item["key_transition"] = transition
             if item:
                 outcomes.append(item)
         safe["outcomes"] = outcomes
     return safe
 
 
-def _model_action_metadata(value: Mapping[str, object] | None) -> dict[str, Any]:
+def _text_dispatch_preview(
+    actions: Sequence[ComputerAction] | None, index: int | None, dispatched: int, uncertain: int,
+) -> dict[str, Any]:
+    action = actions[index] if actions is not None and index is not None and 0 <= index < len(actions) else None
+    text = action.text if action is not None and action.type == "type" else None
+    counts = {"dispatched_characters": dispatched, "uncertain_characters": uncertain}
+    end = dispatched + uncertain
+    if text is None or end > len(text):
+        logger.warning("Inconsistent text dispatch index=%s dispatched_characters=%d uncertain_characters=%d",
+                       index, dispatched, uncertain)
+        return {"consistent": False, **counts}
+    return {"consistent": True, **counts, "dispatched_tail": text[max(0, dispatched - 24):dispatched],
+            "uncertain_text": text[dispatched:end], "undispatched_head": text[end:end + 24]}
+
+
+def _model_action_metadata(
+    value: Mapping[str, object] | None, actions: Sequence[ComputerAction] | None = None,
+) -> dict[str, Any]:
     safe = _safe_action_metadata(value)
     acknowledgement = safe.get("last_acknowledged_action")
     outcomes = safe.get("outcomes")
+    if isinstance(outcomes, list):
+        for item in outcomes:
+            diagnostics = item.get("input_diagnostics", {})
+            if "dispatched_characters" in diagnostics:
+                item["text_dispatch"] = _text_dispatch_preview(
+                    actions, item.get("index"), diagnostics["dispatched_characters"], diagnostics["uncertain_characters"],
+                )
     acknowledged = (
         isinstance(acknowledgement, int) and acknowledgement >= 0
     ) or (
@@ -2189,6 +2271,7 @@ def _public_snapshot_payload(
     *,
     scope: str,
     action_result: Mapping[str, object] | None = None,
+    actions: Sequence[ComputerAction] | None = None,
     verified_state: ComputerVerifiedAppState | None = None,
     subtree_ref: str | None = None,
     prior_ax_tree: Any = None,
@@ -2341,7 +2424,7 @@ def _public_snapshot_payload(
             snapshot.payload["target_window_bounds"]
         )
     if action_result is not None:
-        safe_action_result = _model_action_metadata(action_result)
+        safe_action_result = _model_action_metadata(action_result, actions)
         payload["action_result"] = safe_action_result
         if safe_action_result.get("status") == "action_acknowledged":
             payload["message"] = (
@@ -2377,6 +2460,7 @@ def register_computer_tools(
     observation_authority_generation = 0
     trusted_target: dict[str, Any] = {}
     trusted_snapshot: dict[str, Any] = {}
+    observed_window_roles: dict[str, str] = {}
     effect_snapshot: tuple[str, Any] = ("", None)
     published_image_geometry: tuple[str, tuple[float, ...]] = ("", ())
     trusted_wps_directory = ""
@@ -2407,6 +2491,11 @@ def register_computer_tools(
     resume_publication_owner: str | None = None
     foreground_loan: _ForegroundLoan | None = None
     write_lease: _BackgroundWriteLease | None = None
+    # Bound only after observing a full acknowledged transition from the lease owner.
+    write_lease_notice: tuple[str, ...] = ()
+    # Native WPS declares the document as the notice's owner, but confirmation
+    # returns to the Find dialog that actually opened it.
+    search_notice_route: tuple[str, str] | None = None
 
     def loan_window() -> tuple[str, ...]:
         if not trusted_target.get("metadata_trusted"):
@@ -2430,13 +2519,15 @@ def register_computer_tools(
         })
 
     def revoke_write_lease() -> None:
-        nonlocal write_lease
+        nonlocal write_lease, write_lease_notice
+        write_lease_notice = ()
         write_lease = None
         discard_unleased_write_scopes()
 
     def current_write_lease() -> _BackgroundWriteLease | None:
         if write_lease is not None and (
-            write_lease.window != write_window() or write_lease.expired()
+            (write_lease.window != write_window() and not (write_lease_notice and write_lease_notice == write_window()))
+            or write_lease.expired()
             or write_lease.grant_space != current_grant_space() or write_lease.scope not in approvals.approved_scopes
         ):
             revoke_write_lease()
@@ -2497,6 +2588,7 @@ def register_computer_tools(
             revoke_save_as_intent()
             return
         current_window = str(trusted_target.get("window_identity_ref") or "")
+        tree = effect_snapshot[1]
         # _WPS_DESTINATION_MODAL_TITLES also contains export and format prompts.
         # Only Save As itself or positive standard-save-panel evidence can claim this grant.
         candidates = {
@@ -2508,9 +2600,10 @@ def register_computer_tools(
         }
         if (from_snapshot and current_window and current_window not in intent.existing_windows
                 and any(window.get("window_identity_ref") == current_window for window in windows.values())
-                and isinstance(effect_snapshot[1], Mapping)
-                and isinstance(effect_snapshot[1].get("standard_save_panel"), Mapping)):
-            candidates.add(current_window)
+                and isinstance(tree, Mapping) and isinstance(tree.get("standard_save_panel"), Mapping)):
+            if (tree.get("role") != "AXSheet"
+                    or trusted_target.get("parent_window_identity_ref") == intent.source_window):
+                candidates.add(current_window)
         if len(candidates) > 1 or (intent.panel and candidates - {intent.panel}):
             revoke_save_as_intent()
             return
@@ -2525,11 +2618,26 @@ def register_computer_tools(
             revoke_save_as_intent()
             return
         intent.sheet = sheets[0] if sheets else ""
-        if from_snapshot and current_window not in {intent.source_window, intent.panel, intent.sheet}:
-            revoke_save_as_intent()
+        if (from_snapshot and intent.panel and current_window == intent.panel
+                and isinstance(tree, Mapping) and tree.get("observation_scope") == "window"):
+            attached_panel = (tree.get("role") == "AXSheet"
+                              and trusted_target.get("parent_window_identity_ref") == intent.source_window)
+            if tree.get("role") != "AXWindow" and not attached_panel:
+                intent.panel_evidence = False
+            elif isinstance(tree.get("standard_save_panel"), Mapping):
+                intent.panel_evidence = True
+
+    def save_as_coordinate_pointer(action: ComputerAction) -> bool:
+        return (
+            action.type in {"click", "double_click", "scroll"}
+            and action.x is not None and action.y is not None
+            and action.element_ref is None and action.target_element_ref is None
+            and action.save_new_copy_to is None
+        )
 
     def save_as_panel_action(
         action: ComputerAction, intent: _SaveAsIntent, panel: Mapping[str, Any], context: Mapping[str, Any],
+        tree: Mapping[str, Any],
     ) -> bool:
         # Title-only risk does not identify an allowed effect: NSSavePanel can
         # contain application-specific buttons for cloud save or creating folders.
@@ -2549,24 +2657,57 @@ def register_computer_tools(
                 or (action.key == "a" and modifiers == {"command"} and bool(filename) and reference == filename)
                 or (action.key == "g" and modifiers == {"command", "shift"})
             )
-        if action.type != "click" or action.modifiers or not action.element_ref:
+        if action.type not in {"click", "double_click", "scroll"} or action.modifiers:
             return False
-        if action.element_ref in {filename, chooser}:
+        if save_as_coordinate_pointer(action):
+            hits = trusted_action_elements(context, {"type": action.type, "x": action.x, "y": action.y})
+            if not hits:
+                return False
+
+            def hit_area(hit: Mapping[str, Any]) -> float:
+                bounds = hit["bounds"]
+                return float(bounds["width"]) * float(bounds["height"])
+
+            # Coordinate-only hits are ordered by area. A tied non-navigation
+            # control makes the point ambiguous even when a folder is also hit.
+            smallest = hit_area(hits[0])
+            smallest_hits = {id(hit) for hit in hits if hit_area(hit) == smallest}
+            for ref, hit in context["elements"].items():
+                if id(hit) in smallest_hits:
+                    item = save_as_navigation_item(tree, ref)
+                    if item is None or (action.type == "double_click" and save_as_folder_destination(item, panel) is None):
+                        return False
             return True
-        matches = trusted_action_elements(context, action.to_mapping())
-        if len(matches) != 1:
+        reference = action.target_element_ref or action.element_ref
+        element = context.get("elements", {}).get(reference) if reference else None
+        if reference is None or not isinstance(element, Mapping):
             return False
-        element = matches[0]
+        if action.x is not None:
+            hits = trusted_action_elements(context, {"type": action.type, "x": action.x, "y": action.y})
+            if action.target_element_ref is None or not any(hit is element for hit in hits):
+                return False
+        role = element.get("role")
+        if action.type == "scroll" and role in SAVE_AS_SCROLL_ROLES:
+            return True
+        navigation_item = save_as_navigation_item(tree, reference)
+        if action.type == "scroll":
+            return navigation_item is not None
+        if action.type == "double_click":
+            use_row_path = (action.element_ref is not None and action.x is None and action.y is None
+                            and "save_row_path_v1" in observation_capabilities(tree))
+            return navigation_item is not None and save_as_folder_destination(
+                navigation_item, panel, use_row_path=use_row_path,
+            ) is not None
+        if reference in {filename, chooser} or navigation_item is not None:
+            return True
         label = str(element.get("label") or element.get("title") or "").strip().casefold()
-        if element.get("role") == "AXDisclosureTriangle":
+        if role == "AXDisclosureTriangle":
             return True
-        if element.get("role") == "AXButton" and label in {"取消", "cancel", "返回", "前进", "back", "forward"}:
-            return True
-        path = element.get("path")
-        return (element.get("role") in {"AXRow", "AXCell", "AXTextField"} and isinstance(path, str)
-                and os.path.isabs(path) and Path(path).is_dir())
+        return role == "AXButton" and label in {"取消", "cancel", "返回", "前进", "back", "forward"}
 
     def save_as_scope_for(prepared: _PreparedComputerAct, decision: ComputerPolicyDecision) -> _SaveAsIntent | None:
+        if "permission_grant" in decision.reasons:
+            return None
         intent = current_save_as_intent()
         window = str(trusted_target.get("window_identity_ref") or "")
         if (intent is None or not intent.panel or not window or window not in {intent.panel, intent.sheet}
@@ -2577,15 +2718,33 @@ def register_computer_tools(
         if window == intent.sheet:
             allowed = (not decision.reasons - SAVE_AS_SHEET_REASONS and isinstance(tree, Mapping)
                        and tree.get("role") == "AXSheet"
-                       and save_as_sheet_actions(prepared.actions, intent.destination, context.get("elements", {})))
+                       and save_as_sheet_actions(prepared.actions, intent.destination, context.get("elements", {}), tree=tree))
         else:
             panel = tree.get("standard_save_panel") if isinstance(tree, Mapping) else None
-            allowed = (not decision.reasons - SAVE_AS_COVERED_REASONS and isinstance(panel, Mapping)
-                       and all(save_as_panel_action(action, intent, panel, context) for action in prepared.actions))
-        if prepared.present_result or not allowed:
+            if isinstance(tree, Mapping) and tree.get("observation_scope") == "native_subtree":
+                # A prior full observation proves the bound panel, but its
+                # fields and destination are not evidence for this snapshot.
+                panel = {} if intent.panel_evidence else None
+            covered_reasons = SAVE_AS_COVERED_REASONS
+            if (isinstance(tree, Mapping) and isinstance(panel, Mapping) and intent.panel_evidence
+                    and tree.get("observation_scope") in {"window", "native_subtree"}
+                    and _attached_save_panel_identity(context, intent.source_window)
+                    and "standard_save_panel_background_v1" in observation_capabilities(tree)
+                    and prepared.mode is ComputerInteractionMode.BACKGROUND and prepared.plan is not None
+                    and not prepared.plan.requires_takeover
+                    and prepared.plan.interaction_mode is ComputerInteractionMode.BACKGROUND):
+                covered_reasons = covered_reasons | {"target_metadata_incomplete"}
+                if (not prepared.plan.pid_action_classes
+                        and _system_save_panel_batch(prepared.actions, prepared.plan.action_classes, context, tree, panel)):
+                    covered_reasons = covered_reasons | {"unprofiled_bundle"}
+            if all(save_as_coordinate_pointer(action) for action in prepared.actions):
+                covered_reasons = covered_reasons | {"unreferenced_pointer"}
+            allowed = (not decision.reasons - covered_reasons and isinstance(panel, Mapping) and isinstance(tree, Mapping)
+                       and all(save_as_panel_action(action, intent, panel, context, tree) for action in prepared.actions))
+        if prepared.present_result:
             revoke_save_as_intent()
             return None
-        return intent
+        return intent if allowed else None
 
     def observed_save_as_source(context: Mapping[str, Any], tree: Any) -> _SaveAsSource | None:
         is_document = (isinstance(tree, Mapping) and tree.get("role") == "AXWindow"
@@ -2613,25 +2772,37 @@ def register_computer_tools(
     def is_save_as_opener(actions: tuple[ComputerAction, ...], context: Mapping[str, Any]) -> bool:
         if len(actions) != 1:
             return False
+        def named(item):
+            return (isinstance(item, Mapping) and item.get("role") == "AXMenuItem" and
+                    str(item.get("title") or item.get("label") or "").rstrip(".… ").casefold()
+                    in {"另存为", "save as", "保存为", "存储为"})
+
         action = actions[0]
         if action.type == "keypress":
+            if context.get("observed_menu_keys") is True:
+                menu_items = [entry for entry in context.get("elements", {}).values() if named(entry)]
+                if menu_items:
+                    equivalents = [entry["key_equivalent"] for entry in menu_items if entry.get("key_equivalent")]
+                    return (len(equivalents) == 1 and equivalents[0]["key"] == action.key
+                            and set(equivalents[0]["modifiers"]) == set(action.modifiers or ()))
             return (context.get("bundle_id") == "com.kingsoft.wpsoffice.mac"
                     and context.get("app_version") == "12.1.26026" and action.key == "s" and set(action.modifiers or ()) == {"command", "shift"})
         if action.type != "click" or not action.element_ref or action.modifiers:
             return False
         matches = trusted_action_elements(context, action.to_mapping())
-        return (len(matches) == 1 and matches[0].get("role") == "AXMenuItem"
-                and str(matches[0].get("title") or matches[0].get("label") or "")
-                .rstrip(".… ").casefold() in {"另存为", "save as"})
+        return len(matches) == 1 and named(matches[0])
 
-    def save_as_foreground_decision(
+    def save_as_decision(
         prepared: _PreparedComputerAct, decision: ComputerPolicyDecision, intent: _SaveAsIntent | None,
     ) -> ComputerPolicyDecision:
+        if "permission_grant" in decision.reasons:
+            return decision
         if prepared.save_as_opening is not None:
             return replace(decision, risk=ComputerRisk.HIGH_IMPACT,
                            scope=f"computer-write-batch:{manager.session_id}:{decision.batch_hash}",
                            choices=("once", "deny"), boundary=SAVE_AS_BOUNDARY)
-        if intent is None or decision.risk is not ComputerRisk.HIGH_IMPACT:
+        if (decision.interaction_mode is not ComputerInteractionMode.FOREGROUND_TAKEOVER
+                or intent is None or decision.risk is not ComputerRisk.HIGH_IMPACT):
             return decision
         return replace(decision, risk=ComputerRisk.ORDINARY,
                        scope=f"computer-foreground:{manager.session_id}:{trusted_target.get('bundle_id', '')}",
@@ -2838,6 +3009,7 @@ def register_computer_tools(
                         "focused_dialog_document_identity_ref": _trusted_text(raw_window.get("focused_dialog_document_identity_ref"), 256),
                         "window_title": _trusted_text(raw_window.get("title"), 1_000),
                         "window_role": _trusted_text(raw_window.get("role"), 256),
+                        "binding_reason": _trusted_text(raw_window.get("binding_reason"), 128),
                         "known_path": _approval_safe_path(
                             raw_window.get("document_path")
                             or raw_window.get("file_path")
@@ -2853,8 +3025,8 @@ def register_computer_tools(
         settle_saved_copies()
         reconcile_save_as_panel()
 
-    def remember_target(app_ref: str, window_ref: str, *, observing: bool = True) -> None:
-        nonlocal observation_authority_generation, offered_transition
+    def remember_target(app_ref: str, window_ref: str) -> None:
+        nonlocal observation_authority_generation, offered_transition, write_lease_notice, search_notice_route
         nonlocal trusted_wps_destination, trusted_wps_directory
         nonlocal trusted_wps_filename, trusted_wps_document_title
         nonlocal pending_wps_modal_target
@@ -2864,11 +3036,8 @@ def register_computer_tools(
         selected = trusted_catalog.get(app_ref)
         window = selected.get("windows", {}).get(window_ref) if selected is not None else None
         identity = window.get("window_identity_ref") if isinstance(window, Mapping) else None
-        intent = current_save_as_intent()
-        if intent is not None and identity not in {intent.source_window, intent.panel, intent.sheet} and (
-            not observing or intent.panel or window not in relevant_save_as_windows(intent).values()
-        ):
-            revoke_save_as_intent()
+        if search_notice_route and search_notice_route[1] != identity:
+            search_notice_route = None
         if not identity:
             observed_route.clear()
         elif identity in observed_route:
@@ -2944,11 +3113,15 @@ def register_computer_tools(
                 "app_ref": app_ref,
                 "window_ref": window_ref,
             })
+        selected_write_window = write_window()
+        if write_lease is not None and selected_write_window == write_lease.window:
+            write_lease_notice = ()
         if previous != (app_ref, window_ref):
             # Catalog refresh discards opaque refs; reselecting the same stable
             # window is an observation, selecting a different identity revokes.
             clear_write_grants(preserve_foreground_session=True, preserve_write_lease=(
-                write_lease is not None and write_lease.window == write_window()
+                write_lease is not None and bool(selected_write_window)
+                and selected_write_window in {write_lease.window, write_lease_notice}
             ))
         current_write_lease()
         current_loan()  # Selecting another target ends the loan, even if we switch back.
@@ -2973,6 +3146,7 @@ def register_computer_tools(
         focused_value = ""
         remaining = _MAX_AX_NODES
         raw_tree = snapshot.payload.get("ax_tree", {})
+        observed_menu_keys = "menu_key_equivalent_v1" in observation_capabilities(raw_tree)
         max_depth = 64 if observation_capabilities(raw_tree) else _default_ax_depth(raw_tree)
 
         def visit(value: Any, depth: int = 0) -> None:
@@ -2991,6 +3165,26 @@ def register_computer_tools(
                         text = _trusted_text(value.get(key), _MAX_AX_STRING)
                         if text:
                             metadata[key] = text
+                    if observed_menu_keys and metadata.get("role") == "AXMenuItem":
+                        shortcut = value.get("key_equivalent")
+                        if isinstance(shortcut, Mapping):
+                            key, mods = shortcut.get("key"), shortcut.get("modifiers")
+                            if (isinstance(key, str) and 0 < len(key) <= 32 and isinstance(mods, list)
+                                    and all(isinstance(mod, str) and mod in {"command", "shift", "option", "control"}
+                                            for mod in mods) and len(mods) == len(set(mods))):
+                                metadata["key_equivalent"] = {"key": key, "modifiers": tuple(mods)}
+                    children = value.get("children")
+                    if not (metadata.get("label") or metadata.get("title")) and isinstance(children, list):
+                        text_children = [
+                            child for child in children if isinstance(child, Mapping)
+                            and child.get("role") in {"AXStaticText", "AXTextField"}
+                        ]
+                        if len(text_children) == 1:
+                            for key in ("value", "label", "title"):
+                                display_name = _trusted_text(text_children[0].get(key), 80)
+                                if display_name.strip():
+                                    metadata["display_name"] = display_name
+                                    break
                     raw_actions = value.get("actions")
                     if isinstance(raw_actions, list):
                         metadata["actions"] = [
@@ -3164,8 +3358,25 @@ def register_computer_tools(
         snapshot_target = dict(trusted_target)
         if isinstance(raw_tree, Mapping):
             root_role = _trusted_text(raw_tree.get("role"), 256)
-            if root_role.casefold() == "axwindow":
+            scope = raw_tree.get("observation_scope")
+            identity = str(snapshot_target.get("window_identity_ref") or "")
+            if scope == "window" and identity:
+                if root_role == "AXWindow":
+                    observed_window_roles[identity] = root_role
+                else:
+                    observed_window_roles.pop(identity, None)
+            if scope == "native_subtree":
+                observed_role = observed_window_roles.get(identity)
+                if (
+                    observed_role is not None and snapshot_target.get("window_role") == ""
+                    and str(snapshot_target.get("window_ref") or "").strip()
+                    and str(snapshot_target.get("window_title") or "").strip()
+                    and root_role not in {"AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"}
+                ):
+                    snapshot_target["window_role"] = observed_role
+            elif root_role.casefold() == "axwindow":
                 snapshot_target["window_role"] = root_role
+            if root_role.casefold() == "axwindow":
                 observed_title = _trusted_text(
                     raw_tree.get("title") or raw_tree.get("label"),
                     1_000,
@@ -3179,9 +3390,26 @@ def register_computer_tools(
                     # sheet or dialog.  Bind policy and approval copy to the
                     # helper-observed AXWindow that actions actually target.
                     snapshot_target["window_title"] = observed_title
+        notice_button = search_finished_button(snapshot_target, raw_tree)
+        overwrite = (raw_tree.get("save_panel_overwrite")
+                     if "save_panel_overwrite_v1" in observation_capabilities(raw_tree) else None)
+        if not (isinstance(overwrite, Mapping) and isinstance(overwrite.get("replace_ref"), str)
+                and type(overwrite.get("default_is_replace")) is bool
+                and elements.get(overwrite["replace_ref"], {}).get("role") == "AXButton"):
+            overwrite = None
+        if write_lease_notice and write_window() == write_lease_notice and not notice_button:
+            revoke_write_lease()
         trusted_snapshot.clear()
         trusted_snapshot.update({
             **snapshot_target,
+            "wps_search_finished_button": notice_button,
+            "save_panel_overwrite": overwrite,
+            "nested_overwrite_panel": bool(overwrite and snapshot_target.get("window_role") == "AXSheet"
+                and any(w.get("binding_reason") == "covered_by_save_panel_overwrite"
+                        and w.get("window_identity_ref") == snapshot_target.get("parent_window_identity_ref")
+                        for w in trusted_catalog.get(str(snapshot_target.get("app_ref") or ""), {}).get("windows", {}).values())),
+            "observed_menu_keys": observed_menu_keys,
+            "wps_find_dialog": wps_find_dialog(snapshot_target, raw_tree),
             "session_id": manager.session_id,
             "snapshot_id": snapshot.snapshot_id,
             "elements": elements,
@@ -3258,6 +3486,7 @@ def register_computer_tools(
         *,
         scope: str,
         action_result: Mapping[str, object] | None = None,
+        actions: Sequence[ComputerAction] | None = None,
         action_observation: Mapping[str, str] | None = None,
         observed_window_transition: Mapping[str, object] | None = None,
         verified_state: ComputerVerifiedAppState | None = None,
@@ -3275,6 +3504,7 @@ def register_computer_tools(
                 snapshot,
                 scope=scope,
                 action_result=action_result,
+                actions=actions,
                 verified_state=verified_state,
                 subtree_ref=subtree_ref,
                 prior_ax_tree=prior_ax_tree,
@@ -3641,7 +3871,7 @@ def register_computer_tools(
             )
         try:
             target = await manager.select(app_ref, window_ref)
-            remember_target(target.app_ref, target.window_ref, observing=False)
+            remember_target(target.app_ref, target.window_ref)
             return _json({
                 "success": True,
                 "session_id": manager.session_id,
@@ -3821,6 +4051,12 @@ def register_computer_tools(
         before_windows = trusted_catalog.get(str(before_target.get("app_ref") or ""), {}).get("windows", {})
         before_identity = before_windows.get(before_target.get("window_ref"), {}).get("window_identity_ref", "")
         before_identities = {w.get("window_identity_ref") for w in before_windows.values() if w.get("window_identity_ref")}
+        find_origin = None
+        if (search_notice_route and search_notice_route[1] == before_identity
+                and len(prepared.actions) == 1 and prepared.actions[0].type == "click"
+                and prepared.actions[0].element_ref
+                and prepared.actions[0].element_ref == search_finished_button(before_target, before_tree)):
+            find_origin = search_notice_route[0]
         before_authority = observation_authority_generation
         before_binding = manager.snapshot_target_binding
         if manager.handed_off:
@@ -3946,8 +4182,11 @@ def register_computer_tools(
                 presentation_generation = observation_authority_generation
                 prepared.finish_presentation = finish_takeover
 
-        async def recover_window_transition(deadline: float, *, action_result=None, covering: bool = False):
-            nonlocal recovery_catalog_attempted, offered_transition
+        async def recover_window_transition(
+            deadline: float, *, action_result=None, covering: bool = False, new_window: bool = False,
+            require_closed_notice: bool = False,
+        ):
+            nonlocal recovery_catalog_attempted, offered_transition, write_lease_notice, search_notice_route
             if not before_identity:
                 return None
             try:
@@ -3968,6 +4207,7 @@ def register_computer_tools(
                         # not grant observation or replay an uncertain input.
                         user_action_delivered = may_reobserve and any(a.type != "wait" for a in prepared.actions)
                         recovered = None
+                        catalog_apps = []
                         closed_identity_confirmed = False
                         for attempt in range(2):
                             if manager.handed_off:
@@ -3977,12 +4217,14 @@ def register_computer_tools(
                             if not isinstance(catalog_result, str):
                                 return None
                             closed_identity_confirmed |= before_identity in manager.confirmed_absent_window_identity_refs
+                            catalog_apps = json.loads(catalog_result).get("apps", [])
+                            returning_to_find = find_origin if user_action_delivered and closed_identity_confirmed else None
                             recovered = window_transition(
-                                json.loads(catalog_result).get("apps", []),
+                                catalog_apps,
                                 before_target.get("bundle_id"), before_identity, before_identities,
-                                parent_identity=before_target.get("parent_window_identity_ref"),
-                                dialog_document=before_target.get("focused_dialog_document_identity_ref"),
-                                observed_origin=(
+                                parent_identity=None if returning_to_find else before_target.get("parent_window_identity_ref"),
+                                dialog_document=None if returning_to_find else before_target.get("focused_dialog_document_identity_ref"),
+                                observed_origin=returning_to_find or (
                                     observed_route[-2] if len(observed_route) >= 2 and observed_route[-1] == before_identity
                                     and closed_identity_confirmed else None
                                 ),
@@ -3994,16 +4236,29 @@ def register_computer_tools(
                                                  and recovered.get("observation_reason") == "exact_previous_target")
                             waiting_for_sheet = (prepared.acknowledged_sheet_transition is not None
                                                  and recovered.get("status") == "target_still_present")
-                            if attempt == 1 or not (unmatched or waiting_for_popup or waiting_for_sheet):
+                            if attempt == 1 or not (unmatched or waiting_for_popup or waiting_for_sheet
+                                                    or require_closed_notice and not closed_identity_confirmed):
                                 break
                             await asyncio.sleep(0.1)
                         if recovered is None:
                             return None
+                        if require_closed_notice and (not closed_identity_confirmed
+                                                     or recovered.get("observation_reason") != "observed_origin"):
+                            return None
                         reason = recovered.get("observation_reason")
+                        search_probe = None
+                        if (reason == "sheet_belongs_to_other_window" and user_action_delivered and keep_ref is None
+                                and wps_find_dialog(before_target, before_tree)):
+                            possible = window_transition(catalog_apps, before_target.get("bundle_id"),
+                                                         before_identity, before_identities, probe_search_notice=True)
+                            if possible.get("observation_reason") == "wps_search_notice":
+                                search_probe = possible
                         expected_sheet_transition = prepared.acknowledged_sheet_transition
                         if expected_sheet_transition is not None and reason != expected_sheet_transition:
                             return {k: v for k, v in recovered.items() if k != "next_observation"}
-                        arguments = _next_transition_observation({"window_transition": recovered})
+                        if new_window and recovered.get("status") != "new_window_observed":
+                            return {k: v for k, v in recovered.items() if k != "next_observation"}
+                        arguments = _next_transition_observation({"window_transition": search_probe or recovered})
                         if arguments is None:
                             return recovered
                         next_context = app_state_policy_context(arguments["app_ref"], arguments["window_ref"])
@@ -4014,15 +4269,30 @@ def register_computer_tools(
                             return {k: v for k, v in recovered.items() if k != "next_observation"}
                         if not may_reobserve:
                             return recovered
+                        if new_window and expected_sheet_transition == "attached_sheet":
+                            new_bindable = [w for w in recovered["windows"] if w.get("bindable") is True
+                                            and w.get("window_identity_ref") not in before_identities]
+                            if len(new_bindable) != 1:
+                                return {k: v for k, v in recovered.items() if k != "next_observation"}
                         next_identity = next_context.get("window_identity_ref")
                         if not isinstance(next_identity, str) or not next_identity:
                             return recovered
-                        if user_action_delivered and before_tree is not None and recovered.get("status") == "new_window_observed":
+                        if (search_probe is None and user_action_delivered and before_tree is not None
+                                and recovered.get("status") == "new_window_observed"):
                             offered_transition = (before_identity, next_identity)
                         same_window = reason == "exact_previous_target" and next_identity == before_identity and not covering
                         related = reason in {"attached_sheet", "focused_document_dialog", "sheet_parent",
                                              "dialog_document", "observed_origin"}
-                        if not same_window and (not related or keep_ref is not None or not user_action_delivered):
+                        ordinary_recovery = not new_window and (same_window or (related and keep_ref is None and user_action_delivered))
+                        notice_candidate = False
+                        if (user_action_delivered and keep_ref is None and recovered.get("status") == "new_window_observed"
+                                and next_context.get("metadata_trusted") is True and next_context.get("bundle_id") == WPS_BUNDLE
+                                and next_context.get("app_version") == WPS_VERSION and not next_context.get("window_title")):
+                            fresh_windows = trusted_catalog.get(arguments["app_ref"], {}).get("windows", {}).values()
+                            new_ids = [win["window_identity_ref"] for win in fresh_windows
+                                       if win["window_identity_ref"] not in before_identities]
+                            notice_candidate = search_probe is not None or new_ids == [next_identity]
+                        if not (ordinary_recovery or notice_candidate):
                             return recovered
                         # Only the default target-window observation can be folded into this
                         # receipt. A future policy that requires consent gets the normal recipe.
@@ -4041,17 +4311,27 @@ def register_computer_tools(
                                     before_identity if reason == "focused_document_dialog" else None
                                 ),
                                 presentation_ref=keep_ref,
+                                accept_recovery_snapshot=None if ordinary_recovery else lambda snap: bool(
+                                    search_finished_button(next_context, snap.payload.get("ax_tree"))
+                                ),
                             )
                             if authority_generation != observation_authority_generation:
                                 return None
+                            if (notice_candidate and wps_find_dialog(before_target, before_tree)
+                                    and search_finished_button(next_context, state.snapshot.payload.get("ax_tree"))):
+                                search_notice_route = (before_identity, next_identity)
+                                offered_transition = search_notice_route
+                                if (write_lease is not None and write_lease.window[-1] == before_identity
+                                        and write_lease is prepared.covered_write_lease and not write_lease.expired()):
+                                    write_lease_notice = (*write_lease.window[:-1], next_identity)
                             remember_target(state.target.app_ref, state.target.window_ref)
-                            observed = {k: v for k, v in recovered.items() if k != "next_observation"}
+                            observed = {k: v for k, v in (search_probe or recovered).items() if k != "next_observation"}
                             observed["observation_status"] = "observed"
                             goals = (verify_choice_goals(before_tree, state.snapshot.payload.get("ax_tree"), normalized)
                                      if same_window else None)
                             observation = await snapshot_result(
                                 state.snapshot, scope="target_window", verified_state=state,
-                                action_result=action_result,
+                                action_result=action_result, actions=prepared.actions,
                                 choice_verification=goals,
                                 action_observation=observe_action_effect(
                                     before_tree, state.snapshot.payload.get("ax_tree"), normalized,
@@ -4112,7 +4392,7 @@ def register_computer_tools(
             return "Do not repeat this action batch. Capture a fresh snapshot and inspect the current state."
 
         async def report_action_failure(error, receipt):
-            failure = _action_failure(error, receipt)
+            failure = _action_failure(error, receipt, prepared.actions)
             if manager.handed_off:
                 return replace(failure, details={**failure.details, **resume_recovery()},
                                recovery_hint="Do not repeat this action batch. After the user yields control, use the supplied computer_resume arguments; do not enumerate replacement refs.")
@@ -4319,30 +4599,42 @@ def register_computer_tools(
                 assert isinstance(acknowledged, int) and not isinstance(acknowledged, bool)
                 observed_actions = normalized[:acknowledged + 1]
             action = prepared.actions[0]
+            new_window = (prepared.background_menu_opener and result.ok
+                          and _fully_acknowledged_action_batch(result.result, 1))
             if (
                 result.ok and prepared.mode is ComputerInteractionMode.FOREGROUND_TAKEOVER
                 and len(prepared.actions) == 1 and action.type == "keypress"
                 and before_identity
                 and _fully_acknowledged_action_batch(result.result, 1)
-                and (prepared.dispatch_result or {}).get("outcomes") == [{
-                    "index": 0, "ok": True, "effect_verification": "unverified", "observation_required": True,
-                }]
             ):
-                role = before_target.get("window_role")
-                parent = before_target.get("parent_window_identity_ref")
-                if role == "AXSheet" and parent and action.key in {"return", "escape"} and not action.modifiers:
-                    prepared.acknowledged_sheet_transition = "sheet_parent"
-                elif role != "AXSheet" and not parent:
-                    # The opening witness requires the original target to be
-                    # both the direct parent and the attached sheet's root.
+                outcome = (prepared.dispatch_result or {})["outcomes"][0]
+                transition = outcome.get("key_transition")
+                if (prepared.save_as_opening is not None and before_target.get("bundle_id") != WPS_BUNDLE
+                        and transition in {None, "attached_sheet"}):
+                    # The catalog must confirm a unique sheet belonging to this document.
+                    new_window = True
                     prepared.acknowledged_sheet_transition = "attached_sheet"
+                elif transition == "new_window":
+                    new_window = True
+                elif transition == "sheet_parent" or transition == "attached_sheet":
+                    prepared.acknowledged_sheet_transition = transition
+                elif outcome == {
+                    "index": 0, "ok": True, "effect_verification": "unverified", "observation_required": True,
+                }:
+                    # Older helpers encoded both sheet witnesses as the same checkpoint.
+                    role = before_target.get("window_role")
+                    parent = before_target.get("parent_window_identity_ref")
+                    if role == "AXSheet" and parent and action.key in {"return", "escape"} and not action.modifiers:
+                        prepared.acknowledged_sheet_transition = "sheet_parent"
+                    elif role != "AXSheet" and not parent:
+                        prepared.acknowledged_sheet_transition = "attached_sheet"
             sheet_transition = prepared.acknowledged_sheet_transition
             observation_error: Exception | None = None
+            raw_observation_code = None
             pending_clicks.remember(before_binding, before_tree, normalized, result.result)
             observation_deadline = asyncio.get_running_loop().time() + _POST_ACTION_OBSERVATION_TIMEOUT_SECONDS
-            # Go straight to the catalog when the helper proved focus crossed
-            # the sheet boundary. The old window is no longer the key target.
-            for attempt in range(0 if sheet_transition else 3):
+            # A witnessed window transition needs the catalog for the successor.
+            for attempt in range(0 if sheet_transition or new_window else 3):
                 if asyncio.get_running_loop().time() >= observation_deadline:
                     observation_error = TimeoutError()
                     break
@@ -4355,30 +4647,58 @@ def register_computer_tools(
                         if form_region:
                             fresh = await manager.snapshot("target_window", expected_target_binding=before_binding,
                                 subtree_ref=form_region)
-                        goals = verify_choice_goals(before_tree, fresh.payload.get("ax_tree"), observed_actions)
+                        action_tree = fresh.payload.get("ax_tree")
+                        goals = verify_choice_goals(before_tree, action_tree, observed_actions)
+                        action_observation = observe_action_effect(before_tree, action_tree, observed_actions)
+                        refresh_panel = (
+                            takeover_ref is not None and not prepared.present_result
+                            and has_wps_panel_capability(prepared.policy_context or {}, action_tree)
+                        )
                         observation = await snapshot_result(
-                            fresh, scope="target_window", action_result=result.result,
-                            action_observation=observe_action_effect(before_tree, fresh.payload.get("ax_tree"), observed_actions),
+                            fresh, scope="target_window", action_result=result.result, actions=prepared.actions,
+                            action_observation=action_observation,
                             before_encoding=None if prepared.present_result else finish_takeover,
                             choice_verification=goals,
                         )
                         defer_verified_presentation(observation, fresh, goals, complete=not checkpoint and
                             _fully_acknowledged_action_batch(result.result, len(normalized)))
-                        return observation
                 except Exception as exc:  # noqa: BLE001 - observation-only retry is safe after acknowledged input
                     observation_error = exc
-                    observation_code = (
+                    raw_observation_code = (
                         exc.error.code.value if isinstance(exc, HelperApplicationError)
                         else exc.code if isinstance(exc, ComputerSessionError) else None
                     )
-                    if observation_code not in {"helper_failed", "snapshot_failed", "observation_timeout"}:
+                    if raw_observation_code not in {"helper_failed", "snapshot_failed", "observation_timeout"}:
                         break
                     if attempt < 2:
                         remaining = observation_deadline - asyncio.get_running_loop().time()
                         await asyncio.sleep(min(0.05, max(0, remaining)))
+                else:
+                    if not refresh_panel or not observation.private.get("image_data_urls"):
+                        return observation
+                    # The first capture supplies action evidence. The WPS helper
+                    # can register background panel refs only after returning focus.
+                    try:
+                        async with asyncio.timeout_at(observation_deadline):
+                            refreshed = await manager.snapshot("target_window", expected_target_binding=before_binding)
+                            updated = await snapshot_result(
+                                refreshed, scope="target_window", action_result=result.result, actions=prepared.actions,
+                                action_observation=action_observation, choice_verification=goals,
+                            )
+                            if updated.private.get("image_data_urls"):
+                                verified_artifacts.pop(str(fresh.payload["image_artifact"]), None)
+                                return updated
+                    except Exception as exc:  # noqa: BLE001 - retain the verified observation on refresh failure
+                        logger.debug("WPS panel refresh unavailable error_type=%s", type(exc).__name__)
+                    fallback = json.loads(observation.output)
+                    fallback["recovery_hint"] = (
+                        "WPS panel refresh failed. Call computer_snapshot before writing in the background. "
+                        "Do not repeat the action."
+                    )
+                    return replace(observation, output=_json(fallback))
             if sheet_transition == "sheet_parent":
                 observation_code = ComputerErrorCode.TARGET_GONE.value
-            elif sheet_transition == "attached_sheet":
+            elif sheet_transition == "attached_sheet" or new_window:
                 observation_code = ComputerErrorCode.TARGET_NOT_FRONTMOST.value
             else:
                 assert observation_error is not None
@@ -4426,7 +4746,7 @@ def register_computer_tools(
                         details={
                             "observation_status": "post_action_observation_pending",
                             **cause,
-                            "action_result": _model_action_metadata(result.result),
+                            "action_result": _model_action_metadata(result.result, prepared.actions),
                             "window_transition": dict(covering),
                         },
                     )
@@ -4454,7 +4774,7 @@ def register_computer_tools(
                         "observation_status": "post_action_observation_pending",
                         **unavailable.details,
                         **cause,
-                        "action_result": _model_action_metadata(result.result),
+                        "action_result": _model_action_metadata(result.result, prepared.actions),
                         **windows,
                     },
                 )
@@ -4463,11 +4783,17 @@ def register_computer_tools(
                     return _blocked_observation(observation_error, str(before_target.get("app_ref") or ""),
                                                 str(before_target.get("window_ref") or ""), failure=failure)
                 return failure
+            # A just-closed native notice can briefly retain a CG surface after
+            # its AX window disappears. Only a catalog-confirmed disappearance
+            # can return authority to its previously observed Find window.
+            unmatched_notice = bool(acknowledged and find_origin and raw_observation_code == "ax_window_unmatched")
             recovery = (
                 await recover_window_transition(
-                    observation_deadline, action_result=result.result, covering=sheet_transition == "attached_sheet",
+                    observation_deadline, action_result=result.result,
+                    covering=sheet_transition == "attached_sheet" or new_window, new_window=new_window,
+                    require_closed_notice=unmatched_notice,
                 )
-                if sheet_transition or observation_code in {"target_gone", "stale_target"} else None
+                if sheet_transition or new_window or unmatched_notice or observation_code in {"target_gone", "stale_target"} else None
             )
             if isinstance(recovery, ToolPrivateResult):
                 return recovery
@@ -4483,7 +4809,7 @@ def register_computer_tools(
                 details={
                     "observation_status": "post_action_observation_pending",
                     **cause,
-                    "action_result": _model_action_metadata(result.result),
+                    "action_result": _model_action_metadata(result.result, prepared.actions),
                     **({"window_transition": recovery} if recovery is not None else {}),
                 },
             )
@@ -4696,6 +5022,7 @@ def register_computer_tools(
         observation_authority_generation += 1
         trusted_target.clear()
         trusted_snapshot.clear()
+        observed_window_roles.clear()
         pending_clicks.pending = None
         closed_session_id = manager.session_id
         try:
@@ -4929,17 +5256,27 @@ def register_computer_tools(
         actions = tuple(ComputerAction.from_mapping(action) for action in raw_actions)
         raw_tree = _LAST_PUBLISHED_AX_TREES.get(str(manager.session_id or ""))
         capabilities = observation_capabilities(raw_tree)
+        context = current_policy_context(snapshot_id)
+        menu_opener = False
+        if opens_dialog and requested_mode in {"auto", "background"} and len(actions) == 1:
+            action = actions[0]
+            if (action.type == "click" and action.element_ref and action.x is None and action.y is None
+                    and has_wps_panel_capability(context, raw_tree)):
+                menu_opener = any(
+                    node.get("role") == "AXMenuItem" and "AXPress" in (node.get("actions") or ())
+                    for node in trusted_action_elements(context, action.to_mapping())
+                )
         wps_panel_operation = ""
         if ("wps_panel_ax_value_v1" in capabilities and trusted_snapshot.get("snapshot_id") == snapshot_id
                 and trusted_target.get("bundle_id") == "com.kingsoft.wpsoffice.mac"):
-            wps_panel_operation = wps_panel_action_kind(actions, current_policy_context(snapshot_id), raw_tree)
+            wps_panel_operation = wps_panel_action_kind(actions, context, raw_tree)
         # A historical model may mark a bound WPS dialog button opens_dialog
         # when it only advances, closes, or acknowledges the observed panel.
         panel_press = wps_panel_operation in {
             "save_copy", "find_next", "find_previous", "replace_once", "dismiss_find", "dismiss_search_notice",
         }
-        needs_foreground = (opens_dialog and not panel_press) or present_result
-        automatic = (requested_mode == "auto" and not needs_foreground and not panel_press
+        needs_foreground = (opens_dialog and not panel_press and not menu_opener) or present_result
+        automatic = (requested_mode == "auto" and not needs_foreground and not panel_press and not menu_opener
                      and wps_panel_operation != "field_write" and "auto_takeover_v1" in capabilities)
         mode = (
             ComputerInteractionMode.FOREGROUND_TAKEOVER if needs_foreground else ComputerInteractionMode.BACKGROUND
@@ -4950,6 +5287,7 @@ def register_computer_tools(
             actions=actions,
             raw_actions=tuple(dict(action) for action in raw_actions),
             present_result=present_result,
+            background_menu_opener=menu_opener and mode is ComputerInteractionMode.BACKGROUND,
             loan_at_entry=foreground_loan, write_lease_at_entry=write_lease,
         )
         prepared_acts[call_id] = prepared
@@ -4978,13 +5316,13 @@ def register_computer_tools(
         if present_result and "focus_presentation_v2" not in observation_capabilities(raw_tree):
             prepared.failure = _failure("unsupported_operation", "Showing a result requires an updated macOS helper that can confirm presentation. No input was dispatched.", retryable=False)
             return None
-        context = current_policy_context(snapshot_id)
         opening_path = args.get("save_as_intent")
         if opening_path is not None:
             revoke_save_as_intent()
             source = observed_save_as_source(context, raw_tree)
             destination, path_failure = resolve_save_as_destination(str(opening_path), source)
-            if (not opens_dialog or mode is not ComputerInteractionMode.FOREGROUND_TAKEOVER or present_result
+            if (not opens_dialog or (mode is not ComputerInteractionMode.FOREGROUND_TAKEOVER and not menu_opener)
+                    or present_result
                     or any(action.save_new_copy_to is not None for action in prepared.actions)):
                 path_failure = "invalid_arguments"
             elif not path_failure and not is_save_as_opener(prepared.actions, context):
@@ -5015,7 +5353,8 @@ def register_computer_tools(
             panel = raw_tree.get("standard_save_panel") if isinstance(raw_tree, Mapping) else None
             if requested is None and (
                 isinstance(panel, Mapping) and any(_save_panel_commit(a, panel, context) for a in prepared.actions)
-                or any(a.type == "keypress" and a.key == "return" and not a.modifiers for a in prepared.actions)
+                or not context.get("save_panel_overwrite")
+                and any(a.type == "keypress" and a.key == "return" and not a.modifiers for a in prepared.actions)
             ):
                 # Return can commit this dialog. It may not inherit approval without an exact save path.
                 revoke_save_as_intent()
@@ -5231,10 +5570,22 @@ def register_computer_tools(
                 interaction_mode=ComputerInteractionMode.BACKGROUND,
             ),
         )
+        background = save_as_decision(prepared, background, None)
         prepared.plan = plan
         if background.risk in {ComputerRisk.PROHIBITED, ComputerRisk.HIGH_IMPACT}:
             revoke_write_lease()
         intent = save_as_scope_for(prepared, background)
+        if (intent is not None and context.get("window_identity_ref") == intent.panel
+                and len(prepared.actions) == 1 and isinstance(raw_tree, Mapping)):
+            action = prepared.actions[0]
+            if action.type == "double_click" and action.element_ref and action.x is None and action.y is None:
+                row = save_as_navigation_item(raw_tree, action.element_ref)
+                use_row_path = "save_row_path_v1" in observation_capabilities(raw_tree)
+                if row is not None and (plan.action_classes == ("open",) or (use_row_path and "local_path" in row)):
+                    panel = raw_tree.get("standard_save_panel")
+                    prepared.save_as_navigation_destination = save_as_folder_destination(
+                        row, panel if isinstance(panel, Mapping) else {}, use_row_path=use_row_path,
+                    )
         if background.handoff_required:
             prepared.decision = background
             return None
@@ -5256,7 +5607,8 @@ def register_computer_tools(
                                      boundary="Only this exact background action batch in the current window.")
                 prepared.decision = background
             request = permission_request(approvals, background)
-            if request is None and lease is not None and background.risk is ComputerRisk.ORDINARY and lease.scope == background.scope:
+            if (request is None and "permission_grant" not in background.reasons
+                    and lease is not None and background.risk is ComputerRisk.ORDINARY and lease.scope == background.scope):
                 prepared.covered_write_lease = lease
             if isinstance(request, ComputerApprovalRequest):
                 request.private_call_id = call_id
@@ -5297,7 +5649,7 @@ def register_computer_tools(
             prepared.raw_actions,
             interaction_plan=plan,
         )
-        decision = save_as_foreground_decision(prepared, decision, intent)
+        decision = save_as_decision(prepared, decision, intent)
         prepared.covered_save_as_intent = intent
         capabilities = observation_capabilities(raw_tree)
         if "focus_consent_v1" not in capabilities:
@@ -5321,7 +5673,8 @@ def register_computer_tools(
             ),
         )
         loan = current_loan()
-        covered = can_continue and loan is not None and loan.scope == decision.scope and decision.risk is ComputerRisk.ORDINARY
+        covered = (can_continue and "permission_grant" not in decision.reasons
+                   and loan is not None and loan.scope == decision.scope and decision.risk is ComputerRisk.ORDINARY)
         if loan is not None and loan.window != loan_window():
             covered = covered and intent is not None and "focus_loan_sheet_v1" in capabilities
         request = permission_request(approvals, decision, foreground_loan=covered, present_result=present_result)
@@ -5335,6 +5688,12 @@ def register_computer_tools(
         return request
 
     def _attach_action_disclosures(request: ComputerApprovalRequest, prepared: _PreparedComputerAct) -> None:
+        intent = current_save_as_intent()
+        window = (prepared.policy_context or {}).get("window_identity_ref")
+        if intent is not None and window and window in {intent.panel, intent.sheet}:
+            prepared.save_as_intent_at_approval = intent
+            # A concurrent observation may clear the plan before consent is applied.
+            act_receipt_states[request.private_call_id] = prepared
         if prepared.save_as_opening is not None:
             source, destination = prepared.save_as_opening
             request["arguments"]["save_as_intent"] = {
@@ -5420,14 +5779,14 @@ def register_computer_tools(
             allowed = save_as_scope_for(prepared, current)
             if allowed is not covered:
                 raise ValueError("Save As approval expired or its panel changed before consent")
-            scoped = save_as_foreground_decision(prepared, classify_computer_batch(
+            scoped = save_as_decision(prepared, classify_computer_batch(
                 current_policy_context(prepared.snapshot_id), prepared.raw_actions, interaction_plan=prepared.plan,
             ), covered)
             if scoped.risk is not prepared.decision.risk or scoped.scope != prepared.decision.scope:
                 raise ValueError("Save As approval scope changed")
+        decided_at = getattr(request, "private_decided_at", None)
         if prepared.mode is ComputerInteractionMode.FOREGROUND_TAKEOVER:
             revoke_loan()  # An unrelated freshly authorized batch is not a continuation.
-            decided_at = getattr(request, "private_decided_at", None)
             pid = getattr(request, "private_frontmost_pid", None)
             if (type(pid) is not int or not 0 < pid < 2**31
                     or not isinstance(decided_at, (float, int)) or isinstance(decided_at, bool)
@@ -5437,31 +5796,38 @@ def register_computer_tools(
             # Round down: uncertainty at the timestamp boundary must never mask intervening input.
             decided_us = int(decided_at * 1_000_000)
             prepared.focus_consent = {"frontmost_pid": pid, "decided_at_continuous_us": decided_us}
-            if prepared.save_as_opening is not None:
-                source, destination = prepared.save_as_opening
-                shown = {"source": source.disclosure, "directory": str(destination.parent), "filename": destination.name}
-                if decision != "once" or request.get("arguments", {}).get("save_as_intent") != shown:
-                    raise ValueError("Save As needs the exact one-shot approval for the displayed path")
-                if source.from_window_title and observed_save_as_source(
-                    current_policy_context(prepared.snapshot_id), effect_snapshot[1]
-                ) != source:
-                    raise ValueError("The Save As document window changed while approval was pending")
-                verified, problem = resolve_save_as_destination(str(destination), source)
-                if verified != destination:
-                    prepared.failure = _failure(problem, "The new-copy destination changed while approval was pending.")
-                    return None
-                source_window = str(trusted_target.get("window_identity_ref") or "")
-                windows = trusted_catalog.get(str(trusted_target.get("app_ref") or ""), {}).get("windows", {})
-                prepared.proposed_save_as_intent = _SaveAsIntent(
-                    manager.session_id, current_grant_space(), source_window, source, destination,
-                    decided_us // 1000 + 300_000,
-                    frozenset(w["window_identity_ref"] for w in windows.values() if w["window_identity_ref"]),
-                )
             if decision == "session" and "session" in request["choices"]:
                 deadline_ms = focus_loan_deadline_cap_ms(decided_us)
                 if not loan_window() or approval_time.continuous_now() >= deadline_ms / 1000:
                     prepared.failure = _failure("approval_required", "The foreground decision expired or its window changed. Ask again.", retryable=True)
                     return None
+        if prepared.save_as_opening is not None:
+            now = approval_time.continuous_now()
+            if decided_at is None:
+                decided_at = now
+            if (not isinstance(decided_at, (float, int)) or isinstance(decided_at, bool)
+                    or not 1e-6 <= decided_at <= now or not decided_at * 1_000_000 < 2**53):
+                prepared.failure = _failure("approval_required", "The Save As approval could not be bound to this decision.")
+                return None
+            source, destination = prepared.save_as_opening
+            shown = {"source": source.disclosure, "directory": str(destination.parent), "filename": destination.name}
+            if decision != "once" or request.get("arguments", {}).get("save_as_intent") != shown:
+                raise ValueError("Save As needs the exact one-shot approval for the displayed path")
+            if source.from_window_title and observed_save_as_source(
+                current_policy_context(prepared.snapshot_id), effect_snapshot[1]
+            ) != source:
+                raise ValueError("The Save As document window changed while approval was pending")
+            verified, problem = resolve_save_as_destination(str(destination), source)
+            if verified != destination:
+                prepared.failure = _failure(problem, "The new-copy destination changed while approval was pending.")
+                return None
+            source_window = str(trusted_target.get("window_identity_ref") or "")
+            windows = trusted_catalog.get(str(trusted_target.get("app_ref") or ""), {}).get("windows", {})
+            prepared.proposed_save_as_intent = _SaveAsIntent(
+                manager.session_id, current_grant_space(), source_window, source, destination,
+                int(decided_at * 1_000_000) // 1000 + 300_000,
+                frozenset(w["window_identity_ref"] for w in windows.values() if w["window_identity_ref"]),
+            )
         background_session = (prepared.mode is ComputerInteractionMode.BACKGROUND and prepared.decision.risk is ComputerRisk.ORDINARY
                               and decision == "session" and "session" in request["choices"])
         write_deadline = None
@@ -5494,12 +5860,12 @@ def register_computer_tools(
                                  and has_wps_panel_capability(prepared.policy_context or {}, effect_snapshot[1])
                                  and prepared.snapshot_id == effect_snapshot[0])
         if prepared.mode is ComputerInteractionMode.FOREGROUND_TAKEOVER:
-            prepared.approved = True
             authorized_acts.add(call_id)
             if deadline_ms is not None:
                 prepared.new_loan = _ForegroundLoan(
                     prepared.decision.scope, current_grant_space(), loan_window(), deadline_ms,
                 )
+        prepared.approved = True
         return cleanup
 
     completed_observations: set[str] = set()
@@ -5617,9 +5983,22 @@ def register_computer_tools(
                 )
             full_ack = (not manager.handed_off and prepared.dispatch_attempted
                         and _fully_acknowledged_action_batch(prepared.dispatch_result, len(prepared.actions)))
-            if prepared.proposed_save_as_intent is not None and full_ack and (
-                not result.get("error") or result.get("committed_no_replay")
-            ):
+            if full_ack and prepared.save_as_navigation_destination is not None:
+                panel = payload.get("standard_save_panel")
+                intent = prepared.covered_save_as_intent
+                moved = (
+                    not result.get("error") and result.get("verified") is True
+                    and intent is not None and trusted_target.get("window_identity_ref") == intent.panel
+                    and isinstance(panel, Mapping) and panel.get("directory_status") in VERIFIED_SAVE_DIRECTORY
+                    and panel.get("directory") == str(prepared.save_as_navigation_destination)
+                )
+                receipt["navigation_verification"] = "verified" if moved else "unverified"
+            transition = payload.get("window_transition")
+            menu_window_observed = (isinstance(transition, Mapping)
+                                    and transition.get("status") == "new_window_observed")
+            if (prepared.proposed_save_as_intent is not None and full_ack
+                    and (not result.get("error") or result.get("committed_no_replay"))
+                    and (not prepared.background_menu_opener or menu_window_observed)):
                 save_as_intent = prepared.proposed_save_as_intent
                 reconcile_save_as_panel(from_snapshot=bool(trusted_target.get("window_identity_ref")))
             if prepared.covered_save_as_intent is not None and full_ack and prepared.reserve_new_copy:
@@ -5663,16 +6042,18 @@ def register_computer_tools(
                             g.get("status") == "not_satisfied" for g in results)
                         result["details"] = {"choice_status": "not_satisfied" if mismatched else "unknown"}
         if result.get("error"):
-            if not continuing_save_as and prepared is not None and (
-                (prepared.covered_save_as_intent is not None and save_as_intent is prepared.covered_save_as_intent)
-                or (prepared.failure is not None and save_as_intent is not None
-                    and trusted_target.get("window_identity_ref") in {save_as_intent.panel, save_as_intent.sheet})
+            if (prepared is not None and prepared.reserve_new_copy and prepared.dispatch_attempted
+                    and prepared.covered_save_as_intent is not None
+                    and save_as_intent is prepared.covered_save_as_intent
             ):
                 revoke_save_as_intent()
-            if prepared is None or write_lease is prepared.write_lease_at_entry or write_lease is prepared.covered_write_lease:
+            audit = result.get("computer_receipt")
+            undispatched = isinstance(audit, Mapping) and audit.get("dispatch_state") == "not_dispatched"
+            if not undispatched and (prepared is None or write_lease is prepared.write_lease_at_entry
+                                     or write_lease is prepared.covered_write_lease):
                 revoke_write_lease()
             if call_id in authorized_acts:
-                clear_write_grants(preserve_foreground_session=continuing_save_as)
+                clear_write_grants(preserve_foreground_session=continuing_save_as, preserve_write_lease=undispatched)
             elif prepared is not None and prepared.failure is not None and prepared.loan_at_entry is foreground_loan:
                 revoke_loan()
         completed_acts.add(call_id)
@@ -5689,8 +6070,9 @@ def register_computer_tools(
                 if write_lease is prepared.write_lease_at_entry or write_lease is prepared.covered_write_lease:
                     revoke_write_lease()
                 finish_save_intent(prepared)
-                if prepared.covered_save_as_intent is not None and current_save_as_intent() is prepared.covered_save_as_intent:
-                    revoke_save_as_intent()
+            if (prepared is not None and not prepared.approved and prepared.save_as_intent_at_approval is not None
+                    and current_save_as_intent() is prepared.save_as_intent_at_approval):
+                revoke_save_as_intent()
             if call_id not in completed_acts and call_id in authorized_acts:
                 clear_write_grants()
             elif call_id not in completed_acts and prepared is not None and prepared.loan_at_entry is foreground_loan:
@@ -5749,6 +6131,7 @@ def register_computer_tools(
         observation_authority_generation += 1
         trusted_target.clear()
         trusted_snapshot.clear()
+        observed_window_roles.clear()
         if isinstance(manager, LocalComputerRuntime):
             manager.end_session(reason)
             return

@@ -5,7 +5,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { initialSession, projectEvent } from "@astra/ui-core/session-state";
 import { describeCommands, suggestCommands } from "../src/renderer/command-help.js";
-import { MemoryReviewSettings, reviewAnswer, withProposalOptions } from "../src/renderer/memory-review.js";
+import { MemoryReviewSettings, reviewAnswer, reviewView, withProposalOptions } from "../src/renderer/memory-review.js";
 import type { CommandDescription } from "../src/bridge.js";
 
 const status = (fields: Record<string, unknown> = {}) => ({ type: "memory_consolidation_status", mode: "review", pending: 0, ...fields });
@@ -83,4 +83,121 @@ test("the palette offers each waiting proposal to accept or dismiss", () => {
   // Nothing waiting, or an older backend that does not list them: only the registered actions.
   assert.equal(withProposalOptions(raw, status()), raw);
   assert.equal(withProposalOptions(raw, undefined), raw);
+});
+
+
+const remote = {
+  model: "api::review-model", model_label: "Fixture API · review-model", destination: "cloud",
+  endpoint_host: "review.example.test:8443", destination_id: "ab1298cdef01",
+  egress: "needed", ready: false, reason: "consent_needed",
+};
+const available = [
+  { key: "api::review-model", name: "review-model", provider: "Fixture API" },
+  { key: "local::small model", name: "small model", provider: "Local fixture" },
+];
+
+function select(node: React.ReactNode, label?: string): React.ReactElement<{ onChange: (event: React.ChangeEvent<HTMLSelectElement>) => void }> | undefined {
+  if (Array.isArray(node)) return node.map(child => select(child, label)).find(Boolean);
+  if (!React.isValidElement<{ children?: React.ReactNode; "aria-label"?: string }>(node)) return undefined;
+  if (typeof node.type === "function") return select((node.type as (props: unknown) => React.ReactNode)(node.props), label);
+  if (node.type === "select" && (!label || node.props["aria-label"] === label)) return node as React.ReactElement<{ onChange: (event: React.ChangeEvent<HTMLSelectElement>) => void }>;
+  return select(node.props.children, label);
+}
+
+test("the thinking selector reads the latest event and sends each consolidation reasoning command", () => {
+  let state = initialSession("thinking");
+  const sent: string[] = [];
+  for (const value of ["high", "off"]) {
+    state = projectEvent(state, status({ reasoning: value }));
+    const event = state.info.memory_consolidation_status;
+    assert.equal(reviewView(event).reasoning, value);
+    const view = section({ status: event, run: command => sent.push(command) });
+    const label = value === "high" ? "开启（high）" : "关闭";
+    assert.ok(renderToStaticMarkup(view).includes(`<option value="${value}" selected="">${label}</option>`));
+    const selector = select(view, "整理时思考");
+    assert.ok(selector);
+    selector.props.onChange({ target: { value } } as React.ChangeEvent<HTMLSelectElement>);
+  }
+  assert.deepEqual(sent, ["/memory consolidation reasoning high", "/memory consolidation reasoning off"]);
+});
+
+test("reviewView reads the persisted model and its consent state from the backend event", () => {
+  const event = status({ ...remote, pending: 2 });
+  const state = projectEvent(initialSession("review-model"), event);
+  assert.deepEqual(reviewView(state.info.memory_consolidation_status), {
+    mode: "review", pending: 2, reasoning: "off", model: remote.model, modelLabel: remote.model_label, destination: "cloud",
+    endpointHost: remote.endpoint_host, destinationId: remote.destination_id, egress: "needed",
+    ready: false, reason: "consent_needed",
+  });
+});
+
+test("reviewAnswer reports the selected model and actual approved destination", () => {
+  assert.match(reviewAnswer("model", status(remote)), /Fixture API · review-model/);
+  assert.match(reviewAnswer("allow", status({ ...remote, egress: "allowed", ready: true, reason: "" })),
+    /已允许发送到 review\.example\.test:8443/);
+  assert.match(reviewAnswer("revoke", status(remote)), /已撤回/);
+  assert.match(reviewAnswer("allow", status({ ...remote, error: "整理目的地已经变化，请重新查看后再允许" })),
+    /整理目的地已经变化/);
+});
+
+test("the model picker uses the runtime model list and can clear the selection", () => {
+  const sent: string[] = [];
+  const view = section({ status: status(remote), models: available, run: command => sent.push(command) });
+  const html = renderToStaticMarkup(view);
+  assert.match(html, /整理模型/);
+  assert.match(html, /<option value="">未选择<\/option>/);
+  assert.match(html, /<option value="api::review-model" selected="">/);
+  assert.match(html, /<option value="local::small model">/);
+  const picker = select(view);
+  assert.ok(picker);
+  for (const value of [available[0].key, available[1].key, ""]) {
+    picker.props.onChange({ target: { value } } as React.ChangeEvent<HTMLSelectElement>);
+  }
+  assert.deepEqual(sent, [
+    "/memory consolidation model api::review-model",
+    "/memory consolidation model 'local::small model'",
+    "/memory consolidation model none",
+  ]);
+});
+
+test("the cloud consent button uses the destination ID from the view being shown", () => {
+  const sent: string[] = [];
+  const props = { models: available, run: (command: string) => sent.push(command) };
+  const before = section({ ...props, status: status(remote) });
+  const next = section({ ...props, status: status({ ...remote, destination_id: "998877665544" }) });
+  assert.match(renderToStaticMarkup(before), /整理会把归档对话和已有记忆发送到 review\.example\.test:8443/);
+  assert.match(renderToStaticMarkup(before), /ab1298cdef01/);
+  for (const view of [before, next]) {
+    const allow = buttons(view).find(button => button.props.children === "允许发送");
+    assert.ok(allow);
+    allow.props.onClick?.();
+  }
+  const granted = section({ ...props, status: status({ ...remote, egress: "allowed", ready: true, reason: "" }) });
+  assert.match(renderToStaticMarkup(granted), /已允许发送到 review\.example\.test:8443/);
+  const revoke = buttons(granted).find(button => button.props.children === "撤回");
+  assert.ok(revoke);
+  revoke.props.onClick?.();
+  assert.deepEqual(sent, [
+    "/memory consolidation allow ab1298cdef01",
+    "/memory consolidation allow 998877665544",
+    "/memory consolidation revoke",
+  ]);
+});
+
+test("local endpoints and blocked reviews show the corresponding explanation", () => {
+  const local = section({ status: status({ ...remote, destination: "local", endpoint_host: "[::1]:8000",
+    egress: "not_needed", ready: true, reason: "" }) });
+  const html = renderToStaticMarkup(local);
+  assert.match(html, /本机端点（\[::1\]:8000）。它可能经代理转发，不保证推理和数据只留在本机。/);
+  assert.doesNotMatch(html, /允许发送|撤回/);
+  for (const [reason, explanation] of [
+    ["no_model", "还没有选择整理模型，整理已暂停"],
+    ["model_unavailable", "整理模型当前不可用，整理已暂停"],
+    ["model_unsupported", "这个模型不能用于后台整理"],
+    ["key_missing", "Fixture API 的 API Key 未设置，整理已暂停"],
+    ["consent_needed", "允许外发后才会整理"],
+  ]) {
+    assert.ok(renderToStaticMarkup(section({ status: status({ ...remote, reason }) })).includes(explanation));
+  }
+  assert.doesNotMatch(renderToStaticMarkup(section({ status: status({ ...remote, reason: "mode_off" }) })), /整理已暂停/);
 });

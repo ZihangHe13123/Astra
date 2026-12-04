@@ -1284,3 +1284,135 @@ def test_fill_reports_whitespace_comparison_without_upgrading_failed_verificatio
     assert '"whitespace_equivalent": ' + json.dumps(equivalent) in result['error']
     if not truncated:
         assert 'do not claim all fields matched' in result['recovery_hint']
+
+
+@pytest.mark.parametrize("reason", ["partial", "unavailable", "tabs", "deferred"])
+def test_editor_fill_continues_with_a_read_after_an_unverified_paste(checked_registry, reason):
+    reg, backend, _manager, tab_id = checked_registry
+
+    async def fill(selector, **kwargs):
+        backend.calls.append(selector)
+        return json.dumps({
+            "status": "observed", "verified": False, "value": "rendered",
+            "valueTruncated": reason in ("partial", "unavailable"),
+            "editor": {"kind": "monaco", "verification": reason},
+            "after": {"url": "https://example.test/form", "elements": []},
+        })
+
+    backend.interactive_fill = fill
+    result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "full text"}))
+    assert not result.get("error"), result
+    payload = json.loads(result["output"].split("): ", 1)[1])
+    assert backend.calls == ["ref:a"]
+    assert payload["continuation"] == {
+        "next_step": "read_editor", "repeat_input": False,
+        "instruction": (
+            "The editor received the text as one paste, but its full content could not be checked "
+            f"({reason}). Do not paste again or rewrite it through another channel. "
+            "Read this editor ref with browser_read once the tab is visible or the editor is scrolled; report any difference."
+        ),
+    }
+
+
+def test_partial_editor_render_has_no_exact_value_comparison(checked_registry):
+    reg, backend, _manager, tab_id = checked_registry
+
+    async def fill(selector, **kwargs):
+        return json.dumps({
+            "status": "observed", "verified": False, "value": "same text", "valueTruncated": True,
+            "editor": {"kind": "cm6", "coverage": "partial", "verification": "partial"},
+            "after": {"url": "https://example.test/form", "elements": []},
+        })
+
+    backend.interactive_fill = fill
+    result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "same text"}))
+    payload = json.loads(result["output"].split("): ", 1)[1])
+    assert payload["value_comparison"]["exact_match"] is None
+
+
+def test_pending_editor_paste_directs_the_user_to_the_prompt_then_a_read(checked_registry):
+    reg, backend, _manager, tab_id = checked_registry
+
+    async def fill(selector, **kwargs):
+        backend.calls.append(selector)
+        return json.dumps({
+            "status": "observed", "verified": False, "value": "old", "valueTruncated": False,
+            "editor": {"kind": "monaco", "route": "paste", "verification": "pending"},
+            "after": {"url": "https://example.test/form", "elements": []},
+        })
+
+    backend.interactive_fill = fill
+    result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "new"}))
+    payload = json.loads(result["output"].split("): ", 1)[1])
+    assert backend.calls == ["ref:a"]
+    assert payload["continuation"] == {
+        "next_step": "read_editor", "repeat_input": False,
+        "instruction": (
+            "The editor has not applied the paste yet and may still apply it later, for example after a browser "
+            "permission prompt is answered. Do not paste again or write through another channel. "
+            "If a browser prompt is showing, ask the user to answer it (Block keeps the clipboard private), "
+            "then read this editor ref."
+        ),
+    }
+
+
+@pytest.mark.parametrize("reason", ["pending", "tabs", "partial", "unavailable", "deferred", "verification_failed"])
+def test_unconfirmed_editor_paste_extends_existing_continuation(checked_registry, reason):
+    reg, backend, _manager, tab_id = checked_registry
+    receipt = {
+        "status": "verification_failed" if reason == "verification_failed" else "observed",
+        "verified": False, "value": "old", "valueTruncated": reason in {"partial", "unavailable"},
+        "editor": {"kind": "monaco", "route": "paste"},
+        "after": {"url": "https://example.test/form", "elements": []},
+    }
+    if reason != "verification_failed":
+        receipt["editor"]["verification"] = reason
+
+    async def fill(selector, **kwargs):
+        backend.calls.append(selector)
+        return json.dumps(receipt)
+
+    backend.interactive_fill = fill
+
+    def continuation():
+        result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "new"}))
+        if reason == "verification_failed":
+            assert result["code"] == "browser_verification_failed"
+            return json.loads(result["error"].split("): ", 1)[1])["continuation"], result["recovery_hint"]
+        return json.loads(result["output"].split("): ", 1)[1])["continuation"], None
+
+    original, _ = continuation()
+    receipt["editor"]["pasteUnconfirmed"] = True
+    actual, hint = continuation()
+    instruction = (original["instruction"] + " Further writes to this editor are refused until it shows this text, "
+                   "or until the user reloads the page or allows the tab again.")
+    assert actual == {**original, "instruction": instruction}
+    if hint is not None:
+        assert hint == instruction
+    assert backend.calls == ["ref:a", "ref:a"]
+
+
+def test_editor_model_and_render_mismatch_requires_read_before_more_input(checked_registry):
+    reg, backend, _manager, tab_id = checked_registry
+
+    async def fill(selector, **kwargs):
+        backend.calls.append(selector)
+        return json.dumps({
+            "status": "observed", "verified": False, "value": "new", "valueTruncated": False,
+            "editor": {"kind": "monaco", "route": "api", "coverage": "complete",
+                       "verification": "render_mismatch", "renderCheck": "complete"},
+            "after": {"url": "https://example.test/form", "elements": []},
+        })
+
+    backend.interactive_fill = fill
+    result = run(reg.execute("browser_fill", {"tab_id": tab_id, "selector": "ref:a", "text": "new"}))
+    payload = json.loads(result["output"].split("): ", 1)[1])
+    assert backend.calls == ["ref:a"]
+    assert payload["continuation"] == {
+        "next_step": "read_editor", "repeat_input": False,
+        "instruction": (
+            "The editor's own model reported the new text, but the text shown on the page differs. "
+            "Read this editor ref before doing anything else and report what it shows. "
+            "Do not write to it again until you have read it."
+        ),
+    }

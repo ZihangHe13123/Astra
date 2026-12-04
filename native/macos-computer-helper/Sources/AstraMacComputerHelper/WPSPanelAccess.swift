@@ -43,6 +43,19 @@ struct WPSPanelPath {
     }
     let edges: [Edge]
 
+    // The observation tree can omit or prioritize children. Bind the exact native
+    // slot once, then require that same slot and element before every AX write.
+    func capturingNativeIndices(children: (AXUIElement) -> [AXUIElement]? = wpsChildren) -> Self? {
+        var native: [Edge] = []
+        for edge in edges {
+            guard let siblings = children(edge.parent) else { return nil }
+            let indices = siblings.indices.filter { CFEqual(siblings[$0], edge.child) }
+            guard indices.count == 1, let index = indices.first else { return nil }
+            native.append(Edge(parent: edge.parent, index: index, child: edge.child))
+        }
+        return Self(edges: native)
+    }
+
     func matches(children: (AXUIElement) -> [AXUIElement]? = wpsChildren) -> Bool {
         edges.allSatisfy { edge in
             guard let live = children(edge.parent), live.indices.contains(edge.index),
@@ -107,22 +120,25 @@ struct WPSPanelSnapshot {
     let pid: pid_t
     let originalFront: pid_t
     let window: AXUIElement
+    private let frontmostPID: () -> pid_t?
     fileprivate var controls: [String: WPSPanelControl] = [:]
     fileprivate var uniqueFields = Set<WPSPanelField>()
 
-    static func capture(tree: SerializedAXTree, target: WindowTarget, front: pid_t?,
+    static func capture(tree: SerializedAXTree, target: WindowTarget, frontmostPID: @escaping () -> pid_t?,
+                        onlyStandardFilename: Bool = false,
                         identifier: (AXUIElement) -> String? = { wpsString($0, kAXIdentifierAttribute) },
                         readValue: (AXUIElement) -> String? = wpsValue,
                         isModal: (AXUIElement) -> Bool = { AXNodeReader.boolAttribute($0, kAXModalAttribute) == true }) -> Self? {
-        guard let front, front > 0, front != target.pid, let root = tree.root.sourceElement,
+        guard let front = frontmostPID(), front > 0, front != target.pid, let root = tree.root.sourceElement,
               let selected = target.axElement, CFEqual(root, selected),
               tree.root.role == "AXWindow" || tree.root.role == "AXSheet" else { return nil }
         let save = identifier(root) == "save-panel"
+        if onlyStandardFilename && (!save || (tree.root.role != "AXSheet" && tree.root.subrole != "AXDialog")) { return nil }
         let title = (tree.root.title ?? tree.root.label ?? "").lowercased()
-        let find = ["查找和替换", "查找与替换", "find & replace", "find and replace"].contains(title)
+        let find = !onlyStandardFilename && ["查找和替换", "查找与替换", "find & replace", "find and replace"].contains(title)
         guard save || find || (tree.root.subrole == "AXDialog" && isModal(root))
         else { return nil }
-        var result = Self(pid: target.pid, originalFront: front, window: root)
+        var result = Self(pid: target.pid, originalFront: front, window: root, frontmostPID: frontmostPID)
         var occurrences: [WPSPanelField: Int] = [:]
         func visit(_ node: SerializedAXNode, ancestors: [SerializedAXNode], edges: [WPSPanelPath.Edge]) {
             guard let element = node.sourceElement else { return }
@@ -146,7 +162,7 @@ struct WPSPanelSnapshot {
                 }
             }
             if let field { occurrences[field, default: 0] += 1 }
-            if field != nil || (node.role == "AXButton" && node.actions.contains(kAXPressAction as String)) {
+            if field != nil || (!onlyStandardFilename && node.role == "AXButton" && node.actions.contains(kAXPressAction as String)) {
                 let liveValue = field == nil ? nil : readValue(element)
                 let sameValue = liveValue.map { $0.utf8.elementsEqual((node.value ?? "").utf8) } ?? false
                 let replace = find && node.role == "AXButton" && [node.title, node.label].contains {
@@ -154,8 +170,10 @@ struct WPSPanelSnapshot {
                         .lowercased().trimmingCharacters(in: .whitespaces) == "replace" ||
                     ($0 ?? "").replacingOccurrences(of: "[（(][a-zA-Z][)）]$", with: "", options: .regularExpression) == "替换"
                 }
+                let path = WPSPanelPath(edges: edges)
+                let nativePath = onlyStandardFilename ? path.capturingNativeIndices() : path
                 result.controls[node.elementRef.wireValue] = WPSPanelControl(element: element,
-                    path: WPSPanelPath(edges: edges), field: field, oldValue: sameValue ? liveValue : nil,
+                    path: nativePath ?? path, field: field, oldValue: sameValue && nativePath != nil ? liveValue : nil,
                     replaceButton: replace, labelElement: labelNode, labelIndex: labelIndex)
             }
             for (index, child) in node.children.enumerated() {
@@ -192,7 +210,8 @@ struct WPSPanelSnapshot {
         }
     }
 
-    func validateFront(_ current: pid_t?) throws {
+    func validateFront() throws {
+        let current = frontmostPID()
         guard current == originalFront && current != pid else { throw ActionExecutionError.staleSnapshot }
     }
 

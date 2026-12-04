@@ -1,12 +1,20 @@
 import asyncio
 import json
+import ssl
 
 import httpx
 import pytest
 
+from agent.runtime import codex_auth
 from agent.runtime.codex_provider import CodexProvider
 from agent.runtime.llm import LLMOverallTimeout, LLMResponseError, _RequestBudget
 from test_codex_provider import config, message, signed_in, sse, terminal
+
+
+def tls_alert(reason="SSLV3_ALERT_BAD_RECORD_MAC"):
+    error = ssl.SSLError(ssl.SSL_ERROR_SSL, "TLS fixture detail SECRET")
+    error.reason = reason
+    return error
 
 
 class InterruptedStream(httpx.AsyncByteStream):
@@ -19,6 +27,10 @@ class InterruptedStream(httpx.AsyncByteStream):
         yield self.payload
         if self.failure == "read":
             raise httpx.RemoteProtocolError("peer closed connection without sending complete message body (incomplete chunked read)")
+        if self.failure == "tls":
+            raise tls_alert()
+        if self.failure == "tls_eof":
+            raise ssl.SSLEOFError(ssl.SSL_ERROR_EOF, "TLS fixture detail SECRET")
         if self.failure == "done":
             yield b"data: [DONE]\n\n"
         if self.failure == "idle":
@@ -45,7 +57,7 @@ def isolate(tmp_path, monkeypatch):
     signed_in()
 
 
-@pytest.mark.parametrize("failure", ["read", "eof", "done", "idle"])
+@pytest.mark.parametrize("failure", ["read", "tls", "tls_eof", "eof", "done", "idle"])
 def test_interrupted_attempt_closes_and_discards_before_retry(failure, monkeypatch, caplog):
     broken = InterruptedStream(partial(), failure)
     requests, delays = [], []
@@ -81,6 +93,12 @@ def test_interrupted_attempt_closes_and_discards_before_retry(failure, monkeypat
     assert "req-broken" in caplog.text and '"status": 200' in caplog.text
     if failure == "read":
         assert "RemoteProtocolError" in caplog.text and "incomplete_chunked_read" in caplog.text
+    elif failure == "tls":
+        assert "bad_record_mac" in caplog.text.lower()
+        assert "SECRET" not in caplog.text + json.dumps(events)
+    elif failure == "tls_eof":
+        assert "SSLEOFError" in caplog.text
+        assert "SECRET" not in caplog.text + json.dumps(events)
     elif failure == "eof":
         assert "eof_before_completion" in caplog.text
     elif failure == "done":
@@ -117,6 +135,83 @@ def test_recovery_is_bounded_and_keeps_safe_cause_on_final_failure(monkeypatch, 
     asyncio.run(work())
     assert len(streams) == 3 and all(s.closed for s in streams)
     assert "retrying=False" in caplog.text
+
+
+def test_bad_record_mac_before_response_headers_exhausts_retry_budget(monkeypatch, caplog):
+    requests, events = [], []
+
+    async def backoff(*args):
+        pass
+
+    monkeypatch.setattr(_RequestBudget, "backoff", backoff)
+
+    def handler(request):
+        requests.append(request.content)
+        raise tls_alert()
+
+    async def work():
+        provider = CodexProvider(config(max_retries=1), transport=httpx.MockTransport(handler))
+        async for event in provider.chat_stream([{"role": "user", "content": "hello"}]):
+            events.append(event)
+
+    with pytest.raises(LLMResponseError) as failure:
+        asyncio.run(work())
+    assert len(requests) == 2 and requests[0] == requests[1]
+    assert sum(e["type"] == "generation_recovery" for e in events) == 1
+    assert not any(e["type"] in {"done", "tool_calls"} for e in events)
+    assert "bad_record_mac" in caplog.text.lower()
+    assert "SECRET" not in caplog.text + json.dumps(events) + str(failure.value) + failure.value.public_message
+
+
+@pytest.mark.parametrize("cause, wrapped, public_detail", [
+    (ssl.SSLCertVerificationError(ssl.SSL_ERROR_SSL, "certificate verify failed: SECRET"), False, "certificate"),
+    (ssl.SSLCertVerificationError(ssl.SSL_ERROR_SSL, "certificate verify failed: SECRET"), True, "certificate"),
+    (tls_alert("WRONG_VERSION_NUMBER"), False, "TLS"),
+], ids=["certificate", "wrapped_certificate", "protocol_version"])
+def test_persistent_tls_failure_is_terminal(cause, wrapped, public_detail, caplog):
+    requests, events = [], []
+
+    def handler(request):
+        requests.append(request)
+        if wrapped:
+            raise httpx.ConnectError("private transport detail SECRET") from cause
+        raise cause
+
+    async def work():
+        provider = CodexProvider(config(max_retries=1), transport=httpx.MockTransport(handler))
+        async for event in provider.chat_stream([]):
+            events.append(event)
+
+    with pytest.raises(LLMResponseError) as failure:
+        asyncio.run(work())
+    assert len(requests) == 1
+    assert not any(e["type"] in {"generation_recovery", "done", "tool_calls"} for e in events)
+    assert public_detail.lower() in failure.value.public_message.lower()
+    assert "SECRET" not in caplog.text + json.dumps(events) + str(failure.value) + failure.value.public_message
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["after_401", "expired"])
+def test_interrupted_rotating_token_refresh_is_not_replayed(expired, caplog):
+    if expired:
+        signed_in(expires_at=0)
+    requests = []
+    responses_url = codex_auth.BASE_URL + "/responses"
+
+    def handler(request):
+        requests.append(str(request.url))
+        if str(request.url) == responses_url:
+            return httpx.Response(401)
+        assert str(request.url) == codex_auth.TOKEN_URL and request.method == "POST"
+        if expired:
+            raise tls_alert()
+        raise httpx.ReadError("private transport detail SECRET") from tls_alert()
+
+    provider = CodexProvider(config(max_retries=1), transport=httpx.MockTransport(handler))
+    with pytest.raises(LLMResponseError) as failure:
+        asyncio.run(provider.chat([]))
+    assert requests == ([codex_auth.TOKEN_URL] if expired else [responses_url, codex_auth.TOKEN_URL])
+    assert "refresh" in failure.value.public_message.lower()
+    assert "SECRET" not in caplog.text + str(failure.value) + failure.value.public_message
 
 
 def test_original_deadline_includes_retry_backoff():
@@ -214,8 +309,8 @@ def test_client_close_failure_preserves_completed_response(caplog):
     assert "client close failed" in caplog.text
 
 
-@pytest.mark.parametrize("completed_item", [False, True])
-def test_real_agent_recovery_executes_completed_and_pending_writes_once(tmp_path, monkeypatch, completed_item):
+@pytest.mark.parametrize("completed_item, failure", [(False, "read"), (True, "read"), (False, "tls")])
+def test_real_agent_recovery_executes_completed_and_pending_writes_once(tmp_path, monkeypatch, completed_item, failure):
     from agent.core.msg import ContentBlock, Msg
     from agent.runtime.context import AgentContext
     from agent.runtime.llm import LLMClient
@@ -241,7 +336,7 @@ def test_real_agent_recovery_executes_completed_and_pending_writes_once(tmp_path
             payload = (sse({"type": "response.output_item.done", "output_index": 0,
                             "item": {**second, "arguments": '{"value":"abandoned"}'}})
                        if completed_item else partial("second", "fixture_write"))
-            stream = InterruptedStream(payload)
+            stream = InterruptedStream(payload, failure)
             streams.append(stream)
             return httpx.Response(200, stream=stream)
         if len(requests) == 3:

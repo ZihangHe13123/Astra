@@ -313,3 +313,53 @@ import Testing
     ))
     #expect(!passivePolicy.pointerRequiresActive(application: application))
 }
+
+
+func wpsAXOpenRegistryTestData(
+    capability: String = #"{"backend":"ax_open","enabled_actions":["open"]}"#,
+    bundle: String = "com.kingsoft.wpsoffice.mac",
+    version: String = "12.1.26026",
+    includePanel: Bool = true
+) -> Data {
+    let panel = includePanel ? #",{"backend":"wps_panel_ax","enabled_actions":["text","press"]}"# : ""
+    return Data("""
+    {"schema_version":2,"applications":[{
+       "bundle_id":"\(bundle)","app_version":"\(version)","capabilities":[
+         {"backend":"foreground_keyboard","enabled_actions":["text"],"allowed_key_chords":["return"],"allow_text_entry":true},
+         \(capability)\(panel)
+       ]
+    }]}
+    """.utf8)
+}
+
+@Test func compatibilityRegistryAcceptsExactWPSAXOpenAsAThirdCapability() throws {
+    let application = PIDTargetApplication(bundleIdentifier: "com.kingsoft.wpsoffice.mac", version: "12.1.26026")
+    let registry = PIDInputCompatibilityRegistry(bytes: wpsAXOpenRegistryTestData())
+    #expect(registry.allows(application: application, backend: .foregroundKeyboard, action: .text))
+    #expect(registry.allows(application: application, backend: .axPress, action: .press))
+    let backend = try #require(DispatchBackend(rawValue: "ax_open"))
+    let action = try #require(DispatchActionClass(rawValue: "open"))
+    #expect(registry.allows(application: application, backend: backend, action: action))
+    #expect(!registry.allows(application: application, backend: .pidPointer, action: action))
+}
+
+@Test(arguments: [
+    #"{"backend":"ax_open"}"#,
+    #"{"backend":"ax_open","enabled_actions":["open","open"]}"#,
+    #"{"backend":"ax_open","enabled_actions":["press"]}"#,
+    #"{"backend":"ax_open","enabled_actions":["open"],"requires_active":false}"#,
+])
+func compatibilityRegistryRejectsMalformedAXOpenCapability(capability: String) {
+    let application = PIDTargetApplication(bundleIdentifier: "com.kingsoft.wpsoffice.mac", version: "12.1.26026")
+    let registry = PIDInputCompatibilityRegistry(bytes: wpsAXOpenRegistryTestData(capability: capability, includePanel: false))
+    #expect(!registry.allows(application: application, backend: .foregroundKeyboard, action: .text))
+}
+
+@Test(arguments: [("com.kingsoft.wpsoffice.mac", "12.1.26027"), ("com.example.editor", "12.1.26026")])
+func compatibilityRegistryRejectsAXOpenForAnUnauditedApplication(bundle: String, version: String) {
+    let application = PIDTargetApplication(bundleIdentifier: bundle, version: version)
+    let registry = PIDInputCompatibilityRegistry(bytes: wpsAXOpenRegistryTestData(
+        bundle: bundle, version: version, includePanel: false
+    ))
+    #expect(!registry.allows(application: application, backend: .foregroundKeyboard, action: .text))
+}

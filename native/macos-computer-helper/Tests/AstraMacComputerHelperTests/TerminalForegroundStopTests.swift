@@ -133,3 +133,45 @@ func terminalForegroundStopRevokesNewInputButNotCleanupOrHumanInterruption(human
     #expect(handled == ["act"])
     #expect(status == 128 + SIGTERM)
 }
+
+@Test(arguments: [false, true])
+@MainActor func helperLoopRefreshesBeforeEveryRequestEvenAfterFailure(fail: Bool) {
+    enum TestError: Error { case cancelledRefresh }
+    var requests = ["first", "second", "third"][...]
+    var events: [String] = []
+    var reports: [String] = []
+    var writes = 0
+    let status = runHelperLoop(next: {
+        guard let request = requests.popFirst() else {
+            events.append("eof")
+            return nil
+        }
+        return .line(Data(request.utf8))
+    }, handle: { request in
+        events.append(request)
+        return Dispatcher.invalidRequest(message: "mock response")
+    }, write: { _ in writes += 1 }, cleanup: { events.append("cleanup") }, refresh: {
+        events.append("refresh")
+        if fail { throw TestError.cancelledRefresh }
+    }, report: { reports.append($0) })
+
+    #expect(events == ["refresh", "first", "refresh", "second", "refresh", "third", "eof", "cleanup"])
+    #expect(writes == 3 && status == 0)
+    #expect(reports.count == (fail ? 1 : 0))
+}
+
+@Test func helperLoopSkipsRefreshOffTheMainThread() async {
+    let counts = await Task.detached {
+        var request: InputRecord? = .line(Data("request".utf8))
+        var refreshes = 0, handled = 0
+        let status = runHelperLoop(next: {
+            defer { request = nil }
+            return request
+        }, handle: { _ in
+            handled += 1
+            return Dispatcher.invalidRequest(message: "mock response")
+        }, write: { _ in }, cleanup: {}, refresh: { refreshes += 1 }, report: { _ in })
+        return (refreshes, handled, status)
+    }.value
+    #expect(counts.0 == 0 && counts.1 == 1 && counts.2 == 0)
+}

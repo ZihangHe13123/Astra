@@ -70,6 +70,108 @@ def test_apply_test_patch_and_judge_pass(tmp_path):
     assert judge["returncode"] == 0
 
 
+def test_reused_checkout_starts_at_the_clean_base_commit(tmp_path):
+    repo = _make_repo(tmp_path)
+    (repo / ".gitignore").write_text("generated.bin\n", encoding="utf-8")
+    _run_git(repo, "add", ".gitignore")
+    _run_git(repo, "commit", "-qm", "ignore build output")
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    instance = _passing_instance(commit)
+    workspace = swebench.instance_workspace(instance, tmp_path)
+    repo.rename(workspace)
+    (workspace / "base.txt").write_text("changed in the previous round\n", encoding="utf-8")
+    (workspace / "untracked.txt").write_text("untracked\n", encoding="utf-8")
+    (workspace / "generated.bin").write_bytes(b"ignored build artifact")
+    nested = workspace / "nested"
+    nested.mkdir()
+    _run_git(nested, "init", "-q")
+    (nested / "leftover.txt").write_text("inside a nested repository\n", encoding="utf-8")
+
+    assert swebench.clone_and_checkout(instance, tmp_path) == workspace
+    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workspace, text=True).strip() == commit
+    assert (workspace / "base.txt").read_text(encoding="utf-8") == "base\n"
+    for leftover in ("untracked.txt", "generated.bin", "nested"):
+        assert not (workspace / leftover).exists()
+    assert not subprocess.check_output(["git", "status", "--porcelain", "--ignored"], cwd=workspace)
+    swebench.apply_test_patch(instance, workspace)
+    assert (workspace / "test_sample.py").is_file()
+
+
+@pytest.fixture
+def checkout_git_calls(monkeypatch):
+    calls = []
+    run = swebench._run
+
+    def read_only_git(command, **kwargs):
+        calls.append(command)
+        if command != ["git", "rev-parse", "--show-toplevel"]:
+            raise AssertionError(f"unexpected Git command for rejected checkout: {command[:2]}")
+        return run(command, **kwargs)
+
+    monkeypatch.setattr(swebench, "_run", read_only_git)
+    return calls
+
+
+def test_checkout_refuses_linked_workspace(tmp_path, checkout_git_calls):
+    repo = _make_repo(tmp_path)
+    tracked = repo / "base.txt"
+    tracked.write_bytes(b"preserve edited bytes\n")
+    instance = _passing_instance("unused")
+    workspace = swebench.instance_workspace(instance, tmp_path)
+    workspace.symlink_to(repo, target_is_directory=True)
+
+    with pytest.raises(RuntimeError):
+        swebench.clone_and_checkout(instance, tmp_path)
+
+    assert checkout_git_calls == []
+    assert workspace.is_symlink() and tracked.read_bytes() == b"preserve edited bytes\n"
+
+
+def test_checkout_refuses_parent_instance_identifier(tmp_path, checkout_git_calls):
+    repo = _make_repo(tmp_path)
+    work_root = repo / "rounds"
+    work_root.mkdir()
+    sentinel = work_root / "keep.txt"
+    sentinel.write_bytes(b"preserve outer workspace\n")
+    instance = _passing_instance("unused") | {"instance_id": ".."}
+
+    with pytest.raises(RuntimeError):
+        swebench.clone_and_checkout(instance, work_root)
+
+    assert checkout_git_calls == []
+    assert (repo / "base.txt").read_bytes() == b"base\n"
+    assert sentinel.read_bytes() == b"preserve outer workspace\n"
+
+
+def test_checkout_refuses_directory_owned_by_an_outer_repository(tmp_path, checkout_git_calls):
+    repo = _make_repo(tmp_path)
+    work_root = repo / "rounds"
+    instance = _passing_instance("unused")
+    workspace = swebench.instance_workspace(instance, work_root)
+    workspace.mkdir(parents=True)
+    leftover = workspace / "keep.txt"
+    leftover.write_bytes(b"preserve nested data\n")
+
+    with pytest.raises(RuntimeError):
+        swebench.clone_and_checkout(instance, work_root)
+
+    assert checkout_git_calls == [["git", "rev-parse", "--show-toplevel"]]
+    assert not (workspace / ".git").exists()
+    assert leftover.read_bytes() == b"preserve nested data\n"
+    assert (repo / "base.txt").read_bytes() == b"base\n"
+
+
+def test_apply_test_patch_rejects_content_already_committed_to_base(tmp_path):
+    repo = _make_repo(tmp_path)
+    instance = _passing_instance("")
+    (repo / "test_sample.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    _run_git(repo, "add", "test_sample.py")
+    _run_git(repo, "commit", "-qm", "include the test contents at baseline")
+    instance["base_commit"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    with pytest.raises(RuntimeError, match="test patch apply failed"):
+        swebench.apply_test_patch(instance, repo)
+
+
 def test_run_instance_dry_run_builds_judge_pipeline(tmp_path, monkeypatch):
     repo = _make_repo(tmp_path)
     commit = subprocess.check_output(

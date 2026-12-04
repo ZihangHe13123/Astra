@@ -1,11 +1,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { coreRoom, filterMemories, kindLabel, proposalLabel, sizeLabel, statusLabel, usedLabel, wipeSummary, type CoreFile,
+import { CORE_TITLES, STANDING_LABELS, coreRoom, filterMemories, kindLabel, proposalLabel, proposalText, standingUsage,
+  sizeLabel, statusLabel, usedLabel, wipeSummary, type CoreFile,
   type DataPlan, type SavedMemory } from "../src/renderer/memory-view.js";
 
 const memory = (fields: Partial<SavedMemory>) => ({ id: "m", summary: "喜欢简短的回答", content: "回答尽量简短", kind: "preference",
   status: "active", scope: "global", saved_by_astra: true, created_at: "2026-10-25T08:00:00", valid_until: "", supersedes: "",
   source_session: "", uses: 0, last_used_at: "", ...fields } as SavedMemory);
+
+test("the memory page names standing groups, task references and both full and available sections", () => {
+  assert.deepEqual(STANDING_LABELS, { critical: "必须知道", about_user: "关于你", notes: "长期笔记" });
+  assert.equal(kindLabel("task_ref"), "任务");
+  assert.equal(CORE_TITLES.user.hint, "称呼、身份、身边的人、长期偏好。每次对话都带着。");
+  assert.equal(CORE_TITLES.memory.hint, "环境、约定、工作方式。每次对话都带着。");
+  assert.equal(standingUsage({ used: 120, limit: 6000, hidden: 0 }), "常驻段已用 120 / 6000 字");
+  assert.equal(standingUsage({ used: 85, limit: 90, hidden: 3 }), "常驻段已用 85 / 90 字，3 条放不下暂未显示");
+  for (const [group, label] of [["critical", "必须知道"], ["none", "取消"]]) {
+    const proposal = { action: "standing", previous: "合成偏好", previous_standing: "notes", standing: group } as never;
+    assert.equal(proposalLabel(proposal), "常驻调整");
+    assert.equal(proposalText(proposal), `合成偏好 → ${label}`);
+  }
+});
 
 test("a core file's room warns past nine tenths", () => {
   const file = (chars: number) => ({ scope: "user", file: "USER.md", entries: [], usage: { chars, limit: 1375, available_chars: 0, over_limit: false } } as CoreFile);

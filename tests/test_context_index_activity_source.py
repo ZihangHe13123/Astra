@@ -469,7 +469,9 @@ def test_one_short_term_scans_within_long_term_postings_without_losing_hits(tmp_
     assert not identities & {"seg-short-only", "seg-unrelated"}
 
 
-def test_embedding_channel_contributes_semantic_candidates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_embedding_channel_contributes_semantic_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, context_index_rollback,
+) -> None:
     # M2 设计（stage2 §2）：env on 时向量命中并入 relevance——词法看不见的语义位、
     # 低于相似阈值的噪音拒入、与词法重叠的行去重。默认 off 时本通道整体休眠。
     path = tmp_path / "emb-channel.sqlite3"

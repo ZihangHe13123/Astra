@@ -63,6 +63,17 @@ def test_robustness_bad_key_has_bounded_supported_forms():
     assert len(message) < 512
 
 
+def test_background_open_is_a_wire_action_class_but_not_a_pid_action():
+    info = {"plan_ref": "plan-open", "interaction_mode": "background", "requires_takeover": False,
+            "reason": "background_ax_only", "action_classes": ["open"], "pid_action_classes": [],
+            "last_acknowledged_action": -1}
+    parsed = computer_protocol.DispatchPlanSummary.from_mapping(info)
+    assert parsed.action_classes == ("open",)
+    assert parsed.to_mapping() == info
+    with pytest.raises(ValueError, match="pid_action_classes"):
+        computer_protocol.DispatchPlanSummary.from_mapping({**info, "pid_action_classes": ["open"]})
+
+
 @pytest.mark.parametrize("flag", [True, False, 1, "true", None])
 def test_focus_loan_wire_only_accepts_explicit_true_on_plain_begin(flag):
     payload = {"snapshot_id": "snap-1", "plan_ref": "plan-1", "continued_loan": flag, "loan_deadline_continuous_ms": 420_000}
@@ -982,6 +993,36 @@ def test_act_result_preserves_only_known_per_action_effect_verification():
         {"index": 0, "ok": True, "effect_verification": "verified"},
         {"index": 1, "ok": True, "effect_verification": "noop"},
     ]
+
+
+@pytest.mark.parametrize("transition", ["sheet_parent", "attached_sheet", "new_window"])
+def test_key_transition_round_trips_as_acknowledged_observation(transition):
+    outcome = {
+        "index": 0, "ok": True, "effect_verification": "unverified",
+        "observation_required": True, "key_transition": transition,
+    }
+    result = computer_protocol.ComputerActResult.from_mapping(
+        {"outcomes": [outcome], "last_acknowledged_action": 0},
+        action_count=1, response_ok=True, response_error=None,
+        interaction_mode=computer_protocol.ComputerInteractionMode.FOREGROUND_TAKEOVER,
+    )
+    assert result.to_mapping()["outcomes"] == [outcome]
+
+
+@pytest.mark.parametrize("outcome", [
+    {"ok": True, "observation_required": True, "effect_verification": "unverified", "key_transition": "popup"},
+    {"ok": True, "observation_required": True, "effect_verification": "unverified", "key_transition": None},
+    {"ok": True, "observation_required": True, "effect_verification": "unverified", "key_transition": []},
+    {"ok": True, "observation_required": True, "effect_verification": "verified", "key_transition": "new_window"},
+    {"ok": True, "observation_required": True, "effect_verification": "noop", "key_transition": "new_window"},
+    {"ok": True, "observation_required": True, "key_transition": "new_window"},
+    {"ok": True, "effect_verification": "unverified", "key_transition": "new_window"},
+    {"ok": True, "observation_required": False, "effect_verification": "unverified", "key_transition": "new_window"},
+    {"ok": False, "error_code": "unknown_outcome", "key_transition": "new_window"},
+])
+def test_invalid_key_transition_is_rejected(outcome):
+    with pytest.raises(ValueError):
+        computer_protocol.ComputerActionOutcome.from_mapping({"index": 0, **outcome}, expected_index=0)
 
 
 @pytest.mark.parametrize("effect", ["changed", "VERIFIED", "", 1, True, None])

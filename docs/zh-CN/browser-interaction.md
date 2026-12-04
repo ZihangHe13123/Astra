@@ -71,6 +71,7 @@ Windows 使用 Python `.cmd` 启动器、二进制标准输入输出和固定模
 - 选择题或混合表单使用 `scope="form", include_text=false`。`groups` 保留题干，元素 `group` 指向组 `id`，组的 `ref` 可交给 `browser_read` 补充上下文。存在 `nextOffset` 时继续翻页；遇到 `nameTruncated` 不猜省略内容。文本编辑器使用 `scope="editable"`。
 - `browser_check` 最多设置 20 个勾选目标，跳过已满足目标并验证最终 DOM 状态。扩展 0.3.3 区分运行中的控制器和注入页面能力；旧控制器缺少原生 check 时，新页面辅助程序可通过明确授权的点击路径完成同一目标，模型仍调用 `browser_check`。快照报告 `checkRoute`、`nativeCheck`。明确的 `unsupported_operation` 不代表选择器过期，应按恢复提示处理，不换 ref/CSS 反复重试。
 - click/type/select 派发前验证目标，结果含观察状态，必要时附新快照 `after`。下一步可直接使用 `after` 中的 ref；额外刷新会使它们失效。
+- 点击在目标第一个布局矩形的中心派发完整的合成指针和鼠标事件，包括进入、移动、按下、抬起和点击。页面收到的是非受信任的 DOM 输入。最终 click 前目标消失时，回执为 `unknown_outcome`，`pointer.stoppedAfter` 记录最后一个已派发事件。若 click 处理器移除了所在 frame，`after` 回退到整页。
 - `observed` 只表示观察到页面/控件变化，不代表整个任务成功；还需核对预期确认、值或导航。`no_observed_change`、`unknown_outcome` 都不是成功，写操作不能自动重试，应先观察实际页面。
 - 点击后的即时观察可能早于慢导航完成。用新快照或有时限的 `browser_wait` 检查，不因表单暂未消失就再次提交。
 - 快照、等待、标签页发现、状态和连接绕过 ReAct 轮内缓存。四个观察工具每轮（或每个 code-mode 程序）各最多重复读取 20 次；连接和写工具仍有重复调用保护。`browser_click` 的结果若报告页面有变化，可以原样再发一次（继续点“加载更多”或翻页）；没有引起变化的相同点击仍计入保护。一条消息让某个工具超出每轮上限时，第一次只是整条拒绝并说明原因、本轮继续，再次超出同一上限才结束本轮。这样可避免把缓存 ref 当成实时刷新，也限制无界观察循环和写入重放。
@@ -92,6 +93,8 @@ Windows 使用 Python `.cmd` 启动器、二进制标准输入输出和固定模
 <a id="current-limits"></a>
 
 ## 当前限制
+
+合成事件无法触发 CSS `:hover`。要求 `event.isTrusted` 为真的站点会忽略这类输入。
 
 普通快照最多 150 个交互元素、12,000 个文本字符，总序列化预算小于 64 KiB。正文被截断时快照会注明（`textTruncated` 和一行 Note）；`browser_read` 单次最多返回一个元素的 12,000 个字符，更长的内容用 `offset` 续读。排除 password 和 hidden 文本输入框；文件控件只返回元数据，包括视觉上隐藏的文件控件。一般页面文本仍可能含敏感内容。支持开放 shadow root 和可访问的同来源子 frame；跨来源、不透明 sandbox frame、关闭的 shadow root 仍有限制，不能当作已完整读取。
 
@@ -129,7 +132,37 @@ Browser Control **0.4.1** 支持 `browser_upload`，在已授权标签页中选�
 
 使用 `browser_fill(selector="ref:<returned ref>", text="complete value")` 填入完整内容，再使用 `after` 的新 ref。`browser_read` 只读一个目标且不使 ref 失效。CSS 必须在所有可访问 frame 中唯一匹配，不采用首个匹配。`browser_type` 仍是替换语义并核对目标。包括观察在内的操作按标签页串行；排队后过期的 ref 在修改前失败，不改指其他字段，不同标签页相互独立。
 
-原生输入 setter 派发 input/change。contenteditable 使用目标所属文档的 selection 和原生编辑命令，插入转义后的纯文本及明确换行；不使用 TinyMCE.activeEditor、全局粘贴、系统按键、浏览器激活或调试器焦点模拟。标签页和 Edge 在后台时，页面仍可能需要内部元素焦点。
+Monaco、CodeMirror 5/6 和 Ace 的快照提供可编辑 ref。fill/type 派发前核对当前渲染行与观察 ref 时的文本。滚动后可能需要重新观察。粘贴路线只能发现渲染区域内的变化。
+
+Browser Control 0.4.5 对顶层 Monaco（含 EditContext）还会检查模型版本。页面操作默认在 ISOLATED world 执行。扩展在每次 MAIN world 调用前重新核对标签授权和来源。只有两个固定函数，它们及对应的 ISOLATED 收尾步骤，都绑定到 Chromium 在快照或准备写入时返回的文档 ID。
+
+- `monacoAdapterObserve(tokens)` 接收快照或操作回执的 `after` 快照产生的最多 20 个一次性标记。每个编辑器返回 token、模型 ID 和版本号，或失败原因。函数不读取文档内容。
+- `monacoAdapterWrite(token, text, modelId, versionId)` 在整体替换之前核对观察到的模型与版本。模型被换掉、版本有变化（包括屏幕外的编辑），或模型可用但缺少观察时，返回 `stale_snapshot`，需要重新观察。函数返回写前拒绝原因，或写后结果，包括是否应用、是否仍为同一模型、读回是否匹配、限长的模型文本、截断标志和光标位置。
+
+观察和写入都取模型 ID 的前 200 个字符比较，版本号完整比较。临时标记用后删除，两个函数不安装消息桥、监听器或全局变量。它们的结果只用于本次观察核对和写入回执。只读或参数无效时停止写入。写入带有观察到的模型时，如果编辑器消失、API 不可用或抛异常等原因导致无法核对模型，则返回 `stale_snapshot`，要求重新观察，不派发粘贴。没有观察到模型时，例如页面没有 Monaco 全局对象，API 不可用或找不到对应编辑器可在原目标重新通过检查后退回一次粘贴。已提交的写入如结果不明，不会重放。
+
+Monaco 报告成功后，ISOLATED world 等待渲染，并在 `editor.renderCheck` 中记录核对方式：
+
+| 值 | 含义 |
+| --- | --- |
+| `complete` | 全文可见，已逐字比较。相等时核对通过；不等时返回 `observed`、`verified:false`、`verification:"render_mismatch"`，再次写入前先读编辑器。 |
+| `deferred` | 页面已隐藏。 |
+| `tabs` | 目标含制表符，渲染不能证明原文逐字相同。 |
+| `partial` / `unavailable` | 仅部分渲染可见，或无法读取渲染。 |
+
+在写后渲染核对完成之前，如果编辑器被移除、被替换或原 ref 已失效，回执为 `unknown_outcome`。表中后三种情况的核对只依赖页面模型 API，页面可以伪造结果。该路线的 `value` 始终是模型读回的文本，包括渲染不一致时。
+
+CodeMirror、Ace、子 frame 和 CDP 后端使用粘贴。派发后凡未由完整渲染逐字确认的粘贴，回执会带 `editor.pasteUnconfirmed:true`。用户回答剪贴板权限弹窗后，粘贴仍可能补写。对同一编辑器的后续写入（包括 API 路线）须等完整渲染显示那次目标文本。仅判断粘贴是否落地时，每行内连续空格、制表符和不换行空格按一个空格比较，并忽略行尾空白和文档末尾空行。回执的精确验证仍比较原文。重新读取、快照或其它文字变化都不会解除登记；重新加载或重新允许标签页会清除登记，撤销授权会使页面控制失效，替换后的编辑器根有独立状态。
+
+即使编辑器原本就显示与待定目标规范化相等的内容，完整渲染也会解除等待保护。离线验收在 Monaco 0.52.2 和 0.58.0 中先挂起只改缩进的粘贴，又写入一段新文本，再按调用顺序放开两次读取。模型只变更一次，直接成为最后的目标，旧缩进文本从未出现。
+
+在 Monaco 0.52.2 和 0.58.0 中，用户在剪贴板读取期间修改文档，会使 Monaco 取消这次粘贴，即使读取随后成功返回。隔离环境看不到 Monaco 的取消动作。只要编辑器仍显示用户的改动，后续写入就会继续被拦截，直到用户重新加载页面或重新允许标签页。
+
+拒绝消息原文如下：
+
+> An earlier paste into this editor has not been confirmed and may still apply, for example after a browser permission prompt is answered. Ask the user to answer or dismiss the prompt and check the editor. Writing to this editor stays blocked until it shows that paste, or until the user reloads the page or allows the tab again.
+
+原生输入 setter 派发 input/change。普通 contenteditable 使用目标所属文档的 selection 和原生编辑命令，插入转义后的纯文本及明确换行；不使用 TinyMCE.activeEditor、全局粘贴、系统按键、浏览器激活或调试器焦点模拟。标签页和 Edge 在后台时，页面仍可能需要内部元素焦点。
 
 `verified` 表示写入后目标值匹配，不代表服务器已经保存。应另外确认应用保存状态或响应。未知派发、过期/歧义目标和验证失败都是结构化错误，不自动重放。跨来源和不透明 sandbox frame 仍排除在外，未新增扩展权限。
 

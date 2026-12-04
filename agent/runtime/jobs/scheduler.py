@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import signal
 import subprocess
 import sys
@@ -234,7 +235,12 @@ def execute(store: JobStore, run: dict, *, service_reminders: Callable[[], None]
 def tick(store: JobStore, *, manual_job: str = "", now: float | None = None, max_runs: int = 10) -> dict:
     try:
         with InstanceLock(store.root / "scheduler.lock"):
+            from agent.runtime.followups.delivery import fire_due
             recovered = recover_abandoned(store)
+            try:
+                fire_due(store, time.time() if now is None else now)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Follow-up tick failed: %s", type(exc).__name__)
             delivered = store.deliver_pending(now=now)
             interaction = last_interaction(store.home)
             fired = []

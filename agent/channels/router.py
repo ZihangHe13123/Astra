@@ -9,11 +9,12 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Protocol
 from pathlib import Path
 
+from agent.runtime.followups.turns import followup_turn
 from agent.core.msg import ContentBlock, Msg
 from agent.runtime import conversation_folder
 from agent.runtime.tools.grants import enter_grant_space, leave_grant_space
@@ -26,6 +27,9 @@ from agent.runtime.context_compressor import ContextCompressor
 from agent.runtime.json_preferences import update_preferences
 from agent.runtime.jobs.store import note_interaction
 from agent.runtime.paths import state_dir, state_path
+from agent.runtime.session_recall import TurnMessages, hide_turn_messages, restore_turn_messages
+from agent.runtime.session_store import SessionWriteConflict
+from agent.ui.session_ownership import SessionLeaseUnavailable, claim_session
 
 from .base import ChannelMessage, ReplySink
 
@@ -57,6 +61,7 @@ def _channel_style(channel: str) -> str:
 # A message that is nothing but one of these starts a new conversation with that chat.
 NEW_CONVERSATION_COMMANDS = frozenset({"/new", "/reset"})
 NEW_CONVERSATION_REPLY = "已开始新的对话，之前的聊天记录都保存着。"
+SESSION_LEASE_BUSY_REPLY = "这个对话正在别的 Astra 窗口里打开，请关掉后再发一次"
 
 
 def channel_conversations_path() -> Path:
@@ -73,6 +78,13 @@ def channel_session_name(message: ChannelMessage) -> str:
     return base + ("_chat_v1" if message.channel == "qq" and not message.local_tools else "")
 
 
+class ChannelArchive(Protocol):
+    """Archive one message; return where it was written so the turn can keep it out of search."""
+
+    def __call__(self, session_name: str, role: str, text: str, *,
+                 persona: str, workspace: str) -> Awaitable[TurnMessages | None]: ...
+
+
 class AgentChannelRouter:
     """Serialize use of a stateful ReActAgent and park one context per chat."""
 
@@ -84,7 +96,9 @@ class AgentChannelRouter:
     def __init__(self, agent, turn_lock: asyncio.Lock, session_root: Path,
                  *, admission: Callable[[], bool] | None = None,
                  model_for: Callable[[str], Any] | None = None, tasks: Any = None,
-                 work_settings: Callable[[], Mapping[str, Any]] | None = None):
+                 work_settings: Callable[[], Mapping[str, Any]] | None = None,
+                 archive: ChannelArchive | None = None,
+                 on_weixin_message: Callable[[AgentContext, ChannelMessage], str | None] | None = None):
         self.agent = agent
         self.turn_lock = turn_lock
         self.session_root = Path(session_root)
@@ -97,6 +111,8 @@ class AgentChannelRouter:
         # The task store, when there is one: each chat turn is recorded there as a run with
         # its steps, like a desktop turn, so the activity page shows what Astra did in chats.
         self.tasks = tasks
+        self.archive = archive
+        self.on_weixin_message = on_weixin_message
         self._contexts: dict[str, AgentContext] = {}
         self._template = agent.context
         # The window's own, put aside while a chat's turn borrows agent.context and agent.llm.
@@ -107,7 +123,7 @@ class AgentChannelRouter:
         self._window_settings: dict[str, Any] = {}
 
     def window_setting(self, attribute: str) -> Any:
-        """The window's own value of an agent setting (``yolo``): while a chat's turn runs with the work agent's
+        """The window's own value of an agent setting: while a chat's turn runs with the work agent's
         value in its place, the one the turn put aside; otherwise the agent's."""
         if attribute in self._window_settings:
             return self._window_settings[attribute]
@@ -129,6 +145,10 @@ class AgentChannelRouter:
     def parked_contexts(self) -> list[tuple[str, AgentContext]]:
         """Each chat's conversation this process holds between its turns, by session name."""
         return list(self._contexts.items())
+
+    def release_contexts(self) -> None:
+        """Forget conversations and their leases after the channel has drained."""
+        self._contexts.clear()
 
     @staticmethod
     def _current_sessions() -> dict:
@@ -182,14 +202,34 @@ class AgentChannelRouter:
         except Exception:
             logger.exception("channel turn outcome not recorded in the task store")
 
+    async def _archive_message(self, session_name: str, context: AgentContext, role: str,
+                               text: str) -> TurnMessages | None:
+        if self.archive is None:
+            return None
+        try:
+            written = await self.archive(session_name, role, text, persona=context.persona_id,
+                                         workspace=context.workspace or conversation_folder.current_folder())
+        except Exception as exc:
+            logger.warning("Channel archive write failed (%s)", type(exc).__name__)
+            return None
+        return written if isinstance(written, TurnMessages) else None
+
     async def record_outbound(self, channel: str, conversation_id: str, text: str) -> None:
         """Keep a message Astra sent on its own, such as a job result, in that private chat's
         conversation, so the person's reply ("tell me more about the second one") has it."""
         message = ChannelMessage(channel=channel, conversation_id=conversation_id, sender_id=conversation_id, text="")
         async with self.turn_lock:
-            context = self._context(self._session_name(message), channel)
-            context.add_assistant(text)
-            await context.save_async()
+            session_name = self._session_name(message)
+            try:
+                context = self._context(session_name, channel)
+                context.add_assistant(text)
+                await context.save_async()
+            except (SessionLeaseUnavailable, SessionWriteConflict) as exc:
+                logger.error("channel outbound history not saved: %s", exc)
+                return
+            # This private delivery has no owner authorization for a QQ recipient.
+            if channel != "qq":
+                await self._archive_message(session_name, context, "assistant", text)
 
     def _budget(self, llm) -> int:
         """Compact a channel conversation for the model answering it: its own, or the window's."""
@@ -222,6 +262,7 @@ class AgentChannelRouter:
         context.set_channel_style(_channel_style(channel))
         context.set_tools_token_cost(getattr(template, "_tools_token_cost", 0))
         context.compressor = ContextCompressor(self.agent.llm)
+        context.enforce_session_ownership = True
         context.set_session(str(self.session_root / f"{session_name}.json"))
         context.load()
         conversation_folder.rebind_system_context(context, "channel")
@@ -252,6 +293,7 @@ class AgentChannelRouter:
                 "operations require the owner's separate authorization."),
                 max_prompt_tokens=self._template.max_prompt_tokens, show_reasoning=False)
             context.compressor = ContextCompressor(self.agent.llm)
+            context.enforce_session_ownership = True
             context.set_session(str(self.session_root / f"{session_name}.json"))
             context.load()
             conversation_folder.rebind_system_context(context, "channel")
@@ -290,21 +332,31 @@ class AgentChannelRouter:
     ) -> str:
         if not self.admission():
             return "Astra is preparing a restart. Please retry after it reconnects."
-        if (not message.images and not message.attachments
-                and message.text.strip().lower() in NEW_CONVERSATION_COMMANDS):
-            async with self.turn_lock:
-                return await self._start_new_conversation(message)
         session_name = self._session_name(message)
-        note_interaction(state_dir())
         async with self.turn_lock:
             if not self.admission():
                 return "Astra is preparing a restart. Please retry after it reconnects."
+            restricted = message.channel == "qq" and not message.local_tools
+            try:
+                if (not message.images and not message.attachments
+                        and message.text.strip().lower() in NEW_CONVERSATION_COMMANDS):
+                    lease = claim_session(self.session_root / f"{session_name}.json")
+                    try:
+                        return await self._start_new_conversation(message)
+                    finally:
+                        del lease
+                context = self._chat_context(session_name) if restricted else self._context(session_name, message.channel)
+            except SessionLeaseUnavailable as exc:
+                logger.error("channel turn could not take the session lease: %s", exc)
+                return SESSION_LEASE_BUSY_REPLY
+            except SessionWriteConflict as exc:
+                logger.error("channel history not saved: %s", exc)
+                return ""
+            note_interaction(state_dir())
             previous = self.agent.context
             previous_llm = self.agent.llm
             self._lent = self.WindowView(previous, previous_llm)
             self._borrower = message.channel
-            restricted = message.channel == "qq" and not message.local_tools
-            context = self._chat_context(session_name) if restricted else self._context(session_name, message.channel)
             self.agent.context = context
             llm = self.model_for(message.channel)
             if llm is not None:
@@ -326,8 +378,12 @@ class AgentChannelRouter:
             allowed = (CHAT_TOOLS if ceiling is None else ceiling & CHAT_TOOLS) if restricted else ceiling
             access_token = tool_access_scope.set(allowed)
             task_id, outcome = "", "failed"
+            hidden_token = None
             try:
                 self._use_turn_settings(saved, restricted)
+                followup_place = ""
+                if self.on_weixin_message is not None and message.channel == "weixin" and not message.is_group:
+                    followup_place = self.on_weixin_message(context, message) or ""
                 content = message.text
                 if message.is_group and message.sender_name:
                     content = f"[QQ 群成员 {message.sender_name}]\n{content}"
@@ -352,6 +408,8 @@ class AgentChannelRouter:
                     msg.metadata["task_id"] = task_id
                 chunks: list[str] = []
                 phase_chunks: list[str] = []
+                archive_turn = self.archive is not None and not restricted and not message.is_group
+                archive_chunks: list[str] = []
 
                 async def flush_phase() -> None:
                     if reply_sink is None or not phase_chunks:
@@ -363,38 +421,54 @@ class AgentChannelRouter:
 
                 # What the runtime said about an error the turn went on from.
                 notice = ""
-                async for event in self.agent.reply_stream(msg):
-                    if event.get("type") == "chunk":
-                        chunk = str(event.get("content") or "")
-                        chunks.append(chunk)
-                        phase_chunks.append(chunk)
-                    elif event.get("type") == "tool_calls":
-                        # A ReAct tool call closes the current assistant phase.
-                        # Send its prose now instead of holding every phase until
-                        # the entire tool/task loop completes.
-                        await flush_phase()
-                    elif event.get("type") == "error":
-                        chunk = f"[Error: {event.get('message', 'Request failed')}]"
-                        if event.get("recoverable"):
-                            # The runtime discarded a response and asked again, or stopped the tools and
-                            # answers from what it has. That is for the person only if no answer follows.
-                            notice = chunk
-                        elif not chunks:
+                if archive_turn:
+                    # session_search must not hand this turn its own request back.
+                    hidden_token = hide_turn_messages(await self._archive_message(
+                        session_name, context, "user", msg.get_text() or "(empty message)"))
+                with followup_turn(followup_place):
+                    async for event in self.agent.reply_stream(msg):
+                        if event.get("type") == "chunk":
+                            chunk = str(event.get("content") or "")
                             chunks.append(chunk)
                             phase_chunks.append(chunk)
+                            if archive_turn:
+                                archive_chunks.append(chunk)
+                        elif event.get("type") == "tool_calls":
+                            # A ReAct tool call closes the current assistant phase.
+                            # Send its prose now instead of holding every phase until
+                            # the entire tool/task loop completes.
+                            await flush_phase()
+                        elif event.get("type") == "error":
+                            chunk = f"[Error: {event.get('message', 'Request failed')}]"
+                            if event.get("recoverable"):
+                                # The runtime discarded a response and asked again, or stopped the tools and
+                                # answers from what it has. That is for the person only if no answer follows.
+                                notice = chunk
+                            elif not chunks:
+                                chunks.append(chunk)
+                                phase_chunks.append(chunk)
                 if notice and not chunks:
                     chunks.append(notice)
                     phase_chunks.append(notice)
                 await flush_phase()
                 context.save()
+                if archive_chunks:
+                    text = "".join(archive_chunks)
+                    if text:
+                        await self._archive_message(session_name, context, "assistant", text)
                 outcome = "completed"
                 # A turn that answered with a voice note or a file alone has said what it had to.
                 response = "".join(chunks).strip() or ("" if media else "(no response)")
                 return "" if reply_sink is not None and chunks else response
+            except SessionWriteConflict as exc:
+                logger.error("channel history not saved: %s", exc)
+                return ""
             except asyncio.CancelledError:
                 outcome = "cancelled"
                 raise
             finally:
+                if hidden_token is not None:
+                    restore_turn_messages(hidden_token)
                 tool_access_scope.reset(access_token)
                 for attribute, value in saved.items():
                     setattr(self.agent, attribute, value)

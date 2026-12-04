@@ -12,6 +12,9 @@ Astra's Git history.
 Use a separate checkout and virtual environment with Astra's development
 requirements installed. The runner clones task repositories and, unless
 `--skip-install` is set, installs them into the interpreter's environment.
+Each round runs `git clean -ffdx` in its task checkout, which removes in-place
+build artifacts such as compiled extension modules. Use `--skip-install` only
+for repositories that do not require in-place builds.
 
 ```text
 # Prepare one baseline and run its judge, without calling a model.

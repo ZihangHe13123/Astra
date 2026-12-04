@@ -30,6 +30,8 @@ def load_selected_sandbox_mode() -> str | None:
 
 
 def resolve_startup_sandbox_mode(env_mode: str) -> str:
+    if env_mode.strip().lower() in {"strict", "isolated", "transactional"}:
+        raise ValueError("Strict tasks require explicit input files. Use 'astra sandbox start FILE ...'.")
     selected = load_selected_sandbox_mode()
     if selected == "docker":
         return "true"
@@ -46,11 +48,17 @@ def save_selected_sandbox_mode(mode: str) -> Path:
 
 def execute_sandbox_command(router: SandboxRouter, args: list[str]) -> tuple[str, str]:
     action = args[0].lower() if args else "status"
+    if action == "strict":
+        help_text = ("Strict tasks run in a dedicated CLI workspace. From your project directory run "
+                "'astra sandbox start FILE ...', then use the ID with ask, call, review or discard. Add --allow-writeback at start to request a later operator-approved writeback. "
+                f"This chat uses {router.description}.")
+        return ("", help_text) if len(args) > 1 else (help_text, "")
     if action in {"status", "show"}:
         return (
             f"Sandbox: {'ON' if router.enabled else 'OFF'}\n"
             f"Execution backend: {router.description}\n"
-            "Use /sandbox on for Docker isolation or /sandbox off for guarded host execution.",
+            "Use /sandbox on for Docker isolation or /sandbox off for guarded host execution. "
+            "Use /sandbox strict for the isolated task CLI.",
             "",
         )
     try:

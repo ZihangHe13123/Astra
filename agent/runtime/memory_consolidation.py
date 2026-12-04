@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import logging
 
-from .memory_records import MemoryRecord, MemoryRecordRepository, _now
+from .memory_records import MemoryRecord, MemoryRecordRepository, _now, instant, validity_end
 
 logger = logging.getLogger(__name__)
 
@@ -36,14 +36,19 @@ class MemoryConsolidator:
         Records without valid_until (permanent facts) are never expired.
         """
         current = now or _now()
+        current_epoch = instant(current)
         expired_count = 0
         with self._repo._lock, self._repo._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            rows = db.execute(
-                "SELECT * FROM memory_records "
-                "WHERE status='active' AND valid_until != '' AND valid_until <= ?",
-                (current,),
-            ).fetchall()
+            # Same end as retrieval and the index use. An unreadable value is hidden
+            # from both but left active here: maintenance never acts on it.
+            rows = [
+                row for row in db.execute(
+                    "SELECT * FROM memory_records WHERE status='active' AND valid_until != ''"
+                ).fetchall()
+                if (end := validity_end(row["valid_until"])) is not None
+                and end != float("-inf") and end <= current_epoch
+            ]
             for row in rows:
                 record = self._repo._from_row(row)
                 metadata = dict(record.metadata)
@@ -72,10 +77,11 @@ class MemoryConsolidator:
         merged = 0
         with self._repo._lock, self._repo._connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            # Use the same validity rule as retrieval and expiry, excluding unreadable values.
             rows = db.execute(
                 "SELECT * FROM memory_records WHERE kind='observation' AND status='active' "
-                "AND valid_from<=? AND (valid_until='' OR valid_until>?) "
-                "ORDER BY created_at DESC, id DESC LIMIT 500", (now, now),
+                "AND valid_from<=? AND memory_holds(valid_until, ?) "
+                "ORDER BY created_at DESC, id DESC LIMIT 500", (now, instant(now)),
             ).fetchall()
             keepers: dict[tuple, MemoryRecord] = {}
             merged_ids: dict[str, list[str]] = {}

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Code editor acceptance</title>
+<style>
+  body { margin: 0; }
+  #host { width: 700px; height: 420px; position: relative; }
+</style>
+<div id="host"></div>
+<button id="outside">Outside editor</button>
+<output id="oracle" hidden></output>
+<script>
+'use strict';
+const params=new URLSearchParams(location.search);
+const host=document.querySelector('#host');
+const initial='class Solution {\npublic:\n    // original document\n};';
+const wrap=params.get('wrap')==='on';
+const packages='/vendor/node_modules/';
+
+function asset(url, stylesheet=false) {
+  return new Promise((resolve,reject)=>{
+    const el=document.createElement(stylesheet?'link':'script');
+    el.onload=resolve;
+    el.onerror=()=>reject(new Error('Could not load '+url));
+    if(stylesheet) {el.rel='stylesheet';el.href=url;}
+    else el.src=url;
+    document.head.append(el);
+  });
+}
+
+async function setup(kind) {
+  switch(kind) {
+    case 'monaco': {
+      const base=packages+'monaco-editor/min/vs';
+      await asset(base+'/loader.js');
+      require.config({paths:{vs:base}});
+      await new Promise((resolve,reject)=>require(['vs/editor/editor.main'],resolve,reject));
+      const ed=monaco.editor.create(host,{value:initial,language:'cpp',wordWrap:wrap?'on':'off'});
+      return {doc:()=>ed.getValue(),cursor:()=>ed.getModel().getOffsetAt(ed.getPosition()),
+        undo:()=>ed.getModel().undo()};
+    }
+    case 'cm5': {
+      const base=packages+'codemirror/';
+      await asset(base+'lib/codemirror.css',true);
+      await asset(base+'lib/codemirror.js');
+      await asset(base+'mode/clike/clike.js');
+      await asset(base+'addon/edit/closebrackets.js');
+      const ed=CodeMirror(host,{value:initial,mode:'text/x-c++src',autoCloseBrackets:true,
+        lineNumbers:true,lineWrapping:wrap});
+      ed.setSize('100%','100%');
+      return {doc:()=>ed.getValue(),cursor:()=>ed.indexFromPos(ed.getCursor())};
+    }
+    case 'cm6': {
+      const {EditorView,basicSetup}=await import('/vendor/codemirror-6.0.1.bundle.mjs');
+      const extensions=[basicSetup,EditorView.theme({'&':{height:'100%'},'.cm-scroller':{overflow:'auto'}})];
+      if(wrap) extensions.push(EditorView.lineWrapping);
+      const ed=new EditorView({doc:initial,parent:host,extensions});
+      return {doc:()=>ed.state.doc.toString(),cursor:()=>ed.state.selection.main.head};
+    }
+    case 'ace': {
+      await asset(packages+'ace-builds/src-min-noconflict/ace.js');
+      const ed=ace.edit(host,{value:initial});
+      ed.session.setUseWrapMode(wrap);
+      return {doc:()=>ed.getValue(),cursor:()=>ed.session.doc.positionToIndex(ed.getCursorPosition(),0)};
+    }
+    default: throw new Error('Unknown editor');
+  }
+}
+
+(async()=>{
+  const api=await setup(params.get('editor'));
+  const keys=[];
+  let pastes=0;
+  document.addEventListener('keydown',e=>{
+    if(host.contains(e.target) && e.code==='KeyA') keys.push({ctrl:e.ctrlKey,meta:e.metaKey});
+  },true);
+  document.addEventListener('paste',e=>{if(host.contains(e.target)) pastes++;},true);
+  // Only the fixture owns model access. The page helper uses its normal isolated world.
+  document.addEventListener('fixture-inspect',()=>{
+    document.querySelector('#oracle').dataset.state=JSON.stringify({doc:api.doc(),cursor:api.cursor(),keys,pastes});
+  });
+  if(api.undo) document.addEventListener('fixture-undo',async()=>{
+    await api.undo();document.documentElement.dataset.undo='done';
+  },{once:true});
+  document.querySelector('#outside').focus({preventScroll:true});
+  await document.fonts.ready;
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  document.documentElement.dataset.fixture='ready';
+})().catch(error=>{document.documentElement.dataset.fixture=String(error);});
+</script>
+</html>

@@ -96,10 +96,11 @@ class ClaudeCodeError(LLMResponseError):
         return "claude_code_failed"
 
 
-def claude_command() -> str | None:
+def claude_command(*, search_path: str | None = None) -> str | None:
     """The official CLI: an explicit path, then PATH, then the native installer's location."""
     configured = os.getenv(COMMAND_ENV, "").strip()
-    candidates = [configured] if configured else [shutil.which("claude") or "", str(Path.home() / ".local/bin/claude")]
+    candidates = [configured] if configured else [shutil.which("claude", path=search_path) or "",
+                                                  str(Path.home() / ".local/bin/claude")]
     return next((c for c in candidates if c and os.path.isfile(c) and os.access(c, os.X_OK)), None)
 
 
@@ -517,9 +518,14 @@ class ClaudeCodeProvider:
     cache_marker = True
     thinking_display = True
 
-    def __init__(self, config, *, command: str | None = None):
+    def __init__(self, config, *, command: str | None = None,
+                 private_workspace: str | None = None, search_path: str | None = None,
+                 config_directory: str | None = None):
         self.config = config
         self.command = command
+        self.private_workspace = private_workspace
+        self.search_path = search_path
+        self.config_directory = config_directory
         self._estimate_calibration = 1.0
         # The concrete model the CLI resolved the alias to, known after its first request. Astra only
         # reports it to the UI: it never enters a request, so the cached prefix is untouched.
@@ -540,8 +546,12 @@ class ClaudeCodeProvider:
             # reasoning; billing counts the thinking either way. The Agent SDK's thinking.display.
             arguments += ["--thinking-display", "summarized"]
         if bridged:
+            bridge_args = [BRIDGE, os.path.join(files, "tools.json")]
+            if self.private_workspace is not None:
+                # The strict task's metadata-only bridge uses the installed interpreter and stdlib.
+                bridge_args = ["-I", "-S", str(Path(BRIDGE).resolve()), bridge_args[1]]
             servers = {"mcpServers": {BRIDGE_NAME: {"command": sys.executable,
-                                                    "args": [BRIDGE, os.path.join(files, "tools.json")],
+                                                    "args": bridge_args,
                                                     "alwaysLoad": True}}}
             arguments += ["--mcp-config", json.dumps(servers)]
         effort = str(getattr(self.config, "reasoning_effort", "") or "").strip().lower()
@@ -588,7 +598,9 @@ class ClaudeCodeProvider:
         return turns, True
 
     async def _stream(self, messages, tools, tool_choice) -> AsyncGenerator[dict, None]:
-        command = self.command or claude_command()
+        command = self.command
+        if not command:
+            command = claude_command() if self.search_path is None else claude_command(search_path=self.search_path)
         if command is None:
             raise ClaudeCodeError("Claude Code CLI not found. " + LOGIN_HINT)
         bridged = _bridged([t for t in tools or [] if isinstance(t, dict)])
@@ -602,14 +614,22 @@ class ClaudeCodeProvider:
             # Without turn-by-turn replay and Astra's breakpoint the CLI reads all of it uncached,
             # also when a fallback has just switched one of them off for this request's retry.
             raise ClaudeCodeError("Not sent: Claude Code would not read this conversation from its cache.")
-        with tempfile.TemporaryDirectory(prefix="astra-claude-code-") as files:
+        with tempfile.TemporaryDirectory(prefix="astra-claude-code-", dir=self.private_workspace) as files:
             Path(files, "system.md").write_text(system_prompt(prepared, listed) or "You are a helpful assistant.",
                                                 encoding="utf-8")
             if listed:
                 Path(files, "tools.json").write_text(json.dumps(listed, ensure_ascii=False), encoding="utf-8")
             launched = time.perf_counter()
+            environment = child_environment()
+            if self.search_path is not None:
+                environment["PATH"] = self.search_path
+            if self.private_workspace is not None:
+                environment["TMPDIR"] = self.private_workspace
+                environment.pop("CLAUDE_CONFIG_DIR", None)
+            if self.config_directory is not None:
+                environment["CLAUDE_CONFIG_DIR"] = self.config_directory
             process = await asyncio.create_subprocess_exec(
-                *self._arguments(command, files, bool(listed)), cwd=workspace(), env=child_environment(),
+                *self._arguments(command, files, bool(listed)), cwd=self.private_workspace or workspace(), env=environment,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True, limit=64 * 1024 * 1024)
             try:
@@ -832,7 +852,8 @@ class ClaudeCodeProvider:
         # thing to a request for no thinking: a summary would otherwise think as hard as the conversation.
         effort = reasoning_effort or (EFFORTS[0] if disable_thinking else self.config.reasoning_effort)
         config = replace(self.config, reasoning_effort=effort)
-        provider = type(self)(config, command=self.command)
+        provider = type(self)(config, command=self.command, private_workspace=self.private_workspace,
+                              search_path=self.search_path, config_directory=self.config_directory)
         if request_timeout:
             return await asyncio.wait_for(provider.chat(messages, tools), request_timeout)
         return await provider.chat(messages, tools)

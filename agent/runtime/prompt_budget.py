@@ -56,14 +56,20 @@ def prompt_token_budget(context_limit: int, max_tokens: int, *, model: str = "",
     reserve, without the additional 50% proactive threshold used by other
     models. Claude Code models stop at CLAUDE_CODE_COMPACT_TOKENS when half their
     window is more; Claude API models keep the half. A model's own
-    auto_compact_token_limit replaces all three rules.
+    auto_compact_token_limit replaces all three rules, except that on Claude Code
+    (where it comes from the claude_code_compact_tokens setting, for every model
+    of the route) it only moves that line: half the window still caps it, so a
+    200K Haiku keeps compacting at 100K.
     Preserve the configured completion allowance (with an 8K minimum),
     scaling the reserve down only when it would consume the entire window.
     """
     limit = max(2, int(context_limit))
     completion_safe = completion_safe_limit(limit, max_tokens)
     if auto_compact_token_limit is not None:
-        return min(completion_safe, max(1, int(auto_compact_token_limit)))
+        configured = max(1, int(auto_compact_token_limit))
+        if provider == "claude-code":
+            return min(completion_safe, max(1, limit // 2), configured)
+        return min(completion_safe, configured)
     model_id = model.strip().lower().rsplit("::", 1)[-1].rsplit("/", 1)[-1]
     if provider == "openai-codex" or model_id.startswith(("gpt-", "chatgpt-")):
         return completion_safe

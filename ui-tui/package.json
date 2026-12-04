@@ -5,8 +5,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/index.tsx --bundle --platform=node --format=esm --outfile=dist/tui.mjs",
+    "build": "esbuild src/index.tsx --bundle --platform=node --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=dist/tui.mjs",
     "prebuild": "npm --prefix ../ui-core run build && tsc --noEmit",
+    "check:bundle": "node scripts/check-bundle.mjs",
     "start": "tsx src/index.tsx",
     "dev": "tsx src/index.tsx",
     "preview:layout": "tsx src/layout-preview.tsx",

@@ -221,7 +221,7 @@ def _catalog_windows_may_overlap(first, second):
 
 
 def window_transition(apps, bundle_id, old_identity, prior_identities, *, parent_identity=None,
-                      dialog_document=None, observed_origin=None):
+                      dialog_document=None, observed_origin=None, probe_search_notice=False):
     """Return catalog evidence and an observation suggestion, never a selected target."""
     matches = [a for a in apps[:100] if isinstance(a, Mapping) and bundle_id and a.get("bundle_id") == bundle_id]
     if len(matches) > 1:
@@ -259,6 +259,12 @@ def window_transition(apps, bundle_id, old_identity, prior_identities, *, parent
     candidate = new[0] if len(new) == 1 and not owner(new[0]) else None
     if new and all(owner(w) and owner(w) != old_identity for w in new):
         result["observation_reason"] = "sheet_belongs_to_other_window"
+        if probe_search_notice and len(new) == 1:
+            previous_bindable = {w.get("window_identity_ref") for w in windows if w.get("bindable") is True}
+            if (old_identity in previous_bindable and owner(new[0]) in prior_identities
+                    and owner(new[0]) in previous_bindable and not new[0].get("title")):
+                candidate = new[0]
+                result["observation_reason"] = "wps_search_notice"
     if present:
         attached = [w for w in new if owner(w) == old_identity]
         if len(attached) == 1:

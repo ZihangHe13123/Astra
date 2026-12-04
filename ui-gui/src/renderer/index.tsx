@@ -8,7 +8,7 @@ import { responseControlsBusy, responseOperationActive, type ResponseSource, typ
 import { EarlierResponseVersions, type ResponseControls } from "./response-versions.js";
 import "./response-versions.css";
 import { modelDisplayName } from "@astra/ui-core/model-label";
-import type { CommandDescription, CreateSessionOptions, Preferences, SessionEntry } from "../bridge.js";
+import { channelSessionLabel, type CommandDescription, type CreateSessionOptions, type Preferences, type SessionEntry } from "../bridge.js";
 import { Approval, CommandPalette, Modal, ModelPicker, ModelSettings, Question } from "./controls.js";
 import { Details, type Panel } from "./details.js";
 import { docPathFromTool, latestDoc } from "./doc-preview.js";
@@ -34,6 +34,7 @@ import { JobsPanel } from "./jobs-page.js";
 import { ActivityPanel } from "./activity-page.js";
 import { MemoryPanel } from "./memory-page.js";
 import { ApprovalRules } from "./approval-rules.js";
+import { approvalTierChoices } from "./approval-tier.js";
 import { usageStatus } from "./usage-view.js";
 import { voiceAnswer, voiceButton, voiceNotice, withVoiceOptions } from "./voice-state.js";
 import { autoTitle, mismatchRetry, openingFolder, projectLabel, sessionTitle, sidebarGroups } from "./sidebar.js";
@@ -58,6 +59,7 @@ function App() {
   const [active, setActive] = useState("");
   const [history, setHistory] = useState<SessionEntry[]>([]);
   const [preview, setPreview] = useState<any>();
+  const previewChannel = channelSessionLabel(preview?.session_id);
   const [missing, setMissing] = useState<{ session: string; mode: string; folder: string }>();
   const [workspace, setWorkspace] = useState("");
   const [nativeCapture, setNativeCapture] = useState({ connection: "disconnected", enabled: false });
@@ -111,6 +113,8 @@ function App() {
   const [opening, setOpening] = useState(false);
   const fail = useCallback((e: unknown) => setToast(e instanceof Error ? e.message : String(e)), []);
   const state = states[active];
+  const approvalTier = state?.approvalTier ?? "manual";
+  const approvalLabel = (approvalTierChoices.find(choice => choice.tier === approvalTier) ?? approvalTierChoices[0]).label;
   const missingPreview = missing?.session === preview?.session_id && missing?.mode === preview?.mode ? missing : undefined;
   const logCandidate = preview ? { name: preview.session_id as string, mode: preview.mode as string } : state && !state.isDraft ? { name: state.session, mode: state.mode } : undefined;
   const logSession = logCandidate?.name && supportsSessionLog(logCandidate.mode) ? logCandidate : undefined;
@@ -269,6 +273,10 @@ function App() {
     }).catch(e => { if (request === historyRequest.current) { setHistoryLoading(false); fail(e); } });
   };
   const create = async (options: CreateSessionOptions = {}) => {
+    if (options.session && channelSessionLabel(options.session)) {
+      showHistory(options.session, options.mode || "work", true);
+      return;
+    }
     const request = ++historyRequest.current;
     setOpening(true);
     try {
@@ -505,6 +513,10 @@ function App() {
   };
   const attach = (paths: string[]) => setPrefs(old => ({ ...old, attachments: { ...old.attachments, [key]: [...new Set([...(old.attachments[key] || []), ...paths])] } }));
   const browse = (entry: SessionEntry) => {
+    if (channelSessionLabel(entry.name)) {
+      showHistory(entry.name, entry.mode, true);
+      return;
+    }
     const matches = Object.values(states).filter(s => s.session === entry.name && s.mode === entry.mode);
     const open = matches.find(s => s.status !== "disconnected") || matches.at(-1);
     if (!open) { showHistory(entry.name, entry.mode, true); return; }
@@ -722,6 +734,7 @@ function App() {
           {!preview && voiceLine && <div className="connection-status" role="status"><span>{voiceLine.text}</span>{voiceLine.action === "stop" ? <button onClick={() => { void send({ type: "command", cmd: "/voice stop" }); }}>停止朗读</button> : <button onClick={() => { void openVoice(); }}>语音设置</button>}</div>}
           {!preview && appshotUnavailable && <div className="connection-status" role="status"><span>窗口捕获暂不可用，不影响对话。</span><button onClick={() => { void window.astra.appshot(active, "command", "/appshot status").catch(fail); }}>检查连接</button></div>}
           {preview ? <div className="history-banner">
+            {previewChannel ? <span>这是{previewChannel}对话，回复请在{previewChannel === "渠道" ? "对应渠道" : previewChannel}里发。</span> : <>
             <span>{missingPreview ? `原文件夹 ${missingPreview.folder} 不在了。` : <>{preview.locatedFromLog ? "只读定位窗口，显示该记录附近的消息。" : "只读浏览历史，不会启动模型。"}{preview.response_versions?.groups?.some((group: ResponseGroup) => group.versions.filter(v => v.status === "completed").length > 1) && " 有已保存的回复版本，继续会话后可切换。"}</>}</span>
             {preview.locatedFromRuntime && states[preview.locatedFromRuntime] && <button onClick={() => select(preview.locatedFromRuntime)}>返回已打开的会话</button>}
             {missingPreview ? <button className="primary" onClick={() => {
@@ -730,6 +743,7 @@ function App() {
             }}>在当前项目继续 <ArrowUp size={14}/></button> : <button className="primary" onClick={() => {
               void create({ session: preview.session_id, mode: preview.mode, workspace: openingFolder(history, prefs.workspaces, workspace, preview.session_id, preview.mode) }).catch(fail);
             }}>继续此会话 <ArrowUp size={14}/></button>}
+            </>}
           </div> : <div className="composer" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); attach(window.astra.droppedPaths([...e.dataTransfer.files])); }}>
             {!!state?.info.gui_appshot?.attachments?.length && <div className="attachment-list">{state.info.gui_appshot.attachments.map((a: UIEvent) => <span key={a.id}>{a.label}<button className="icon" aria-label="移除窗口捕获" onClick={() => { void window.astra.appshot(active, "remove", a.id).catch(fail); }}><X size={12}/></button></span>)}</div>}
             {state?.info.gui_appshot?.pending && <div className="attachment-list"><span>窗口捕获：{state.info.gui_appshot.pending.status === "unknown" ? "接收状态未知" : "等待接收确认"}</span><button onClick={() => command("/appshot pending status")}>查询状态</button><button onClick={() => command("/appshot pending discard")}>丢弃附件</button></div>}
@@ -743,7 +757,11 @@ function App() {
                 if (window.astra.upload && pasted.length) { e.preventDefault(); void window.astra.upload(pasted).then(attach).catch(fail); return; }
                 if ([...e.clipboardData.items].some(i => i.type.startsWith("image/"))) { e.preventDefault(); void window.astra.clipboardImage().then(p => { if (p) attach([p]); }).catch(fail); } }}/></div>
             {/* Settings on the left, the model and sending on the right. On a phone the two switches keep only their icons. */}
-            <div className="composer-bottom"><div className="composer-tools">{(!window.astra.remote || window.astra.upload) && <button className="icon composer-attach" aria-label="添加附件" title="添加附件" onClick={() => { void window.astra.choose("files").then(attach).catch(fail); }}><Plus size={18}/></button>}<button className={`permission ${state?.info.yolo_status?.yolo ? "yolo" : ""}`} onClick={() => { void openSessionSettings("permissions"); }} title="工具审批设置">{state?.info.yolo_status?.yolo ? <ShieldAlert size={15}/> : <ShieldCheck size={15}/>}<span>{state?.info.yolo_status?.yolo ? "完全访问" : "按需审批"}</span></button>{usage && <span className={`usage-status small ${usage.over ? "over" : "muted"}`} title="今天全部对话、微信和定时任务的模型用量">{usage.text}</span>}{voiceControl && <button className={`permission voice ${voiceControl.on ? "on" : ""}`} onClick={() => { void openVoice(); }} title="语音朗读设置">{voiceControl.on ? <Volume2 size={15}/> : <VolumeX size={15}/>}<span>{voiceControl.label}</span></button>}</div>
+            <div className="composer-bottom"><div className="composer-tools">{(!window.astra.remote || window.astra.upload) && <button className="icon composer-attach" aria-label="添加附件" title="添加附件" onClick={() => { void window.astra.choose("files").then(attach).catch(fail); }}><Plus size={18}/></button>}
+              <button className={`permission ${approvalTier === "yolo" ? "yolo" : ""}`} onClick={() => { void openSessionSettings("permissions"); }} title="工具审批设置">
+                {approvalTier === "yolo" ? <ShieldAlert size={15}/> : <ShieldCheck size={15}/>}<span>{approvalLabel}</span>
+              </button>
+              {usage && <span className={`usage-status small ${usage.over ? "over" : "muted"}`} title="今天全部对话、微信和定时任务的模型用量">{usage.text}</span>}{voiceControl && <button className={`permission voice ${voiceControl.on ? "on" : ""}`} onClick={() => { void openVoice(); }} title="语音朗读设置">{voiceControl.on ? <Volume2 size={15}/> : <VolumeX size={15}/>}<span>{voiceControl.label}</span></button>}</div>
               <div className="composer-send"><div className="model-choice"><button className="model-button" title={model?.served_model ? `${model.model}（实际：${model.served_model}）` : undefined} onClick={() => { void openModels(); }}><span>{model?.model && model.model !== "none" ? modelDisplayName(model.model, model.served_model) : "选择模型"}</span><ChevronDown size={13}/></button>
                 <span className="effort-picker" title="推理强度"><Brain size={13}/><span aria-hidden="true">{EFFORTS.find(([value]) => value === (model?.reasoning_effort || "high"))?.[1] ?? model?.reasoning_effort}</span><ChevronDown size={12}/><select aria-label="推理强度" value={model?.reasoning_effort || "high"} disabled={!model?.reasoning_effort} onChange={e => command(`/mode ${e.target.value}`)}>{EFFORTS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></span></div>
                 {(responsePending || state?.busy && !draft.trim() && !files.length && !hasAppshot) ? <button className="send" aria-label="停止" onClick={() => command("/cancel")}><Square size={16} fill="currentColor"/></button> : <button className="send" aria-label="发送" disabled={sending || opening || responsePending || (!draft.trim() && !files.length && !hasAppshot)} onClick={() => { void submit(); }}><ArrowUp size={19}/></button>}
@@ -770,7 +788,11 @@ function App() {
     }}/></Modal>}
     {modal === "voice" && <VoiceSettings status={voiceStatus} ready={state?.status === "ready"} run={cmd => { void send({ type: "command", cmd }); }} close={() => setModal(undefined)}/>}
     {modal === "permissions" && <Modal title="权限与对话模式" close={() => setModal(undefined)}><div className="form"><h3>工具审批</h3><p className="muted small">控制工具操作是否需要你确认。</p>
-      <div className="choice-grid">{[{ value: false, name: "按需审批", description: "按现有权限规则确认操作" }, { value: true, name: "完全访问", description: "自动批准符合条件的操作；发送草稿和借用前台仍须单独确认" }].map(option => <button key={option.name} disabled={state?.status !== "ready"} aria-pressed={!!state?.info.yolo_status?.yolo === option.value} className={!!state?.info.yolo_status?.yolo === option.value ? "selected" : ""} onClick={() => { setModal(undefined); void command(`/yolo ${option.value ? "on" : "off"}`); }}><strong>{option.name}</strong><small>{option.description}</small></button>)}</div>
+      <div className="choice-grid">{approvalTierChoices.map(option => <button key={option.tier} disabled={state?.status !== "ready"}
+        aria-pressed={approvalTier === option.tier} className={approvalTier === option.tier ? "selected" : ""}
+        onClick={() => { setModal(undefined); void command(option.command); }}>
+        <strong>{option.label}</strong><small>{option.description}</small>
+      </button>)}</div>
       {!window.astra.remote && <ApprovalRules fail={fail}/>}
       <h3>对话模式</h3><div className="choice-grid">{modeChoices(localDefinition).map(option => <button key={option.mode} disabled={state?.status !== "ready" || !!state?.busy || option.mode === state?.mode || state?.mode !== "work" && option.mode !== "work"} aria-pressed={option.mode === (state?.mode || "work")} onClick={() => { void changeMode(option.mode); }}><strong>{option.label}</strong><small>{option.description}</small></button>)}</div>
       {state?.mode && state.mode !== "work" && <p className="muted small">先返回通用模式，再选择其他模式。</p>}
@@ -778,7 +800,7 @@ function App() {
     </div></Modal>}
     {modal === "settings" && <Modal title="设置" close={() => setModal(undefined)}><div className="form"><h3>外观</h3><div className="theme-choices">{[{ name: "system", label: "跟随系统", icon: Monitor }, { name: "light", label: "浅色", icon: Sun }, { name: "dark", label: "深色", icon: Moon }].map(t => <button key={t.name} className={prefs.theme === t.name ? "selected" : ""} onClick={() => savePrefs({ theme: t.name })}><t.icon size={18}/>{t.label}</button>)}</div><div className="theme-grid">{DESKTOP_THEME_NAMES.filter(name => !(PLAIN_THEMES as readonly string[]).includes(name)).map(name => { const theme = desktopTheme(name); return <button key={name} aria-pressed={prefs.theme === name} className={prefs.theme === name ? "selected" : ""} onClick={() => savePrefs({ theme: name })}><span className="theme-swatch" aria-hidden="true" style={{ background: theme.colors["--bg"], borderColor: theme.colors["--frame"] }}>{["--accent", "--accent-2", "--value"].map(key => <i key={key} style={{ background: theme.colors[key] }}/>)}</span><span>{theme.label}</span></button>; })}</div>
       <label className="option"><input type="checkbox" checked={prefs.timeline} onChange={e => savePrefs({ timeline: e.target.checked })}/>显示消息时间</label>
-      <MemoryReviewSettings status={reviewStatus} ready={sessionReady} run={cmd => { void send({ type: "command", cmd }); }} review={() => { setModal(undefined); void command("/memory proposals"); }}/>
+      <MemoryReviewSettings status={reviewStatus} ready={sessionReady} models={state?.info.model_info?.models} run={cmd => { void send({ type: "command", cmd }); }} review={() => { setModal(undefined); void command("/memory proposals"); }}/>
       <WeixinSettings status={state?.info.weixin_status} ready={sessionReady} models={state?.info.model_info?.models} run={cmd => { void send({ type: "command", cmd }); }}/>
       {window.astra.remote ? <><h3>手机</h3><p className="muted small">这台手机已配对，正在远程使用 Mac 上的 Astra。在 Mac 的“设置 → 手机”里可以移除它。</p>
         {window.astra.notifications && <PhoneNotifications notifications={action => window.astra.notifications!(action)}/>}</>

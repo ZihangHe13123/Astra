@@ -1,5 +1,58 @@
 import React from "react";
-import { jobModelOptions, jobState, resultLabel, resultText, targetsLabel, timeLabel, type JobsOverview } from "./jobs-view.js";
+import { jobModelOptions, jobState, resultLabel, resultText, targetsLabel, timeLabel, type JobsOverview, type FollowupsView, type FollowupItem, type ModelEntry } from "./jobs-view.js";
+
+type JobsAction = Parameters<typeof window.astra.jobs>[0];
+type Act = (action: JobsAction, value?: string, extra?: string) => Promise<void>;
+
+function ResearchDetails({ item }: { item: FollowupItem }) {
+  if (!item.window) return null;
+  return <div className="small">
+    <div>检查窗口 {item.window.from} 至 {item.window.to}</div>
+    <div>{[item.closed_reason ? "" : `${item.plan_how} ${item.plan_at}`, item.checks,
+      ...(item.flags ?? [])].filter(Boolean).join(" · ")}</div>
+    {item.last_report_at && <div>上次有新消息 {item.last_report_at}</div>}
+  </div>;
+}
+
+export function FollowupsSection({ view, models = [], busy, act }: {
+  view: FollowupsView; models?: ModelEntry[]; busy: boolean; act: Act;
+}) {
+  const { status } = view;
+  const model = status.model;
+  const reasons: Record<string, string> = { no_model: "尚未选择模型", model_unavailable: "模型不可用",
+    model_unsupported: "此提供方不支持跟进规划", key_missing: "缺少模型密钥" };
+  return <section className="followups">
+    <h3>正在跟进</h3>
+    <div className="job-actions">
+      <label>跟进 <select aria-label="跟进开关" disabled={busy} value={status.mode} onChange={e => void act("followups-mode", e.target.value)}>
+        <option value="on">开启</option><option value="off">关闭</option></select></label>
+      <label>后台跟进 <select aria-label="后台跟进开关" disabled={busy} value={status.research ?? "on"}
+        onChange={e => void act("followups-research", e.target.value)}>
+        <option value="on">开启</option><option value="off">关闭</option></select></label>
+      <label>模型 <select aria-label="跟进模型" disabled={busy} value={status.following ? "default" : model.model}
+        onChange={e => void act("followups-model", e.target.value)}>
+        <option value="default">跟随记忆整理</option>
+        {models.map(m => typeof m.key === "string" && m.key && <option key={m.key} value={m.key}>{String(m.name || m.key)}</option>)}
+        {!status.following && model.model && !models.some(m => m.key === model.model) &&
+          <option value={model.model}>{model.model_label || model.model}</option>}
+      </select></label>
+      <label>思考 <select aria-label="跟进思考" disabled={busy} value={status.reasoning} onChange={e => void act("followups-reasoning", e.target.value)}>
+        <option value="off">off</option><option value="high">high</option></select></label>
+      {status.grant_source === "consolidation" ? <span>沿用记忆整理的授权</span>
+        : status.grant_source === "followups" ? <button disabled={busy} onClick={() => void act("followups-revoke")}>撤销</button>
+        : model.egress === "needed" && <button disabled={busy} onClick={() => void act("followups-allow", model.destination_id)}>允许发送到 {model.endpoint_host}</button>}
+    </div>
+    {reasons[model.reason] && <p className="muted small">{reasons[model.reason]}</p>}
+    <p className="muted small">未结束 {status.open} · 今日规划 {status.attempts_today}/24 · 今日推送 {status.pushes_today}/3 · 今日检查 {status.checks_today ?? 0}/5</p>
+    <ul className="job-list">{view.open.map(item => <li key={item.id} className="job-row">
+      <div className="job-head"><strong>{item.what}</strong><span>{item.kind} · {item.state}</span></div>
+      {item.window ? <ResearchDetails item={item}/> : <div className="small">{item.event_at} · {item.plan_how}（{item.plan_at}）</div>}
+      <button disabled={busy} onClick={() => void act("followups-dismiss", item.id)}>不用跟进了</button>
+    </li>)}</ul>
+    {view.closed.length > 0 && <><h4>最近结束</h4><ul>{view.closed.map(item =>
+      <li key={item.id}>{item.what} · {item.closed_reason}{item.window && <ResearchDetails item={item}/>}</li>)}</ul></>}
+  </section>;
+}
 
 /**
  * Scheduled jobs and their results. Read from the `jobs` query; the person's own changes go through
@@ -7,6 +60,7 @@ import { jobModelOptions, jobState, resultLabel, resultText, targetsLabel, timeL
  */
 export function JobsPanel({ fail, models }: { fail: (error: unknown) => void; models?: { key?: unknown; name?: unknown; provider?: unknown }[] }) {
   const [view, setView] = React.useState<JobsOverview>();
+  const [notice, setNotice] = React.useState("");
   const [open, setOpen] = React.useState<string>();
   const [busy, setBusy] = React.useState(false);
   const [quiet, setQuiet] = React.useState({ start: "23:00", end: "08:00" });
@@ -22,10 +76,16 @@ export function JobsPanel({ fail, models }: { fail: (error: unknown) => void; mo
   }, [load, fail]);
   const act = async (action: Parameters<typeof window.astra.jobs>[0], value?: string, extra?: string) => {
     setBusy(true);
-    try { await window.astra.jobs(action, value, extra); await load(); } catch (error) { fail(error); } finally { setBusy(false); }
+    try {
+      const result = await window.astra.jobs(action, value, extra);
+      setNotice(typeof result?.message === "string" ? result.message : "");
+      await load();
+    } catch (error) { fail(error); } finally { setBusy(false); }
   };
   if (!view) return <p className="muted small">正在读取定时任务…</p>;
   return <div className="jobs-page">
+    {view.followups && !window.astra.notifications && <FollowupsSection view={view.followups} models={models} busy={busy} act={act}/>}
+    {notice && <p role="status">{notice}</p>}
     <p className="muted small">在对话里说「每天早上 8 点提醒我……」「工作日看看……有新的才告诉我」，Astra 会请你批准后建好。桌面端开着（包括在托盘里）时它们按时运行，结果发到你选的地方，这里都留一份。</p>
     <h3>任务</h3>
     {!view.jobs.length && <p className="muted small">还没有定时任务。</p>}

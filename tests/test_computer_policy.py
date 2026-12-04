@@ -434,6 +434,30 @@ def test_coordinate_pointer_approval_cannot_launder_child_risk_through_broad_tar
     assert decision.risk.value == "high_impact"
 
 
+@pytest.mark.parametrize("title, label, reason", [
+    ("另存为", "copies", "keyword_window_title"),
+    ("Document", "发送", "keyword_element"),
+    ("另存为", "发送", "keyword_element"),
+])
+def test_coordinate_risk_reason_separates_the_window_title_from_its_controls(title, label, reason):
+    from agent.runtime.computer_policy import classify_computer_batch, trusted_action_elements
+
+    elements = {
+        "window": {"role": "AXWindow", "title": title, "bounds": {"x": 0, "y": 0, "width": 100, "height": 100}},
+        "control": {"role": "AXRow" if label == "copies" else "AXButton", "label": label,
+                    "bounds": {"x": 10, "y": 10, "width": 40, "height": 20}},
+        "icon": {"role": "AXImage", "bounds": {"x": 12, "y": 12, "width": 16, "height": 16}},
+    }
+    trusted = context("com.kingsoft.wpsoffice.mac", title=title, elements=elements)
+    action = {"type": "click", "x": 15, "y": 15, "target_element_ref": "icon"}
+    hits = trusted_action_elements(trusted, action)
+    assert any(hit is elements["window"] for hit in hits)
+    assert any(hit is elements["control"] for hit in hits)
+    decision = classify_computer_batch(trusted, [action])
+    assert decision.risk.value == "high_impact"
+    assert decision.reasons == {reason}
+
+
 def test_scopes_are_bound_to_session_bundle_window_and_exact_high_impact_batch():
     from agent.runtime.computer_policy import classify_computer_batch
 
@@ -1374,3 +1398,36 @@ def test_panel_ax_capability_requires_exact_wps_version_and_is_separate_from_pid
     else:
         with pytest.raises(compatibility.CompatibilityRegistryError, match="WPS panel AX"):
             compatibility.exact_dispatch_compatibility(bundle, version, "wps_panel_ax")
+
+
+@pytest.mark.parametrize(("bundle", "version", "capability", "accepted"), [
+    ("com.kingsoft.wpsoffice.mac", "12.1.26026", {"backend": "ax_open", "enabled_actions": ["open"]}, True),
+    ("com.kingsoft.wpsoffice.mac", "12.1.26026", {"backend": "ax_open"}, False),
+    ("com.kingsoft.wpsoffice.mac", "12.1.26026", {"backend": "ax_open", "enabled_actions": ["open", "open"]}, False),
+    ("com.kingsoft.wpsoffice.mac", "12.1.26026", {"backend": "ax_open", "enabled_actions": ["press"]}, False),
+    ("com.kingsoft.wpsoffice.mac", "12.1.26026",
+     {"backend": "ax_open", "enabled_actions": ["open"], "requires_active": False}, False),
+    ("com.kingsoft.wpsoffice.mac", "12.1.26027", {"backend": "ax_open", "enabled_actions": ["open"]}, False),
+    ("com.example.editor", "12.1.26026", {"backend": "ax_open", "enabled_actions": ["open"]}, False),
+])
+def test_ax_open_compatibility_is_exact_and_independent_of_pid(tmp_path, monkeypatch, bundle, version, capability, accepted):
+    from agent.runtime import macos_computer_compatibility as compatibility
+
+    path = tmp_path / "compatibility.json"
+    path.write_text(json.dumps({"schema_version": 2, "applications": [{
+        "bundle_id": bundle, "app_version": version, "capabilities": [
+            {"backend": "foreground_keyboard", "enabled_actions": ["text"],
+             "allowed_key_chords": ["return"], "allow_text_entry": True},
+            capability,
+            *([{"backend": "wps_panel_ax", "enabled_actions": ["text", "press"]}] if accepted else []),
+        ],
+    }]}))
+    path.chmod(0o600)
+    monkeypatch.setattr(compatibility, "_REGISTRY_PATH", path)
+    if accepted:
+        cell = compatibility.exact_dispatch_compatibility(bundle, version, "ax_open")
+        assert cell is not None and cell.enabled_actions == {"open"}
+        assert not compatibility.enabled_pid_actions(bundle, version)
+    else:
+        with pytest.raises(compatibility.CompatibilityRegistryError):
+            compatibility.exact_dispatch_compatibility(bundle, version, "foreground_keyboard")

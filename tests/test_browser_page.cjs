@@ -7,7 +7,7 @@ const path = require('node:path');
 function fixture(html, {insecure = false} = {}) {
   const dom = new JSDOM(html, {url:'https://example.org/', runScripts:'outside-only', pretendToBeVisual:true});
   // jsdom has no layout engine; supply nonzero geometry, retaining CSS visibility checks.
-  dom.window.Element.prototype.getClientRects = function(){ return [{width:100,height:20}]; };
+  dom.window.Element.prototype.getClientRects = function(){ return [new dom.window.DOMRect(0,0,100,20)]; };
   if (insecure) Object.defineProperty(dom.window.crypto, 'randomUUID', {value:undefined});
   const source = path.join(__dirname,'../browser-control-extension/page.js');
   if(fs.existsSync(source)) dom.window.eval(fs.readFileSync(source,'utf8'));
@@ -38,7 +38,7 @@ test('file controls under hidden containers remain discoverable without hiding a
 function frameForm(w, id, html) {
   const frame=w.document.createElement('iframe');frame.id=id;w.document.body.append(frame);
   const doc=frame.contentDocument;doc.body.innerHTML=html;
-  doc.defaultView.Element.prototype.getClientRects=function(){return [{width:100,height:20}]};
+  doc.defaultView.Element.prototype.getClientRects=function(){return [new doc.defaultView.DOMRect(0,0,100,20)]};
   return doc;
 }
 
@@ -171,7 +171,8 @@ test('detach and reinsert invalidates old element identity',async()=>{
 });
 test('post-dispatch exception is unknown and never retried',async()=>{
   const w=fixture('<button>Go</button>');let n=0;
-  w.document.querySelector('button').click=()=>{n++;throw new Error('Lost context')};
+  const button=w.document.querySelector('button');
+  button.click=button.dispatchEvent=()=>{n++;throw new Error('Lost context')};
   assert.equal((await w.__astraBrowserPage('click',{selector:'button'})).status,'unknown_outcome');assert.equal(n,1);w.close();
 });
 test('probe combines conditions and preserves snapshot refs',async()=>{
@@ -460,4 +461,1027 @@ test('option lists are bounded in reads and failures',async t=>{
     assert.equal(r.options.length,100);assert.equal(r.optionsTruncated,true);assert.equal(r.optionCount,130);
     assert.ok(r.options.every(o=>o.label.length<=120));
   }
+});
+
+const editorDOM = {
+  monaco: ['monaco-editor', '<textarea class="inputarea"></textarea>', 'view-lines', 'div', 'view-line', 'margin-view-overlays', 'line-numbers', 'monaco-scrollable-element editor-scrollable'],
+  cm5: ['CodeMirror', '<textarea></textarea>', 'CodeMirror-code', 'pre', 'CodeMirror-line', 'CodeMirror-code', 'CodeMirror-linenumber', 'CodeMirror-scroll'],
+  cm6: ['cm-editor', '<div class="cm-content" contenteditable="true"></div>', 'cm-content', 'div', 'cm-line', 'cm-lineNumbers', 'cm-gutterElement', 'cm-scroller'],
+  ace: ['ace_editor', '<textarea class="ace_text-input" style="opacity:0"></textarea>', 'ace_text-layer', 'div', 'ace_line', 'gutter', 'ace_gutter-cell', 'ace_scroller'],
+};
+
+function codeFixture(t, kind='monaco', options={}) {
+  const [rootClass, proxyHTML, linesClass, lineTag, lineClass, gutterClass, numberClass, viewportClass] = editorDOM[kind];
+  const w=fixture('<div id="editor" aria-label="Code" class="'+rootClass+'"'+(kind==='monaco'?' role="code"':'')+'></div>');
+  t.after(()=>w.close());
+  const doc=w.document, root=doc.querySelector('#editor');
+  function child(parent, tag, cls) {
+    const el=doc.createElement(tag);el.className=cls;parent.append(el);return el;
+  }
+  const viewport=child(root,'div',viewportClass);
+  viewport.innerHTML=proxyHTML;
+  const proxy=viewport.firstElementChild;
+  proxy.id='proxy';
+  proxy.setAttribute('aria-label',kind==='ace'?'Cursor at row 1':'Source');
+  const lines=kind==='cm6'?proxy:child(viewport,'div',linesClass);
+  const gutter=child(viewport,'div',gutterClass);
+  const button=child(root,'button','find');
+  button.textContent='Find';
+  const state={doc:'old code',keys:[],pastes:0,setters:0,commands:0};
+  const rect=(top,height)=>({top,bottom:top+height,height,width:200,left:0,right:200});
+  viewport.getBoundingClientRect=()=>rect(options.viewportTop??0,options.height??120);
+  function render() {
+    lines.replaceChildren();gutter.replaceChildren();
+    const values=state.doc.replace(/\t/g,'    ').split('\n');
+    values.forEach((line,i)=>{
+      const el=child(lines,lineTag,lineClass);el.textContent=line;
+      el.getBoundingClientRect=()=>rect(i*20,20);
+      if (options.missingNumber && i===values.length-1 || options.noNumbers) return;
+      const number=child(gutter,'div',numberClass);
+      number.textContent=String(i+(options.first??1));
+      number.getBoundingClientRect=()=>rect(i*20+(options.gutterOffset??0),20);
+    });
+  }
+  render();
+  const descriptor=Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype,'value');
+  Object.defineProperty(w.HTMLTextAreaElement.prototype,'value',{...descriptor,set(text){state.setters++;descriptor.set.call(this,text);}});
+  doc.execCommand=()=>{state.commands++;return true;};
+  w.DataTransfer??=class {
+    constructor(){this.data=new Map();}
+    setData(mime,data){this.data.set(mime,data);}
+    getData(mime){return this.data.get(mime)||'';}
+  };
+  w.ClipboardEvent??=class extends w.Event {
+    constructor(type,init){super(type,init);this.clipboardData=init.clipboardData;}
+  };
+  Object.defineProperty(w.navigator,'platform',{value:options.platform??'MacIntel',configurable:true});
+  if(options.hidden) Object.defineProperty(doc,'visibilityState',{value:'hidden'});
+  let selected=false;
+  for(const type of ['keydown','keyup']) proxy.addEventListener(type,event=>{
+    state.keys.push([type,event.key,event.code,event.keyCode,event.which,event.metaKey,event.ctrlKey,
+      event.bubbles,event.cancelable,event.composed]);
+    if(type==='keydown') {
+      const mac=(options.expectedKey??'meta')==='meta';
+      selected=proxy.getRootNode().activeElement===proxy && event.key==='a' && event.metaKey===mac && event.ctrlKey!==mac;
+      event.preventDefault();
+    }
+  });
+  proxy.addEventListener('paste',event=>{
+    state.pastes++;event.preventDefault();
+    if(proxy.getRootNode().activeElement!==proxy) return;
+    const pasted=event.clipboardData.getData('text/plain');
+    state.doc=selected?pasted:state.doc+pasted;
+    if(!options.hidden) render();
+  });
+  async function ref() {
+    const snap=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+    return snap.elements.find(e=>e.id==='editor'||e.id==='proxy')?.ref;
+  }
+  return {w,root,proxy,state,render,ref,call:w.__astraBrowserPage};
+}
+
+
+test('trimmed choice receipts observe only editor roots still addressed by a ref',async t=>{
+  const f=codeFixture(t), doc=f.w.document, mark='data-astra-editor-observe';
+  const removed=f.root.cloneNode(true);
+  removed.id='trimmed';f.root.after(removed);
+  // This editor is also an accessible group for its Find button. Both refs address the same root.
+  f.root.setAttribute('role','group');f.root.setAttribute('aria-label','Code tools');
+  const filler=doc.createElement('textarea');f.root.before(filler);
+  const checks=[];
+  for(let i=0;i<12;i++) {
+    const checkbox=doc.createElement('input');checkbox.type='checkbox';checkbox.id='choice-'+i;
+    filler.before(checkbox);checks.push({selector:'#'+checkbox.id,checked:true});
+  }
+  const options={scope:'form',include_text:false,monacoObserve:true};
+  const preview=await f.call('snapshot',options);
+  // Both editor entries fit within the standalone budget. The batch outcomes will push them out.
+  filler.value='x'.repeat(9600-JSON.stringify(preview).length);
+  const snapshot=await f.call('snapshot',options);
+  assert.deepEqual(Array.from(snapshot.elements.filter(e=>e.editor),e=>e.id),['editor','trimmed']);
+  assert.equal(snapshot.groups.length,1);
+  assert.equal(snapshot.editorObserve?.length,2);
+  const result=await f.call('check',{checks,monacoObserve:true});
+  assert.equal(result.status,'verified');assert.equal(result.completed,checks.length);
+  assert.ok(result.after.limitations.includes('Choice receipt reduced the observation; use nextOffset.'));
+  assert.equal(result.after.elements.some(e=>e.editor),false);
+  const group=result.after.groups[0];
+  assert.equal((await f.call('read',{ref:group.ref})).target.id,'editor');
+  const retainedToken=f.root.getAttribute(mark);
+  assert.match(retainedToken,/^[0-9a-f]{32}$/);
+  assert.deepEqual(Array.from(result.after.editorObserve),[retainedToken]);
+  assert.equal(removed.hasAttribute(mark),false);
+  // A later finish must not clean a marker belonging to somebody else on the pruned root.
+  removed.setAttribute(mark,'external-marker');
+  const expected={modelId:'retained-model',versionId:7};
+  await f.call('editor_observe_finish',{observations:[{token:retainedToken,...expected}]});
+  assert.equal(removed.getAttribute(mark),'external-marker');
+  assert.equal(f.root.hasAttribute(mark),false);
+  const prepared=await f.call('fill',{ref:group.ref,monacoAdapter:true,text:'replacement'});
+  assert.equal(prepared.status,'adapter_required');assert.deepEqual({...prepared.expected},expected);
+});
+
+test('Monaco fill verifies the document behind the input proxy',async t=>{
+  const f=codeFixture(t);
+  const r=await f.call('fill',{ref:await f.ref(),text:'new code'});
+  assert.deepEqual({verified:r.verified,readback:r.value,document:f.state.doc},
+    {verified:true,readback:'new code',document:'new code'});
+});
+
+for(const kind of Object.keys(editorDOM)) {
+  test(kind+' snapshot binds the root once and read returns rendered lines',async t=>{
+    const f=codeFixture(t,kind);
+    f.state.doc='one\u00a0two\n\u200bthree';f.render();
+    for(const scope of ['all','form','editable']) {
+      const snap=await f.call('snapshot',{scope});
+      const editors=snap.elements.filter(e=>e.editor);
+      assert.equal(editors.length,1);
+      const [entry]=editors;
+      assert.equal(entry.editor.kind,kind);assert.equal(entry.editor.coverage,'complete');
+      assert.equal(entry.id,'editor');assert.equal(entry.tag,'div');assert.equal(entry.role,'textbox');
+      assert.equal(entry.editable,true);assert.equal(entry.name,kind==='ace'?'Code':'Source');
+      assert.equal(entry.value,'one two\nthree');assert.equal(entry.valueTruncated,false);
+      assert.equal(snap.elements.some(e=>e.id==='proxy'),false);
+      assert.equal(snap.elements.some(e=>e.name==='Find'),scope!=='editable');
+      const read=await f.call('read',{ref:entry.ref,offset:4});
+      assert.equal(read.target.editor.kind,kind);assert.equal(read.editor.coverage,'complete');
+      assert.equal(read.value,'two\nthree');assert.equal(read.valueOffset,4);assert.equal(read.valueTruncated,false);
+    }
+  });
+  test(kind+' replaces once per fill or type with the platform keys and one paste',async t=>{
+    const f=codeFixture(t,kind,{platform:'Win32',expectedKey:'ctrl'});
+    for(const op of ['fill','type']) {
+      const before=f.state.doc, result=await f.call(op,{ref:await f.ref(),text:op+'\r\none\rtwo'});
+      assert.equal(result.status,op==='fill'?'verified':'observed');assert.equal(result.verified,true);
+      assert.equal(result.beforeValue,before);assert.equal(result.value,op+'\none\ntwo');
+      assert.equal(result.editor.coverage,'complete');assert.equal(f.state.doc,result.value);
+      assert.equal(f.w.document.activeElement,f.proxy);
+    }
+    const keys=['a','KeyA',65,65,false,true,true,true,true];
+    assert.deepEqual(f.state.keys,[['keydown',...keys],['keyup',...keys],['keydown',...keys],['keyup',...keys]]);
+    assert.deepEqual([f.state.setters,f.state.commands,f.state.pastes],[0,0,2]);
+  });
+}
+
+test('editor select-all mismatch reports verification_failed even when paste was cancelled',async t=>{
+  const f=codeFixture(t,'monaco',{platform:'MacIntel',expectedKey:'ctrl'});
+  const r=await f.call('fill',{ref:await f.ref(),text:'suffix'});
+  assert.equal(r.status,'verification_failed');assert.equal(r.verified,false);
+  assert.equal(r.editor.coverage,'complete');assert.equal(r.value,'old codesuffix');
+  assert.equal(f.state.pastes,1);
+});
+
+for(const [reason,options] of Object.entries({
+  'no spare row':{height:40},'first number is 2':{first:2},'line count differs':{missingNumber:true},
+  'misaligned gutter':{gutterOffset:3},'first row clipped':{viewportTop:1},'no line numbers':{noNumbers:true},
+})) {
+  test('editor coverage with '+reason,async t=>{
+    const f=codeFixture(t,'cm5',options);
+    const r=await f.call('fill',{ref:await f.ref(),text:'one\ntwo'});
+    const coverage=options.noNumbers?'unavailable':'partial';
+    assert.equal(r.status,'observed');assert.equal(r.verified,false);
+    assert.equal(r.valueTruncated,true);assert.equal(r.editor.coverage,coverage);
+    assert.equal(r.editor.verification,coverage);assert.equal(r.value,f.state.doc);
+    const read=await f.call('read',{ref:r.after.elements[0].ref,offset:4});
+    assert.equal(read.editor.coverage,coverage);assert.equal(read.value,'two');assert.equal(read.valueTruncated,true);
+  });
+}
+test('hidden editor defers verification of a stale complete render',async t=>{
+  const f=codeFixture(t,'monaco',{hidden:true});
+  const r=await f.call('fill',{ref:await f.ref(),text:'updated'});
+  assert.equal(r.status,'observed');assert.equal(r.verified,false);assert.equal(r.editor.verification,'deferred');
+  assert.equal(r.editor.coverage,'complete');assert.equal(r.value,'old code');assert.equal(f.state.doc,'updated');
+});
+test('editor tabs take precedence over a complete render',async t=>{
+  const f=codeFixture(t);
+  const r=await f.call('fill',{ref:await f.ref(),text:'\tindent'});
+  assert.equal(r.status,'observed');assert.equal(r.verified,false);assert.equal(r.editor.verification,'tabs');
+  assert.equal(r.value,'    indent');assert.equal(f.state.doc,'\tindent');
+});
+for(const condition of ['focus refused','readonly','aria-readonly','contenteditable=false','ClipboardEvent','DataTransfer']) {
+  test('editor preflight does not dispatch with '+condition,async t=>{
+    const f=codeFixture(t,condition==='contenteditable=false'?'cm6':'monaco');
+    const ref=await f.ref();
+    if(condition==='focus refused') f.proxy.focus=()=>{};
+    else if(condition==='readonly') f.proxy.setAttribute('readonly','');
+    else if(condition==='aria-readonly') f.proxy.setAttribute('aria-readonly','true');
+    else if(condition==='contenteditable=false') f.proxy.setAttribute('contenteditable','false');
+    else f.w[condition]=undefined;
+    const r=await f.call('fill',{ref,text:'untouched'});
+    assert.equal(r.status,'error');
+    assert.match(r.message,condition==='focus refused'?/Editor refused internal focus/:
+      condition==='DataTransfer'||condition==='ClipboardEvent'?/clipboard|paste|DataTransfer/i:/readonly/i);
+    assert.deepEqual([f.state.doc,f.state.keys.length,f.state.pastes,f.state.setters,f.state.commands],
+      ['old code',0,0,0,0]);
+    // Readonly checks also belong to the editor root when addressed by unique CSS.
+    const byRoot=await f.call('fill',{selector:'#editor',text:'untouched'});
+    assert.equal(byRoot.message,r.message);
+  });
+}
+test('editor rejects invisible or disabled roots and over-limit text before input',async t=>{
+  const f=codeFixture(t);
+  const ref=await f.ref();
+  for(const attr of ['hidden','inert']) {
+    f.root.setAttribute(attr,'');
+    assert.equal((await f.call('fill',{ref,text:'bad'})).status,'error');
+    f.root.removeAttribute(attr);
+  }
+  assert.equal((await f.call('fill',{ref,text:'x'.repeat(12001)})).status,'error');
+  assert.deepEqual([f.state.keys.length,f.state.pastes,f.state.setters],[0,0,0]);
+});
+
+test('nested editor roots own their proxies and lines, and other textareas still work',async t=>{
+  const f=codeFixture(t,'cm5');
+  f.root.insertAdjacentHTML('afterbegin','<div class="CodeMirror" id="inner"><textarea aria-label="Inner"></textarea></div>');
+  const search=f.w.document.createElement('textarea');search.id='search';f.root.append(search);
+  const s=await f.call('snapshot',{scope:'editable',role_filter:'textbox'});
+  assert.deepEqual(Array.from(s.elements,e=>e.id),['editor','inner','search']);
+  assert.equal(s.elements[0].value,'old code');assert.equal(s.elements[1].name,'Inner');
+  const r=await f.call('fill',{selector:'#proxy',text:'outer'});
+  assert.equal(r.verified,true);assert.equal(f.state.doc,'outer');
+  assert.equal((await f.call('fill',{selector:'#search',text:'query'})).value,'query');
+  assert.equal(search.value,'query');
+});
+
+const pointerSequence=['pointerover','pointerenter','mouseover','mouseenter','pointermove','mousemove',
+  'pointerdown','mousedown','pointerup','mouseup','click'];
+const transitions=['pointerout','mouseout','pointerleave','mouseleave',...pointerSequence.slice(0,4)];
+
+function pointerFixture(t, html) {
+  const w=fixture(html);t.after(()=>w.close());
+  function install(view) {
+    view.PointerEvent??=class extends view.MouseEvent {
+      constructor(type,init){super(type,init);this.pointerType=init.pointerType;this.pointerId=init.pointerId;this.isPrimary=init.isPrimary;}
+    };
+    view.Element.prototype.getClientRects=function(){return [new view.DOMRect(10,20,60,10),new view.DOMRect(0,30,300,10)];};
+    view.Element.prototype.getBoundingClientRect=function(){return new view.DOMRect(0,20,300,20);};
+    view.document.elementFromPoint=()=>null;
+  }
+  install(w);
+  return {w,doc:w.document,call:w.__astraBrowserPage,install,click:selector=>w.__astraBrowserPage('click',{selector})};
+}
+function recordEvents(target, types, record) {
+  for(const type of types) target.addEventListener(type,event=>{
+    if(event.target===target) record.push(event);
+  });
+}
+test('pointer click uses the first rect and delivers the full sequence and event flags',async t=>{
+  const f=pointerFixture(t,'<button id="parent"><span id="go">Go</span></button>');
+  const {doc,w}=f, target=doc.querySelector('#go'), button=doc.querySelector('button');
+  Object.defineProperties(w,{screenX:{value:500},screenY:{value:100}});
+  doc.elementFromPoint=(x,y)=>{assert.deepEqual([x,y],[40,25]);return target;};
+  button.focus=options=>{
+    assert.equal(options.preventScroll,true);w.HTMLElement.prototype.focus.call(button,options);
+  };
+  const events=[];
+  for(const el of [doc.documentElement,doc.body,button,target]) recordEvents(el,pointerSequence,events);
+  let downsAtParent=0;button.addEventListener('pointerdown',()=>downsAtParent++);
+  const r=await f.click('#go');
+  assert.deepEqual(events.map(e=>e.type+'@'+(e.target.id||e.target.localName)),[
+    'pointerover@go','pointerenter@html','pointerenter@body','pointerenter@parent','pointerenter@go',
+    'mouseover@go','mouseenter@html','mouseenter@body','mouseenter@parent','mouseenter@go',
+    'pointermove@go','mousemove@go','pointerdown@go','mousedown@go','pointerup@go','mouseup@go','click@go']);
+  assert.deepEqual({...r.pointer},{x:40,y:25,inViewport:true,hit:'target',pointerEvents:true});
+  for(const e of events) {
+    const enter=e.type.endsWith('enter');
+    assert.deepEqual([e.view===w,e.clientX,e.clientY,e.screenX,e.screenY],[true,40,25,540,125],e.type);
+    assert.deepEqual([e.bubbles,e.cancelable,e.composed],[!enter,!enter,!enter],e.type);
+    assert.equal(e.button,['pointerover','pointerenter','pointermove'].includes(e.type)?-1:0,e.type);
+    assert.equal(e.buttons,e.type.endsWith('down')?1:0,e.type);
+    assert.equal(e.detail,['mousedown','mouseup','click'].includes(e.type)?1:0,e.type);
+    if(e.type.startsWith('pointer')||e.type==='click') {
+      assert.ok(e instanceof w.PointerEvent);assert.deepEqual([e.pointerType,e.pointerId,e.isPrimary],['mouse',1,true]);
+    }
+  }
+  assert.equal(downsAtParent,1);assert.equal(doc.activeElement,button);
+});
+
+for(const cancelled of ['pointerdown','mousedown']) {
+  test('pointer click respects cancelled '+cancelled+' and still clicks once',async t=>{
+    const f=pointerFixture(t,'<input id="old"><button id="go">Go</button>');
+    const old=f.doc.querySelector('input'), go=f.doc.querySelector('button');old.focus();
+    const events=[];recordEvents(go,pointerSequence,events);
+    go.addEventListener(cancelled,e=>e.preventDefault());
+    await f.click('#go');
+    assert.deepEqual(events.map(e=>e.type),pointerSequence.filter(type=>
+      cancelled!=='pointerdown'||!['mousedown','mouseup'].includes(type)));
+    assert.equal(f.doc.activeElement,old);
+  });
+}
+test('pointer click blurs the current field when the target has no focusable ancestor',async t=>{
+  const f=pointerFixture(t,'<input><div id="plain">text</div>');
+  f.doc.querySelector('input').focus();await f.click('#plain');assert.equal(f.doc.activeElement,f.doc.body);
+});
+test('pointer transitions use the common ancestor, same target, disconnection and invalidation',async t=>{
+  const f=pointerFixture(t,'<div id="left"><button id="a">A</button></div><div id="right"><button id="b">B</button></div>');
+  const events=[];
+  for(const el of f.doc.querySelectorAll('html,body,div,button')) recordEvents(el,transitions,events);
+  async function move(id) {
+    events.length=0;await f.click('#'+id);
+    return events.map(e=>e.type+'@'+(e.target.id||e.target.localName));
+  }
+  await move('a');
+  assert.deepEqual(await move('b'),['pointerout@a','mouseout@a','pointerleave@a','mouseleave@a',
+    'pointerleave@left','mouseleave@left','pointerover@b','pointerenter@right','pointerenter@b',
+    'mouseover@b','mouseenter@right','mouseenter@b']);
+  assert.deepEqual(events.filter(e=>e.type.endsWith('leave')).map(e=>[e.bubbles,e.cancelable,e.composed,e.button]),
+    [-1,0,-1,0].map(button=>[false,false,false,button]));
+  assert.deepEqual(await move('right'),['pointerout@b','mouseout@b','pointerleave@b','mouseleave@b','pointerover@right','mouseover@right']);
+  assert.deepEqual(await move('right'),[]);
+  assert.deepEqual(await move('b'),['pointerout@right','mouseout@right','pointerover@b','pointerenter@b','mouseover@b','mouseenter@b']);
+  f.doc.querySelector('#b').remove();
+  const fresh=['pointerover@a','pointerenter@html','pointerenter@body','pointerenter@left','pointerenter@a',
+    'mouseover@a','mouseenter@html','mouseenter@body','mouseenter@left','mouseenter@a'];
+  assert.deepEqual(await move('a'),fresh);
+  await f.call('invalidate');assert.deepEqual(await move('a'),fresh);
+});
+test('pointer crosses same-origin frame documents using each receiving realm',async t=>{
+  const f=pointerFixture(t,'<button id="top">Top</button>');
+  const frame=frameForm(f.w,'child','<button id="sub">Sub</button>');f.install(frame.defaultView);
+  const events=[];
+  for(const doc of [f.doc,frame]) for(const el of [doc.documentElement,doc.body,doc.querySelector('button')])
+    recordEvents(el,[...transitions,'click'],events);
+  await f.click('#top');events.length=0;await f.click('#sub');
+  assert.deepEqual(events.map(e=>e.type),['pointerout','mouseout','pointerleave','mouseleave','pointerleave','mouseleave',
+    'pointerleave','mouseleave','pointerover','pointerenter','pointerenter','pointerenter','mouseover','mouseenter','mouseenter','mouseenter','click']);
+  for(const e of events) {
+    const view=e.target.ownerDocument.defaultView;
+    assert.equal(e.view,view);assert.ok(e instanceof view.MouseEvent);
+  }
+});
+test('pointer receipt describes the hit while dispatch stays on the requested element',async t=>{
+  const f=pointerFixture(t,'<button id="go"><span id="child"></span></button><div id="cover"></div>');
+  const go=f.doc.querySelector('#go');let clicks=0;go.onclick=()=>clicks++;
+  for(const [hit,id] of [['inside','child'],['other','cover'],['none','missing']]) {
+    f.doc.elementFromPoint=()=>f.doc.getElementById(id);
+    assert.equal((await f.click('#go')).pointer?.hit,hit);
+  }
+  // The owning viewport can change after layout. Test the bounding-rect fallback
+  // by returning a rect for visibility and an empty list when picking the point.
+  const bounds=new f.w.DOMRect(-40,-20,10,10);
+  const snapshot=await f.call('snapshot');
+  const {ref}=snapshot.elements.find(e=>e.id==='go');
+  let calls=0;go.getClientRects=()=>{calls++;return calls===1?[bounds]:[];};
+  go.getBoundingClientRect=()=>bounds;
+  const r=await f.call('click',{ref});
+  assert.deepEqual({...r.pointer},{x:-35,y:-15,inViewport:false,hit:'none',pointerEvents:true});
+  assert.equal(clicks,4);
+});
+test('pointer click without PointerEvent emits the mouse sequence with a MouseEvent click',async t=>{
+  const f=pointerFixture(t,'<button id="go">Go</button>');f.w.PointerEvent=undefined;
+  const events=[];recordEvents(f.doc.querySelector('button'),pointerSequence,events);
+  const r=await f.click('#go');
+  assert.deepEqual(events.map(e=>e.type),['mouseover','mouseenter','mousemove','mousedown','mouseup','click']);
+  assert.ok(events.at(-1) instanceof f.w.MouseEvent);assert.equal(r.pointer.pointerEvents,false);
+});
+for(const removedAt of ['pointerdown','mouseup']) {
+  test('pointer target removal on '+removedAt+' reports the exact dispatched prefix',async t=>{
+    const f=pointerFixture(t,'<button id="go">Go</button>'), go=f.doc.querySelector('button');
+    const events=[];recordEvents(go,pointerSequence,events);
+    go.addEventListener(removedAt,()=>go.remove());
+    const r=await f.click('#go');
+    assert.equal(r.status,'unknown_outcome');assert.equal(r.pointer?.stoppedAfter,removedAt);
+    assert.deepEqual(events.map(e=>e.type),pointerSequence.slice(0,pointerSequence.indexOf(removedAt)+1));
+  });
+}
+test('removing the iframe inside click delivers once and leaves a readable top-level after ref',async t=>{
+  const f=pointerFixture(t,'<input id="top" value="still here">');
+  const doc=frameForm(f.w,'child','<button id="remove">Remove</button>');f.install(doc.defaultView);
+  let clicks=0;
+  doc.querySelector('button').onclick=()=>{clicks++;f.doc.querySelector('iframe').remove();};
+  const frames=(await f.call('snapshot')).frames;
+  const scoped=await f.call('snapshot',{frame_ref:frames.find(frame=>frame.id==='child').frameRef});
+  const r=await f.call('click',{ref:scoped.elements[0].ref});
+  assert.equal(clicks,1);assert.equal(r.status,'observed');assert.equal(r.pointer?.stoppedAfter,undefined);
+  assert.equal(r.after.scope,'all');
+  const top=r.after.elements.find(e=>e.id==='top');
+  assert.equal((await f.call('read',{ref:top.ref})).value,'still here');
+});
+test('native checkbox click toggles exactly once',async t=>{
+  const f=pointerFixture(t,'<input id="box" type="checkbox">'), box=f.doc.querySelector('input');
+  let clicks=0,changes=0;box.onclick=()=>clicks++;box.onchange=()=>changes++;
+  await f.click('#box');assert.deepEqual([clicks,changes,box.checked],[1,1,true]);
+});
+for(const operation of ['check','click']) {
+  test('checked goals via '+operation+' dispatch only one click and no pointer series',async t=>{
+    const f=pointerFixture(t,'<input id="box" type="checkbox">'), box=f.doc.querySelector('input');
+    const events=[];recordEvents(box,pointerSequence,events);
+    const goal={selector:'#box',checked:true};
+    const r=await f.call(operation,operation==='check'?goal:{choiceGoals:[goal]});
+    assert.equal(r.verified,true);assert.deepEqual(events.map(e=>e.type),['click']);assert.equal(box.checked,true);
+  });
+}
+
+test('snapshot advertises code editor and pointer click support on page version 15',async t=>{
+  const w=fixture('');t.after(()=>w.close());
+  const {capabilities}=await w.__astraBrowserPage('snapshot');
+  assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick,capabilities.pageVersion],[true,true,15]);
+});
+
+test('pointer hit uses the target shadow root and follows hosts for inside hits',async t=>{
+  const f=pointerFixture(t,'<div id="host"></div>');
+  const host=f.doc.querySelector('#host'), shadow=host.attachShadow({mode:'open'});
+  shadow.innerHTML='<button id="deep">Go</button>';
+  const button=shadow.querySelector('button');
+  shadow.elementFromPoint=()=>button;
+  f.doc.elementFromPoint=()=>host;
+  assert.equal((await f.click('#deep')).pointer.hit,'target');
+  f.doc.elementFromPoint=()=>button;
+  assert.equal((await f.click('#host')).pointer.hit,'inside');
+});
+
+for(const kind of Object.keys(editorDOM)) {
+  test(kind+' rejects writes through refs whose rendered text changed',async t=>{
+    const f=codeFixture(t,kind);
+    for(const monacoAdapter of [false,true]) {
+      const ref=await f.ref();
+      f.state.doc+=' changed';f.render();
+      const r=await f.call('fill',{ref,text:'replacement',monacoAdapter});
+      assert.equal(r.status,'stale_snapshot');
+      assert.equal(r.message,'Editor content or view changed since it was observed; observe again');
+      assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
+      assert.deepEqual([f.state.pastes,f.state.keys.length],[0,0]);
+    }
+  });
+}
+test('after refs remember the full rendered text beyond the returned value limit',async t=>{
+  const f=codeFixture(t);
+  const result=await f.call('fill',{ref:await f.ref(),text:'first'});
+  const ref=result.after.elements.find(e=>e.editor).ref;
+  f.state.doc='x'.repeat(12000)+'A';f.render();
+  assert.equal((await f.call('type',{ref,text:'second'})).status,'stale_snapshot');
+  const longRef=await f.ref();
+  f.state.doc='x'.repeat(12000)+'B';f.render();
+  assert.equal((await f.call('fill',{ref:longRef,text:'third'})).status,'stale_snapshot');
+  assert.equal(f.state.pastes,1);
+});
+
+for(const kind of Object.keys(editorDOM)) {
+  test(kind+' pending paste blocks both routes until the render changes',async t=>{
+    const f=codeFixture(t,kind);
+    let dispatched=0;
+    const hang=e=>{dispatched++;e.stopImmediatePropagation();e.preventDefault();};
+    f.proxy.addEventListener('paste',hang,true);
+    const r=await f.call('fill',{ref:await f.ref(),text:'later'});
+    assert.equal(r.status,'observed');assert.equal(r.verified,false);
+    assert.equal(r.editor.verification,'pending');assert.equal(r.editor.route,'paste');
+    for(const monacoAdapter of [false,true]) {
+      const blocked=await f.call('type',{ref:await f.ref(),text:'again',monacoAdapter});
+      assert.equal(blocked.status,'error');
+      assert.equal(blocked.message,unconfirmedMessage);
+    }
+    assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
+    assert.equal(dispatched,1);assert.equal(f.state.keys.length,2);
+    f.proxy.removeEventListener('paste',hang,true);
+    f.state.doc='later';f.render();
+    assert.equal((await f.call('type',{ref:await f.ref(),text:'next'})).verified,true);
+    assert.equal(f.state.doc,'next');
+  });
+}
+test('invalidation clears a pending paste guard',async t=>{
+  const f=codeFixture(t);
+  f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+  assert.equal((await f.call('fill',{ref:await f.ref(),text:'one'})).editor.verification,'pending');
+  await f.call('invalidate');
+  assert.equal((await f.call('fill',{ref:await f.ref(),text:'two'})).verified,true);
+});
+
+
+const unconfirmedMessage='An earlier paste into this editor has not been confirmed and may still apply, for example after a browser permission prompt is answered. Ask the user to answer or dismiss the prompt and check the editor. Writing to this editor stays blocked until it shows that paste, or until the user reloads the page or allows the tab again.';
+
+for(const [reason,options,text] of [
+  ['tabs',{},'a\tb'],['deferred',{hidden:true},'replacement'],['pending',{},'replacement'],
+  ['partial',{first:2},'replacement'],['unavailable',{noNumbers:true},'replacement'],
+  ['verification_failed',{expectedKey:'ctrl'},'replacement'],
+]) {
+  test('unconfirmed paste receipt and guard: '+reason,async t=>{
+    const f=codeFixture(t,'monaco',options);
+    if(reason==='pending') f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+    const receipt=await f.call('fill',{ref:await f.ref(),text});
+    assert.equal(receipt.status,reason==='verification_failed'?'verification_failed':'observed');
+    assert.equal(receipt.editor.verification,reason==='verification_failed'?undefined:reason);
+    assert.equal(receipt.editor.pasteUnconfirmed,true);
+    f.state.doc='a manual edit';f.render();
+    for(const [operation,monacoAdapter] of [['fill',true],['type',false]]) {
+      const ref=await f.ref();
+      await f.call('read',{ref});
+      const keys=f.state.keys.length, pastes=f.state.pastes;
+      const blocked=await f.call(operation,{ref,text:'newer',monacoAdapter});
+      assert.deepEqual({...blocked},{status:'error',message:unconfirmedMessage});
+      assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
+      assert.deepEqual([f.state.keys.length,f.state.pastes],[keys,pastes]);
+    }
+  });
+}
+
+test('unconfirmed paste with matching visible text still requires complete coverage',async t=>{
+  const options={first:2};
+  const f=codeFixture(t,'monaco',options);
+  const first=await f.call('fill',{ref:await f.ref(),text:'replacement'});
+  assert.equal(first.value,'replacement');assert.equal(first.editor.coverage,'partial');
+  const blocked=await f.call('fill',{ref:await f.ref(),text:'newer',monacoAdapter:true});
+  assert.deepEqual({...blocked},{status:'error',message:unconfirmedMessage});
+  options.first=1;f.render();
+  assert.equal((await f.call('fill',{ref:await f.ref(),text:'newer',monacoAdapter:true})).status,'adapter_required');
+  assert.equal(f.state.pastes,1);
+});
+
+test('unconfirmed paste rechecks line boundaries, spaces and trailing blank lines',async t=>{
+  const f=codeFixture(t);
+  const expected='  first\u00a0  line  \r\nsecond\tword  \r\n\r\n';
+  await f.call('fill',{ref:await f.ref(),text:expected});
+  for(const wrong of ['first line\nsecond word',' first line second word',' first line\n\nsecond word']) {
+    f.state.doc=wrong;f.render();
+    assert.deepEqual({...await f.call('type',{ref:await f.ref(),text:'other'})},{status:'error',message:unconfirmedMessage});
+  }
+  f.state.doc='\tfirst\tline\nsecond\u00a0word\t';f.render();
+  const next=await f.call('type',{ref:await f.ref(),text:'next'});
+  assert.equal(next.verified,true);assert.equal(f.state.pastes,2);
+});
+
+test('unconfirmed paste releases on normalized equality even if the old render is unchanged',async t=>{
+  const f=codeFixture(t);
+  f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+  await f.call('fill',{ref:await f.ref(),text:'old  code\n'});
+  const r=await f.call('fill',{ref:await f.ref(),text:'next'});
+  assert.equal(r.verified,true);assert.equal(f.state.doc,'next');
+});
+
+test('paste guard control: verified writes need no confirmation',async t=>{
+  const f=codeFixture(t);
+  const r=await f.call('fill',{ref:await f.ref(),text:'applied'});
+  assert.equal(r.verified,true);assert.equal('pasteUnconfirmed' in r.editor,false);
+  f.state.doc='manual';f.render();
+  assert.equal((await f.call('type',{ref:await f.ref(),text:'next'})).verified,true);
+});
+
+test('paste guard control: another editor can prepare a write while the first waits',async t=>{
+  const f=codeFixture(t);
+  const other=f.root.cloneNode(true);other.id='other';f.root.after(other);
+  f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+  await f.call('fill',{selector:'#editor',text:'waiting'});
+  const r=await f.call('fill',{selector:'#other',text:'independent',monacoAdapter:true});
+  assert.equal(r.status,'adapter_required');
+  assert.equal(other.hasAttribute('data-astra-editor-target'),true);
+  assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
+});
+
+test('paste guard control: a landed paste still requires an up-to-date ref',async t=>{
+  const f=codeFixture(t);
+  f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+  const receipt=await f.call('fill',{ref:await f.ref(),text:'landed'});
+  const oldRef=receipt.after.elements.find(e=>e.editor).ref;
+  f.state.doc='landed';f.render();
+  assert.equal((await f.call('type',{ref:oldRef,text:'next'})).status,'stale_snapshot');
+  assert.equal((await f.call('type',{ref:await f.ref(),text:'next'})).verified,true);
+});
+
+
+test('unconfirmed paste survives a post-dispatch read failure',async t=>{
+  const f=codeFixture(t);
+  f.proxy.addEventListener('paste',event=>{
+    event.stopImmediatePropagation();
+    const line=f.root.querySelector('.view-line');
+    const measure=line.getBoundingClientRect;
+    line.getBoundingClientRect=()=>{line.getBoundingClientRect=measure;throw Error('render unavailable');};
+  },{capture:true,once:true});
+  const r=await f.call('fill',{ref:await f.ref(),text:'waiting'});
+  assert.equal(r.status,'unknown_outcome');assert.equal(r.editor?.pasteUnconfirmed,true);
+  assert.deepEqual({...await f.call('fill',{ref:await f.ref(),text:'another'})},{status:'error',message:unconfirmedMessage});
+});
+
+
+test('unconfirmed intervening paste returns a bare rejection from adapter fallback',async t=>{
+  const f=codeFixture(t);
+  const prep=await f.call('type',{selector:'#editor',monacoAdapter:true,text:'replacement'});
+  assert.equal(prep.status,'adapter_required');
+  f.proxy.addEventListener('paste',event=>event.stopImmediatePropagation(),{capture:true,once:true});
+  await f.call('fill',{selector:'#editor',text:'waiting'});
+  const before=[f.state.keys.length,f.state.pastes];
+  const result=await f.call('editor_adapter_finish',{token:prep.token,result:{phase:'pre',reason:'api_unavailable'}});
+  assert.deepEqual({...result},{status:'error',message:unconfirmedMessage});
+  assert.deepEqual([f.state.keys.length,f.state.pastes],before);
+  assert.equal(f.root.hasAttribute('data-astra-editor-target'),false);
+});
+
+const marker='data-astra-editor-target';
+const adapterToken='0123456789abcdef0123456789abcdef';
+async function modelFixture(t) {
+  const w=fixture('<main><div id="root"></div></main><input id="focus">');
+  t.after(()=>w.close());
+  const root=w.document.querySelector('#root');
+  const state={value:'old',stops:0,edits:0};
+  const model={id:'fixture-model',getVersionId:()=>7,getFullModelRange:()=>({endLineNumber:1,endColumn:state.value.length+1}),
+    getValue:eol=>{assert.equal(eol,1);return state.value;}};
+  const editor={getDomNode:()=>root,getModel:()=>model,getOption:id=>{assert.equal(id,0);return false;},
+    pushUndoStop:()=>{state.stops++;},executeEdits:(source,[edit])=>{
+      assert.equal(source,'astra-browser-control');assert.equal(edit.forceMoveMarkers,true);
+      assert.equal(edit.range.endColumn,state.value.length+1);
+      state.value=edit.text;state.edits++;return true;
+    },setSelection:s=>{state.selection={...s};},revealPosition:p=>{state.position={...p};}};
+  const api={getEditors:()=>[editor],EditorOption:{readOnly:0}};
+  w.monaco={editor:api};
+  const {monacoAdapterWrite}=await import('../browser-control-extension/monaco-adapter.mjs');
+  const write=w.eval('('+monacoAdapterWrite.toString()+')');
+  root.setAttribute(marker,adapterToken);
+  w.document.querySelector('input').focus();
+  return {w,root,state,model,editor,api,write:(token=adapterToken,text='new',id=model.id,version=7)=>JSON.parse(JSON.stringify(write(token,text,id,version)))};
+}
+test('fixed adapter writes the single exact DOM match and returns only model evidence',async t=>{
+  const f=await modelFixture(t);
+  f.api.getEditors=()=>[{...f.editor,getDomNode:()=>f.root.parentNode},f.editor];
+  assert.deepEqual(f.write(),{phase:'post',applied:true,matches:true,sameModel:true,value:'new',valueTruncated:false,cursor:{line:1,column:4}});
+  assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.w.document.activeElement.id,'focus');
+  assert.deepEqual([f.state.stops,f.state.edits],[2,1]);
+  assert.deepEqual(f.state.selection,{startLineNumber:1,startColumn:4,endLineNumber:1,endColumn:4});
+  assert.deepEqual(f.state.position,{lineNumber:1,column:4});
+});
+for(const [reason,configure] of [
+  ['ambiguous',f=>{f.api.getEditors=()=>[f.editor,f.editor];}],
+  ['editor_not_found',f=>{f.api.getEditors=()=>[{...f.editor,getDomNode:()=>f.root.parentNode}];}],
+  ['target_not_found',f=>f.root.removeAttribute(marker)],
+  ['api_unavailable',f=>{delete f.api.getEditors;}],
+  ['api_unavailable',f=>{delete f.api.EditorOption.readOnly;}],
+  ['no_model',f=>{f.editor.getModel=()=>null;}],
+  ['readonly',f=>{f.editor.getOption=()=>true;}],
+]) {
+  test('fixed adapter preflight '+reason,async t=>{
+    const f=await modelFixture(t);configure(f);
+    assert.deepEqual(f.write(),{phase:'pre',reason});
+    assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.state.edits,0);
+  });
+}
+test('fixed adapter rejects invalid arguments before touching the DOM',async t=>{
+  const f=await modelFixture(t);
+  for(const [token,text] of [['bad','x'],[adapterToken.toUpperCase(),'x'],[adapterToken,4],[adapterToken,'x'.repeat(12001)],[adapterToken,'a\rb']])
+    assert.deepEqual(f.write(token,text),{phase:'pre',reason:'invalid_arguments'});
+  assert.equal(f.root.getAttribute(marker),adapterToken);assert.equal(f.state.edits,0);
+});
+for(const [method,phase] of [['pushUndoStop','pre'],['executeEdits','post']]) {
+  test('fixed adapter '+method+' exception reports '+phase,async t=>{
+    const f=await modelFixture(t);f.editor[method]=()=>{throw Error('x'.repeat(300));};
+    assert.deepEqual(f.write(),{phase,reason:'exception',message:'x'.repeat(200)});
+    assert.equal(f.root.hasAttribute(marker),false);
+  });
+}
+test('fixed adapter readback reflects the model supplied by the page',async t=>{
+  const f=await modelFixture(t);
+  f.editor.executeEdits=()=>true;f.model.getValue=()=>'new';
+  assert.equal(f.write().matches,true);assert.equal(f.state.value,'old');
+  assert.equal(f.root.hasAttribute(marker),false);
+});
+
+async function prepareAdapter(f,operation='fill',text='new') {
+  const ref=await f.ref(), focus=f.w.document.activeElement;
+  const r=await f.call(operation,{ref,text,monacoAdapter:true});
+  assert.equal(r.status,'adapter_required');assert.equal(r.adapter,'monaco');
+  assert.match(r.token,/^[a-f0-9]{32}$/);assert.equal(r.dispatch_state,'not_dispatched');
+  assert.equal(f.root.getAttribute(marker),r.token);assert.equal(f.w.document.activeElement,focus);
+  assert.deepEqual([f.state.pastes,f.state.keys.length],[0,0]);
+  return {ref,token:r.token};
+}
+const modelReceipt={phase:'post',applied:true,matches:true,sameModel:true,value:'new',valueTruncated:false,cursor:{line:1,column:4}};
+for(const operation of ['fill','type']) {
+  test('isolated '+operation+' reports a complete render mismatch without a paste',async t=>{
+    const f=codeFixture(t);
+    const {token}=await prepareAdapter(f,operation);
+    const r=await f.call('editor_adapter_finish',{token,result:modelReceipt});
+    assert.equal(r.status,'observed');assert.equal(r.verified,false);
+    assert.equal(r.value,'new');assert.equal(r.beforeValue,'old code');assert.equal(r.valueTruncated,false);
+    assert.deepEqual({...r.editor},{kind:'monaco',route:'api',verification:'render_mismatch',coverage:'complete',renderCheck:'complete'});
+    assert.equal(r.after.elements.find(e=>e.editor).value,'old code');
+    assert.equal(f.state.pastes,0);assert.equal(f.root.hasAttribute(marker),false);
+  });
+}
+for(const reason of ['api_unavailable','editor_not_found','target_not_found','no_model','ambiguous','exception','readonly','invalid_arguments']) {
+  test('isolated adapter finish handles pre '+reason,async t=>{
+    const f=codeFixture(t);const {token}=await prepareAdapter(f);
+    const result={phase:'pre',reason,...(reason==='exception'?{message:'failed'}:{})};
+    const r=await f.call('editor_adapter_finish',{token,result});
+    assert.equal(f.root.hasAttribute(marker),false);
+    if(['readonly','invalid_arguments'].includes(reason)) {
+      assert.equal(r.status,'error');assert.equal(f.state.pastes,0);
+      if(reason==='readonly') assert.equal(r.message,'Target is readonly');
+    } else {
+      assert.equal(r.verified,true);assert.equal(r.editor.route,'paste');
+      assert.deepEqual({...r.editor.adapter},{reason});assert.equal(f.state.pastes,1);
+    }
+  });
+}
+for(const field of ['applied','matches','sameModel']) {
+  test('isolated adapter post '+field+' false never retries',async t=>{
+    const f=codeFixture(t);const {token}=await prepareAdapter(f);
+    const r=await f.call('editor_adapter_finish',{token,result:{...modelReceipt,[field]:false,value:'readback'}});
+    assert.equal(r.status,'verification_failed');assert.equal(r.verified,false);
+    assert.equal(r.editor.route,'api');assert.equal(r.editor.verification,'model_mismatch');assert.equal(r.value,'readback');
+    assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.state.pastes,0);
+  });
+}
+test('isolated adapter loses no marker and never pastes after missing or malformed results',async t=>{
+  for(const result of [null,{}, {phase:'post',reason:'exception',message:'lost'}, {phase:'post',applied:true},
+    {phase:'pre'}, {phase:'pre',reason:'unexpected'}, {...modelReceipt,matches:'true'}]) {
+    const f=codeFixture(t);const {token}=await prepareAdapter(f);
+    const r=await f.call('editor_adapter_finish',{token,result});
+    assert.equal(r.status,'unknown_outcome');assert.equal(f.state.pastes,0);assert.equal(f.root.hasAttribute(marker),false);
+  }
+});
+for(const change of ['token','invalidate']) {
+  test('isolated adapter '+change+' preserves pre versus uncertain post',async t=>{
+    for(const pre of [true,false]) {
+      const f=codeFixture(t);let {token}=await prepareAdapter(f);
+      if(change==='token') token='0'.repeat(32);
+      else {await f.call('invalidate');assert.equal(f.root.hasAttribute(marker),false);}
+      const r=await f.call('editor_adapter_finish',{token,result:pre?{phase:'pre',reason:'api_unavailable'}:modelReceipt});
+      assert.equal(r.status,pre?'error':'unknown_outcome');assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.state.pastes,0);
+    }
+  });
+}
+test('isolated adapter fallback rechecks the original target before any input',async t=>{
+  for(const change of ['ref','hidden','disabled','readonly','render','clipboard','replacement']) {
+    const f=codeFixture(t);const {token}=await prepareAdapter(f);
+    if(change==='ref') await f.ref();
+    if(change==='hidden') f.root.hidden=true;
+    if(change==='disabled') f.root.setAttribute('inert','');
+    if(change==='readonly') f.proxy.readOnly=true;
+    if(change==='render') {f.state.doc='edited';f.render();}
+    if(change==='clipboard') f.w.DataTransfer=undefined;
+    if(change==='replacement') f.root.replaceWith(f.root.cloneNode(true));
+    const r=await f.call('editor_adapter_finish',{token,result:{phase:'pre',reason:'api_unavailable'}});
+    assert.equal(r.status,['ref','render','replacement'].includes(change)?'stale_snapshot':'error',change);
+    assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.state.pastes,0);
+  }
+});
+test('isolated adapter recognizes EditContext and keeps iframe writes on paste',async t=>{
+  const f=codeFixture(t);f.proxy.outerHTML='<div class="native-edit-context" role="textbox" aria-label="EditContext"></div>';
+  const entry=(await f.call('snapshot',{scope:'editable'})).elements[0];
+  assert.equal(entry.editor?.kind,'monaco');assert.equal(entry.name,'EditContext');
+  const r=await f.call('fill',{ref:entry.ref,text:'new',monacoAdapter:true});
+  assert.equal(r.status,'adapter_required');await f.call('invalidate');
+  const other=codeFixture(t);
+  const doc=frameForm(other.w,'child','');
+  Object.defineProperty(doc.defaultView.navigator,'platform',{value:'MacIntel'});
+  doc.defaultView.DataTransfer=other.w.DataTransfer;doc.defaultView.ClipboardEvent=other.w.ClipboardEvent;
+  doc.body.append(doc.adoptNode(other.root));
+  const pasted=await other.call('fill',{ref:await other.ref(),text:'iframe',monacoAdapter:true});
+  assert.equal(pasted.verified,true);assert.equal(pasted.editor.route,'paste');assert.equal(other.state.pastes,1);
+});
+
+test('queued adapter finish retains its pre or post boundary across invalidation',async t=>{
+  for(const result of [{phase:'pre',reason:'api_unavailable'},modelReceipt]) {
+    const f=codeFixture(t);const {token}=await prepareAdapter(f);
+    const finish=f.call('editor_adapter_finish',{token,result});
+    await f.call('invalidate');
+    assert.equal((await finish).status,result.phase==='pre'?'error':'unknown_outcome');
+    assert.equal(f.root.hasAttribute(marker),false);assert.equal(f.state.pastes,0);
+  }
+});
+test('adapter fallback from a CSS target also respects an intervening pending paste',async t=>{
+  const f=codeFixture(t);
+  const prepared=await f.call('fill',{selector:'#proxy',monacoAdapter:true,text:'prepared'});
+  assert.equal(prepared.status,'adapter_required');
+  const second=await f.call('fill',{selector:'#editor',monacoAdapter:true,text:'another'});
+  assert.equal(second.status,'error');assert.equal(f.root.getAttribute(marker),prepared.token);
+  f.proxy.addEventListener('paste',e=>e.stopImmediatePropagation(),{capture:true,once:true});
+  const intervening=await f.call('fill',{selector:'#editor',text:'possible late write'});
+  assert.equal(intervening.editor.verification,'pending');
+  const r=await f.call('editor_adapter_finish',{token:prepared.token,result:{phase:'pre',reason:'api_unavailable'}});
+  assert.equal(r.status,'error');assert.match(r.message,/earlier paste/);
+  assert.equal(f.state.keys.length,2);assert.equal(f.root.hasAttribute(marker),false);
+});
+
+test('snapshot advertises the fixed Monaco adapter capability',async t=>{
+  const w=fixture('');t.after(()=>w.close());
+  assert.equal((await w.__astraBrowserPage('snapshot')).capabilities.monacoAdapter,true);
+});
+
+test('fixed adapter leaves no global or event listener in the page',async t=>{
+  const f=await modelFixture(t);
+  const proto=f.w.EventTarget.prototype, listen=proto.addEventListener;
+  const installed=[];
+  proto.addEventListener=function(name,...args){installed.push(name);return listen.call(this,name,...args);};
+  const globals=Reflect.ownKeys(f.w);
+  try {
+    const r=f.write();assert.equal(r.phase,'post');
+    assert.deepEqual(Reflect.ownKeys(f.w),globals);assert.deepEqual(installed,[]);
+    assert.equal(f.root.hasAttribute(marker),false);
+  } finally {proto.addEventListener=listen;}
+});
+
+const observeAttr='data-astra-editor-observe';
+async function observationFixture(t) {
+  const f=await modelFixture(t);
+  const {monacoAdapterObserve}=await import('../browser-control-extension/monaco-adapter.mjs');
+  assert.equal(typeof monacoAdapterObserve,'function');
+  const observe=f.w.eval('('+monacoAdapterObserve.toString()+')');
+  return {...f,observe:tokens=>JSON.parse(JSON.stringify(observe(tokens)))};
+}
+
+test('observed long model ID permits the same version and refuses a changed version',async t=>{
+  const f=await observationFixture(t);
+  f.model.id='long-model'.repeat(25);
+  assert.equal(f.model.id.length,250);
+  f.root.setAttribute(observeAttr,adapterToken);
+  const {observations:[observed]}=f.observe([adapterToken]);
+  assert.deepEqual(observed,{token:adapterToken,modelId:f.model.id.slice(0,200),versionId:7});
+  const receipt=f.write(adapterToken,'replacement',observed.modelId,observed.versionId);
+  assert.equal(receipt.phase,'post');assert.equal(receipt.applied,true);assert.equal(receipt.matches,true);
+  assert.deepEqual([f.state.value,f.state.edits,f.state.stops],['replacement',1,2]);
+  f.root.setAttribute(marker,adapterToken);
+  f.model.getVersionId=()=>8;
+  assert.deepEqual(f.write(adapterToken,'unwanted',observed.modelId,observed.versionId),{phase:'pre',reason:'stale_model'});
+  assert.deepEqual([f.state.value,f.state.edits,f.state.stops],['replacement',1,2]);
+});
+
+test('model observation is ordered and returns only identity and version',async t=>{
+  const f=await observationFixture(t), other='a'.repeat(32);
+  f.root.setAttribute(observeAttr,adapterToken);
+  f.model.id='x'.repeat(201);
+  f.model.getValue=()=>assert.fail('model contents must not be read');
+  const focus=f.w.document.activeElement;
+  assert.deepEqual(f.observe([other,adapterToken]),{observations:[
+    {token:other,reason:'target_not_found'},{token:adapterToken,modelId:'x'.repeat(200),versionId:7},
+  ]});
+  assert.equal(f.root.hasAttribute(observeAttr),false);assert.equal(f.w.document.activeElement,focus);
+  assert.deepEqual([f.state.stops,f.state.edits],[0,0]);
+});
+test('model observation rejects invalid batches before touching markers',async t=>{
+  const f=await observationFixture(t);
+  f.root.setAttribute(observeAttr,adapterToken);
+  for(const tokens of [undefined,[],[adapterToken,adapterToken],['A'.repeat(32)],['1'.repeat(33)],Array.from({length:21},(_,i)=>i.toString(16).padStart(32,'0'))]) {
+    assert.deepEqual(f.observe(tokens),{reason:'invalid_arguments'});
+    assert.equal(f.root.getAttribute(observeAttr),adapterToken);
+  }
+});
+for(const [reason,setup] of [
+  ['api_unavailable',f=>{delete f.w.monaco;}],
+  ['editor_not_found',f=>{f.editor.getDomNode=()=>f.root.parentNode;}],
+  ['ambiguous',f=>{f.api.getEditors=()=>[f.editor,f.editor];}],
+  ['no_model',f=>{f.editor.getModel=()=>null;}],
+  ['invalid_model',f=>{f.model.getVersionId=()=>Number.MAX_SAFE_INTEGER+1;}],
+  ['exception',f=>{f.api.getEditors=()=>{throw Error('x'.repeat(300));};}],
+]) test('model observation removes marker before reporting '+reason,async t=>{
+  const f=await observationFixture(t);
+  f.root.setAttribute(observeAttr,adapterToken);setup(f);
+  const expected=reason==='exception'?{reason,message:'x'.repeat(200)}:{observations:[{token:adapterToken,reason}]};
+  assert.deepEqual(f.observe([adapterToken]),expected);
+  assert.equal(f.root.hasAttribute(observeAttr),false);
+});
+for(const [title,id,version,reason] of [
+  ['missing observation',null,null,'no_observation'],['changed identity','another-model',7,'stale_model'],
+  ['changed version','fixture-model',8,'stale_model'],
+  ['half-null id',null,7,'invalid_arguments'],['half-null version','fixture-model',null,'invalid_arguments'],
+  ['empty id','',7,'invalid_arguments'],['oversized id','x'.repeat(201),7,'invalid_arguments'],
+  ['zero version','fixture-model',0,'invalid_arguments'],['fractional version','fixture-model',1.5,'invalid_arguments'],
+]) test('model version write refuses '+title+' before undo or edit',async t=>{
+  const f=await modelFixture(t);
+  assert.deepEqual(f.write(adapterToken,'new',id,version),{phase:'pre',reason});
+  assert.deepEqual([f.state.stops,f.state.edits],[0,0]);
+});
+test('model version control still reports unavailable API before a missing observation',async t=>{
+  const f=await modelFixture(t); delete f.api.getEditors;
+  assert.deepEqual(f.write(adapterToken,'new',null,null),{phase:'pre',reason:'api_unavailable'});
+});
+
+test('model observation snapshot marks only the first twenty top document Monaco roots',async t=>{
+  const f=codeFixture(t);
+  const copy=()=>f.root.cloneNode(true), doc=f.w.document;
+  const cm=doc.createElement('div');cm.className='CodeMirror';cm.innerHTML='<textarea></textarea>';doc.body.append(cm);
+  const inner=frameForm(f.w,'inside','');const framed=inner.adoptNode(copy());inner.body.append(framed);
+  for(let i=0;i<21;i++)doc.body.append(copy());
+  const plain=await f.call('snapshot',{scope:'editable'});
+  assert.equal(plain.editorObserve,undefined);
+  assert.equal(doc.querySelectorAll('['+observeAttr+']').length,0);
+  const s=await f.call('snapshot',{scope:'editable',monacoObserve:true});
+  assert.equal(s.editorObserve.length,20);assert.equal(new Set(s.editorObserve).size,20);
+  const marked=[...doc.querySelectorAll('['+observeAttr+']')];
+  assert.equal(marked.length,20);
+  for(const el of marked){assert.ok(el.matches('.monaco-editor'));assert.ok(s.editorObserve.includes(el.getAttribute(observeAttr)));}
+  assert.equal(framed.hasAttribute(observeAttr),false);assert.equal(cm.hasAttribute(observeAttr),false);
+  for(const token of s.editorObserve)assert.match(token,/^[0-9a-f]{32}$/);
+  await f.call('snapshot');assert.equal(doc.querySelectorAll('['+observeAttr+']').length,0);
+});
+test('model observation finish binds validated data to the current ref and removes marks',async t=>{
+  const f=codeFixture(t), s=await f.call('snapshot',{monacoObserve:true});
+  const token=s.editorObserve[0], ref=s.elements.find(e=>e.editor).ref;
+  assert.equal(f.root.getAttribute(observeAttr),token);
+  assert.equal((await f.call('editor_observe_finish',{observations:[{token,modelId:'m',versionId:2}]})).status,'observed');
+  assert.equal(f.root.hasAttribute(observeAttr),false);
+  const prep=await f.call('fill',{ref,text:'new',monacoAdapter:true});
+  assert.deepEqual({...prep.expected},{modelId:'m',versionId:2});
+});
+test('model observation finish ignores malformed and retired observations without binding them',async t=>{
+  const f=codeFixture(t);
+  for(const data of [{modelId:'',versionId:2},{modelId:'m',versionId:0},{modelId:'m',versionId:1,more:true},
+    {modelId:'m',versionId:3,reason:'no_model'},{modelId:'m'.repeat(201),versionId:3}]) {
+    const s=await f.call('snapshot',{monacoObserve:true}), token=s.editorObserve[0];
+    await f.call('editor_observe_finish',{observations:[{token,...data}]});
+    const ref=s.elements.find(e=>e.editor).ref;
+    const prep=await f.call('fill',{ref,text:'new',monacoAdapter:true});
+    assert.equal(prep.expected,null);assert.equal(f.root.hasAttribute(observeAttr),false);
+    await f.call('invalidate');
+  }
+  const old=await f.call('snapshot',{monacoObserve:true});
+  await f.call('invalidate');assert.equal(f.root.hasAttribute(observeAttr),false);
+  const s=await f.call('snapshot',{monacoObserve:true});
+  await f.call('editor_observe_finish',{observations:[{token:old.editorObserve[0],modelId:'old',versionId:9}]});
+  const prep=await f.call('fill',{ref:s.elements.find(e=>e.editor).ref,text:'new',monacoAdapter:true});
+  assert.equal(prep.expected,null);assert.equal(f.root.hasAttribute(observeAttr),false);
+});
+test('model observation after snapshot follows this operation flag',async t=>{
+  const f=codeFixture(t);
+  const a=await f.call('fill',{ref:await f.ref(),text:'one',monacoObserve:true});
+  assert.equal(a.after.editorObserve.length,1);assert.equal(f.root.getAttribute(observeAttr),a.after.editorObserve[0]);
+  const b=await f.call('fill',{ref:a.after.elements.find(e=>e.editor).ref,text:'two'});
+  assert.equal(b.after.editorObserve,undefined);assert.equal(f.root.hasAttribute(observeAttr),false);
+});
+for(const [operation,reasons] of [
+  ['fill',['target_not_found','api_unavailable','editor_not_found','ambiguous','no_model','exception']],
+  ['type',['api_unavailable']],
+]) for(const reason of reasons) {
+  test('observed model '+operation+' refuses paste fallback for '+reason,async t=>{
+    const f=codeFixture(t);
+    const snapshot=await f.call('snapshot',{scope:'editable',monacoObserve:true});
+    const binding={modelId:'original-model',versionId:4};
+    await f.call('editor_observe_finish',{observations:[{token:snapshot.editorObserve[0],...binding}]});
+    const ref=snapshot.elements.find(item=>item.editor).ref;
+    const prep=await f.call(operation,{ref,text:'replacement',monacoAdapter:true});
+    assert.equal(prep.status,'adapter_required');assert.deepEqual({...prep.expected},binding);
+    const result={phase:'pre',reason};
+    if(reason==='exception') result.message='private page exception';
+    const receipt=await f.call('editor_adapter_finish',{token:prep.token,result});
+    assert.deepEqual(JSON.parse(JSON.stringify(receipt)),{
+      status:'stale_snapshot',message:'Editor could not be checked against its observed model; observe again',
+      editor:{kind:'monaco',adapter:{reason}},
+    });
+    assert.deepEqual([f.state.doc,f.state.pastes,f.state.keys.length],['old code',0,0]);
+    assert.equal(f.root.hasAttribute(marker),false);
+  });
+}
+
+for(const reason of ['stale_model','no_observation']) test('model version finish refuses '+reason+' without input',async t=>{
+  const f=codeFixture(t),{token}=await prepareAdapter(f);
+  const r=await f.call('editor_adapter_finish',{token,result:{phase:'pre',reason}});
+  assert.equal(r.status,'stale_snapshot');assert.equal(r.message,'Editor model changed since it was observed; observe again');
+  assert.deepEqual([f.state.pastes,f.state.keys.length],[0,0]);assert.equal(f.root.hasAttribute(marker),false);
+});
+
+for (const [label,operation,text,options,renderCheck] of [
+  ['complete fill','fill','new',{},'complete'],
+  ['complete type','type','new',{},'complete'],
+  ['hidden takes precedence over tabs','fill','\tnew',{hidden:true},'deferred'],
+  ['tabs','fill','\tnew',{},'tabs'],
+  ['partial','fill','new',{first:2},'partial'],
+  ['unavailable','fill','new',{noNumbers:true},'unavailable'],
+]) {
+  test('adapter rendered check '+label,async t=>{
+    const f=codeFixture(t,'monaco',options);
+    const {token}=await prepareAdapter(f,operation,text);
+    const model={id:'fixture-model',getVersionId:()=>1,getValue:()=>f.state.doc,
+      getFullModelRange:()=>({endLineNumber:1,endColumn:f.state.doc.length+1})};
+    const editor={getDomNode:()=>f.root,getModel:()=>model,getOption:()=>false,
+      pushUndoStop(){}, setSelection(){}, revealPosition(){},
+      executeEdits(_source,[edit]){
+        f.state.doc=edit.text;
+        if(!options.hidden) f.w.requestAnimationFrame(()=>f.render());
+        return true;
+      }};
+    f.w.monaco={editor:{getEditors:()=>[editor],EditorOption:{readOnly:0}}};
+    const {monacoAdapterWrite}=await import('../browser-control-extension/monaco-adapter.mjs');
+    const result=f.w.eval('('+monacoAdapterWrite.toString()+')')(token,text,model.id,1);
+    const receipt=await f.call('editor_adapter_finish',{token,result});
+    assert.equal(receipt.status,operation==='fill'?'verified':'observed');
+    assert.equal(receipt.verified,true);
+    assert.equal(receipt.editor.route,'api');
+    assert.equal(receipt.editor.verification,'model');
+    assert.equal(receipt.editor.renderCheck,renderCheck);
+    assert.equal(receipt.value,text);
+    assert.equal(f.state.pastes,0);
+  });
+}
+
+test('snapshot advertises model observation capability',async t=>{
+  const w=fixture('');t.after(()=>w.close());
+  assert.equal((await w.__astraBrowserPage('snapshot')).capabilities.monacoObserve,true);
+});
+
+for (const applied of [true,false]) {
+  test('adapter post loses a removed editor after applied='+applied,async t=>{
+    const f=codeFixture(t);
+    const {token}=await prepareAdapter(f);
+    f.root.remove();
+    const receipt=await f.call('editor_adapter_finish',{token,result:{...modelReceipt,applied}});
+    assert.deepEqual({...receipt},{status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false});
+    assert.equal(f.state.pastes,0);
+  });
+}
+
+test('adapter post loses an expired ref even if its original editor remains connected',async t=>{
+  const f=codeFixture(t);
+  const {ref,token}=await prepareAdapter(f);
+  const freshRef=await f.ref();
+  assert.notEqual(freshRef,ref);
+  assert.equal(f.root.isConnected,true);
+  const receipt=await f.call('editor_adapter_finish',{token,result:modelReceipt});
+  assert.deepEqual({...receipt},{status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false});
+  assert.equal(f.state.pastes,0);
 });

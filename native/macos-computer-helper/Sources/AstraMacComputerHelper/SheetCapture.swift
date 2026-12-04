@@ -33,16 +33,29 @@ func attachedSheetRoot(_ element: AXUIElement, pid: pid_t,
         role: {
             let role = AXNodeReader.stringAttribute($0, kAXRoleAttribute)
             return role.status == .complete ? role.value : nil
-        }, contained: { outer, inner in
-            guard let outer = AXNodeReader.frameAttribute(outer),
-                  let inner = AXNodeReader.frameAttribute(inner) else { return false }
-            return outer.contains(inner)
+        }, contained: { outerElement, innerElement in
+            guard let outer = AXNodeReader.frameAttribute(outerElement),
+                  let inner = AXNodeReader.frameAttribute(innerElement) else { return false }
+            return outer.contains(inner) || exactSeparateSheetSurface(innerElement, parent: outerElement, pid: pid)
         }, distinctSurface: excludingBackingID.map { ($0, observedAXBackingWindowID) })
 }
 
 func sheetCaptureWindow(element: AXUIElement, pid: pid_t, windows: [SCWindow]) -> SCWindow? {
     guard let root = attachedSheetRoot(element, pid: pid),
           let bounds = AXNodeReader.frameAttribute(root) else { return nil }
+    if let panel = observedAXParent(element), isStandardSavePanelRoot(panel),
+       AXNodeReader.stringAttribute(panel, kAXRoleAttribute).value == kAXSheetRole,
+       let doc = observedAXParent(panel), nestedOverwritePanel(for: element, pid: pid, documents: [doc]) != nil,
+       let id = observedAXBackingWindowID(element), let frame = AXNodeReader.frameAttribute(element) {
+        let surfaces = windows.filter { $0.owningApplication?.processID == pid && $0.windowID == id && $0.frame == frame }
+        return surfaces.count == 1 ? surfaces[0] : nil
+    }
+    if let childBounds = AXNodeReader.frameAttribute(element), !bounds.contains(childBounds) {
+        guard let parent = observedAXParent(element), exactSeparateSheetSurface(element, parent: parent, pid: pid),
+              let childID = observedAXBackingWindowID(element) else { return nil }
+        let matches = windows.filter { $0.owningApplication?.processID == pid && $0.windowID == childID && $0.frame == childBounds }
+        return matches.count == 1 ? matches[0] : nil
+    }
     let title = accessibilityWindowName(root)
     guard title.status == .complete else { return nil }
     let matches = windows.filter {

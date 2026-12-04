@@ -436,7 +436,8 @@ def test_render_sanitizes_project_label_and_all_public_metadata() -> None:
 def test_render_preserves_useful_previews_and_exact_visible_rows() -> None:
     rows = tuple(row(f"R{i}", f"{i}-" + "界" * 180) for i in range(1, 5))
     rendered, visible = render_selection(rows, NOW, 900)
-    assert len(rendered) <= 900 and 0 < len(visible) < len(rows)
+    # Every selected row is shortened toward the floor before any is dropped.
+    assert len(rendered) <= 900 and [item.slot for item in visible] == ["R1", "R2", "R3", "R4"]
     assert all(len(item.description) >= 64 for item in visible)
     assert all(item.description in rendered for item in visible)
     assert "�" not in rendered

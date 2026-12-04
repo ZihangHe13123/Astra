@@ -68,6 +68,35 @@ def connections_path() -> Path:
     return Path(override).expanduser() if override else state_path("connections")
 
 
+# settings.json key for where a Claude Code conversation compacts, read when its profile is built
+# (so at the next start). Unset, the provider's own line applies (CLAUDE_CODE_COMPACT_TOKENS).
+CLAUDE_CODE_COMPACT_SETTING = "claude_code_compact_tokens"
+# Below this a conversation would compact every few turns; above it each request's replay of the
+# earlier turns gets close to the model's window and takes minutes (prompt_budget.py).
+CLAUDE_CODE_COMPACT_RANGE = (50_000, 900_000)
+
+
+def claude_code_compact_tokens() -> int | None:
+    """The configured compaction line for Claude Code models, or None for the default."""
+    override = os.getenv("AGENT_SETTINGS_PATH", "").strip()
+    path = (Path(override).expanduser() if override
+            else state_path("settings.json", root=Path(__file__).resolve().parents[2]))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or CLAUDE_CODE_COMPACT_SETTING not in data:
+        return None
+    value = data[CLAUDE_CODE_COMPACT_SETTING]
+    low, high = CLAUDE_CODE_COMPACT_RANGE
+    if type(value) is int and low <= value <= high:
+        return value
+    logging.getLogger(__name__).warning(
+        "Ignoring %s=%r in %s: it must be a whole number of tokens from %d to %d",
+        CLAUDE_CODE_COMPACT_SETTING, value, path.name, low, high)
+    return None
+
+
 def read_connections() -> dict[str, dict]:
     records = {}
     for path in sorted(connections_path().glob("*.json")):
@@ -129,7 +158,8 @@ def record_profile(provider_id: str, record: dict) -> ModelProfile:
             api_key_env="", api_key_resolver=lambda: "claude-cli" if claude_command() else "",
             catalog_provider=provider_id, provider_label=str(record["label"]),
             capabilities=frozenset({"streaming", "tools", "reasoning", "vision"}),
-            reasoning_levels=("low", "medium", "high", "xhigh", "max"))
+            reasoning_levels=("low", "medium", "high", "xhigh", "max"),
+            auto_compact_token_limit=claude_code_compact_tokens())
     if record.get("route_id") == "codex":
         from agent.runtime.codex_auth import BASE_URL, credential_hint
         return ModelProfile(base_url=BASE_URL, context_limit=32_768, provider="openai-codex",

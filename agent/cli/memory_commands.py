@@ -1,5 +1,7 @@
 """Shared parsing for /memory across CLI frontends."""
 
+import json
+import sqlite3
 from typing import TYPE_CHECKING
 
 from agent.runtime.memory import MemoryStore
@@ -10,6 +12,10 @@ if TYPE_CHECKING:
     from agent.runtime.memory_retainer import MemoryRetainer
 
 
+CONSOLIDATION_USAGE = (
+    "/memory consolidation [off|review|auto|now|model <key>|model none|"
+    "allow <destination_id>|revoke|reasoning off|high|standing-review]"
+)
 MEMORY_USAGE = (
     "Usage:\n"
     "  /memory\n"
@@ -20,6 +26,8 @@ MEMORY_USAGE = (
     "  /memory inspect [query|id]\n"
     "  /memory timeline <id>\n"
     "  /memory validate-core\n"
+    "  /memory core migrate [apply]\n"
+    "  /memory core restore [apply]\n"
     "  /memory why\n"
     "  /memory correct <id> <replacement text>\n"
     "  /memory forget <id>\n"
@@ -27,7 +35,7 @@ MEMORY_USAGE = (
     "  /memory proposals        # changes proposed by consolidation\n"
     "  /memory accept <n|all>\n"
     "  /memory dismiss <n|all>\n"
-    "  /memory consolidation [off|review|auto|now]"
+    f"  {CONSOLIDATION_USAGE}"
 )
 
 
@@ -60,20 +68,36 @@ def _consolidation_command(
     if action == "proposals":
         return format_proposals(pending), ""
     if action == "consolidation":
+        from agent.cli.memory_consolidation_preferences import (
+            allow_consolidation_egress, revoke_consolidation_egress, save_consolidation_model,
+            save_memory_consolidation_mode, save_memory_consolidation_reasoning,
+        )
+
         if scheduler is None:
             return "", "Memory consolidation runs in the desktop and terminal app."
         choice = args[0].lower() if args else "status"
         choice = "review" if choice == "on" else choice  # on meant review before auto existed
         if choice in {"off", "review", "auto"}:
-            from agent.cli.memory_consolidation_preferences import save_memory_consolidation_mode
-
             save_memory_consolidation_mode(choice)
             scheduler.mode = choice
         elif choice == "now":
             scheduler.request()
             return "A memory review starts at the next idle moment.", ""
+        elif choice == "standing-review" and len(args) == 1:
+            scheduler.request_standing_review()
+            return "A standing review starts at the next idle moment.", ""
+        elif choice == "model" and len(args) == 2:
+            save_consolidation_model(args[1])
+        elif choice == "reasoning" and len(args) == 2:
+            save_memory_consolidation_reasoning(args[1])
+        elif choice == "allow" and len(args) <= 2:
+            message = allow_consolidation_egress(args[1] if len(args) == 2 else "")
+            if message:
+                return f"{message}\n{scheduler.status()}", ""
+        elif choice == "revoke" and len(args) == 1:
+            revoke_consolidation_egress()
         elif choice != "status":
-            return "", "Usage: /memory consolidation [off|review|auto|now]"
+            return "", f"Usage: {CONSOLIDATION_USAGE}"
         return scheduler.status(), ""
     wanted = {"all"} if args and args[0].lower() == "all" else {arg.upper().lstrip("P") for arg in args}
     chosen = [item for item in pending if "all" in wanted or str(item["id"]) in wanted]
@@ -86,10 +110,30 @@ def _consolidation_command(
     results = []
     for item in chosen:
         try:
-            results.append(accept_proposal(store, item))
+            results.append(accept_proposal(store, item, archive=scheduler.archive if scheduler is not None else None))
         except ValueError as exc:
             results.append(f"P{item['id']} was not applied: {exc}")
     return "\n".join(results), ""
+
+
+def _core_migration_command(store: MemoryStore, args: list[str],
+                            scheduler: "ConsolidationScheduler | None") -> tuple[str, str]:
+    if args not in (["migrate"], ["migrate", "apply"], ["restore"], ["restore", "apply"]):
+        return "", "Usage: /memory core migrate [apply] or /memory core restore [apply]"
+    apply = len(args) == 2
+    try:
+        operation = store.migrate_core if args[0] == "migrate" else store.restore_core
+        result = operation(apply=apply)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        # Filesystem and database exceptions may include paths or source text.
+        return "", json.dumps({"status": "failed", "problems": [{"code": type(exc).__name__}]})
+    fields = ("status", "resumed", "user", "memory", "user_chars", "memory_chars", "standing_chars_after",
+              "visible", "files", "problems", "active", "backups_present", "changed_since_migration")
+    output = json.dumps({key: result[key] for key in fields if key in result}, ensure_ascii=False)
+    if apply and result["status"] == "migrated" and scheduler is not None:
+        scheduler.request_standing_review()
+        output += "\nA standing review starts at the next idle moment."
+    return output, ""
 
 
 def execute_memory_command(
@@ -102,6 +146,8 @@ def execute_memory_command(
 ) -> tuple[str, str]:
     action = args[0].lower() if args else "status"
     try:
+        if action == "core":
+            return _core_migration_command(store, args[1:], consolidation)
         if action in {"status", "list"}:
             status = store.status(session_id)
             return status + (f"\n{consolidation.status()}" if consolidation is not None else ""), ""
@@ -169,12 +215,12 @@ def execute_memory_command(
             old = store.resolve_record(args[1], active_only=True)
             if old is None:
                 return "", f"Active structured memory #{args[1]} not found."
-            replacement = store.supersede_record(
+            replacement = store.correct_record(
                 old.record_id,
                 content=" ".join(args[2:]),
+                expected_content=old.content,
+                retained_by="explicit-user-correction",
                 source_session_id=session_id,
-                confidence=1.0,
-                metadata={"retained_by": "explicit-user-correction"},
             )
             return (
                 f"Corrected structured memory #{old.record_id}; replacement is "

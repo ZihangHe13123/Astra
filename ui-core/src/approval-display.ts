@@ -69,3 +69,27 @@ export function escapeApprovalDisplayText(value: string): string {
   }
   return escaped;
 }
+
+const COMPUTER_OPERATION_VERBS = [
+  ["double click", "双击"],
+  ["right click", "右键"],
+  ["click", "点击"],
+  ["scroll", "滚动"],
+  ["drag", "拖动"],
+  ["keypress", "按键"],
+] as const;
+
+export function computerOperationText(operation: string): string {
+  return operation.split("; ").map((segment) => {
+    const typing = /^type text \((\d+) characters\)$/.exec(segment);
+    if (typing) return `输入 ${typing[1]} 个字符`;
+    for (const [verb, label] of COMPUTER_OPERATION_VERBS) {
+      if (segment === verb) return label;
+      if (segment.startsWith(`${verb} `)) {
+        const control = segment.slice(verb.length + 1);
+        return control ? `${label}「${control}」` : label;
+      }
+    }
+    return segment;
+  }).join("；");
+}

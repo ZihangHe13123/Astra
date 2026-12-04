@@ -719,6 +719,7 @@ class LLMConfig:
     # Local history compaction threshold, never an API request parameter.
     auto_compact_token_limit: int | None = None
     connection_required: bool = False
+    follow_redirects: bool = True
 
     def __post_init__(self) -> None:
         self.model = canonical_deepseek_model(self.model, self.base_url)
@@ -821,9 +822,9 @@ class OpenAICompatibleProvider:
         if AsyncOpenAI is None or DefaultAsyncHttpxClient is None:
             raise RuntimeError("openai package is required to create LLMClient")
         http_client = (
-            DefaultAsyncHttpxClient(trust_env=False, proxy=proxy_url)
+            DefaultAsyncHttpxClient(trust_env=False, proxy=proxy_url, follow_redirects=self.config.follow_redirects)
             if proxy_url
-            else DefaultAsyncHttpxClient(trust_env=False)
+            else DefaultAsyncHttpxClient(trust_env=False, follow_redirects=self.config.follow_redirects)
         )
         return AsyncOpenAI(
             # SDK construction requires a credential even in setup-only state.

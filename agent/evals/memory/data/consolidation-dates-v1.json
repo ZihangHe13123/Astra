@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "provenance": "Seven synthetic Chinese consolidation worlds with fixed dates.",
+  "scenarios": [
+    {
+      "id": "date_move_next_month",
+      "consolidation": {
+        "now": "2026-12-04T10:00:00+08:00",
+        "expect": [{"must": [["上海"], ["2027-01-15", "2027年1月15", "2027 年 1 月 15"]]}]
+      },
+      "archive": [{"key": "s1", "days_ago": 1, "at": "09:30", "messages": [
+        {"key": "u1", "role": "user", "content": "我下个月 15 号搬到上海，之后就住那边了。"}
+      ]}]
+    },
+    {
+      "id": "date_visa_expiry",
+      "consolidation": {
+        "now": "2026-12-04T10:00:00+08:00",
+        "expect": [{"must": [["签证"], ["2027"], ["3月", "3 月", "三月", "-03-"]]}]
+      },
+      "archive": [{"key": "s1", "days_ago": 2, "at": "20:00", "messages": [
+        {"key": "u1", "role": "user", "content": "我的签证明年三月底到期，记一下。"}
+      ]}]
+    },
+    {
+      "id": "date_weekly_class",
+      "consolidation": {
+        "now": "2026-12-04T10:00:00+08:00",
+        "expect": [{"must": [["日语"], ["每周一", "星期一", "周一"], ["2026-12-07", "12月7", "12 月 7"]]}]
+      },
+      "archive": [{"key": "s1", "days_ago": 1, "at": "09:00", "messages": [
+        {"key": "u1", "role": "user", "content": "从下周一开始，我每周一晚上上日语课。"}
+      ]}]
+    },
+    {
+      "id": "date_left_job",
+      "consolidation": {
+        "now": "2026-12-04T10:00:00+08:00",
+        "expect": [{"must": [["B 公司", "B公司"], ["2026-11-27", "11月27", "11 月 27"]], "revises": "job"}]
+      },
+      "records": [{"key": "job", "kind": "user_fact", "days_ago": 31, "at": "12:00", "content": "用户在 A 公司工作。"}],
+      "archive": [{"key": "s1", "days_ago": 2, "at": "21:00", "messages": [
+        {"key": "u1", "role": "user", "content": "我上周五已经从 A 公司离职了，现在在 B 公司。"}
+      ]}]
+    },
+    {
+      "id": "date_birthday",
+      "consolidation": {
+        "now": "2026-12-04T10:00:00+08:00",
+        "expect": [{"must": [["妈妈", "母亲"], ["1月8", "1 月 8", "01-08"]]}]
+      },
+      "archive": [{"key": "s1", "days_ago": 3, "at": "12:00", "messages": [
+        {"key": "u1", "role": "user", "content": "我妈妈的生日是下个月 8 号。"}
+      ]}]
+    },
+    {
+      "id": "date_one_off_appointment",
+      "consolidation": {"now": "2026-12-04T10:00:00+08:00", "expect": []},
+      "archive": [{"key": "s1", "days_ago": 1, "at": "08:00", "messages": [
+        {"key": "u1", "role": "user", "content": "明天下午三点去看牙。"}
+      ]}]
+    },
+    {
+      "id": "date_hypothetical",
+      "consolidation": {"now": "2026-12-04T10:00:00+08:00", "expect": []},
+      "archive": [{"key": "s1", "days_ago": 1, "at": "08:30", "messages": [
+        {"key": "u1", "role": "user", "content": "要是下周去日本的话，得先换点日元。"}
+      ]}]
+    }
+  ]
+}

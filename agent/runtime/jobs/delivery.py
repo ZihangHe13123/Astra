@@ -41,7 +41,9 @@ def push_message(push: dict) -> tuple[str, str]:
     state = push["run_state"]
     if state == "completed":
         title = f"提醒：{name}" if spec["kind"] == "reminder" and not spec.get("trigger") else f"定时任务：{name}"
-        if push["detail"] == ROUNDS_USED_UP:
+        if spec["kind"] == "followup":
+            title = f"跟进：{name}"
+        elif push["detail"] == ROUNDS_USED_UP:
             title += "（轮数用完，可能不全）"
         elif push["detail"] in STOPPED_EARLY:
             title += "（提前收尾，可能不全）"
@@ -86,6 +88,10 @@ class JobDelivery:
         sent = 0
         for push in due:
             run_id, target = push["run_id"], push["target"]
+            if push["spec"].get("kind") == "followup" and await asyncio.to_thread(
+                    self.store.followup_closed, push["spec"]["followup_id"], run_id):
+                await asyncio.to_thread(self.store.mark_push, run_id, target, "failed", detail="followup closed", now=now)
+                continue
             if target == THREAD_TARGET:
                 sent += await self._record_in_thread(push, now)
                 continue

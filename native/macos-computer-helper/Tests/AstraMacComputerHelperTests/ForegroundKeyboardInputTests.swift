@@ -1180,6 +1180,7 @@ func attachedSheetKeyReleaseRequiresTheRecordedParent(scenario: String) throws {
         #expect(result.outcomes.first?.ok == true)
         #expect(result.outcomes.first?.effectVerification == .unverified)
         #expect(result.outcomes.first?.observationRequired == true)
+        #expect(encodedKeyTransition(result.outcomes.first) == .string("sheet_parent"))
     } else {
         #expect(result.error == .unknownOutcome)
         #expect(result.lastAcknowledgedAction == -1)
@@ -1238,6 +1239,7 @@ func keyReleaseOpeningAnAttachedSheetRequiresTheOriginalWindow(scenario: String)
         #expect(result.outcomes.first?.ok == true)
         #expect(result.outcomes.first?.effectVerification == (scenario == "attached" ? .unverified : nil))
         #expect(result.outcomes.first?.observationRequired == (scenario == "attached"))
+        #expect(encodedKeyTransition(result.outcomes.first) == (scenario == "attached" ? .string("attached_sheet") : nil))
     } else {
         #expect(result.error == .unknownOutcome)
         #expect(result.lastAcknowledgedAction == -1)
@@ -1245,6 +1247,221 @@ func keyReleaseOpeningAnAttachedSheetRequiresTheOriginalWindow(scenario: String)
         #expect(result.cooperativeError == (scenario == "userActivity" ? .userActivityPaused : nil))
         if scenario == "text" { #expect(captures == 0) }
     }
+}
+
+@Test(arguments: ["newWindow", "existingWindow", "sheet", "otherOwner", "otherApplication",
+                  "targetGone", "changedTargetID", "unknownInventory", "secureInput", "userActivity"])
+func keyReleaseOpeningANewWindowRequiresANewOwnedWindow(scenario: String) throws {
+    var frontmostPID: pid_t = 11
+    var focused = "target"
+    var targetID: CGWindowID? = 55
+    var inventory: Set<CGWindowID>? = scenario == "unknownInventory" ? nil : [55, 56]
+    let fixture = KeyboardExecutorFixture(
+        keyChords: [ApprovedKeyChord(rawValue: "command+shift+s")!],
+        keyTransitionFocus: { _ in throw ActionExecutionError.targetNotFrontmost },
+        captureWindowOpening: {
+            windowOpeningWitness(target: "target", pid: 11,
+                windowID: { element in
+                    if element == "target" { return targetID }
+                    return element == "existing" ? 56 : 57
+                },
+                applicationWindowIDs: { inventory },
+                frontmostPID: { frontmostPID }, focusedWindow: { focused },
+                isOwnedWindow: { element in element != "sheet" && element != "unowned" })
+        }
+    )
+    let secureInput = fixture.secureInput
+    let activity = fixture.activity
+    fixture.poster.afterPost = { call in
+        guard call == 1 else { return }
+        // The inventory is sampled before down. Reading it here would include the new window.
+        inventory?.insert(57)
+        focused = switch scenario {
+        case "existingWindow": "existing"
+        case "sheet": "sheet"
+        case "otherOwner": "unowned"
+        default: "new"
+        }
+        if scenario == "otherApplication" { frontmostPID = 12 }
+        if scenario == "targetGone" { targetID = nil }
+        if scenario == "changedTargetID" { targetID = 58 }
+        if scenario == "secureInput" { secureInput.enabled = true }
+        if scenario == "userActivity" { activity.paused = true }
+    }
+    let plan = try fixture.executor.preflight(expected: fixture.guardValue, application: fixture.application,
+        marker: fixture.lease.marker, entries: [keyboardEntry(.keypress(key: "s", modifiers: ["command", "shift"]))])
+    let result = fixture.executor.executePrepared(sourceIndex: 0, from: plan,
+        expected: fixture.guardValue, lease: fixture.lease)
+    #expect(fixture.poster.events.count == 2)
+    if scenario == "newWindow" {
+        #expect(result.error == nil)
+        #expect(result.lastAcknowledgedAction == 0)
+        #expect(result.outcomes.first?.ok == true)
+        #expect(result.outcomes.first?.effectVerification == .unverified)
+        #expect(result.outcomes.first?.observationRequired == true)
+        #expect(encodedKeyTransition(result.outcomes.first) == .string("new_window"))
+    } else {
+        #expect(result.error == .unknownOutcome)
+        #expect(result.lastAcknowledgedAction == -1)
+        #expect(encodedKeyTransition(result.outcomes.first) == nil)
+        #expect(result.cooperativeError == (scenario == "userActivity" ? .userActivityPaused : nil))
+    }
+}
+
+private func encodedKeyTransition(_ outcome: ActionOutcome?) -> JSONValue? {
+    guard case let .object(fields) = outcome?.asJSON() else { return nil }
+    return fields["key_transition"]
+}
+
+private let dispatchSample = "🙂👨‍👩‍👧‍👦e\u{301}\r\n\ta" + String(repeating: "\u{301}", count: 25) + "z"
+
+private func executeDispatchTest(_ fixture: KeyboardExecutorFixture, action: NativeAction,
+                                 witness: AXKeyboardRangeWitness? = nil) throws -> PIDTargetedActionResult {
+    let entry = keyboardEntry(action, targetKeyboardFocus: fixture.expectedFocus)
+    let plan = try fixture.executor.preflight(expected: fixture.guardValue, application: fixture.application,
+        marker: fixture.lease.marker, entries: [entry])
+    return fixture.executor.executePrepared(sourceIndex: 0, from: plan, expected: fixture.guardValue,
+        lease: fixture.lease, rangeWitness: witness)
+}
+
+private func checkTextDispatch(_ result: PIDTargetedActionResult, stage: KeyboardFailureStage,
+                               started: Bool, dispatched: Int, uncertain: Int) throws {
+    let diagnostics = try #require(result.outcomes.first?.inputDiagnostics)
+    #expect(diagnostics.stage == stage)
+    #expect(diagnostics.inputMayHaveStarted == started)
+    guard case let .object(fields) = diagnostics.asJSON() else { Issue.record("missing diagnostics"); return }
+    #expect(fields["dispatched_characters"] == .number(Double(dispatched)))
+    #expect(fields["uncertain_characters"] == .number(Double(uncertain)))
+}
+
+@Test func textDispatchCountsAtFirstThirdAndFifthChunk() throws {
+    let first = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    first.validator.failureAt = 2 // Preflight passed, first key down has not run.
+    let type = NativeAction.type(text: dispatchSample)
+    try checkTextDispatch(executeDispatchTest(first, action: type),
+        stage: .beforeKeyDown, started: false, dispatched: 0, uncertain: 0)
+
+    let third = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    third.poster.startedFailingCalls = [4] // The tab key down may have been posted.
+    try checkTextDispatch(executeDispatchTest(third, action: type),
+        stage: .keyDown, started: true, dispatched: 12, uncertain: 1)
+
+    let fifth = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    fifth.poster.afterPost = { if $0 == 9 { fifth.secureInput.enabled = true } }
+    try checkTextDispatch(executeDispatchTest(fifth, action: type),
+        stage: .afterKeyUp, started: true, dispatched: 40, uncertain: 0)
+}
+
+@Test func textDispatchUsesTheFailingChunksOwnInputStartedFlag() throws {
+    let first = KeyboardExecutorFixture()
+    first.poster.failingCalls = [0]
+    try checkTextDispatch(executeDispatchTest(first, action: .type(text: "x")),
+        stage: .keyDown, started: false, dispatched: 0, uncertain: 0)
+
+    let second = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    second.poster.failingCalls = [2]
+    try checkTextDispatch(executeDispatchTest(second, action: .type(text: dispatchSample)),
+        stage: .keyDown, started: true, dispatched: 10, uncertain: 0)
+}
+
+@Test func textDispatchAtUserPauseInSecondChunk() throws {
+    let fixture = KeyboardExecutorFixture(activity: KeyboardActivity(pauseOnEventCall: 3),
+        experimentalUnicodeChunkGraphemes: 8)
+    let result = try executeDispatchTest(fixture, action: .type(text: dispatchSample))
+    #expect(result.cooperativeError == .userActivityPaused)
+    try checkTextDispatch(result, stage: .beforeKeyDown, started: true, dispatched: 10, uncertain: 0)
+}
+
+@Test func textDispatchAtReleaseFailureAndPauseAfterRelease() throws {
+    let release = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    release.poster.failingCalls = [3] // Second chunk's key up.
+    try checkTextDispatch(executeDispatchTest(release, action: .type(text: dispatchSample)),
+        stage: .keyUp, started: true, dispatched: 10, uncertain: 2)
+
+    let pause = KeyboardExecutorFixture(activity: KeyboardActivity(pauseOnEventCall: 4),
+        experimentalUnicodeChunkGraphemes: 8)
+    let result = try executeDispatchTest(pause, action: .type(text: dispatchSample))
+    #expect(result.cooperativeError == .userActivityPaused)
+    try checkTextDispatch(result, stage: .afterKeyUp, started: true, dispatched: 12, uncertain: 0)
+}
+
+@Test func textDispatchAtRangeWitnessHandoff() throws {
+    let fixture = KeyboardExecutorFixture()
+    let action = try NativeAction.parse(.object(["type": .string("type"), "element_ref": .string("field"),
+        "target_text": .string("old"), "text": .string("e\u{301}🙂")]))
+    let result = try executeDispatchTest(fixture, action: action, witness: AXKeyboardRangeWitness(
+        beforeInput: {}, afterInput: { fixture.activity.paused = true; return true }))
+    #expect(result.cooperativeError == .userActivityPaused && result.error == .unknownOutcome)
+    try checkTextDispatch(result, stage: .afterKeyUp, started: true, dispatched: 3, uncertain: 0)
+}
+
+@Test(arguments: [false, true])
+func textDispatchRangeMismatchOmitsFailureDiagnostics(witnessThrows: Bool) throws {
+    let fixture = KeyboardExecutorFixture()
+    let action = try NativeAction.parse(.object(["type": .string("type"), "element_ref": .string("field"),
+        "target_text": .string("old"), "text": .string("new")]))
+    let result = try executeDispatchTest(fixture, action: action, witness: AXKeyboardRangeWitness(
+        beforeInput: {}, afterInput: { if witnessThrows { throw ActionExecutionError.staleSnapshot }; return false }))
+    #expect(result.error == nil && result.lastAcknowledgedAction == 0)
+    #expect(result.outcomes.first?.asJSON() == .object(["index": .number(0), "ok": .bool(true),
+        "effect_verification": .string("unverified"), "observation_required": .bool(true)]))
+}
+
+@Test func textDispatchKeypressOmitsCharacterCounts() throws {
+    let fixture = KeyboardExecutorFixture()
+    fixture.poster.startedFailingCalls = [0]
+    let result = try executeDispatchTest(fixture, action: .keypress(key: "return"))
+    let diagnostics = try #require(result.outcomes.first?.inputDiagnostics)
+    guard case let .object(fields) = diagnostics.asJSON() else { Issue.record("missing diagnostics"); return }
+    #expect(fields["dispatched_characters"] == nil && fields["uncertain_characters"] == nil)
+}
+
+@Test func textDispatchChunksPreserveGraphemeBoundariesAndScalarPrefixes() throws {
+    let fixture = KeyboardExecutorFixture(experimentalUnicodeChunkGraphemes: 8)
+    let result = try executeDispatchTest(fixture, action: .type(text: dispatchSample))
+    #expect(result.outcomes.first?.ok == true)
+    let chunks = fixture.poster.events.compactMap { posted -> String? in
+        switch posted.event {
+        case let .unicodeKeyDown(units): return String(decoding: units, as: UTF16.self)
+        case .virtualKeyDown(36, .maskShift): return "\r\n"
+        default: return nil
+        }
+    }
+    let lengths = chunks.map { $0.unicodeScalars.count }
+    #expect(lengths == [10, 2, 1, 26, 1])
+    #expect(lengths.reduce(0, +) == dispatchSample.unicodeScalars.count)
+    var prefix = ""
+    var characterCount = 0
+    for chunk in chunks {
+        prefix += chunk
+        characterCount += chunk.count
+        #expect(prefix.utf8.elementsEqual(dispatchSample.prefix(characterCount).utf8))
+    }
+}
+
+@Test func boundFocusMismatchLogsOnlyRolesAndValidationFlags() throws {
+    let logURL = URL(fileURLWithPath: "/tmp/astra-sipp-diagnostics.log")
+    let start = (try? logURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+    var reads = 0
+    let fixture = KeyboardExecutorFixture(continuingTextFocus: { _, wanted in
+        reads += 1
+        let option = KeyboardFocusAuthority(identityToken: "ax:other", bounds: wanted.bounds,
+            role: "AXRow", subrole: "AXOutlineRow")
+        return KeyboardTextContinuationObservation(focus: .authority(reads == 1 ? wanted : option),
+            observationRequired: false)
+    })
+    let result = try executeDispatchTest(fixture, action: .type(text: "xy", elementRef: "field"))
+    #expect(result.error == .unknownOutcome)
+    #expect(result.outcomes.first?.inputDiagnostics?.cause == .inputFocusRequired)
+    #expect(fixture.poster.events.map(\.event) == [.unicodeKeyDown([120]), .unicodeKeyUp([120])])
+
+    let handle = try FileHandle(forReadingFrom: logURL)
+    defer { try? handle.close() }
+    try handle.seek(toOffset: UInt64(start))
+    let appended = String(decoding: try handle.readToEnd() ?? Data(), as: UTF8.self)
+    let expected = "KEY-VALIDATE bound focus mismatch wantedRole=AXTextArea wantedSubrole=nil"
+        + " observedRole=AXRow observedSubrole=AXOutlineRow sameIdentity=false geometryTrusted=true textTransition=true"
+    #expect(appended.split(separator: "\n").contains { $0.hasSuffix(" " + expected) })
 }
 
 private final class KeyboardExecutorFixture {
@@ -1282,6 +1499,7 @@ private final class KeyboardExecutorFixture {
         keyTransitionFocus: ForegroundKeyboardExecutor.KeyTransitionFocusLookup? = nil,
         captureSheetDismissal: (() -> (() -> Bool)?)? = nil,
         captureSheetOpening: (() -> (() -> Bool)?)? = nil,
+        captureWindowOpening: (() -> (() -> Bool)?)? = nil,
         experimentalUnicodeChunkGraphemes: Int = 1
     ) {
         self.activity = activity
@@ -1329,6 +1547,7 @@ private final class KeyboardExecutorFixture {
             keyTransitionFocus: keyTransitionFocus,
             captureSheetDismissal: captureSheetDismissal,
             captureSheetOpening: captureSheetOpening,
+            captureWindowOpening: captureWindowOpening,
             now: {
                 if !clock.isEmpty { last = clock.removeFirst() }
                 defer { last += clockStep }

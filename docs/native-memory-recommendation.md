@@ -3,9 +3,9 @@
 Astra implements this pipeline in `agent/runtime/context_index/`. There is no
 new package dependency, external memory framework, memory server, or auxiliary
 chat-model call. Optional semantic retrieval reuses Astra's existing embedding
-backends. RRF and MMR are established retrieval algorithms implemented locally;
-compact previews and on-demand evidence are implemented through Astra's existing
-Context Index and `context_open` contracts.
+backends. Score fusion, reciprocal-rank fusion (RRF), and MMR run locally.
+Compact previews and on-demand evidence use Astra's existing Context Index and
+`context_open` contracts.
 
 ## Components
 
@@ -20,7 +20,7 @@ Context Index and `context_open` contracts.
 | `semantic_reader.py` | Warm vector recall followed by canonical revision, lifecycle and query-window checks |
 | `query_embedding.py` | One shared query encoding within the broker deadline |
 | `embedding_runtime.py` / `embedding_worker.py` | One Astra-owned MLX process shared by local clients, authenticated loopback IPC, idle shutdown |
-| `selection.py` | RRF fusion, scoped recency, MMR diversity, cross-source selection |
+| `selection.py` | Score fusion, RRF fallback, scoped recency, MMR diversity, cross-source selection |
 | `ranking.py` | Opaque handles and bounded, escaped previews; the old fixed-slot selector remains a regression reference |
 | `broker.py` | Parallel source deadlines, per-turn snapshots, shared evidence budget, diagnostics |
 | `feedback.py` | Explicit, version-scoped utility statistics in local SQLite |
@@ -28,10 +28,22 @@ Context Index and `context_open` contracts.
 Ordinary Markdown core memory and current working/task context remain separate
 from historical evidence. When native recommendation is enabled, dynamic local
 records enter the same selection and budget as session/activity candidates.
-This is the only automatic recall of records. `memory(action="search")` runs
-the same `RecordSource` on the model's own query, and lowers the required term
-count to one only when no record contains two of the terms. Existing optional
-integrations are not dependencies of this pipeline.
+This is the only automatic recall of records. On demand,
+`memory(action="search")` runs `RecordSource` and a local vector
+lookup together. Recipe B (the default) uses RRF, a 0.75 cosine floor and R1
+relaxation inside the lexical lane. Explicitly disabling embeddings selects
+lexical mode. A temporarily unavailable vector lane falls back to words and
+adds an explanation to an empty result. `ASTRA_MEMORY_SEARCH_MODE=lexical`
+restores the earlier ranking and retains the final record-version check.
+Only one simultaneous encoding attempt per process can acquire the embedder's
+nonblocking lock. Other requests use word matches for that search.
+Existing optional integrations are not dependencies of this pipeline.
+
+B passed all 11 development guardrails, improving warm model-query reachable
+R@8 by 3.76 percentage points (95% interval +0.77 to +6.98). The evidence
+covers development only. Recipe C reached a higher overall R@8 and failed the
+`implicit_need` guardrail. The four live shared-MLX model-query cells measured
+p95 increases of 58.71–62.92 ms. [Active search configuration and timings](context-index-platforms.md#explicit-memory-search)
 
 ## Retrieval and budgets
 
@@ -140,12 +152,21 @@ vector candidates retain their existing semantic eligibility.
 These heuristics can still miss paraphrases and can match broadly worded
 questions; nonempty results alone are not evidence of useful answers.
 
-Source channels keep separate ranks. RRF uses `sum(1 / (60 + rank))`, counting a
-candidate at most once per channel. Selection also considers task-term overlap
-and workspace proximity, then penalizes redundant text with MMR. It returns
-zero to four entries by default. Recency does not fill unused slots on an
-independent query. Habit evidence requires both existing support thresholds and
-a matching preference query.
+Source channels keep separate ranks. The `time_anchored` tier applies when the
+query plan sets `include_recent`. Its cosine floor, fusion mode, alpha, and
+fusion threshold are `0.75 / rrf / 0.7 / 0`. Other requests use the `default`
+tier with `0.60 / score / 0.8 / 0.55`. Each explicit environment override
+applies to that setting in both tiers. With a query vector and score fusion,
+the selector computes `fused = α·cos + (1 − α)·lexical coverage`, then drops
+candidates below the configured fusion threshold. Candidates without stored
+vectors use their lexical coverage as the score. A request without a query
+vector uses RRF. RRF computes `sum(1 / (60 + rank))`, counting each candidate
+at most once per channel. The
+rank-based path also considers task-term overlap. Both paths consider workspace
+proximity and penalize redundant text with MMR. The selector returns zero to
+four entries by default. Recency does not fill unused slots on an independent
+query. Habit evidence requires both existing support thresholds and a matching
+preference query.
 
 Source databases are read-only. Query time bounds are applied before SQL pool
 limits, and evidence windows respect the same bounds. Activity also checks when
@@ -290,12 +311,14 @@ canonical scan. If the backend is busy or unavailable, maintenance retries on a
 later cycle and queries retain their text fallback. No Activity recording or
 source-archive synchronization is started.
 
-The session/record minimum cosine defaults to 0.75, adjustable with
-`ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY` (bounded to 0.3–1.0). It was selected
-on the development split below to improve recall without increasing negative
-injection. Cosine is model-dependent, not a probability. The existing Activity
-threshold is separate. See [platform setup](context-index-platforms.md) for Mac
-and Windows backend commands; Windows GGUF quality requires its own replay.
+Set `ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY` to override the session and
+structured-record floor within 0.3–1.0 in either tier. Activity vector recall
+uses a separate floor of 0.25. When score fusion applies, Activity candidates
+also use the request's fusion threshold. Cosine depends on the model.
+See [retrieval defaults and rollback](context-index-platforms.md#retrieval-defaults-and-rollback)
+for the full rollback and model guidance. The holdout confirmed uniform use
+of the default values. Request-level routing has development comparison and
+synthetic Activity evidence.
 
 ## Model memory and multiple sessions
 
@@ -354,7 +377,7 @@ cost roughly 4 GiB even with one shared owner.
 
 ## Feedback and observability
 
-`/context-index why` explains the latest intent, decision, source availability,
+`/context-index why` explains the latest intent, decision, retrieval strategy, source availability,
 selected entries, submission state, and estimated cost. Structured events are
 kept outside normal model-visible session history:
 
@@ -405,10 +428,10 @@ Performance checks are opt-in. Run the release gate with
 `python -m pytest -q -s tests/test_context_index_performance.py` directly.
 Without that switch, skipped performance tests are not a latency acceptance.
 
-The native tests exercise task-aware querying, shared source slots, RRF channel
-votes, duplicate suppression, time filtering before pool truncation, bounded
-evidence, record supersession, explicit feedback isolation, and the real ReAct
-prompt path without external-provider recall. Lexical regressions cover long
+The native tests exercise task-aware querying, shared source slots, score
+fusion, RRF channel votes, duplicate suppression, time filtering before pool
+truncation, bounded evidence, record supersession, explicit feedback isolation,
+and the real ReAct prompt path without external-provider recall. Lexical regressions cover long
 Chinese queries with a current-question hit, partial English matches, short
 Chinese terms, single-term noise, workspace coverage, literal identifiers, and
 Activity time/import boundaries. The optional performance suite also checks
