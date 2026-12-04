@@ -68,9 +68,10 @@ class FollowupStore:
         return {"open": [_item(r) for r in open_items], "closed": [_item(r) for r in closed]}
 
     @staticmethod
-    def event(db: sqlite3.Connection, identity: str, now: float, event: str, reason: str = "") -> None:
-        db.execute("INSERT INTO followup_events(item_id,at,event,reason) VALUES (?,?,?,?)",
-                   (identity, now, event, reason))
+    def event(db: sqlite3.Connection, identity: str, now: float, event: str, reason: str = "", *,
+              detail: dict | None = None) -> None:
+        db.execute("INSERT INTO followup_events(item_id,at,event,reason,detail) VALUES (?,?,?,?,?)",
+                   (identity, now, event, reason, json.dumps(detail or {})))
 
     def add_item(self, db: sqlite3.Connection, values: dict, now: float) -> str:
         identity = "f" + uuid.uuid4().hex[:12]
@@ -85,10 +86,10 @@ class FollowupStore:
         return identity
 
     def update_item(self, db: sqlite3.Connection, identity: str, values: dict, now: float, *,
-                    event: str = "updated", reason: str = "") -> bool:
+                    event: str = "updated", reason: str = "", detail: dict | None = None) -> bool:
         allowed = {"what", "event_at", "all_day", "evidence", "plan_at", "plan_how", "state", "closed_reason",
                    "mentioned_at", "mentioned_place", "job_id", "question", "known", "window_from", "window_to",
-                   "waiting", "urgent"}
+                   "waiting", "urgent", "checks_done", "last_report", "last_report_at", "closed_run"}
         if not values or not values.keys() <= allowed:
             raise ValueError("Invalid follow-up fields.")
         fields = dict(values)
@@ -99,14 +100,14 @@ class FollowupStore:
         changed = db.execute(f"UPDATE followups SET {assignments} WHERE id=? AND state!='closed'",
                              (*fields.values(), identity)).rowcount
         if changed:
-            self.event(db, identity, now, event, reason)
+            self.event(db, identity, now, event, reason, detail=detail)
         return bool(changed)
 
-    def close_item(self, db: sqlite3.Connection, identity: str, reason: str, now: float) -> bool:
+    def close_item(self, db: sqlite3.Connection, identity: str, reason: str, now: float, *, run_id: str = "") -> bool:
         db.execute("""UPDATE jobs SET state='removed' WHERE state='enabled' AND id=(
                    SELECT job_id FROM followups WHERE id=? AND state='firing')
                    AND NOT EXISTS (SELECT 1 FROM runs WHERE job_id=jobs.id)""", (identity,))
-        return self.update_item(db, identity, {"state": "closed", "closed_reason": reason}, now,
+        return self.update_item(db, identity, {"state": "closed", "closed_reason": reason, "closed_run": run_id}, now,
                                 event="closed", reason=reason)
 
     @staticmethod

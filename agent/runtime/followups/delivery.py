@@ -7,10 +7,11 @@ import sqlite3
 import time
 from datetime import datetime
 
-from agent.cli.followup_preferences import load_followups_mode
+from agent.cli.followup_preferences import load_followups_mode, load_research_mode
 from agent.runtime.jobs.calendar import quiet_hours, quiet_until
 from agent.runtime.jobs.store import INACTIVE_SECONDS, JobStore, last_interaction
 
+from .research import daily_thread_count, fire_checks
 from .store import DAY, FollowupStore
 from .turns import _current
 from .timing import PLACES, before_event, day_bounds, event_end, local_zone, stamp
@@ -68,19 +69,20 @@ def fire_due(jobs: JobStore, now: float) -> None:
     tz = local_zone()
     start, end = day_bounds(now, tz)
     interaction = last_interaction(jobs.home)
-    quiet = quiet_until(quiet_hours(jobs.home), now)
+    window = quiet_hours(jobs.home)
+    quiet = quiet_until(window, now)
+    research = load_research_mode() == "on"
     with jobs.transaction() as db:
         store.prune_evidence(db, now)
-        for row in db.execute("SELECT * FROM followups WHERE state IN ('open','mentioned') AND event_at<=?", (now,)).fetchall():
+        for row in db.execute("SELECT * FROM followups WHERE kind!='followup' AND state IN ('open','mentioned') AND event_at<=?", (now,)).fetchall():
             past = now - event_end(row["event_at"], bool(row["all_day"]), tz)
             if row["state"] == "open" and past >= 0:
                 store.close_item(db, row["id"], "expired", now)
             if row["state"] == "mentioned" and past >= DAY:
                 store.close_item(db, row["id"], "done", now)
-        for row in db.execute("SELECT * FROM followups WHERE state='firing'").fetchall():
+        for row in db.execute("SELECT * FROM followups WHERE kind!='followup' AND state='firing'").fetchall():
             _settle(store, db, row, now)
-        fired = db.execute("SELECT count(*) FROM followup_events WHERE event='fired' AND at>=? AND at<?",
-                           (start, end)).fetchone()[0]
+        fired = daily_thread_count(db, start, end)
         due = db.execute("SELECT * FROM followups WHERE state='open' AND plan_how='push' AND plan_at<=? "
                          "ORDER BY plan_at,event_at,id", (now,)).fetchall()
         for row in due:
@@ -100,6 +102,8 @@ def fire_due(jobs: JobStore, now: float) -> None:
             job = jobs.add_followup(db, row, now, today=start <= row["event_at"] < end)
             store.update_item(db, row["id"], {"state": "firing", "job_id": job}, now, event="fired")
             fired += 1
+        if research:
+            fire_checks(store, db, now, window, interaction, tz)
 
 
 def attach_note(store: FollowupStore, now: float | None = None) -> str:

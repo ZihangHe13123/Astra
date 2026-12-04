@@ -341,12 +341,16 @@ class JobStore:
                    (identity, spec["name"], json.dumps(spec), next_at, interval, grace, now, now))
         return identity
 
-    def add_followup(self, db: sqlite3.Connection, item: sqlite3.Row, now: float, *, today: bool) -> str:
-        """Create the internal one-shot in the transaction that claims its item."""
+    def _followup_directory(self) -> Path:
         directory = self.root / "followup-empty"
         directory.mkdir(mode=0o700, exist_ok=True)
         if directory.is_symlink() or any(directory.iterdir()):
             raise ValueError("The follow-up workspace must be an empty directory.")
+        return directory
+
+    def add_followup(self, db: sqlite3.Connection, item: sqlite3.Row, now: float, *, today: bool) -> str:
+        """Create the internal one-shot in the transaction that claims its item."""
+        directory = self._followup_directory()
         label = f"跟进事项 {item['id']}"
         spec = {"kind": "followup", "followup_id": item["id"], "name": item["what"], "prompt": label,
                 "original_request": f"{label}：{item['what']}", "workdir": str(directory), "model": "",
@@ -354,10 +358,18 @@ class JobStore:
                 "web": False, "mail": False, "read_calendar": False, "targets": ["desktop"] if today else []}
         return self._insert_job(db, spec, now, 0, 3600, now)
 
-    def followup_closed(self, identity: str) -> bool:
+    def add_followup_check(self, db: sqlite3.Connection, item: sqlite3.Row, now: float, *, waiting: bool) -> str:
+        label = f"跟进事项 {item['id']}"
+        spec = {"kind": "followup", "followup_id": item["id"], "check": True, "name": item["what"],
+                "prompt": f"{label} 第 {item['checks_done'] + 1} 次检查", "original_request": f"{label}：{item['question']}",
+                "workdir": str(self._followup_directory()), "model": "", "max_iterations": 15, "timeout_seconds": 900,
+                "idle_seconds": 180, "web": True, "targets": ["desktop"] if waiting else []}
+        return self._insert_job(db, spec, now, 0, 3600, now)
+
+    def followup_closed(self, identity: str, run_id: str) -> bool:
         with self.connect() as db:
-            row = db.execute("SELECT state FROM followups WHERE id=?", (identity,)).fetchone()
-        return row is None or row["state"] == "closed"
+            row = db.execute("SELECT state,closed_run FROM followups WHERE id=?", (identity,)).fetchone()
+        return row is None or (row["state"] == "closed" and row["closed_run"] != run_id)
 
     @staticmethod
     def _schedule(calendar: dict | None, interval_seconds: float, next_at: float | None,
@@ -730,14 +742,14 @@ class JobStore:
             return db.execute("UPDATE runs SET state='running' WHERE id=? AND state='claimed'", (identity,)).rowcount == 1
 
     def finish(self, identity: str, state: str, *, output: str = "", detail: str = "",
-               quiet: bool = False, usage: dict | None = None, now: float | None = None) -> bool:
+               quiet: bool = False, usage: dict | None = None, meta: str = "", now: float | None = None) -> bool:
         if state not in {"completed", "failed", "unknown"}:
             raise ValueError("Invalid occurrence outcome.")
         with self.transaction() as db:
-            changed = db.execute("UPDATE runs SET state=?,finished_at=?,output=?,detail=?,quiet=?,usage=? "
+            changed = db.execute("UPDATE runs SET state=?,finished_at=?,output=?,detail=?,quiet=?,usage=?,meta=? "
                                  "WHERE id=? AND state IN ('claimed','running')",
                                  (state, time.time() if now is None else now, output[:MAX_OUTPUT], detail[:1000],
-                                  int(quiet and state == "completed"), json.dumps(usage) if usage else "",
+                                  int(quiet and state == "completed"), json.dumps(usage) if usage else "", meta,
                                   identity)).rowcount
             if changed:
                 if state != "completed":

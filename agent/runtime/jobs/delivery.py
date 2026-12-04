@@ -89,7 +89,7 @@ class JobDelivery:
         for push in due:
             run_id, target = push["run_id"], push["target"]
             if push["spec"].get("kind") == "followup" and await asyncio.to_thread(
-                    self.store.followup_closed, push["spec"]["followup_id"]):
+                    self.store.followup_closed, push["spec"]["followup_id"], run_id):
                 await asyncio.to_thread(self.store.mark_push, run_id, target, "failed", detail="followup closed", now=now)
                 continue
             if target == THREAD_TARGET:
