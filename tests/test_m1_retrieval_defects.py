@@ -4,6 +4,7 @@ Fixed vectors exercise production retrieval with predictable similarity.
 """
 import asyncio
 import json
+import os
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
@@ -232,6 +233,7 @@ def _holds_in_fresh_process(cases: list[tuple[str, str]], **env: str) -> list[bo
     return json.loads(result.stdout)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="TZ selects the system zone only on POSIX hosts")
 def test_without_agent_timezone_bare_values_use_the_system_zone():
     cases = [
         ("2026-12-01", "2026-12-01T23:59:00-05:00"), ("2026-12-01", "2026-12-02T00:00:00-05:00"),
