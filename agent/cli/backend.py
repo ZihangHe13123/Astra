@@ -161,9 +161,10 @@ from agent.runtime.tools.goals import register_goal_tools
 from agent.runtime.tools.plans import register_plan_tools
 from agent.runtime.tools.user_questions import register_user_question_tools
 from agent.runtime.memory_consolidation import MemoryConsolidator
-from agent.runtime.auto_review import ReviewInput, ReviewRoute, ShadowReviewer, sample_auto_allow, set_shadow_enabled, shadow_settings
+from agent.runtime.auto_review import (
+    ReviewInput, ShadowReviewer, resolve_review_route, sample_auto_allow, set_shadow_enabled, shadow_settings,
+)
 from agent.runtime.json_preferences import update_preferences
-from agent.runtime.anthropic_wire import PROVIDER_NAME as ANTHROPIC_PROVIDER_NAME
 from agent.runtime.session_handoff import generate_handoff, save_handoff
 from agent.runtime.session_store import SessionStore, SessionWriteConflict
 from agent.runtime.conversation_branches import ConversationBranches, branch_scope
@@ -1338,18 +1339,9 @@ async def _main(startup_started: float):
                 return "Approval tier changed for this backend, but could not be saved for restart."
         return ""
 
-    def review_route(model_key: str) -> ReviewRoute | None:
-        entry = configured_model_catalog().resolve_persisted(model_key)
-        if entry is None or entry.provider_id != "claude-api" or entry.profile.provider != ANTHROPIC_PROVIDER_NAME:
-            return None
-        api_key = entry.profile.api_key()
-        if not api_key:
-            return None
-        preferences = UsagePreferences(model_settings_path())
-        prices = preferences.prices() if preferences.currency().upper() in {"USD", "$", "US$"} else {}
-        return ReviewRoute(entry.model_id, entry.base_url, api_key, prices.get(entry.key, prices.get(entry.model_id, {})))
-
-    shadow_reviewer = ShadowReviewer(approval_inbox, model_settings_path(), review_route) if approval_inbox else None
+    shadow_reviewer = (
+        ShadowReviewer(approval_inbox, model_settings_path(), resolve_review_route) if approval_inbox else None
+    )
     # Keep ingress provenance in memory. Restored model history also contains synthetic user-role turns.
     latest_human_messages: dict[tuple[str, str], deque[str]] = {}
 

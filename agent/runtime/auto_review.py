@@ -25,11 +25,14 @@ from urllib.parse import urlsplit
 import httpx
 
 from agent.channels.approvals import hide_credentials
+from agent.cli.model_catalog import configured_model_catalog
+from agent.cli.model_preferences import model_settings_path
 from agent.runtime.anthropic_provider import _headers, _request_proxy_for_url
+from agent.runtime.anthropic_wire import PROVIDER_NAME as ANTHROPIC_PROVIDER_NAME
 from agent.runtime.approval_inbox import ApprovalInbox, ApprovalRecord
 from agent.runtime.async_io import durable_io
 from agent.runtime.json_preferences import update_preferences
-from agent.runtime.usage import request_cost
+from agent.runtime.usage import UsagePreferences, request_cost
 
 if TYPE_CHECKING:
     from agent.runtime.context import AgentContext
@@ -252,6 +255,18 @@ class ReviewRoute:
     base_url: str
     api_key: str
     prices: dict[str, float] = field(default_factory=dict)
+
+
+def resolve_review_route(model_key: str) -> ReviewRoute | None:
+    entry = configured_model_catalog().resolve_persisted(model_key)
+    if entry is None or entry.provider_id != "claude-api" or entry.profile.provider != ANTHROPIC_PROVIDER_NAME:
+        return None
+    api_key = entry.profile.api_key()
+    if not api_key:
+        return None
+    preferences = UsagePreferences(model_settings_path())
+    prices = preferences.prices() if preferences.currency().upper() in {"USD", "$", "US$"} else {}
+    return ReviewRoute(entry.model_id, entry.base_url, api_key, prices.get(entry.key, prices.get(entry.model_id, {})))
 
 
 def _read_settings(path: Path) -> dict:
