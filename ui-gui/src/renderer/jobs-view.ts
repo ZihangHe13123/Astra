@@ -10,8 +10,14 @@ export type InboxRow = {
   id: string; job_id: string; name: string; kind: string; state: string; quiet: boolean; output: string; detail: string;
   skipped_count: number; usage: Record<string, number>; time: number; read: boolean; sent: string[];
 };
-export type JobsOverview = { jobs: JobRow[]; inbox: InboxRow[]; quiet_hours: { start: string; end: string } | null; default_model?: string };
-type ModelEntry = { key?: unknown; name?: unknown; provider?: unknown };
+export type FollowupItem = { id: string; what: string; kind: string; state: string; event_at: string;
+  plan_at: string; plan_how: string; closed_reason: string };
+export type FollowupsView = { status: { mode: string; reasoning: string; following: boolean; grant_source: string;
+  model: { model: string; model_label: string; destination: string; destination_id: string; endpoint_host: string;
+    egress: string; ready: boolean; reason: string }; open: number; attempts_today: number; pushes_today: number };
+  open: FollowupItem[]; closed: FollowupItem[] };
+export type JobsOverview = { followups?: FollowupsView; jobs: JobRow[]; inbox: InboxRow[]; quiet_hours: { start: string; end: string } | null; default_model?: string };
+export type ModelEntry = { key?: unknown; name?: unknown; provider?: unknown };
 
 /** The models a check can run with: following the default, or one of the catalog's. A saved one that is gone stays listed. */
 export function jobModelOptions(job: JobRow, defaultModel = "", models: ModelEntry[] = []) {

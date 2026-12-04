@@ -54,11 +54,15 @@ class FollowupStore:
         return _item(row)
 
     def list_items(self, now: float | None = None) -> dict[str, list[dict]]:
-        since = (time.time() if now is None else now) - 7 * DAY
         with self.jobs.connect() as db:
-            open_items = db.execute("SELECT * FROM followups WHERE state!='closed' ORDER BY event_at,id").fetchall()
-            closed = db.execute("SELECT * FROM followups WHERE state='closed' AND updated_at>=? "
-                                "ORDER BY updated_at DESC,id", (since,)).fetchall()
+            db.execute("BEGIN")  # Keep the open and recently closed lists on the same snapshot.
+            return self.read_items(db, time.time() if now is None else now)
+
+    @staticmethod
+    def read_items(db: sqlite3.Connection, now: float) -> dict[str, list[dict]]:
+        open_items = db.execute("SELECT * FROM followups WHERE state!='closed' ORDER BY event_at,id").fetchall()
+        closed = db.execute("SELECT * FROM followups WHERE state='closed' AND updated_at>=? "
+                            "ORDER BY updated_at DESC,id", (now - 7 * DAY,)).fetchall()
         return {"open": [_item(r) for r in open_items], "closed": [_item(r) for r in closed]}
 
     @staticmethod

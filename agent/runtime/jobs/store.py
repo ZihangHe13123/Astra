@@ -371,7 +371,14 @@ class JobStore:
             raise ValueError("Unknown job ID.")
         return self.record(row)
 
+    def user_job(self, identity: str) -> dict:
+        job = self.job(identity)
+        if job["spec"]["kind"] == "followup":
+            raise ValueError("这是 Astra 的跟进事项，请使用跟进事项编号管理。")
+        return job
+
     def set_state(self, identity: str, state: str, *, now: float | None = None) -> dict:
+        self.user_job(identity)
         if state not in {"enabled", "paused", "removed"}:
             raise ValueError("Invalid job state.")
         now = time.time() if now is None else now
@@ -398,6 +405,7 @@ class JobStore:
                timeout_seconds: float | None = None, model: str | None = None, grace_seconds: float | None = None,
                series: str | None = None, now: float | None = None) -> dict:
         """Change a job's future runs; ``request`` is the person's words asking for the change."""
+        self.user_job(identity)
         now = time.time() if now is None else now
         if not isinstance(request, str) or not request.strip():
             raise ValueError("A change needs the person's request.")
@@ -472,6 +480,7 @@ class JobStore:
 
     def request_run(self, identity: str, *, now: float | None = None) -> dict:
         """Ask the scheduler for one extra occurrence now, outside the schedule."""
+        self.user_job(identity)
         with self.transaction() as db:
             if not db.execute("UPDATE jobs SET run_requested_at=? WHERE id=? AND state!='removed'",
                               (time.time() if now is None else now, identity)).rowcount:
@@ -541,6 +550,8 @@ class JobStore:
                   over_budget: bool = False) -> dict | None:
         """The next run to execute. ``over_budget``: checks that come due are recorded as skipped (not pushed);
         reminders and runs the person asked for still run."""
+        if manual_job:
+            self.user_job(manual_job)
         now = time.time() if now is None else now
         identity = ""
         with self.transaction() as db:
@@ -828,12 +839,13 @@ class JobStore:
         except OSError:
             pass
 
-    def inbox(self, *, limit: int = 50) -> list[dict]:
+    def inbox(self, *, limit: int = 50, include_internal: bool = True) -> list[dict]:
         with self.connect() as db:
             return [self.record(row) for row in db.execute(
                 "SELECT runs.*,inbox.received_at,inbox.read_at,deliveries.state AS delivery_state,deliveries.delivered_at "
                 "FROM inbox JOIN runs ON runs.id=inbox.run_id JOIN deliveries ON deliveries.run_id=runs.id "
-                "ORDER BY inbox.received_at DESC,runs.id DESC LIMIT ?", (min(100, max(1, limit)),))]
+                "WHERE (? OR json_extract(runs.spec,'$.kind') IS NOT 'followup') "
+                "ORDER BY inbox.received_at DESC,runs.id DESC LIMIT ?", (include_internal, min(100, max(1, limit))))]
 
     def mark_read(self, identity: str) -> None:
         with self.transaction() as db:

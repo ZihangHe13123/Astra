@@ -142,7 +142,8 @@ def followups_command(home: Path, operation: str, value: str | None, request_now
     store = FollowupStore(home)
     now = time.time()
     if operation == "list":
-        return store.list_items(now)
+        from agent.runtime.followups.view import item_view
+        return {group: [item_view(i) for i in items] for group, items in store.list_items(now).items()}
     if operation == "dismiss":
         with store.jobs.transaction() as db:
             if not value or not store.close_item(db, value, "dismissed", now):
@@ -176,6 +177,8 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
         if args.action == "followups":
             value = followups_command(home or state_dir(), args.operation, args.value, request_followups)
             return json.dumps(value, ensure_ascii=False, indent=2), ""
+        if args.action in ("update", "pause", "resume", "remove", "run"):
+            JobStore(home or state_dir()).user_job(args.id)
         if args.action == "run" and args.queue:
             return json.dumps(JobStore(home if home is not None else state_dir()).request_run(args.id),
                               ensure_ascii=False, indent=2), ""
@@ -243,7 +246,7 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
                                  targets=targets, grace_seconds=args.catch_up, series=args.series)
             _with_times(value)
         elif args.action == "list":
-            value = store.jobs()
+            value = [j for j in store.jobs() if j["spec"]["kind"] != "followup"]
             for job in value:
                 _with_times(job)
         elif args.action == "show":
@@ -264,7 +267,7 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
         elif args.action == "inbox":
             if args.read:
                 store.mark_read(args.read)
-            value = store.inbox(limit=args.limit)
+            value = store.inbox(limit=args.limit, include_internal=False)
         else:
             from agent.runtime.jobs.scheduler import tick
 

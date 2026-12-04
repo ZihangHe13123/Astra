@@ -1,3 +1,4 @@
+import { followupJobArgs } from "./followup-jobs.js";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, Notification, powerMonitor, protocol, shell, Tray } from "electron";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -292,9 +293,11 @@ function runQuery(method: any, params: any = {}, id?: unknown) {
 }
 register("query", runQuery);
 /** The person's own changes to scheduled jobs, from the jobs page: the same as `astra jobs` in a terminal. */
-function runJobs(action: unknown, value?: unknown, extra?: unknown): Promise<unknown> {
+function runJobs(action: unknown, value?: unknown, extra?: unknown, desktop = false): Promise<unknown> {
   let args: string[];
-  if (action === "quiet") {
+  if (desktop && typeof action === "string" && action.startsWith("followups-")) {
+    args = followupJobArgs(action, value, extra);
+  } else if (action === "quiet") {
     const clock = (text: unknown) => { const v = checkedString(text, "time", 5); if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(v)) throw new Error("Invalid time"); return v; };
     args = value === "off" ? ["quiet", "off"] : ["quiet", clock(value), clock(extra)];
   } else {
@@ -315,7 +318,7 @@ function runJobs(action: unknown, value?: unknown, extra?: unknown): Promise<unk
     { cwd: root, env: process.env, timeout: 30_000, windowsHide: true, encoding: "utf8" },
     (error, stdout, stderr) => error ? fail(new Error(String(stderr).trim().split("\n").at(-1) || error.message)) : done(JSON.parse(stdout || "null"))));
 }
-register("jobs", runJobs);
+register("jobs", (action, value, extra) => runJobs(action, value, extra, true));
 /** The person's own change to their memory, from the memory page: no approval, it is theirs. */
 function runMemory(action: unknown, ...values: unknown[]): Promise<unknown> {
   const allowed: Record<string, number> = { "core-add": 2, "core-edit": 3, "core-remove": 1, forget: 1, correct: 2, standing: 2, accept: 1, dismiss: 1 };

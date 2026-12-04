@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
@@ -135,16 +136,21 @@ async def plan_once(store: FollowupStore, route: ConsolidationRoute, *, now: flo
 
 
 def planning_status(store: FollowupStore, now: float) -> dict:
-    start, end = day_bounds(now, local_zone())
     with store.jobs.connect() as db:
-        last = db.execute("SELECT * FROM followup_passes ORDER BY id DESC LIMIT 1").fetchone()
-        row = db.execute("""SELECT
-            (SELECT count(*) FROM followup_passes WHERE started_at>=? AND started_at<?),
-            (SELECT count(*) FROM followup_events WHERE event='fired' AND at>=? AND at<?),
-            (SELECT count(*) FROM followups WHERE state!='closed'),
-            (SELECT max(at) FROM personal_messages WHERE id>(
-                SELECT coalesce(max(through),0) FROM followup_passes WHERE outcome='ok') AND at>=?)""",
-                         (start, end, start, end, now-14*DAY)).fetchone()
+        db.execute("BEGIN")
+        return pass_stats(db, now)
+
+
+def pass_stats(db: sqlite3.Connection, now: float) -> dict:
+    start, end = day_bounds(now, local_zone())
+    last = db.execute("SELECT * FROM followup_passes ORDER BY id DESC LIMIT 1").fetchone()
+    row = db.execute("""SELECT
+        (SELECT count(*) FROM followup_passes WHERE started_at>=? AND started_at<?),
+        (SELECT count(*) FROM followup_events WHERE event='fired' AND at>=? AND at<?),
+        (SELECT count(*) FROM followups WHERE state!='closed'),
+        (SELECT max(at) FROM personal_messages WHERE id>(
+            SELECT coalesce(max(through),0) FROM followup_passes WHERE outcome='ok') AND at>=?)""",
+                     (start, end, start, end, now-14*DAY)).fetchone()
     return {"last_pass": {**dict(last), "rejected": json.loads(last["rejected"])} if last else None,
             "attempts_today": row[0], "pushes_today": row[1], "open": row[2], "latest_new": row[3],
             "attempt_limit": 24, "push_limit": 3}

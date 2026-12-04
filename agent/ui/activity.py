@@ -69,15 +69,30 @@ def _default_model() -> str:
 
 def jobs_overview(home: Path, *, inbox_limit: int = 50) -> dict[str, Any]:
     """Every job that is not removed, the latest results, and the quiet hours."""
+    from agent.cli.followup_preferences import preferences
+    from agent.runtime.followups.planner import pass_stats
+    from agent.runtime.followups.store import FollowupStore
+    from agent.runtime.followups.view import item_view
+
     db = _connect(Path(home) / "jobs" / "jobs.sqlite3")
     result: dict[str, Any] = {"jobs": [], "inbox": [], "quiet_hours": quiet_hours(home), "default_model": _default_model()}
+    status = {**preferences(), "attempts_today": 0, "pushes_today": 0, "open": 0, "attempt_limit": 24, "push_limit": 3,
+              "last_pass": None}
+    result["followups"] = {"status": status, "open": [], "closed": []}
     if db is None:
         return result
     with closing(db):
+        db.execute("BEGIN")  # Counts and both lists describe the same instant.
+        if _columns(db, "followups"):
+            now = time.time()
+            status.update(pass_stats(db, now))
+            status.pop("latest_new")
+            for group, items in FollowupStore.read_items(db, now).items():
+                result["followups"][group] = [item_view(i) for i in items]
         job_columns = _columns(db, "jobs")
         for row in db.execute("SELECT jobs.*, (SELECT state FROM runs WHERE job_id=jobs.id ORDER BY created_at DESC,"
                               "rowid DESC LIMIT 1) AS last_outcome FROM jobs WHERE state!='removed' "
-                              "ORDER BY created_at,id"):
+                              "AND json_extract(jobs.spec,'$.kind') IS NOT 'followup' ORDER BY created_at,id"):
             spec = json.loads(row["spec"])
             result["jobs"].append({
                 "id": row["id"], "name": spec["name"], "kind": spec["kind"], "state": row["state"],
@@ -94,7 +109,7 @@ def jobs_overview(home: Path, *, inbox_limit: int = 50) -> dict[str, Any]:
         run_columns = _columns(db, "runs")
         pushes = "pushes" in {row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for row in db.execute("SELECT runs.*, inbox.received_at, inbox.read_at FROM inbox JOIN runs ON runs.id=inbox.run_id "
-                              "ORDER BY inbox.received_at DESC, runs.id DESC LIMIT ?", (max(1, min(200, inbox_limit)),)):
+                              "WHERE json_extract(runs.spec,'$.kind') IS NOT 'followup' ORDER BY inbox.received_at DESC, runs.id DESC LIMIT ?", (max(1, min(200, inbox_limit)),)):
             spec = json.loads(row["spec"])
             sent = [push["target"] for push in db.execute(
                 "SELECT target FROM pushes WHERE run_id=? AND state='sent' ORDER BY target", (row["id"],))] if pushes else []
