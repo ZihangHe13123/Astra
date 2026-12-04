@@ -21,7 +21,7 @@ def _make_repo(tmp_path: Path) -> Path:
     _run_git(repo, "init", "-q")
     _run_git(repo, "config", "user.email", "test@example.com")
     _run_git(repo, "config", "user.name", "Test")
-    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    (repo / "base.txt").write_bytes(b"base\n")
     _run_git(repo, "add", "base.txt")
     _run_git(repo, "commit", "-q", "-m", "base")
     return repo
