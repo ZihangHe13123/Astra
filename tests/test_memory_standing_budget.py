@@ -132,6 +132,7 @@ def test_full_section_saves_unmarked_and_preserves_duplicates(store, monkeypatch
     marker = store.record_store.meta("standing_last_change")
     events = []
     store.on_change = events.append
+    caplog.clear()  # an INFO level left by an earlier test would also capture the setup promotion above
     with caplog.at_level(logging.INFO, logger=memory.__name__):
         record, created = store.remember(
             kind="preference",
