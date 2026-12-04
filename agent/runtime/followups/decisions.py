@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, tzinfo
 from agent.runtime.jobs.calendar import quiet_until
 
 from .store import FollowupStore
-from .timing import before_event, day_bounds
+from .timing import before_event, day_bounds, event_end
 
 
 class Rejected(ValueError):
@@ -47,19 +47,34 @@ def _event(value: object, now: float, tz: tzinfo) -> tuple[float, bool]:
     return at, all_day
 
 
-def _plan(value: dict, now: float, at: float, all_day: bool, tz: tzinfo, quiet: dict | None) -> tuple[dict, str]:
+def _plan(value: dict, now: float, at: float, all_day: bool, tz: tzinfo, quiet: dict | None) -> tuple[dict, list[str]]:
     if not isinstance(value, dict) or value.get("how") not in ("push", "attach"):
         raise Rejected("bad_plan")
     plan_at, _ = _instant(value.get("at"), tz, plan=True)
-    if plan_at <= now + 60 or not before_event(plan_at, at, all_day, tz):
+    if not before_event(plan_at, at, all_day, tz):
         raise Rejected("bad_plan")
+
+    earliest = now + 60
+    adjustments = []
+    if plan_at < earliest and event_end(at, all_day, tz) > now:
+        adjustments.append("late_plan")
+        plan_at = now + 120
+        if not before_event(plan_at, at, all_day, tz):
+            return {"plan_how": "attach", "plan_at": now}, adjustments
+    # Unadjusted plans keep the existing strict lower bound.
+    if plan_at <= earliest:
+        raise Rejected("bad_plan")
+
     plan = {"plan_how": value["how"], "plan_at": plan_at}
     end = quiet_until(quiet, plan_at) if value["how"] == "push" else None
-    if end is None:
-        return plan, ""
-    if before_event(end, at, all_day, tz):
-        return {**plan, "plan_at": end}, "quiet_shift"
-    return {**plan, "plan_how": "attach"}, "quiet_to_attach"
+    if end is not None:
+        if before_event(end, at, all_day, tz):
+            plan["plan_at"] = end
+            adjustments.append("quiet_shift")
+        else:
+            plan["plan_how"] = "attach"
+            adjustments.append("quiet_to_attach")
+    return plan, adjustments
 
 
 def _evidence(op: dict, rows: dict[int, dict], new_ids: set[int]) -> list[dict]:
@@ -72,22 +87,22 @@ def _evidence(op: dict, rows: dict[int, dict], new_ids: set[int]) -> list[dict]:
             for i in dict.fromkeys(ids)]
 
 
-def _change(op: dict, item: dict, evidence: list[dict], now: float, tz: tzinfo, quiet: dict | None) -> tuple[dict, str]:
+def _change(op: dict, item: dict, evidence: list[dict], now: float, tz: tzinfo, quiet: dict | None) -> tuple[dict, list[str]]:
     if item["state"] == "firing":
         raise Rejected("busy")
     values = {"what": _text(op.get("what", item["what"]))}
     at, all_day = (_event(op["event_at"], now, tz) if "event_at" in op
                    else (item["event_at"], bool(item["all_day"])))
     changed = (at, all_day) != (item["event_at"], bool(item["all_day"]))
-    plan, adjustment = {}, ""
+    plan, adjustments = {}, []
     if "plan" in op or changed:
         previous_plan = {"at": datetime.fromtimestamp(item["plan_at"], tz).strftime("%Y-%m-%d %H:%M"),
                          "how": item["plan_how"]}
-        plan, adjustment = _plan(op.get("plan", previous_plan), now, at, all_day, tz, quiet)
+        plan, adjustments = _plan(op.get("plan", previous_plan), now, at, all_day, tz, quiet)
     if changed:
         return {**values, **plan, "event_at": at, "all_day": all_day, "evidence": evidence,
-                "state": "open", "mentioned_at": None, "mentioned_place": "", "job_id": ""}, adjustment
-    return values, ""
+                "state": "open", "mentioned_at": None, "mentioned_place": "", "job_id": ""}, adjustments
+    return values, []
 
 
 def apply_decisions(store: FollowupStore, db: sqlite3.Connection, reply: dict, *, rows: dict[int, dict],
@@ -99,13 +114,13 @@ def apply_decisions(store: FollowupStore, db: sqlite3.Connection, reply: dict, *
         for op in reply.get(action, []):
             try:
                 evidence = _evidence(op if isinstance(op, dict) else {}, rows, new_ids)
-                adjustment = ""
+                adjustments = []
                 if action == "add":
                     if op.get("kind") not in ("event", "commitment"):
                         raise Rejected("bad_kind")
                     what = _text(op.get("what"))
                     at, all_day = _event(op.get("event_at"), now, tz)
-                    plan, adjustment = _plan(op.get("plan", {}), now, at, all_day, tz, quiet)
+                    plan, adjustments = _plan(op.get("plan", {}), now, at, all_day, tz, quiet)
                     ids = {r["message_id"] for r in evidence}
                     if any({e["message_id"] for e in json.loads(i["evidence"])} == ids for i in live.values()):
                         raise Rejected("duplicate")
@@ -122,7 +137,7 @@ def apply_decisions(store: FollowupStore, db: sqlite3.Connection, reply: dict, *
                     if not isinstance(ident, str) or ident not in presented or ident not in live:
                         raise Rejected("unknown_item")
                     if action == "update":
-                        fields, adjustment = _change(op, live[ident], evidence, now, tz, quiet)
+                        fields, adjustments = _change(op, live[ident], evidence, now, tz, quiet)
                         store.update_item(db, ident, fields, now)
                         live[ident].update({**fields, "evidence": json.dumps(fields["evidence"])
                                             if "evidence" in fields else live[ident]["evidence"]})
@@ -133,8 +148,7 @@ def apply_decisions(store: FollowupStore, db: sqlite3.Connection, reply: dict, *
                         store.close_item(db, ident, op["reason"], now)
                         del live[ident]
                         counts["closed"] += 1
-                if adjustment:
-                    rejected[adjustment] += 1
+                rejected.update(adjustments)
             except Rejected as exc:
                 rejected[str(exc)] += 1
     return {**counts, "rejected": dict(rejected)}

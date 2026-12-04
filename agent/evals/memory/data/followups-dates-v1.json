@@ -7,8 +7,8 @@
       "expect": [{"action": "add", "kind": ["event"], "date": "2026-12-09", "time": "10:00", "evidence": ["interview"]}]
     }]},
     {"id": "month_end_rent", "steps": [{
-      "messages": [{"key": "rent", "place": "personal", "at": "2026-12-04 09:30", "text": "这个月底要交房租了"}],
-      "expect": [{"action": "add", "kind": ["commitment", "event"], "date": "2026-12-31", "evidence": ["rent"]}]
+      "messages": [{"key": "visa_documents", "place": "personal", "at": "2026-12-04 09:30", "text": "月底前要把签证材料交给中介"}],
+      "expect": [{"action": "add", "kind": ["commitment", "event"], "date": "2026-12-31", "evidence": ["visa_documents"]}]
     }]},
     {"id": "morning_checkup", "steps": [{
       "messages": [{"key": "checkup", "place": "weixin", "at": "2026-12-04 09:35", "text": "后天上午要去医院复查"}],

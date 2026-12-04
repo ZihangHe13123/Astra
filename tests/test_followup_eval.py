@@ -24,14 +24,15 @@ class WorldModel:
         text, ref = message["text"], message["id"]
         assert payload["now"] == "2026-12-04 10:00 周五"
         reply = {"add": [], "update": [], "close": []}
-        dates = {"下周三上午十点要去字节二面": "2026-12-09 10:00", "这个月底要交房租了": "2026-12-31",
+        dates = {"下周三上午十点要去字节二面": "2026-12-09 10:00", "月底前要把签证材料交给中介": "2026-12-31",
                  "后天上午要去医院复查": "2026-12-06 09:00", "明天下午三点跟房东看房": "2026-12-04 15:00",
                  "我周五前把季度报告发给老板": "2026-12-04", "周二下午两点看牙医": "2026-12-08 14:00"}
         if text in dates or (self.wrong and text.startswith("如果")):
             at = "2026-12-18" if self.wrong else dates[text]
             kind = "commitment" if "报告" in text else "event"
+            plan_at = "2026-12-03 10:00" if "季度报告" in text else "2026-12-04 11:00"
             reply["add"].append({"kind": kind, "what": text, "event_at": at, "evidence": [ref],
-                                 "plan": {"at": "2026-12-04 11:00", "how": "attach"}})
+                                 "plan": {"at": plan_at, "how": "attach"}})
         elif text.startswith("牙医改"):
             [target] = payload["items"]
             reply["update"].append({"id":target["id"], "event_at":"2026-12-10 10:00",
@@ -66,6 +67,7 @@ def test_cli_scores_all_thirteen_worlds_with_the_shared_planner_and_isolated_sta
         assert result["rejected"]["bad_reason"] == 2
     else:
         assert result["hit"] == 1 and result["extra"] == result["control_extra"] == 0
+        assert result["rejected"] == {"late_plan": 1}
         assert all(step["hit"] for world in report["followups"]["worlds"] for step in world["expected"])
     assert len(scripted.calls) == 14 and len({c[0] for c in scripted.calls}) == 13
     assert all(settings.is_relative_to(home.parent) and home != Path(previous[0]) for home,settings,_,_ in scripted.calls)
@@ -73,6 +75,9 @@ def test_cli_scores_all_thirteen_worlds_with_the_shared_planner_and_isolated_sta
     assert all(opt["reasoning_effort"] == "high" for _,_,_,opt in scripted.calls)
     [cross_month] = [msg for _,_,body,_ in scripted.calls for msg in body["new_messages"] if "季度报告" in msg["text"]]
     assert cross_month["sent"] == "2026-11-30 10:00 周一"
+    [month_end] = [msg for _,_,body,_ in scripted.calls for msg in body["new_messages"]
+                   if msg["text"] == "月底前要把签证材料交给中介"]
+    assert (month_end["sent"], month_end["place"]) == ("2026-12-04 09:30 周五", "个人对话")
     assert output.with_suffix(".md").is_file()
 
 
@@ -121,3 +126,23 @@ def test_scoring_requires_the_evidence_for_this_event_and_the_requested_time_win
     assert matches({**got,"event_at":"2026-12-06","all_day":True}, expect, {"mine":3}, {})
     change = {"action":"update","target":"dentist","date":"2026-12-10","time":"10:00"}
     assert not matches({**got,"action":"update","event_at":"2026-12-10 10:00"}, change, {}, {"dentist":"different"})
+
+
+def test_eval_scores_a_legal_immediate_attachment_for_a_last_minute_event(tmp_path, monkeypatch):
+    from test_followup_planner import Script, addition
+
+    data = json.loads(FIXTURE.read_text())
+    world = data["worlds"][0]
+    # Run the interview world five minutes before its timed event.
+    data["now"] = "2026-12-09T09:55:00+08:00"
+    custom = tmp_path / "last-minute.json"
+    custom.write_text(json.dumps({**data, "worlds": [world]}))
+    model = Script({"add": [addition(1, event_at="2026-12-09 10:00", plan={"at": "2026-12-08 20:00", "how": "push"})]})
+    monkeypatch.setenv("AGENT_TIMEZONE", "Asia/Singapore")
+    monkeypatch.setattr(live, "resolve_live_config", lambda key: (None, "script"))
+    monkeypatch.setattr(llm, "LLMClient", lambda config: model)
+    monkeypatch.setattr(consolidation, "host_offset_at", lambda moment: timedelta(hours=8))
+    out = tmp_path / "result.json"
+    assert run.main(["--followups", "--fixture", str(custom), "--out", str(out), "--quiet"]) == 0
+    summary = json.loads(out.read_text())["followups"]["summary"]
+    assert (summary["expected"], summary["hit"], summary["extra"], summary["rejected"]) == (1, 1, 0, {"late_plan": 1})

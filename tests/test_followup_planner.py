@@ -120,6 +120,60 @@ def test_open_and_per_pass_limits(store, existing, expected, code):
     assert (result["added"], result["rejected"]) == (expected, {code: 6-expected})
 
 
+@pytest.mark.parametrize("action", ["add", "update"])
+@pytest.mark.parametrize("how", ["push", "attach"])
+def test_late_plan_keeps_todays_commitment_on_add_and_update(store, action, how):
+    now = ts("2026-12-04 10:00")
+    ref = store.record_message("personal", "我周五前把季度报告发给老板", at=ts("2026-11-30 10:00"))
+    plan = {"at": "2026-12-03 10:00", "how": how}
+    op = addition(ref, kind="commitment", what="交季度报告", event_at="2026-12-04", plan=plan)
+    target = None
+    if action == "update":
+        with store.jobs.transaction() as db:
+            previous = {**item_values(now), "kind": "commitment", "what": "交季度报告"}
+            target = store.add_item(db, previous, now - DAY)
+            store.update_item(db, target, {"state": "mentioned"}, now - 1, event="mentioned")
+        op = {"id": target, "event_at": "2026-12-04", "plan": plan, "evidence": [ref]}
+
+    result = run_plan(store, Script({action: [op]}), now=now)
+    assert result["added" if action == "add" else "updated"] == 1
+    assert result["rejected"] == {"late_plan": 1}
+    [item] = store.list_items(now)["open"]
+    assert target is None or item["id"] == target
+    assert (item["state"], item["plan_at"], item["plan_how"]) == ("open", now + 120, how)
+    assert item["all_day"] and item["event_at"] == ts("2026-12-04 00:00")
+    with store.jobs.connect() as db:
+        assert json.loads(db.execute("SELECT rejected FROM followup_passes").fetchone()[0]) == {"late_plan": 1}
+
+
+@pytest.mark.parametrize(("event_at", "final_how", "final_time", "quiet_reason"), [
+    ("2026-12-05 10:00", "push", "2026-12-05 08:00", "quiet_shift"),
+    ("2026-12-05 07:55", "attach", "2026-12-04 23:01", "quiet_to_attach"),
+])
+def test_late_push_uses_quiet_hours_at_the_adjusted_time(store, event_at, final_how, final_time, quiet_reason):
+    now = ts("2026-12-04 22:59")
+    ref = store.record_message("weixin", "明早去医院", at=now-300)
+    op = addition(ref, event_at=event_at, plan={"at": "2026-12-04 20:00", "how": "push"})
+    result = run_plan(store, Script({"add": [op]}), now=now)
+    assert result["rejected"] == {"late_plan": 1, quiet_reason: 1}
+    [item] = store.list_items(now)["open"]
+    assert (item["plan_how"], item["plan_at"]) == (final_how, ts(final_time))
+
+
+def test_late_plan_for_an_imminent_event_attaches_now_but_a_time_after_the_event_is_rejected(store):
+    now = ts("2026-12-04 10:00") + 30
+    valid_ref = store.record_message("weixin", "五分钟后复诊", at=now-300)
+    bad_ref = store.record_message("personal", "马上交报告", at=now-200)
+    valid = addition(valid_ref, event_at="2026-12-04 10:05", plan={"at": "2026-12-03 10:00", "how": "push"})
+    invalid = addition(bad_ref, event_at="2026-12-04 10:01", plan={"at": "2026-12-04 10:02", "how": "push"})
+    inside_cutoff = addition(bad_ref, event_at="2026-12-04 10:05", plan={"at": "2026-12-04 10:00", "how": "push"})
+    result = run_plan(store, Script({"add": [invalid, inside_cutoff, valid]}), now=now)
+    assert result["added"] == 1 and result["rejected"] == {"bad_plan": 2, "late_plan": 1}
+    [item] = store.list_items(now)["open"]
+    assert (item["plan_how"], item["plan_at"]) == ("attach", now)
+    assert [e["message_id"] for e in item["evidence"]] == [valid_ref]
+
+
 def test_quiet_adjustments_and_reschedule_a_mentioned_item(store):
     first, second = [store.record_message("weixin", str(i), at=NOW-10+i) for i in range(2)]
     result = run_plan(store, Script({"add": [addition(first, event_at="2026-12-05 10:00",

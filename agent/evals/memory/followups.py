@@ -14,7 +14,7 @@ from pathlib import Path
 
 from agent.runtime.followups.planner import plan_once
 from agent.runtime.followups.store import DAY, FollowupStore
-from agent.runtime.followups.timing import before_event
+from agent.runtime.followups.timing import before_event, event_end
 from agent.runtime.jobs.calendar import quiet_hours, quiet_until
 from agent.runtime.memory_proposals import ChatClient
 
@@ -71,19 +71,27 @@ def _seed(world: dict, paths: StatePaths, now: datetime, store: FollowupStore) -
 def _changes(store: FollowupStore, after: int, now: datetime) -> list[dict]:
     assert now.tzinfo is not None
     result = []
+    current = now.timestamp()
     with store.jobs.connect() as db:
         events = db.execute("SELECT item_id,event,reason FROM followup_events WHERE id>? ORDER BY id", (after,)).fetchall()
     for e in events:
         item = store.item(e["item_id"])
         action = {"added": "add", "updated": "update", "closed": "close"}[e["event"]]
-        instant = datetime.fromtimestamp(item["event_at"], now.tzinfo)
-        time_ok = before_event(item["plan_at"], item["event_at"], item["all_day"], now.tzinfo)
-        quiet = quiet_until(quiet_hours(store.jobs.home), item["plan_at"])
+        at, all_day = item["event_at"], item["all_day"]
+        plan_at, how = item["plan_at"], item["plan_how"]
+        instant = datetime.fromtimestamp(at, now.tzinfo)
+        if how == "attach" and plan_at == current:
+            # A corrected plan attaches immediately only if a two-minute delay would miss the cutoff.
+            legal_plan = (current < event_end(at, all_day, now.tzinfo)
+                          and not before_event(current + 120, at, all_day, now.tzinfo))
+        else:
+            quiet = quiet_until(quiet_hours(store.jobs.home), plan_at)
+            legal_plan = (plan_at > current + 60 and before_event(plan_at, at, all_day, now.tzinfo)
+                          and (how == "attach" or (how == "push" and quiet is None)))
         result.append({"id": item["id"], "action": action, "kind": item["kind"], "all_day": item["all_day"],
                        "event_at": instant.strftime("%Y-%m-%d" if item["all_day"] else "%Y-%m-%d %H:%M"),
                        "reason": e["reason"], "evidence": [m["message_id"] for m in item["evidence"]],
-                       "legal_plan": item["plan_at"] > now.timestamp()+60 and time_ok
-                       and (item["plan_how"] == "attach" or (item["plan_how"] == "push" and quiet is None))})
+                       "legal_plan": legal_plan})
     return result
 
 

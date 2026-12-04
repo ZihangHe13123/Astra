@@ -42,7 +42,7 @@ Dates: resolve a relative date against the send time of the message that says it
 Plan one mention for each item:
 - how "push": Astra writes to the person in the personal thread at that time. Use it for things that matter if missed: appointments, deadlines, travel.
 - how "attach": Astra mentions it the next time the person talks to it after that time. Use it for lower-stakes things.
-- Good times: for a timed event, the evening before around 20:00, or 1-2 hours before when it is the same day; for an all-day event, that morning around 08:30 or the evening before; for a commitment, about a day before the deadline. Never inside quiet hours, and always before the event.
+- Good times: for a timed event, the evening before around 20:00, or 1-2 hours before when it is the same day; for an all-day event, that morning around 08:30 or the evening before; for a commitment, about a day before the deadline. Never inside quiet hours. Always after now and before the event; if the usual time has already passed, choose a time soon after now.
 
 Existing items: update one when new messages change its time or details, giving new evidence. Close one when the person says it is cancelled (cancelled), done (done), or that they do not want it mentioned, such as "别提了" (dismissed). Do not add an item that duplicates an existing one.
 
