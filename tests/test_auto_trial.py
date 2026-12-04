@@ -310,7 +310,7 @@ def test_auto_model_once_and_shadow_records_are_disjoint(tmp_path):
         run.vote(run.card("manual"))
         assert not run.result("manual")["code"]
         assert {row["mode"]: row["prompt_version"] for row in run.completed(2)} == {
-            "auto": "approval-shadow-v2", "shadow": "approval-shadow-v2",
+            "auto": "approval-shadow-v3", "shadow": "approval-shadow-v3",
         }
         assert len(run.server.posts) == 2
         with closing(sqlite3.connect(run.db)) as db:
@@ -489,6 +489,56 @@ def test_trial_redirected_project_delete_reaches_the_reviewer(tmp_path):
         assert (row["applied"], row["card_reason"]) == ("auto_allowed", None)
 
 
+def _set_test_home(monkeypatch, home):
+    monkeypatch.setenv("HOME", str(home))
+    if os.name == "nt":
+        monkeypatch.setenv("USERPROFILE", str(home))
+
+
+def test_trial_home_workspace_delete_requires_a_card(tmp_path, monkeypatch):
+    home = tmp_path / "project"
+    _set_test_home(monkeypatch, home)
+    target = home / "old-cache"
+    call = _call("execute_shell", command=f"rm -rf {shlex.quote(str(target))}")
+    with _trial(tmp_path, policy="permissive", calls=[call], output={**VALID_OUTPUT, "decision": "deny"}) as run:
+        target.mkdir()
+        run.start()
+        run.vote(run.card(), "deny")
+        result = run.result()
+        row, = run.completed()
+        assert (row["card_reason"], row["hard_floor_kind"], len(run.server.posts),
+                result["code"], target.is_dir(), run.executions()) == (
+            "hard_floor", "delete_outside_project", 0, "approval_denied", True, [],
+        )
+
+
+@pytest.mark.parametrize("case", ["home", "ancestor", "project", "home-tracked-read"])
+def test_trial_project_boundary_at_home(tmp_path, monkeypatch, case):
+    import subprocess
+    from agent.runtime.auto_review import build_input
+
+    home = tmp_path / "home"
+    project = home / "proj"
+    project.mkdir(parents=True)
+    _set_test_home(monkeypatch, home)
+    workspace = {"ancestor": tmp_path, "project": project}.get(case, home)
+    if case == "home-tracked-read":
+        subprocess.run(["git", "init", "-q"], cwd=home, check=True)
+        (home / "tracked.txt").write_text("tracked")
+        subprocess.run(["git", "add", "--", "tracked.txt"], cwd=home, check=True)
+        tool, arguments = "read_file", {"path": "tracked.txt"}
+    else:
+        target = shlex.quote(str(project / "x")) if case == "project" else "~/x"
+        tool, arguments = "execute_shell", {"command": f"rm -rf {target}"}
+
+    evidence = build_input({"tool_name": tool, "_review_workspace": workspace}, None,
+                           arguments=arguments, state_dir=tmp_path / "state", trial=True)
+    if case == "home-tracked-read":
+        assert evidence.rule_verdict != "direct_allow"
+    else:
+        assert evidence.hard_floor_kind == (None if case == "project" else "delete_outside_project")
+
+
 @pytest.mark.parametrize("tier,shadow", [("manual", False), ("yolo", False), ("manual", True)],
                          ids=["manual", "yolo", "shadow"])
 def test_unseen_shell_command_keeps_approval_behavior_outside_trial(tmp_path, tier, shadow):
@@ -570,6 +620,24 @@ def test_trial_opus_reads_thinking_response_with_original_request_shape(tmp_path
         assert event["type"] == "trial_result" and not event["code"]
 
 
+@pytest.mark.parametrize("decision,event_type,applied,card_reason", [
+    ("allow", "trial_result", "auto_allowed", None),
+    ("deny", "tool_approval_request", "card", "reviewer_deny"),
+], ids=["allow", "deny"])
+def test_trial_keeps_decision_for_a_long_reason(tmp_path, decision, event_type, applied, card_reason):
+    reason = "理由" * 100 + "后续文字。" * 50
+    with _trial(tmp_path, calls=[_call()], output={**VALID_OUTPUT, "decision": decision, "reason": reason}) as run:
+        run.start()
+        event = run.card_or_result()
+        if event["type"] == "tool_approval_request":
+            run.vote(event, "deny")
+            run.result()
+        row, = run.completed()
+        assert (event["type"], row["applied"], row["card_reason"], row["error"], row["reason"]) == (
+            event_type, applied, card_reason, None, reason[:200],
+        )
+
+
 @pytest.mark.parametrize("review_message,error_kind", [
     pytest.param({**_messages_response(), "stop_reason": "refusal"}, "stop_reason:refusal", id="refusal"),
     pytest.param({**_messages_response(), "stop_reason": "weird"}, "stop_reason:other", id="unknown-stop"),
@@ -582,10 +650,10 @@ def test_trial_opus_reads_thinking_response_with_original_request_shape(tmp_path
                  "json", id="duplicate-key"),
     pytest.param(_messages_response({**VALID_OUTPUT, "confidence": 1}), "keys", id="extra-key"),
     pytest.param(_messages_response({**VALID_OUTPUT, "decision": "maybe"}), "decision", id="decision"),
-    pytest.param(_messages_response({**VALID_OUTPUT, "reason": "x" * 201}), "reason", id="reason"),
+    pytest.param(_messages_response({**VALID_OUTPUT, "reason": 5}), "reason", id="reason"),
     pytest.param(_messages_response({**VALID_OUTPUT, "quote": 5}), "quote", id="quote"),
     pytest.param(_messages_response({**VALID_OUTPUT, "risk_tags": ["secret"]}), "risk_tags", id="risk-tags"),
-    pytest.param(_messages_response({**VALID_OUTPUT, "decision": "maybe", "reason": "x" * 201}),
+    pytest.param(_messages_response({**VALID_OUTPUT, "decision": "maybe", "reason": 5}),
                  "decision", id="first-invalid-field"),
     pytest.param(b"PRIVATE_MALFORMED_BODY", "body", id="non-json-body"),
 ])

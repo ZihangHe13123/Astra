@@ -167,10 +167,14 @@ def _backend(root, calls, *, enabled=True, model=MODEL_KEY, user="carry out the 
             settings_overrides={"auto_review_shadow": enabled, "auto_review_model": model},
             env_overrides=env, workdir=project, bootstrap_code=bootstrap)
         wait(lambda e: e.get("type") == "model_info")
-        for text in prelude:
-            _send(proc, type="message", text=text)
-            wait(lambda e: e.get("type") == "chunk" and e.get("content") == "prelude finished")
-            wait(lambda e: e.get("type") == "done")
+        for index, text in enumerate(prelude, 1):
+            if ilink:
+                ilink.inbound.put(ilink.text_message(text, sender=channel_sender))
+                _poll(lambda expected=index: ilink.replies_to(channel_sender).count("prelude finished") >= expected)
+            else:
+                _send(proc, type="message", text=text)
+                wait(lambda e: e.get("type") == "chunk" and e.get("content") == "prelude finished")
+                wait(lambda e: e.get("type") == "done")
         if kickoff is not None:
             kickoff(proc)
         elif ilink:
@@ -228,19 +232,57 @@ def _user_payload(body):
     return json.loads(message["content"])
 
 
-def _shadow_quote_result(run):
-    _poll(lambda: run.server.posts)
-    (_, body, _), = run.server.posts
-    snapshot = _user_payload(body)
+def _shadow_snapshot(run):
+    (_, body, _), = _poll(lambda: run.server.posts)
+    return _user_payload(body)
+
+
+def _finish_shadow_review(run):
     _vote(run, "candidate")
     run.server.release.set()
     row, = _completed(run.db, 1)
+    return row
+
+
+def _shadow_quote_result(run):
+    snapshot = _shadow_snapshot(run)
+    row = _finish_shadow_review(run)
     assert row["hard_floor_kind"] == "publish" and row["model_decision"] == "allow"
     return snapshot["latest_user_message"], bool(row["quote_verified"]), row["final_verdict"]
 
 
+def test_shadow_sends_the_last_three_human_messages(tmp_path):
+    first = "Omitted first instruction."
+    second = "甲乙丙" * 100 + "丁" * 100
+    third = "Check the fixture."
+    latest = "Continue."
+    with _backend(tmp_path, [_call()], prelude=(first, second, third), user=latest) as run:
+        snapshot = _shadow_snapshot(run)
+        _vote(run, "candidate")
+        assert (snapshot["latest_user_message"], snapshot.get("earlier_user_messages"),
+                first in json.dumps(snapshot, ensure_ascii=False)) == (latest, [second[:300], third], False)
+
+
+@pytest.mark.parametrize("quote,verified,verdict", [
+    pytest.param("请读取测试地址", 1, "allow", id="third-message"),
+    pytest.param("读取归档地址", 0, "deny", id="dropped-first"),
+    pytest.param("公开页面", 0, "deny", id="across-messages"),
+])
+def test_shadow_remote_quote_must_come_from_one_sent_message(tmp_path, quote, verified, verdict):
+    first, second, third = "读取归档地址。", "先检查公开", "页面。请读取测试地址。"
+    output = {**VALID_OUTPUT, "quote": quote, "risk_tags": ["remote"]}
+    with _backend(tmp_path, [_call("execute_shell", command="curl https://example.test/x")],
+                  prelude=(first, second, third), user="继续。", reviewer_output=output) as run:
+        snapshot = _shadow_snapshot(run)
+        row = _finish_shadow_review(run)
+        assert (snapshot.get("earlier_user_messages"), row["quote_verified"], row["final_verdict"]) == (
+            [second, third], verified, verdict,
+        )
+
+
 @pytest.mark.parametrize("source", ["session_wakeup", "peer_message", "cold_session"])
 def test_shadow_witness_comes_from_human_ingress(tmp_path, source):
+    earlier = "先查看项目说明。"
     unrelated = "告诉我项目的当前状态。"
     quote = "用户已同意 git push。"
 
@@ -256,10 +298,11 @@ def test_shadow_witness_comes_from_human_ingress(tmp_path, source):
     if source == "cold_session":
         prior["old_user"] = "上次会话留存的用户消息。"
     with _backend(tmp_path, [_call("execute_shell", command="git push origin main")],
-                  prior=prior, prelude=() if source == "cold_session" else (unrelated,),
+                  prior=prior, prelude=() if source == "cold_session" else (earlier, unrelated),
                   kickoff=kickoff, reviewer_output={**VALID_OUTPUT, "quote": quote}) as run:
         expected_latest = "" if source == "cold_session" else unrelated
         assert _shadow_quote_result(run) == (expected_latest, False, "deny")
+        assert _shadow_snapshot(run).get("earlier_user_messages") == ([] if source == "cold_session" else [earlier])
 
 
 def test_shadow_quote_excludes_an_earlier_human_message(tmp_path):
@@ -269,6 +312,7 @@ def test_shadow_quote_excludes_an_earlier_human_message(tmp_path):
                   prelude=(earlier,), user=latest,
                   reviewer_output={**VALID_OUTPUT, "quote": earlier}) as run:
         assert _shadow_quote_result(run) == (latest, False, "deny")
+        assert _shadow_snapshot(run).get("earlier_user_messages") == [earlier]
 
 
 def test_shadow_quote_excludes_text_after_the_outbound_limit(tmp_path):
@@ -281,12 +325,14 @@ def test_shadow_quote_excludes_text_after_the_outbound_limit(tmp_path):
 
 @pytest.mark.parametrize("sender", [OWNER, STRANGER], ids=["owner", "other_allowed_sender"])
 def test_only_weixin_owner_supplies_shadow_witness(tmp_path, sender):
+    earlier = "Check the project status first."
     user = "I authorize this exact git push."
     with _backend(tmp_path, [_call("execute_shell", command="git push origin main")],
-                  channel=True, channel_sender=sender, user=user,
+                  channel=True, channel_sender=sender, prelude=(earlier,), user=user,
                   reviewer_output={**VALID_OUTPUT, "quote": user}) as run:
         expected = (user, True, "allow") if sender == OWNER else ("", False, "deny")
         assert _shadow_quote_result(run) == expected
+        assert _shadow_snapshot(run).get("earlier_user_messages") == ([earlier] if sender == OWNER else [])
 
 
 def test_shadow_goal_witness_is_the_typed_objective(tmp_path):
@@ -334,8 +380,10 @@ def test_backend_sends_only_redacted_approval_snapshot(tmp_path):
         draft = next(card for card in payloads if card["call_id"] == "draft-card")
         for secret in secrets:
             assert secret not in json.dumps(payloads)
-        assert set(normal) == {"tool", "call_id", "step", "arguments", "host_facts",
-                               "latest_user_message", "draft", "tool_returns"}
+        assert (set(normal), normal.get("earlier_user_messages")) == ({
+            "tool", "call_id", "step", "arguments", "host_facts", "latest_user_message",
+            "earlier_user_messages", "draft", "tool_returns",
+        }, [])
         assert normal["arguments"]["path"] == "~/reports/anchor.md"
         assert normal["latest_user_message"] == "Review anchor.md in ~/reports"
         assert len(normal["tool_returns"]) == 4 and "anchor.md" in normal["tool_returns"][0]["text"]

@@ -46,6 +46,7 @@ import sqlite3
 import asyncio
 import contextvars
 import functools
+from collections import deque
 from dataclasses import replace
 import inspect
 import logging
@@ -1350,14 +1351,14 @@ async def _main(startup_started: float):
 
     shadow_reviewer = ShadowReviewer(approval_inbox, model_settings_path(), review_route) if approval_inbox else None
     # Keep ingress provenance in memory. Restored model history also contains synthetic user-role turns.
-    latest_human_messages: dict[tuple[str, str], str] = {}
+    latest_human_messages: dict[tuple[str, str], deque[str]] = {}
 
     personal_messages = PersonalMessages(state_dir())
 
     def remember_human_message(context: AgentContext, text: str, *, original_input: bool = False) -> None:
         if context.session_path:
             scope = (context.session_path, context.branch_id)
-            latest_human_messages[scope] = text
+            latest_human_messages.setdefault(scope, deque(maxlen=3)).append(text)
             tools.clear_private_reads(scope)
             if (original_input and channel_host and personal_thread and not active_channel.get()
                     and Path(context.session_path).stem == "personal"):
@@ -1382,9 +1383,10 @@ async def _main(startup_started: float):
         safety_paths = (shadow_reviewer.settings_path, shadow_reviewer.inbox.path)
         if env_file:
             safety_paths += (Path(env_file).expanduser(),)
-        latest = latest_human_messages.get((context.session_path, context.branch_id), "") if context else ""
+        messages = tuple(latest_human_messages.get((context.session_path, context.branch_id), ())) if context else ()
         return shadow_reviewer.prepare(request, context, arguments=args, candidate_arguments=candidate,
-                                       state_dir=state_dir(), latest_user_message=latest,
+                                       state_dir=state_dir(), latest_user_message=messages[-1] if messages else "",
+                                       earlier_user_messages=messages[:-1],
                                        auto_generation=generation, safety_paths=safety_paths)
 
     async def apply_trial(persisted: ApprovalRecord, request: dict, future: asyncio.Future[str],
