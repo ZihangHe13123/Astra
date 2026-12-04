@@ -14,7 +14,7 @@ from pathlib import Path
 
 from agent.runtime.followups.planner import plan_once
 from agent.runtime.followups.store import DAY, FollowupStore
-from agent.runtime.followups.timing import before_event, event_end
+from agent.runtime.followups.timing import before_event, event_end, first_check
 from agent.runtime.jobs.calendar import quiet_hours, quiet_until
 from agent.runtime.memory_proposals import ChatClient
 
@@ -33,9 +33,19 @@ def matches(actual: dict, expect: dict, messages: dict, items: dict) -> bool:
         return False
     if action == "close":
         return actual["reason"] == expect["reason"]
-    if action == "add" and (actual["kind"] not in expect["kind"] or not actual["legal_plan"]
-                            or set(actual["evidence"]) != {messages[k] for k in expect["evidence"]}):
-        return False
+    if action == "add":
+        if actual["kind"] not in expect["kind"] or set(actual["evidence"]) != {messages[k] for k in expect["evidence"]}:
+            return False
+        if "from_date" in expect:
+            if actual["kind"] != "followup" or ("waiting" in expect and actual["waiting"] is not expect["waiting"]):
+                return False
+            for key in ("from", "to"):
+                low, high = expect[key + "_date"]
+                if not low <= actual["window"][key][:10] <= high:
+                    return False
+            return True
+        if not actual["legal_plan"]:
+            return False
     date, _, clock = actual["event_at"].partition(" ")
     if date != expect["date"]:
         return False
@@ -57,14 +67,27 @@ def _seed(world: dict, paths: StatePaths, now: datetime, store: FollowupStore) -
     for item in world.get("items", []):
         msg = store.record_message("personal", item["evidence"], at=earlier)
         with store.jobs.transaction() as db:
-            refs[item["key"]] = store.add_item(db, {"what": item["what"], "kind": item["kind"],
-                "event_at": _instant(item["event_at"], now), "all_day": len(item["event_at"]) == 10,
-                "plan_at": _instant(item["plan_at"], now), "plan_how": "push",
-                "evidence": [{"message_id": msg, "at": earlier, "place": "personal", "text": item["evidence"]}]}, earlier)
+            if item["kind"] == "followup":
+                assert now.tzinfo is not None
+                start, end = (_instant(item["window"][k], now) for k in ("from", "to"))
+                fields = {"question": item["question"], "known": item.get("known", ""), "window_from": start,
+                          "window_to": end, "event_at": end, "all_day": False, "plan_how": "check",
+                          "plan_at": first_check(start, quiet_hours(store.jobs.home), now.tzinfo),
+                          "waiting": item.get("waiting", False), "urgent": item.get("urgent", False)}
+            else:
+                fields = {"event_at": _instant(item["event_at"], now), "all_day": len(item["event_at"]) == 10,
+                          "plan_at": _instant(item["plan_at"], now), "plan_how": "push"}
+            evidence = [{"message_id": msg, "at": earlier, "place": "personal", "text": item["evidence"]}]
+            refs[item["key"]] = store.add_item(db, {**fields, "kind": item["kind"], "what": item["what"],
+                                                    "evidence": evidence}, earlier)
             store.record_pass(db, started_at=earlier, finished_at=earlier, outcome="ok", through=msg, messages=1, added=1)
     for job in world.get("jobs", []):
-        store.jobs.add(kind="reminder", name=job["name"], original_request=job["name"], prompt=job["name"],
-                       next_at=_instant(job["at"], now), now=earlier, workdir=paths.workspace)
+        if "daily" in job:
+            store.jobs.add(kind="check", name=job["name"], original_request=job["name"], prompt=job["name"],
+                           calendar={"time": job["daily"]}, now=now.timestamp(), workdir=paths.workspace, web=True)
+        else:
+            store.jobs.add(kind="reminder", name=job["name"], original_request=job["name"], prompt=job["name"],
+                           next_at=_instant(job["at"], now), now=earlier, workdir=paths.workspace)
     return refs
 
 
@@ -80,6 +103,12 @@ def _changes(store: FollowupStore, after: int, now: datetime) -> list[dict]:
         at, all_day = item["event_at"], item["all_day"]
         plan_at, how = item["plan_at"], item["plan_how"]
         instant = datetime.fromtimestamp(at, now.tzinfo)
+        if item["kind"] == "followup":
+            result.append({"id": item["id"], "action": action, "kind": item["kind"], "reason": e["reason"],
+                           "window": {key: datetime.fromtimestamp(item["window_" + key], now.tzinfo).strftime("%Y-%m-%d %H:%M")
+                                      for key in ("from", "to")}, "waiting": bool(item["waiting"]),
+                           "evidence": [m["message_id"] for m in item["evidence"]], "legal_plan": False})
+            continue
         if how == "attach" and plan_at == current:
             # A corrected plan attaches immediately only if a two-minute delay would miss the cutoff.
             legal_plan = (current < event_end(at, all_day, now.tzinfo)
