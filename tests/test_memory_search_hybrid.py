@@ -361,11 +361,18 @@ def test_two_local_lanes_run_in_parallel_with_one_lexical_budget(archive, monkey
     original = RecordSource.recommend
     encoded = threading.Event()
     reading = threading.Event()
+    finish_relaxed = threading.Event()
+    budgets = []
 
-    def slow_words(self, plan, workspace, active, *, minimum=None):
-        reading.set()
-        assert encoded.wait(2)
-        time.sleep(0.11)
+    def read_words(self, plan, workspace, active, *, minimum=None):
+        budgets.append((minimum, self.deadline_ms))
+        if minimum is None:
+            reading.set()
+            assert encoded.wait(2)
+            # Spend a known part of the budget before the relaxed read starts.
+            time.sleep(0.1)
+        else:
+            assert finish_relaxed.wait(5)
         return original(self, plan, workspace, active, minimum=minimum)
 
     def encode(texts):
@@ -373,14 +380,26 @@ def test_two_local_lanes_run_in_parallel_with_one_lexical_budget(archive, monkey
         encoded.set()
         return [(1.0, 0.0)]
 
-    monkeypatch.setattr(RecordSource, "recommend", slow_words)
+    monkeypatch.setattr(RecordSource, "recommend", read_words)
     monkeypatch.setattr(archive.encoder, "encode", encode)
-    monkeypatch.setattr(memory_tools, "_SEARCH_READ_MS", 200)
-    response, lookup, _ = asyncio.run(search(archive.registry, "cup garden"))
-    assert lookup.strict.status == "available" and lookup.strict.result.relevance == ()
-    assert lookup.relaxed is not None and lookup.relaxed.status == "timeout"
-    assert lookup.vector is not None and lookup.vector.status == "available"
-    assert "The word-based part of this search could not be read." in response["output"]
+    monkeypatch.setattr(memory_tools, "_SEARCH_READ_MS", 1000)
+
+    async def exercise():
+        try:
+            response, lookup, _ = await search(archive.registry, "cup garden")
+            assert lookup.strict.status == "available" and lookup.strict.result.relevance == ()
+            assert lookup.relaxed is not None and lookup.relaxed.status == "timeout"
+            assert lookup.vector is not None and lookup.vector.status == "available"
+            assert "The word-based part of this search could not be read." in response["output"]
+            # The relaxed read gets what the strict read left of the same deadline, not a new budget.
+            [(strict_minimum, strict_ms), (relaxed_minimum, relaxed_ms)] = budgets
+            assert strict_minimum is None and relaxed_minimum == 1
+            assert relaxed_ms <= strict_ms - 50
+        finally:
+            # Let the timed-out reader finish before asyncio.run joins its worker.
+            finish_relaxed.set()
+
+    asyncio.run(exercise())
 
 
 def test_timed_out_searches_hold_the_same_slots_as_context_index(archive, monkeypatch):
