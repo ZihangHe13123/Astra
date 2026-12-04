@@ -81,7 +81,8 @@ class FollowupStore:
                    "mentioned_at", "mentioned_place", "job_id"}
         if not values or not values.keys() <= allowed:
             raise ValueError("Invalid follow-up fields.")
-        fields = dict(values, updated_at=now)
+        fields = dict(values)
+        fields["updated_at"] = now
         if "evidence" in fields:
             fields["evidence"] = _evidence(fields["evidence"])
         assignments = ",".join(f"{key}=?" for key in fields)

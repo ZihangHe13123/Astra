@@ -2913,6 +2913,14 @@ async def _main(startup_started: float):
     # The desktop's channel host takes WeChat over from other backends. Popped so nothing this
     # backend starts inherits the claim.
     channel_host = os.environ.pop("ASTRA_CHANNEL_HOST", "") == "1"
+    followup_planner = None
+    if channel_host and personal_thread:
+        from agent.cli.followup_preferences import followup_route, load_followups_mode, load_reasoning
+        from agent.runtime.followups.planner import FollowupPlanner
+        from agent.runtime.followups.store import FollowupStore
+
+        followup_planner = FollowupPlanner(FollowupStore(state_dir()), route=followup_route,
+                                          mode=load_followups_mode, reasoning=load_reasoning)
     if channel_host:
         # WeChat and QQ turns run here, and they send files back.
         agent.tools.add_core_tools({"channel_send_file"})
@@ -3363,6 +3371,8 @@ async def _main(startup_started: float):
                 await _peer_tick()
             await _background_tick()
             consolidation.tick(busy=busy)
+            if followup_planner is not None:
+                await followup_planner.tick(busy or restart.draining)
             # Checked again: a chat's turn may have started since, borrowing agent.context.
             idle_compactor.tick(busy=_turn_busy() or restart.draining)
             weixin_commands.tick()
@@ -5117,7 +5127,9 @@ async def _main(startup_started: float):
 
                     try:
                         job_parts = shlex.split(c)[1:]
-                        output, error = execute_jobs_command(job_parts, workdir=agent._source_tracking_workdir())
+                        output, error = execute_jobs_command(
+                            job_parts, workdir=agent._source_tracking_workdir(),
+                            request_followups=followup_planner.request_now if followup_planner else None)
                     except ValueError as exc:
                         output, error = "", f"Invalid jobs command: {exc}"
                     _send({"type": "tool_result", "name": "jobs", "output": output, "error": error, "code": ""})
@@ -5415,6 +5427,8 @@ async def _main(startup_started: float):
             await jobs_host.close()
         await channel_manager.stop()
         await personal_messages.drain()
+        if followup_planner is not None:
+            await followup_planner.close()
         pending_startup = [task for task in [*startup_tasks, *catalog_tasks.values()] if not task.done()]
         for task in pending_startup:
             task.cancel()

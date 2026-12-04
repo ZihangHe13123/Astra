@@ -90,8 +90,8 @@ class _Destination:
     def identifier(self) -> str:
         return hashlib.sha256("\n".join(self.fields.values()).encode("utf-8")).hexdigest()[:12]
 
-    def consent(self, settings: dict[str, Any]) -> str:
-        record = settings.get(_EGRESS)
+    def consent(self, settings: dict[str, Any], grant: str = _EGRESS) -> str:
+        record = settings.get(grant)
         if not isinstance(record, dict) or any(record.get(key) != value for key, value in self.fields.items()):
             return ""
         generation = record.get("consent")
@@ -104,14 +104,16 @@ class _Selection:
     destination: _Destination | None = None
     api_key: str = field(default="", repr=False)
     consent: str = ""
+    grant: str = ""
 
 
-def _selection(settings: dict[str, Any]) -> _Selection:
+def _selection(settings: dict[str, Any], *, model_key: str | None = None,
+               grants: tuple[str, ...] = (_EGRESS,)) -> _Selection:
     from agent.cli.environment import load_project_env
     from agent.cli.model_catalog import configured_model_catalog
     from agent.cli.provider_connections import validate_base_url
 
-    key = _model_key(settings)
+    key = _model_key(settings) if model_key is None else model_key
     if not key:
         return _Selection(ConsolidationModelStatus(reason="no_model"))
     unavailable = _Selection(ConsolidationModelStatus(model=key, reason="model_unavailable"))
@@ -137,7 +139,8 @@ def _selection(settings: dict[str, Any]) -> _Selection:
     except (OSError, ValueError):
         return unavailable
 
-    consent = destination.consent(settings)
+    grant = next((g for g in grants if destination.consent(settings, g)), "")
+    consent = destination.consent(settings, grant)
     api_key = profile.api_key() or ("local" if destination.local else "")
     reason = ""
     if not api_key:
@@ -151,7 +154,7 @@ def _selection(settings: dict[str, Any]) -> _Selection:
             egress="not_needed" if destination.local else ("allowed" if consent else "needed"),
             ready=not reason, reason=reason,
         ),
-        destination, api_key, consent,
+        destination, api_key, consent, grant,
     )
 
 
@@ -212,9 +215,19 @@ def revoke_consolidation_egress() -> None:
     update_preferences(consolidation_settings_path(), revoke, keep_unreadable=True)
 
 
+def _client(selection: _Selection, destination: _Destination):
+    from agent.runtime.llm import LLMClient, LLMConfig
+
+    entry = destination.entry
+    profile = entry.profile
+    return LLMClient(LLMConfig(
+        provider=profile.provider, model=entry.model_id, api_key=selection.api_key, base_url=entry.base_url,
+        capabilities=profile.capabilities, follow_redirects=False, **profile.generation_settings(),
+    ))
+
+
 def consolidation_route() -> ConsolidationRoute:
     """Resolve a fresh client and capture the settings it was authorized to use."""
-    from agent.runtime.llm import LLMClient, LLMConfig
 
     path = consolidation_settings_path()
     selection = _selection(_read_settings(path))
@@ -232,13 +245,7 @@ def consolidation_route() -> ConsolidationRoute:
             return "consent_revoked"
         return ""
 
-    entry = destination.entry
-    profile = entry.profile
-    client = LLMClient(LLMConfig(
-        provider=profile.provider, model=entry.model_id, api_key=selection.api_key, base_url=entry.base_url,
-        capabilities=profile.capabilities, follow_redirects=False, **profile.generation_settings(),
-    ))
-    return client, status.model_label, still_allowed
+    return _client(selection, destination), status.model_label, still_allowed
 
 
 def consolidation_client() -> ConsolidationRoute:

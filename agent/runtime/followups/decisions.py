@@ -1,0 +1,140 @@
+"""Validate a model's decisions individually, against the submitted messages and the live items."""
+
+import json
+import re
+import sqlite3
+import unicodedata
+from collections import Counter
+from datetime import datetime, timedelta, tzinfo
+
+from agent.runtime.jobs.calendar import quiet_until
+
+from .store import FollowupStore
+from .timing import before_event, day_bounds
+
+
+class Rejected(ValueError):
+    """A public reason code, without model or message text."""
+
+
+def _instant(value: object, tz: tzinfo, *, plan: bool = False) -> tuple[float, bool]:
+    code = "bad_plan" if plan else "bad_time"
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?", value):
+        raise Rejected(code)
+    if plan and len(value) == 10:
+        raise Rejected(code)
+    try:
+        return datetime.fromisoformat(value).replace(tzinfo=tz).timestamp(), len(value) == 10
+    except (ValueError, OverflowError, OSError):
+        raise Rejected(code) from None
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str) or any(unicodedata.category(c) == "Cc" for c in value):
+        raise Rejected("bad_text")
+    what = " ".join(value.split())
+    if not 1 <= len(what) <= 80:
+        raise Rejected("bad_text")
+    return what
+
+
+def _event(value: object, now: float, tz: tzinfo) -> tuple[float, bool]:
+    at, all_day = _instant(value, tz)
+    if at < day_bounds(now, tz)[0] or (not all_day and at <= now):
+        raise Rejected("past_event")
+    if at > (datetime.fromtimestamp(now, tz) + timedelta(days=366)).timestamp():
+        raise Rejected("too_far")
+    return at, all_day
+
+
+def _plan(value: dict, now: float, at: float, all_day: bool, tz: tzinfo, quiet: dict | None) -> tuple[dict, str]:
+    if not isinstance(value, dict) or value.get("how") not in ("push", "attach"):
+        raise Rejected("bad_plan")
+    plan_at, _ = _instant(value.get("at"), tz, plan=True)
+    if plan_at <= now + 60 or not before_event(plan_at, at, all_day, tz):
+        raise Rejected("bad_plan")
+    plan = {"plan_how": value["how"], "plan_at": plan_at}
+    end = quiet_until(quiet, plan_at) if value["how"] == "push" else None
+    if end is None:
+        return plan, ""
+    if before_event(end, at, all_day, tz):
+        return {**plan, "plan_at": end}, "quiet_shift"
+    return {**plan, "plan_how": "attach"}, "quiet_to_attach"
+
+
+def _evidence(op: dict, rows: dict[int, dict], new_ids: set[int]) -> list[dict]:
+    ids = op.get("evidence")
+    if not isinstance(ids, list) or any(type(i) is not int or i not in rows for i in ids):
+        raise Rejected("bad_evidence")
+    if not new_ids.intersection(ids):
+        raise Rejected("no_new_evidence")
+    return [{"message_id": i, "at": rows[i]["at"], "place": rows[i]["place"], "text": rows[i]["text"][:300]}
+            for i in dict.fromkeys(ids)]
+
+
+def _change(op: dict, item: dict, evidence: list[dict], now: float, tz: tzinfo, quiet: dict | None) -> tuple[dict, str]:
+    if item["state"] == "firing":
+        raise Rejected("busy")
+    values = {"what": _text(op.get("what", item["what"]))}
+    at, all_day = (_event(op["event_at"], now, tz) if "event_at" in op
+                   else (item["event_at"], bool(item["all_day"])))
+    changed = (at, all_day) != (item["event_at"], bool(item["all_day"]))
+    plan, adjustment = {}, ""
+    if "plan" in op or changed:
+        previous_plan = {"at": datetime.fromtimestamp(item["plan_at"], tz).strftime("%Y-%m-%d %H:%M"),
+                         "how": item["plan_how"]}
+        plan, adjustment = _plan(op.get("plan", previous_plan), now, at, all_day, tz, quiet)
+    if changed:
+        return {**values, **plan, "event_at": at, "all_day": all_day, "evidence": evidence,
+                "state": "open", "mentioned_at": None, "mentioned_place": "", "job_id": ""}, adjustment
+    return values, ""
+
+
+def apply_decisions(store: FollowupStore, db: sqlite3.Connection, reply: dict, *, rows: dict[int, dict],
+                    new_ids: set[int], presented: set[str], now: float, tz: tzinfo, quiet: dict | None) -> dict:
+    counts = {"added": 0, "updated": 0, "closed": 0}
+    rejected: Counter[str] = Counter()
+    live = {r["id"]: dict(r) for r in db.execute("SELECT * FROM followups WHERE state!='closed'")}
+    for action in ("add", "update", "close"):
+        for op in reply.get(action, []):
+            try:
+                evidence = _evidence(op if isinstance(op, dict) else {}, rows, new_ids)
+                adjustment = ""
+                if action == "add":
+                    if op.get("kind") not in ("event", "commitment"):
+                        raise Rejected("bad_kind")
+                    what = _text(op.get("what"))
+                    at, all_day = _event(op.get("event_at"), now, tz)
+                    plan, adjustment = _plan(op.get("plan", {}), now, at, all_day, tz, quiet)
+                    ids = {r["message_id"] for r in evidence}
+                    if any({e["message_id"] for e in json.loads(i["evidence"])} == ids for i in live.values()):
+                        raise Rejected("duplicate")
+                    if counts["added"] >= 5:
+                        raise Rejected("too_many")
+                    if len(live) >= 30:
+                        raise Rejected("too_many_open")
+                    ident = store.add_item(db, {**plan, "kind": op["kind"], "what": what, "event_at": at,
+                                                "all_day": all_day, "evidence": evidence}, now)
+                    live[ident] = {"evidence": json.dumps(evidence)}
+                    counts["added"] += 1
+                else:
+                    ident = op.get("id")
+                    if not isinstance(ident, str) or ident not in presented or ident not in live:
+                        raise Rejected("unknown_item")
+                    if action == "update":
+                        fields, adjustment = _change(op, live[ident], evidence, now, tz, quiet)
+                        store.update_item(db, ident, fields, now)
+                        live[ident].update({**fields, "evidence": json.dumps(fields["evidence"])
+                                            if "evidence" in fields else live[ident]["evidence"]})
+                        counts["updated"] += 1
+                    else:
+                        if op.get("reason") not in ("done", "cancelled", "dismissed"):
+                            raise Rejected("bad_reason")
+                        store.close_item(db, ident, op["reason"], now)
+                        del live[ident]
+                        counts["closed"] += 1
+                if adjustment:
+                    rejected[adjustment] += 1
+            except Rejected as exc:
+                rejected[str(exc)] += 1
+    return {**counts, "rejected": dict(rejected)}
