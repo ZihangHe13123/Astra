@@ -79,8 +79,9 @@ def jobs_parser() -> JobParser:
     update.add_argument("--request", default="", help="why it changed, kept with the job's authorization")
     followups = commands.add_parser("followups", help="view and manage personal follow-ups")
     followups.add_argument("operation", nargs="?", default="status", choices=(
-        "status", "on", "off", "model", "reasoning", "research", "allow", "revoke", "list", "dismiss", "now"))
+        "status", "on", "off", "model", "reasoning", "research", "allow", "revoke", "list", "dismiss", "now", "stats"))
     followups.add_argument("value", nargs="?")
+    followups.add_argument("--days", type=int, help="trial statistics window, 1–90 days (default 14)")
     commands.add_parser("list", help="show jobs and their schedules")
     for action in ("show", "pause", "resume", "remove", "run"):
         item = commands.add_parser(action)
@@ -175,7 +176,14 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
     try:
         args = parser.parse_args(argv)
         if args.action == "followups":
-            value = followups_command(home or state_dir(), args.operation, args.value, request_followups)
+            if args.operation == "stats" and args.value is None:
+                from agent.runtime.followups.stats import stats
+
+                value = stats(home or state_dir(), 14 if args.days is None else args.days)
+            else:
+                if args.days is not None or args.operation == "stats":
+                    raise ValueError("Use followups stats [--days N].")
+                value = followups_command(home or state_dir(), args.operation, args.value, request_followups)
             return json.dumps(value, ensure_ascii=False, indent=2), ""
         if args.action in ("update", "pause", "resume", "remove", "run"):
             JobStore(home or state_dir()).user_job(args.id)

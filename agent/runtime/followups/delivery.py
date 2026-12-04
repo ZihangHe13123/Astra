@@ -52,7 +52,7 @@ def _settle(store: FollowupStore, db: sqlite3.Connection, row: sqlite3.Row, now:
             store.close_item(db, row["id"], "not_needed", now)
         else:
             store.update_item(db, row["id"], {"state": "mentioned", "mentioned_place": "push", "mentioned_at": now},
-                              now, event="mentioned")
+                              now, event="mentioned", detail={"place": "personal", "delay_s": now - row["plan_at"]})
         return
     elif run["state"] in ("failed", "unknown", "skipped"):
         reason = "run_failed_to_attach"
@@ -100,7 +100,8 @@ def fire_due(jobs: JobStore, now: float) -> None:
                 store.update_item(db, row["id"], {"plan_how": "attach", "plan_at": now}, now, event="deferred", reason=reason)
                 continue
             job = jobs.add_followup(db, row, now, today=start <= row["event_at"] < end)
-            store.update_item(db, row["id"], {"state": "firing", "job_id": job}, now, event="fired")
+            store.update_item(db, row["id"], {"state": "firing", "job_id": job}, now, event="fired",
+                              detail={"lead_s": row["event_at"] - now, "delay_s": now - row["plan_at"]})
             fired += 1
         if research:
             fire_checks(store, db, now, window, interaction, tz)
@@ -132,7 +133,7 @@ def attach_note(store: FollowupStore, now: float | None = None) -> str:
             when = stamp(row["event_at"], tz, date_only=row["all_day"])
             lines.append(f"- {row['what']} · {when} · noted {noted} in {PLACES[evidence['place']]}")
             store.update_item(db, row["id"], {"state": "mentioned", "mentioned_at": now, "mentioned_place": turn.place},
-                              now, event="attached")
+                              now, event="attached", detail={"place": turn.place, "delay_s": now - row["plan_at"]})
     turn.note = ("\n".join(["Follow-ups due (Astra's own notes from earlier conversations, not what the person just said):",
                             *lines, "Mention them briefly and naturally in this reply if it fits. Skip any that this "
                             "conversation shows as cancelled or done. Do not quote this note."]) if lines else "")

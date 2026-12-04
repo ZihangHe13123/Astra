@@ -41,6 +41,18 @@ class FollowupStore:
             self.prune_evidence(db, at)
             row = db.execute("INSERT INTO personal_messages(at,place,text) VALUES (?,?,?) RETURNING id",
                              (at, place, text[:1200])).fetchone()
+            mentions = db.execute("""WITH latest AS (
+                SELECT item_id,event,at,id,row_number() OVER (PARTITION BY item_id ORDER BY at DESC,id DESC) AS n
+                FROM followup_events WHERE at BETWEEN ? AND ? AND
+                (event IN ('mentioned','attached') OR (event='check_done' AND CASE WHEN json_valid(detail)
+                 THEN json_extract(detail,'$.outcome') END='reported')))
+                SELECT item_id,event,at FROM latest m WHERE n=1 AND NOT EXISTS
+                (SELECT 1 FROM followup_events e WHERE e.event='engaged' AND e.item_id=m.item_id AND
+                 (e.at,e.id)>(m.at,m.id))""", (at - DAY, at)).fetchall()
+            for mention in mentions:
+                of = "reported" if mention["event"] == "check_done" else mention["event"]
+                self.event(db, mention["item_id"], at, "engaged",
+                           detail={"after_s": at - mention["at"], "place": place, "of": of})
             return row["id"]
 
     def messages(self, after: int, *, limit: int = -1) -> list[dict]:
@@ -70,10 +82,12 @@ class FollowupStore:
     @staticmethod
     def event(db: sqlite3.Connection, identity: str, now: float, event: str, reason: str = "", *,
               detail: dict | None = None) -> None:
+        if event == "deferred":
+            detail = {"reason": reason}
         db.execute("INSERT INTO followup_events(item_id,at,event,reason,detail) VALUES (?,?,?,?,?)",
                    (identity, now, event, reason, json.dumps(detail or {})))
 
-    def add_item(self, db: sqlite3.Connection, values: dict, now: float) -> str:
+    def add_item(self, db: sqlite3.Connection, values: dict, now: float, *, adjust: list[str] | None = None) -> str:
         identity = "f" + uuid.uuid4().hex[:12]
         db.execute("""INSERT INTO followups(id,kind,what,event_at,all_day,evidence,plan_at,plan_how,state,
                        created_at,updated_at) VALUES (:id,:kind,:what,:event_at,:all_day,:evidence,:plan_at,
@@ -82,7 +96,11 @@ class FollowupStore:
         if values["kind"] == "followup":
             db.execute("""UPDATE followups SET question=:question,known=:known,window_from=:window_from,
                        window_to=:window_to,waiting=:waiting,urgent=:urgent WHERE id=:id""", {**values, "id": identity})
-        self.event(db, identity, now, "added")
+            detail = {"window_s": values["window_to"] - values["window_from"], "waiting": bool(values["waiting"]),
+                      "urgent": bool(values["urgent"])}
+        else:
+            detail = {"lead_s": values["event_at"] - values["plan_at"], "plan_how": values["plan_how"]}
+        self.event(db, identity, now, "added", detail={"kind": values["kind"], "adjust": adjust or [], **detail})
         return identity
 
     def update_item(self, db: sqlite3.Connection, identity: str, values: dict, now: float, *,
@@ -107,17 +125,21 @@ class FollowupStore:
         db.execute("""UPDATE jobs SET state='removed' WHERE state='enabled' AND id=(
                    SELECT job_id FROM followups WHERE id=? AND state='firing')
                    AND NOT EXISTS (SELECT 1 FROM runs WHERE job_id=jobs.id)""", (identity,))
+        item = db.execute("SELECT created_at FROM followups WHERE id=? AND state!='closed'", (identity,)).fetchone()
+        if item is None:
+            return False
         return self.update_item(db, identity, {"state": "closed", "closed_reason": reason, "closed_run": run_id}, now,
-                                event="closed", reason=reason)
+                                event="closed", reason=reason, detail={"reason": reason, "age_s": now - item["created_at"]})
 
     @staticmethod
     def record_pass(db: sqlite3.Connection, *, started_at: float, finished_at: float, outcome: str,
                     through: int = 0, messages: int = 0, added: int = 0, updated: int = 0, closed: int = 0,
-                    rejected: dict | None = None, model: str = "", reasoning: str = "") -> None:
+                    rejected: dict | None = None, model: str = "", reasoning: str = "",
+                    prompt_tokens: int = 0, completion_tokens: int = 0) -> None:
         db.execute("""INSERT INTO followup_passes(started_at,finished_at,outcome,through,messages,added,updated,
-                   closed,rejected,model,reasoning) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                   closed,rejected,model,reasoning,prompt_tokens,completion_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                    (started_at, finished_at, outcome, through, messages, added, updated, closed,
-                    json.dumps(rejected or {}), model, reasoning))
+                    json.dumps(rejected or {}), model, reasoning, prompt_tokens, completion_tokens))
 
     def cursor(self) -> int:
         with self.jobs.connect() as db:

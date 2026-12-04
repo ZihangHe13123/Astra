@@ -78,7 +78,13 @@ def _settle(store: FollowupStore, db: sqlite3.Connection, item: sqlite3.Row, now
         meta = json.loads(run["meta"]) if run["meta"] else {}
         if outcome == "reported":
             fields.update(last_report=run["output"][:2000], last_report_at=now)
-    detail = {"n": done, "outcome": outcome}
+    seconds = run["finished_at"] - run["created_at"] if run is not None and run["finished_at"] is not None else 0
+    detail: dict = {"n": done, "outcome": outcome, "seconds": seconds}
+    if isinstance(meta.get("answered"), bool):
+        detail["answered"] = meta["answered"]
+    published = _meta_time(meta.get("published"), tz)
+    if published is not None:
+        detail["lateness_s"] = now - published
     close = ""
     if outcome == "reported" and meta.get("answered") is True:
         close = "done"
@@ -124,6 +130,7 @@ def fire_checks(store: FollowupStore, db: sqlite3.Connection, now: float, quiet:
                 store.close_item(db, item["id"], "expired", now)
             continue
         job = store.jobs.add_followup_check(db, item, now, waiting=bool(item["waiting"]))
-        store.update_item(db, item["id"], {"state": "firing", "job_id": job}, now, event="check_started")
+        store.update_item(db, item["id"], {"state": "firing", "job_id": job}, now, event="check_started",
+                          detail={"n": item["checks_done"] + 1, "delay_s": now - item["plan_at"]})
         started += 1
         thread_count += 1

@@ -180,7 +180,8 @@ def apply_decisions(store: FollowupStore, db: sqlite3.Connection, reply: dict, *
                         raise Rejected("too_many_open")
                     if op["kind"] == "followup" and sum(i["kind"] == "followup" for i in live.values()) >= 10:
                         raise Rejected("too_many_followups")
-                    ident = store.add_item(db, {**values, "kind": op["kind"], "what": what, "evidence": evidence}, now)
+                    ident = store.add_item(db, {**values, "kind": op["kind"], "what": what, "evidence": evidence},
+                                           now, adjust=adjustments)
                     live[ident] = {"kind": op["kind"], "evidence": json.dumps(evidence)}
                     counts["added"] += 1
                 else:

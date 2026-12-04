@@ -111,6 +111,7 @@ async def plan_once(store: FollowupStore, route: ConsolidationRoute, *, now: flo
     request = [{"role": "system", "content": SYSTEM_PROMPT},
                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
     reply = None
+    usage = {}
     with usage_context(source="memory", session="followup-planner"):
         if reason := guard():
             return {"skipped": reason}
@@ -121,6 +122,7 @@ async def plan_once(store: FollowupStore, route: ConsolidationRoute, *, now: flo
             else:
                 response = await client.chat_limited(request, max_tokens=2000, temperature=0.1, disable_thinking=True,
                                                      request_timeout=90, max_retries=0)
+            usage = response.get("usage") or {}
             content = response["content"]
             parsed, _ = json.JSONDecoder().raw_decode(content[content.index("{"):])
             if isinstance(parsed, dict) and all(isinstance(parsed.get(k, []), list) for k in ("add", "update", "close")):
@@ -140,7 +142,8 @@ async def plan_once(store: FollowupStore, route: ConsolidationRoute, *, now: flo
                 counts = apply_decisions(store, db, reply, rows=rows, new_ids=ids, now=now, quiet=quiet, tz=tz,
                                          presented={i["id"] for i in payload["items"]})
             result: dict = dict(outcome="failed" if reply is None else "ok", through=max(ids), messages=len(ids), **counts)
-            store.record_pass(db, started_at=now, finished_at=finished, model=model, reasoning=reasoning, **result)
+            store.record_pass(db, started_at=now, finished_at=finished, model=model, reasoning=reasoning, **result,
+                              prompt_tokens=usage.get("prompt_tokens") or 0, completion_tokens=usage.get("completion_tokens") or 0)
         logger.info("Follow-up planning outcome=%s messages=%d added=%d updated=%d closed=%d rejected=%s",
                     result["outcome"], len(ids), counts["added"], counts["updated"], counts["closed"], counts["rejected"])
         return result
