@@ -239,7 +239,7 @@ def _run_backfill(tmp_path, source, target, *, apply=False):
 def test_cli_backfill_matches_live_index_and_is_restart_safe(tmp_path):
     source = tmp_path / "source journals"
     source.mkdir()
-    target = tmp_path / "index ? folder" / "sessions.db"
+    target = tmp_path / "index # % folder" / "sessions.db"
     key = channel_session_name(ChannelMessage("weixin", "peer", "peer", ""))
     journal = source / f"{key}.jsonl"
     t0 = 1700000100.25
