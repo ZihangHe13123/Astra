@@ -1,8 +1,18 @@
 import React from "react";
-import { jobModelOptions, jobState, resultLabel, resultText, targetsLabel, timeLabel, type JobsOverview, type FollowupsView, type ModelEntry } from "./jobs-view.js";
+import { jobModelOptions, jobState, resultLabel, resultText, targetsLabel, timeLabel, type JobsOverview, type FollowupsView, type FollowupItem, type ModelEntry } from "./jobs-view.js";
 
 type JobsAction = Parameters<typeof window.astra.jobs>[0];
 type Act = (action: JobsAction, value?: string, extra?: string) => Promise<void>;
+
+function ResearchDetails({ item }: { item: FollowupItem }) {
+  if (!item.window) return null;
+  return <div className="small">
+    <div>检查窗口 {item.window.from} 至 {item.window.to}</div>
+    <div>{[item.closed_reason ? "" : `${item.plan_how} ${item.plan_at}`, item.checks,
+      ...(item.flags ?? [])].filter(Boolean).join(" · ")}</div>
+    {item.last_report_at && <div>上次有新消息 {item.last_report_at}</div>}
+  </div>;
+}
 
 export function FollowupsSection({ view, models = [], busy, act }: {
   view: FollowupsView; models?: ModelEntry[]; busy: boolean; act: Act;
@@ -15,6 +25,9 @@ export function FollowupsSection({ view, models = [], busy, act }: {
     <h3>正在跟进</h3>
     <div className="job-actions">
       <label>跟进 <select aria-label="跟进开关" disabled={busy} value={status.mode} onChange={e => void act("followups-mode", e.target.value)}>
+        <option value="on">开启</option><option value="off">关闭</option></select></label>
+      <label>后台跟进 <select aria-label="后台跟进开关" disabled={busy} value={status.research ?? "on"}
+        onChange={e => void act("followups-research", e.target.value)}>
         <option value="on">开启</option><option value="off">关闭</option></select></label>
       <label>模型 <select aria-label="跟进模型" disabled={busy} value={status.following ? "default" : model.model}
         onChange={e => void act("followups-model", e.target.value)}>
@@ -30,14 +43,14 @@ export function FollowupsSection({ view, models = [], busy, act }: {
         : model.egress === "needed" && <button disabled={busy} onClick={() => void act("followups-allow", model.destination_id)}>允许发送到 {model.endpoint_host}</button>}
     </div>
     {reasons[model.reason] && <p className="muted small">{reasons[model.reason]}</p>}
-    <p className="muted small">未结束 {status.open} · 今日规划 {status.attempts_today}/24 · 今日推送 {status.pushes_today}/3</p>
+    <p className="muted small">未结束 {status.open} · 今日规划 {status.attempts_today}/24 · 今日推送 {status.pushes_today}/3 · 今日检查 {status.checks_today ?? 0}/5</p>
     <ul className="job-list">{view.open.map(item => <li key={item.id} className="job-row">
       <div className="job-head"><strong>{item.what}</strong><span>{item.kind} · {item.state}</span></div>
-      <div className="small">{item.event_at} · {item.plan_how}（{item.plan_at}）</div>
+      {item.window ? <ResearchDetails item={item}/> : <div className="small">{item.event_at} · {item.plan_how}（{item.plan_at}）</div>}
       <button disabled={busy} onClick={() => void act("followups-dismiss", item.id)}>不用跟进了</button>
     </li>)}</ul>
     {view.closed.length > 0 && <><h4>最近结束</h4><ul>{view.closed.map(item =>
-      <li key={item.id}>{item.what} · {item.closed_reason}</li>)}</ul></>}
+      <li key={item.id}>{item.what} · {item.closed_reason}{item.window && <ResearchDetails item={item}/>}</li>)}</ul></>}
   </section>;
 }
 

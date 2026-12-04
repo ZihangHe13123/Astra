@@ -16,6 +16,7 @@ from agent.runtime.memory_proposals import ConsolidationRoute
 from agent.runtime.usage import usage_context
 
 from .decisions import apply_decisions
+from .research import checks_started, daily_thread_count
 from .store import DAY, FollowupStore
 from .timing import PLACES, day_bounds, local_zone, stamp
 
@@ -169,13 +170,13 @@ def pass_stats(db: sqlite3.Connection, now: float) -> dict:
     last = db.execute("SELECT * FROM followup_passes ORDER BY id DESC LIMIT 1").fetchone()
     row = db.execute("""SELECT
         (SELECT count(*) FROM followup_passes WHERE started_at>=? AND started_at<?),
-        (SELECT count(*) FROM followup_events WHERE event='fired' AND at>=? AND at<?),
         (SELECT count(*) FROM followups WHERE state!='closed'),
         (SELECT max(at) FROM personal_messages WHERE id>(
             SELECT coalesce(max(through),0) FROM followup_passes WHERE outcome='ok') AND at>=?)""",
-                     (start, end, start, end, now-14*DAY)).fetchone()
+                     (start, end, now-14*DAY)).fetchone()
     return {"last_pass": {**dict(last), "rejected": json.loads(last["rejected"])} if last else None,
-            "attempts_today": row[0], "pushes_today": row[1], "open": row[2], "latest_new": row[3],
+            "attempts_today": row[0], "pushes_today": daily_thread_count(db, start, end), "open": row[1], "latest_new": row[2],
+            "checks_today": checks_started(db, start, end),
             "attempt_limit": 24, "push_limit": 3}
 
 

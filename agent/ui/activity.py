@@ -76,7 +76,7 @@ def jobs_overview(home: Path, *, inbox_limit: int = 50) -> dict[str, Any]:
 
     db = _connect(Path(home) / "jobs" / "jobs.sqlite3")
     result: dict[str, Any] = {"jobs": [], "inbox": [], "quiet_hours": quiet_hours(home), "default_model": _default_model()}
-    status = {**preferences(), "attempts_today": 0, "pushes_today": 0, "open": 0, "attempt_limit": 24, "push_limit": 3,
+    status = {**preferences(), "attempts_today": 0, "pushes_today": 0, "checks_today": 0, "open": 0, "attempt_limit": 24, "push_limit": 3,
               "last_pass": None}
     result["followups"] = {"status": status, "open": [], "closed": []}
     if db is None:

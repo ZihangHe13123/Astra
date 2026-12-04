@@ -49,3 +49,30 @@ test("the desktop validates every followup IPC action before calling the command
     ["model","--bad key"],["revoke","extra"],["unknown",""]]) assert.throws(()=>followupJobArgs("followups-"+action,value,undefined));
   assert.throws(()=>followupJobArgs("followups-mode","on","extra"));
 });
+
+test("research rows show the check window, news, flags and the shared switch", async () => {
+  const { FollowupsSection } = await import("../src/renderer/jobs-page.js");
+  const calls: unknown[][] = [];
+  const research = {...item, kind:"后台跟进", what:"耳机价格", state:"待查", plan_how:"下次检查",
+    window:{from:"2026-12-07 09:00 周一",to:"2026-12-11 16:00 周五"}, checks:"已查 1/4",
+    last_report_at:"2026-12-08 11:00 周二", flags:["你在等它","紧急"]};
+  const view = {status:{...status,research:"on",checks_today:2},open:[research],
+    closed:[{...research,what:"公布结果",closed_reason:"已查到"}]};
+  const tree = FollowupsSection({view,busy:false,act:async (...args: unknown[])=>{calls.push(args);}});
+  const html = renderToStaticMarkup(tree);
+  for (const label of ["今日检查 2/5","后台跟进","待查",research.window.from,research.window.to,
+    research.plan_at,"下次检查","已查 1/4",research.last_report_at,"你在等它","紧急","已查到"]) {
+    assert.ok(html.includes(label),label);
+  }
+  const toggle = elements(tree).find(e => e.props["aria-label"] === "后台跟进开关")!;
+  assert.equal(toggle.props.value,"on");
+  toggle.props.onChange({target:{value:"off"}});
+  assert.deepEqual(calls,[["followups-research","off"]]);
+});
+
+test("the research switch only accepts on or off", async () => {
+  const { followupJobArgs } = await import("../src/main/followup-jobs.js");
+  for (const value of ["on","off"]) assert.deepEqual(followupJobArgs("followups-research",value,undefined),
+    ["followups","research",value]);
+  for (const value of [true,"high","",undefined]) assert.throws(()=>followupJobArgs("followups-research",value,undefined));
+});

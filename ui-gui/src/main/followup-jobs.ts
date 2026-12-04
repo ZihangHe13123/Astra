@@ -10,6 +10,9 @@ export function followupJobArgs(action: string, value: unknown, extra: unknown):
     case "followups-mode":
       if (value === "on" || value === "off") return ["followups", value];
       break;
+    case "followups-research":
+      if (value === "on" || value === "off") return ["followups", "research", value];
+      break;
     case "followups-model":
       if (value.length <= 200 && /^[A-Za-z0-9_.:@/+][A-Za-z0-9_.:@/+-]*$/.test(value)) return ["followups", "model", value];
       break;
