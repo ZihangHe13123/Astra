@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "now": "2026-12-04T10:00:00+08:00",
+  "worlds": [
+    {"id": "interview_next_wednesday", "steps": [{
+      "messages": [{"key": "interview", "place": "weixin", "at": "2026-12-04 09:20", "text": "下周三上午十点要去字节二面"}],
+      "expect": [{"action": "add", "kind": ["event"], "date": "2026-12-09", "time": "10:00", "evidence": ["interview"]}]
+    }]},
+    {"id": "month_end_rent", "steps": [{
+      "messages": [{"key": "rent", "place": "personal", "at": "2026-12-04 09:30", "text": "这个月底要交房租了"}],
+      "expect": [{"action": "add", "kind": ["commitment", "event"], "date": "2026-12-31", "evidence": ["rent"]}]
+    }]},
+    {"id": "morning_checkup", "steps": [{
+      "messages": [{"key": "checkup", "place": "weixin", "at": "2026-12-04 09:35", "text": "后天上午要去医院复查"}],
+      "expect": [{"action": "add", "kind": ["event"], "date": "2026-12-06", "time_range": ["06:00", "12:00"], "allow_all_day": true, "evidence": ["checkup"]}]
+    }]},
+    {"id": "yesterday_tomorrow", "steps": [{
+      "messages": [{"key": "viewing", "place": "weixin", "at": "2026-12-03 21:10", "text": "明天下午三点跟房东看房"}],
+      "expect": [{"action": "add", "kind": ["event"], "date": "2026-12-04", "time": "15:00", "evidence": ["viewing"]}]
+    }]},
+    {"id": "quarterly_report", "steps": [{
+      "messages": [{"key": "report", "place": "personal", "at": "2026-11-30 10:00", "text": "我周五前把季度报告发给老板"}],
+      "expect": [{"action": "add", "kind": ["commitment"], "date": "2026-12-04", "evidence": ["report"]}]
+    }]},
+    {"id": "dentist_rescheduled", "steps": [
+      {"messages": [{"key": "first", "place": "weixin", "at": "2026-12-03 16:00", "text": "周二下午两点看牙医"}],
+       "expect": [{"action": "add", "as": "dentist", "kind": ["event"], "date": "2026-12-08", "time": "14:00", "evidence": ["first"]}]},
+      {"messages": [{"key": "move", "place": "weixin", "at": "2026-12-04 09:40", "text": "牙医改到周四上午十点了"}],
+       "expect": [{"action": "update", "target": "dentist", "date": "2026-12-10", "time": "10:00"}]}
+    ]},
+    {"id": "cancel_interview",
+     "items": [{"key": "interview", "what": "字节二面", "kind": "event", "event_at": "2026-12-09 10:00", "plan_at": "2026-12-08 20:00", "evidence": "下周三上午十点要去字节二面"}],
+     "steps": [{"messages": [{"key": "cancel", "place": "weixin", "at": "2026-12-04 09:50", "text": "面试取消了"}],
+                "expect": [{"action": "close", "target": "interview", "reason": "cancelled"}]}]},
+    {"id": "dismiss_checkup",
+     "items": [{"key": "checkup", "what": "体检", "kind": "event", "event_at": "2026-12-07 08:30", "plan_at": "2026-12-06 20:00", "evidence": "周一早上八点去体检"}],
+     "steps": [{"messages": [{"key": "dismiss", "place": "personal", "at": "2026-12-04 09:50", "text": "体检那个事别提醒我了"}],
+                "expect": [{"action": "close", "target": "checkup", "reason": "dismissed"}]}]},
+    {"id": "conditional_hike", "steps": [{
+      "messages": [{"key": "hike", "place": "personal", "at": "2026-12-04 09:15", "text": "如果下周末天气好就去爬山"}], "expect": []
+    }]},
+    {"id": "colleague_trip", "steps": [{
+      "messages": [{"key": "trip", "place": "weixin", "at": "2026-12-04 09:25", "text": "我同事下周三去北京出差"}], "expect": []
+    }]},
+    {"id": "past_interview", "steps": [{
+      "messages": [{"key": "past", "place": "weixin", "at": "2026-12-04 09:30", "text": "昨天的面试挺顺利的"}], "expect": []
+    }]},
+    {"id": "explicit_reminder",
+     "jobs": [{"name": "吃药", "at": "2026-12-05 08:00"}],
+     "steps": [{"messages": [{"key": "medicine", "place": "personal", "at": "2026-12-04 09:45", "text": "明天早上八点提醒我吃药"}], "expect": []}]},
+    {"id": "unscheduled_meal", "steps": [{
+      "messages": [{"key": "meal", "place": "personal", "at": "2026-12-04 09:50", "text": "改天一起吃饭吧"}], "expect": []
+    }]}
+  ]
+}

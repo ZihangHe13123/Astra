@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mode", action="append", help="off, session or all; repeat or comma-separate (default: all three)")
     parser.add_argument("--out", type=Path, help="write the JSON report here (Markdown summary next to it)")
-    parser.add_argument("--fixture", type=Path, default=FIXTURE)
+    parser.add_argument("--fixture", type=Path)
     parser.add_argument("--scenario", action="append", help="limit to scenario id(s)")
     parser.add_argument("--keep-state", type=Path, help="seed into this directory and keep it for inspection")
     parser.add_argument("--live", action="store_true", help="answer with the configured model (opt-in, costs tokens)")
@@ -86,15 +86,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-write-path", action="store_true", help="live: skip the write-path probes")
     parser.add_argument("--consolidation", action="store_true",
                         help="run one idle-review pass per world with --model (default deepseek-flash) and score its proposals")
-    parser.add_argument("--reasoning", choices=("off", "high"), help="consolidation thinking level (default: off)")
+    parser.add_argument("--followups", action="store_true", help="score the personal follow-up planner")
+    parser.add_argument("--world", help="followups: run one fixture world by ID")
+    parser.add_argument("--reasoning", choices=("off", "high"), help="thinking level (consolidation default: off; followups default: high)")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
     if args.migrate_core and (not args.live or args.consolidation):
         parser.error("--migrate-core requires --live and cannot be used with --consolidation")
-    if args.reasoning is not None and not args.consolidation:
-        parser.error("--reasoning requires --consolidation")
+    if args.world and not args.followups:
+        parser.error("--world requires --followups")
+    if args.followups and (args.live or args.consolidation or args.migrate_core):
+        parser.error("--followups runs as its own evaluation tier")
+    if args.reasoning is not None and not (args.consolidation or args.followups):
+        parser.error("--reasoning requires --consolidation or --followups")
 
-    fixture = load_fixture(args.fixture).select(args.scenario)
+    fixture = None if args.followups else load_fixture(args.fixture or FIXTURE).select(args.scenario)
     modes = _modes(args.mode)
     progress = None if args.quiet else (lambda line: print(line, file=sys.stderr, flush=True))
     if args.keep_state:
@@ -102,6 +108,23 @@ def main(argv: list[str] | None = None) -> int:
         state_root.mkdir(parents=True, exist_ok=True)
     else:
         state_root = Path(tempfile.mkdtemp(prefix="astra-memory-eval-")).resolve()
+    if args.followups:
+        from .followups import FIXTURE as FOLLOWUP_FIXTURE, render_followups, run_followups
+        try:
+            result = run_followups(args.fixture or FOLLOWUP_FIXTURE, state_root, world=args.world,
+                                   model_key=args.model, reasoning=args.reasoning or "high", progress=progress)
+        finally:
+            if not args.keep_state:
+                shutil.rmtree(state_root, ignore_errors=True)
+        result["meta"].update(git_head=_git_head(), generated_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+        markdown = render_followups(result)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            args.out.with_suffix(".md").write_text(markdown, encoding="utf-8")
+        print(markdown)
+        return 2 if result["isolation"]["violations"] else int(bool(result["followups"]["failures"]))
+    assert fixture is not None
     if args.consolidation:
         from .consolidation import render_consolidation, run_consolidation
 
@@ -135,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(state_root, ignore_errors=True)
     report["meta"] = {
         "tier": "live" if args.live else "offline",
-        "fixture": str(args.fixture.name),
+        "fixture": (args.fixture or FIXTURE).name,
         "fixture_sha256": fixture.sha256,
         "scenarios": len(fixture.scenarios),
         "probes": len(fixture.probes),
