@@ -99,7 +99,7 @@ function App() {
   // earlier update reads this rather than the value that update rendered with.
   const followRef = useRef(true);
   const setFollow = useCallback((value: boolean) => { followRef.current = value; setFollowState(value); }, []);
-  // Where the conversation was at its last scroll event.
+  // Where the conversation was after its last scroll event or a move made by the renderer.
   const scrolledTop = useRef(0);
   const scroller = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -236,12 +236,15 @@ function App() {
   }, [active, modal, workspace, state?.isDraft, preview, panel, docTarget, detailsWide]);
   useEffect(() => { if (panel !== "files") setDetailsWide(false); }, [panel, active]);
   useEffect(() => { setFollow(!preview?.locatedFromLog); setOlderLoading(false); }, [active, preview?.session_id, preview?.mode]);
-  useEffect(() => { if (followRef.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight; }, [state?.revision, active, preview, follow]);
-  // A scroll up stops following once the list is off the bottom, however slowly it got there; a scroll that reaches
-  // the bottom other than upwards follows again. Anything else leaves following as it was: a scroll down short of the
-  // bottom (a pin that met an update), and a scroll up still at the bottom, which the wheel may already have decided.
-  // Following pins the list to the bottom on every update, so a scroll up that had to reach 120 px, or move more than
-  // a pixel in one event, was pulled back during a reply.
+  useEffect(() => {
+    const el = scroller.current;
+    if (followRef.current && el) {
+      el.scrollTop = el.scrollHeight;
+      scrolledTop.current = el.scrollTop;
+    }
+  }, [state?.revision, active, preview, follow]);
+  // A pin to the bottom and a user's scroll can be delivered in one scroll event. Compare with the
+  // position after the pin so even a one-pixel move up keeps the user's place.
   const followScroll = (e: React.UIEvent<HTMLDivElement>) => {
     const t = e.currentTarget; if (!t.clientHeight) return;
     const fromBottom = t.scrollHeight - t.scrollTop - t.clientHeight;
@@ -249,10 +252,17 @@ function App() {
     scrolledTop.current = t.scrollTop;
     if (up && fromBottom > 2) setFollow(false); else if (!up && fromBottom <= 2) setFollow(true);
   };
-  // A turn of the wheel up leaves the newest message before the list has even moved. A slow trackpad scroll moves it a
-  // pixel or less per event, and an update arriving in between pulled it back before it could count as a scroll up.
+  // A vertical wheel up leaves the newest message. A wheel down that reaches the current bottom
+  // follows again even if the reply grows before the scroll event arrives.
   const followWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.deltaY < 0 && Math.abs(e.deltaY) >= Math.abs(e.deltaX) && e.currentTarget.scrollTop > 0) setFollow(false);
+    const { currentTarget: el, deltaMode, deltaX, deltaY } = e;
+    const vertical = Math.abs(deltaY) >= Math.abs(deltaX);
+    if (vertical && deltaY < 0 && el.scrollTop > 0) setFollow(false);
+    else if (vertical && deltaY > 0) {
+      const pixelsPerUnit = deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+        : deltaMode === WheelEvent.DOM_DELTA_PAGE ? el.clientHeight : 1;
+      if (el.scrollTop + deltaY * pixelsPerUnit >= el.scrollHeight - el.clientHeight - 2) setFollow(true);
+    }
   };
   useEffect(() => {
     const event = state?.info.restart_ready;
@@ -709,7 +719,7 @@ function App() {
             : <Welcome info={preview ? undefined : state?.info.startup_banner} openModels={() => { void openModels(); }} showCommands={showCommands} run={value => { void command(value).catch(fail); }}/>)}
           <EarlierResponseVersions messages={messages} controls={responseControls}/>
           {preview?.has_more && <button className="load-more" disabled={olderLoading} onClick={() => { void loadOlder(); }}>{olderLoading ? "加载中…" : "加载更早历史"}</button>}
-          <MessageList key={preview ? `preview:${preview.mode}:${preview.session_id}` : active || "blank"} messages={messages} runtime={preview ? undefined : state?.id} timeline={prefs.timeline} reasoning={model?.show_reasoning !== false} scroller={scroller} follow={follow} responses={responseControls} fail={fail} openLog={logSession ? source_ref => openLog({ source_ref }) : undefined} locate={chatLocation} tools={preview ? undefined : state?.tools} changes={preview ? undefined : state?.turnChanges} openPanel={preview ? undefined : openPanelAt} chat={chat}/>
+          <MessageList key={preview ? `preview:${preview.mode}:${preview.session_id}` : active || "blank"} messages={messages} runtime={preview ? undefined : state?.id} timeline={prefs.timeline} reasoning={model?.show_reasoning !== false} scroller={scroller} scrolledTop={scrolledTop} follow={follow} responses={responseControls} fail={fail} openLog={logSession ? source_ref => openLog({ source_ref }) : undefined} locate={chatLocation} tools={preview ? undefined : state?.tools} changes={preview ? undefined : state?.turnChanges} openPanel={preview ? undefined : openPanelAt} chat={chat}/>
           {preview?.delegates?.length > 0 && <DelegateHistory key={`${preview.mode}:${preview.session_id}`} delegates={preview.delegates} fail={fail}/>}
           {state && !preview && <><ToolPreparation preparation={state.preparation}/>{unplacedTools.length > 0 && <button className="execution-summary" onClick={() => setPanel("tools")}><Terminal size={15}/>{unplacedTools.some(t => t.status === "running") ? "工具正在执行" : `${unplacedTools.length} 项工具结果`}<ChevronRight size={15}/></button>}
             <DelegateSummary delegates={state.delegates} teams={state.teams} open={() => setPanel("subagents")}/>

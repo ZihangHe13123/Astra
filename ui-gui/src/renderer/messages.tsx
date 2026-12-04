@@ -66,8 +66,8 @@ export const MessageRow = memo(function MessageRow({ message: m, runtime, timeli
 
 /** Measured window: all loaded messages remain reachable; only viewport + overscan mount.
  * Heights are kept by message id, so prepending a page preserves the visible anchor. */
-export const MessageList = memo(function MessageList({ messages: sourceMessages, runtime, timeline, reasoning, scroller, follow, responses, fail, openLog, locate, tools, changes, openPanel, chat }: {
-  messages: Message[]; tools?: UIEvent[]; changes?: TurnChangeNote[]; openPanel?: OpenPanel; runtime?: string; timeline: boolean; reasoning: boolean; scroller: React.RefObject<HTMLDivElement>; follow: boolean; responses?: ResponseControls; fail: (e: unknown) => void; openLog?: (source: SourceRef) => void; locate?: { id: string; serial: number };
+export const MessageList = memo(function MessageList({ messages: sourceMessages, runtime, timeline, reasoning, scroller, scrolledTop, follow, responses, fail, openLog, locate, tools, changes, openPanel, chat }: {
+  messages: Message[]; tools?: UIEvent[]; changes?: TurnChangeNote[]; openPanel?: OpenPanel; runtime?: string; timeline: boolean; reasoning: boolean; scroller: React.RefObject<HTMLDivElement>; scrolledTop: React.MutableRefObject<number>; follow: boolean; responses?: ResponseControls; fail: (e: unknown) => void; openLog?: (source: SourceRef) => void; locate?: { id: string; serial: number };
   /** The personal thread: bubbles, time headings, steps folded to a line, job results as cards. */
   chat?: boolean;
 }) {
@@ -95,13 +95,22 @@ export const MessageList = memo(function MessageList({ messages: sourceMessages,
     // A measurement can land between a scroll and its event. Until the event, the list stays where that scroll put it:
     // while following it pins only from where it was last seen or after a scroll down that ended near the bottom (a
     // scroll up, however small, is left for its event to turn following off), and an anchor taken before the scroll
-    // is not put back over it. The event then turns following off or takes a new anchor.
+    // is not put back over it. Record our moves for the follow handler too, since a pin and a user's
+    // scroll can share an event.
     const moved = lastTop.current !== undefined && Math.abs(el.scrollTop - lastTop.current) > 1;
     if (follow) {
-      if (!moved || el.scrollTop > lastTop.current! && el.scrollHeight - el.scrollTop - el.clientHeight < 120) { el.scrollTop = el.scrollHeight; restoredScroll.current = lastTop.current = el.scrollTop; }
+      if (!moved || el.scrollTop > lastTop.current! && el.scrollHeight - el.scrollTop - el.clientHeight < 120) {
+        el.scrollTop = el.scrollHeight;
+        restoredScroll.current = lastTop.current = el.scrollTop;
+        scrolledTop.current = lastTop.current;
+      }
     } else if (anchor.current && !moved) {
       const i = messages.findIndex(m => m.id === anchor.current!.id);
-      if (i >= 0) { el.scrollTop = rootTop() + offsets[i] + anchor.current.offset; restoredScroll.current = lastTop.current = el.scrollTop; }
+      if (i >= 0) {
+        el.scrollTop = rootTop() + offsets[i] + anchor.current.offset;
+        restoredScroll.current = lastTop.current = el.scrollTop;
+        scrolledTop.current = lastTop.current;
+      }
     }
     layout.current = { messages, offsets };
     const update = () => {
@@ -121,6 +130,7 @@ export const MessageList = memo(function MessageList({ messages: sourceMessages,
     anchor.current = { id: locate.id, offset: -16 };
     el.scrollTop = Math.max(0, rootTop() + offsets[index] - 16);
     restoredScroll.current = lastTop.current = el.scrollTop;
+    scrolledTop.current = lastTop.current;
     setViewport({ top: el.scrollTop - rootTop(), height: el.clientHeight });
   };
   useLayoutEffect(() => { locateInViewport.current(); }, [locate, messages, offsets]);
