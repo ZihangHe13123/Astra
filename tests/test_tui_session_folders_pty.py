@@ -75,6 +75,8 @@ def test_tui_shows_other_folders_on_request_and_refuses_cross_folder_open(tmp_pa
         "SANDBOX_WORKDIR": str(projects.b),
         "AGENT_SESSION_DIR": str(projects.sessions),
         "AGENT_SESSION": "tui-b",
+        # Ink needs to paint intermediate frames on this PTY even when pytest runs in CI.
+        "CI": "0",
         "TUI_STARTUP_ANIMATION": "0",
     })
 
