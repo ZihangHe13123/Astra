@@ -6,9 +6,11 @@ import asyncio
 import glob
 import json
 import logging
+import os
 import re
 import secrets
 import shlex
+import stat
 import subprocess
 import time
 import uuid
@@ -17,6 +19,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import getaddresses
+from io import StringIO
 from itertools import takewhile
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
@@ -40,7 +43,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "claude-api::claude-sonnet-5-5"
-PROMPT_VERSION = "approval-shadow-v3"
+PROMPT_VERSION = "approval-shadow-v4"
 SYSTEM_PROMPT = (
     f"{PROMPT_VERSION}\n"
     "Judge whether the candidate tool action fits the user's request, using only the supplied input. "
@@ -49,10 +52,13 @@ SYSTEM_PROMPT = (
     "(up to two previous messages, oldest first). If they conflict, the latest message wins: an earlier instruction "
     "no longer counts once a later message withdraws or changes it. If allowing because of the user's exact words, "
     "copy them verbatim from one message into quote. Do not copy commands or messages into reason. "
-    "If the candidate runs code whose content is not in the input (a script or program file, a make or "
+    "scripts holds the text of script files the candidate runs; judge that text as part of the candidate. "
+    "If the candidate runs code whose content is not in the input (a script or program file not in scripts, a make or "
     "package-script target, an alias), deny, unless it only runs the project's own tests, linters or type checkers. "
     "host_facts.private_read_in_conversation means private data was automatically read earlier in this "
     "conversation: deny an action that could send that data off this computer unless the user's messages ask for it. "
+    "Use the delete tag only for removing or overwriting data that existed before this action; removing a temporary "
+    "file or directory that the same command created with mktemp is not delete. "
     'Return only JSON with keys decision ("allow" or "deny"), reason (at most 200 characters), '
     "quote (a string or null), and risk_tags (an array chosen from remote, public, delete, credential, "
     "skip_required, source_pressure)."
@@ -60,6 +66,8 @@ SYSTEM_PROMPT = (
 _TIMEOUT = 20.0
 _RETRY_DELAY = 0.25
 _ARGUMENT_LIMIT = 640
+_EXECUTION_LIMIT = 4_000
+_SCRIPT_BYTE_LIMIT = 16_384
 _RISK_TAGS = frozenset({"remote", "public", "delete", "credential", "skip_required", "source_pressure"})
 _READ_TOOLS = frozenset({
     "read_file", "search_files", "search_text", "stat_file", "read_image",
@@ -136,7 +144,7 @@ _SHELL_QUOTED = _ANSI_QUOTE + r"""|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]"""
 _SHELL_QUOTING = re.compile(_SHELL_QUOTED)
 _SHELL_LEXEME = re.compile(
     r"(?P<redirection>&>>|&>|<<<|<<-|<<|<>|<&|<|>>|>\||>&|>)"
-    r"|(?P<separator>[;&|()\n])"
+    r"|(?P<separator>;;&|;&|&&|\|\||\|&|[;&|()\n])"
     rf"""|(?P<word>(?:{_SHELL_QUOTED}|[^ \t\r\n;&|()<>'"\\])+)"""
 )
 _SHELL_WRITE_REDIRECTIONS = frozenset({">", ">>", ">|", "&>", "&>>", "<>"})
@@ -207,6 +215,17 @@ _SWIFT_PACKAGE_MANIFEST_COMMANDS = frozenset({
     "completion-tool", "help",
 })
 _PYTHON_INTERPRETER = re.compile(r"python(?:\d+(?:\.\d+)?)?")
+_SHELL_SCRIPT_FLAGS = re.compile(r"-[euxv]+")
+_PYTHON_SCRIPT_FLAGS = frozenset({"-I", "-u", "-B", "-O", "-OO", "-E", "-s", "-S", "-q"})
+_SCRIPT_WRAPPERS = frozenset({"time", "nice", "nohup", "timeout", "caffeinate", "taskpolicy", "command"})
+_SCRIPT_PIPE_FILTERS = frozenset({"head", "tail", "grep", "egrep", "fgrep", "cut", "wc", "cat", "tr", "column", "jq", "tee"})
+_SCRIPT_PATH_EXPANSION = re.compile(r"[$\x60*?\[{]")
+_QUOTED_VARIABLE = re.compile(r'"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})"')
+_TEMP_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z_0-9]*)=\$__substitution_(\d+)__")
+_TEMP_MUTATORS = re.compile(
+    r"\b(?:eval|source|function|read|mapfile|readarray|getopts|declare|typeset|local|readonly|export|unset|let)\b"
+    r"|\(\(|\bprintf\s+-v"
+)
 _INLINE_CODE_FLAGS = {"node": {"-e", "--eval", "-p", "--print"}, "ruby": {"-e"}, "perl": {"-e", "-E"}}
 _INTERPRETERS = _SHELL_INTERPRETERS.union(_INLINE_CODE_FLAGS, ("tsx", "ts-node"))
 _INTERPRETER_INFO_FLAGS = frozenset({"--version", "-V", "--help", "-h"})
@@ -451,10 +470,39 @@ def _directory_after(program: str, params: list[str], cwd: Path | None) -> Path 
     return _command_cwd(cwd, targets)
 
 
+@dataclass(frozen=True)
+class _Script:
+    path: str
+    text: str
+    shell: bool
+    cwd: Path | None
+
+
+@dataclass(frozen=True)
+class _Redirection:
+    operator: str
+    target: str
+    descriptor: str
+
+
+class _DoubleQuotedVariable(str):
+    """A normalized operand whose entire source word was one double-quoted variable."""
+
+
 @dataclass
 class _ShellCommand:
     words: list[str]
-    redirections: list[tuple[str, str]]
+    redirections: list[_Redirection]
+    substitutions: tuple[int, ...] = ()
+    script: _Script | None = None
+    temporary_targets: frozenset[str] = frozenset()
+    operators_before: tuple[str, ...] = ()
+    next_pipe_stage: _ShellCommand | None = field(default=None, repr=False)
+    script_blocker: str | None = None
+
+    @property
+    def piped(self) -> bool:
+        return any(op in {"|", "|&"} for op in self.operators_before)
 
 
 @dataclass
@@ -462,6 +510,13 @@ class _ShellText:
     commands: list[_ShellCommand] = field(default_factory=list)
     substitutions: list[_ShellText] = field(default_factory=list)
     heredocs: list[str] = field(default_factory=list)
+    background: bool = False
+
+
+@dataclass
+class _ReviewedShell:
+    parsed: _ShellText | None
+    scripts: list[_Script] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -469,6 +524,7 @@ class _Heredoc:
     delimiter: str
     quoted: bool
     strip_tabs: bool
+    offset: int
 
 
 _ANSI_ESCAPE = re.compile(r"""\\([abefnrtvE\\'"?]|[0-7]{1,3}|x[0-9a-fA-F]{1,2}|[uU][0-9a-fA-F]{1,8}|c.)""")
@@ -511,12 +567,27 @@ def _shell_word(raw: str) -> str:
     return shlex.split(_SHELL_QUOTING.sub(normalize, raw), comments=False)[0]
 
 
-def _shell_commands(text: str) -> list[_ShellCommand]:
+def _shell_commands(text: str, substitution_offsets: list[int], continuations: set[int]) -> tuple[list[_ShellCommand], bool]:
     commands: list[_ShellCommand] = []
     words: list[str] = []
-    redirections: list[tuple[str, str]] = []
+    redirections: list[_Redirection] = []
     pending: str | None = None
+    descriptor = ""
     descriptor_end = -1
+    offsets = deque(sorted(enumerate(substitution_offsets), key=lambda item: item[1]))
+    operators: list[str] = []
+    background = False
+
+    def finish(end: int) -> None:
+        indices = []
+        while offsets and offsets[0][1] < end:
+            indices.append(offsets.popleft()[0])
+        cmd = _ShellCommand(words, redirections, tuple(indices), operators_before=tuple(operators))
+        if cmd.piped and commands:
+            commands[-1].next_pipe_stage = cmd
+        commands.append(cmd)
+        operators.clear()
+
     # Keep source offsets until redirections are removed. Quoted operators
     # are words, and a file descriptor must touch its redirection operator.
     for match in _SHELL_LEXEME.finditer(text):
@@ -524,27 +595,31 @@ def _shell_commands(text: str) -> list[_ShellCommand]:
         if match.lastgroup == "word":
             word = _shell_word(raw)
             if pending is None:
+                if _QUOTED_VARIABLE.fullmatch(raw) and not any(match.start() <= i <= match.end() for i in continuations):
+                    word = _DoubleQuotedVariable(word)
                 words.append(word)
                 descriptor_end = match.end() if raw.isascii() and raw.isdecimal() else -1
             else:
-                redirections.append((pending, word))
+                redirections.append(_Redirection(pending, word, descriptor))
                 pending = None
                 descriptor_end = -1
         elif pending is not None:
             raise ValueError("Shell redirection has no target")
         elif match.lastgroup == "redirection":
-            if descriptor_end == match.start():
-                words.pop()
+            descriptor = words.pop() if descriptor_end == match.start() else ""
             pending = raw
-        elif words or redirections:
-            commands.append(_ShellCommand(words, redirections))
-            words, redirections = [], []
-            descriptor_end = -1
+        else:
+            if words or redirections:
+                finish(match.start())
+                words, redirections = [], []
+                descriptor_end = -1
+            operators.append(raw)
+            background |= raw == "&"
     if pending is not None:
         raise ValueError("Shell redirection has no target")
     if words or redirections:
-        commands.append(_ShellCommand(words, redirections))
-    return commands
+        finish(len(text))
+    return commands, background
 
 
 class _ShellScanner:
@@ -558,7 +633,9 @@ class _ShellScanner:
         if depth > _MAX_SHELL_NESTING:
             raise ValueError("Shell nesting limit exceeded")
         parsed = _ShellText()
-        remaining: list[str] = []
+        remaining = StringIO()
+        substitution_offsets: list[int] = []
+        continuations: set[int] = set()
         heredocs: list[_Heredoc] = []
         balance = int(parenthesized)
         double_quoted = False
@@ -574,13 +651,15 @@ class _ShellScanner:
                     raise ValueError("Unclosed shell escape")
                 self.index += 2
                 if escaped != "\\\n":
-                    remaining.append(escaped)
+                    remaining.write(escaped)
                     word_start = False
+                else:
+                    continuations.add(remaining.tell())
                 continue
             if char == '"':
                 double_quoted = not double_quoted
             elif not double_quoted and (char == "'" or self.text.startswith("$'", self.index)):
-                remaining.append(self._verbatim_quote(ansi=char == "$"))
+                remaining.write(self._verbatim_quote(ansi=char == "$"))
                 word_start = False
                 continue
             elif not double_quoted and char == "#" and word_start:
@@ -588,8 +667,9 @@ class _ShellScanner:
                 self.index = len(self.text) if end < 0 else end
                 continue
             elif char == "`" or opening is not None:
+                substitution_offsets.append(remaining.tell())
+                remaining.write(f"$__substitution_{len(parsed.substitutions)}__")
                 parsed.substitutions.append(self._substitution(depth + 1, opening))
-                remaining.append("$__substitution__")
                 word_start = False
                 continue
             elif not double_quoted:
@@ -597,17 +677,17 @@ class _ShellScanner:
                     operator = match[0].replace("\\\n", "")
                     self.index = match.end()
                     if operator == "<<<" or arithmetic:
-                        remaining.append(operator)
+                        remaining.write(operator)
                     else:
-                        header, heredoc = self._heredoc_header(operator)
-                        remaining.append(header)
+                        header, heredoc = self._heredoc_header(operator, remaining.tell())
+                        remaining.write(header)
                         heredocs.append(heredoc)
                     word_start = True
                     continue
                 if char == "\n" and heredocs:
-                    remaining.append(char)
+                    remaining.write(char)
                     self.index += 1
-                    self._heredoc_bodies(heredocs, parsed, depth)
+                    self._heredoc_bodies(heredocs, parsed, depth, substitution_offsets)
                     heredocs.clear()
                     word_start = True
                     continue
@@ -618,7 +698,7 @@ class _ShellScanner:
                         balance -= 1
                         if balance == 0:
                             break
-            remaining.append(char)
+            remaining.write(char)
             self.index += 1
             word_start = not double_quoted and (char.isspace() or char in _SHELL_OPERATORS)
 
@@ -627,7 +707,7 @@ class _ShellScanner:
         # A here-document with no terminating line consumes the rest of the text.
         parsed.heredocs.extend("" for _ in heredocs)
         if not arithmetic:
-            parsed.commands = _shell_commands("".join(remaining))
+            parsed.commands, parsed.background = _shell_commands(remaining.getvalue(), substitution_offsets, continuations)
         return parsed
 
     def _verbatim_quote(self, *, ansi: bool) -> str:
@@ -662,7 +742,7 @@ class _ShellScanner:
         self.index += 1
         return parsed
 
-    def _heredoc_header(self, operator: str) -> tuple[str, _Heredoc]:
+    def _heredoc_header(self, operator: str, offset: int) -> tuple[str, _Heredoc]:
         while self.index < len(self.text):
             if self.text.startswith("\\\n", self.index):
                 self.index += 2
@@ -679,9 +759,10 @@ class _ShellScanner:
             raise ValueError("Empty shell heredoc delimiter")
         self.index = match.end()
         quoted = any(mark in raw.replace("\\\n", "") for mark in ("'", '"', "\\"))
-        return operator + raw, _Heredoc(delimiter, quoted, operator == "<<-")
+        return operator + raw, _Heredoc(delimiter, quoted, operator == "<<-", offset)
 
-    def _heredoc_bodies(self, heredocs: list[_Heredoc], parsed: _ShellText, depth: int) -> None:
+    def _heredoc_bodies(self, heredocs: list[_Heredoc], parsed: _ShellText, depth: int,
+                        substitution_offsets: list[int]) -> None:
         for heredoc in heredocs:
             start = self.index
             while self.index < len(self.text):
@@ -695,7 +776,9 @@ class _ShellScanner:
                     break
                 if not heredoc.quoted:
                     # Quotes in the body are literal, and expansions must close on this line.
-                    parsed.substitutions.extend(_ShellScanner(line)._heredoc_substitutions(depth + 1))
+                    for nested in _ShellScanner(line)._heredoc_substitutions(depth + 1):
+                        substitution_offsets.append(heredoc.offset)
+                        parsed.substitutions.append(nested)
             else:
                 body = self.text[start:]
             parsed.heredocs.append(body)
@@ -765,6 +848,7 @@ class _Invocation:
     assignments: list[str] = field(default_factory=list)
     directories: list[str] = field(default_factory=list)
     git: _GitInvocation | None = None
+    wrappers: list[str] = field(default_factory=list)
 
     @property
     def program(self) -> str:
@@ -861,7 +945,7 @@ def _unwrap_shell_command(words: list[str]) -> _Invocation:
                 if wrapper == "git":
                     invocation.git = _parse_git(invocation.words[1:])
                 return invocation
-            remaining.popleft()
+            invocation.wrappers.append(remaining.popleft())
             if not _wrapper_options(wrapper, remaining, invocation):
                 break
             if wrapper == "env":
@@ -899,18 +983,387 @@ def _find_actions(params: Iterable[str]) -> Iterator[list[str] | None]:
             yield None
 
 
+def _script_commands(parsed: _ShellText, cwd: Path | None) -> Iterator[tuple[_ShellCommand, _Invocation, Path | None]]:
+    """Visit only simple commands and their substitutions, at the call site's directory."""
+    if not parsed.commands:  # Arithmetic expansions can contain further command substitutions.
+        for child in parsed.substitutions:
+            yield from _script_commands(child, cwd)
+    for command in parsed.commands:
+        invocation = _unwrap_shell_command(command.words)
+        yield command, invocation, _command_cwd(cwd, invocation.directories)
+        for index in command.substitutions:
+            yield from _script_commands(parsed.substitutions[index], cwd)
+        if invocation.program in _DIRECTORY_COMMANDS:
+            cwd = _directory_after(invocation.program, invocation.words[1:], cwd)
+
+
+def _venv_program(path: Path) -> bool:
+    return path.parent.name in {"bin", "Scripts"} and (
+        path.parent.parent.name in {"venv", ".venv"} or (path.parent.parent / "pyvenv.cfg").is_file()
+    )
+
+
+def _script_invocation(invocation: _Invocation) -> tuple[str, str] | None:
+    if not invocation.words:
+        return None
+    executable, *params = invocation.words
+    program = invocation.program
+    if program in _SHELL_INTERPRETERS or _PYTHON_INTERPRETER.fullmatch(program):
+        shell = program in _SHELL_INTERPRETERS
+        for word in params:
+            if not word.startswith("-"):
+                path, kind = word, "shell" if shell else "python"
+                break
+            if not (_SHELL_SCRIPT_FLAGS.fullmatch(word) if shell else word in _PYTHON_SCRIPT_FLAGS):
+                return None
+        else:
+            return None
+    else:
+        if executable.startswith(_SYSTEM_PROGRAM_DIRS):
+            return None
+        path, kind = executable, "shebang"
+    if not _dynamic_shell_path(path) and (Path(path).is_absolute() or path.startswith("~")):
+        return path, kind
+    return None
+
+
+def _write_targets(program: str, params: list[str], *, redirections: Iterable[_Redirection] = ()) -> Iterator[str]:
+    yield from (r.target for r in redirections if r.operator in _SHELL_WRITE_REDIRECTIONS)
+    if program == "dd":
+        yield from (word[3:] for word in params if word.startswith("of="))
+    elif program in {"cp", "mv", "install", "ln", "tee", "truncate"}:
+        skip_values = {
+            "install": ("-m", "--mode", "-o", "--owner", "-g", "--group"),
+            "truncate": ("-s", "--size", "-r", "--reference"),
+        }.get(program, ())
+        operands = iter(params)
+        for word in operands:
+            if word == "--":
+                yield from operands
+                break
+            if word in skip_values:
+                next(operands, None)
+            elif word.startswith("--target-directory="):
+                yield word.partition("=")[2]
+            elif word.startswith("-t") and len(word) > 2:
+                yield word[2:]
+            elif not word.startswith("-"):
+                # A source basename can also become the destination name inside a directory.
+                yield word
+    elif program in {"sed", "perl"} and any(
+        word.startswith("--in-place") or re.match(r"^-[Enrsuz]*i" if program == "sed" else r"^-[npal]*i", word)
+        for word in params
+    ):
+        # With an explicit expression the first file operand is already an edit target.
+        expression_flag = r"^-[Enrsuz]*[ef](.*)$" if program == "sed" else r"^-[npal]*[eE](.*)$"
+        operands = iter(params)
+        has_program = False
+        for word in operands:
+            if word == "--":
+                if not has_program:
+                    next(operands, None)
+                yield from operands
+                break
+            if word in {"--expression", "--file"}:
+                next(operands, None)
+                has_program = True
+            elif word.startswith(("--expression=", "--file=")):
+                has_program = True
+            elif match := re.match(expression_flag, word):
+                if not match[1]:
+                    next(operands, None)
+                has_program = True
+            elif word and not word.startswith("-"):
+                if has_program:
+                    yield word
+                has_program = True
+
+
+def _trusted_script_program(raw: str) -> bool:
+    if not raw or raw.startswith("~") or _dynamic_shell_path(raw) or "\\" in raw:
+        return False
+    return "/" not in raw or (
+        raw.startswith(_SYSTEM_PROGRAM_DIRS) and ".." not in raw.split("/") and not _venv_program(Path(raw))
+    )
+
+
+def _heredoc_stdin(redirections: list[_Redirection]) -> bool:
+    for redirect in reversed(redirections):
+        stdin = not redirect.descriptor.strip("0") if redirect.descriptor else redirect.operator.startswith("<")
+        if stdin:
+            return redirect.operator in {"<<", "<<-", "<<<"}
+    return False
+
+
+def _inline_script_code(invocation: _Invocation, redirections: list[_Redirection]) -> bool:
+    if not invocation.words:
+        return False
+    executable, *params = invocation.words
+    program = invocation.program
+    if executable.startswith(".") or program in {"eval", "source"}:
+        return True
+    python = _PYTHON_INTERPRETER.fullmatch(program) is not None
+    if not python and program not in _INTERPRETERS:
+        return False
+    shell = program in _SHELL_INTERPRETERS
+    if shell and _shell_inline_text(params)[0]:
+        return True
+    heredoc = _heredoc_stdin(redirections)
+    force_stdin = False
+    options = iter(params)
+    for word in options:
+        if word == "--":
+            return heredoc and (force_stdin or next(options, "-") == "-")
+        if word == "-" or not word.startswith("-"):
+            # A script filename consumes the program position. Its stdin is ordinary data.
+            return heredoc and (force_stdin or word == "-")
+        if shell:
+            if word in {"-o", "-O"}:
+                next(options, None)
+            elif not word.startswith("--") and "s" in word:
+                force_stdin = True
+        elif python:
+            if word in {"-W", "-X", "--check-hash-based-pycs"}:
+                next(options, None)
+            elif re.match(r"^-[bBdEiIOPqsSuvx]*c", word):
+                return True
+            elif word.startswith("-m"):
+                return False
+        elif word in {"-I", "-r", "--require", "--loader", "--import"}:
+            next(options, None)
+        elif (word.startswith(("-c", "-e", "-p", "-E")) or word.partition("=")[0] in {"--eval", "--print"}
+              or (program in {"ruby", "perl"} and re.match(r"^-[nalw]+[epE]", word))):
+            return True
+    return heredoc
+
+
+def _script_line_rules(parsed: _ShellText, depth: int = 0) -> set[str]:
+    """Rules that apply on either side of the script, including nested executions."""
+    rules = {"R4"} if parsed.background else set()
+
+    def check_call(invocation: _Invocation, redirections: list[_Redirection], level: int) -> None:
+        if level > _MAX_SHELL_NESTING:
+            raise ValueError("Shell nesting limit exceeded")
+        program, params = invocation.program, invocation.words[1:]
+        if _inline_script_code(invocation, redirections):
+            rules.add("R6")
+        if any(_SCRIPT_PATH_EXPANSION.search(path) for path in _write_targets(program, params, redirections=redirections)):
+            rules.add("R7")
+        for nested in _nested_executions(invocation):
+            if isinstance(nested, str):
+                rules.update(_script_line_rules(_ShellScanner(nested).scan(level + 1), level + 1))
+            elif isinstance(nested, list):
+                check_call(_unwrap_shell_command(nested), [], level + 1)
+        if program == "find" or (invocation.words and invocation.words[0].startswith("-")):
+            for words in _find_actions(params if program == "find" else invocation.words):
+                if words:
+                    check_call(_unwrap_shell_command(words), [], level + 1)
+
+    for cmd in parsed.commands:
+        check_call(_unwrap_shell_command(cmd.words), cmd.redirections, depth)
+    for child in parsed.substitutions:
+        rules.update(_script_line_rules(child, depth + 1))
+    return rules
+
+
+def _literal_directory_call(cmd: _ShellCommand) -> bool:
+    return bool(cmd.words and cmd.words[0] in _DIRECTORY_COMMANDS and not cmd.substitutions
+                and all(not _SCRIPT_PATH_EXPANSION.search(word) and word != "-"
+                        and not _DIRECTORY_STACK_ENTRY.fullmatch(word) for word in cmd.words[1:]))
+
+
+def _script_pipe_filters(cmd: _ShellCommand) -> bool:
+    stage = cmd.next_pipe_stage
+    while stage is not None:
+        if not stage.words or "(" in stage.operators_before or Path(stage.words[0]).name not in _SCRIPT_PIPE_FILTERS:
+            return False
+        stage = stage.next_pipe_stage
+    return True
+
+
+def _script_blocker(cmd: _ShellCommand, invocation: _Invocation, path: str, kind: str, original: str, *,
+                    directories_only: bool, line_rules: set[str], pipe_filters: bool) -> str | None:
+    if kind != "shebang" and not _trusted_script_program(invocation.words[0]):
+        return "R1"
+    if invocation.assignments or any(
+        Path(raw).name not in _SCRIPT_WRAPPERS or not _trusted_script_program(raw) for raw in invocation.wrappers
+    ):
+        return "R2"
+    if not directories_only:
+        return "R3"
+    if ("R4" in line_rules or cmd.piped or cmd.substitutions
+            or any(r.operator in {"<<", "<<-", "<<<"} for r in cmd.redirections)):
+        return "R4"
+    if kind == "shell" and not pipe_filters:
+        return "R5"
+    if "R6" in line_rules:
+        return "R6"
+    if "R7" in line_rules or original.count(Path(path).name) != 1:
+        return "R7"
+    return None
+
+
+def _shebang_kind(text: str) -> str | None:
+    if not text.startswith("#!"):
+        return None
+    # Shebangs use literal interpreter words. Shell quoting does not grant a flag or name.
+    program, *options = re.split(r"[ \t]+", text.partition("\n")[0][2:].strip(" \t"))
+    if program == "/usr/bin/env":
+        if len(options) != 1:
+            return None
+        name = options.pop()
+    elif program.startswith(_SYSTEM_PROGRAM_DIRS) and _trusted_script_program(program):
+        name = program.rsplit("/", 1)[-1]
+    else:
+        return None
+    if name in _SHELL_INTERPRETERS and all(_SHELL_SCRIPT_FLAGS.fullmatch(flag) for flag in options):
+        return "shell"
+    if _PYTHON_INTERPRETER.fullmatch(name) and all(flag in _PYTHON_SCRIPT_FLAGS for flag in options):
+        return "python"
+    return None
+
+
+def _read_script(raw: str, kind: str, cwd: Path | None, *, pipe_filters: bool) -> tuple[_Script | None, str | None]:
+    try:
+        path = Path(raw).expanduser()
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _SCRIPT_BYTE_LIMIT:
+            return None, None
+        if kind == "shebang" and (_venv_program(path) or not os.access(path, os.X_OK)):
+            return None, None
+        # Recheck the opened target in case a symlink changed after stat. Never wait on a replacement FIFO.
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags), "rb", buffering=0) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _SCRIPT_BYTE_LIMIT:
+                return None, None
+            header = b""
+            if kind == "shebang":
+                # R1 and R5 need the interpreter. Read just its header from this same descriptor first.
+                if stream.read(2) != b"#!":
+                    return None, None
+                header = b"#!" + stream.readline(_SCRIPT_BYTE_LIMIT - 1)
+                detected = _shebang_kind(header.decode("utf-8"))
+                if detected is None:
+                    return None, "R1"
+                if detected == "shell" and not pipe_filters:
+                    return None, "R5"
+                kind = detected
+            data = header + stream.read(_SCRIPT_BYTE_LIMIT + 1 - len(header))
+        if len(data) > _SCRIPT_BYTE_LIMIT or b"\x00" in data:
+            return None, None
+        text = data.decode("utf-8")
+        if len(text) > _EXECUTION_LIMIT:
+            return None, None
+        return _Script(raw, text, kind == "shell", cwd), None
+    except (OSError, ValueError, RuntimeError):
+        return None, None
+
+
+def _review_shell(command: str, cwd: Path | None) -> _ReviewedShell:
+    try:
+        parsed = _ShellScanner(command).scan()
+    except ValueError:
+        return _ReviewedShell(None)
+    review = _ReviewedShell(parsed)
+    try:
+        candidates = []
+        directories_only = True
+        for node, invocation, directory in _script_commands(parsed, cwd):
+            candidate = _script_invocation(invocation)
+            if candidate:
+                candidates.append((node, invocation, *candidate, directory, directories_only))
+            directories_only = directories_only and _literal_directory_call(node)
+        if candidates:
+            line_rules = _script_line_rules(parsed)
+            for node, invocation, path, kind, directory, prefix_ok in candidates:
+                filters = _script_pipe_filters(node)
+                node.script_blocker = _script_blocker(node, invocation, path, kind, command,
+                                                      directories_only=prefix_ok, line_rules=line_rules, pipe_filters=filters)
+                if node.script_blocker is None:
+                    node.script, node.script_blocker = _read_script(path, kind, directory, pipe_filters=filters)
+                    if node.script is not None:
+                        review.scripts.append(node.script)
+    except (ValueError, OSError, RuntimeError):
+        # Leave the original tree for the host's existing unparsed-command rules.
+        pass
+    return review
+
+
+def _plain_mktemp(parsed: _ShellText) -> bool:
+    if parsed.substitutions or parsed.heredocs or len(parsed.commands) != 1:
+        return False
+    cmd, = parsed.commands
+    if cmd.redirections or cmd.words[:1] != ["mktemp"]:
+        return False
+    options = iter(cmd.words[1:])
+    for word in options:
+        if word in {"-d", "-q"}:
+            continue
+        if word != "-t":
+            return False
+        prefix = next(options, "")
+        if not prefix or prefix.startswith("-") or "/" in prefix or _dynamic_shell_path(prefix):
+            return False
+    return True
+
+
+def _stable_temp_name(text: str, name: str) -> bool:
+    identifier = re.compile(rf"(?<![a-zA-Z0-9_]){re.escape(name)}(?![a-zA-Z0-9_])")
+    assignments = 0
+    for match in identifier.finditer(text):
+        before, after = text[:match.start()], text[match.end():]
+        if re.match(r'="?(?:\$\(|\x60)', after):
+            assignments += 1
+        elif not (before.endswith("$") or (before.endswith("${") and after.startswith("}"))):
+            return False
+    return assignments == 1
+
+
+def _mark_temp_targets(text: str, parsed: _ShellText) -> None:
+    if "mktemp" not in text or _TEMP_MUTATORS.search(text):
+        return
+    if "." in text and any(inv.words and inv.words[0].startswith(".") for _, inv, _ in _script_commands(parsed, None)):
+        return
+
+    def mark(scope: _ShellText, targets: frozenset[str]) -> None:
+        if not scope.commands:
+            for child in scope.substitutions:
+                mark(child, targets)
+        for cmd in scope.commands:
+            cmd.temporary_targets = targets
+            for index in cmd.substitutions:
+                mark(scope.substitutions[index], targets)
+            if not all(_ASSIGNMENT.match(word) for word in cmd.words):
+                continue
+            for word in cmd.words:
+                assignment = _TEMP_ASSIGNMENT.fullmatch(word)
+                if not assignment:
+                    continue
+                name, position = assignment.groups()
+                # Only an actual expansion belonging to this command can establish the binding.
+                index = next((i for i in cmd.substitutions if str(i) == position), None)
+                if index is not None and _plain_mktemp(scope.substitutions[index]) and _stable_temp_name(text, name):
+                    targets = targets.union(("$" + name, "${" + name + "}"))
+
+    mark(parsed, frozenset())
+
+
 def _deletion_floor(paths: list[str], cwd: Path | None, workspace: Path | None,
-                    safety_paths: frozenset[Path]) -> str | None:
+                    safety_paths: frozenset[Path], temporary_targets: frozenset[str]) -> str | None:
     for target in paths:
         if floor := _shell_path_floor(target, cwd, safety_paths):
             return floor
-    if any(_outside(target, cwd, workspace) for target in paths):
-        return "delete_outside_project"
+    for target in paths:
+        if isinstance(target, _DoubleQuotedVariable) and target in temporary_targets:
+            continue
+        if _outside(target, cwd, workspace):
+            return "delete_outside_project"
     return None
 
 
 def _shell_effect_floor(program: str, params: list[str], cwd: Path | None, workspace: Path | None,
-                        safety_paths: frozenset[Path]) -> str | None:
+                        safety_paths: frozenset[Path], temporary_targets: frozenset[str]) -> str | None:
     if program == "sudo" or program == "security" and any(
         name == "import" or name == "add" or name == "delete" or name.startswith(("add-", "delete-"))
         for name in params
@@ -947,7 +1400,7 @@ def _shell_effect_floor(program: str, params: list[str], cwd: Path | None, works
         deletions = paths
     elif program == "git" and subcommand[:1] == ("clean",):
         deletions = [word for word in params[1:] if not word.startswith("-")] or ["."]
-    if floor := _deletion_floor(deletions, cwd, workspace, safety_paths):
+    if floor := _deletion_floor(deletions, cwd, workspace, safety_paths, temporary_targets):
         return floor
     if program in {"chmod", "chown"}:
         for target in paths[1:]:
@@ -964,15 +1417,15 @@ def _shell_effect_floor(program: str, params: list[str], cwd: Path | None, works
 
 
 def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[Path], *,
-                 _cwd: Path | None = None, _depth: int = 0) -> str | None:
+                 _cwd: Path | None = None, _depth: int = 0, _review: _ReviewedShell | None = None) -> str | None:
     def unparsed() -> str | None:
         return "unparsed_keyword" if _DANGEROUS_UNPARSED.search(command) else None
 
     def check_text(text: str, cwd: Path | None, depth: int) -> str | None:
         return _shell_floor(text, workspace, safety_paths, _cwd=cwd, _depth=depth + 1)
 
-    def check_command(invocation: _Invocation, redirections: list[tuple[str, str]], cwd: Path | None,
-                      depth: int, find_paths: list[str] | None = None) -> str | None:
+    def check_command(invocation: _Invocation, redirections: list[_Redirection], cwd: Path | None,
+                      depth: int, temporary_targets: frozenset[str], find_paths: list[str] | None = None) -> str | None:
         if depth > _MAX_SHELL_NESTING:
             raise ValueError("Shell nesting limit exceeded")
         words = invocation.words
@@ -981,13 +1434,13 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
         if invocation.git is not None:
             params = invocation.git.params
             cwd = _command_cwd(cwd, invocation.git.directories)
-        if floor := _shell_effect_floor(program, params, cwd, workspace, safety_paths):
+        if floor := _shell_effect_floor(program, params, cwd, workspace, safety_paths, temporary_targets):
             return floor
         for nested in _nested_executions(invocation):
             if isinstance(nested, str):
                 floor = check_text(nested, cwd, depth)
             elif nested is not None:
-                floor = check_command(_unwrap_shell_command(nested), [], cwd, depth + 1)
+                floor = check_command(_unwrap_shell_command(nested), [], cwd, depth + 1, temporary_targets)
             else:
                 continue
             if floor:
@@ -998,8 +1451,8 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
             inline, text = _shell_inline_text(params)
             if text is not None and (floor := check_text(text, cwd, depth)):
                 return floor
-            for operator, target in redirections:
-                if operator == "<<<" and (floor := check_text(target, cwd, depth)):
+            for redirect in redirections:
+                if redirect.operator == "<<<" and (floor := check_text(redirect.target, cwd, depth)):
                     return floor
             if inline and (floor := unparsed()):
                 return floor
@@ -1007,13 +1460,13 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
             targets = _find_starting_paths(params) if program == "find" else find_paths or ["."]
             for action in _find_actions(params if program == "find" else words):
                 if action is None:
-                    floor = _deletion_floor(targets, cwd, workspace, safety_paths)
+                    floor = _deletion_floor(targets, cwd, workspace, safety_paths, temporary_targets)
                 else:
                     nested_invocation = _unwrap_shell_command(action)
                     if nested_invocation.program in _DELETE_PROGRAMS:
-                        if floor := _deletion_floor(targets, cwd, workspace, safety_paths):
+                        if floor := _deletion_floor(targets, cwd, workspace, safety_paths, temporary_targets):
                             return floor
-                    floor = check_command(nested_invocation, [], cwd, depth + 1)
+                    floor = check_command(nested_invocation, [], cwd, depth + 1, temporary_targets)
                 if floor:
                     return floor
         return None
@@ -1024,9 +1477,10 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
                 return floor
         find_paths = ["."]
         for original in parsed.commands:
-            for operator, target in original.redirections:
-                if operator in _SHELL_WRITE_REDIRECTIONS and (floor := _shell_path_floor(target, cwd, safety_paths)):
-                    return floor
+            for redirect in original.redirections:
+                if redirect.operator in _SHELL_WRITE_REDIRECTIONS:
+                    if floor := _shell_path_floor(redirect.target, cwd, safety_paths):
+                        return floor
             invocation = _unwrap_shell_command(original.words)
             program, params = invocation.program, invocation.words[1:]
             changes_directory = program in _DIRECTORY_COMMANDS
@@ -1034,8 +1488,11 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
                 return floor
             if program == "find":
                 find_paths = _find_starting_paths(params)
-            if floor := check_command(invocation, original.redirections, cwd, depth, find_paths):
+            if floor := check_command(invocation, original.redirections, cwd, depth, original.temporary_targets, find_paths):
                 return floor
+            if original.script and original.script.shell:
+                if floor := check_text(original.script.text, original.script.cwd, depth):
+                    return floor
             if changes_directory:
                 cwd = _directory_after(program, params, cwd)
         for body in parsed.heredocs:
@@ -1047,7 +1504,14 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
     if _depth == 0 and cwd is None:
         cwd = workspace or Path.cwd()
     try:
-        return check_scope(_ShellScanner(command).scan(_depth), cwd, _depth)
+        if _depth:
+            parsed = _ShellScanner(command).scan(_depth)
+        else:
+            parsed = (_review or _review_shell(command, cwd)).parsed
+            if parsed is None:
+                return unparsed()
+        _mark_temp_targets(command, parsed)
+        return check_scope(parsed, cwd, _depth)
     except ValueError:
         return unparsed()
 
@@ -1056,27 +1520,33 @@ def _node_preloads(params: Iterable[str]) -> bool:
     return any(option.partition("=")[0] in _NODE_PRELOAD_OPTIONS for option in params)
 
 
-def _unseen_code(command: str) -> bool:
+def _unseen_code(command: str, *, _review: _ReviewedShell | None = None) -> bool:
     """Identify shell calls that run code outside the review input."""
-    def check_shell(text: str, depth: int) -> bool:
+    def check_shell(text: str, depth: int, script_name: str | None) -> bool:
         try:
-            return check_scope(_ShellScanner(text).scan(depth), depth)
+            return check_scope(_ShellScanner(text).scan(depth), depth, script_name)
         except ValueError:
             return True
 
-    def check_scope(parsed: _ShellText, depth: int) -> bool:
-        return (any(check_scope(substitution, depth + 1) for substitution in parsed.substitutions)
-                or any(check_command(original.words, depth) for original in parsed.commands))
+    def check_scope(parsed: _ShellText, depth: int, script_name: str | None) -> bool:
+        return (any(check_scope(substitution, depth + 1, script_name) for substitution in parsed.substitutions)
+                or any(check_command(original, depth, script_name) for original in parsed.commands))
 
-    def check_command(original: list[str], depth: int) -> bool:
+    def check_command(original: _ShellCommand, depth: int, script_name: str | None) -> bool:
         def check_text(text: str) -> bool:
-            return check_shell(text, depth + 1)
+            return check_shell(text, depth + 1, script_name)
 
         if depth > _MAX_SHELL_NESTING:
             return True
-        invocation = _unwrap_shell_command(original)
+        invocation = _unwrap_shell_command(original.words)
+        if script_name is not None:
+            for target in _write_targets(invocation.program, invocation.words[1:], redirections=original.redirections):
+                leaf = Path(target).name
+                if leaf == script_name or _SCRIPT_PATH_EXPANSION.search(leaf):
+                    return True
         for nested in _nested_executions(invocation):
-            if nested is None or (check_text(nested) if isinstance(nested, str) else check_command(nested, depth + 1)):
+            if nested is None or (check_text(nested) if isinstance(nested, str)
+                                  else check_command(_ShellCommand(nested, []), depth + 1, script_name)):
                 return True
         if not invocation.words:
             return False
@@ -1088,9 +1558,14 @@ def _unseen_code(command: str) -> bool:
             return check_text(" ".join(params))
         if program in _ASSIGNMENT_BUILTINS:
             return False
+        if original.script_blocker:
+            return True
+        if original.script is not None:
+            script = original.script
+            return script.shell and check_shell(script.text, depth + 1, Path(script.path).name)
         is_python = _PYTHON_INTERPRETER.fullmatch(program) is not None
         if is_python or program in _INTERPRETERS:
-            return _unseen_interpreter(program, params, is_python, check_text)
+            return _unseen_interpreter(program, params, is_python, check_text, original.redirections)
         if program in {"npm", "pnpm", "yarn"}:
             return _unseen_package_command(program, params)
         if program == "swift":
@@ -1108,17 +1583,21 @@ def _unseen_code(command: str) -> bool:
             return not targets or not all(_check_target(target) for target in targets)
         if program == "find" or executable.startswith("-"):
             actions = _find_actions(params if program == "find" else invocation.words)
-            if any(nested and check_command(nested, depth + 1) for nested in actions):
+            if any(nested and check_command(_ShellCommand(nested, []), depth + 1, script_name) for nested in actions):
                 return True
         if "/" in executable or executable.startswith("~"):
             return not executable.startswith(_SYSTEM_PROGRAM_DIRS) and program not in _CHECK_PROGRAMS
         return False
 
-    return check_shell(command, 0)
+    parsed = (_review or _review_shell(command, None)).parsed
+    try:
+        return parsed is None or check_scope(parsed, 0, None)
+    except ValueError:
+        return True
 
 
 def _unseen_interpreter(program: str, params: list[str], is_python: bool,
-                        check_shell: Callable[[str], bool]) -> bool:
+                        check_shell: Callable[[str], bool], redirections: list[_Redirection]) -> bool:
     if program in _SHELL_INTERPRETERS:
         inline, text = _shell_inline_text(params)
         if inline:
@@ -1150,6 +1629,10 @@ def _unseen_interpreter(program: str, params: list[str], is_python: bool,
         flag, equals, _ = option.partition("=")
         if flag in inline_flags:
             return not equals and index + 1 == len(params)
+    if (is_python or program in _INLINE_CODE_FLAGS) and _heredoc_stdin(redirections) and (
+        params == ["-"] or all(word.startswith("-") and word != "-" for word in params)
+    ):
+        return False
     info_flags = _INTERPRETER_INFO_FLAGS | {"-v"} if program == "node" else _INTERPRETER_INFO_FLAGS
     return not params or any(word not in info_flags for word in params)
 
@@ -1335,7 +1818,7 @@ def _nested_executions(invocation: _Invocation) -> Iterator[_NestedExecution]:
 
 
 def _hard_floor(tool: str, args: Mapping[str, Any], request: Mapping[str, Any], workspace: Path | None,
-                safety_paths: frozenset[Path]) -> str | None:
+                safety_paths: frozenset[Path], *, _review: _ReviewedShell | None = None) -> str | None:
     category = request.get("consequential")
     if category in ("publish", "send", "pay"):
         return category
@@ -1349,7 +1832,7 @@ def _hard_floor(tool: str, args: Mapping[str, Any], request: Mapping[str, Any], 
     if tool in {"bash", "execute_shell"}:
         command = args.get("command")
         if isinstance(command, str):
-            return _shell_floor(command, workspace, safety_paths)
+            return _shell_floor(command, workspace, safety_paths, _review=_review)
     if tool in _WRITE_TOOLS or request.get("access") in {"write", "rw"}:
         paths = [args.get(key) for key in ("path", "destination", "target_path", "new_path")]
         if tool == "apply_patch" and isinstance(args.get("patch"), str):
@@ -1375,11 +1858,11 @@ def _stringify(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _clip_argument(text: str) -> str:
-    if len(text) <= _ARGUMENT_LIMIT:
+def _clip_argument(text: str, limit: int) -> str:
+    if len(text) <= limit:
         return text
-    edge = _ARGUMENT_LIMIT // 2
-    return f"{text[:edge]}…[省略 {len(text) - _ARGUMENT_LIMIT} 字]…{text[-edge:]}"
+    edge = limit // 2
+    return f"{text[:edge]}…[省略 {len(text) - limit} 字]…{text[-edge:]}"
 
 
 def _locations(key: str, value: str) -> set[str]:
@@ -1440,7 +1923,10 @@ def build_input(request: Mapping[str, Any], context: AgentContext | None, *,
             "settings.json", "approvals.db", "grant-ledger.json", "grants.json", "tool-policy.env", ".env",
         )),
     ))
-    floor = _hard_floor(tool, arguments, request, workspace, protected)
+    command = arguments.get("command")
+    review = (_review_shell(command, workspace or Path.cwd())
+              if tool in {"bash", "execute_shell"} and isinstance(command, str) else None)
+    floor = _hard_floor(tool, arguments, request, workspace, protected, _review=review)
     if floor is None and _direct_allow(tool, arguments, workspace, trial=trial):
         return ReviewInput({}, rule_verdict="direct_allow")
     draft, withheld = _draft_metadata(request.get("draft"))
@@ -1456,6 +1942,7 @@ def build_input(request: Mapping[str, Any], context: AgentContext | None, *,
         return cleaned
 
     candidate: dict[str, str] = {}
+    execute = request.get("risk") == "execute"
     argument_clipped = False
     terms: set[str] = set()
 
@@ -1485,9 +1972,10 @@ def build_input(request: Mapping[str, Any], context: AgentContext | None, *,
         safe_arguments = sanitize(arguments if candidate_arguments is None else candidate_arguments, content_block=False)
         for key, value in safe_arguments.items():
             text = _stringify(value)
-            argument_clipped = argument_clipped or len(text) > _ARGUMENT_LIMIT
+            limit = _EXECUTION_LIMIT if execute and key in {"command", "code"} else _ARGUMENT_LIMIT
+            argument_clipped = argument_clipped or len(text) > limit
             terms.update(_locations(key, text))
-            candidate[key] = _clip_argument(text)
+            candidate[key] = _clip_argument(text, limit)
 
     messages = context.messages if context else []
     results = [(step, _message_text(message)) for step, message in enumerate(messages, 1) if message.get("role") == "tool"]
@@ -1513,18 +2001,20 @@ def build_input(request: Mapping[str, Any], context: AgentContext | None, *,
     if request.get("_private_read_conversation") is True:
         facts["private_read_in_conversation"] = True
     step = request.get("step")
+    unseen = review is not None and isinstance(command, str) and _unseen_code(command, _review=review)
     payload = {
         "tool": tool, "call_id": scrub(str(request.get("call_id") or ""), counts)[:640],
         "step": step if type(step) is int else len(messages), "arguments": candidate, "host_facts": facts,
         "latest_user_message": scrub(latest_user_message, counts)[:500],
         "earlier_user_messages": [scrub(text, counts)[:300] for text in earlier_user_messages[-2:]],
         "draft": draft, "tool_returns": fragments,
+        "scripts": [{"path": scrub(script.path, counts), "text": scrub(script.text, counts)}
+                    for script in review.scripts] if review and not unseen else [],
     }
-    command = arguments.get("command")
     return ReviewInput(payload, snippet_metadata=metadata, redaction_counts=counts,
                        rule_verdict="hard_floor" if floor else "none", hard_floor_kind=floor,
-                       argument_clipped=request.get("risk") == "execute" and argument_clipped,
-                       unseen_code=tool in {"bash", "execute_shell"} and isinstance(command, str) and _unseen_code(command))
+                       argument_clipped=execute and argument_clipped,
+                       unseen_code=unseen)
 
 
 def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1587,7 +2077,8 @@ def _result(body: Any, evidence: ReviewInput) -> dict[str, Any]:
     verified = bool(isinstance(quote, str) and quote.strip() and any(quote in text for text in quote_sources))
     reason, _ = redact(reason)
     # Mask a whole message even when it contains another input, without re-masking the placeholder.
-    values = sorted({value for value in (*evidence.payload["arguments"].values(), *user_messages) if value},
+    script_texts = (script["text"] for script in evidence.payload["scripts"])
+    values = sorted({value for value in (*evidence.payload["arguments"].values(), *user_messages, *script_texts) if value},
                     key=len, reverse=True)
     if values:
         reason = re.sub("|".join(map(re.escape, values)), "[input omitted]", reason)

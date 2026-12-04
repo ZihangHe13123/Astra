@@ -385,8 +385,9 @@ def test_backend_sends_only_redacted_approval_snapshot(tmp_path):
             assert secret not in json.dumps(payloads)
         assert (set(normal), normal.get("earlier_user_messages")) == ({
             "tool", "call_id", "step", "arguments", "host_facts", "latest_user_message",
-            "earlier_user_messages", "draft", "tool_returns",
+            "earlier_user_messages", "draft", "tool_returns", "scripts",
         }, [])
+        assert normal.get("scripts") == []
         assert normal["arguments"]["path"] == "~/reports/anchor.md"
         assert normal["latest_user_message"] == "Review anchor.md in ~/reports"
         assert len(normal["tool_returns"]) == 4 and "anchor.md" in normal["tool_returns"][0]["text"]
@@ -504,7 +505,7 @@ def test_manual_approval_and_channel_timeout_finish_while_reviewer_is_blocked(tm
 
 def test_long_shell_hard_floors_use_original_arguments_and_keep_a_redacted_tail(tmp_path):
     operations = {"git": "git push origin main", "outside": f"rm -- {shlex.quote(str(tmp_path / 'outside-fixture'))}"}
-    commands = {key: 'printf %s ' + "h" * 780 + "; " + command + "; printf %s " + "t" * 660 + "_TAIL_" + key
+    commands = {key: 'printf %s ' + "h" * 2200 + "; " + command + "; printf %s " + "t" * 2000 + "_TAIL_" + key
                 for key, command in operations.items()}
     calls = [_call("execute_shell", id=key, command=command) for key, command in commands.items()]
     with _backend(tmp_path, calls) as run:
@@ -515,7 +516,7 @@ def test_long_shell_hard_floors_use_original_arguments_and_keep_a_redacted_tail(
             preview = run.cards[key]["arguments"]["command"]
             assert len(preview) < len(commands[key]) and operations[key] not in preview
             candidate = payload["arguments"]["command"]
-            assert candidate.startswith(commands[key][:320]) and candidate.endswith(commands[key][-320:])
+            assert candidate.startswith(commands[key][:2000]) and candidate.endswith(commands[key][-2000:])
             assert "…[省略 " in candidate
             _vote(run, key)
         run.server.release.set()

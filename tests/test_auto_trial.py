@@ -310,7 +310,7 @@ def test_auto_model_once_and_shadow_records_are_disjoint(tmp_path):
         run.vote(run.card("manual"))
         assert not run.result("manual")["code"]
         assert {row["mode"]: row["prompt_version"] for row in run.completed(2)} == {
-            "auto": "approval-shadow-v3", "shadow": "approval-shadow-v3",
+            "auto": "approval-shadow-v4", "shadow": "approval-shadow-v4",
         }
         assert len(run.server.posts) == 2
         with closing(sqlite3.connect(run.db)) as db:
@@ -388,8 +388,8 @@ def test_exact_publish_preserves_manual_and_yolo_behavior(tmp_path, tier):
 
 
 def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
-    code = 'print("' + "界" * 631 + '")'
-    assert len(code) == 640
+    code = 'print("' + "界" * 3991 + '")'
+    assert len(code) == 4000
     calls = [
         _call("execute_python", id="full-code", code=code),
         _call(id="long-write", text="w" * 700),
@@ -416,7 +416,7 @@ def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
 @pytest.mark.parametrize("command,reason", [
     ("cd ui-core && npm run build", "unseen_code"),
     ("./deploy.sh && git push origin main", "hard_floor"),
-    ("./missing-probe.sh " + "x" * 640 + " && ./x.sh", "argument_clipped"),
+    ("./missing-probe.sh " + "x" * 4000 + " && ./x.sh", "argument_clipped"),
     ('if true; then git push --dry-run astra-missing-remote HEAD; fi', "hard_floor"),
     ('echo "$(./missing-probe.sh)"', "unseen_code"),
     ("git -c alias.p=push p --dry-run astra-missing-remote HEAD", "hard_floor"),
@@ -442,6 +442,232 @@ def test_trial_shell_unseen_code_requires_a_card(tmp_path, command, reason):
         if reason == "unseen_code":
             with closing(sqlite3.connect(run.db)) as db:
                 assert make_report(db)["auto"]["card_reasons"] == {"unseen_code": 1}
+
+
+def _review_shell_call(run):
+    run.start()
+    event = run.card_or_result()
+    if event["type"] == "tool_approval_request":
+        run.vote(event, "deny")
+    row, = run.completed()
+    return event["type"], row
+
+
+@pytest.mark.parametrize("command,reviewed", [
+    ("python3 - <<'EOF'\nx = 1\nprint(x)\nEOF", True),
+    ("cat x.py | python3 -", False),
+    ("bash <<'EOF'\n./x.sh\nEOF", False),
+    ("cat x.py | python3 - 3<<'EOF'\nprint(1)\nEOF", False),
+], ids=["python-stdin", "pipe", "shell-stdin", "other-fd"])
+def test_trial_interpreter_heredoc(tmp_path, command, reviewed):
+    with _trial(tmp_path, policy="permissive", calls=[_call("execute_shell", command=command)],
+                mock_shell_execution=True) as run:
+        event, row = _review_shell_call(run)
+        expected = ("trial_result", "auto_allowed", None, 1) if reviewed else (
+            "tool_approval_request", "card", "unseen_code", 0,
+        )
+        assert (event, row["applied"], row["card_reason"], len(run.server.posts)) == expected
+
+
+@pytest.mark.parametrize("filename,invocation,content,reason", [
+    ("ok.sh", "bash {}", b"echo ok\n", None),
+    ("ok.py", "/usr/bin/python3 -I {}", b"print('ok')\n", None),
+    ("runner", "{}", b"#!/usr/bin/env bash\necho ok\n", None),
+    ("ok.sh", "bash {}", b"git push origin main\n", "hard_floor"),
+    ("ok.sh", "bash {}", b"./other.sh\n", "unseen_code"),
+    ("ok.sh", "bash {}", b"#" * 4000 + b"\n", "unseen_code"),
+    ("ok.sh", "bash {}", b"\xff\x00", "unseen_code"),
+    ("ok.sh", "echo x >> {0}; bash {0}", b"echo ok\n", "unseen_code"),
+    ("ok.sh", "bash ./ok.sh", b"echo ok\n", "unseen_code"),
+], ids=["shell", "python", "shebang", "publish", "nested", "oversize", "binary", "modified", "relative"])
+def test_trial_script_file(tmp_path, filename, invocation, content, reason):
+    from agent.runtime.auto_review import redact
+
+    path = tmp_path / "project" / filename
+    command = invocation.format(shlex.quote(str(path)))
+    with _trial(tmp_path, policy="permissive", calls=[_call("execute_shell", command=command)],
+                mock_shell_execution=True) as run:
+        script = run.project / filename
+        script.write_bytes(content)
+        if invocation == "{}":
+            script.chmod(0o755)
+        event, row = _review_shell_call(run)
+        posts = [_user_payload(body).get("scripts") for _, body, _ in run.server.posts]
+        if reason is None:
+            expected = [[{"path": redact(str(script))[0], "text": content.decode()}]]
+            assert (event, row["applied"], posts) == ("trial_result", "auto_allowed", expected)
+        else:
+            floor = "publish" if reason == "hard_floor" else None
+            assert (event, row["applied"], row["card_reason"], row["hard_floor_kind"], posts) == (
+                "tool_approval_request", "card", reason, floor, [],
+            )
+
+
+@pytest.fixture
+def script_snapshot(tmp_path):
+    from agent.runtime.auto_review import build_input
+
+    for name, text in (("ok.sh", "echo ok\n"), ("ok2.sh", "echo second\n"),
+                       ("ok.py", "print('ok')\n"), ("run", "#!/usr/bin/env bash\necho ok\n")):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    (tmp_path / "run").chmod(0o755)
+
+    def snapshot(template):
+        command = template.replace("WS", shlex.quote(str(tmp_path)))
+        return build_input({"tool_name": "execute_shell", "risk": "execute", "_review_workspace": tmp_path},
+                           None, arguments={"command": command}, state_dir=tmp_path, trial=True)
+    return snapshot
+
+
+@pytest.mark.parametrize("command", [
+    "printf note | tee -a WS/log?.txt; bash WS/ok.sh",
+    "printf note | tee -a WS/{one,two}.txt; bash WS/ok.sh",
+    "echo note >> WS/log?.txt; bash WS/ok.sh",
+    "cp WS/sample.txt WS/log[1].txt; bash WS/ok.sh",
+    """python3 -c "import glob; print(glob.glob('*.txt'))"; bash WS/ok.sh""",
+    "PATH=WS/bin:$PATH; python3 WS/ok.py",
+    "V=WS; $V/bin/python WS/ok.py",
+    "echo hi | bash WS/ok.sh",
+    "bash WS/ok.sh & sleep 1",
+    "FOO=1 bash WS/ok.sh",
+    "env X=1 bash WS/ok.sh",
+    'bash WS/ok.sh "$(touch WS/x)"',
+    "bash WS/ok.sh | tar -x -C WS",
+    "bash WS/ok.sh && bash WS/ok2.sh",
+    "bash WS/ok.sh | sed -n 1p",
+    "bash WS/ok.sh | awk '1'",
+    "bash WS/ok.sh | rg ok",
+    "bash WS/ok.sh | sort",
+    "bash WS/ok.sh | uniq",
+    "WS/bin/python WS/ok.py",
+    "env bash WS/ok.sh",
+    "bash WS/ok.sh; python3 -c 'print(1)'",
+    "bash WS/ok.sh | tee WS/log?.txt",
+], ids=["tee-glob", "tee-braces", "redirect-glob", "copy-glob", "inline-before", "path-assignment",
+        "variable-interpreter", "pipeline-input", "background", "assignment-prefix", "env-assignment",
+        "argument-substitution", "archive-pipeline", "two-scripts", "sed", "awk", "rg", "sort", "uniq",
+        "non-system-interpreter", "plain-env", "inline-after", "tee-target"])
+def test_script_snapshot_requires_a_stable_call(script_snapshot, command):
+    evidence = script_snapshot(command)
+    assert (evidence.unseen_code, evidence.payload["scripts"]) == (True, [])
+
+
+@pytest.mark.parametrize("command,filename", [
+    ("cd /tmp && /usr/bin/python3 -I WS/ok.py arg 2>&1 | tail -n 40", "ok.py"),
+    ("bash WS/ok.sh | grep ok", "ok.sh"),
+    ("time /usr/bin/python3 -I WS/ok.py", "ok.py"),
+    ("bash WS/ok.sh; echo done", "ok.sh"),
+    ("WS/run", "run"),
+    ("python3 WS/ok.py | sort", "ok.py"),
+], ids=["cd-fd-tail", "grep", "time", "sequential-tail", "env-shebang", "python-pipeline"])
+def test_script_snapshot_keeps_visible_calls(script_snapshot, tmp_path, command, filename):
+    from agent.runtime.auto_review import redact
+
+    evidence = script_snapshot(command)
+    path = tmp_path / filename
+    assert (evidence.unseen_code, evidence.payload["scripts"]) == (
+        False, [{"path": redact(str(path))[0], "text": path.read_text(encoding="utf-8")}],
+    )
+
+
+@pytest.mark.parametrize("launcher,body,visible", [
+    ("bash", 'echo "# fixture" >> "$0"', False),
+    ("bash", 'echo "# fixture" >> {script_path}', False),
+    ("", "#!/bin/bash -c 'true'\necho ok", False),
+    ("", '#!/usr/bin/env -S bash -c "true"\necho ok', False),
+    ("", '#!/usr/bin/python3 -c "pass"\nprint("ok")', False),
+    ("", "#!/bin/sh -c x\necho ok", False),
+    ("bash", "cp /tmp/x {script_path}", False),
+    ("bash", 'tee -a "$f"', False),
+    ("bash", 'exec >> "$leaf"', False),
+    ("bash", "echo note >> log?.txt", False),
+    ("bash", """sh -c 'echo note >> log*.txt'""", False),
+    ("", "#!bash\necho ok", False),
+    ("", "#!/usr/bin/env bash -e\necho ok", False),
+    ("", "#!/usr/bin/env /bin/sh\necho ok", False),
+    ("", "#!/usr/bin/env bash\necho ok", True),
+    ("", "#!/bin/sh -e\necho ok", True),
+    ("", "#!/usr/bin/python3 -I\nprint('ok')", True),
+    ("bash", 'echo x >> "$OUT/log.txt"', True),
+    ("python3", "open(__file__, 'a')", True),
+    ("bash", "#!/bin/sh -c x\necho ok", True),
+    ("python3", '#!/usr/bin/python3 -c "pass"\nprint("ok")', True),
+], ids=["redirect-argv-zero", "redirect-own-path", "bash-command", "env-split-command", "python-command",
+        "sh-command", "copy-own-path", "tee-variable", "exec-redirect", "glob-leaf", "nested-glob-leaf",
+        "bare-interpreter", "env-extra-option", "env-absolute-operand", "control-env-name", "control-shell-flag",
+        "control-python-flag", "control-dynamic-directory", "control-python-body", "control-explicit-shell",
+        "control-explicit-python"])
+def test_script_snapshot_checks_shebang_and_write_targets(script_snapshot, tmp_path, launcher, body, visible):
+    from agent.runtime.auto_review import redact
+
+    script = tmp_path / "audited-b8c2f17a513a4ec391ff.entry"
+    text = body.replace("{script_path}", shlex.quote(str(script))) + "\n"
+    script.write_text(text, encoding="utf-8")
+    if not launcher:
+        script.chmod(0o755)
+    evidence = script_snapshot(f"{launcher} WS/{script.name}".lstrip())
+    expected = [{"path": redact(str(script))[0], "text": redact(text)[0]}] if visible else []
+    assert (evidence.unseen_code, evidence.payload["scripts"]) == (not visible, expected)
+
+
+def test_script_snapshot_keeps_first_script_for_host_checks(script_snapshot, tmp_path, monkeypatch):
+    first, second = tmp_path / "ok.sh", tmp_path / "ok2.sh"
+    first.write_text("git push origin main\n", encoding="utf-8")
+    opened = []
+    real_open = os.open
+
+    def track_open(path, *args, **kwargs):
+        if path in (first, second):
+            opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", track_open)
+    evidence = script_snapshot("bash WS/ok.sh && bash WS/ok2.sh")
+    assert evidence.hard_floor_kind == "publish"
+    assert (opened, evidence.unseen_code, evidence.payload["scripts"]) == ([first], True, [])
+
+
+@pytest.mark.parametrize("command,expected", [
+    ("D=$(mktemp -d); IFS=/; rm -rf $D", "delete_outside_project"),
+    ("jar=$(mktemp); rm -f $jar", "delete_outside_project"),
+    ('D=$(mktemp -d); rm -rf "$D"', None),
+    ('D=$(mktemp -d); rm -rf "${D}"', None),
+], ids=["ifs-unquoted", "unquoted", "double-quoted", "double-quoted-braces"])
+def test_mktemp_cleanup_requires_double_quotes(command, expected):
+    from agent.runtime.auto_review import _hard_floor
+
+    assert _hard_floor("execute_shell", {"command": command}, {"kind": "host_execution"}, None, frozenset()) == expected
+
+
+_TEMP_DIR_CLEANUP = 'D=$(mktemp -d); touch "$D/a"; rm -rf "$D"'
+
+
+@pytest.mark.parametrize("command,expected", [
+    (_TEMP_DIR_CLEANUP, None),
+    ('jar=$(mktemp); curl -s -o /dev/null -b $jar http://127.0.0.1:9/; rm -f "$jar"', None),
+    ('rm -rf "$D"/*', "delete_outside_project"),
+    ('D=$(mktemp -d); D=~; rm -rf "$D"', "delete_outside_project"),
+    ('D=$(mktemp -d ~/x.XXXX); rm -rf "$D"', "delete_outside_project"),
+    ('CK=$(mktemp -d)/jar; rm -rf "$(dirname $CK)"', "delete_outside_project"),
+    ('D=$(mktemp -d); read D; rm -rf "$D"', "delete_outside_project"),
+    ('D=$(mktemp -d) rm -rf "$D"', "delete_outside_project"),
+], ids=["temp-dir", "temp-file", "wildcard", "reassigned", "template", "dirname", "read", "inline"])
+def test_mktemp_deletion_floor(tmp_path, command, expected):
+    from agent.runtime.auto_review import _hard_floor
+
+    project = tmp_path / "project"
+    project.mkdir()
+    assert _hard_floor("execute_shell", {"command": command}, {"kind": "host_execution"},
+                       project, frozenset()) == expected
+
+
+def test_trial_mktemp_cleanup_reaches_the_reviewer(tmp_path):
+    with _trial(tmp_path, policy="permissive", calls=[_call("execute_shell", command=_TEMP_DIR_CLEANUP)],
+                mock_shell_execution=True) as run:
+        event, row = _review_shell_call(run)
+        assert (event, row["applied"], row["hard_floor_kind"], len(run.server.posts)) == (
+            "trial_result", "auto_allowed", None, 1,
+        )
 
 
 def test_trial_wrapped_unseen_code_requires_a_card(tmp_path):
