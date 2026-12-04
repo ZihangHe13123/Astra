@@ -8,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
-from agent.runtime.jobs.store import JobStore
+from agent.runtime.jobs.store import JobConnection, JobStore
 
 DAY = 86_400
 
@@ -107,7 +107,7 @@ class FollowupStore:
                     event: str = "updated", reason: str = "", detail: dict | None = None) -> bool:
         allowed = {"what", "event_at", "all_day", "evidence", "plan_at", "plan_how", "state", "closed_reason",
                    "mentioned_at", "mentioned_place", "job_id", "question", "known", "window_from", "window_to",
-                   "waiting", "urgent", "checks_done", "last_report", "last_report_at", "closed_run"}
+                   "waiting", "urgent", "checks_done", "anchor_done", "last_report", "last_report_at", "closed_run"}
         if not values or not values.keys() <= allowed:
             raise ValueError("Invalid follow-up fields.")
         fields = dict(values)
@@ -121,13 +121,18 @@ class FollowupStore:
             self.event(db, identity, now, event, reason, detail=detail)
         return bool(changed)
 
-    def close_item(self, db: sqlite3.Connection, identity: str, reason: str, now: float, *, run_id: str = "") -> bool:
-        db.execute("""UPDATE jobs SET state='removed' WHERE state='enabled' AND id=(
-                   SELECT job_id FROM followups WHERE id=? AND state='firing')
-                   AND NOT EXISTS (SELECT 1 FROM runs WHERE job_id=jobs.id)""", (identity,))
-        item = db.execute("SELECT created_at FROM followups WHERE id=? AND state!='closed'", (identity,)).fetchone()
+    def close_item(self, db: JobConnection, identity: str, reason: str, now: float, *, run_id: str = "") -> bool:
+        item = db.execute("SELECT created_at,state,job_id FROM followups WHERE id=? AND state!='closed'",
+                          (identity,)).fetchone()
         if item is None:
             return False
+        if item["state"] == "firing":
+            job = item["job_id"]
+            db.execute("UPDATE jobs SET state='removed' WHERE id=? AND state='enabled' "
+                       "AND NOT EXISTS (SELECT 1 FROM runs WHERE job_id=jobs.id)", (job,))
+            active = db.execute("SELECT 1 FROM runs WHERE job_id=? AND state IN ('claimed','running')", (job,)).fetchone()
+            if active is None:
+                self.jobs.settle_followup_work(db, job)
         return self.update_item(db, identity, {"state": "closed", "closed_reason": reason, "closed_run": run_id}, now,
                                 event="closed", reason=reason, detail={"reason": reason, "age_s": now - item["created_at"]})
 

@@ -34,10 +34,14 @@ def first_check(window_from: float, quiet: dict | None, tz: tzinfo) -> float:
     return max(window_from, end - 1800) if end is not None else window_from
 
 
-def next_check(first: float, done: int, urgent: bool, window_to: float, quiet: dict | None, tz: tzinfo) -> float | None:
+def next_check(first: float, done: int, urgent: bool, window_to: float, quiet: dict | None, tz: tzinfo,
+               *, anchor_done: int = 0) -> float | None:
     if not 1 <= done <= 3:
         return None
-    delay = (1, 3, 7)[done - 1] * (0.5 if urgent else 1)
+    since_anchor = done - anchor_done
+    if since_anchor == 0:
+        return first if first <= window_to else None
+    delay = (1, 3, 7)[since_anchor - 1] * (0.5 if urgent else 1)
     target = first + delay * 86400
     day = datetime.fromtimestamp(target, tz).date()
     slot = check_slot(day, quiet, tz)

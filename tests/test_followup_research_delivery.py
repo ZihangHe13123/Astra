@@ -65,7 +65,7 @@ def test_real_check_worker_and_terminal_receipts(tmp_path, provider, case, settl
     assert spec["targets"] == (["desktop"] if waiting else [])
     assert spec["prompt"] == f"跟进事项 {ident} 第 {done+1} 次检查"
     assert spec["original_request"] == f"跟进事项 {ident}：耳机多少钱？"
-    assert Path(spec["workdir"]) == store.jobs.root / "followup-empty"
+    assert Path(spec["workdir"]) == store.jobs.root / "followup-work" / run["job_id"]
     quiet = case in ("quiet", "last_quiet", "last_quiet_after_report", "move", "invalid_move")
     meta = {"answered": case == "answered", "published": None,
             "next_from": {"move": "2026-12-11", "invalid_move": "2027-03-01"}.get(case)}
@@ -111,7 +111,7 @@ def test_real_check_worker_and_terminal_receipts(tmp_path, provider, case, settl
     else:
         first = ts("2026-12-11 00:00") if case == "move" else NOW
         assert item["state"] == "open" and item["window_from"] == first
-        assert item["plan_at"] == next_check(first, 1, False, item["window_to"], None, TZ)
+        assert item["plan_at"] == (first if case == "move" else next_check(first, 1, False, item["window_to"], None, TZ))
     with store.jobs.connect() as db:
         assert db.execute("SELECT count(*) FROM followup_events WHERE event='check_started'").fetchone()[0] == 1
         event = db.execute("SELECT * FROM followup_events WHERE event='check_done'").fetchone()

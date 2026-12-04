@@ -41,7 +41,7 @@ def test_v6_rows_survive_upgrade_and_reopen(tmp_path):
                     assert {key: actual[key] for key in row} == row
             item = db.execute("SELECT * FROM followups WHERE id='f0'").fetchone()
             assert [item[key] for key in ("question", "known", "last_report", "closed_run")] == [""] * 4
-            assert [item[key] for key in ("waiting", "urgent", "checks_done")] == [0, 0, 0]
+            assert [item[key] for key in ("waiting", "urgent", "checks_done", "anchor_done")] == [0, 0, 0, 0]
             assert [item[key] for key in ("window_from", "window_to", "last_report_at")] == [None] * 3
             assert db.execute("SELECT meta FROM runs").fetchone()[0] == ""
             assert tuple(db.execute("SELECT prompt_tokens,completion_tokens FROM followup_passes").fetchone()) == (0, 0)

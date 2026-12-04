@@ -103,6 +103,7 @@ def test_edit_window_details_busy_and_four_checks(store):
     assert edit(what="新名字", question="价格？", known="", waiting=False, urgent=False)["updated"] == 1
     assert edit(window={"from": "2026-12-09", "to": "2026-12-12"})["updated"] == 1
     item = store.item(ident)
+    assert item["anchor_done"] == 2
     assert (item["plan_at"], item["checks_done"], item["question"], item["known"], item["waiting"],
             item["urgent"], item["what"]) == (ts("2026-12-09 06:30"), 2, "价格？", "", False, False, "新名字")
     with store.jobs.transaction() as db:

@@ -2,12 +2,12 @@
 
 import json
 import re
-import sqlite3
 import unicodedata
 from collections import Counter
 from datetime import datetime, timedelta, tzinfo
 
 from agent.runtime.jobs.calendar import quiet_until
+from agent.runtime.jobs.store import JobConnection
 
 from .store import DAY, FollowupStore
 from .timing import before_event, day_bounds, event_end, first_check
@@ -136,6 +136,8 @@ def _change(op: dict, item: dict, evidence: list[dict], now: float, tz: tzinfo, 
     values = {"what": _text(op.get("what", item["what"]))}
     if item["kind"] == "followup":
         fields, adjustments = _research_fields(op, now, tz, quiet, adding=False)
+        if "window_from" in fields:
+            fields["anchor_done"] = item["checks_done"]
         return {**values, **fields, "evidence": evidence}, adjustments
     at, all_day = (_event(op["event_at"], now, tz) if "event_at" in op
                    else (item["event_at"], bool(item["all_day"])))
@@ -151,7 +153,7 @@ def _change(op: dict, item: dict, evidence: list[dict], now: float, tz: tzinfo, 
     return values, []
 
 
-def apply_decisions(store: FollowupStore, db: sqlite3.Connection, reply: dict, *, rows: dict[int, dict],
+def apply_decisions(store: FollowupStore, db: JobConnection, reply: dict, *, rows: dict[int, dict],
                     new_ids: set[int], presented: set[str], now: float, tz: tzinfo, quiet: dict | None) -> dict:
     counts = {"added": 0, "updated": 0, "closed": 0}
     rejected: Counter[str] = Counter()

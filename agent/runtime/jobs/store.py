@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -15,7 +16,10 @@ from typing import Iterator
 
 from agent.runtime.instance_lock import InstanceLock
 from agent.runtime.jobs.calendar import calendar_schedule, next_slot
+from agent.runtime.jobs.followup_work import create_work, remove_work
 from agent.runtime.sqlite_wal import enable_wal
+
+logger = logging.getLogger(__name__)
 
 MAX_OUTPUT = 64_000
 SCHEMA_VERSION = 7
@@ -117,6 +121,14 @@ def _targets(targets: list[str] | tuple[str, ...] | None) -> list[str]:
     if any(target not in PUSH_TARGETS for target in chosen):
         raise ValueError("Push targets are " + ", ".join(PUSH_TARGETS) + ".")
     return chosen
+
+
+class JobConnection(sqlite3.Connection):
+    """Keep workspace creation and removal paired with the owning SQLite transaction."""
+
+    created_work: list[str]
+    settled_work: list[str]
+    failed_items: set[str]
 
 
 class JobStore:
@@ -221,7 +233,8 @@ class JobStore:
                         job_id TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL,
                         question TEXT NOT NULL DEFAULT '', known TEXT NOT NULL DEFAULT '', window_from REAL, window_to REAL,
                         waiting INTEGER NOT NULL DEFAULT 0, urgent INTEGER NOT NULL DEFAULT 0,
-                        checks_done INTEGER NOT NULL DEFAULT 0, last_report TEXT NOT NULL DEFAULT '', last_report_at REAL,
+                        checks_done INTEGER NOT NULL DEFAULT 0, anchor_done INTEGER NOT NULL DEFAULT 0,
+                        last_report TEXT NOT NULL DEFAULT '', last_report_at REAL,
                         closed_run TEXT NOT NULL DEFAULT '')""")
                     columns = ("id,kind,what,event_at,all_day,evidence,plan_at,plan_how,state,closed_reason,"
                                "mentioned_at,mentioned_place,job_id,created_at,updated_at")
@@ -242,8 +255,9 @@ class JobStore:
             db.commit()
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+    def connect(self) -> Iterator[JobConnection]:
+        db = sqlite3.connect(self.path, timeout=5, isolation_level=None, factory=JobConnection)
+        db.created_work, db.settled_work, db.failed_items = [], [], set()
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
@@ -254,16 +268,42 @@ class JobStore:
             db.close()
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self) -> Iterator[JobConnection]:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 yield db
+                db.commit()
             except BaseException:
                 db.rollback()
+                for identity in db.created_work:
+                    remove_work(self.root, identity)
                 raise
-            else:
-                db.commit()
+            for identity in db.settled_work:
+                remove_work(self.root, identity)
+
+    @contextmanager
+    def followup_step(self, db: JobConnection, identity: str) -> Iterator[None]:
+        created, settled = len(db.created_work), len(db.settled_work)
+        db.execute("SAVEPOINT followup_item")
+        try:
+            yield
+        except Exception as exc:
+            db.execute("ROLLBACK TO followup_item")
+            for job in db.created_work[created:]:
+                remove_work(self.root, job)
+            del db.created_work[created:]
+            del db.settled_work[settled:]
+            db.failed_items.add(identity)
+            logger.warning("Follow-up item: %s", type(exc).__name__)
+        finally:
+            db.execute("RELEASE followup_item")
+
+    def settle_followup_work(self, db: JobConnection, job: str) -> None:
+        row = db.execute("SELECT json_extract(spec,'$.workdir') FROM jobs WHERE id=? "
+                         "AND json_extract(spec,'$.kind')='followup'", (job,)).fetchone()
+        if row is not None and row[0] == str(self.root / "followup-work" / job):
+            db.settled_work.append(job)
 
     @staticmethod
     def record(row: sqlite3.Row) -> dict:
@@ -334,37 +374,34 @@ class JobStore:
 
     @staticmethod
     def _insert_job(db: sqlite3.Connection, spec: dict, next_at: float, interval: float, grace: float,
-                    now: float) -> str:
-        identity = uuid.uuid4().hex
+                    now: float, *, identity: str | None = None) -> str:
+        identity = identity or uuid.uuid4().hex
         db.execute("INSERT INTO jobs (id,name,spec,state,next_at,interval_seconds,grace_seconds,created_at,"
                    "active_since) VALUES (?,?,?,'enabled',?,?,?,?,?)",
                    (identity, spec["name"], json.dumps(spec), next_at, interval, grace, now, now))
         return identity
 
-    def _followup_directory(self) -> Path:
-        directory = self.root / "followup-empty"
-        directory.mkdir(mode=0o700, exist_ok=True)
-        if directory.is_symlink() or any(directory.iterdir()):
-            raise ValueError("The follow-up workspace must be an empty directory.")
-        return directory
+    def _insert_followup(self, db: JobConnection, spec: dict, now: float) -> str:
+        identity = uuid.uuid4().hex
+        spec["workdir"] = str(create_work(self.root, identity, db.created_work))
+        return self._insert_job(db, spec, now, 0, 3600, now, identity=identity)
 
-    def add_followup(self, db: sqlite3.Connection, item: sqlite3.Row, now: float, *, today: bool) -> str:
+    def add_followup(self, db: JobConnection, item: sqlite3.Row, now: float, *, today: bool) -> str:
         """Create the internal one-shot in the transaction that claims its item."""
-        directory = self._followup_directory()
         label = f"跟进事项 {item['id']}"
         spec = {"kind": "followup", "followup_id": item["id"], "name": item["what"], "prompt": label,
-                "original_request": f"{label}：{item['what']}", "workdir": str(directory), "model": "",
+                "original_request": f"{label}：{item['what']}", "model": "",
                 "max_iterations": 2, "timeout_seconds": 300, "idle_seconds": 120, "notify": "always",
                 "web": False, "mail": False, "read_calendar": False, "targets": ["desktop"] if today else []}
-        return self._insert_job(db, spec, now, 0, 3600, now)
+        return self._insert_followup(db, spec, now)
 
-    def add_followup_check(self, db: sqlite3.Connection, item: sqlite3.Row, now: float, *, waiting: bool) -> str:
+    def add_followup_check(self, db: JobConnection, item: sqlite3.Row, now: float, *, waiting: bool) -> str:
         label = f"跟进事项 {item['id']}"
         spec = {"kind": "followup", "followup_id": item["id"], "check": True, "name": item["what"],
                 "prompt": f"{label} 第 {item['checks_done'] + 1} 次检查", "original_request": f"{label}：{item['question']}",
-                "workdir": str(self._followup_directory()), "model": "", "max_iterations": 15, "timeout_seconds": 900,
+                "model": "", "max_iterations": 15, "timeout_seconds": 900,
                 "idle_seconds": 180, "web": True, "targets": ["desktop"] if waiting else []}
-        return self._insert_job(db, spec, now, 0, 3600, now)
+        return self._insert_followup(db, spec, now)
 
     def followup_closed(self, identity: str, run_id: str) -> bool:
         with self.connect() as db:
@@ -755,6 +792,11 @@ class JobStore:
                 if state != "completed":
                     self._pause_after_failures(db, identity)
                 db.execute("INSERT INTO deliveries (run_id,state) VALUES (?,'pending')", (identity,))
+                # A person or the planner can close the item while its worker still needs the directory.
+                closed = db.execute("""SELECT f.job_id FROM runs r JOIN followups f ON f.id=json_extract(r.spec,'$.followup_id')
+                    WHERE r.id=? AND f.state='closed' AND f.job_id=r.job_id""", (identity,)).fetchone()
+                if closed:
+                    self.settle_followup_work(db, closed["job_id"])
         return bool(changed)
 
     @staticmethod

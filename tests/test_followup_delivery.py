@@ -64,7 +64,7 @@ def test_push_uses_one_bounded_internal_job_and_delivers_to_the_right_places(sto
     assert spec["original_request"] == f"跟进事项 {ident}：复诊" and spec["prompt"] == f"跟进事项 {ident}"
     assert "周五复诊" not in json.dumps(spec, ensure_ascii=False)
     folder = Path(spec["workdir"])
-    assert folder == store.jobs.root / "followup-empty" and not list(folder.iterdir())
+    assert folder == store.jobs.root / "followup-work" / job["id"] and not list(folder.iterdir())
     if os.name == "posix":
         assert folder.stat().st_mode & 0o777 == 0o700
     run = store.jobs.claim_due(now=NOW)
@@ -322,14 +322,16 @@ def test_worker_uses_fresh_evidence_and_recent_messages_without_persisting_the_p
     assert "Write one short message from Astra" in rendering and "周五复诊" in rendering
     assert "fresh-21" in rendering and "fresh-02" in rendering and "fresh-01" not in rendering
     assert {t["function"]["name"] for t in body.get("tools", [])} <= {"current_time"}
-    assert not list((home / "jobs" / "followup-empty").iterdir())
     [run] = store.jobs.history(store.item(ident)["job_id"])
+    folder = home / "jobs" / "followup-work" / run["job_id"]
+    assert not list(folder.iterdir())
     assert run["state"] == "completed" and bool(run["quiet"]) == skip
     assert "fresh-21" not in json.dumps(run, ensure_ascii=False)
     session = store.jobs.run_dir(run["id"]) / "session.json"
     assert not session.exists() or "fresh-21" not in session.read_text()
     command(env, "tick")
     assert store.item(ident)["state"] == ("closed" if skip else "mentioned")
+    assert not folder.exists()
 
 def test_personal_backend_claims_the_note_on_a_real_original_turn(tmp_path, provider):  # noqa: F811
     home = tmp_path / "personal-home"

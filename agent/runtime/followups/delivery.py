@@ -9,7 +9,7 @@ from datetime import datetime
 
 from agent.cli.followup_preferences import load_followups_mode, load_research_mode
 from agent.runtime.jobs.calendar import quiet_hours, quiet_until
-from agent.runtime.jobs.store import INACTIVE_SECONDS, JobStore, last_interaction
+from agent.runtime.jobs.store import INACTIVE_SECONDS, JobConnection, JobStore, last_interaction
 
 from .research import daily_thread_count, fire_checks
 from .store import DAY, FollowupStore
@@ -39,7 +39,7 @@ def worker_text(store: JobStore, identity: str) -> str:
                                     for e in evidence], "later_messages": recent[::-1]}, ensure_ascii=False)
 
 
-def _settle(store: FollowupStore, db: sqlite3.Connection, row: sqlite3.Row, now: float) -> None:
+def _settle(store: FollowupStore, db: JobConnection, row: sqlite3.Row, now: float) -> None:
     run = db.execute("SELECT state,quiet FROM runs WHERE job_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
                      (row["job_id"],)).fetchone()
     if run is None:
@@ -53,6 +53,7 @@ def _settle(store: FollowupStore, db: sqlite3.Connection, row: sqlite3.Row, now:
         else:
             store.update_item(db, row["id"], {"state": "mentioned", "mentioned_place": "push", "mentioned_at": now},
                               now, event="mentioned", detail={"place": "personal", "delay_s": now - row["plan_at"]})
+            store.jobs.settle_followup_work(db, row["job_id"])
         return
     elif run["state"] in ("failed", "unknown", "skipped"):
         reason = "run_failed_to_attach"
@@ -60,6 +61,7 @@ def _settle(store: FollowupStore, db: sqlite3.Connection, row: sqlite3.Row, now:
         return
     store.update_item(db, row["id"], {"state": "open", "plan_how": "attach", "plan_at": now},
                       now, event="deferred", reason=reason)
+    store.jobs.settle_followup_work(db, row["job_id"])
 
 
 def fire_due(jobs: JobStore, now: float) -> None:
@@ -75,34 +77,39 @@ def fire_due(jobs: JobStore, now: float) -> None:
     with jobs.transaction() as db:
         store.prune_evidence(db, now)
         for row in db.execute("SELECT * FROM followups WHERE kind!='followup' AND state IN ('open','mentioned') AND event_at<=?", (now,)).fetchall():
-            past = now - event_end(row["event_at"], bool(row["all_day"]), tz)
-            if row["state"] == "open" and past >= 0:
-                store.close_item(db, row["id"], "expired", now)
-            if row["state"] == "mentioned" and past >= DAY:
-                store.close_item(db, row["id"], "done", now)
+            with jobs.followup_step(db, row["id"]):
+                past = now - event_end(row["event_at"], bool(row["all_day"]), tz)
+                if row["state"] == "open" and past >= 0:
+                    store.close_item(db, row["id"], "expired", now)
+                if row["state"] == "mentioned" and past >= DAY:
+                    store.close_item(db, row["id"], "done", now)
         for row in db.execute("SELECT * FROM followups WHERE kind!='followup' AND state='firing'").fetchall():
-            _settle(store, db, row, now)
+            with jobs.followup_step(db, row["id"]):
+                _settle(store, db, row, now)
         fired = daily_thread_count(db, start, end)
         due = db.execute("SELECT * FROM followups WHERE state='open' AND plan_how='push' AND plan_at<=? "
                          "ORDER BY plan_at,event_at,id", (now,)).fetchall()
         for row in due:
-            reason = ""
-            if interaction is not None and now - interaction >= INACTIVE_SECONDS:
-                reason = "inactive_to_attach"
-            elif quiet is not None:
-                if before_event(quiet, row["event_at"], bool(row["all_day"]), tz):
-                    store.update_item(db, row["id"], {"plan_at": quiet}, now, event="deferred", reason="quiet_shift")
-                    continue
-                reason = "quiet_to_attach"
-            elif fired >= 3:
-                reason = "cap_to_attach"
-            if reason:
-                store.update_item(db, row["id"], {"plan_how": "attach", "plan_at": now}, now, event="deferred", reason=reason)
+            if row["id"] in db.failed_items:
                 continue
-            job = jobs.add_followup(db, row, now, today=start <= row["event_at"] < end)
-            store.update_item(db, row["id"], {"state": "firing", "job_id": job}, now, event="fired",
-                              detail={"lead_s": row["event_at"] - now, "delay_s": now - row["plan_at"]})
-            fired += 1
+            with jobs.followup_step(db, row["id"]):
+                reason = ""
+                if interaction is not None and now - interaction >= INACTIVE_SECONDS:
+                    reason = "inactive_to_attach"
+                elif quiet is not None:
+                    if before_event(quiet, row["event_at"], bool(row["all_day"]), tz):
+                        store.update_item(db, row["id"], {"plan_at": quiet}, now, event="deferred", reason="quiet_shift")
+                        continue
+                    reason = "quiet_to_attach"
+                elif fired >= 3:
+                    reason = "cap_to_attach"
+                if reason:
+                    store.update_item(db, row["id"], {"plan_how": "attach", "plan_at": now}, now, event="deferred", reason=reason)
+                    continue
+                job = jobs.add_followup(db, row, now, today=start <= row["event_at"] < end)
+                store.update_item(db, row["id"], {"state": "firing", "job_id": job}, now, event="fired",
+                                  detail={"lead_s": row["event_at"] - now, "delay_s": now - row["plan_at"]})
+                fired += 1
         if research:
             fire_checks(store, db, now, window, interaction, tz)
 
