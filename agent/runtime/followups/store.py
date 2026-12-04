@@ -78,13 +78,17 @@ class FollowupStore:
                        created_at,updated_at) VALUES (:id,:kind,:what,:event_at,:all_day,:evidence,:plan_at,
                        :plan_how,'open',:now,:now)""",
                    {**values, "id": identity, "now": now, "evidence": _evidence(values["evidence"])})
+        if values["kind"] == "followup":
+            db.execute("""UPDATE followups SET question=:question,known=:known,window_from=:window_from,
+                       window_to=:window_to,waiting=:waiting,urgent=:urgent WHERE id=:id""", {**values, "id": identity})
         self.event(db, identity, now, "added")
         return identity
 
     def update_item(self, db: sqlite3.Connection, identity: str, values: dict, now: float, *,
                     event: str = "updated", reason: str = "") -> bool:
         allowed = {"what", "event_at", "all_day", "evidence", "plan_at", "plan_how", "state", "closed_reason",
-                   "mentioned_at", "mentioned_place", "job_id"}
+                   "mentioned_at", "mentioned_place", "job_id", "question", "known", "window_from", "window_to",
+                   "waiting", "urgent"}
         if not values or not values.keys() <= allowed:
             raise ValueError("Invalid follow-up fields.")
         fields = dict(values)

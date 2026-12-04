@@ -22,6 +22,10 @@ def load_followups_mode() -> str:
     return "off" if _settings().get("followups") == "off" else "on"
 
 
+def load_research_mode() -> str:
+    return "off" if _settings().get("followups_research") == "off" else "on"
+
+
 def load_reasoning() -> str:
     return "off" if _settings().get("followups_reasoning") == "off" else "high"
 
@@ -39,6 +43,7 @@ def preferences() -> dict:
     selected = _select(settings)
     grant_source = {memory._EGRESS: "consolidation", _EGRESS: "followups"}.get(selected.grant, "")
     return {"grant_source": grant_source, "mode": "off" if settings.get("followups") == "off" else "on",
+            "research": "off" if settings.get("followups_research") == "off" else "on",
             "reasoning": "off" if settings.get("followups_reasoning") == "off" else "high",
             "following": _MODEL not in settings, "model": asdict(selected.status)}
 
@@ -47,6 +52,8 @@ def set_preference(action: str, value: str = "") -> None:
     def change(settings: dict) -> None:
         if action in ("on", "off"):
             settings["followups"] = action
+        elif action == "research" and value in ("on", "off"):
+            settings["followups_research"] = value
         elif action == "reasoning" and value in ("off", "high"):
             settings["followups_reasoning"] = value
         elif action == "model":

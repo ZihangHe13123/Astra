@@ -79,7 +79,7 @@ def jobs_parser() -> JobParser:
     update.add_argument("--request", default="", help="why it changed, kept with the job's authorization")
     followups = commands.add_parser("followups", help="view and manage personal follow-ups")
     followups.add_argument("operation", nargs="?", default="status", choices=(
-        "status", "on", "off", "model", "reasoning", "allow", "revoke", "list", "dismiss", "now"))
+        "status", "on", "off", "model", "reasoning", "research", "allow", "revoke", "list", "dismiss", "now"))
     followups.add_argument("value", nargs="?")
     commands.add_parser("list", help="show jobs and their schedules")
     for action in ("show", "pause", "resume", "remove", "run"):
@@ -137,7 +137,7 @@ def followups_command(home: Path, operation: str, value: str | None, request_now
     from agent.runtime.followups.planner import planning_status
     from agent.runtime.followups.store import FollowupStore
 
-    if (operation in ("allow", "reasoning", "model", "dismiss")) != (value is not None):
+    if (operation in ("allow", "reasoning", "research", "model", "dismiss")) != (value is not None):
         raise ValueError("Invalid argument for followups " + operation)
     store = FollowupStore(home)
     now = time.time()
