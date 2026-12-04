@@ -1,10 +1,14 @@
 """A native overwrite confirmation must retain its risk at the public CU entry point."""
 
+import sys
+
 import pytest
 
 from agent.runtime.tools import computer
 from tests import test_computer_save_as_intent as save_as
 from tests import test_computer_tools as cu
+
+macos_destination = pytest.mark.skipif(sys.platform != "darwin", reason="macOS local destination proof")
 
 registry, manager, backend = cu.registry, cu.manager, cu.backend
 workflow = save_as.workflow
@@ -78,6 +82,7 @@ def test_native_overwrite_reason(
         assert decisions[-1].risk.value == "high_impact" and cards[0]["choices"] == ["once", "deny"]
 
 
+@macos_destination
 @pytest.mark.parametrize(
     "action", [{"type": "click", "element_ref": "overwrite"}, {"type": "keypress", "key": "return"}]
 )
@@ -195,6 +200,7 @@ def test_nested_overwrite_coordinate_cancel_keeps_its_pointer_risk():
     assert decision.risk.value == "high_impact"
 
 
+@macos_destination
 def test_return_when_default_is_unknown_is_not_a_save_as_intent_commit(workflow, registry, backend):
     _, _, _, cards, act, open_panel, bind_panel = workflow
     assert not open_panel()["error"]
