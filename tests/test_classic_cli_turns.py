@@ -6,6 +6,7 @@ import builtins
 import pytest
 
 from agent.cli import main as cli
+from agent.cli import sessions
 from agent.runtime.llm import LLMConfig
 from agent.runtime.task_store import TaskStore
 from test_persistent_jobs_worker import provider as provider_fixture
@@ -19,6 +20,7 @@ def test_a_turn_fails_on_the_error_that_ends_it_and_not_on_being_asked_again(
         tmp_path, monkeypatch, provider, capsys, blank_answers, recorded):
     """A response that says nothing is discarded and the model is asked once more. The loop took the
     notice of that for a failed turn, whatever the model then answered."""
+    monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path / "sessions")
     for name, value in {
         "AGENT_SETTINGS_PATH": tmp_path / "settings.json",
         "AGENT_SESSION_DIR": tmp_path / "sessions",
