@@ -627,8 +627,12 @@ def test_only_one_astra_reviews_at_a_time(tmp_path):
 
 
 def _newer_memories(store, count):
+    start = datetime.now(timezone.utc)
     return [
-        store.add_record(kind="preference", content=f"周末烘焙笔记编号 {number:04d}")
+        store.add_record(
+            kind="preference", content=f"周末烘焙笔记编号 {number:04d}",
+            valid_from=(start + timedelta(microseconds=number + 1)).isoformat(),
+        )
         for number in range(count)
     ]
 
