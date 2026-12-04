@@ -1,0 +1,109 @@
+"""Personal messages, follow-up items and their atomic history in the jobs database."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+
+from agent.runtime.jobs.store import JobStore
+
+DAY = 86_400
+
+
+def _item(row: sqlite3.Row) -> dict:
+    return {**dict(row), "evidence": json.loads(row["evidence"]), "all_day": bool(row["all_day"])}
+
+
+def _evidence(rows: list[dict]) -> str:
+    return json.dumps([{**r, "text": r["text"][:300]} for r in rows], ensure_ascii=False)
+
+
+class FollowupStore:
+    def __init__(self, home: Path):
+        self.jobs = JobStore(home)
+
+    @staticmethod
+    def prune_evidence(db: sqlite3.Connection, now: float) -> None:
+        rows = db.execute("SELECT id,evidence FROM followups WHERE state='closed' AND updated_at<=? "
+                          "AND json_type(evidence,'$[0].text') IS NOT NULL", (now - 30 * DAY,))
+        for row in rows.fetchall():
+            stripped = [{"message_id": e["message_id"], "at": e["at"]} for e in json.loads(row["evidence"])]
+            db.execute("UPDATE followups SET evidence=? WHERE id=?", (json.dumps(stripped), row["id"]))
+
+    def record_message(self, place: str, text: str, *, at: float) -> int:
+        with self.jobs.transaction() as db:
+            db.execute("DELETE FROM personal_messages WHERE at<?", (at - 14 * DAY,))
+            self.prune_evidence(db, at)
+            row = db.execute("INSERT INTO personal_messages(at,place,text) VALUES (?,?,?) RETURNING id",
+                             (at, place, text[:1200])).fetchone()
+            return row["id"]
+
+    def messages(self, after: int, *, limit: int = -1) -> list[dict]:
+        with self.jobs.connect() as db:
+            return [dict(r) for r in db.execute("SELECT * FROM personal_messages WHERE id>? ORDER BY id LIMIT ?",
+                                                (after, limit))]
+
+    def item(self, identity: str) -> dict:
+        with self.jobs.connect() as db:
+            row = db.execute("SELECT * FROM followups WHERE id=?", (identity,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown follow-up ID.")
+        return _item(row)
+
+    def list_items(self, now: float | None = None) -> dict[str, list[dict]]:
+        since = (time.time() if now is None else now) - 7 * DAY
+        with self.jobs.connect() as db:
+            open_items = db.execute("SELECT * FROM followups WHERE state!='closed' ORDER BY event_at,id").fetchall()
+            closed = db.execute("SELECT * FROM followups WHERE state='closed' AND updated_at>=? "
+                                "ORDER BY updated_at DESC,id", (since,)).fetchall()
+        return {"open": [_item(r) for r in open_items], "closed": [_item(r) for r in closed]}
+
+    @staticmethod
+    def event(db: sqlite3.Connection, identity: str, now: float, event: str, reason: str = "") -> None:
+        db.execute("INSERT INTO followup_events(item_id,at,event,reason) VALUES (?,?,?,?)",
+                   (identity, now, event, reason))
+
+    def add_item(self, db: sqlite3.Connection, values: dict, now: float) -> str:
+        identity = "f" + uuid.uuid4().hex[:12]
+        db.execute("""INSERT INTO followups(id,kind,what,event_at,all_day,evidence,plan_at,plan_how,state,
+                       created_at,updated_at) VALUES (:id,:kind,:what,:event_at,:all_day,:evidence,:plan_at,
+                       :plan_how,'open',:now,:now)""",
+                   {**values, "id": identity, "now": now, "evidence": _evidence(values["evidence"])})
+        self.event(db, identity, now, "added")
+        return identity
+
+    def update_item(self, db: sqlite3.Connection, identity: str, values: dict, now: float, *,
+                    event: str = "updated", reason: str = "") -> bool:
+        allowed = {"what", "event_at", "all_day", "evidence", "plan_at", "plan_how", "state", "closed_reason",
+                   "mentioned_at", "mentioned_place", "job_id"}
+        if not values or not values.keys() <= allowed:
+            raise ValueError("Invalid follow-up fields.")
+        fields = dict(values, updated_at=now)
+        if "evidence" in fields:
+            fields["evidence"] = _evidence(fields["evidence"])
+        assignments = ",".join(f"{key}=?" for key in fields)
+        changed = db.execute(f"UPDATE followups SET {assignments} WHERE id=? AND state!='closed'",
+                             (*fields.values(), identity)).rowcount
+        if changed:
+            self.event(db, identity, now, event, reason)
+        return bool(changed)
+
+    def close_item(self, db: sqlite3.Connection, identity: str, reason: str, now: float) -> bool:
+        return self.update_item(db, identity, {"state": "closed", "closed_reason": reason}, now,
+                                event="closed", reason=reason)
+
+    @staticmethod
+    def record_pass(db: sqlite3.Connection, *, started_at: float, finished_at: float, outcome: str,
+                    through: int = 0, messages: int = 0, added: int = 0, updated: int = 0, closed: int = 0,
+                    rejected: dict | None = None, model: str = "", reasoning: str = "") -> None:
+        db.execute("""INSERT INTO followup_passes(started_at,finished_at,outcome,through,messages,added,updated,
+                   closed,rejected,model,reasoning) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                   (started_at, finished_at, outcome, through, messages, added, updated, closed,
+                    json.dumps(rejected or {}), model, reasoning))
+
+    def cursor(self) -> int:
+        with self.jobs.connect() as db:
+            return db.execute("SELECT coalesce(max(through),0) FROM followup_passes WHERE outcome='ok'").fetchone()[0]

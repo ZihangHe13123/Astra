@@ -18,7 +18,7 @@ from agent.runtime.jobs.calendar import calendar_schedule, next_slot
 from agent.runtime.sqlite_wal import enable_wal
 
 MAX_OUTPUT = 64_000
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 # A job started by events (new mail, a new file) has no time of its own.
 NEVER = 253402300799.0
 TRIGGER_TYPES = frozenset({"mail", "file"})
@@ -127,7 +127,7 @@ class JobStore:
         self.path = self.root / "jobs.sqlite3"
         with self.connect() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, SCHEMA_VERSION}:
+            if version not in {0, 1, 2, 3, 4, 5, SCHEMA_VERSION}:
                 raise ValueError("Unsupported jobs database version; preserve it for inspection.")
             if version == SCHEMA_VERSION:
                 return
@@ -188,6 +188,30 @@ class JobStore:
                     db.execute("ALTER TABLE pushes ADD COLUMN piece_plan TEXT NOT NULL DEFAULT ''")
                     db.execute("ALTER TABLE pushes ADD COLUMN next_piece INTEGER NOT NULL DEFAULT 0")
                     db.execute("ALTER TABLE pushes ADD COLUMN sending_piece INTEGER NOT NULL DEFAULT 0")
+                if current < 6:
+                    db.execute("""CREATE TABLE personal_messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL,
+                        place TEXT NOT NULL CHECK(place IN ('personal','weixin')), text TEXT NOT NULL)""")
+                    db.execute("CREATE INDEX personal_messages_at ON personal_messages(at)")
+                    db.execute("""CREATE TABLE followups (
+                        id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('event','commitment')),
+                        what TEXT NOT NULL, event_at REAL NOT NULL, all_day INTEGER NOT NULL,
+                        evidence TEXT NOT NULL, plan_at REAL NOT NULL, plan_how TEXT NOT NULL,
+                        state TEXT NOT NULL CHECK(state IN ('open','firing','mentioned','closed')),
+                        closed_reason TEXT NOT NULL DEFAULT '', mentioned_at REAL, mentioned_place TEXT NOT NULL DEFAULT '',
+                        job_id TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
+                    db.execute("CREATE INDEX followups_plan ON followups(state,plan_at)")
+                    db.execute("CREATE INDEX followups_event ON followups(state,event_at)")
+                    db.execute("""CREATE TABLE followup_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, at REAL NOT NULL,
+                        event TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')""")
+                    db.execute("""CREATE TABLE followup_passes (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, started_at REAL NOT NULL, finished_at REAL,
+                        outcome TEXT NOT NULL CHECK(outcome IN ('ok','failed')), through INTEGER NOT NULL DEFAULT 0,
+                        messages INTEGER NOT NULL DEFAULT 0, added INTEGER NOT NULL DEFAULT 0,
+                        updated INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0,
+                        rejected TEXT NOT NULL DEFAULT '{}', model TEXT NOT NULL DEFAULT '',
+                        reasoning TEXT NOT NULL DEFAULT '')""")
                 if current < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             except BaseException:

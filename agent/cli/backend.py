@@ -104,6 +104,7 @@ from agent.runtime.idle_compaction import IdleCompactor
 from agent.cli.history import history_tool_results
 from agent.runtime.event_stream import RuntimeEventStream
 from agent.runtime.event_writer import OrderedEventWriter
+from agent.cli.followup_ingress import PersonalMessages
 from agent.runtime.async_io import durable_io, routine_io
 from agent.runtime.latency import RuntimeProfiler, current_profiler, profile_request
 from agent.runtime.user_questions import UserQuestionBroker
@@ -1350,17 +1351,22 @@ async def _main(startup_started: float):
     # Keep ingress provenance in memory. Restored model history also contains synthetic user-role turns.
     latest_human_messages: dict[tuple[str, str], str] = {}
 
+    personal_messages = PersonalMessages(state_dir())
+
     def remember_human_message(context: AgentContext, text: str) -> None:
         if context.session_path:
             scope = (context.session_path, context.branch_id)
             latest_human_messages[scope] = text
             tools.clear_private_reads(scope)
+            if channel_host and personal_thread and not active_channel.get() and Path(context.session_path).stem == "personal":
+                personal_messages.accept("personal", text)
 
     def remember_weixin_message(context: AgentContext, message: ChannelMessage) -> None:
         manager = channel_manager_holder.get("manager")
         adapter = manager.weixin() if manager is not None else None
-        if adapter is not None and message.sender_id and message.sender_id == adapter.owner():
+        if adapter is not None and not message.is_group and message.sender_id and message.sender_id == adapter.owner():
             remember_human_message(context, message.text)
+            personal_messages.accept("weixin", message.text)
 
     def capture_approval_snapshot(request: dict, tool: ToolDef, args: dict) -> ReviewInput | None:
         generation = tools.approval_generation if tools.approval_tier == "auto" else None
@@ -5408,6 +5414,7 @@ async def _main(startup_started: float):
         if jobs_host is not None:
             await jobs_host.close()
         await channel_manager.stop()
+        await personal_messages.drain()
         pending_startup = [task for task in [*startup_tasks, *catalog_tasks.values()] if not task.done()]
         for task in pending_startup:
             task.cancel()

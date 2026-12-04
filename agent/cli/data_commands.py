@@ -105,7 +105,7 @@ def items() -> list[Item]:
         Item("memory", "已保存的记忆", memory, True),
         Item("sessions", "对话记录", _env_path("AGENT_SESSION_DIR", sessions_dir()), True),
         Item("recall", "对话搜索索引", recall, True),
-        Item("jobs", "定时任务和结果", state_path("jobs"), True),
+        Item("jobs", "定时任务、跟进事项和结果", state_path("jobs"), True),
         Item("skills", "学到的技能", skills / "learned", True),
         Item("skills-journal", "技能学习记录", learning_home(skills), True),
         Item("learning", "技能学习建议", default_learning_path(), True),
