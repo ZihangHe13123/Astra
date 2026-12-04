@@ -18,6 +18,12 @@ from test_followup_storage import DAY, item_values, store_at
 from test_persistent_jobs_worker import environment, provider  # noqa: F401
 
 
+@pytest.fixture(autouse=True)
+def _agent_timezone(monkeypatch):
+    # Expected times are built in TZ, so the code under test must use the same zone on any host.
+    monkeypatch.setenv("AGENT_TIMEZONE", TZ.key)
+
+
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))

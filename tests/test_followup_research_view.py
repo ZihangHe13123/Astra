@@ -11,6 +11,12 @@ from test_followup_storage import DAY, store_at
 from test_jobs_schedule import call, tool
 
 
+@pytest.fixture(autouse=True)
+def _agent_timezone(monkeypatch):
+    # Expected times are built in TZ, so the code under test must use the same zone on any host.
+    monkeypatch.setenv("AGENT_TIMEZONE", TZ.key)
+
+
 @pytest.mark.parametrize("firing", [False, True])
 def test_research_in_tool_and_desktop_and_dismiss_by_id(tmp_path, monkeypatch, firing):
     home = tmp_path / "home"

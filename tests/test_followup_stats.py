@@ -15,6 +15,13 @@ from test_followup_research_planner import research
 from test_followup_research_storage import TZ
 from test_followup_storage import DAY, store_at
 
+
+@pytest.fixture(autouse=True)
+def _agent_timezone(monkeypatch):
+    # Expected times are built in TZ, so the code under test must use the same zone on any host.
+    monkeypatch.setenv("AGENT_TIMEZONE", TZ.key)
+
+
 PRIVATE = "独特原文请勿存入试用数据4932"
 
 
