@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -388,7 +389,7 @@ def test_manual_approval_and_channel_timeout_finish_while_reviewer_is_blocked(tm
 
 
 def test_long_shell_hard_floors_use_original_arguments_and_keep_a_redacted_tail(tmp_path):
-    operations = {"git": "git push origin main", "outside": f"rm -- {tmp_path / 'outside-fixture'}"}
+    operations = {"git": "git push origin main", "outside": f"rm -- {shlex.quote(str(tmp_path / 'outside-fixture'))}"}
     commands = {key: 'printf %s ' + "h" * 780 + "; " + command + "; printf %s " + "t" * 660 + "_TAIL_" + key
                 for key, command in operations.items()}
     calls = [_call("execute_shell", id=key, command=command) for key, command in commands.items()]
