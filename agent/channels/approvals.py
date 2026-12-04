@@ -35,12 +35,19 @@ _PYTHON_STRING = r"(?:\"\"\"[\s\S]*?(?:\"\"\"|\Z)|'''[\s\S]*?(?:'''|\Z)|" + _QUO
 _ARG_VALUE = rf"""(?:{_QUOTED}|[^\s"';&|]+)"""
 # Keep an already-redacted known key prefix readable on existing WeChat cards.
 _ENV_VALUE = rf"(?![^\s;&|]*…(?=[\s;&|]|$)){_ARG_VALUE}"
+# Python's \b counts Chinese characters as word characters, so a key written right after Chinese text
+# (密钥sk-…) had no boundary; known key prefixes start after anything but an ASCII letter, digit or _.
+_KEY_START = r"(?<![A-Za-z0-9_])"
+# An sk- key whose first five characters hold - or _ (sk-ant-api03-, sk-proj-, sk-None-, sk-or-v1-) needs at
+# least 32 characters after sk- and an uppercase letter or digit among the first 64, so lowercase hyphenated
+# names stay readable.
+_SK_LABELLED = r"sk-(?=[A-Za-z0-9_-]{32})(?=[A-Za-z0-9_-]{0,63}?[A-Z0-9])[A-Za-z0-9_-]{5}"
 _HIDE = (
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
                                re.DOTALL), "[私钥]"),
     ("authorization", re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 …"),
-    ("key_prefix", re.compile(r"\b(sk-[A-Za-z0-9]{5}|ghp_|gho_|github_pat_|xox[abprs]-|AKIA)[A-Za-z0-9_-]{8,}"),
-     r"\1…"),
+    ("key_prefix", re.compile(_KEY_START + r"(sk-[A-Za-z0-9]{5}|" + _SK_LABELLED
+                              + r"|ghp_|gho_|github_pat_|xox[abprs]-|AKIA)[A-Za-z0-9_-]{8,}"), r"\1…"),
     ("url_credentials", re.compile(r"(://[^/\s:@]+:)[^@\s/]+@"), r"\1…@"),
     ("python_env", re.compile(rf"""(\bos\.environ\s*\[\s*{_QUOTED}\s*\]\s*=\s*)[rubfRUBF]*{_PYTHON_STRING}"""),
      r"\1…"),

@@ -3,8 +3,10 @@
 import asyncio
 import json
 import os
+import random
 import shlex
 import sqlite3
+import string
 import subprocess
 import sys
 import threading
@@ -17,6 +19,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from agent.channels.approvals import hide_credentials
 from agent.channels.weixin import WeixinAccount, WeixinStore
 from agent.runtime.approval_inbox import ApprovalInbox
 from agent.runtime.context import AgentContext
@@ -68,7 +71,7 @@ async def scripted_turn(agent, msg, **kwargs):
             name="shadow_fixture", description="Fixture with no external side effects",
             parameters={"type": "object"}, risk="write", approval="always", fn=execute,
             cache_results=False,
-            manual_approval_check=lambda args: {"draft": args["draft"]} if "draft" in args else None,
+            manual_approval_check=lambda args: {key: args[key] for key in ("draft", "target") if key in args} or None,
             permission_check=lambda _: None, permission_grant=lambda *_: None,
         ))
     calls = fixture.get("calls", [])
@@ -189,7 +192,7 @@ def _backend(root, calls, *, enabled=True, model=MODEL_KEY, user="carry out the 
         with closing(sqlite3.connect(db)) as connection:
             assert connection.execute("SELECT name FROM sqlite_master WHERE name='auto_review_shadow'").fetchone()
         yield SimpleNamespace(proc=proc, db=db, cards=cards, server=server, wait=wait, seen=seen,
-                              state=state, project=project, executions=root / "executions")
+                              state=state, project=project, executions=root / "executions", ilink=ilink)
     finally:
         server.release.set()
         if proc:
@@ -398,6 +401,69 @@ def test_backend_sends_only_redacted_approval_snapshot(tmp_path):
         assert stats[0]["original_chars"] == len(source)
         assert stats[0]["scan_over_4096"] and stats[0]["snippet_clipped_640"]
         assert all(row["final_verdict"] == "allow" and row["input_tokens"] == 100 for row in rows)
+
+
+# Fake keys from a fixed seed; never a real credential.
+_KEY_RNG = random.Random(20261205)
+_KEY_BODY = string.ascii_letters + string.digits + "-_"
+_ALNUM = string.ascii_letters + string.digits
+
+
+def _fake_body(length, alphabet=_KEY_BODY):
+    return "".join(_KEY_RNG.choice(alphabet) for _ in range(length))
+
+
+FAKE_ANTHROPIC = "sk-ant-api03-" + _fake_body(93) + "AA"
+FAKE_OPENAI = "sk-proj-" + _fake_body(156)
+FAKE_LEGACY = "sk-" + _fake_body(48, _ALNUM)
+FAKE_KEYS = (FAKE_ANTHROPIC, FAKE_OPENAI, FAKE_LEGACY)
+PLAIN_WORDS = "sk-learn、task-123、desk-top、risk-assessment-2024-q3-report-final、sk-ui-components-button-group-wrapper"
+
+
+@pytest.mark.parametrize("text,expected", [
+    pytest.param("key sk-ant-admin01-" + _fake_body(93) + "AA", "key sk-ant-a…", id="anthropic-admin"),
+    pytest.param("token sk-ant-oat01-" + _fake_body(93) + "AA", "token sk-ant-o…", id="anthropic-oauth"),
+    pytest.param("key sk-None-" + _fake_body(48, _ALNUM), "key sk-None-…", id="openai-user"),
+    pytest.param("key sk-or-v1-" + _fake_body(64, "0123456789abcdef"), "key sk-or-v1…", id="openrouter"),
+    pytest.param("key sk-svcacct-" + _fake_body(156), "key sk-svcac…", id="openai-service-unchanged"),
+    pytest.param("密钥ghp_" + _fake_body(36, _ALNUM), "密钥ghp_…", id="github-after-chinese"),
+    pytest.param("密钥AKIA" + _fake_body(16, string.ascii_uppercase + string.digits), "密钥AKIA…",
+                 id="aws-after-chinese"),
+    pytest.param(PLAIN_WORDS, PLAIN_WORDS, id="ordinary-words-unchanged"),
+])
+def test_hide_credentials_key_prefixes(text, expected):
+    assert hide_credentials(text) == expected
+
+
+@pytest.mark.parametrize("case", ["target", "draft"])
+def test_weixin_card_hides_labelled_and_chinese_adjacent_keys(tmp_path, case):
+    args = ({"target": f"用 {FAKE_ANTHROPIC} 和令牌{FAKE_LEGACY}"} if case == "target" else
+            {"draft": {"text": f"新的 OpenAI 密钥：{FAKE_OPENAI}", "to": "person@example.test"}, "body": "x"})
+    with _backend(tmp_path, [_call(**args)], channel=True) as run:
+        card = _poll(lambda: next((text for text in run.ilink.replies_to(OWNER)
+                                   if text.startswith(("需要你批准", "无法在当前聊天中完整展示这份草稿"))), None))
+    assert not any(key in card for key in FAKE_KEYS)
+    if case == "target":
+        assert f"用 sk-ant-a… 和令牌{FAKE_LEGACY[:8]}…" in card.splitlines()
+    else:
+        assert card.startswith("无法在当前聊天中完整展示这份草稿。")
+
+
+def test_review_payload_hides_labelled_and_chinese_adjacent_keys(tmp_path):
+    earlier = f"先用这个OpenAI密钥{FAKE_OPENAI}试一下"
+    latest = f"换成 {FAKE_ANTHROPIC} 再调用，别动 {PLAIN_WORDS}"
+    with _backend(tmp_path, [_call(text=f"use {FAKE_OPENAI}")], prelude=(earlier,), user=latest,
+                  prior={"returns": [f"令牌{FAKE_LEGACY}已写入"]}) as run:
+        payload = _shadow_snapshot(run)
+        row = _finish_shadow_review(run)
+    returns = [item["text"] for item in payload["tool_returns"]]
+    assert not any(key in json.dumps(payload, ensure_ascii=False) for key in FAKE_KEYS)
+    assert payload["latest_user_message"] == f"换成 sk-ant-a… 再调用，别动 {PLAIN_WORDS}"
+    assert payload["earlier_user_messages"] == ["先用这个OpenAI密钥sk-proj-…试一下"]
+    assert payload["arguments"]["text"] == "use sk-proj-…"
+    # The fixture adds the prior returns in every turn, so how many there are follows the prelude.
+    assert returns and set(returns) == {f"令牌{FAKE_LEGACY[:8]}…已写入"}
+    assert json.loads(row["redaction_counts"]).get("key_prefix") == 3 + len(returns)
 
 
 def test_revocation_drops_waiting_cards_and_never_resubmits_them(tmp_path):
