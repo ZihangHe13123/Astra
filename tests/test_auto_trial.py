@@ -1,6 +1,7 @@
 """Exercise the trial through the real backend, iLink and approval database."""
 
 import json
+import os
 import shlex
 import sqlite3
 import threading
@@ -825,6 +826,7 @@ def _assert_private_card(run, call_id):
     assert run.result(call_id)["code"] == "approval_denied"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="auto-approved shell reads run through WSL on Windows, which the CI host lacks")
 @pytest.mark.parametrize("matches", [True, False], ids=["private-match", "different-text"])
 def test_rule_b_covers_auto_approved_shell_reads(tmp_path, matches):
     outside, private_url = _rule_b_file(tmp_path)
