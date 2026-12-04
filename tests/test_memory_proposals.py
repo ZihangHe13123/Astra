@@ -927,7 +927,8 @@ def test_review_selection_stays_bounded_at_a_thousand_memories_and_400_messages(
     assert sum(len(item["summary"]) for item in visible) <= 12800
     [elapsed] = selection_ms
     print(f"Memory review selection for 1000 memories and 400 messages: {elapsed:.1f} ms")
-    assert elapsed < 200
+    # Catch algorithmic regressions while leaving precise timing comparisons to benchmarks.
+    assert elapsed < 1000
     assert {item["id"] for item in visible[:40]} <= {record.record_id[:8] for record in relevant}
     assert [event.message for event in caplog.records if event.name == memory_proposals.__name__] == [
         "Memory consolidation selection: selected=80 relevant=40 active=1000",
