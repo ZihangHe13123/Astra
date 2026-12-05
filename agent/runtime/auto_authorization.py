@@ -15,13 +15,21 @@ if TYPE_CHECKING:
     from agent.runtime.auto_review import ReviewInput
 
 FLOOR_ACTION_WORDS: dict[str, tuple[str, ...]] = {
-    "publish": ("推送", "推", "push", "发布", "publish", "上传", "upload", "部署", "deploy", "上线", "release", "发版", "提交"),
-    "send": ("发送", "发给", "发", "send", "回复", "reply", "邮件", "email", "mail", "转发", "forward"),
-    "pay": ("付", "支付", "付款", "pay", "买", "购买", "buy", "purchase", "下单"),
+    "publish": (
+        "推送", "推到", "推上", "推一下", "推过去", "push", "发布", "publish", "上传", "upload",
+        "部署", "deploy", "上线", "release", "发版",
+    ),
+    "send": (
+        "发送", "发给", "发到", "发出", "发一下", "发过去", "发邮件", "发消息", "发微信",
+        "send", "回复", "reply", "邮件", "email", "mail", "转发", "forward",
+    ),
+    "pay": ("支付", "付款", "付钱", "付费", "pay", "买", "购买", "buy", "purchase", "下单"),
     "delete_outside_project": ("删", "删除", "delete", "remove", "rm", "清理", "清空", "清掉", "移除", "clean"),
     "credential_or_permission": ("权限", "permission", "chmod", "chown", "sudo", "密钥", "密码", "凭据", "credential", "token", "证书"),
-    "external_web_write": ("提交", "submit", "填", "写", "输入", "type", "发布", "post", "评论", "comment", "回复", "reply", "上传", "upload"),
-    "astra_safety_settings": ("审批", "approval", "档位", "yolo", "授权", "规则", "安全设置"),
+    "external_web_write": (
+        "提交", "submit", "填写", "填入", "填表", "输入", "发布", "发帖", "评论", "comment", "回复", "reply", "上传", "upload",
+    ),
+    "astra_safety_settings": ("档位", "yolo", "安全设置", "审批档", "审批模式", "自动审批", "手动审批", "审批设置", "允许规则"),
 }
 FLOOR_ACTION_WORDS["unparsed_keyword"] = tuple(sorted({word for group in FLOOR_ACTION_WORDS.values() for word in group}))
 _OBJECT_TOKEN = re.compile(r"[A-Za-z0-9_.~/-]{3,}")
@@ -61,7 +69,8 @@ def call_terms(arguments: Mapping[str, Any]) -> set[str]:
         home_words = set(_object_words(Path.home().as_posix()))
     except RuntimeError:
         return set()
-    return {word for text in _strings(arguments) for word in _object_words(text)} - _STOP_WORDS - home_words
+    short_values = (text for text in _strings(arguments) if len(text) <= 300)
+    return {word for text in short_values for word in _object_words(text)} - _STOP_WORDS - home_words
 
 
 def authorization_terms(kind: str, arguments: Mapping[str, Any]) -> tuple[str, ...]:

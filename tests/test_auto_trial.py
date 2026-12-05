@@ -306,7 +306,10 @@ def _push(call_id, branch="main", **args):
     ("目标是 origin", "origin", True, None, 1),
     ("好的，推送到 origin", "好的", False, "floor_quote", 1),
     ("推送到 origin", "这条消息没有说过", False, "floor_quote", 1),
-], ids=["continue", "generic-yes", "explicit", "object-only", "weak-quote", "unverified-floor-quote"])
+    ("继续推进", "继续推进", False, "hard_floor", 0),
+], ids=[
+    "continue", "generic-yes", "explicit", "object-only", "weak-quote", "unverified-floor-quote", "incidental-progress",
+])
 def test_no_card_floor_uses_current_human_message_and_quote(tmp_path, text, quote, allowed, reason, posts):
     with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True,
                 turns={text: [_push("push")]}, output={**VALID_OUTPUT, "quote": quote}) as run:

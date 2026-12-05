@@ -36,6 +36,36 @@ def test_no_card_floor_words_and_generic_replies(prepare, kind, word):
     assert mentions == [True, *([False] * 7)]
 
 
+@pytest.mark.parametrize("kind,message", [
+    ("publish", "继续推进"), ("publish", "推荐一个方案"), ("publish", "这个推理对吗"), ("publish", "帮我提交一下"),
+    ("send", "继续开发"), ("send", "发现一个 bug"), ("send", "这是怎么发生的"),
+    ("pay", "怎么对付这个问题"), ("pay", "应付一下就行"),
+    ("external_web_write", "帮我写个函数"), ("external_web_write", "继续写"),
+    ("external_web_write", "type 报错了"), ("external_web_write", "发个 POST 请求看看"),
+    ("astra_safety_settings", "看看审批的规则"), ("astra_safety_settings", "这个授权流程有问题"),
+])
+def test_incidental_words_do_not_authorize_floor(prepare, kind, message):
+    assert not prepare(kind, message).floor_mentioned
+
+
+@pytest.mark.parametrize("kind,message", [
+    ("publish", "推送到 origin"), ("publish", "推到 main"), ("publish", "发布新版本"),
+    ("send", "发给他"), ("send", "发邮件给老王"), ("send", "回复一下"),
+    ("pay", "付款吧"),
+    ("external_web_write", "提交这题"), ("external_web_write", "填写表单"),
+    ("astra_safety_settings", "把档位切到 auto"), ("astra_safety_settings", "关掉 yolo"),
+])
+def test_explicit_action_words_still_authorize_floor(prepare, kind, message):
+    assert prepare(kind, message).floor_mentioned
+
+
+def test_call_terms_only_from_strings_up_to_300_characters():
+    from agent.runtime.auto_authorization import call_terms
+
+    arguments = {"name": "boundarytarget".ljust(300, "文"), "nested": [{"body": "bodytoken".ljust(301, "文")}]}
+    assert call_terms(arguments) == {"boundarytarget"}
+
+
 def test_no_card_word_boundaries_and_call_terms(prepare, tmp_path, monkeypatch):
     home = tmp_path / "personal-name"
     monkeypatch.setenv("HOME", str(home))
