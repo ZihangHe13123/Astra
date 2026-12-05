@@ -13,7 +13,9 @@ import shlex
 import stat
 import subprocess
 import time
+import unicodedata
 import uuid
+from bisect import bisect_right
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
@@ -21,8 +23,8 @@ from datetime import UTC, datetime
 from email.utils import getaddresses
 from io import StringIO
 from itertools import takewhile
-from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal, TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import httpx
@@ -136,6 +138,15 @@ _ARCH_VALUES = frozenset({"-arch", "-d", "-e"})
 _NICE_ADJUSTMENT = re.compile(r"-[-+]?[0-9]+")
 _SHELL_PREFIXES = frozenset({"!", "{", "}", "if", "then", "elif", "else", "while", "until", "do", "fi", "done", "esac"})
 _SHELL_HEADERS = frozenset({"for", "select", "case"})
+_ARRAY_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]+\])?\+?=")
+_DYNAMIC_WORD = re.compile(r"\$(?=[{(a-zA-Z0-9_@*#?$!\-])|[`*?\[\]{}]")
+_INDIRECT_PROGRAMS = frozenset({"watch", "flock", "script", "parallel", "su", "expect", "at", "batch", "tmux", "screen", "ssh"})
+_DYNAMIC_ARGUMENT_PROGRAMS = frozenset({"npm", "pnpm", "yarn", "docker", "twine", "pip", "gh"})
+_OSASCRIPT_SPACE = r"(?:\s|¬[\r\n])+"
+_OSASCRIPT_EXECUTION = re.compile(
+    rf"do{_OSASCRIPT_SPACE}shell{_OSASCRIPT_SPACE}script|(?:do|run|load){_OSASCRIPT_SPACE}script"
+    r"|doShellScript|doScript|«event|sysoexec|\$\.[a-z]|ObjC\.import|NSTask|NSAppleScript", re.I,
+)
 _SHELL_OPERATORS = ";&|<>()"
 _SHELL_SUBSTITUTION = re.compile(r"[$<>](?:\\\n)*\(")
 _SHELL_HEREDOC = re.compile(r"<(?:\\\n)*<(?:\\\n)*[<-]?")
@@ -497,6 +508,9 @@ class _DoubleQuotedVariable(str):
     """A normalized operand whose entire source word was one double-quoted variable."""
 
 
+_ShellSyntaxRole = Literal["data", "pattern_group"]
+
+
 @dataclass
 class _ShellCommand:
     words: list[str]
@@ -507,6 +521,7 @@ class _ShellCommand:
     operators_before: tuple[str, ...] = ()
     next_pipe_stage: _ShellCommand | None = field(default=None, repr=False)
     script_blocker: str | None = None
+    syntax: _ShellSyntaxRole | None = None
 
     @property
     def piped(self) -> bool:
@@ -519,6 +534,7 @@ class _ShellText:
     substitutions: list[_ShellText] = field(default_factory=list)
     heredocs: list[str] = field(default_factory=list)
     background: bool = False
+    source: str = ""
 
 
 @dataclass
@@ -575,7 +591,90 @@ def _shell_word(raw: str) -> str:
     return shlex.split(_SHELL_QUOTING.sub(normalize, raw), comments=False)[0]
 
 
-def _shell_commands(text: str, substitution_offsets: list[int], continuations: set[int]) -> tuple[list[_ShellCommand], bool]:
+@dataclass
+class _ShellSyntax:
+    """Track data regions while the lexer still knows the spelling and adjacency of tokens."""
+
+    data_depth: int = 0
+    cases: list[Literal["subject", "in", "pattern", "body"]] = field(default_factory=list)
+    case_pattern_start: bool = False
+    case_pattern_depth: int = 0
+    test_expression: bool = False
+    array_open: int = -1
+    case_group_open: int = -1
+
+    @property
+    def in_data(self) -> bool:
+        return bool(self.data_depth or (self.cases and self.cases[-1] != "body"))
+
+    def end_case_without_in(self, word: str) -> bool:
+        if self.cases and self.cases[-1] == "in" and word != "in":
+            self.cases.pop()
+            return True
+        return False
+
+    def word_role(self, raw: str, words: list[str], *, target: bool, adjacent_open: int) -> _ShellSyntaxRole | None:
+        if self.data_depth:
+            return "data"
+        head = not target and all(word in _SHELL_PREFIXES for word in words)
+        if raw == "[[" and head and not self.in_data:
+            self.test_expression = True
+        if self.test_expression:
+            if raw == "]]":
+                self.test_expression = False
+            return None
+        if self.cases:
+            phase = self.cases[-1]
+            if phase == "subject":
+                self.cases[-1] = "in"
+                return "data"
+            if phase == "in":
+                self.cases[-1] = "pattern"
+                self.case_pattern_start = True
+                return "data"
+            if raw == "esac" and (self.case_pattern_start if phase == "pattern" else head):
+                self.cases.pop()
+                return "data"
+            if phase == "pattern":
+                self.case_pattern_start = False
+                self.case_group_open = adjacent_open
+                return "data"
+        if raw == "case" and head:
+            self.cases.append("subject")
+            return "data"
+        if adjacent_open >= 0:
+            if not target and _ARRAY_ASSIGNMENT.fullmatch(raw):
+                self.array_open = adjacent_open
+                prefix_only = all(word in _SHELL_PREFIXES or _ASSIGNMENT.match(word) for word in words)
+                return "data" if prefix_only else None
+            function_name = words[-1:] == ["function"] and all(word in _SHELL_PREFIXES for word in words[:-1])
+            if target or (words and not function_name):
+                return "pattern_group"
+        return None
+
+    def separator(self, op: str, start: int, text: str, arithmetic_starts: set[int]) -> None:
+        if self.data_depth:
+            self.data_depth += (op == "(") - (op == ")")
+        elif self.cases and self.cases[-1] == "pattern":
+            if op == "(":
+                self.case_pattern_start = False
+                if start == self.case_group_open:
+                    self.case_pattern_depth += 1
+            elif op == ")":
+                if self.case_pattern_depth:
+                    self.case_pattern_depth -= 1
+                else:
+                    self.cases[-1] = "body"
+        elif not self.test_expression:
+            if op == "(" and (start == self.array_open or start in arithmetic_starts):
+                self.data_depth = 1
+            elif self.cases and (op in {";&", ";;&"} or (op == ";" and text.startswith(";;", start))):
+                self.cases[-1] = "pattern"
+                self.case_pattern_start = True
+
+
+def _shell_commands(text: str, substitution_offsets: list[int], continuations: set[int],
+                    arithmetic_starts: set[int]) -> tuple[list[_ShellCommand], bool]:
     commands: list[_ShellCommand] = []
     words: list[str] = []
     redirections: list[_Redirection] = []
@@ -585,22 +684,34 @@ def _shell_commands(text: str, substitution_offsets: list[int], continuations: s
     offsets = deque(sorted(enumerate(substitution_offsets), key=lambda item: item[1]))
     operators: list[str] = []
     background = False
+    syntax = _ShellSyntax()
+    role: _ShellSyntaxRole | None = None
 
     def finish(end: int) -> None:
+        nonlocal words, redirections, role, descriptor_end
+        if not (words or redirections or role):
+            return
         indices = []
         while offsets and offsets[0][1] < end:
             indices.append(offsets.popleft()[0])
-        cmd = _ShellCommand(words, redirections, tuple(indices), operators_before=tuple(operators))
+        cmd = _ShellCommand(words, redirections, tuple(indices), operators_before=tuple(operators), syntax=role)
         if cmd.piped and commands:
             commands[-1].next_pipe_stage = cmd
         commands.append(cmd)
         operators.clear()
+        words, redirections = [], []
+        role = None
+        descriptor_end = -1
 
     # Keep source offsets until redirections are removed. Quoted operators
     # are words, and a file descriptor must touch its redirection operator.
     for match in _SHELL_LEXEME.finditer(text):
         raw = match[0]
         if match.lastgroup == "word":
+            if syntax.end_case_without_in(raw):
+                finish(match.start())
+            adjacent = match.end() if text.startswith("(", match.end()) and match.end() not in continuations else -1
+            role = syntax.word_role(raw, words, target=pending is not None, adjacent_open=adjacent) or role
             word = _shell_word(raw)
             if pending is None:
                 if _QUOTED_VARIABLE.fullmatch(raw) and not any(match.start() <= i <= match.end() for i in continuations):
@@ -614,20 +725,39 @@ def _shell_commands(text: str, substitution_offsets: list[int], continuations: s
         elif pending is not None:
             raise ValueError("Shell redirection has no target")
         elif match.lastgroup == "redirection":
-            descriptor = words.pop() if descriptor_end == match.start() else ""
-            pending = raw
+            if syntax.in_data:
+                role = "data"
+            else:
+                descriptor = words.pop() if descriptor_end == match.start() else ""
+                pending = raw
         else:
-            if words or redirections:
-                finish(match.start())
-                words, redirections = [], []
-                descriptor_end = -1
+            finish(match.start())
+            syntax.separator(raw, match.start(), text, arithmetic_starts)
             operators.append(raw)
             background |= raw == "&"
     if pending is not None:
         raise ValueError("Shell redirection has no target")
-    if words or redirections:
-        finish(len(text))
+    finish(len(text))
     return commands, background
+
+
+def _ambiguous_arithmetic_offsets(text: str) -> list[int]:
+    """Index quotes, escapes, and parameter expansions that are unsafe to treat as arithmetic."""
+    ambiguous: list[int] = []
+    parameters: list[int] = []
+    for pos, char in enumerate(text):
+        if char == "$" and text.startswith("${", pos):
+            parameters.append(pos)
+        elif char == "}" and parameters:
+            parameters.pop()
+        elif char in "()\\`'\"":
+            # Every still-open expansion crosses this parenthesis, quote or escape.
+            ambiguous.extend(parameters)
+            parameters.clear()
+            if char not in "()":
+                ambiguous.append(pos)
+    ambiguous.extend(parameters)
+    return ambiguous
 
 
 class _ShellScanner:
@@ -636,16 +766,71 @@ class _ShellScanner:
     def __init__(self, text: str) -> None:
         self.text = text
         self.index = 0
+        self._paired_closings: dict[int, int | None] = {}
+        self._ambiguous_offsets: list[int] | None = None
+
+    def _arithmetic_open(self, first: int) -> bool:
+        """Recognize arithmetic only when the raw region is unambiguous for both bash and zsh."""
+        if not self.text.startswith("((", first):
+            return False
+        second = first + 1
+        if second not in self._paired_closings:
+            self._match_arithmetic_closings(second)
+        close = self._paired_closings[second]
+        if close is None or not self.text.startswith(")", close + 1):
+            return False
+        if self._ambiguous_offsets is None:
+            self._ambiguous_offsets = _ambiguous_arithmetic_offsets(self.text)
+        mark = bisect_right(self._ambiguous_offsets, second)
+        return mark == len(self._ambiguous_offsets) or self._ambiguous_offsets[mark] >= close
+
+    def _match_arithmetic_closings(self, second: int) -> None:
+        # Each group owns its closing delimiter. Remember nested parenthesis matches for later lookaheads.
+        pending = [(second, ")")]
+        index = second + 1
+        while pending and index < len(self.text):
+            opening, closing = pending[-1]
+            pos = index
+            char = self.text[pos]
+            index += 1
+            if char == "\\":
+                index += 1
+            elif char == closing:
+                pending.pop()
+                if closing == ")":
+                    self._paired_closings[opening] = pos
+            elif closing == "`":
+                continue
+            elif char in {'"', "`"}:
+                pending.append((pos, char))
+            elif char == "$" and self.text.startswith(("(", "{"), index):
+                pending.append((index, ")" if self.text[index] == "(" else "}"))
+                index += 1
+            elif closing == '"':
+                continue
+            elif char == "'" or self.text.startswith("$'", pos):
+                quoted = _SHELL_QUOTING.match(self.text, pos)
+                if quoted is None:
+                    break
+                index = quoted.end()
+            elif char == "(" and closing == ")":
+                pending.append((pos, ")"))
+        for opening, closing in pending:
+            if closing == ")":
+                self._paired_closings[opening] = None
 
     def scan(self, depth: int = 0, *, parenthesized: bool = False, arithmetic: bool = False) -> _ShellText:
         if depth > _MAX_SHELL_NESTING:
             raise ValueError("Shell nesting limit exceeded")
+        start = self.index
         parsed = _ShellText()
         remaining = StringIO()
         substitution_offsets: list[int] = []
         continuations: set[int] = set()
+        arithmetic_starts: set[int] = set()
         heredocs: list[_Heredoc] = []
         balance = int(parenthesized)
+        arithmetic_depth = 0
         double_quoted = False
         word_start = True
         while self.index < len(self.text):
@@ -670,7 +855,7 @@ class _ShellScanner:
                 remaining.write(self._verbatim_quote(ansi=char == "$"))
                 word_start = False
                 continue
-            elif not double_quoted and char == "#" and word_start:
+            elif not double_quoted and char == "#" and word_start and not (arithmetic or arithmetic_depth):
                 end = self.text.find("\n", self.index)
                 self.index = len(self.text) if end < 0 else end
                 continue
@@ -681,10 +866,19 @@ class _ShellScanner:
                 word_start = False
                 continue
             elif not double_quoted:
+                # A shift inside (( ... )) is not the start of a here-document.
+                if char == "(":
+                    if arithmetic_depth:
+                        arithmetic_depth += 1
+                    elif self._arithmetic_open(self.index):
+                        arithmetic_starts.add(remaining.tell())
+                        arithmetic_depth = 1
+                elif char == ")" and arithmetic_depth:
+                    arithmetic_depth -= 1
                 if char == "<" and (match := _SHELL_HEREDOC.match(self.text, self.index)):
                     operator = match[0].replace("\\\n", "")
                     self.index = match.end()
-                    if operator == "<<<" or arithmetic:
+                    if operator == "<<<" or arithmetic or arithmetic_depth:
                         remaining.write(operator)
                     else:
                         header, heredoc = self._heredoc_header(operator, remaining.tell())
@@ -715,7 +909,9 @@ class _ShellScanner:
         # A here-document with no terminating line consumes the rest of the text.
         parsed.heredocs.extend("" for _ in heredocs)
         if not arithmetic:
-            parsed.commands, parsed.background = _shell_commands(remaining.getvalue(), substitution_offsets, continuations)
+            parsed.commands, parsed.background = _shell_commands(remaining.getvalue(), substitution_offsets,
+                                                                 continuations, arithmetic_starts)
+        parsed.source = self.text[start:self.index]
         return parsed
 
     def _verbatim_quote(self, *, ansi: bool) -> str:
@@ -742,7 +938,7 @@ class _ShellScanner:
             parsed = _ShellScanner(body).scan(depth)
         else:
             start = self.index = opening.end()
-            arithmetic = opening[0][0] == "$" and self.text.startswith("(", start)
+            arithmetic = opening[0][0] == "$" and self._arithmetic_open(start - 1)
             parsed = self.scan(depth, parenthesized=True, arithmetic=arithmetic)
             body = self.text[start:self.index]
         if _CASE_IN_SUBSTITUTION.search(body):
@@ -835,7 +1031,7 @@ def _parse_git(params: list[str]) -> _GitInvocation:
             continue
         name, equals, value = option.partition("=")
         if option in _GIT_INFO_OPTIONS or (name == "--list-cmds" and equals):
-            return _GitInvocation()
+            return parsed
         if name == "--exec-path" and equals:
             parsed.unseen_exec_path = True
             continue
@@ -847,7 +1043,7 @@ def _parse_git(params: list[str]) -> _GitInvocation:
             parsed.directories.append(value)
         elif name in {"-c", "--config-env"}:
             parsed.config.append(_git_config_entry(value, from_env=name == "--config-env"))
-    return _GitInvocation()
+    return parsed
 
 
 @dataclass
@@ -997,7 +1193,7 @@ def _script_commands(parsed: _ShellText, cwd: Path | None) -> Iterator[tuple[_Sh
         for child in parsed.substitutions:
             yield from _script_commands(child, cwd)
     for command in parsed.commands:
-        invocation = _unwrap_shell_command(command.words)
+        invocation = _Invocation() if command.syntax == "data" else _unwrap_shell_command(command.words)
         yield command, invocation, _command_cwd(cwd, invocation.directories)
         for index in command.substitutions:
             yield from _script_commands(parsed.substitutions[index], cwd)
@@ -1168,7 +1364,8 @@ def _script_line_rules(parsed: _ShellText, depth: int = 0) -> set[str]:
                     check_call(_unwrap_shell_command(words), [], level + 1)
 
     for cmd in parsed.commands:
-        check_call(_unwrap_shell_command(cmd.words), cmd.redirections, depth)
+        if cmd.syntax != "data":
+            check_call(_unwrap_shell_command(cmd.words), cmd.redirections, depth)
     for child in parsed.substitutions:
         rules.update(_script_line_rules(child, depth + 1))
     return rules
@@ -1302,7 +1499,7 @@ def _plain_mktemp(parsed: _ShellText) -> bool:
     if parsed.substitutions or parsed.heredocs or len(parsed.commands) != 1:
         return False
     cmd, = parsed.commands
-    if cmd.redirections or cmd.words[:1] != ["mktemp"]:
+    if cmd.syntax == "data" or cmd.redirections or cmd.words[:1] != ["mktemp"]:
         return False
     options = iter(cmd.words[1:])
     for word in options:
@@ -1342,7 +1539,7 @@ def _mark_temp_targets(text: str, parsed: _ShellText) -> None:
             cmd.temporary_targets = targets
             for index in cmd.substitutions:
                 mark(scope.substitutions[index], targets)
-            if not all(_ASSIGNMENT.match(word) for word in cmd.words):
+            if cmd.syntax == "data" or not all(_ASSIGNMENT.match(word) for word in cmd.words):
                 continue
             for word in cmd.words:
                 assignment = _TEMP_ASSIGNMENT.fullmatch(word)
@@ -1370,6 +1567,19 @@ def _deletion_floor(paths: list[str], cwd: Path | None, workspace: Path | None,
     return None
 
 
+def _publishes(program: str, params: list[str], positionals: list[str]) -> bool:
+    if program == "git":
+        return params[:1] == ["push"]
+    if program in {"npm", "pnpm", "yarn"}:
+        return "publish" in positionals
+    if program == "docker":
+        return "push" in positionals or any(word.partition("=")[0] == "--push" for word in params)
+    if program in {"twine", "pip"}:
+        return "upload" in positionals
+    return program == "gh" and any(pair in {("pr", "create"), ("pr", "merge"), ("release", "create")}
+                                   for pair in zip(positionals, positionals[1:]))
+
+
 def _shell_effect_floor(program: str, params: list[str], cwd: Path | None, workspace: Path | None,
                         safety_paths: frozenset[Path], temporary_targets: frozenset[str]) -> str | None:
     if program == "sudo" or program == "security" and any(
@@ -1378,15 +1588,12 @@ def _shell_effect_floor(program: str, params: list[str], cwd: Path | None, works
     ):
         return "credential_or_permission"
     subcommand = tuple(params[:2])
-    if ((program, subcommand[:1]) in {
-        ("git", ("push",)), ("npm", ("publish",)), ("twine", ("upload",)),
-        ("pip", ("upload",)), ("docker", ("push",)),
-    } or program == "gh" and subcommand in {("pr", "create"), ("pr", "merge"), ("release", "create")}):
+    paths = [word for word in params if not word.startswith("-")]
+    if _publishes(program, params, paths):
         return "publish"
     if program == "git" and subcommand[:1] == ("send-email",):
         return "send"
 
-    paths = [word for word in params if not word.startswith("-")]
     if program == "dropdb":
         return "delete_outside_project"
     if program == "gh":
@@ -1485,6 +1692,8 @@ def _shell_floor(command: str, workspace: Path | None, safety_paths: frozenset[P
                 return floor
         find_paths = ["."]
         for original in parsed.commands:
+            if original.syntax == "data":
+                continue
             for redirect in original.redirections:
                 if redirect.operator in _SHELL_WRITE_REDIRECTIONS:
                     if floor := _shell_path_floor(redirect.target, cwd, safety_paths):
@@ -1528,6 +1737,43 @@ def _node_preloads(params: Iterable[str]) -> bool:
     return any(option.partition("=")[0] in _NODE_PRELOAD_OPTIONS for option in params)
 
 
+def _dynamic_word(word: str) -> bool:
+    return word not in {"[", "[["} and _DYNAMIC_WORD.search(word) is not None
+
+
+def _unseen_dispatch(invocation: _Invocation, redirections: list[_Redirection], source: str) -> bool:
+    if not invocation.words:
+        return False
+    executable, *params = invocation.words
+    program = invocation.program
+    if _dynamic_word(executable) or program in _INDIRECT_PROGRAMS:
+        return True
+    if invocation.git is not None:
+        return bool(invocation.git.params and _dynamic_word(invocation.git.params[0]))
+    if program in _DYNAMIC_ARGUMENT_PROGRAMS:
+        first = next((word for word in params if not word.startswith("-")), "")
+        return _dynamic_word(first) or any("$" in word or "`" in word for word in params)
+    if program == "alias":
+        return any("=" in word for word in params)
+    if program == "osascript":
+        operands = _shell_positionals(params, frozenset({"-e", "-l", "-s"}))
+        return (_OSASCRIPT_EXECUTION.search(source) is not None or next(operands, None) is not None
+                or ("-e" not in params and not _heredoc_stdin(redirections)))
+    return False
+
+
+def _may_write_script(target: str, script_name: str) -> bool:
+    leaf = unicodedata.normalize("NFC", PurePosixPath(target).name).casefold()
+    name = unicodedata.normalize("NFC", script_name).casefold()
+    if any(char in leaf for char in "$`()|<>^#~\\"):
+        return True
+    parts = re.split(r"[*?\[\]{}]", leaf)
+    if len(parts) == 1:
+        return name == leaf
+    prefix, suffix = parts[0], parts[-1]
+    return len(name) >= len(prefix) + len(suffix) and name.startswith(prefix) and name.endswith(suffix)
+
+
 def _unseen_code(command: str, *, _review: _ReviewedShell | None = None) -> bool:
     """Identify shell calls that run code outside the review input."""
     def check_shell(text: str, depth: int, script_name: str | None) -> bool:
@@ -1538,23 +1784,26 @@ def _unseen_code(command: str, *, _review: _ReviewedShell | None = None) -> bool
 
     def check_scope(parsed: _ShellText, depth: int, script_name: str | None) -> bool:
         return (any(check_scope(substitution, depth + 1, script_name) for substitution in parsed.substitutions)
-                or any(check_command(original, depth, script_name) for original in parsed.commands))
+                or any(check_command(original, depth, script_name, parsed.source) for original in parsed.commands))
 
-    def check_command(original: _ShellCommand, depth: int, script_name: str | None) -> bool:
+    def check_command(original: _ShellCommand, depth: int, script_name: str | None, source: str) -> bool:
         def check_text(text: str) -> bool:
             return check_shell(text, depth + 1, script_name)
 
-        if depth > _MAX_SHELL_NESTING:
+        if original.syntax == "data":
+            return False
+        if depth > _MAX_SHELL_NESTING or original.syntax == "pattern_group":
             return True
         invocation = _unwrap_shell_command(original.words)
+        if _unseen_dispatch(invocation, original.redirections, source):
+            return True
         if script_name is not None:
             for target in _write_targets(invocation.program, invocation.words[1:], redirections=original.redirections):
-                leaf = Path(target).name
-                if leaf == script_name or _SCRIPT_PATH_EXPANSION.search(leaf):
+                if _may_write_script(target, script_name):
                     return True
         for nested in _nested_executions(invocation):
             if nested is None or (check_text(nested) if isinstance(nested, str)
-                                  else check_command(_ShellCommand(nested, []), depth + 1, script_name)):
+                                  else check_command(_ShellCommand(nested, []), depth + 1, script_name, source)):
                 return True
         if not invocation.words:
             return False
@@ -1591,7 +1840,7 @@ def _unseen_code(command: str, *, _review: _ReviewedShell | None = None) -> bool
             return not targets or not all(_check_target(target) for target in targets)
         if program == "find" or executable.startswith("-"):
             actions = _find_actions(params if program == "find" else invocation.words)
-            if any(nested and check_command(_ShellCommand(nested, []), depth + 1, script_name) for nested in actions):
+            if any(nested and check_command(_ShellCommand(nested, []), depth + 1, script_name, source) for nested in actions):
                 return True
         if "/" in executable or executable.startswith("~"):
             return not executable.startswith(_SYSTEM_PROGRAM_DIRS) and program not in _CHECK_PROGRAMS
@@ -1772,12 +2021,15 @@ def _git_config_executions(key: str, value: str | None, params: list[str]) -> It
 
 
 def _git_executions(git: _GitInvocation) -> Iterator[_NestedExecution]:
+    for key, value in git.config:
+        if _dynamic_word(key):
+            yield None
+        elif git.params:
+            yield from _git_config_executions(key, value, git.params)
     if not git.params:
         return
     if git.unseen_exec_path or any(word.startswith("ext::") for word in git.params[1:]):
         yield None
-    for key, value in git.config:
-        yield from _git_config_executions(key, value, git.params)
     subcommand, *arguments = git.params
     remaining = iter(arguments)
     if subcommand == "bisect":
@@ -1812,7 +2064,10 @@ def _assignment_executions(assignments: list[str], git_params: list[str]) -> Ite
         elif name == "NODE_OPTIONS" and _node_preloads(shlex.split(value)):
             yield None
         elif slot := _GIT_CONFIG_KEY.fullmatch(name):
-            yield from _git_config_executions(value, values.get(f"GIT_CONFIG_VALUE_{slot[1]}"), git_params)
+            if _dynamic_word(value):
+                yield None
+            else:
+                yield from _git_config_executions(value, values.get(f"GIT_CONFIG_VALUE_{slot[1]}"), git_params)
 
 
 def _nested_executions(invocation: _Invocation) -> Iterator[_NestedExecution]:

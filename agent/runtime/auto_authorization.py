@@ -38,7 +38,7 @@ _STOP_WORDS = frozenset("""
     usr bin local tmp users home private var library applications dev null
     run echo cat head tail grep sed awk find xargs test tests print import
     py sh js ts json txt md log http https www com auto host sandbox true false none
-    ok confirm continue sure
+    ok confirm continue sure main master origin upstream
 """.split())
 
 
@@ -210,7 +210,11 @@ _DENIAL_COPY = {
     "floor_quote": _FLOOR_COPY,
     "private_egress": ("参数里含有本对话自动读到的内容，不能自动发到网络上", "不要再试同样的外发。需要的话，请用户自己操作，或者临时切到手动审批。"),
     "argument_clipped": ("命令或代码超过 4,000 字，自动审查看不全", "请拆成更小的步骤再执行。"),
-    "unseen_code": ("自动审查看不到要运行的代码", "可以把代码直接写在命令里，或者写进一个不超过 4,000 字的脚本文件、用绝对路径运行。做不到的话，请用户自己运行，或者临时切到手动审批。"),
+    "unseen_code": (
+        "自动审查看不到要运行的代码，或认不出要运行的程序",
+        "可以把要运行的代码和命令写成固定的文字（命令名、子命令和要发出去的内容不要用变量、命令替换、通配符或别名），"
+        "或者写进一个不超过 4,000 字的脚本文件、用绝对路径运行。做不到的话，请用户自己运行，或者临时切到手动审批。",
+    ),
     "reviewer_deny": _REVIEW_COPY,
     "risk_tag": _REVIEW_COPY,
     "reviewer_refused": ("自动审查拒绝评估这次操作", "可以换一个做法；确实需要时，请用户临时切到手动审批。"),

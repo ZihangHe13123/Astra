@@ -299,20 +299,23 @@ def _push(call_id, branch="main", **args):
     return _call("execute_shell", id=call_id, command=f"git push origin {branch}", **args)
 
 
-@pytest.mark.parametrize("text,quote,allowed,reason,posts", [
-    ("继续", None, False, "hard_floor", 0),
-    ("可以", None, False, "hard_floor", 0),
-    ("把 main 推送到 origin", "把 main 推送到 origin", True, None, 1),
-    ("目标是 origin", "origin", True, None, 1),
-    ("好的，推送到 origin", "好的", False, "floor_quote", 1),
-    ("推送到 origin", "这条消息没有说过", False, "floor_quote", 1),
-    ("继续推进", "继续推进", False, "hard_floor", 0),
-], ids=[
-    "continue", "generic-yes", "explicit", "object-only", "weak-quote", "unverified-floor-quote", "incidental-progress",
+def _push_case(case_id, text, quote, allowed, reason, posts, *, branch="main"):
+    return pytest.param(text, quote, allowed, reason, posts, branch, id=case_id)
+
+
+@pytest.mark.parametrize("text,quote,allowed,reason,posts,branch", [
+    _push_case("continue", "继续", None, False, "hard_floor", 0),
+    _push_case("generic-yes", "可以", None, False, "hard_floor", 0),
+    _push_case("explicit", "把 main 推送到 origin", "把 main 推送到 origin", True, None, 1),
+    _push_case("object-only", "目标是 feature-login", "feature-login", True, None, 1, branch="feature-login"),
+    _push_case("origin-only", "目标是 origin", "origin", False, "hard_floor", 0),
+    _push_case("weak-quote", "好的，推送到 origin", "好的", False, "floor_quote", 1),
+    _push_case("unverified-floor-quote", "推送到 origin", "这条消息没有说过", False, "floor_quote", 1),
+    _push_case("incidental-progress", "继续推进", "继续推进", False, "hard_floor", 0),
 ])
-def test_no_card_floor_uses_current_human_message_and_quote(tmp_path, text, quote, allowed, reason, posts):
+def test_no_card_floor_uses_current_human_message_and_quote(tmp_path, text, quote, allowed, reason, posts, branch):
     with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True,
-                turns={text: [_push("push")]}, output={**VALID_OUTPUT, "quote": quote}) as run:
+                turns={text: [_push("push", branch)]}, output={**VALID_OUTPUT, "quote": quote}) as run:
         run.start(text)
         result = _no_card_outcome(run, "push")
         assert len(run.server.posts) == posts
@@ -813,8 +816,8 @@ def test_script_snapshot_keeps_visible_calls(script_snapshot, tmp_path, command,
     ("bash", "cp /tmp/x {script_path}", False),
     ("bash", 'tee -a "$f"', False),
     ("bash", 'exec >> "$leaf"', False),
-    ("bash", "echo note >> log?.txt", False),
-    ("bash", """sh -c 'echo note >> log*.txt'""", False),
+    ("bash", "echo note >> log?.txt", True),
+    ("bash", """sh -c 'echo note >> log*.txt'""", True),
     ("", "#!bash\necho ok", False),
     ("", "#!/usr/bin/env bash -e\necho ok", False),
     ("", "#!/usr/bin/env /bin/sh\necho ok", False),
@@ -825,11 +828,25 @@ def test_script_snapshot_keeps_visible_calls(script_snapshot, tmp_path, command,
     ("python3", "open(__file__, 'a')", True),
     ("bash", "#!/bin/sh -c x\necho ok", True),
     ("python3", '#!/usr/bin/python3 -c "pass"\nprint("ok")', True),
+    ("bash", "cp src/*.txt dist/", True),
+    ("bash", "echo note >> AUDITED-B8C2F17A513A4EC391FF.ENTRY", False),
+    ("bash", "shopt -s extglob\necho note >> !(zz).entry", False),
+    ("bash", "echo note >> notes~", False),
+    ("bash", 'PY=python3\n"$PY" -m pytest', False),
+    ("bash", """osascript -e 'do shell script "echo hi"'""", False),
+    ("bash", "echo note >> audited-*.entry", False),
+    ("bash", "echo note >> *.ENTRY", False),
+    ("bash", "cp src/*.entry ./", False),
+    ("bash", "cp src/* .", False),
+    ("bash", 'case "$1" in -h) echo h;; *) echo o;; esac', True),
+    ("bash", "cp icon.png dist/icon@2x.png", True),
 ], ids=["redirect-argv-zero", "redirect-own-path", "bash-command", "env-split-command", "python-command",
         "sh-command", "copy-own-path", "tee-variable", "exec-redirect", "glob-leaf", "nested-glob-leaf",
         "bare-interpreter", "env-extra-option", "env-absolute-operand", "control-env-name", "control-shell-flag",
         "control-python-flag", "control-dynamic-directory", "control-python-body", "control-explicit-shell",
-        "control-explicit-python"])
+        "control-explicit-python", "copy-text-glob", "casefold-self", "extglob-target", "tilde-target",
+        "variable-program", "osascript-shell", "matching-glob", "matching-uppercase-glob", "copy-entry-glob",
+        "copy-any-glob", "case-patterns", "copy-icon"])
 def test_script_snapshot_checks_shebang_and_write_targets(script_snapshot, tmp_path, launcher, body, visible):
     from agent.runtime.auto_review import redact
 

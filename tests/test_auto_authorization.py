@@ -59,6 +59,21 @@ def test_explicit_action_words_still_authorize_floor(prepare, kind, message):
     assert prepare(kind, message).floor_mentioned
 
 
+@pytest.mark.parametrize("command,message,mentioned", [
+    ("git push origin main", "看看 origin 上的分支", False),
+    ("git push origin main", "main 分支是最新的吗", False),
+    ("git push origin master", "master 上有什么", False),
+    ("git push upstream feature-x", "upstream 是谁", False),
+    # Controls: a common ref, a specific branch, and explicit actions.
+    ("git push origin HEAD", "HEAD 指向哪里", False),
+    ("git push origin feature-login", "目标是 feature-login", True),
+    ("git push origin main", "推到 main", True),
+    ("git push origin main", "推送", True),
+])
+def test_publish_authorization_for_git_references(prepare, command, message, mentioned):
+    assert prepare("publish", message, {"command": command}).floor_mentioned is mentioned
+
+
 def test_call_terms_only_from_strings_up_to_300_characters():
     from agent.runtime.auto_authorization import call_terms
 
