@@ -110,7 +110,9 @@ def reasoning_effort_status(config: LLMConfig) -> str:
                  "Gemini 4 Neon and Hydrogen; max uses the model's highest supported level).")
     elif config.provider == "openai-compatible" and is_minimax_endpoint(config.base_url):
         text += ("\nMiniMax applies it as reasoning_effort (low, high, xhigh, max); "
-                 "thinking cannot be turned off, so low is the cheapest setting.")
+                 "thinking cannot be turned off, so low is the cheapest setting. A change during a "
+                 "conversation makes the next request read the whole conversation again without "
+                 "MiniMax's prompt cache.")
     elif config.reasoning_effort == "xhigh":
         text += "\nDeepSeek runs xhigh as high."
     return text

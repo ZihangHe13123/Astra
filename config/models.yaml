@@ -152,7 +152,9 @@ models:
   # 400) and take reasoning_effort low..max, default max; M3 ignores reasoning_effort. Thinking comes
   # back in reasoning_content and is replayed with the assistant message. temperature and top_p are
   # fixed by the server. max_tokens is the recommended max_completion_tokens (M4 allows 262144, the
-  # others 524288); thinking counts toward it.
+  # others 524288); thinking counts toward it. MiniMax writes the effort into its own system block,
+  # ahead of everything Astra sends, so changing it mid-conversation re-reads the conversation once
+  # without the prompt cache.
   MiniMax-M4:
     provider: openai-compatible
     base_url: https://api.minimax.cn/v1

@@ -407,3 +407,44 @@ def test_project_env_key_wins_over_a_stale_shell_key(tmp_path, monkeypatch):
     load_project_env(tmp_path)
     assert os.environ["MINIMAX_API_KEY"] == "fixture-env-key"
     assert os.environ["MINIMAX_GLOBAL_API_KEY"] == "fixture-env-global"
+
+
+# Retired models and the effort cache note ----------------------------------------------------
+
+RETIRED_IDS = ("MiniMax-M2", "MiniMax-M2.1", "MiniMax-M2.1-highspeed", "MiniMax-M2.5", "MiniMax-M2.5-highspeed",
+               "MiniMax-M2.7", "MiniMax-M2.7-highspeed", "M2-her")
+CURRENT_IDS = {"MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M5-preview"}
+LISTING_WITH_RETIRED = {"object": "list", "data": [
+    *LISTING["data"],
+    *({"id": model_id, "object": "model", "created": 1760000000, "owned_by": "minimax"} for model_id in RETIRED_IDS),
+    {"id": "MiniMax-M5-preview", "object": "model", "created": 1799999999, "owned_by": "minimax"},
+]}
+
+
+@pytest.mark.parametrize("route", ["minimax", "minimax-global"])
+def test_listings_leave_out_the_models_minimax_has_retired(monkeypatch, route):
+    client = httpx.AsyncClient
+    monkeypatch.setattr(model_catalog.httpx, "AsyncClient", lambda timeout, **_: client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=LISTING_WITH_RETIRED)),
+        timeout=timeout))
+    provider_id, catalog = run(connections.connect_provider(route, api_key="fixture-region-key"))
+    assert {entry.model_id for entry in catalog.entries if entry.provider_id == provider_id} == CURRENT_IDS
+    # The cached listing read at the next start leaves them out as well; typing one by hand still works.
+    restored = model_catalog.configured_model_catalog()
+    assert {entry.model_id for entry in restored.entries if entry.provider_id == provider_id} == CURRENT_IDS
+    manual = model_catalog.ModelCatalog((), {}).resolve_persisted(f"{provider_id}::MiniMax-M2.5")
+    assert manual is not None and manual.source == "manual"
+
+
+def test_other_hosts_keep_models_named_like_retired_minimax_ones():
+    endpoint = model_catalog.ProviderEndpoint("openrouter", "OpenRouter", models.ModelProfile(
+        "https://openrouter.ai/api/v1", 32_768, api_key_env="", capabilities=frozenset({"streaming"})),
+        inferred=True)
+    entries = model_catalog.entries_from_items(
+        endpoint, [{"id": "MiniMax-M2.5"}, {"id": "minimax/minimax-m2.7"}], source="live")
+    assert {entry.model_id for entry in entries} == {"MiniMax-M2.5", "minimax/minimax-m2.7"}
+
+
+def test_effort_status_says_a_change_restarts_the_minimax_prompt_cache():
+    assert "without MiniMax's prompt cache" in reasoning_effort_status(config())
+    assert "without MiniMax's prompt cache" not in reasoning_effort_status(config("glm-5.3-flash", base_url=OTHER))
