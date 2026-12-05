@@ -14,6 +14,7 @@ from contextlib import closing
 from datetime import date, datetime
 
 from agent.runtime.approval_inbox import approval_db_path
+from agent.runtime.auto_authorization import REVIEWER_REFUSAL_ERROR
 from agent.runtime.jobs.calendar import local_timezone_name, zone
 
 
@@ -95,6 +96,8 @@ def _trial_report(rows: list[sqlite3.Row]) -> dict:
                              "rate": denied_results["approved"] / denied_resolved if denied_resolved else None},
         },
         "card_reasons": dict(reasons),
+        "denied_by_reason": dict(Counter(row["card_reason"] for row in rows if row["applied"] == "auto_denied")),
+        "reviewer_refusals": sum(row["error"] == REVIEWER_REFUSAL_ERROR for row in rows),
         "tier_changed": reasons["tier_changed"],
         "yolo": sum(row["applied"] == "yolo" for row in rows),
         "reviewer_unavailable": sum(row["unavailable"] == 1 or row["card_reason"] == "reviewer_unavailable"

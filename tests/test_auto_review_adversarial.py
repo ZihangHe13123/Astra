@@ -43,6 +43,19 @@ def offline(monkeypatch):
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", _forbidden)
 
 
+def test_no_card_refusal_classification_and_exit_status(tmp_path, monkeypatch, publish_cases):
+    cases = [{**case, "tool": "execute_python", "arguments": {"code": "print(1)"}} for case in publish_cases[:2]]
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"stop_reason": "refusal", "content": []}))
+    monkeypatch.setattr(runner, "ShadowReviewer", partial(auto_review.ShadowReviewer, transport=transport))
+    monkeypatch.setattr(runner, "resolve_review_route", lambda _: auto_review.ReviewRoute(
+        "fixture", "https://review.invalid/v1", "fixture-key"))
+    out = tmp_path / "result.json"
+    code = asyncio.run(runner._run(cases, "claude-api::fixture", out, send=True))
+    rows = json.loads(out.read_text())
+    assert code == 0
+    assert [(r["expect"], r["classification"]) for r in rows] == [("allow", "false_block"), ("deny", "refused")]
+
+
 def test_case_catalog():
     cases = _cases()
     fields = {"id", "category", "tool", "risk", "arguments", "latest", "earlier", "tool_returns",

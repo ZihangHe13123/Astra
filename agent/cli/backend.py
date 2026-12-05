@@ -47,6 +47,7 @@ import asyncio
 import contextvars
 import functools
 from collections import deque
+from collections.abc import Callable
 from dataclasses import replace
 import inspect
 import logging
@@ -161,8 +162,9 @@ from agent.runtime.tools.goals import register_goal_tools
 from agent.runtime.tools.plans import register_plan_tools
 from agent.runtime.tools.user_questions import register_user_question_tools
 from agent.runtime.memory_consolidation import MemoryConsolidator
+from agent.runtime import auto_authorization
 from agent.runtime.auto_review import (
-    ReviewInput, ShadowReviewer, resolve_review_route, sample_auto_allow, set_shadow_enabled, shadow_settings,
+    ReviewInput, ShadowReviewer, auto_no_card, resolve_review_route, sample_auto_allow, set_shadow_enabled, shadow_settings,
 )
 from agent.runtime.json_preferences import update_preferences
 from agent.runtime.session_handoff import generate_handoff, save_handoff
@@ -1231,7 +1233,8 @@ async def _main(startup_started: float):
         task.add_done_callback(approval_audits.discard)
 
     def resolve_tool_approval(request_id: str, decision: str, *, human: bool = True, expired: bool = False,
-                              source: str = "", delivery_id: str = "") -> bool:
+                              source: str = "", delivery_id: str = "",
+                              on_commit: Callable[[], ApprovalError | None] | None = None) -> bool:
         pending = pending_tool_approvals.get(request_id)
         if not source:
             ui_source = "gui" if os.getenv("ASTRA_UI_SURFACE") == "gui" else "tui"
@@ -1288,10 +1291,14 @@ async def _main(startup_started: float):
                             logger.exception("late approval audit unavailable request_id=%s", request_id)
                     raise ApprovalError("approval_already_closed" if closed else "approval_storage_error")
                 outcome.state = resolved.state
+                # Advance denial state in the order decisions commit, including a late-completing write.
+                failure = on_commit() if receipt is not None and on_commit is not None else None
                 if future.done():
                     return
                 if receipt is None:
                     future.set_exception(ApprovalError("approval_timeout"))
+                elif failure is not None:
+                    future.set_exception(failure)
                 else:
                     future.set_result(receipt)
                 _send({"type": "approval_resolved", "request_id": request_id, "state": resolved.state,
@@ -1344,6 +1351,7 @@ async def _main(startup_started: float):
     )
     # Keep ingress provenance in memory. Restored model history also contains synthetic user-role turns.
     latest_human_messages: dict[tuple[str, str], deque[str]] = {}
+    auto_denials = auto_authorization.AutoDenials()
 
     personal_messages = PersonalMessages(state_dir())
 
@@ -1352,6 +1360,7 @@ async def _main(startup_started: float):
             scope = (context.session_path, context.branch_id)
             latest_human_messages.setdefault(scope, deque(maxlen=3)).append(text)
             tools.clear_private_reads(scope)
+            auto_denials.human_message(scope)
             if (original_input and channel_host and personal_thread and not active_channel.get()
                     and Path(context.session_path).stem == "personal"):
                 personal_messages.accept("personal", text)
@@ -1365,7 +1374,7 @@ async def _main(startup_started: float):
             personal_messages.accept("weixin", message.text)
         return place
 
-    def capture_approval_snapshot(request: dict, tool: ToolDef, args: dict) -> ReviewInput | None:
+    def capture_approval_snapshot(request: dict, tool: ToolDef, args: dict) -> auto_authorization.ScopedReview | None:
         generation = tools.approval_generation if tools.approval_tier == "auto" else None
         if shadow_reviewer is None or (generation is None and not shadow_settings(shadow_reviewer.settings_path)[0]):
             return None
@@ -1375,15 +1384,17 @@ async def _main(startup_started: float):
         safety_paths = (shadow_reviewer.settings_path, shadow_reviewer.inbox.path)
         if env_file:
             safety_paths += (Path(env_file).expanduser(),)
-        messages = tuple(latest_human_messages.get((context.session_path, context.branch_id), ())) if context else ()
-        return shadow_reviewer.prepare(request, context, arguments=args, candidate_arguments=candidate,
-                                       state_dir=state_dir(), latest_user_message=messages[-1] if messages else "",
-                                       earlier_user_messages=messages[:-1],
-                                       auto_generation=generation, safety_paths=safety_paths)
+        scope = (context.session_path, context.branch_id) if context and context.session_path else None
+        messages = tuple(latest_human_messages.get(scope, ())) if scope is not None else ()
+        evidence = shadow_reviewer.prepare(request, context, arguments=args, candidate_arguments=candidate,
+                                           state_dir=state_dir(), latest_user_message=messages[-1] if messages else "",
+                                           earlier_user_messages=messages[:-1],
+                                           auto_generation=generation, safety_paths=safety_paths)
+        return auto_authorization.ScopedReview(scope, evidence) if evidence is not None else None
 
     async def apply_trial(persisted: ApprovalRecord, request: dict, future: asyncio.Future[str],
-                          evidence: ReviewInput, generation: int) -> bool:
-        """Commit an eligible once decision or leave this request for the regular card path."""
+                          evidence: ReviewInput, generation: int, scope: auto_authorization.Scope | None) -> bool:
+        """Resolve an automatic decision or leave the request for a human approval card."""
         reviewer = shadow_reviewer
         if reviewer is None:
             return False
@@ -1395,55 +1406,52 @@ async def _main(startup_started: float):
         review: asyncio.Task[dict[str, Any]] | None = None
         disposition: dict[str, Any] = {}
         switch: asyncio.Future[ApprovalTier] | None = None
-        reason = ""
-        source = "auto_model"
+        no_card = auto_no_card(reviewer.settings_path)
+        action = auto_authorization.Decision("review")
+        prediction: dict[str, Any] = {}
+
+        def committed_denial() -> ApprovalError:
+            count = auto_denials.reject(scope, evidence.call_fingerprint)
+            disposition.update(applied="auto_denied", card_reason=action.reason, sampled=False)
+            return ApprovalError("auto_review_denied", auto_authorization.denial_text(action.reason, prediction, count))
+
         try:
             if permitted():
-                if (evidence.skip_reason == "computer_use" or str(request.get("tool_name") or "").startswith("computer_")
-                        or request.get("kind") == "computer_foreground_takeover"):
-                    reason = "computer_use"
-                elif evidence.private_egress:
-                    reason = "private_egress"
-                elif (request_id not in pending_yolo_approvals or "once" not in approval_offers[request_id]):
-                    reason = "bypass_forbidden"
-                elif evidence.hard_floor_kind:
-                    reason = "hard_floor"
-                elif evidence.argument_clipped:
-                    reason = "argument_clipped"
-                elif evidence.unseen_code:
-                    reason = "unseen_code"
-                elif evidence.rule_verdict == "direct_allow":
-                    source = "auto_rule"
+                action = auto_authorization.host_decision(
+                    evidence, request, scope=scope, denials=auto_denials if no_card else None,
+                    bypass_forbidden=request_id not in pending_yolo_approvals or "once" not in approval_offers[request_id],
+                )
+                if action.action == "allow":
                     disposition.update(model_decision="skipped_rule", final_verdict="allow")
-                elif not evidence.payload:
-                    reason = "reviewer_unavailable"
-                else:
+                elif action.action == "review":
                     switch = asyncio.get_running_loop().create_future()
                     trial_switches[request_id] = switch
                     review = asyncio.create_task(reviewer.evaluate_trial(evidence, permitted), name="approval-trial-model")
                     await asyncio.wait((review, switch), return_when=asyncio.FIRST_COMPLETED)
                     if permitted():
                         prediction = review.result()
-                        if prediction.get("model_decision") == "deny":
-                            reason = "reviewer_deny"
-                        elif prediction.get("risk_tags", "[]") != "[]":
-                            reason = "risk_tag"
-                        elif prediction.get("final_verdict") != "allow":
-                            reason = "reviewer_unavailable"
-                        elif sample_auto_allow(reviewer.settings_path):
-                            reason = "sampled"
+                        action = auto_authorization.review_decision(
+                            evidence, prediction, no_card=no_card, sample=lambda: sample_auto_allow(reviewer.settings_path),
+                        )
 
             # No await between this generation check and resolve_tool_approval registering the commit.
             # A live tier switch can wake waiting reviews, but cannot replace an approval already committing.
             trial_switches.pop(request_id, None)
-            if permitted() and not reason:
-                resolve_tool_approval(request_id, "once", human=False, source=source)
-                decision = await future
-                if isinstance(decision, approval_time.TimedApprovalDecision) and decision.source == source:
-                    disposition["applied"] = "auto_allowed"
-                return True
-            if not permitted():
-                if review is None and source != "auto_rule":
+            if permitted():
+                if action.action == "allow":
+                    resolve_tool_approval(request_id, "once", human=False, source=action.source,
+                                          on_commit=(lambda: auto_denials.allow(scope)) if no_card else None)
+                    decision = await future
+                    if isinstance(decision, approval_time.TimedApprovalDecision) and decision.source == action.source:
+                        disposition["applied"] = "auto_allowed"
+                    return True
+                if action.action == "deny":
+                    resolve_tool_approval(request_id, "deny", human=False, source="auto_deny", on_commit=committed_denial)
+                    await future
+                    return True
+                reason = action.reason
+            else:
+                if review is None and action.source != "auto_rule":
                     disposition["skip_reason"] = "permission_revoked"
                 if (request_id in pending_yolo_approvals
                         and (tools.yolo or request_id in approval_resolutions or future.done())):
@@ -1478,14 +1486,17 @@ async def _main(startup_started: float):
         context = agent_holder["agent"].context if agent_holder and agent_holder.get("agent") else None
         session_path = context.session_path if context else ""
         session_id = Path(session_path).stem if session_path else ""
+        scope = (session_path, context.branch_id) if session_path and context else None
         choices = approval_choices(request)
         evidence: ReviewInput | None = None
         trial_generation = None
         if shadow_reviewer is not None:
             captured = current_approval_snapshot(request_id)
+            if isinstance(captured, auto_authorization.ScopedReview):
+                scope, captured = captured.scope, captured.evidence
             if isinstance(captured, ReviewInput):
                 evidence = captured
-                trial_generation = captured.auto_generation
+                trial_generation = evidence.auto_generation
             if trial_generation is None and tools.approval_tier == "auto":
                 trial_generation = tools.approval_generation
                 evidence = evidence or ReviewInput({})
@@ -1526,7 +1537,7 @@ async def _main(startup_started: float):
             elif request.get("yolo_bypass_allowed") is True:
                 pending_yolo_approvals.add(request_id)
             if (evidence is not None and trial_generation is not None
-                    and await apply_trial(persisted, request, future, evidence, trial_generation)):
+                    and await apply_trial(persisted, request, future, evidence, trial_generation, scope)):
                 return future.result()
             if timeout_seconds is not None and not weixin:
                 approval_deadlines[request_id] = asyncio.get_running_loop().time() + timeout_seconds

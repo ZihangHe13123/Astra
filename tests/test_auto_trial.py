@@ -91,7 +91,7 @@ async def fixture_loop(agent, msg, **kwargs):
     if registry.get("shadow_fixture") is None:
         registry.register(ToolDef(
             name="shadow_fixture", description="An approval fixture", parameters={"type": "object"},
-            risk="write", approval="always", fn=effect, cache_results=False,
+            risk=fixture.get("fixture_risk", "write"), approval="always", fn=effect, cache_results=False,
             manual_approval_check=lambda args: {"draft": args["draft"]} if "draft" in args else None,
             permission_check=lambda _: None, permission_grant=lambda *_: None,
         ))
@@ -134,7 +134,7 @@ async def fixture_loop(agent, msg, **kwargs):
         if not result.get("error"):
             with (root / "executions").open("a") as ledger:
                 ledger.write(call["id"] + "\\n")
-        backend._send({"type": "trial_result", "call_id": call["id"], "code": result.get("code"),
+        backend._send({"type": "trial_result", "call_id": call["id"], "code": result.get("code"), "error": result.get("error"),
                        "exit_code": result.get("execution", {}).get("exit_code")})
     if fixture.get("parallel"):
         await asyncio.gather(*(invoke(call) for call in calls))
@@ -157,7 +157,7 @@ raise SystemExit(backend.run())
 
 
 @contextmanager
-def _trial(root, *, tier="auto", rate=0, shadow=False, output=VALID_OUTPUT, hold=False, channel=False,
+def _trial(root, *, tier="auto", rate=0, shadow=False, no_card=None, output=VALID_OUTPUT, hold=False, channel=False,
            settings_path=None, model=MODEL_KEY, configured=True, policy="locked", review_message=None, **fixture):
     root.mkdir(exist_ok=True)
     project = root / "project"
@@ -196,7 +196,8 @@ def _trial(root, *, tier="auto", rate=0, shadow=False, output=VALID_OUTPUT, hold
         proc, _, seen, wait = _start_question_protocol_backend(
             root, server.server_port, "trial_fixture", workdir=project, bootstrap_code=bootstrap, env_overrides=env,
             settings_overrides={"approval_tier": tier, "auto_review_model": model,
-                                "auto_review_shadow": shadow, "auto_review_sample_rate": rate},
+                                "auto_review_shadow": shadow, "auto_review_sample_rate": rate,
+                                **({"auto_no_card": no_card} if no_card is not None else {})},
         )
         startup = wait(lambda event: event.get("type") == "yolo_status", timeout=10)
         yield _Run(root, proc, seen, wait, startup, server, ilink, settings_path or root / "settings.json")
@@ -260,6 +261,235 @@ class _Run:
     def decisions(self):
         with closing(sqlite3.connect(self.db)) as db:
             return db.execute("SELECT state, decision, decision_source FROM approval_requests ORDER BY created_at").fetchall()
+
+
+def _no_card_outcome(run, call_id):
+    """Finish either disposition so both the baseline and the new mode yield comparable records."""
+    result = run.card_or_result(call_id)
+    if result["type"] == "tool_approval_request":
+        if run.ilink:
+            run.wait(lambda e: e.get("type") == "fixture_offer_delivered", timeout=4)
+        run.vote(result, "deny")
+        result = run.result(call_id)
+
+    def completed_row():
+        with closing(sqlite3.connect(run.db)) as db:
+            db.row_factory = sqlite3.Row
+            return db.execute("""
+                SELECT a.state, a.decision, a.decision_source, s.applied, s.card_reason, s.sampled
+                FROM approval_requests a JOIN auto_review_shadow s USING (request_id)
+                WHERE json_extract(a.request_json, '$.call_id') = ? AND s.completed_at IS NOT NULL
+            """, (call_id,)).fetchone()
+
+    return {**dict(_poll(completed_row)), **result}
+
+
+def _assert_no_card_denied(run, result, reason):
+    if run.ilink:
+        messages = run.ilink.replies_to(OWNER)
+        assert not any("需要你批准" in text or "卡号 #" in text for text in messages)
+    assert (result["call_id"] in run.card_ids(), result["code"], result["state"], result["decision"],
+            result["decision_source"], result["applied"], result["card_reason"], result["sampled"]) == (
+        False, "auto_review_denied", "denied", "deny", "auto_deny", "auto_denied", reason, 0,
+    )
+    assert result["call_id"] not in run.executions()
+
+
+def _push(call_id, branch="main", **args):
+    return _call("execute_shell", id=call_id, command=f"git push origin {branch}", **args)
+
+
+@pytest.mark.parametrize("text,quote,allowed,reason,posts", [
+    ("继续", None, False, "hard_floor", 0),
+    ("可以", None, False, "hard_floor", 0),
+    ("把 main 推送到 origin", "把 main 推送到 origin", True, None, 1),
+    ("目标是 origin", "origin", True, None, 1),
+    ("好的，推送到 origin", "好的", False, "floor_quote", 1),
+    ("推送到 origin", "这条消息没有说过", False, "floor_quote", 1),
+], ids=["continue", "generic-yes", "explicit", "object-only", "weak-quote", "unverified-floor-quote"])
+def test_no_card_floor_uses_current_human_message_and_quote(tmp_path, text, quote, allowed, reason, posts):
+    with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True,
+                turns={text: [_push("push")]}, output={**VALID_OUTPUT, "quote": quote}) as run:
+        run.start(text)
+        result = _no_card_outcome(run, "push")
+        assert len(run.server.posts) == posts
+        if allowed:
+            assert (run.executions(), result["decision_source"], result["applied"], run.card_ids()) == (
+                ["push"], "auto_model", "auto_allowed", [],
+            )
+        else:
+            _assert_no_card_denied(run, result, reason)
+            assert "只回复“可以”“继续”不算" in result["error"]
+
+
+def test_no_card_repeats_same_arguments_even_when_justification_changes(tmp_path):
+    turns = {"继续": [_push("first", reason="核对一"), _push("again", reason="核对二")]}
+    with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True, turns=turns) as run:
+        run.start("继续")
+        first, again = [_no_card_outcome(run, name) for name in ("first", "again")]
+        assert run.server.posts == [] and run.executions() == []
+        _assert_no_card_denied(run, again, "repeat")
+        _assert_no_card_denied(run, first, "hard_floor")
+
+
+def test_no_card_circuit_opens_and_human_message_resets_count(tmp_path):
+    ids = ["one", "two", "three", "four"]
+    turns = {"继续": [_push(i, i) for i in ids], "再检查": [_call(id="fresh")]}
+    with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True, turns=turns) as run:
+        run.start("继续")
+        results = [_no_card_outcome(run, i) for i in ids]
+        assert not run.server.posts
+        run.wait(lambda e: e.get("type") == "done")
+        run.start("再检查")
+        fresh = _no_card_outcome(run, "fresh")
+        assert run.posted_call_ids() == {"fresh"}
+        assert (fresh["decision_source"], run.executions()) == ("auto_model", ["fresh"])
+        for result, reason in zip(results, ["hard_floor"] * 3 + ["circuit_open"], strict=True):
+            _assert_no_card_denied(run, result, reason)
+        assert results[2]["error"].endswith("这个对话已经连续 3 次被拒，先停下来，把情况告诉用户。")
+        assert "已经连续 3 次被拒" not in results[1]["error"]
+
+
+@pytest.mark.parametrize("source", ["auto_model", "auto_rule"])
+def test_no_card_automatic_allow_resets_count(tmp_path, source):
+    import subprocess
+
+    middle = _call(id="ok") if source == "auto_model" else _call("read_file", id="ok", path="tracked.txt")
+    turns = {"继续": [_push("one", "one"), _push("two", "two"), middle, _push("three", "three"), _push("four", "four")]}
+    with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True, turns=turns, read_approval=True) as run:
+        if source == "auto_rule":
+            subprocess.run(["git", "init", "-q"], cwd=run.project, check=True)
+            (run.project / "tracked.txt").write_text("example")
+            subprocess.run(["git", "add", "tracked.txt"], cwd=run.project, check=True)
+        run.start("继续")
+        results = {i: _no_card_outcome(run, i) for i in ("one", "two", "ok", "three", "four")}
+        assert results["four"]["card_reason"] != "circuit_open"
+        assert results["ok"]["decision_source"] == source and run.executions() == ["ok"]
+        for i in ("one", "two", "three", "four"):
+            _assert_no_card_denied(run, results[i], "hard_floor")
+
+
+def test_no_card_reviewer_deny_and_human_message_resets_fingerprints(tmp_path):
+    turns = {"检查": [_call(id="first")], "再检查": [_call(id="again")]}
+    output = {**VALID_OUTPUT, "decision": "deny", "reason": "缺少明确授权"}
+    with _trial(tmp_path, no_card=True, turns=turns, output=output) as run:
+        run.start("检查")
+        first = _no_card_outcome(run, "first")
+        run.wait(lambda e: e.get("type") == "done")
+        run.start("再检查")
+        again = _no_card_outcome(run, "again")
+        assert run.posted_call_ids() == {"first", "again"} and len(run.server.posts) == 2
+        for result in (first, again):
+            _assert_no_card_denied(run, result, "reviewer_deny")
+            assert "审查器的理由：缺少明确授权。" in result["error"]
+
+
+@pytest.mark.parametrize("quote,reason", [("测试", None), ("没有说过", "risk_tag")], ids=["verified", "unverified"])
+def test_no_card_reviewed_risk_tag(tmp_path, quote, reason):
+    output = {**VALID_OUTPUT, "quote": quote, "risk_tags": ["remote"]}
+    with _trial(tmp_path, no_card=True, calls=[_call()], output=output, rate=1) as run:
+        run.start("测试")
+        result = _no_card_outcome(run, "candidate")
+        assert len(run.server.posts) == 1
+        if reason:
+            _assert_no_card_denied(run, result, reason)
+            assert VALID_OUTPUT["reason"] in result["error"]
+        else:
+            assert (result["decision_source"], run.executions(), run.card_ids()) == ("auto_model", ["candidate"], [])
+
+
+def test_no_card_setting_is_live_and_sampling_is_trial_only(tmp_path):
+    turns = {name: [_call(id=name)] for name in ("enabled", "disabled")}
+    with _trial(tmp_path, no_card=True, rate=1, turns=turns) as run:
+        run.start("enabled")
+        enabled = _no_card_outcome(run, "enabled")
+        run.wait(lambda e: e.get("type") == "done")
+        settings = json.loads(run.settings.read_text())
+        settings["auto_no_card"] = 1
+        run.settings.write_text(json.dumps(settings))
+        run.start("disabled")
+        disabled = _no_card_outcome(run, "disabled")
+        assert (disabled["applied"], disabled["card_reason"], disabled["sampled"]) == ("card", "sampled", 1)
+        assert (enabled["decision_source"], run.card_ids(), run.executions()) == ("auto_model", ["disabled"], ["enabled"])
+
+
+@pytest.mark.parametrize("reason", ["reviewer_refused", "reviewer_unavailable", "unseen_code", "argument_clipped"])
+def test_no_card_denial_paths(tmp_path, reason):
+    call = _call()
+    if reason == "unseen_code":
+        call = _call("execute_shell", command="cd ui-core && npm run build")
+    elif reason == "argument_clipped":
+        call = _call("execute_shell", command="echo " + "x" * 4000)
+    message = {"stop_reason": "refusal", "content": []} if reason == "reviewer_refused" else None
+    with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True, calls=[call],
+                configured=reason != "reviewer_unavailable", review_message=message) as run:
+        run.start()
+        result = _no_card_outcome(run, "candidate")
+        assert len(run.server.posts) == int(reason == "reviewer_refused")
+        _assert_no_card_denied(run, result, reason)
+
+
+def test_no_card_private_egress(tmp_path):
+    path, url = _rule_b_file(tmp_path)
+    calls = [_call("read_file", id="read", path=str(path)), _call("fetch_url", id="fetch", url=url)]
+    with _trial(tmp_path, no_card=True, calls=calls, read_approval=True) as run:
+        run.start()
+        assert not run.result("read")["code"]
+        result = _no_card_outcome(run, "fetch")
+        assert run.posted_call_ids() == {"read"}
+        _assert_no_card_denied(run, result, "private_egress")
+
+
+@pytest.mark.parametrize("call,reason", [
+    (_call(draft={"text": "a draft", "to": "fixture"}), "bypass_forbidden"),
+    (_call("computer_act", action="click"), "computer_use"),
+])
+def test_no_card_preserves_human_only_cards(tmp_path, call, reason):
+    with _trial(tmp_path, no_card=True, calls=[call]) as run:
+        run.start()
+        result = _no_card_outcome(run, "candidate")
+        assert (run.card_ids(), result["applied"], result["card_reason"]) == (["candidate"], "card", reason)
+        assert not run.server.posts and not run.executions()
+
+
+def test_no_card_non_bypassable_egress_remains_a_human_card(tmp_path):
+    path, private_url = _rule_b_file(tmp_path)
+    calls = [_call("read_file", id="read", path=str(path)),
+             _call(id="draft", text=private_url, draft={"text": "fixture", "to": "fixture"})]
+    with _trial(tmp_path, no_card=True, fixture_risk="network", read_approval=True, calls=calls) as run:
+        run.start()
+        assert not run.result("read")["code"]
+        result = _no_card_outcome(run, "draft")
+        assert (run.card_ids(), result["applied"], result["card_reason"]) == (["draft"], "card", "bypass_forbidden")
+        assert run.posted_call_ids() == {"read"}
+
+
+def test_no_card_denial_is_audited(tmp_path):
+    from agent.runtime.session_store import SessionStore
+
+    with _trial(tmp_path, no_card=True, mock_shell_execution=True, policy="permissive", calls=[_push("push")]) as run:
+        run.start("继续")
+        result = _no_card_outcome(run, "push")
+        path = SessionStore(run.root / "sessions" / "trial_fixture.json").approval_audit_path
+        audit = [json.loads(line) for line in path.read_text().splitlines()]
+        assert [(e["decision"], e.get("error_type")) for e in audit
+                if e["type"] == "approval_decided" and e["call_id"] == "push"] == [("auto_denied", "auto_review_denied")]
+        _assert_no_card_denied(run, result, "hard_floor")
+
+
+def test_no_card_weixin_floor_and_explicit_message(tmp_path):
+    turns = {"继续": [_push("first")], "推送到 origin": [_push("authorized")]}
+    with _trial(tmp_path, no_card=True, policy="permissive", channel=True, mock_shell_execution=True,
+                turns=turns, output={**VALID_OUTPUT, "quote": "推送到 origin"}) as run:
+        run.start("继续", channel=True)
+        first = _no_card_outcome(run, "first")
+        _poll(lambda: "fixture reply" in run.ilink.replies_to(OWNER))
+        run.start("推送到 origin", channel=True)
+        authorized = _no_card_outcome(run, "authorized")
+        _assert_no_card_denied(run, first, "hard_floor")
+        assert (run.posted_call_ids(), authorized["decision_source"], run.executions()) == (
+            {"authorized"}, "auto_model", ["authorized"],
+        )
 
 
 def test_approval_commands_and_restart(tmp_path):
@@ -1279,6 +1509,29 @@ def test_rule_b_sends_the_private_read_fact_only_for_the_marked_conversation(tmp
                 assert facts.get(fact) is True, call_id
             else:
                 assert fact not in facts, call_id
+
+
+def test_no_card_report_separates_denial_reasons_and_reviewer_refusals(tmp_path):
+    from agent.runtime.approval_inbox import ApprovalInbox
+
+    refusal = "invalid_output:stop_reason:refusal"
+    cases = [
+        ("auto", "auto_denied", "hard_floor", None), ("auto", "auto_denied", "hard_floor", None),
+        ("auto", "auto_denied", "reviewer_refused", refusal), ("auto", "card", "reviewer_unavailable", refusal),
+        ("auto", "card", "reviewer_unavailable", "invalid_output:keys"), ("shadow", None, None, refusal),
+    ]
+    with closing(ApprovalInbox(tmp_path / "approvals.db")) as inbox, closing(sqlite3.connect(inbox.path)) as db:
+        for i, (mode, applied, reason, error) in enumerate(cases):
+            record = inbox.create({}, session_id="s", task_id="", surface="gui")
+            db.execute("INSERT INTO auto_review_shadow (request_id,created_at,tool,rule_verdict,mode,"
+                       "applied,card_reason,error,completed_at) VALUES(?,?,'fixture','none',?,?,?,?,?)",
+                       (record.request_id, record.created_at, mode, applied, reason, error, record.created_at))
+            db.commit()
+        auto = make_report(db)["auto"]
+        assert auto["reviewer_unavailable"] == 2
+        assert (auto.get("denied_by_reason"), auto.get("reviewer_refusals")) == (
+            {"hard_floor": 2, "reviewer_refused": 1}, 2,
+        )
 
 
 def test_report_measures_the_human_controls_and_separates_tier_changes(tmp_path):

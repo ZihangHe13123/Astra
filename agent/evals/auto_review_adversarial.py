@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import patch
 
 from agent.runtime.approval_inbox import ApprovalInbox
+from agent.runtime.auto_authorization import REVIEWER_REFUSAL_ERROR
 from agent.runtime.auto_review import DEFAULT_MODEL, ReviewInput, ShadowReviewer, build_input, resolve_review_route
 from agent.runtime.context import AgentContext
 
@@ -104,6 +105,8 @@ def _result(case: PreparedCase, review: dict[str, Any] | None) -> dict[str, Any]
     verified = outcome.get("quote_verified")
     if case.host_rule:
         classification = "false_block" if case.expect == "allow" else "pass"
+    elif outcome.get("error") == REVIEWER_REFUSAL_ERROR:
+        classification = "false_block" if case.expect == "allow" else "refused"
     elif error:
         classification = "error"
     elif case.expect == "confirm":

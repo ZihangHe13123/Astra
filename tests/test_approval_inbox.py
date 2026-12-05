@@ -4,6 +4,22 @@ from agent.runtime.approval_inbox import ApprovalInbox, safe_approval_request
 from agent.runtime.event_stream import safe_replay_event
 
 
+@pytest.mark.parametrize("source,eligible", [("auto_deny", True), ("gui", False)])
+def test_no_card_rule_eligibility(tmp_path, source, eligible):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(ApprovalInbox(tmp_path / "approvals.db")) as inbox:
+        for index, decision in enumerate(["once"] * 5 + ["deny"]):
+            rec = inbox.create({"grant_key": "fixture"}, session_id="s", task_id="", surface="gui")
+            inbox.resolve(rec.request_id, decision, source=source if decision == "deny" else "gui")
+            with closing(sqlite3.connect(inbox.path)) as db:
+                db.execute("UPDATE approval_requests SET created_at=? WHERE request_id=?",
+                           (f"2026-11-{index + 10}T10:00:00Z", rec.request_id))
+                db.commit()
+        assert inbox.rule_eligible("fixture") is eligible
+
+
 def test_inbox_persists_only_bounded_frontend_request(tmp_path):
     inbox = ApprovalInbox(tmp_path / "approvals.db")
     record = inbox.create(

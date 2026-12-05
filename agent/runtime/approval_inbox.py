@@ -31,15 +31,16 @@ class ApprovalError(Exception):
     """A broker outcome that must reach the agent before either permission gate grants."""
 
     messages = {
+        "auto_review_denied": "[auto 审查拒绝] 这次调用没有执行。",
         "approval_timeout": "用户在时限内未回复，并非拒绝，不要自动重试，等用户回来再问",
         "approval_already_closed": "这张审批已经结束，需要重新请求",
         "approval_pending_elsewhere": "这张审批正在另一个 Astra 里等待处理，请在那边作答。",
         "approval_storage_error": "审批记录未能确认，本次调用未执行",
     }
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, message: str | None = None):
         self.code = code
-        super().__init__(self.messages[code])
+        super().__init__(self.messages[code] if message is None else message)
 
 
 PENDING_APPROVAL_STATES = frozenset({"pending"})
@@ -536,7 +537,7 @@ class ApprovalInbox:
             rows = db.execute(
                 """SELECT state, substr(created_at, 1, 10) AS day FROM approval_requests
                    WHERE json_extract(request_json, '$.grant_key')=? AND state IN ('approved', 'denied')
-                     AND COALESCE(decision_source, '') NOT IN ('auto_model', 'auto_rule')""",
+                     AND COALESCE(decision_source, '') NOT IN ('auto_model', 'auto_rule', 'auto_deny')""",
                 (str(grant_key),),
             ).fetchall()
         if any(row["state"] == "denied" for row in rows):

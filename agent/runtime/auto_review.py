@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from agent.channels.approvals import hide_credentials
+from agent.runtime.auto_authorization import authorization_terms, call_fingerprint, mentions_authorization
 from agent.cli.model_catalog import configured_model_catalog
 from agent.cli.model_preferences import model_settings_path
 from agent.runtime.anthropic_provider import _headers, _request_proxy_for_url
@@ -266,6 +267,9 @@ class ReviewInput:
     private_egress: bool = False
     argument_clipped: bool = False
     unseen_code: bool = False
+    call_fingerprint: str = ""
+    floor_mentioned: bool = False
+    authorization_terms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, repr=False)
@@ -302,6 +306,10 @@ def shadow_settings(path: Path) -> tuple[bool, str, str]:
     generation = settings.get(_CONSENT_KEY, "")
     return (settings.get("auto_review_shadow") is True, model if isinstance(model, str) else "",
             generation if isinstance(generation, str) else "")
+
+
+def auto_no_card(path: Path) -> bool:
+    return _read_settings(path).get("auto_no_card") is True
 
 
 def auto_sample_rate(path: Path) -> float:
@@ -2116,7 +2124,10 @@ class ShadowReviewer:
                                state_dir=state_dir, latest_user_message=latest_user_message,
                                earlier_user_messages=earlier_user_messages,
                                trial=auto_generation is not None, safety_paths=safety_paths)
+        terms = authorization_terms(evidence.hard_floor_kind, arguments) if evidence.hard_floor_kind else ()
         return replace(evidence, consent=(model, generation), auto_generation=auto_generation,
+                       call_fingerprint=call_fingerprint(request["tool_name"], arguments) if "tool_name" in request else "",
+                       authorization_terms=terms, floor_mentioned=mentions_authorization(latest_user_message, terms),
                        private_egress=request.get("_private_egress") is True)
 
     def enqueue(self, card: ApprovalRecord, evidence: ReviewInput) -> None:

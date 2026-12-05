@@ -635,7 +635,8 @@ class ToolRegistry:
             if exc.code != "approval_already_closed":
                 await self._audit_approval({
                     "type": "approval_decided", "request_id": request_id, "call_id": call_id, "tool_name": tool.name,
-                    "decision": "timed_out" if exc.code == "approval_timeout" else "error", "error_type": exc.code,
+                    "decision": {"approval_timeout": "timed_out", "auto_review_denied": "auto_denied"}.get(exc.code, "error"),
+                    "error_type": exc.code,
                     "source": "timer" if exc.code == "approval_timeout" else "backend",
                     "duration_ms": int((time.time() - asked_at) * 1000),
                 })
