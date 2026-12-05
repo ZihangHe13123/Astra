@@ -2626,8 +2626,10 @@ async def _main(startup_started: float):
         ]
         _send({"type": "model_info", "model": llm.config.model,
                "model_key": current_model_key,
-               "reasoning_effort": (llm.config.reasoning_effort
-                                    if applies_reasoning_effort(llm.config.provider, llm.config.model) else None),
+               "reasoning_effort": (llm.config.reasoning_effort if applies_reasoning_effort(
+                   llm.config.provider, llm.config.model,
+                   base_url=llm.config.base_url, reasoning_levels=llm.config.reasoning_levels,
+               ) else None),
                "code_mode": agent.code_mode,
                "personas": personas,
                "models": [entry.to_event(current=entry.key == current_model_key)

@@ -144,6 +144,55 @@ models:
       max_tokens: 65536
       top_p: 0.95
 
+  # MiniMax — OpenAI-compatible Chat Completions (checked 2026-12-06):
+  # https://platform.minimax.cn/docs/api-reference/text-openai-api (mainland China, keys from
+  # platform.minimax.cn) and https://platform.minimax.io/docs/api-reference/text-openai-api (global).
+  # A global key uses the same profiles with MINIMAX_BASE_URL=https://api.minimax.io/v1, or the
+  # "MiniMax · Global" connection. M4 and M3.1-Flash always think (thinking.type=disabled returns
+  # 400) and take reasoning_effort low..max, default max; M3 ignores reasoning_effort. Thinking comes
+  # back in reasoning_content and is replayed with the assistant message. temperature and top_p are
+  # fixed by the server. max_tokens is the recommended max_completion_tokens (M4 allows 262144, the
+  # others 524288); thinking counts toward it.
+  MiniMax-M4:
+    provider: openai-compatible
+    base_url: https://api.minimax.cn/v1
+    base_url_env: MINIMAX_BASE_URL
+    api_key_env: MINIMAX_API_KEY
+    catalog_provider: minimax
+    provider_label: MiniMax API
+    context_limit: 1000000
+    capabilities: [tools, reasoning, thinking-required, vision, streaming]
+    reasoning_levels: [low, medium, high, xhigh, max]
+    generation:
+      max_tokens: 131072
+
+  MiniMax-M3.1-Flash:
+    provider: openai-compatible
+    base_url: https://api.minimax.cn/v1
+    base_url_env: MINIMAX_BASE_URL
+    api_key_env: MINIMAX_API_KEY
+    catalog_provider: minimax
+    provider_label: MiniMax API
+    context_limit: 1000000
+    capabilities: [tools, reasoning, thinking-required, vision, streaming]
+    reasoning_levels: [low, medium, high, xhigh, max]
+    generation:
+      max_tokens: 131072
+
+  # Legacy on MiniMax's price list. thinking-required here only keeps Astra from sending a
+  # disable flag that MiniMax does not take in that form; M3 thinks by default.
+  MiniMax-M3:
+    provider: openai-compatible
+    base_url: https://api.minimax.cn/v1
+    base_url_env: MINIMAX_BASE_URL
+    api_key_env: MINIMAX_API_KEY
+    catalog_provider: minimax
+    provider_label: MiniMax API
+    context_limit: 1000000
+    capabilities: [tools, reasoning, thinking-required, vision, streaming]
+    generation:
+      max_tokens: 131072
+
   # Google AI Studio — Gemini 4 family (native v1beta REST transport).
   # Unified 1M context window; synchronous output defaults to 64K tokens.
   # Sampling parameters (temperature/top_p/top_k) are deprecated on Gemini 4.

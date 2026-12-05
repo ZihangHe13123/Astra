@@ -227,7 +227,10 @@ class WeixinCommands:
         """Said when the model WeChat's next reply goes to takes no effort, so a setting that changes nothing is
         not a mystery."""
         entry = self._models.answering("weixin") if self._models is not None else None
-        if entry is None or applies_reasoning_effort(entry.profile.provider, entry.model_id):
+        if entry is None or applies_reasoning_effort(
+            entry.profile.provider, entry.model_id,
+            base_url=entry.base_url, reasoning_levels=entry.profile.reasoning_levels,
+        ):
             return ""
         return f"（{entry.model_id} 不调推理强度，这个设置在换成支持的模型后才起作用。）"
 

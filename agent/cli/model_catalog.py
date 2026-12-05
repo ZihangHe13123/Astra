@@ -13,9 +13,10 @@ from typing import Any
 import httpx
 
 from agent.runtime.deepseek import LEGACY_DEEPSEEK_MODELS, canonical_deepseek_model
+from agent.runtime.minimax import is_minimax_endpoint
 
 from . import model_cache
-from .provider_connections import ROUTES, read_connections, record_profile
+from .provider_connections import ROUTES, minimax_endpoint_profile, read_connections, record_profile
 
 from .local_omlx import local_omlx_provider_spec
 from .models import (
@@ -366,6 +367,14 @@ def provider_endpoints() -> tuple[ProviderEndpoint, ...]:
                 reasoning_levels=EFFORTS,
                 catalog_provider=provider_id,
                 provider_label=profile.provider_label,
+            )
+        elif is_minimax_endpoint(profile.base_url):
+            generic = minimax_endpoint_profile(
+                profile.base_url,
+                api_key_env=profile.api_key_env,
+                api_key_resolver=profile.api_key_resolver,
+                provider_id=provider_id,
+                label=profile.provider_label,
             )
         else:
             generic = ModelProfile(profile.base_url, 32_768, provider=profile.provider,
