@@ -11,6 +11,7 @@ import pytest
 from agent.channels.base import ChannelMessage
 from agent.channels.router import active_channel
 from agent.cli import data_commands
+from agent.runtime.auto_authorization import AutoDenials
 from agent.runtime.jobs.store import JobStore
 from agent.runtime.jobs.thread import thread_recorder
 from test_backend_memory_consolidation import HeldModel
@@ -144,7 +145,7 @@ def test_only_owner_weixin_dm_counts_and_synthetic_turns_and_job_results_do_not(
     context = SimpleNamespace(session_path=str(tmp_path / "personal.json"), branch_id="main",
                               add_assistant=Mock(), save_async=AsyncMock())
     recorder = PersonalMessages(home)
-    ns = dict(vars(backend), latest_human_messages={}, tools=Mock(), channel_host=True, personal_thread=True,
+    ns = dict(vars(backend), latest_human_messages={}, auto_denials=AutoDenials(), tools=Mock(), channel_host=True, personal_thread=True,
               personal_messages=recorder, channel_manager_holder={"manager": SimpleNamespace(
                   weixin=lambda: SimpleNamespace(owner=lambda: "me"))}, launching={"messages": 0},
               _launch_message_now=AsyncMock(return_value=True), _window=lambda: SimpleNamespace(context=context))

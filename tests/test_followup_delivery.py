@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agent.cli.jobs_commands import execute_jobs_command
+from agent.runtime.auto_authorization import AutoDenials
 from agent.runtime.jobs.calendar import set_quiet_hours
 from agent.runtime.jobs.delivery import JobDelivery
 from agent.runtime.jobs.store import note_interaction
@@ -286,7 +287,7 @@ def test_weixin_router_attaches_only_on_the_owners_private_turn(store, tmp_path,
             notes.append(attach_note(store, NOW))
             yield {"type": "done", "content": "你好"}
     recorder = PersonalMessages(store.jobs.home)
-    ns = dict(vars(backend), latest_human_messages={}, tools=Mock(), channel_host=True, personal_thread=True,
+    ns = dict(vars(backend), latest_human_messages={}, auto_denials=AutoDenials(), tools=Mock(), channel_host=True, personal_thread=True,
               personal_messages=recorder, channel_manager_holder={"manager": SimpleNamespace(
                   weixin=lambda: SimpleNamespace(owner=lambda: "me"))})
     backend_functions(ns, ["remember_human_message", "remember_weixin_message"])

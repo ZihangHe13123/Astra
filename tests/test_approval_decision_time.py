@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -52,7 +53,7 @@ def _backend(inbox, durable_io, send, *, channel="", chat=None):
         return fn(*args, **kwargs)
     ns = dict(approval_time=approval_time, asyncio=asyncio, logger=logging.getLogger(__name__), os=os, time=time,
               channel_approvals=SimpleNamespace(APPROVAL_SECONDS=300), ChatApprovalOutcome=ChatApprovalOutcome,
-              ApprovalError=ApprovalError,
+              ApprovalError=ApprovalError, Callable=Callable,
               TERMINAL_APPROVAL_STATES=TERMINAL_APPROVAL_STATES, APPROVAL_DECISIONS=APPROVAL_DECISIONS,
               creating_approvals=set(), approval_audits=set(), approval_deadlines={}, approval_offers={},
               pending_tool_approvals={}, pending_yolo_approvals=set(), pending_foreground_approvals=set(), pending_human_choices={},
