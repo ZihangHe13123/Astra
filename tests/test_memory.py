@@ -574,3 +574,23 @@ def test_react_prompt_reinjects_memory_after_compression_without_mutating_contex
     assert "agent-memory" not in agent.context.system_prompt
     assert agent.context.messages[0]["content"] == "hello"
     assert "api_content" not in agent.context.messages[0]
+
+
+_FAKE_DEEPSEEK = "sk-" + "0123456789abcdef" * 2
+
+
+@pytest.mark.parametrize("text", [
+    pytest.param(f"新密钥{_FAKE_DEEPSEEK}", id="key-after-chinese"),
+    pytest.param(f"key {_FAKE_DEEPSEEK}已经换了", id="key-before-chinese"),
+    pytest.param("我的api_key=Zx81Zx81Zx81", id="assignment-after-chinese"),
+    pytest.param("请求头Bearer Zx81Zx81Zx81Zx81Zx81", id="bearer-after-chinese"),
+    pytest.param(f"key {_FAKE_DEEPSEEK} done", id="key-after-space-unchanged"),
+])
+def test_core_memory_rejects_secrets_next_to_chinese_text(tmp_path, text):
+    with pytest.raises(ValueError, match="secret or credential"):
+        MemoryStore(tmp_path / "memory.db").add_core("memory", text)
+
+
+def test_core_memory_keeps_ordinary_hyphenated_words(tmp_path):
+    text = "用户在用sklearn和task-runner-v2，偏好desk-top布局，问过ask-questions-first"
+    assert MemoryStore(tmp_path / "memory.db").add_core("memory", text)["content"] == text

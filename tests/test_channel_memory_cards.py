@@ -88,3 +88,26 @@ def test_chat_registration_respects_the_channels_smaller_memory_card_limit():
     [prompt] = prompts
     assert len(prompt) <= Chat.approval_prompt_limit and prompt.endswith("卡号 #AB12")
     assert "对象：忘记 #12345678 简短摘要\n范围：全局记忆" in prompt
+
+
+_FAKE_KEY = "sk-ant-api03-" + "Q7rM2xV9-Lp4_Tz8" * 6 + "AA"
+
+
+@pytest.mark.parametrize("field,value,line", [
+    pytest.param("operation", f"轮换 {_FAKE_KEY}", "需要你批准：轮换 sk-ant-a…", id="title-from-operation"),
+    pytest.param("agent_reason", f"用户给的令牌{_FAKE_KEY}", "原因：用户给的令牌sk-ant-a…", id="agent-reason"),
+    pytest.param("action_label", f"Revoke {_FAKE_KEY}", "将点击：Revoke sk-ant-a…", id="action-label"),
+    pytest.param("scope", f"项目记忆（{_FAKE_KEY}）", "范围：项目记忆（sk-ant-a…）", id="memory-scope"),
+])
+def test_chat_card_hides_credentials_in_every_free_text_line(field, value, line):
+    request = {"kind": "memory_forget" if field == "scope" else "file_write", "target": "example.txt", field: value}
+    lines = approval_prompt(request, 60).splitlines()
+    assert line in lines and _FAKE_KEY not in "\n".join(lines)
+
+
+def test_chat_card_keeps_ordinary_free_text_lines():
+    plain = "sk-learn、task-123、desk-top、risk-assessment-2024-q3-report-final"
+    request = {"kind": "memory_forget", "approval_title": plain, "scope": plain, "action_label": plain,
+               "agent_reason": plain, "target": "example.txt"}
+    assert approval_prompt(request, 60).splitlines()[:5] == [
+        f"需要你批准：{plain}", f"范围：{plain}", f"将点击：{plain}", "example.txt", f"原因：{plain}"]

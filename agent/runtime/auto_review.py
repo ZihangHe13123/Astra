@@ -2237,8 +2237,10 @@ def build_input(request: Mapping[str, Any], context: AgentContext | None, *,
             text = _stringify(value)
             limit = _EXECUTION_LIMIT if execute and key in {"command", "code"} else _ARGUMENT_LIMIT
             argument_clipped = argument_clipped or len(text) > limit
-            terms.update(_locations(key, text))
             candidate[key] = _clip_argument(text, limit)
+            # Locations come from the argument text the reviewer reads. Scanning a long argument in full took time
+            # that grew with the square of its longest run of word characters.
+            terms.update(_locations(key, candidate[key]))
 
     messages = context.messages if context else []
     results = [(step, _message_text(message)) for step, message in enumerate(messages, 1) if message.get("role") == "tool"]

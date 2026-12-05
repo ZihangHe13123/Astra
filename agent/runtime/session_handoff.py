@@ -22,13 +22,15 @@ if TYPE_CHECKING:
     from .task_store import TaskStore
 
 
+# Python's \b counts Chinese characters as word characters, so these start after anything but an ASCII letter,
+# digit or _, the same boundary as the outbound redaction in agent/channels/approvals.py.
 _HANDOFF_SECRET_PATTERNS = (
     re.compile(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
         re.IGNORECASE | re.DOTALL,
     ),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"\b(?:api[_ -]?key|access[_ -]?token|secret)\s*[:=]\s*\S+", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:api[_ -]?key|access[_ -]?token|secret)\s*[:=]\s*\S+", re.IGNORECASE),
 )
 
 

@@ -60,11 +60,13 @@ USER_CORE_CHAR_LIMIT = 1375
 CORE_CHAR_LIMITS = {"memory": MEMORY_CORE_CHAR_LIMIT, "user": USER_CORE_CHAR_LIMIT}
 ENTRY_DELIMITER = "\n§\n"
 LIFECYCLE_MATURITY = {"provisional": 0, "confirmed": 1, "stable": 2}
+# Python's \b counts Chinese characters as word characters, so these start after anything but an ASCII letter,
+# digit or _, the same boundary as the outbound redaction in agent/channels/approvals.py.
 _SECRET_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", re.IGNORECASE),
-    re.compile(r"\b(?:api[_ -]?key|access[_ -]?token|secret)\s*[:=]\s*\S+", re.IGNORECASE),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"(?<![A-Za-z0-9_])(?:api[_ -]?key|access[_ -]?token|secret)\s*[:=]\s*\S+", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{16,}"),
 )
 
 

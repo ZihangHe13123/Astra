@@ -36,7 +36,8 @@ _ARG_VALUE = rf"""(?:{_QUOTED}|[^\s"';&|]+)"""
 # Keep an already-redacted known key prefix readable on existing WeChat cards.
 _ENV_VALUE = rf"(?![^\s;&|]*…(?=[\s;&|]|$)){_ARG_VALUE}"
 # Python's \b counts Chinese characters as word characters, so a key written right after Chinese text
-# (密钥sk-…) had no boundary; known key prefixes start after anything but an ASCII letter, digit or _.
+# (密钥sk-…) had no boundary; known key prefixes, bearer/basic, export and os.environ start after anything but an
+# ASCII letter, digit or _.
 _KEY_START = r"(?<![A-Za-z0-9_])"
 # An sk- key whose first five characters hold - or _ (sk-ant-api03-, sk-proj-, sk-None-, sk-or-v1-) needs at
 # least 32 characters after sk- and an uppercase letter or digit among the first 64, so lowercase hyphenated
@@ -45,19 +46,25 @@ _SK_LABELLED = r"sk-(?=[A-Za-z0-9_-]{32})(?=[A-Za-z0-9_-]{0,63}?[A-Z0-9])[A-Za-z
 _HIDE = (
     ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)",
                                re.DOTALL), "[私钥]"),
-    ("authorization", re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 …"),
+    ("authorization", re.compile(r"(?i)" + _KEY_START + r"(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 …"),
     ("key_prefix", re.compile(_KEY_START + r"(sk-[A-Za-z0-9]{5}|" + _SK_LABELLED
                               + r"|ghp_|gho_|github_pat_|xox[abprs]-|AKIA)[A-Za-z0-9_-]{8,}"), r"\1…"),
     ("url_credentials", re.compile(r"(://[^/\s:@]+:)[^@\s/]+@"), r"\1…@"),
-    ("python_env", re.compile(rf"""(\bos\.environ\s*\[\s*{_QUOTED}\s*\]\s*=\s*)[rubfRUBF]*{_PYTHON_STRING}"""),
-     r"\1…"),
-    ("python_literal", re.compile(rf"(?i)(\b\w*(?:token|secret|key|password)\w*\s*(?::\s*str\s*)?=\s*)"
+    ("python_env", re.compile(rf"""({_KEY_START}os\.environ\s*\[\s*{_QUOTED}\s*\]\s*=\s*)"""
+                              rf"[rubfRUBF]*{_PYTHON_STRING}"), r"\1…"),
+    # The name before = is a whole run of word characters holding a keyword. Checking the run once keeps this linear;
+    # \w*(?:token|…)\w* rescanned the rest of a long run at every keyword in it.
+    ("python_literal", re.compile(rf"(?i)(\b(?=\w*?(?:token|secret|key|password))\w+\s*(?::\s*str\s*)?=\s*)"
                                   rf"[rubf]*{_PYTHON_STRING}"), r"\1…"),
-    ("cli_flag", re.compile(rf"(?i)(?<![\w-])(--(?:password|token|api-key)(?:[ \t]+|=)){_ARG_VALUE}"), r"\1…"),
-    ("credential_assignment", re.compile(
-        rf"""(?i)([A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd|pwd)["']?\s*[:=]\s*){_ARG_VALUE}"""),
+    ("cli_flag", re.compile(rf"(?i)(?<![A-Za-z0-9_-])(--(?:password|token|api-key)(?:[ \t]+|=)){_ARG_VALUE}"),
      r"\1…"),
-    ("shell_export", re.compile(rf"(\bexport[ \t]+[A-Za-z_]\w*[ \t]*=[ \t]*){_ENV_VALUE}"), r"\1…"),
+    # A name starts where its run of name characters starts; without that, every later position of a long run
+    # was tried again and the time grew with the square of the run's length.
+    ("credential_assignment", re.compile(
+        rf"""(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*(?:api[_-]?key|token|secret|password|passwd|pwd)["']?\s*[:=]\s*)"""
+        rf"{_ARG_VALUE}"),
+     r"\1…"),
+    ("shell_export", re.compile(rf"({_KEY_START}export[ \t]+[A-Za-z_]\w*[ \t]*=[ \t]*){_ENV_VALUE}"), r"\1…"),
     ("shell_assignment", re.compile(rf"(?m)((?:^|[;&|])[ \t]*[A-Za-z_]\w*=){_ENV_VALUE}(?=[ \t]+[^ \t\r\n#])"),
      r"\1…"),
     ("dotenv", re.compile(rf"(?m)^([ \t]*[A-Za-z_]\w*[ \t]*=[ \t]*){_ENV_VALUE}(?=[ \t]*(?:#[^\r\n]*)?$)"),
@@ -171,18 +178,19 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
             if (len(text) > (_DRAFT_CHARS if key == "text" else 500) or hide_credentials(text) != text
                     or any(not c.isprintable() and not (c == "\n" and key == "text") for c in text)):
                 return desktop_draft, False
-    title = str(request.get("approval_title") or request.get("operation") or f"使用工具 {request.get('tool_name') or ''}")
+    title = hide_credentials(str(request.get("approval_title") or request.get("operation")
+                                 or f"使用工具 {request.get('tool_name') or ''}"))
     target = hide_credentials(str(request.get("target") or "")).strip()
     if len(target) > _TARGET_CHARS:
         target = target[:_TARGET_CHARS] + "…"
-    reason = str(request.get("agent_reason") or request.get("reason") or "").strip()
+    reason = hide_credentials(str(request.get("agent_reason") or request.get("reason") or "")).strip()
     lines = [f"需要你批准：{title.strip()}"]
     memory_card = str(request.get("kind") or "").startswith("memory_")
     if memory_card:
         summary = hide_credentials(str(request.get("approval_summary") or "")).strip()
         if summary:
             lines.append("对象：" + (summary[:200] + "…" if len(summary) > 200 else summary))
-        if scope := str(request.get("scope") or "").strip():
+        if scope := hide_credentials(str(request.get("scope") or "")).strip():
             lines.append(f"范围：{scope}")
     category = str(request.get("consequential") or "")
     if category:
@@ -193,7 +201,7 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
         lines.extend(fields)
         lines.append(draft["text"])
     if request.get("action_label"):
-        lines.append(f"将点击：{request['action_label']}")
+        lines.append(f"将点击：{hide_credentials(str(request['action_label']))}")
     if target:
         lines.append(target)
     if reason:

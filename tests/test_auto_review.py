@@ -71,7 +71,8 @@ async def scripted_turn(agent, msg, **kwargs):
             name="shadow_fixture", description="Fixture with no external side effects",
             parameters={"type": "object"}, risk="write", approval="always", fn=execute,
             cache_results=False,
-            manual_approval_check=lambda args: {key: args[key] for key in ("draft", "target") if key in args} or None,
+            manual_approval_check=lambda args: {
+                key: args[key] for key in ("draft", "target", "approval_title", "reason") if key in args} or None,
             permission_check=lambda _: None, permission_grant=lambda *_: None,
         ))
     calls = fixture.get("calls", [])
@@ -465,6 +466,64 @@ def test_review_payload_hides_labelled_and_chinese_adjacent_keys(tmp_path):
     # The fixture adds the prior returns in every turn, so how many there are follows the prelude.
     assert returns and set(returns) == {f"令牌{FAKE_LEGACY[:8]}…已写入"}
     assert json.loads(row["redaction_counts"]).get("key_prefix") == 3 + len(returns)
+
+
+FAKE_SECRET = FAKE_LEGACY[3:27]
+
+
+@pytest.mark.parametrize("long_run", [
+    pytest.param("0123456789abcdef" * 2048, id="hex"),
+    pytest.param("a-" * 16384, id="hyphenated"),
+    pytest.param("key" * 10923, id="keyword-dense"),
+    pytest.param("密钥测试中文段落" * 4096, id="chinese-control"),
+])
+def test_hide_credentials_handles_long_unbroken_runs_quickly(long_run):
+    started = time.perf_counter()
+    assert hide_credentials(f"api_token={FAKE_SECRET} {long_run}") == f"api_token=… {long_run}"
+    assert time.perf_counter() - started < 1
+
+
+def test_long_argument_does_not_hold_up_the_approval_request(tmp_path):
+    digits = "0123456789abcdef" * 8192
+    with _backend(tmp_path, [_call(text=f"api_token={FAKE_SECRET} {digits}")]) as run:
+        payload = _shadow_snapshot(run)
+        row = _finish_shadow_review(run)
+    shown = f"api_token=… {digits}"
+    assert payload["arguments"]["text"] == f"{shown[:320]}…[省略 {len(shown) - 640} 字]…{shown[-320:]}"
+    assert FAKE_SECRET not in json.dumps(payload)
+    assert json.loads(row["redaction_counts"]).get("credential_assignment") == 1
+
+
+@pytest.mark.parametrize("text,expected", [
+    pytest.param(f"请求头Bearer {FAKE_SECRET}", "请求头Bearer …", id="bearer-after-chinese"),
+    pytest.param(f"认证Basic {FAKE_SECRET}", "认证Basic …", id="basic-after-chinese"),
+    pytest.param(f"运行--password {FAKE_SECRET}", "运行--password …", id="flag-after-chinese"),
+    pytest.param(f"先export DB_PASS={FAKE_SECRET} 再运行", "先export DB_PASS=… 再运行", id="export-after-chinese"),
+    pytest.param(f'设置os.environ["DB_PASS"] = "{FAKE_SECRET}"', '设置os.environ["DB_PASS"] = …',
+                 id="environ-after-chinese"),
+    pytest.param(f"header Bearer {FAKE_SECRET}", "header Bearer …", id="bearer-after-space-unchanged"),
+    pytest.param(f"run --password {FAKE_SECRET}", "run --password …", id="flag-after-space-unchanged"),
+    pytest.param(f"then export DB_PASS={FAKE_SECRET} now", "then export DB_PASS=… now",
+                 id="export-after-space-unchanged"),
+    pytest.param(f'变量api_token = "{FAKE_SECRET}"', "变量api_token = …", id="python-literal-after-chinese-unchanged"),
+    pytest.param("xbearer abcdefghij、sub--password x、reexport FOO=bar baz、myos.environ['A'] = 'b'",
+                 "xbearer abcdefghij、sub--password x、reexport FOO=bar baz、myos.environ['A'] = 'b'",
+                 id="word-inside-ascii-unchanged"),
+])
+def test_hide_credentials_rules_start_after_chinese_text(text, expected):
+    assert hide_credentials(text) == expected
+
+
+def test_weixin_card_hides_keys_in_title_and_reason(tmp_path):
+    call = _call(approval_title=f"轮换密钥 {FAKE_ANTHROPIC}", reason=f"用户给了新令牌{FAKE_LEGACY}",
+                 target="config/app.env")
+    with _backend(tmp_path, [call], channel=True) as run:
+        card = _poll(lambda: next((text for text in run.ilink.replies_to(OWNER)
+                                   if text.startswith("需要你批准")), None))
+    lines = card.splitlines()
+    assert not any(key in card for key in FAKE_KEYS)
+    assert lines[0] == "需要你批准：轮换密钥 sk-ant-a…"
+    assert f"原因：用户给了新令牌{FAKE_LEGACY[:8]}…" in lines and "config/app.env" in lines
 
 
 def test_revocation_drops_waiting_cards_and_never_resubmits_them(tmp_path):
