@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import sqlite3
 import time
 import uuid
@@ -18,15 +19,16 @@ from agent.runtime.instance_lock import InstanceLock
 from agent.runtime.jobs.calendar import calendar_schedule, next_slot
 from agent.runtime.jobs.followup_work import create_work, remove_work
 from agent.runtime.jobs.monitor import source_settings, updated_source
+from agent.runtime.jobs import webhooks
 from agent.runtime.sqlite_wal import enable_wal
 
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT = 64_000
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 # A job started by events (new mail, a new file) has no time of its own.
 NEVER = 253402300799.0
-TRIGGER_TYPES = frozenset({"mail", "file"})
+TRIGGER_TYPES = frozenset({"mail", "file", "webhook"})
 NOTIFY_POLICIES = frozenset({"always", "on_change"})
 # Where results are pushed besides the local inbox, which always receives them.
 PUSH_TARGETS = ("desktop", "weixin")
@@ -101,7 +103,9 @@ def normalize_trigger(value: dict) -> dict:
     or a new file matching a pattern."""
     kind = str(value.get("type") or "")
     if kind not in TRIGGER_TYPES:
-        raise ValueError("A trigger is new mail or a new file.")
+        raise ValueError("Choose a mail, file or webhook trigger.")
+    if kind == "webhook":
+        return {"type": kind, "event": webhooks.event_filter(value.get("event"))}
     if kind == "mail":
         folder = str(value.get("folder") or "").strip()
         fields = {"from": str(value.get("from") or "").strip(), "subject": str(value.get("subject") or "").strip(),
@@ -251,6 +255,12 @@ class JobStore:
                 if current < 8:
                     db.execute("""CREATE TABLE IF NOT EXISTS monitor_baselines (
                         job_id TEXT PRIMARY KEY REFERENCES jobs(id), revision TEXT NOT NULL, content TEXT NOT NULL)""")
+                if current < 9:
+                    db.execute("""CREATE TABLE IF NOT EXISTS webhook_keys (
+                        job_id TEXT PRIMARY KEY REFERENCES jobs(id), secret TEXT NOT NULL)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                        job_id TEXT NOT NULL REFERENCES jobs(id), delivery_id TEXT NOT NULL, digest TEXT NOT NULL,
+                        PRIMARY KEY(job_id,delivery_id), UNIQUE(job_id,digest))""")
                 if current < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             except BaseException:
@@ -377,6 +387,8 @@ class JobStore:
             spec["series"] = series
         with self.transaction() as db:
             identity = self._insert_job(db, spec, next_at, interval_seconds, grace_seconds, now)
+            if trigger and trigger["type"] == "webhook":
+                db.execute("INSERT INTO webhook_keys VALUES (?,?)", (identity, secrets.token_hex(32)))
         self._sync_active()
         return self.job(identity)
 
@@ -474,6 +486,10 @@ class JobStore:
                 next_at = self._slots(next_at, row["interval_seconds"], calendar, now)[2]
             db.execute("UPDATE jobs SET state=?,paused_reason='',next_at=?,active_since=? WHERE id=?",
                        (state, next_at, now if state == "enabled" else row["active_since"], identity))
+            if state == "removed":
+                db.execute("DELETE FROM webhook_keys WHERE job_id=?", (identity,))
+                db.execute("DELETE FROM trigger_events WHERE job_id=? AND run_id IS NULL "
+                           "AND json_extract(payload,'$.type')='webhook'", (identity,))
         self._sync_active()
         return self.job(identity)
 
@@ -483,7 +499,7 @@ class JobStore:
                mail: bool | None = None, read_calendar: bool | None = None, max_iterations: int | None = None,
                timeout_seconds: float | None = None, model: str | None = None, grace_seconds: float | None = None,
                series: str | None = None, monitor_url: str | None = None,
-               monitor_pointer: str | None = None, now: float | None = None) -> dict:
+               monitor_pointer: str | None = None, on_webhook: str | None = None, now: float | None = None) -> dict:
         """Change a job's future runs; ``request`` is the person's words asking for the change."""
         self.user_job(identity)
         now = time.time() if now is None else now
@@ -496,6 +512,18 @@ class JobStore:
             if row["state"] in {"removed", "completed"}:
                 raise ValueError("A removed or completed job cannot be changed; create a new job.")
             spec = json.loads(row["spec"])
+            if on_webhook is not None:
+                if on_webhook == "" and webhooks.configured_event(spec):
+                    db.execute("DELETE FROM trigger_events WHERE job_id=? AND run_id IS NULL "
+                               "AND json_extract(payload,'$.type')='webhook'", (identity,))
+                if (trigger := spec.get("trigger") or {}).get("type") == "webhook":
+                    trigger["event"] = webhooks.event_filter(on_webhook)
+                elif on_webhook:
+                    spec["webhook_event"] = webhooks.event_filter(on_webhook)
+                    db.execute("INSERT OR IGNORE INTO webhook_keys VALUES (?,?)", (identity, secrets.token_hex(32)))
+                else:
+                    spec.pop("webhook_event", None)
+                    db.execute("DELETE FROM webhook_keys WHERE job_id=?", (identity,))
             previous = spec.get("monitor", {})
             monitor = updated_source(spec, monitor_url, monitor_pointer)
             if monitor != previous or (monitor and isinstance(prompt, str) and prompt.strip() != spec["prompt"]):
@@ -688,6 +716,47 @@ class JobStore:
         with self.connect() as db:
             row = db.execute("SELECT cursor FROM trigger_cursors WHERE job_id=?", (job_id,)).fetchone()
         return None if row is None else str(row["cursor"])
+
+    def webhook_key(self, job_id: str, *, rotate: bool = False) -> str:
+        with self.transaction() as db:
+            row = db.execute("SELECT secret FROM webhook_keys JOIN jobs ON jobs.id=job_id "
+                             "WHERE job_id=? AND jobs.state!='removed'", (job_id,)).fetchone()
+            if row is None:
+                raise ValueError("No webhook configured for this job.")
+            if not rotate:
+                return row["secret"]
+            secret = secrets.token_hex(32)
+            db.execute("UPDATE webhook_keys SET secret=? WHERE job_id=?", (secret, job_id))
+            return secret
+
+    def receive_webhook(self, job_id: str, signature: str, body: bytes, *,
+                        github_event: str | None = None, github_id: str | None = None) -> str:
+        if len(body) > webhooks.MAX_BODY_BYTES:
+            raise webhooks.WebhookError(413, "Webhook payload is too large.")
+        with self.transaction() as db:
+            job = db.execute("SELECT jobs.state,jobs.spec,secret FROM webhook_keys JOIN jobs ON jobs.id=job_id "
+                             "WHERE job_id=? AND jobs.state!='removed'", (job_id,)).fetchone()
+            if job is None:
+                raise webhooks.WebhookError(404, "Unknown webhook.")
+            webhooks.verify(job["secret"], signature, body)
+            identity, name, payload = webhooks.delivery(body, github_event, github_id)
+            selected = webhooks.configured_event(json.loads(job["spec"]))
+            if github_event == "ping" or selected not in {"*", name, f"{name}.{payload['action']}"}:
+                return "ignored"
+            digest = hashlib.sha256(body).hexdigest()
+            old = db.execute("SELECT digest FROM webhook_deliveries WHERE job_id=? AND delivery_id=?",
+                             (job_id, identity)).fetchone()
+            if old and old["digest"] != digest:
+                raise webhooks.WebhookError(409, "Delivery ID already belongs to a different payload.")
+            if old or db.execute("SELECT 1 FROM webhook_deliveries WHERE job_id=? AND digest=?", (job_id, digest)).fetchone():
+                return "duplicate"
+            if job["state"] != "enabled":
+                raise webhooks.WebhookError(409, "This webhook job is inactive.")
+            db.execute("INSERT INTO webhook_deliveries VALUES (?,?,?)", (job_id, identity, digest))
+            db.execute("INSERT INTO trigger_events(job_id,payload,created_at) VALUES (?,?,?)",
+                       (job_id, json.dumps(payload), time.time()))
+        self._sync_active()
+        return "queued"
 
     def fire(self, job_id: str, events: list[dict], cursor: str, *, now: float | None = None) -> int:
         """Queue one run per event and move the trigger's cursor past them, in one transaction."""

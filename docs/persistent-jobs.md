@@ -200,3 +200,36 @@ The scheduler serves one home per process. To use a different profile, launch a
 separate process with that profile's `ASTRA_HOME` and configuration. A home-local
 `.env`, when present, is loaded for jobs. Keep model/settings overrides within that
 profile. Job parameters cannot change a worker's home, credentials or live session.
+
+## Webhook events
+
+Create a job for GitHub Actions completions, or attach the trigger to a saved
+job with `astra jobs update JOB_ID --on-webhook workflow_run.completed`.
+An attached webhook keeps the existing schedule and delivery settings.
+
+```sh
+astra jobs add ci-review --on-webhook workflow_run.completed \
+  --prompt "Report the workflow name, branch and conclusion." \
+  --request "Notify me when a GitHub Actions run finishes."
+astra jobs webhook-key JOB_ID
+```
+
+Use the returned key as the webhook secret. Start `astra jobs listen` in the
+same Astra home. It listens on `127.0.0.1:8901` by default and needs the
+`server` extra. The existing agent API also serves this route. The desktop
+background host or `astra jobs serve` consumes queued events. For an external
+sender, route a reachable HTTPS URL to `POST /v1/jobs/JOB_ID/webhook`.
+For GitHub select **Workflow runs**, content type **application/json**, and
+the job secret. The receiver verifies `X-Hub-Signature-256` over the original
+body. See [GitHub's delivery verification guide](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries).
+
+Other senders post a UTF-8 JSON object such as
+`{"id":"ci-71","event":"ci.finished","data":{"conclusion":"failure"}}`.
+Use a matching event filter or `*`. Sign the exact request bytes with
+HMAC-SHA256 using the key as printed. Send the lowercase hex digest in
+`X-Hub-Signature-256: sha256=<digest>`. Maximum body size is 256 KiB.
+The receiver returns 202 after committing the event and 200 for a duplicate
+or a filtered event. A reused delivery ID with different data returns 409.
+Rotation uses `astra jobs webhook-key JOB_ID --rotate`. To detach an
+additional webhook use `astra jobs update JOB_ID --on-webhook ''`. For a
+webhook-only job, pause or remove it through the regular jobs commands.

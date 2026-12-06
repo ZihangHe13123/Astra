@@ -102,3 +102,23 @@ Astra 桌面端开着（包括只留在托盘）时，它的后台进程负责�
 中断执行时，调度器清理该 worker 所属的 POSIX 进程组或 Windows Job，并检查执行者的内核锁是否释放。若无法确认清理完成，本次执行继续保持占用状态，直到恢复流程确认执行者已退出；不会自动重放。POSIX 清理会先留出有限时间，让 worker 关闭其持有的独立 provider 进程。
 
 更多参数和恢复规则见[英文说明](../persistent-jobs.md)。
+
+## Webhook 事件
+
+例如，收到 GitHub Actions 的完成事件时汇总运行结果：
+
+```sh
+astra jobs add ci-review --on-webhook workflow_run.completed \
+  --prompt "汇总工作流名称、分支和结论" --request "GitHub Actions 完成时通知我"
+astra jobs webhook-key JOB_ID
+```
+
+把第二条命令中的 `JOB_ID` 换成创建结果里的任务编号。这条命令在本地终端显示该任务的签名密钥。
+已有任务可用 `astra jobs update JOB_ID --on-webhook workflow_run.completed` 增加触发方式，原日程和通知目标继续生效。
+
+在同一个 `ASTRA_HOME` 下运行 `astra jobs listen`（需要 `server` 依赖组，默认监听 `127.0.0.1:8901`）。
+已有 Astra API 服务也提供同一路径。打开 Astra 桌面或运行
+`astra jobs serve` 消费队列。为外部发送方配置能访问的 HTTPS 地址，将对应路径转发到
+`/v1/jobs/JOB_ID/webhook`。GitHub Webhook 选择 **Workflow runs** 和 **application/json**，
+Secret 填入该任务的密钥。重复投递只排队一次。若需要汇总公开仓库里具体失败的作业，可在建任务时加上
+`--web`，并在提示中指定读取此次工作流的 `jobs_url`。通用 JSON 格式、签名方法和密钥轮换见[接收协议](../persistent-jobs.md#webhook-events)。

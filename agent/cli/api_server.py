@@ -9,14 +9,16 @@ Usage:
     ASTRA_API_PORT=9000 python -m agent.cli.api_server
     ASTRA_API_KEY=<secret> ASTRA_API_HOST=0.0.0.0 python -m agent.cli.api_server
 
-ASTRA_API_KEY, when set, requires Authorization: Bearer <secret> on every
-endpoint. Non-loopback bindings require a key. Browser-origin requests also
+ASTRA_API_KEY, when set, requires Authorization: Bearer <secret> on the model
+and health endpoints. Job webhooks always require a job-specific signature.
+Non-loopback bindings require an API key. Browser-origin model requests also
 require configured authentication, including on loopback.
 
 Endpoints:
     GET  /v1/models              — list available models
     POST /v1/chat/completions    — chat completion (streaming + non-streaming)
     GET  /health                 — health check
+    POST /v1/jobs/{id}/webhook   — enqueue a signed delivery
 """
 
 from __future__ import annotations
@@ -50,6 +52,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from agent.cli.context_index_preferences import load_context_index_preferences
+from agent.cli.jobs_webhook import WEBHOOK_PATH, receive as receive_job_webhook
 from agent.cli.sessions import (
     ChannelSessionReadOnly,
     SessionNameError,
@@ -858,7 +861,17 @@ async def _stream_response(
 # ---------------------------------------------------------------------------
 # App + startup
 # ---------------------------------------------------------------------------
+async def job_webhook(request: Request) -> JSONResponse:
+    from agent.runtime.paths import state_dir
+
+    server = request.scope.get("server")
+    if server and not _is_loopback(str(server[0])) and not _configured_api_key():
+        return JSONResponse({"error": "API authentication is required for this binding."}, status_code=503)
+    return await receive_job_webhook(request, state_dir())
+
+
 routes = [
+    Route(WEBHOOK_PATH, job_webhook, methods=["POST"]),
     Route("/health", health, methods=["GET"]),
     Route("/v1/models", list_models, methods=["GET"]),
     Route("/v1/chat/completions", chat_completions, methods=["POST"]),

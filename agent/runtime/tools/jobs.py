@@ -12,13 +12,14 @@ from typing import Any
 
 from agent.runtime.jobs.calendar import WEEKDAYS, calendar_schedule, describe, local_timezone_name, set_quiet_hours, zone
 from agent.runtime.jobs.monitor import source_settings, updated_source
+from agent.runtime.jobs.webhooks import configured_event, event_filter
 from agent.runtime.jobs.store import DEFAULT_TARGETS, NOTIFY_POLICIES, PUSH_TARGETS, JobStore, normalize_trigger
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
 ACTIONS = ("add", "list", "update", "pause", "resume", "remove", "run", "quiet")
 # Listing and pausing only narrow what runs; everything else is shown to the person first.
 _UNGUARDED = frozenset({"list", "pause"})
-_SCHEDULE_KEYS = ("time", "days", "every_minutes", "at", "after_minutes", "on_new_mail", "on_new_file")
+_SCHEDULE_KEYS = ("time", "days", "every_minutes", "at", "after_minutes", "on_new_mail", "on_new_file", "on_webhook")
 
 DESCRIPTION = (
     "Schedule reminders and read-only checks that run later without the person, and manage them. Use only when "
@@ -27,7 +28,7 @@ DESCRIPTION = (
     "cannot write, send, browse with logins or use the computer. A reminder delivers its text as written. "
     "add, update, resume, remove and run are each shown to the person for approval. Times are the person's "
     "local time; schedule with time (+days), every_minutes, at, or after_minutes, or start it on an event with "
-    "on_new_mail or on_new_file instead. quiet sets the hours when "
+    "on_new_mail, on_new_file or on_webhook instead. quiet sets the hours when "
     "check results wait instead of being pushed (quiet_hours), also with approval. "
     "list also returns followups: things Astra noted from the person's own messages and will bring up by itself; "
     "pause with a followup id (f...) stops one, without approval."
@@ -58,6 +59,8 @@ PARAMETERS = {"type": "object", "properties": {
     "notify": {"type": "string", "enum": sorted(NOTIFY_POLICIES),
                "description": "on_change: tell the person only when a check finds something new."},
     "web": {"type": "boolean", "description": "Let a check search and fetch web pages."},
+    "on_webhook": {"type": "string", "description": "Start on a signed webhook event, e.g. workflow_run.completed, push or *. "
+                  "On update, attach a webhook to an existing schedule or change its event filter."},
     "monitor_url": {"type": "string", "description": "For a scheduled check of one public HTTP(S) source: call the model "
                     "on the first successful fetch and when the source changes. Empty on update disables this comparison."},
     "monitor_pointer": {"type": "string", "description": "Compare just this JSON Pointer, e.g. /tag_name or /items/0/id."},
@@ -141,9 +144,11 @@ def _schedule(args: dict, now: float) -> dict[str, Any] | None:
     given = [key for key in _SCHEDULE_KEYS if args.get(key) not in (None, "", [])]
     if not given:
         return None
-    if args.get("on_new_mail") or args.get("on_new_file"):
+    if args.get("on_new_mail") or args.get("on_new_file") or args.get("on_webhook"):
         if len(given) > 1:
             raise ValueError("A job runs on a schedule or on one kind of event, not both.")
+        if args.get("on_webhook"):
+            return {"trigger": normalize_trigger({"type": "webhook", "event": args["on_webhook"]})}
         if args.get("on_new_mail"):
             return {"trigger": normalize_trigger({"type": "mail", **dict(args["on_new_mail"])})}
         files = dict(args["on_new_file"])
@@ -177,6 +182,8 @@ def _local(instant: float, job_spec: dict) -> str:
 def _when(job: dict) -> str:
     spec = job["spec"]
     trigger = spec.get("trigger")
+    if trigger and trigger["type"] == "webhook":
+        return f"on webhook {trigger['event']}"
     if trigger and trigger["type"] == "mail":
         return ("on new mail" + "".join(f" {key} {trigger[key]!r}" for key in ("from", "subject") if trigger[key])
                 + (f" in mailbox {trigger['account']!r}" if trigger.get("account") else ""))
@@ -206,6 +213,7 @@ def _summary(job: dict) -> dict[str, Any]:
             "notify": spec.get("notify", "always"), "web": spec.get("web", False), "mail": spec.get("mail", False),
             "read_calendar": spec.get("read_calendar", False), "targets": spec.get("targets", list(PUSH_TARGETS)),
             **({"monitor": spec["monitor"]} if spec.get("monitor") else {}),
+            **({"webhook_event": event, "webhook_path": f"/v1/jobs/{job['id']}/webhook"} if (event := configured_event(spec)) else {}),
             **({"model": spec.get("model") or "default", "max_rounds": spec.get("max_iterations"),
                 "time_limit_minutes": spec.get("timeout_seconds", 0) / 60} if spec["kind"] == "check" else {}),
             "catch_up_minutes": job.get("grace_seconds", 0) / 60, "series": spec.get("series", ""),
@@ -214,6 +222,8 @@ def _summary(job: dict) -> dict[str, Any]:
 
 def trigger_text(trigger: dict, folder: str = "") -> str:
     """An event that starts a job, as the person reads it."""
+    if trigger["type"] == "webhook":
+        return f"收到已验签的 Webhook 事件 {trigger['event']} 时"
     if trigger["type"] == "mail":
         parts = [f"发件人含「{trigger['from']}」" if trigger.get("from") else "",
                  f"标题含「{trigger['subject']}」" if trigger.get("subject") else ""]
@@ -233,9 +243,9 @@ def _monitor_text(source: dict) -> str:
 
 def job_schedule_text(spec: dict, interval: float, first: float | None) -> str:
     """A saved job's schedule or event, as the person reads it."""
-    if spec.get("trigger"):
-        return trigger_text(spec["trigger"], spec.get("workdir", ""))
-    return schedule_text(spec.get("calendar"), interval, first) + _monitor_text(spec.get("monitor", {}))
+    text = (trigger_text(spec["trigger"], spec.get("workdir", "")) if spec.get("trigger") else
+            schedule_text(spec.get("calendar"), interval, first) + _monitor_text(spec.get("monitor", {})))
+    return text + (f"；也接受 Webhook {spec['webhook_event']}" if spec.get("webhook_event") else "")
 
 
 def schedule_text(calendar: dict | None, interval: float, first: float | None) -> str:
@@ -317,7 +327,7 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
             _quiet(args.get("quiet_hours"))
         elif action == "add":
             source_settings(args.get("monitor_url", ""), args.get("monitor_pointer", ""),
-                            kind=args.get("kind", "check"), event=bool(args.get("on_new_mail") or args.get("on_new_file")))
+                            kind=args.get("kind", "check"), event=bool(args.get("on_new_mail") or args.get("on_new_file") or args.get("on_webhook")))
             if not str(args.get("name") or "").strip() or not str(args.get("prompt") or "").strip():
                 raise ValueError("add needs a name and a prompt.")
             if _schedule(args, now) is None:
@@ -336,7 +346,9 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                 updated_source(job["spec"], args.get("monitor_url"), args.get("monitor_pointer"))
                 if args.get("on_new_mail") or args.get("on_new_file"):
                     raise ValueError("To start a job on an event, add a new one; update keeps the kind of start.")
-                _schedule(args, now)
+                if args.get("on_webhook") is not None and (args["on_webhook"] or (job["spec"].get("trigger") or {}).get("type") == "webhook"):
+                    event_filter(args["on_webhook"])
+                _schedule({**args, "on_webhook": None}, now)
                 if job["spec"]["kind"] == "reminder" and _limits(args):
                     raise ValueError("A reminder does not use a model, so it has no rounds or time limit.")
                 if job["spec"]["kind"] == "reminder" and series and series.strip():
@@ -373,9 +385,18 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
             name = job["spec"]["name"]
             if action == "update":
                 source = updated_source(job["spec"], args.get("monitor_url"), args.get("monitor_pointer"))
-                target = _plan(args, now) or job_schedule_text(
-                    {**job["spec"], "monitor": {}}, job["interval_seconds"], job["next_at"])
+                proposed = {**job["spec"], "monitor": {}}
+                if args.get("on_webhook") is not None:
+                    if (proposed.get("trigger") or {}).get("type") == "webhook":
+                        proposed["trigger"] = {"type":"webhook", "event":args["on_webhook"]}
+                    else:
+                        proposed["webhook_event"] = args["on_webhook"]
+                when = _plan({**args, "on_webhook": None}, now)
+                target = (when + (f"；也接受 Webhook {proposed['webhook_event']}" if proposed.get("webhook_event") else "")
+                          if when else job_schedule_text(proposed, job["interval_seconds"], job["next_at"]))
                 target += _monitor_text(source) + _limits_text(args)
+                if args.get("on_webhook") == "" and configured_event(job["spec"]):
+                    target += "；移除附加 Webhook"
                 if job["spec"].get("monitor") and not source:
                     target += "；关闭来源比较"
                 if isinstance(args.get("series"), str) and not args["series"].strip() and job["spec"].get("series"):
@@ -399,11 +420,12 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                    web: bool | None = None, mail: bool | None = None, read_calendar: bool | None = None,
                    targets: list[str] | None = None,
                    quiet_hours: str = "", on_new_mail: dict | None = None, on_new_file: dict | None = None,
+                   on_webhook: str | None = None,
                    max_rounds: int | None = None, time_limit_minutes: float | None = None,
                    catch_up_minutes: float | None = None, series: str | None = None,
                    monitor_url: str | None = None, monitor_pointer: str | None = None) -> str:
         args = {"time": time, "days": days, "every_minutes": every_minutes, "at": at, "after_minutes": after_minutes,
-                "on_new_mail": on_new_mail, "on_new_file": on_new_file}
+                "on_new_mail": on_new_mail, "on_new_file": on_new_file, "on_webhook": on_webhook}
         timeout = time_limit_minutes * 60 if time_limit_minutes is not None else None
         grace = catch_up_minutes * 60 if catch_up_minutes is not None else None
         jobs_store = store()
@@ -447,14 +469,14 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                 max_iterations=max_rounds if check else None, timeout_seconds=timeout if check else None,
                 series=series or "", monitor_url=monitor_url or "", monitor_pointer=monitor_pointer or "", now=now)
         elif action == "update":
-            schedule = _schedule(args, now) or {}
+            schedule = _schedule({**args, "on_webhook": None}, now) or {}
             job = jobs_store.update(
                 job_id, request=authority, name=name or None, prompt=prompt or None,
                 interval_seconds=schedule.get("interval_seconds", 0) if schedule else None,
                 calendar=schedule.get("calendar"), at=schedule.get("at"), notify=notify, web=web,
                 targets=targets, mail=mail, read_calendar=read_calendar, max_iterations=max_rounds,
                 timeout_seconds=timeout, grace_seconds=grace, series=series, monitor_url=monitor_url,
-                monitor_pointer=monitor_pointer, now=now)
+                monitor_pointer=monitor_pointer, on_webhook=on_webhook, now=now)
         elif action == "run":
             job = jobs_store.request_run(job_id, now=now)
         else:
