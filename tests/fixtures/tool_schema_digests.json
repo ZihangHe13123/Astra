@@ -590,9 +590,10 @@
   },
   "tool_search": {
     "sha256": [
-      "4e7181c9d3fbd949"
+      "4e7181c9d3fbd949",
+      "d1a9cd9e736fa2c0"
     ],
-    "reason": "2026-12-06 skill/memory P0: skill_manage became a core tool, so the skills family names skill review and workflow approval."
+    "reason": "2026-12-06 skill/memory P0: skill_manage became a core tool, so the skills family names skill review and workflow approval. macOS lists computer and calendar; other platforms have neither family (d1a9cd9e736fa2c0)."
   },
   "wakeup_status": {
     "sha256": [
