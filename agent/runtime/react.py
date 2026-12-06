@@ -3,6 +3,7 @@
 from agent.runtime.paths import state_path
 
 from .async_io import durable_io
+from .edit_diagnostics import EditDiagnostics, current_notes, edit_scope
 from .latency import ToolTiming, current_profiler, tool_phase
 
 import asyncio
@@ -356,6 +357,7 @@ class ReActAgent(AgentBase):
         self.context.tool_request_local_provider = request_local_of
         # Zero means no fixed iteration ceiling. Other guards still stop exact
         # repeated calls, recurring failures, prompt exhaustion and cancellation.
+        self._edit_feedback: EditDiagnostics | None = None
         self.max_iterations = max(0, max_iterations)
         self.tool_concurrency = max(1, tool_concurrency)
         self.turn_timeout_seconds = parse_turn_budget(
@@ -3006,7 +3008,7 @@ class ReActAgent(AgentBase):
             non_system = [
                 dict(message)
                 for message in transient_messages
-                if message.get("role") != "system"
+                if message.get("role") not in {"system", "tool"}
             ]
             prepared = [dict(message) for message in prompt]
             if system_overlays:
@@ -3042,12 +3044,17 @@ class ReActAgent(AgentBase):
             # Old tool results go as the history holds them: clearing one would rewrite an earlier
             # message, and the provider would read everything after it again uncached. The complete
             # texts that only this request carries replace their previews here.
-            if not self._fresh_tool_context:
+            diagnostics = current_notes(transient_messages)
+            if not self._fresh_tool_context and not diagnostics:
                 return prompt
             prepared = []
             for item in prompt:
-                fresh = (self._fresh_tool_context.get(str(item.get("tool_call_id") or ""))
-                         if item.get("role") == "tool" else None)
+                call_id = str(item.get("tool_call_id") or "") if item.get("role") == "tool" else ""
+                fresh = self._fresh_tool_context.get(call_id) if call_id else None
+                if call_id and (note := diagnostics.get(call_id)):
+                    content = fresh if fresh is not None else item.get("content", "")
+                    if isinstance(content, str):
+                        fresh = content + "\n" + note
                 prepared.append(item if fresh is None else {**item, "content": fresh})
             return prepared
 
@@ -3332,6 +3339,7 @@ class ReActAgent(AgentBase):
 
         tool_trace_ctx = trace_ctx.with_tool_call(str(tc.get("id") or "")) if trace_ctx else None
         with (trace_span("agent.react.tool", {"agent.tool.name": name}, ctx=tool_trace_ctx) as tool_span,
+              edit_scope(self._edit_feedback, str(tc.get("id") or "")),
               compacted_results.result_scope(self.context._session_store, self.context.messages,
                                              self.context._pending_tool_archives, self.tools.artifact_dir)):
             try:
@@ -4239,6 +4247,8 @@ class ReActAgent(AgentBase):
         session_id = self._vision_session_id()
         if self._active_vision_request_id is not None:
             raise RuntimeError("A vision request is already active for this agent.")
+        feedback = EditDiagnostics()
+        self._edit_feedback = feedback
         self._active_vision_request_id = vision_request_id
         self._active_vision_prompt_overlays = []
         self._active_vision_attachment_occurrences = set()
@@ -4274,6 +4284,8 @@ class ReActAgent(AgentBase):
                 }
                 yield {"type": "done", "content": "", "request_id": request_id}
         finally:
+            self._edit_feedback = None
+            await feedback.close()
             self.tool_allowlist = previous_allowlist
             context_index_broker = getattr(self, "context_index_broker", None)
             if context_index_broker is not None:
@@ -4441,7 +4453,7 @@ class ReActAgent(AgentBase):
             usage = None
             finish_reason = ""
             estimate_tokens = getattr(self.llm, "estimate_tokens", None)
-            transient_messages: list[dict] = []
+            transient_messages: list[dict] = await self._edit_feedback.feedback() if self._edit_feedback else []
             # Structured late answers are durable user input. Admit them only
             # between complete model/tool steps to preserve tool-call ordering.
             from agent.runtime.session_identity import session_key

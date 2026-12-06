@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -116,7 +117,8 @@ class FileCheckpointStore:
             skipped_paths=skipped_paths,
         )
 
-    def finalize(self, pending: PendingCheckpoint | None) -> str:
+    def finalize(self, pending: PendingCheckpoint | None, *,
+                 observe_change: Callable[[CapturedFile, bytes, str], None] | None = None) -> str:
         if pending is None:
             return ""
         entries: list[dict[str, Any]] = []
@@ -132,6 +134,8 @@ class FileCheckpointStore:
                     and captured.before_mode == after_mode):
                 continue
             changed.append(captured)
+            if observe_change is not None:
+                observe_change(captured, after, after_sha)
             entries.append({
                 "path": captured.relative,
                 "existed_before": captured.existed,

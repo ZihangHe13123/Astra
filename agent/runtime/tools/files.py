@@ -851,14 +851,34 @@ def register_file_tools(
         _note_turn_capture(pending, "")
         return pending
 
-    def _finalize_checkpoint(pending) -> str:
+    def _finalize_checkpoint(pending, applied: dict[Path, str]) -> str:
+        from ..edit_diagnostics import active_feedback, snapshot
+
+        feedback = active_feedback(access.workspace)
+        edits = []
+
+        def observe(captured, after: bytes, digest: str) -> None:
+            if applied.get(captured.path) != digest:
+                return
+            try:
+                if edit := snapshot(captured.path, captured.before, after, digest):
+                    edits.append(edit)
+            except (OSError, ValueError, RuntimeError):
+                logger.debug("Could not capture edit diagnostics", exc_info=True)
+
         try:
-            checkpoint_id = checkpoints.finalize(pending)
+            checkpoint_id = (checkpoints.finalize(pending, observe_change=observe) if feedback is not None
+                             else checkpoints.finalize(pending))
         except Exception:
             logger.exception("Failed to finalize file checkpoint")
             return ""
         if checkpoint_id:
             _note_turn_capture(pending, checkpoint_id)
+            if feedback is not None and edits:
+                try:
+                    feedback.schedule(access.workspace, edits)
+                except (OSError, RuntimeError, ValueError):
+                    logger.debug("Could not schedule edit diagnostics", exc_info=True)
         return checkpoint_id
     transactions: dict[str, FileWriteTransaction] = {}
     transaction_dir = access.workspace / ".astra" / "file-transactions"
@@ -1560,14 +1580,16 @@ def register_file_tools(
                 )
             os.replace(temporary, full)
             temporary = None
-            checkpoint_id = _finalize_checkpoint(checkpoint)
-            byte_count = len(content.encode("utf-8"))
+            contents = content.encode("utf-8")
+            written_sha = hashlib.sha256(contents).hexdigest()
+            checkpoint_id = _finalize_checkpoint(checkpoint, {full: written_sha})
+            byte_count = len(contents)
             return json.dumps({
                 "path": str(full),
                 "operation": "overwrite" if existed else "create",
                 "bytes": byte_count,
                 "chars": len(content),
-                "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                "sha256": written_sha,
                 "status": "written",
                 "checkpoint_id": checkpoint_id,
             }, ensure_ascii=False)
@@ -2043,7 +2065,8 @@ def register_file_tools(
                 )
             os.replace(temporary, full)
             temporary = None
-            checkpoint_id = _finalize_checkpoint(checkpoint)
+            after_sha = hashlib.sha256(encoded).hexdigest()
+            checkpoint_id = _finalize_checkpoint(checkpoint, {full: after_sha})
             # Verify the edit actually landed on disk: the returned sha must
             # match the bytes on disk, not just the in-memory buffer. This
             # turns silent write failures (e.g. locked file views) into an
@@ -2081,7 +2104,7 @@ def register_file_tools(
             "removed_chars": len(match_old),
             "added_chars": len(replacement),
             "before_sha256": before_sha256,
-            "after_sha256": hashlib.sha256(encoded).hexdigest(),
+            "after_sha256": after_sha,
             "encoding": "utf-8-sig" if has_bom else "utf-8",
             "line_endings": "crlf" if "\r\n" in content else "lf",
             "checkpoint_id": checkpoint_id,
@@ -2641,7 +2664,7 @@ def register_file_tools(
                 )
             os.replace(sibling_temp, target)
             sibling_temp = None
-            checkpoint_id = _finalize_checkpoint(checkpoint)
+            checkpoint_id = _finalize_checkpoint(checkpoint, {target: digest})
         except Exception as exc:
             return ToolFailure(
                 code="transaction_commit_failed",
@@ -2728,15 +2751,12 @@ def register_file_tools(
                 lambda path: access.resolve(path, write=True),
                 dry_run=dry_run,
             )
-            checkpoint_id = _finalize_checkpoint(checkpoint)
-            if checkpoint_id:
-                try:
-                    result_payload = json.loads(result)
-                except json.JSONDecodeError:
-                    result_payload = None
-                if isinstance(result_payload, dict):
-                    result_payload["checkpoint_id"] = checkpoint_id
-                    result = json.dumps(result_payload, ensure_ascii=False)
+            if checkpoint is not None:
+                payload = json.loads(result)
+                applied = {Path(r["path"]): r["after_sha256"] for r in payload.get("results", [])}
+                if checkpoint_id := _finalize_checkpoint(checkpoint, applied):
+                    payload["checkpoint_id"] = checkpoint_id
+                    result = json.dumps(payload, ensure_ascii=False)
             return result
         except PatchError as exc:
             if isinstance(exc, PatchFormatError):
