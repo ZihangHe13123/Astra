@@ -19,7 +19,7 @@ from .session_store import SessionStore
 from .conversation_folder import current_folder
 from .async_io import durable_io
 from .token_estimator import estimate_value_tokens
-from .persona import PersonaState, parse_persona_metadata
+from .persona import PersonaState, parse_persona_metadata, split_persona_prompt
 from .prompts import get_prompt_profile, is_legacy_persona_prompt, normalize_system_prompt
 from .system_prompt_projection import SystemPromptProjection
 from .runtime_context_projection import RuntimeContextProjection, StandingMemoryProjection, history_anchors
@@ -435,7 +435,12 @@ class AgentContext:
     def effective_system_prompt(self) -> str:
         prompt = self.system_prompt
         if self._stable_system_suffix:
-            prompt = f"{prompt}\n\n{self._stable_system_suffix}".strip()
+            parts = split_persona_prompt(prompt)
+            if parts is None:
+                prompt = f"{prompt}\n\n{self._stable_system_suffix}".strip()
+            else:
+                head, tail = parts
+                prompt = f"{head}\n\n{self._stable_system_suffix}\n\n{tail}".strip()
         if self._channel_style:
             prompt = f"{prompt}\n\n{self._channel_style}".strip()
         return prompt

@@ -47,27 +47,41 @@ def test_persona_assembler_separates_stable_definition_from_volatile_state():
     assert metadata.persona_id == "test-persona"
     assert metadata.definition_version == 3
     assert metadata.state_revision == 7
-    assert prompt.index("<persona-stable") < prompt.index("<persona-state")
-    assert prompt.index("[Primary identity]") < prompt.index("[Persona identity]")
-    assert prompt.index("[Persona identity]") < prompt.index("[Identity]")
-    assert prompt.index("[Identity]") < prompt.index("[Style]")
-    assert prompt.index("[Style]") < prompt.index("[Relationship baseline]")
-    assert prompt.index("[Relationship baseline]") < prompt.index("[Invariants]")
-    assert prompt.index("[Invariants]") < prompt.index("</persona-stable>")
-    for heading in (
-        "[Persona identity]",
-        "[Identity]",
-        "[Style]",
-        "[Relationship baseline]",
-        "[Invariants]",
-    ):
-        assert f"\n\n{heading}\n" in prompt
-    assert "stable primary identity\n\n[Persona identity]\n" in prompt
-    assert "\n\n\n[Persona identity]\n" not in prompt
-    assert "stable primary identity" in prompt
-    assert "stable agent contract" in prompt
-    assert "stable persona identity" in prompt
-    assert "current relationship evidence" in prompt
+    assert prompt == """<!-- agent-persona:id=test-persona;version=3;revision=7 -->
+[Identity]
+stable agent contract
+
+<persona-stable id="test-persona" version="3">
+[Primary identity]
+stable primary identity
+
+[Persona identity]
+stable persona identity
+
+[Style]
+stable style
+
+[Relationship baseline]
+stable relationship baseline
+
+[Invariants]
+- never invent memory
+</persona-stable>
+
+<persona-state revision="7">
+[Active mode]
+daily
+
+[Mode overlay]
+mode-specific behavior
+
+[Current relationship context]
+current relationship evidence
+
+[Current affect]
+calm
+</persona-state>"""
+    assert "\n\n\n" not in prompt
 
 
 def test_public_profile_is_the_only_advertised_persona(monkeypatch, tmp_path):

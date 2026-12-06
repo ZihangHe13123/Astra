@@ -1141,6 +1141,38 @@ def test_only_wechat_conversations_are_told_to_talk_like_a_chat(tmp_path):
     assert CHAT_STYLE not in prompts["qq"] and "project guidance" in prompts["qq"]
 
 
+def test_wechat_guidance_precedes_channel_persona_and_chat_style(tmp_path):
+    from agent.runtime.prompts import get_prompt_profile
+
+    prompts = []
+
+    class Agent:
+        def __init__(self):
+            profile = get_prompt_profile("lyra")
+            state = profile.default_state()
+            self.context = AgentContext()
+            self.context.set_persona(state, profile.system_prompt(state))
+            self.context.set_stable_system_suffix("PROJECT-GUIDANCE-MARKER")
+            self.llm = object()
+
+        async def reply_stream(self, message):
+            prompts.append(self.context.effective_system_prompt)
+            yield {"type": "chunk", "content": "ok"}
+            yield {"type": "done", "content": "ok"}
+
+    async def scenario():
+        router = AgentChannelRouter(Agent(), asyncio.Lock(), tmp_path)
+        await router.handle(ChannelMessage("weixin", OWNER, OWNER, "在吗"))
+
+    asyncio.run(scenario())
+    (prompt,) = prompts
+    assert (
+        prompt.index("[Identity]") < prompt.index("PROJECT-GUIDANCE-MARKER")
+        < prompt.index('<persona-stable id="lyra-weixin"') < prompt.index(CHAT_STYLE)
+    )
+    assert prompt.endswith(CHAT_STYLE)
+
+
 def test_files_go_out_encrypted_as_an_image_or_a_file_and_only_to_the_owner(ilink, tmp_path):
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
