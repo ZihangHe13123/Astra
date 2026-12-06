@@ -1,6 +1,7 @@
 """Tool access to bounded core Markdown memory and session working memory."""
 
 import asyncio
+import json
 import re
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ from ..memory import (
 )
 from ..memory_records import MemoryRecord, holds_at, instant
 from ..tool_failure import ToolFailure
+from .disclosure import CALL_TOOL
 from .registry import ToolDef, ToolRegistry
 
 # Still stored for old clients, but no later turn shows them to the model.
@@ -27,7 +29,7 @@ _DEFAULT_SCOPE = "memory"
 _STANDING_FULL_NOTICE = ("Saved, but not kept in view: the standing section is full. "
                          "Remove or merge standing memories first.")
 _DELIVERED = frozenset({"delegate", "peer_message", "background_run", "background_completion"})
-_INGESTING_GROUPS = frozenset({"web", "browser", "mail", "calendar"})
+_INGESTING_GROUPS = frozenset({"web", "browser", "mail", "calendar", "conclave"})
 # A search shows this many memories, and waits this long for Hindsight's.
 _SEARCH_LIMIT = 8
 _SEARCH_EXTERNAL_SECONDS = 5.0
@@ -116,7 +118,18 @@ def outside_content(messages: list[dict], registry: ToolRegistry) -> str:
         if message.get("role") == "user" and message.get("provenance") in _DELIVERED:
             return "content delivered by a subagent, another session or a background run"
         for call in message.get("tool_calls") or []:
-            name = str((call.get("function") or {}).get("name") or call.get("name") or "")
+            function = call.get("function") or {}
+            name = str(function.get("name") or call.get("name") or "")
+            if name == CALL_TOOL:
+                arguments = function.get("arguments", call.get("arguments"))
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except (ValueError, RecursionError):
+                        continue
+                if not isinstance(arguments, dict) or not isinstance(arguments.get("name"), str):
+                    continue
+                name = arguments["name"].strip()
             tool = registry.get(name)
             if name.startswith("mcp__") or (tool is not None and tool.group in _INGESTING_GROUPS):
                 return f"the {name} tool"
