@@ -166,7 +166,9 @@ async def observed_chat(self, messages, *args, **kwargs):
     if messages and str(messages[0]["content"]).startswith("You maintain the saved memories"):
         backend._send({"type": "fixture_consolidation_sending", "options": kwargs})
         if options.get("timeout"):
-            kwargs["request_timeout"] = 0.45
+            # Room for a cold client on a loaded runner to send the request; the fixture holds its reply for
+            # 12 s, so the review still times out.
+            kwargs["request_timeout"] = 3.0
     return await original_chat(self, messages, *args, **kwargs)
 llm.LLMClient.chat_limited = observed_chat
 
