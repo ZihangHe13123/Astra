@@ -1050,6 +1050,7 @@ async def _main(startup_started: float):
     )
     register_skill_tools(
         tools, skill_store,
+        workspace=lambda: agent_holder["agent"]._source_tracking_workdir() if agent_holder else Path.cwd(),
         learning_getter=lambda: agent_holder["agent"]._learning_store,
         messages=lambda: list(agent_holder["agent"].context.messages) if agent_holder else [],
         session_id=lambda: agent_holder["agent"].context.session_scope if agent_holder else "default",
@@ -2019,7 +2020,7 @@ async def _main(startup_started: float):
     async def _run_skill_command(parts: list[str]) -> None:
         _send({"type": "learning_review_status", "status": "running"})
         try:
-            output, error = await execute_learning_command(learning_store, skill_store, parts)
+            output, error = await execute_learning_command(learning_store, skill_store, parts, agent=agent)
             agent._refresh_skill_catalog(force=True)
             _send_startup_status()
             _send({"type": "tool_result", "name": "learn", "output": output, "error": error, "code": ""})
@@ -5318,7 +5319,10 @@ async def _main(startup_started: float):
                         _send({"type": "done"})
                 elif c.split(maxsplit=1)[0] in {"/guidance", "/skills"}:
                     busy = await guidance_command_busy(active_task, _reply_done, manual_reviews, apply_now="--now" in c.split())
-                    name, output, error = execute_guidance_or_skill_command(agent, skill_store, c, busy=busy)
+                    if c.split()[:2] in (["/skills", "health"], ["/skills", "flag"], ["/skills", "resolve"]):
+                        name, output, error = await durable_io(execute_guidance_or_skill_command, agent, skill_store, c, busy=busy)
+                    else:
+                        name, output, error = execute_guidance_or_skill_command(agent, skill_store, c, busy=busy)
                     _send_startup_status()
                     _send({"type": "tool_result", "name": name, "output": output, "error": error, "code": ""})
                     if not busy or _reply_done:
@@ -5341,7 +5345,7 @@ async def _main(startup_started: float):
                         manual_reviews.add(task)
                         task.add_done_callback(manual_reviews.discard)
                     else:
-                        output, error = await execute_learning_command(learning_store, skill_store, learn_parts)
+                        output, error = await execute_learning_command(learning_store, skill_store, learn_parts, agent=agent)
                         agent._refresh_skill_catalog(force=True)
                         _send_startup_status()
                         _send({"type": "tool_result", "name": "learn", "output": output, "error": error, "code": ""})

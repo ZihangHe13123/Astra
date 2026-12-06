@@ -21,17 +21,22 @@ def register_skill_tools(
     learning_getter: Callable[[], LearningStore] | None = None,
     session_id: Callable[[], str] = lambda: "default",
     messages: Callable[[], list[dict]] = lambda: [],
+    workspace: Callable[[], Path] = Path.cwd,
 ) -> None:
+    from ..skill_health import mark_problem, note_use
+
     def _list() -> str:
-        return json.dumps({"skills": store.list()}, ensure_ascii=False, indent=2)
+        return json.dumps({"skills": store.list(workspace=workspace())}, ensure_ascii=False, indent=2)
 
     def _view(name: str, file_path: str = "SKILL.md") -> str:
         normalized = store._validate_name(name)
         body = store.view(normalized, file_path)
+        if normalized not in BUILTIN_SKILL_NAMES:
+            note_use(store, normalized, "read", workspace())
         if file_path != "SKILL.md" or normalized in BUILTIN_SKILL_NAMES:
             return body
         try:
-            changeable = LearnedSkills(store, recover=False).changeable(normalized)
+            changeable = LearnedSkills(store, recover=False).changeable(normalized, workspace=workspace())
         except Exception:  # noqa: BLE001
             changeable = False
         if changeable:
@@ -51,17 +56,21 @@ def register_skill_tools(
         new_string: str = "",
         category: str = "",
         origin: str = "auto",
+        note: str = "",
     ) -> str:
         from ..learning import LearningStore
         from ..skill_provenance import automatic_names, read_learning_state
 
         name = store._validate_name(name)
         file_path = Path(file_path.replace("\\", "/")).as_posix()
+        if action == "flag":
+            issue = mark_problem(store, name, note, file_path=file_path, session=session_id(), workspace=workspace())
+            return json.dumps({"name": name, "issue_id": issue, "status": "flagged"})
         if origin not in {"auto", "user"}:
             raise ValueError("Skill origin must be auto or user")
         # A skill keeps the origin it was created with. A refusal names the
         # origin that works for this skill, so the model does not have to guess.
-        existing = next((item for item in store.list() if item["name"] == name), None)
+        existing = next((item for item in store.list(workspace=workspace()) if item["name"] == name), None)
         learned = (name in automatic_names(read_learning_state(store.root))
                    or bool(existing and existing["origin"] == "auto"))
         if existing and existing["origin"] == "builtin":
@@ -85,6 +94,7 @@ def register_skill_tools(
                 result = store.write_file(name, file_path, content)
             else:
                 raise ValueError("Unknown skill action")
+            note_use(store, name, "write", workspace())
             return json.dumps({**result, "origin": "user", "notice": "User-added skill; excluded from /learn review."}, ensure_ascii=False)
         if action in {"patch", "write_file"} and not learned:
             if existing is not None:
@@ -103,7 +113,8 @@ def register_skill_tools(
                    if isinstance(item.get("content"), str)][-3:]
         result = LearnedSkills(store).manage(action, name, content=content, file_path=file_path,
                                              old_string=old_string, new_string=new_string,
-                                             source={"session_id": session_id(), "excerpts": sources})
+                                             source={"session_id": session_id(), "excerpts": sources}, workspace=workspace())
+        note_use(store, name, "write", workspace())
         return json.dumps(result, ensure_ascii=False)
 
     def _create_project_verifier(name: str = "project-verifier") -> str:
@@ -228,6 +239,12 @@ def register_skill_tools(
         max_calls_per_turn=2,
         group="skills",
     ))
+    def validate_manage(args: dict) -> None:
+        if args.get("action") != "flag" and not args.get("origin"):
+            raise ValueError("origin is required for creating or changing a skill")
+        if args.get("action") == "flag" and not str(args.get("note") or "").strip():
+            raise ValueError("flag needs a concrete problem in note")
+
     registry.register(ToolDef(
         name="skill_manage",
         description=(
@@ -244,13 +261,14 @@ def register_skill_tools(
             "type": "object",
             "properties": {
                 "action": {
-                    "type": "string", "enum": ["create", "patch", "write_file"],
+                    "type": "string", "enum": ["create", "patch", "write_file", "flag"],
                     "description": (
                         "create: a new skill from a complete SKILL.md. patch: replace one exact text in a skill file. "
-                        "write_file: write a whole supporting file."
+                        "write_file: write a whole supporting file. flag: record a concrete problem for review."
                     ),
                 },
                 "name": {"type": "string", "description": "Lowercase letters, digits and hyphens."},
+                "note": {"type": "string", "description": "For flag, describe the observed problem."},
                 "content": {
                     "type": "string",
                     "description": (
@@ -276,12 +294,12 @@ def register_skill_tools(
                 },
                 "origin": {
                     "type": "string", "enum": ["auto", "user"],
-                    "description": "patch/write_file: the skill's existing origin.",
+                    "description": "Required for create, patch and write_file. Use the existing origin for edits.",
                 },
             },
-            "required": ["action", "name", "origin"],
+            "required": ["action", "name"],
         },
-        fn=_manage,
+        fn=_manage, argument_validator=validate_manage,
         risk="write",
         approval="on_risk",
         max_calls_per_turn=8,

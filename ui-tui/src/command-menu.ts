@@ -353,6 +353,9 @@ const SKILL_SUBCOMMANDS: SlashCommandSuggestion[] = [
   { command: "list", description: "list local skills", completion: "/skills list", submitValue: "/skills list", kind: "command" },
   { command: "show", description: "show a skill or supporting file", completion: "/skills show ", kind: "command" },
   { command: "create", description: "draft a skill together before saving", completion: "/skills create ", submitValue: "/skills create", kind: "command" },
+  { command: "health", description: "inspect usage and skill issues", completion: "/skills health", submitValue: "/skills health", kind: "command" },
+  { command: "flag", description: "record a problem with a skill", completion: "/skills flag ", kind: "command" },
+  { command: "resolve", description: "resolve a recorded problem", completion: "/skills resolve ", kind: "command" },
 ];
 
 const LEARN_SUBCOMMANDS: SlashCommandSuggestion[] = [

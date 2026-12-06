@@ -267,7 +267,12 @@ assert.equal(completeSlashCommand("/memory sta", 0), "/memory status");
 assert.equal(submitSlashCommand("/memory sta", 0), "/memory status");
 assert.equal(completeSlashCommand("/memory time", 0), "/memory timeline ");
 
-assert.deepEqual(slashCommandSuggestions("/skills ").map((item) => item.command), ["list", "show", "create"]);
+for (const command of ["list", "show", "create"]) {
+  assert.ok(slashCommandSuggestions("/skills ").some(item => item.command === command));
+}
+assert.equal(slashCommandSuggestions("/skills he")[0]?.submitValue, "/skills health");
+assert.equal(completeSlashCommand("/skills fl", 0), "/skills flag ");
+assert.equal(completeSlashCommand("/skills res", 0), "/skills resolve ");
 assert.deepEqual(
   slashCommandSuggestions("/learn ").map((item) => item.command),
   ["status", "review", "migrate", "history", "undo", "mode"],

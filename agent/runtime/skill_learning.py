@@ -189,34 +189,34 @@ class LearnedSkills:
             raise
         return record
 
-    def changeable(self, name: str) -> bool:
+    def changeable(self, name: str, *, workspace: Path | None = None) -> bool:
         """Whether automatic learning may change this skill now: the checks of owned(), without writing.
 
         Advisory for skill_view: any failure, including a malformed index entry, reads as "not now".
         """
         try:
-            self.owned(name, self._state())
+            self.owned(name, self._state(), workspace=workspace)
         except Exception:  # noqa: BLE001
             return False
         return True
 
-    def owned(self, name: str, state: dict) -> dict[str, str]:
+    def owned(self, name: str, state: dict, *, workspace: Path | None = None) -> dict[str, str]:
         meta = state["skills"].get(name)
         if not isinstance(meta, dict) or meta.get("origin") != AUTO_ORIGIN:
             raise ValueError(f"{name} is not a model-owned learned skill; use explicit /skills maintenance")
+        if meta.get("scope") != scope_key(learning_scope(workspace)):
+            raise ValueError(f"{name} belongs to another workspace/platform")
         files = self._snapshot(name)
         if not files or _digest(files) != meta["digest"]:
             raise ValueError(f"{name} was edited outside learning; preserving your changes")
         header = self.skills._frontmatter(files["SKILL.md"])
         if header.get("pinned", "").lower() in {"true", "1", "yes"}:
             raise ValueError(f"{name} is pinned")
-        if meta["scope"] != scope_key(learning_scope()):
-            raise ValueError(f"{name} belongs to another workspace/platform")
         if (self.skills._existing_skill_dir(name) or Path()).absolute() != self._path(name).parent:
             raise ValueError(f"{name} has a conflicting skill location")
         return files
 
-    def validate(self, name: str, text: str) -> str:
+    def validate(self, name: str, text: str, *, workspace: Path | None = None) -> str:
         text = text.replace("\r\n", "\n").strip() + "\n"
         header = self.skills._frontmatter(text)
         if self.skills._validate_name(header["name"]) != name:
@@ -227,10 +227,10 @@ class LearnedSkills:
         end = text.find("\n---", 4)
         lines = [line for line in text[4:end].splitlines()
                  if not line.startswith(("astra_learning_scope:", "pinned:"))]
-        return "---\n" + "\n".join(lines) + "\nastra_learning_scope: " + scope_key(learning_scope()) + text[end:]
+        return "---\n" + "\n".join(lines) + "\nastra_learning_scope: " + scope_key(learning_scope(workspace)) + text[end:]
 
     def manage(self, action: str, name: str, *, content: str = "", file_path: str = "SKILL.md",
-               old_string: str = "", new_string: str = "", source: dict | None = None) -> dict:
+               old_string: str = "", new_string: str = "", source: dict | None = None, workspace: Path | None = None) -> dict:
         name = self.skills._validate_name(name)
         file_path = Path(file_path.replace("\\", "/")).as_posix()
         with self.locked():
@@ -238,11 +238,11 @@ class LearnedSkills:
             if action == "create":
                 if self.skills._existing_skill_dir(name) is not None or self._snapshot(name):
                     raise ValueError(f"Skill already exists: {name}; read it and patch if model-owned")
-                files = {"SKILL.md": self.validate(name, content)}
+                files = {"SKILL.md": self.validate(name, content, workspace=workspace)}
                 original = {}
                 sources = []
             else:
-                files = self.owned(name, state)
+                files = self.owned(name, state, workspace=workspace)
                 original = dict(files)
                 sources = state["skills"][name]["sources"]
                 self._path(name, file_path)
@@ -257,10 +257,10 @@ class LearnedSkills:
                     content = files[file_path].replace(old_string, new_string, 1)
                 elif action != "write_file" or file_path == "SKILL.md":
                     raise ValueError("Use create/patch for SKILL.md; write_file is for supporting files")
-                files[file_path] = self.validate(name, content) if file_path == "SKILL.md" else content
+                files[file_path] = self.validate(name, content, workspace=workspace) if file_path == "SKILL.md" else content
             if sum(map(len, files.values())) > MAX_TREE_CHARS:
                 raise ValueError("Skill is too large for safe maintenance")
-            state["skills"][name] = {"origin": AUTO_ORIGIN, "digest": _digest(files), "scope": scope_key(learning_scope()),
+            state["skills"][name] = {"origin": AUTO_ORIGIN, "digest": _digest(files), "scope": scope_key(learning_scope(workspace)),
                                      "sources": (sources + [source or {"origin": "skill_manage"}])[-8:]}
             record = self.commit(kind="save", state=state, after={name: files},
                                  actions=[{"action": action, "name": name, "file": file_path}], source=source,

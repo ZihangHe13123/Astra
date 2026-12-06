@@ -13,7 +13,7 @@ from typing import Any
 from agent.runtime.async_io import durable_io
 from agent.runtime.memory import CORE_SCOPES, MemoryStore
 from agent.runtime.session_handoff import generate_handoff, save_handoff, _redact
-from agent.runtime.skill_curation import MAX_INPUT_CHARS, MAX_ITEMS, SkillCurator, format_curation
+from agent.runtime.skill_curation import MAX_ITEMS, SkillCurator, format_curation
 from agent.runtime.skill_learning import LearnedSkills
 from agent.runtime.tool_execution import PartialResult
 from agent.runtime.tool_failure import ToolFailure
@@ -40,19 +40,12 @@ def register_conversation_tools(agent: Any, *, sandbox=None, mcp_manager=None,
         return hashlib.sha256(json.dumps(message, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
     def review_snapshot(name: str = "") -> str:
+        workspace = getattr(agent, "_source_tracking_workdir", Path.cwd)().resolve()
         learned = LearnedSkills(agent.skill_store)
         with learned.locked():
             curator = SkillCurator(None, learned)
-            if name:
-                state = learned._state()
-                files = learned.owned(name, state)
-                batch = {"state": state, "items": {name: {
-                    "files": files, "sources": state["skills"][name]["sources"],
-                }}, "skipped": [], "cursor": state.get("cursor", ""), "remaining": 0}
-                if len(json.dumps(batch["items"], ensure_ascii=False)) > MAX_INPUT_CHARS:
-                    raise ValueError("Skill is too large for this review; no changes made")
-            else:
-                batch = curator.prepare()
+            batch = curator.prepare(name=name, workspace=workspace, tools=agent.tools.tool_names,
+                                    task_db=getattr(agent.task_store, "path", None))
         token = "review_" + uuid.uuid4().hex
         snapshots[token] = {"session": session(), "turn": turn_key(user_turn()), "batch": batch}
         while len(snapshots) > 8:
@@ -71,6 +64,8 @@ def register_conversation_tools(agent: Any, *, sandbox=None, mcp_manager=None,
         pending = snapshots.get(snapshot_id)
         if pending is None or pending["session"] != session():
             raise ValueError("Review snapshot expired or belongs to another session; reread and review current files")
+        if str(getattr(agent, "_source_tracking_workdir", Path.cwd)().resolve()) != pending["batch"]["workspace"]:
+            raise ValueError("The skill review workspace changed. Read a fresh snapshot.")
         current = user_turn()
         if not current or turn_key(current) == pending["turn"] or current.get("provenance") in {
             "command_workflow", "session_wakeup", "goal_continuation", "background_completion",

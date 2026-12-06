@@ -31,6 +31,20 @@ or `/handoff --raw [notes]` for direct output. `/skills create --template <name>
 <description>` creates an empty template. Status, settings, history, undo and
 cancellation commands still execute directly.
 
+## Edit feedback and skill health
+
+In a trusted workspace, Python and TypeScript edits can return new type errors to the next model
+request. Astra uses an installed Pyright or TypeScript language server, the project's configuration,
+and in-memory before and after versions. A later file change invalidates pending feedback.
+The check accepts files up to 256 KiB and has a 10-second deadline. An unavailable checker or a
+timeout leaves the write receipt valid. Set `ASTRA_EDIT_DIAGNOSTICS=off` to disable it.
+
+- `/skills health [name]` lists usage, open issues, broken local references and explicitly named
+  missing tools. Counts include successful historical reads attributable to the installed skill.
+- `/skills flag NAME NOTE` records a revision issue. `/skills resolve NAME ID` closes it.
+- `/learn review` prioritizes flagged and unhealthy learned skills, then usage within each group.
+  Each batch advances the current review pass. You choose which proposals to apply.
+
 ## Model connections
 
 Run `/connect` to choose a provider, its API route, and an API key or environment
