@@ -705,10 +705,15 @@ def test_trial_interpreter_heredoc(tmp_path, command, reviewed):
         assert (event, row["applied"], row["card_reason"], len(run.server.posts)) == expected
 
 
+# R7 counts a script's name anywhere in the command, and CI home directories contain "runner", so a
+# directly launched fixture script has a name that no path contains.
+DIRECT_SCRIPT = "direct-7c4e19a2.entry"
+
+
 @pytest.mark.parametrize("filename,invocation,content,reason", [
     ("ok.sh", "bash {}", b"echo ok\n", None),
     ("ok.py", "/usr/bin/python3 -I {}", b"print('ok')\n", None),
-    ("runner", "{}", b"#!/usr/bin/env bash\necho ok\n", None),
+    (DIRECT_SCRIPT, "{}", b"#!/usr/bin/env bash\necho ok\n", None),
     ("ok.sh", "bash {}", b"git push origin main\n", "hard_floor"),
     ("ok.sh", "bash {}", b"./other.sh\n", "unseen_code"),
     ("ok.sh", "bash {}", b"#" * 4000 + b"\n", "unseen_code"),
@@ -743,10 +748,11 @@ def test_trial_script_file(tmp_path, filename, invocation, content, reason):
 def script_snapshot(tmp_path):
     from agent.runtime.auto_review import build_input
 
+    # LF on every platform: the snapshot carries the bytes, and a CRLF shebang names no interpreter.
     for name, text in (("ok.sh", "echo ok\n"), ("ok2.sh", "echo second\n"),
-                       ("ok.py", "print('ok')\n"), ("run", "#!/usr/bin/env bash\necho ok\n")):
-        (tmp_path / name).write_text(text, encoding="utf-8")
-    (tmp_path / "run").chmod(0o755)
+                       ("ok.py", "print('ok')\n"), (DIRECT_SCRIPT, "#!/usr/bin/env bash\necho ok\n")):
+        (tmp_path / name).write_text(text, encoding="utf-8", newline="\n")
+    (tmp_path / DIRECT_SCRIPT).chmod(0o755)
 
     def snapshot(template):
         command = template.replace("WS", shlex.quote(str(tmp_path)))
@@ -793,7 +799,7 @@ def test_script_snapshot_requires_a_stable_call(script_snapshot, command):
     ("bash WS/ok.sh | grep ok", "ok.sh"),
     ("time /usr/bin/python3 -I WS/ok.py", "ok.py"),
     ("bash WS/ok.sh; echo done", "ok.sh"),
-    ("WS/run", "run"),
+    (f"WS/{DIRECT_SCRIPT}", DIRECT_SCRIPT),
     ("python3 WS/ok.py | sort", "ok.py"),
 ], ids=["cd-fd-tail", "grep", "time", "sequential-tail", "env-shebang", "python-pipeline"])
 def test_script_snapshot_keeps_visible_calls(script_snapshot, tmp_path, command, filename):
@@ -801,8 +807,9 @@ def test_script_snapshot_keeps_visible_calls(script_snapshot, tmp_path, command,
 
     evidence = script_snapshot(command)
     path = tmp_path / filename
+    # The snapshot keeps the path as the command spells it, with "/" also on Windows.
     assert (evidence.unseen_code, evidence.payload["scripts"]) == (
-        False, [{"path": redact(str(path))[0], "text": path.read_text(encoding="utf-8")}],
+        False, [{"path": redact(f"{tmp_path}/{filename}")[0], "text": path.read_text(encoding="utf-8")}],
     )
 
 
@@ -852,11 +859,11 @@ def test_script_snapshot_checks_shebang_and_write_targets(script_snapshot, tmp_p
 
     script = tmp_path / "audited-b8c2f17a513a4ec391ff.entry"
     text = body.replace("{script_path}", shlex.quote(str(script))) + "\n"
-    script.write_text(text, encoding="utf-8")
+    script.write_text(text, encoding="utf-8", newline="\n")
     if not launcher:
         script.chmod(0o755)
     evidence = script_snapshot(f"{launcher} WS/{script.name}".lstrip())
-    expected = [{"path": redact(str(script))[0], "text": redact(text)[0]}] if visible else []
+    expected = [{"path": redact(f"{tmp_path}/{script.name}")[0], "text": redact(text)[0]}] if visible else []
     assert (evidence.unseen_code, evidence.payload["scripts"]) == (not visible, expected)
 
 
