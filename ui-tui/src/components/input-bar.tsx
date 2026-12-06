@@ -2,6 +2,7 @@ import type { LocalModeDefinition } from "../types.js";
 import React, { useEffect, useRef, useState, forwardRef, useImperativeHandle } from "react";
 import { Text, Box, useInput } from "ink";
 import stringWidth from "string-width";
+import {escapeApprovalDisplayText} from "@astra/ui-core/approval-display";
 import { graphemeBoundary } from "../grapheme-editing.js";
 import { inputViewport } from "../input-viewport.js";
 import { useLiveRows } from "./streaming-control-layout.js";
@@ -52,6 +53,9 @@ export interface AppshotInputHandle extends AppshotConsumer {
 }
 interface Props {
   onSubmit: (submission: InputSubmission) => void;
+  literalDraft?: string;
+  onRewind?: () => void;
+  rewindIdentity?: string;
   appshotManifestReader?: AppshotManifestReader;
   onAppshotRelease?: (requestId:string)=>void;
   onAppshotStateChange?: (state:AppshotDraftState)=>void;
@@ -94,11 +98,12 @@ export function shortenToWidth(value: string, maxWidth: number): string {
   return `${result}…`;
 }
 
-function CursorText({ value, cursor, placeholder, muted }: {
+function CursorText({ value, cursor, placeholder, muted, literal }: {
   value: string;
   cursor: number;
   placeholder: string;
   muted: string;
+  literal?: boolean;
 }) {
   if (!value) {
     return (
@@ -110,11 +115,12 @@ function CursorText({ value, cursor, placeholder, muted }: {
   }
   const offset = Math.max(0, Math.min(cursor, value.length));
   const nextOffset = graphemeBoundary(value, offset, 1);
+  const visible = (s: string) => literal ? escapeApprovalDisplayText(s) : s;
   return (
     <Text>
-      {value.slice(0, offset)}
-      <Text inverse>{value.slice(offset, nextOffset) || " "}</Text>
-      {value.slice(nextOffset)}
+      {visible(value.slice(0, offset))}
+      <Text inverse>{visible(value.slice(offset, nextOffset)) || " "}</Text>
+      {visible(value.slice(nextOffset))}
     </Text>
   );
 }
@@ -132,6 +138,7 @@ export function suggestionCommandWidth(
 
 export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar({
   onSubmit,
+  literalDraft, onRewind, rewindIdentity,
   appshotManifestReader, onAppshotRelease, onAppshotStateChange,
   disabled,
   approvalTier = "manual",
@@ -162,20 +169,22 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
   const isMinimal = runtimeMode === "minimal";
   const isLocal = runtimeMode === "local";
   const mode = responsiveMode(columns);
-  const [input, setInput] = useState("");
+  const [input, setInput] = useState(literalDraft ?? "");
   const [attachments, setAttachments] = useState<ImageInputAttachment[]>([]);
   const [pastedText, setPastedText] = useState<PastedTextAttachment[]>([]);
-  const [cursorOffset, setCursorOffset] = useState(0);
+  const [cursorOffset, setCursorOffset] = useState(literalDraft?.length ?? 0);
   const [selectedCommandIndex, setSelectedCommandIndex] = useState(0);
   const [selectedModelSuggestion, setSelectedModelSuggestion] = useState<string | null>(null);
   const [menuDismissed, setMenuDismissed] = useState(false);
   const [submissionHint, setSubmissionHint] = useState("");
   const submittedValueRef = useRef<string | null>(null);
   const modelMenuOpenRef = useRef<string | null>(null);
-  const inputRef = useRef("");
+  const inputRef = useRef(literalDraft ?? "");
   const attachmentsRef = useRef<ImageInputAttachment[]>([]);
   const pastedTextRef = useRef<PastedTextAttachment[]>([]);
-  const cursorOffsetRef = useRef(0);
+  const cursorOffsetRef = useRef(literalDraft?.length ?? 0);
+  const lastEscape = useRef<number>();
+  useEffect(() => { lastEscape.current = undefined; }, [disabled, rewindIdentity, Boolean(onRewind)]);
   const bracketedPasteBufferRef = useRef<string | null>(null);
   // A modal owns the rest of any paste that spanned the focus change, including its end marker.
   useEffect(() => { if (disabled) bracketedPasteBufferRef.current = null; }, [disabled]);
@@ -348,7 +357,7 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     voices,
     proposals,
   };
-  const commandSuggestions = disabled || menuDismissed ? [] : slashCommandSuggestions(input, sessionList, modelList, commandContext);
+  const commandSuggestions = disabled || menuDismissed || literalDraft !== undefined ? [] : slashCommandSuggestions(input, sessionList, modelList, commandContext);
   const modelSuggestionIndex = selectedModelSuggestion === null ? -1 : commandSuggestions.findIndex(
     s => (s.submitValue ?? s.completion ?? s.command) === selectedModelSuggestion,
   );
@@ -387,6 +396,13 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
   }, [input, onModelMenuOpen]);
 
   const commitInput = (nextValue: string, nextCursor: number) => {
+    if (literalDraft !== undefined) {
+      inputRef.current = nextValue;
+      cursorOffsetRef.current = nextCursor;
+      setInput(nextValue);
+      setCursorOffset(nextCursor);
+      return;
+    }
     const before=appshotRef.current;
     const reconciled=reconcileAppshotInput(before.draft,nextValue);
     appshotRef.current={...before,draft:reconciled};
@@ -450,6 +466,11 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
 
   const insertText = (text: string) => {
     if (!text) return;
+    if (literalDraft !== undefined) {
+      const cursor = cursorOffsetRef.current;
+      commitInput(inputRef.current.slice(0, cursor) + text + inputRef.current.slice(cursor), cursor + text.length);
+      return;
+    }
     const inserted = insertImageInputValue(inputRef.current, text, cursorOffsetRef.current);
     commitInput(inserted.value, inserted.cursor);
   };
@@ -462,6 +483,10 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
   };
 
   const submitInput = (value: string) => {
+    if (literalDraft !== undefined) {
+      if (value.trim()) onSubmit({text: value, appshots: []});
+      return;
+    }
     const leading = value.length - value.trimStart().length;
     const localText = value.slice(leading);
     const commandBoundary = (end: number) =>
@@ -532,12 +557,28 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
 
   useInput((rawInput, key) => {
     if (disabled) return;
+    if (onRewind && key.escape && !key.ctrl && !key.shift && (rawInput === "" || rawInput === "\x1b")
+        && !inputRef.current && !appshotCount(appshotRef.current) && !appshotRef.current.pending
+        && !stagedRef.current.size && bracketedPasteBufferRef.current === null && !commandSuggestions.length) {
+      const now = performance.now();
+      if (lastEscape.current !== undefined && now - lastEscape.current <= 450) {
+        lastEscape.current = undefined;
+        onRewind();
+      } else lastEscape.current = now;
+      return;
+    }
+    lastEscape.current = undefined;
 
     const bracketed = consumeBracketedPasteChunk(bracketedPasteBufferRef.current, rawInput);
     if (bracketed.handled) {
       bracketedPasteBufferRef.current = bracketed.buffer;
       if (bracketed.completed !== undefined) insertText(bracketed.completed);
       if (bracketed.trailing) insertText(bracketed.trailing);
+      return;
+    }
+    if (literalDraft !== undefined && ((key.ctrl && rawInput === "u") || rawInput.startsWith("\x15"))) {
+      const remaining = rawInput.startsWith("\x15") ? rawInput.slice(1) : "";
+      commitInput(remaining, remaining.length);
       return;
     }
 
@@ -642,6 +683,7 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
           <Text color={theme.muted}>waiting for model...</Text>
         ) : (
           <CursorText
+            literal={literalDraft !== undefined}
             value={viewport.value}
             cursor={viewport.cursor}
             placeholder={isBar ? "talk over the rain..." : isMinimal ? "type a request" : isLocal ? localMode?.ui.placeholder ?? "type a message" : chrome?.promptPlaceholder ?? "type a message"}

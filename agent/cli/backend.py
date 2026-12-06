@@ -3,6 +3,7 @@
 import sys
 import os
 import json
+import hashlib
 import time
 
 
@@ -68,7 +69,7 @@ from agent.runtime.provider_errors import (
     summarize_provider_error,
 )
 from agent.logging_config import setup_logging
-from agent.core.msg import Msg
+from agent.core.msg import ContentBlock, Msg
 from agent.core.bus import MessageBus
 from agent.runtime.llm import LLMClient, LLMConfig
 from agent.runtime.react import ReActAgent
@@ -2710,7 +2711,7 @@ async def _main(startup_started: float):
             restored_delegates = await durable_io(delegate_history, SessionStore(context.session_path))
             delegates = {item["process_id"]: item for item in restored_delegates}
             delegates.update({pid: item for pid, item in delegate_statuses.items() if item.get("session_id") == context.session_scope})
-        _send({"type": "history", "session_id": session_id, "messages": hist,
+        _send({"type": "history", "session_id": session_id, "mode": history_mode, "messages": hist,
                "branch_id": context.branch_id,
                "tool_results": results, "delegates": list(delegates.values())})
         if os.getenv("ASTRA_UI_SURFACE") == "gui":
@@ -2724,7 +2725,7 @@ async def _main(startup_started: float):
             return
         context = _window().context
         current = Path(context.session_path).stem if context.session_path else ""
-        event = {"type": "session_info", "name": current, "messages": len(context.messages),
+        event = {"type": "session_info", "name": current, "branch_id": context.branch_id, "messages": len(context.messages),
                  "workspace": context.workspace or conversation_folder.current_folder()}
         if notice:
             event["folder_notice"] = notice
@@ -3043,10 +3044,12 @@ async def _main(startup_started: float):
                 await active_task
 
     def _response_head_current() -> bool:
-        if os.getenv("ASTRA_UI_SURFACE") != "gui":
-            return True
         try:
             context = _window().context
+            if os.getenv("ASTRA_UI_SURFACE") != "gui":
+                from agent.runtime.conversation_branches import branch_state_absent
+                if not context.session_path or (context.branch_id == "main" and branch_state_absent(context.session_path)):
+                    return True
             selected, _ = ConversationBranches(context.session_path).resolve()
             if selected == context.branch_id:
                 return True
@@ -3422,6 +3425,7 @@ async def _main(startup_started: float):
 
     response_versions = ResponseVersions(agent, _send, _response_changed)
     response_receipts: dict[str, tuple[str, dict | None]] = {}
+    rewind_receipts: dict[str, tuple[str, dict]] = {}
 
     async def _response_guard() -> None:
         if restart.draining or _turn_busy():
@@ -3444,6 +3448,75 @@ async def _main(startup_started: float):
                     raise ValueError("Finish peer tasks and read pending replies before changing reply versions.")
         if _turn_busy():
             raise ValueError("The conversation became busy; try again after it finishes.")
+
+    async def _rewind(command: dict) -> None:
+        nonlocal latest_user_request
+        rid = command.get("request_id")
+        action = command.get("action")
+        if not isinstance(rid, str) or not 0 < len(rid) <= 128 or action not in ("list", "read", "switch", "submit"):
+            _send({"type": "rewind_result", "request_id": "", "error": "Invalid rewind request."})
+            return
+        reply: dict[str, Any] = {"type": "rewind_result", "request_id": rid}
+        mutation = action in ("switch", "submit")
+        digest = hashlib.sha256(json.dumps(command, sort_keys=True).encode()).hexdigest() if mutation else ""
+        if rid in rewind_receipts:
+            old, saved = rewind_receipts[rid]
+            _send(saved if old == digest else {**reply, "error": "Request ID already used."})
+            return
+        try:
+            if _reply_done and active_task is not None and not _response_regenerating:
+                with suppress(asyncio.CancelledError, Exception):
+                    await active_task
+            if mutation:
+                await _response_guard()
+            if _turn_busy() or restart.draining or waiting_inputs:
+                raise ValueError("Finish the current turn before rewinding.")
+            async with agent_turn_lock:
+                context = agent.context
+                mode = "bar" if bar_mode.active else "minimal" if minimal_mode.active else "local" if local_mode.active else "work"
+                session = Path(context.session_path).stem
+                if (session != command.get("session_id") or mode != command.get("mode") or
+                        context.branch_id != command.get("branch_id") or _window().context is not context):
+                    raise ValueError("Conversation changed. Open rewind again.")
+                branches = response_versions.branches
+                if action == "list":
+                    reply["page"] = await durable_io(branches.rewind_page, context.branch_id,
+                                                     before=command.get("before"), revision=command.get("revision"))
+                else:
+                    identity = response_versions._identity(command)
+                    ref = command.get("source_ref")
+                    if action == "switch":
+                        await response_versions.rewind_select(command, fork=False)
+                    elif not isinstance(ref, dict):
+                        raise ValueError("Choose a prompt from the rewind list.")
+                    elif action == "read":
+                        _, _, reply["text"] = await durable_io(branches.rewind_source, ref, **identity)
+                    else:
+                        text = command.get("text")
+                        if not isinstance(text, str) or not text.strip():
+                            raise ValueError("Enter a prompt to send.")
+                        if type(command.get("fork")) is not bool:
+                            raise ValueError("Choose whether to send here or start a fork.")
+                        if agent.llm.config.connection_required:
+                            raise ValueError("Connect a model before sending a prompt.")
+                        if command.get("fork") is True:
+                            await response_versions.rewind_select(command, fork=True)
+                        else:
+                            await durable_io(branches.rewind_source, ref, **identity)
+                        completions.user_turn()
+                        note_interaction(state_dir())
+                        latest_user_request = text[:8000]
+                        msg = Msg(sender="user", role="user", content=[ContentBlock.text(text)], metadata={"request_id": rid})
+                        if not await _launch_message(msg, text, human_text=text, original_input=True):
+                            raise ValueError("The prompt was not admitted. Reopen rewind to check the selected branch.")
+                reply.update(session_id=session, mode=mode, branch_id=agent.context.branch_id)
+        except Exception as exc:
+            reply["error"] = str(exc)
+        if mutation:
+            rewind_receipts[rid] = (digest, reply)
+            if len(rewind_receipts) > 256:
+                rewind_receipts.pop(next(iter(rewind_receipts)))
+        _send(reply)
 
     async def _response_operation(command: dict) -> None:
         nonlocal active_task, active_task_id, active_task_persisted, _reply_done, _response_regenerating
@@ -4588,6 +4661,9 @@ async def _main(startup_started: float):
 
             elif cmd.get("type") in {"response_regenerate", "response_select"}:
                 await _response_operation(cmd)
+
+            elif cmd.get("type") == "rewind":
+                await _rewind(cmd)
 
             elif _response_regenerating and cmd.get("type") in {"message", "image"}:
                 sid = cmd.get("submission_id")

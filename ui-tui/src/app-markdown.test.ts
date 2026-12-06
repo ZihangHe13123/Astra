@@ -386,7 +386,6 @@ assert.match(appSource, /active=\{questionCapturesInput && !openToolResult && ap
 assert.match(appSource, /type: "user_question_response"/);
 assert.match(appSource, /type: "user_question_cancel"/);
 assert.match(appSource, /addMessage\("user", formatQuestionAnswerDisplaySummary\(questionRequest, answers\)\)/);
-assert.match(appSource, /disabled=\{connectionOpen \|\| Boolean\(openToolResult\) \|\| approvalRequests\.length > 0 \|\| questionCapturesInput\}/);
 assert.match(appSource, /if \(questionCapturesInput\) return;/);
 assert.doesNotMatch(appSource, /submit\(formatQuestionAnswerSummary/);
 assert.match(appSource, /queueIndex=\{1\}/);

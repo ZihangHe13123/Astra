@@ -59,6 +59,37 @@ async function setup(columns = 90, rows = 30, appshotClientFactory?: (consumer:a
 }
 async function tool(h: Awaited<ReturnType<typeof setup>>) { h.child.event({ type: "tool_result", name: "read_file", output: "detail line\n".repeat(20), error: "" }); await settle(); await h.key("\x0f"); assert.match(h.frame(), /Tool #1/); }
 
+test("double Escape belongs to the idle empty composer and cancellation leaves history untouched", async () => {
+  const h = await setup(110, 35);
+  const operations = () => h.child.commands.filter(c => c.type === "rewind");
+  const pair = async () => { await h.key("\x1b"); await h.key("\x1b"); };
+  const scope = {session_id:"demo", mode:"work", branch_id:"main"};
+  try {
+    h.child.event({type:"session_info", name:"demo", messages:3});
+    await settle();
+    await h.key("x"); await pair(); assert.equal(operations().length, 0);
+    await h.key("\x7f");
+    h.child.event({type:"task_started", task:{id:"busy", status:"running"}}); await settle();
+    await pair(); assert.equal(operations().length, 0);
+    h.child.event({type:"done"}); await settle();
+    await h.key("\x1b"); assert.equal(operations().length, 0);
+    await new Promise(r => setTimeout(r, 480));
+    await h.key("\x1b"); assert.equal(operations().length, 0);
+    await h.key("\x1b");
+    const list = operations().at(-1);
+    assert.equal(list.action, "list");
+    await h.key("must not enter the composer");
+    await h.key("\x1b");
+    h.child.event({type:"rewind_result", request_id:list.request_id, ...scope, page:{
+      revision:0, prompts:[{preview:"late response",source_ref:{index:0,digest:"a".repeat(64)}}], before:null, branches:[]}});
+    await settle();
+    assert.doesNotMatch(h.frame(), /Rewind ·|late response/);
+    await h.key("\r");
+    assert.equal(h.child.commands.filter(c => c.type === "message").length, 0);
+    assert.deepEqual(operations().map(c => c.action), ["list"]);
+  } finally { h.app.unmount(); }
+});
+
 test("tool parameter preparation is visible before execution and clears on cancellation", async () => {
   const h = await setup(160, 40);
   try {
