@@ -1208,11 +1208,17 @@ func keyReleaseOpeningAnAttachedSheetRequiresTheOriginalWindow(scenario: String)
         },
         captureSheetOpening: {
             captures += 1
-            return sheetOpeningWitness(target: "target", pid: 11,
-                same: ==, windowID: { _ in targetID }, frontmostPID: { frontmostPID },
-                focusedWindow: { focused },
-                attachedRoot: { $0 == "sheet" ? (scenario == "otherWindow" ? "sibling" : "target") : nil },
-                directParent: { $0 == "sheet" ? (scenario == "nested" ? "intermediate" : "target") : nil })
+            // Explicit element types keep this generic call within the type checker's limits on Swift 6.3.
+            let attachedRoot: (String) -> String? = {
+                $0 == "sheet" ? (scenario == "otherWindow" ? "sibling" : "target") : nil
+            }
+            let directParent: (String) -> String? = {
+                $0 == "sheet" ? (scenario == "nested" ? "intermediate" : "target") : nil
+            }
+            return sheetOpeningWitness(target: "target" as String, pid: 11,
+                same: { (lhs: String, rhs: String) in lhs == rhs }, windowID: { (_: String) in targetID },
+                frontmostPID: { frontmostPID }, focusedWindow: { focused },
+                attachedRoot: attachedRoot, directParent: directParent)
         }
     )
     let secureInput = fixture.secureInput
