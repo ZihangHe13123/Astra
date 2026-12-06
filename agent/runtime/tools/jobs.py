@@ -68,6 +68,7 @@ PARAMETERS = {"type": "object", "properties": {
     "read_calendar": {"type": "boolean", "description": "Let a check read the person's Calendar and Reminders "
                                                         "(read-only, macOS)."},
     "quiet_hours": {"type": "string", "description": "For quiet: HH:MM-HH:MM on a 24-hour clock, or off."},
+    "attachments": {"type": "array", "items": {"type": "string"}, "description": "Exact workspace-relative deliverable paths to send to your own WeChat. Use [] to clear."},
     "targets": {"type": "array", "items": {"type": "string", "enum": list(PUSH_TARGETS)},
                 "description": "Where results are pushed besides the personal thread and the inbox. Omit for the "
                                "desktop (which also notifies the phone); add weixin only when the person asks for "
@@ -212,6 +213,7 @@ def _summary(job: dict) -> dict[str, Any]:
             "next_run": _local(job["next_at"], spec) if job["state"] == "enabled" and not spec.get("trigger") else "",
             "notify": spec.get("notify", "always"), "web": spec.get("web", False), "mail": spec.get("mail", False),
             "read_calendar": spec.get("read_calendar", False), "targets": spec.get("targets", list(PUSH_TARGETS)),
+            **({"attachments": spec["attachments"]} if spec.get("attachments") else {}),
             **({"monitor": spec["monitor"]} if spec.get("monitor") else {}),
             **({"webhook_event": event, "webhook_path": f"/v1/jobs/{job['id']}/webhook"} if (event := configured_event(spec)) else {}),
             **({"model": spec.get("model") or "default", "max_rounds": spec.get("max_iterations"),
@@ -367,6 +369,7 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
             return {"reason": title, "approval_title": title, "target": target, "approval_summary": target,
                     "approval_effect": "只改推送的时间，任务本身照常运行。", "approval_question": "要这样设置吗？",
                     "choices": ["once", "deny"]}
+        previous_spec: dict = {}
         if action == "add":
             kind = args.get("kind") or "check"
             sources = ["工作区文件"] + (["联网搜索"] if args.get("web") else []) + (
@@ -382,7 +385,8 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
             question = "要创建这个定时任务吗？"
         else:
             job = store().job(str(args.get("job_id") or ""))
-            name = job["spec"]["name"]
+            previous_spec = job["spec"]
+            name = previous_spec["name"]
             if action == "update":
                 source = updated_source(job["spec"], args.get("monitor_url"), args.get("monitor_pointer"))
                 proposed = {**job["spec"], "monitor": {}}
@@ -410,6 +414,19 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                 "remove": (f"删除定时任务：{name}", "以后不再运行；历史结果保留。", "要删除吗？"),
                 "run": (f"立即运行定时任务：{name}", "调度器下一次检查时额外运行一次，不改变原来的时间表。", "要现在运行一次吗？"),
             }[action]
+        selection = args.get("attachments")
+        if selection is None and action in {"update", "resume", "run"}:
+            selection = previous_spec.get("attachments")
+            if args.get("targets") is not None and "weixin" not in args["targets"]:
+                selection = [] if selection else None
+        if selection is not None and action in {"add", "update", "resume", "run"}:
+            from agent.runtime.jobs.attachments import selected_files
+            targets = args["targets"] if args.get("targets") is not None else previous_spec.get("targets", DEFAULT_TARGETS)
+            files = selected_files(selection, list(targets))
+            folder = previous_spec.get("workdir") or (_schedule(args, now) or {}).get("folder") or workdir()
+            if files and action == "add":
+                effect = "到点运行任务，将摘要和所列文件发送到你本人的微信。"
+            target += ("；发送到本人微信的文件（" + str(folder) + "）： " + "、".join(files)) if files else "；清空微信附件"
         # Each change is its own decision: no "allow for this session".
         return {"reason": title, "approval_title": title, "target": target, "approval_summary": target,
                 "approval_effect": effect, "approval_question": question, "choices": ["once", "deny"]}
@@ -418,7 +435,7 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                    time: str = "", days: list[str] | None = None, every_minutes: float | None = None,
                    at: str = "", after_minutes: float | None = None, notify: str | None = None,
                    web: bool | None = None, mail: bool | None = None, read_calendar: bool | None = None,
-                   targets: list[str] | None = None,
+                   targets: list[str] | None = None, attachments: list[str] | None = None,
                    quiet_hours: str = "", on_new_mail: dict | None = None, on_new_file: dict | None = None,
                    on_webhook: str | None = None,
                    max_rounds: int | None = None, time_limit_minutes: float | None = None,
@@ -459,7 +476,7 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                 name=name, prompt=prompt, original_request=authority[:8000], workdir=schedule.get("folder") or workdir(),
                 next_at=schedule.get("at"), interval_seconds=interval,
                 calendar=schedule.get("calendar"), trigger=schedule.get("trigger"), notify=notify or "always",
-                targets=DEFAULT_TARGETS if targets is None else targets,
+                targets=DEFAULT_TARGETS if targets is None else targets, attachments=attachments,
                 # The same catch-up windows as `astra jobs add`, unless the person chose one.
                 grace_seconds=grace if grace is not None else
                 3600 if schedule.get("calendar") else min(interval / 2, 3600) if interval else 300,
@@ -474,7 +491,7 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                 job_id, request=authority, name=name or None, prompt=prompt or None,
                 interval_seconds=schedule.get("interval_seconds", 0) if schedule else None,
                 calendar=schedule.get("calendar"), at=schedule.get("at"), notify=notify, web=web,
-                targets=targets, mail=mail, read_calendar=read_calendar, max_iterations=max_rounds,
+                targets=targets, attachments=attachments, mail=mail, read_calendar=read_calendar, max_iterations=max_rounds,
                 timeout_seconds=timeout, grace_seconds=grace, series=series, monitor_url=monitor_url,
                 monitor_pointer=monitor_pointer, on_webhook=on_webhook, now=now)
         elif action == "run":

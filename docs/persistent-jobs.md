@@ -77,6 +77,14 @@ WeChat pauses between chunks. Once the recipient is known, a pending delivery ca
 people. A new bot login for the same person can retry if the first chunk was definitely not sent;
 after a chunk is accepted or its outcome is uncertain, a changed login cannot repeat the delivery.
 
+To send deliverables with a result, choose `--targets weixin --attach reports/daily.pdf` when
+adding the job. Repeat `--attach` for up to eight exact files relative to the job's working
+directory. Astra snapshots the selected files when a run finishes successfully, up to 50 MiB
+in total. The current WeChat recipient, send roots and size limits apply at delivery.
+`astra jobs update ID --attach FILE` replaces the selection and `--clear-attachments` removes it.
+The inbox and `astra jobs show ID` show a receipt for each file. A send with an uncertain
+outcome is left unconfirmed so retrying the other files cannot send it twice.
+
 Check results and pause notices wait out the quiet hours, 23:00–08:00 unless changed with
 `astra jobs quiet START END` or `astra jobs quiet off`; a reminder is sent at the time it was set
 for. The desktop starts the background host while a channel is switched on or a job may still run

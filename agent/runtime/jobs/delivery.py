@@ -13,6 +13,8 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from agent.runtime.instance_lock import InstanceAlreadyRunning
+
 from .calendar import quiet_hours, quiet_until
 from .store import ROUNDS_USED_UP, STOPPED_EARLY, THREAD_TARGET, JobStore
 
@@ -117,6 +119,9 @@ class JobDelivery:
                     raise LookupError("WeChat is not set up")
                 else:
                     await self.weixin(f"【{title}】\n{body}", self.store, run_id)
+            except InstanceAlreadyRunning:
+                # The holder settles this push. Contention does not consume a delivery attempt.
+                continue
             except LookupError as exc:
                 await asyncio.to_thread(self.store.mark_push, run_id, target, "failed", detail=str(exc), now=now)
                 continue

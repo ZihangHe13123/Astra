@@ -56,6 +56,7 @@ def jobs_parser() -> JobParser:
     add.add_argument("--prompt", required=True)
     add.add_argument("--request", help="original user authorization; required for agent checks")
     add.add_argument("--reminder", action="store_true", help="deliver the text without using a model")
+    add.add_argument("--attach", action="append", metavar="FILE", help="send an exact workspace-relative file to your own WeChat (repeatable)")
     add.add_argument("--workdir", type=Path)
     add.add_argument("--model", default="", help="configured model key; without it a check follows the default model")
     add.add_argument("--web", action="store_true", help="allow existing web search/fetch tools for this check")
@@ -72,6 +73,9 @@ def jobs_parser() -> JobParser:
     update.add_argument("--iterations", type=int, help="most model rounds per run, 1 to 50")
     update.add_argument("--timeout", type=float, help="hard limit in seconds per run")
     update.add_argument("--model", help="configured model key, or 'default' to follow the default model")
+    files = update.add_mutually_exclusive_group()
+    files.add_argument("--attach", action="append", metavar="FILE", help="replace WeChat attachments (repeatable)")
+    files.add_argument("--clear-attachments", action="store_true")
     update.add_argument("--targets", help="where results are pushed besides the personal thread: desktop, weixin, "
                                           "both comma-separated, or empty for no push")
     update.add_argument("--catch-up", type=float,
@@ -264,7 +268,7 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
                 key = job_model_key(model)
                 model = key if model else ""
             value = store.add(name=args.name, prompt=args.prompt, original_request=args.request or args.prompt,
-                              workdir=args.workdir or workdir or Path.cwd(), next_at=next_at,
+                              attachments=args.attach, workdir=args.workdir or workdir or Path.cwd(), next_at=next_at,
                               interval_seconds=period, calendar=calendar, trigger=trigger, notify=args.notify,
                               targets=[target for target in args.targets.split(",") if target.strip()],
                               grace_seconds=args.catch_up if args.catch_up is not None
@@ -276,6 +280,7 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
             _with_times(value)
         elif args.action == "update":
             if (args.iterations is None and args.timeout is None and args.model is None and args.targets is None
+                    and args.attach is None and not args.clear_attachments
                     and args.catch_up is None and args.series is None and args.monitor_url is None
                     and args.monitor_pointer is None and args.on_webhook is None):
                 raise ValueError("Give a job setting to update, such as --model, --series or --monitor-url.")
@@ -283,7 +288,8 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
             targets = None if args.targets is None else [target for target in args.targets.split(",") if target.strip()]
             value = store.update(args.id, request=args.request.strip() or "Changed from the command line.",
                                  max_iterations=args.iterations, timeout_seconds=args.timeout, model=model,
-                                 targets=targets, grace_seconds=args.catch_up, series=args.series,
+                                 targets=targets, attachments=[] if args.clear_attachments else args.attach,
+                                 grace_seconds=args.catch_up, series=args.series,
                                  monitor_url=args.monitor_url, monitor_pointer=args.monitor_pointer, on_webhook=args.on_webhook)
             _with_times(value)
         elif args.action == "list":
