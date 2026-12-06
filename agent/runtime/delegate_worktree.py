@@ -84,4 +84,10 @@ def finalize_worktree(root: Path, worktree: Path, *, remove_clean: bool = True) 
         result.update(worktree_retained=False, worktree_path="")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         result["worktree_cleanup_error"] = str(exc)
+        try:
+            worktree.lstat()
+        except FileNotFoundError:
+            result["worktree_retained"] = False
+        except OSError:
+            result.pop("worktree_retained", None)
     return result

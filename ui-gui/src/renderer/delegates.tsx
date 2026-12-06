@@ -79,7 +79,7 @@ function DelegateCard({ item: d, member, now, runtime, fail, openFile }: { item:
     <div className="delegate-heading"><span className={`status-dot ${d.status}`}/>{member ? <><strong>{member.name}</strong>{member.role && <span className="delegate-role muted small">{member.role}</span>}<span className="delegate-state small">{delegateStatusLabel(d.status)}{duration && ` · ${duration}`}</span>{!!member.unread && <span className="delegate-unread">{member.unread} 条未读</span>}</> : <><strong>{delegateStatusLabel(d.status)}</strong><span className="muted small">{duration}</span></>}</div>
     <p className="delegate-goal">{d.goal}{d.goal_truncated && "…"}</p>
     {d.worktree_path && <div className="delegate-worktree small">
-      <div><strong>{d.worktree_retained === false ? "已回收工作树" : d.worktree_retained && !d.worktree_cleanup_error ? "已保留工作树" : "工作树"}</strong> <code>{escapeApprovalDisplayText(d.worktree_path)}</code></div>
+      <div><strong>{d.worktree_cleanup_error || d.worktree_retained == null ? "工作树" : d.worktree_retained ? "已保留工作树" : "已回收工作树"}</strong> <code>{escapeApprovalDisplayText(d.worktree_path)}</code></div>
       {d.worktree_head && <div>{d.worktree_branch ? escapeApprovalDisplayText(d.worktree_branch) : "分离 HEAD"} · <code>{d.worktree_head}</code></div>}
       {d.worktree_ref && <div>恢复引用 <code>{escapeApprovalDisplayText(d.worktree_ref)}</code></div>}
       {d.worktree_cleanup_error && <div className="error-text">回收未完成 · {escapeApprovalDisplayText(d.worktree_cleanup_error)}</div>}

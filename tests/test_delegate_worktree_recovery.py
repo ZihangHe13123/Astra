@@ -73,6 +73,13 @@ def test_a_worktree_private_ref_survives_repeated_finalization(checkout):
     assert git(tree, "rev-parse", "refs/worktree/pending") == git(root, "rev-parse", "HEAD")
 
 
+def test_concurrently_removed_checkout_is_not_reported_as_retained(checkout):
+    root, tree = checkout
+    git(root, "worktree", "remove", str(tree))
+    outcome = finalize_worktree(root, tree)
+    assert outcome["worktree_retained"] is False and outcome["worktree_cleanup_error"]
+
+
 def test_unrelated_repository_in_named_worker_directory_is_preserved(checkout):
     root, tree = checkout
     git(root, "worktree", "remove", str(tree))
