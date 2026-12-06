@@ -61,6 +61,7 @@ from ..tool_execution import PartialResult
 from ..worker_lifecycle import WorkerLifecycle
 from ..process_env import hidden_process_creationflags
 from ..turn_change_store import turn_store_scope
+from .. import compacted_results
 from ..worker import (
     REASONING_EFFORTS,
     WorkerSpec,
@@ -1793,6 +1794,7 @@ def register_delegate_tools(
         # One compressor for the run, as the main agent has one for its conversation: it keeps
         # the last summary and updates it instead of writing a new one each time.
         compressor = ContextCompressor(llm)
+        pending_archives: dict[str, dict] = {}
 
         async def _compact_history(schemas: list[dict], remaining: float) -> None:
             """Compact the history the way the main agent compacts its own, and keep the result."""
@@ -1810,6 +1812,13 @@ def register_delegate_tools(
                 return
             if compacted is messages:
                 return
+            if conversation is not None and sub_registry.get("session_search"):
+                def request_local(name: str) -> bool:
+                    tool = sub_registry.get(name)
+                    return tool is not None and tool.result_persistence == "request_local"
+                group = compacted_results.preserve(messages, compacted, request_local, conversation.store.branch_id)
+                if group:
+                    pending_archives[group["id"]] = group
             before = len(messages)
             messages[:] = compacted
             _log("stdout", f"[compact] history compacted from {before} to {len(messages)} messages")
@@ -1855,7 +1864,13 @@ def register_delegate_tools(
                 "execution_observations": list(execution_observations[-64:]),
                 **guidance.checkpoint(),
             }
-            await durable_io(conversation.save, snapshot, state)
+            if pending_archives:
+                archived = dict(pending_archives)
+                await durable_io(conversation.save, snapshot, state, archives=list(archived.values()))
+                for key in archived:
+                    pending_archives.pop(key, None)
+            else:
+                await durable_io(conversation.save, snapshot, state)
             if not conversation_bound:
                 if spec.team_agent_id:
                     await durable_io(_team_runtime().store.set_agent_conv_path,
@@ -2435,7 +2450,7 @@ def register_delegate_tools(
                         *,
                         slots: asyncio.Semaphore = tool_slots,
                         turn: int = turns,
-                    ) -> tuple[str, str, str, str]:
+                    ) -> tuple[str, str, str, str, dict]:
                         nonlocal write_blocked
                         tc_id = tc.get("id", "")
                         tc_name = tc.get("name", "")
@@ -2449,7 +2464,7 @@ def register_delegate_tools(
                             unavailable = _json.dumps({
                                 "error": f"Tool '{tc_name}' is not available in {spec.worker_type} mode"
                             })
-                            return tc_id, tc_name, unavailable, unavailable
+                            return tc_id, tc_name, unavailable, unavailable, {}
                         tool_def = sub_registry.get(tc_name)
                         tool_risk = recovery_tool_risk(sub_registry, tc_name, tc_args_raw)
                         if conversation is not None and write_blocked and tool_risk != "read":
@@ -2457,7 +2472,7 @@ def register_delegate_tools(
                                 "error": "recovery_write_blocked",
                                 "output": "A previous operation may already have executed. Only read tools are allowed; inspect and report to lead.",
                             })
-                            return tc_id, tc_name, denied, denied
+                            return tc_id, tc_name, denied, denied, {}
                         try:
                             tc_args: dict = _json.loads(tc_args_raw) if isinstance(tc_args_raw, str) else tc_args_raw
                         except _json.JSONDecodeError:
@@ -2490,7 +2505,9 @@ def register_delegate_tools(
                             if operation_remaining <= 0:
                                 raise asyncio.TimeoutError
                             async with slots:
-                                with team_execution_context(spec.team_agent_id, turn):
+                                with (team_execution_context(spec.team_agent_id, turn),
+                                      compacted_results.result_scope(conversation.store if conversation else None, messages,
+                                                                     pending_archives, sub_registry.artifact_dir)):
                                     tool_result = await asyncio.wait_for(
                                         sub_registry.execute(
                                             tc_name,
@@ -2525,24 +2542,26 @@ def register_delegate_tools(
                         if len(output) > 8000:
                             output = output[:8000] + "\n[Tool output truncated at 8000 characters]"
                         saved_output = output
+                        metadata = {}
                         if conversation is not None and isinstance(tool_result, dict):
+                            metadata = compacted_results.result_metadata(tool_result, tool_def, sub_registry.artifact_dir)
                             safe_result = sub_registry.persistence_safe_result(tool_def, tool_result)
                             safe_result.pop("fresh_output", None)
                             saved_output = _json.dumps(safe_result, default=str)
                             if len(saved_output) > 8000:
                                 saved_output = saved_output[:8000] + "\n[Tool output truncated at 8000 characters]"
-                        return tc_id, tc_name, output, saved_output
+                        return tc_id, tc_name, output, saved_output, metadata
 
-                    async def record_tool_result(result: tuple[str, str, str, str], *, turn: int = turns,
+                    async def record_tool_result(result: tuple[str, str, str, str, dict], *, turn: int = turns,
                                                  calls: tuple[dict, ...] = tuple(tool_calls_raw)) -> None:
-                        tc_id, tc_name, output, saved_output = result
+                        tc_id, tc_name, output, saved_output, metadata = result
                         durable_output = saved_output if conversation is not None else output
                         evidence_fragments.append(
                             f"[{tc_name}]\n{durable_output[:_FINALIZATION_EVIDENCE_ITEM_CHARS]}"
                         )
                         if len(evidence_fragments) > _FINALIZATION_EVIDENCE_ITEMS:
                             evidence_fragments.pop(0)
-                        message = {"role": "tool", "tool_call_id": tc_id, "content": durable_output}
+                        message = {"role": "tool", "tool_call_id": tc_id, "content": durable_output, **metadata}
                         call = next((item for item in calls if item["id"] == tc_id), {})
                         message, output, saved_output = guidance.decorate_result(
                             message, output, saved_output, call.get("arguments", "{}"))
@@ -3350,7 +3369,7 @@ def register_delegate_tools(
             # Ownership of root/session/request stays fixed with the parent
             # turn; children never hold a binding
             # (review R3).
-            with turn_store_scope(None), team_worker_context(spec.team_agent_id):
+            with turn_store_scope(None), team_worker_context(spec.team_agent_id), compacted_results.result_scope(None):
                 return await _factory_body(on_output)
 
         def _started(process) -> None:

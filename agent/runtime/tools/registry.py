@@ -3,6 +3,7 @@
 import asyncio
 import contextvars
 import copy
+import hashlib
 import inspect
 import json
 import logging
@@ -2023,6 +2024,7 @@ class ToolRegistry:
             "output_truncated": True,
             "artifact_path": str(artifact_path),
             "artifact_chars": len(error),
+            "artifact_sha256": hashlib.sha256(error.encode("utf-8")).hexdigest(),
             "artifact_bytes": size_bytes,
         }
 
@@ -2098,6 +2100,7 @@ class ToolRegistry:
             "output_truncated": True,
             "artifact_path": str(artifact_path),
             "artifact_chars": len(output),
+            "artifact_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
             "artifact_bytes": size_bytes,
         }
         # The durable conversation/UI keeps the small preview, while the next

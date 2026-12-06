@@ -3,10 +3,12 @@
 import asyncio
 import copy
 import json
+import re
 from types import SimpleNamespace
 
 from agent.runtime.context_compressor import SUMMARY_PREFIX
 from agent.runtime.tools.registry import ToolDef
+from agent.runtime.tools.session_recall import register_session_recall_tools
 from test_delegate_conversation_resume import Harness, _load_closed
 
 READS = 12
@@ -49,6 +51,46 @@ def _register_parts(harness):
 
 def _summary_messages(messages):
     return [message for message in messages if str(message.get("content") or "").startswith(SUMMARY_PREFIX)]
+
+
+def test_persistent_worker_reads_an_exact_tool_result_from_its_own_compacted_history(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASTRA_SUBAGENT_MAX_PROMPT_TOKENS", "14000")
+
+    class RereadingLLM(LongWorkLLM):
+        ref = ""
+        result = None
+
+        async def chat(self, **kwargs):
+            messages = kwargs["messages"]
+            if not self.ref:
+                match = re.search(r'tool-results:[0-9a-f]{32}', "\n".join(str(m.get("content")) for m in messages))
+                if not match:
+                    return await super().chat(**kwargs)
+                self.ref = match[0]
+            else:
+                returned = next(m["content"] for m in reversed(messages) if m.get("role") == "tool")
+                page = json.loads(json.loads(returned)["output"])
+                if "results" in page:
+                    self.ref = page["results"][0]["record_id"]
+                else:
+                    self.result = page
+                    return {"content": "Recovered the original observation.", "tool_calls": []}
+            return {"content": "", "tool_calls": [
+                {"id": f"reread-{len(self.ref)}", "name": "session_search", "arguments": json.dumps({"record_id": self.ref})}]}
+
+    async def scenario():
+        llm = RereadingLLM(reads=24)
+        harness = Harness(tmp_path, monkeypatch, llm)
+        _register_parts(harness)
+        register_session_recall_tools(harness.registry)
+        _, spawned = await harness.spawn()
+        await harness.wait(spawned["process"]["process_id"])
+        assert llm.result and llm.result["tool"] == "read_file" and llm.result["source"] == "journal"
+        assert "part-1.txt-word-0" in llm.result["content"]
+        saved = _load_closed(harness.teams.get_agent(spawned["agent"]["id"])["conv_path"])["messages"]
+        assert any("Recovered the original observation." in str(m["content"]) for m in saved)
+
+    asyncio.run(scenario())
 
 
 def test_a_teammate_compacts_its_history_keeps_the_summary_and_saves_it(tmp_path, monkeypatch):

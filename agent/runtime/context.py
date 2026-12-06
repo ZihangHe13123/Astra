@@ -18,6 +18,7 @@ from .prompt_budget import CACHED_PREFIX_ONLY, TURN_OVERSHOOT, WORTHWHILE_GAIN, 
 from .session_store import SessionStore
 from .conversation_folder import current_folder
 from .async_io import durable_io
+from . import compacted_results
 from .token_estimator import estimate_value_tokens
 from .persona import PersonaState, parse_persona_metadata, split_persona_prompt
 from .prompts import get_prompt_profile, is_legacy_persona_prompt, normalize_system_prompt
@@ -341,6 +342,9 @@ class AgentContext:
     total_cache_miss_tokens: int = 0
     last_prompt_tokens: int = 0  # 最近一次请求的 prompt 大小（用于上下文百分比显示）
     _session_store: SessionStore | None = field(default=None, init=False, repr=False)
+    # Detached admission previews still render references for the head they are sizing.
+    _session_branch_id: str = field(default="main", init=False, repr=False)
+    _pending_tool_archives: dict[str, dict] = field(default_factory=dict, init=False, repr=False)
     _saved_message_count: int = field(default=0, init=False, repr=False)
     _save_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _message_token_costs: list[int] = field(default_factory=list, init=False, repr=False)
@@ -385,7 +389,7 @@ class AgentContext:
 
     @property
     def branch_id(self) -> str:
-        return self._session_store.branch_id if self._session_store is not None else "main"
+        return self._session_branch_id
 
     @property
     def session_write_conflicted(self) -> bool:
@@ -417,6 +421,8 @@ class AgentContext:
         self._session_path = path
         self._session_lease = lease
         self._session_store = store
+        self._session_branch_id = store.branch_id
+        self._pending_tool_archives = {}
         self._saved_message_count = 0
         if self.compressor is not None:
             self.compressor.reset()
@@ -556,6 +562,7 @@ class AgentContext:
         if data is None or self._session_store is None:
             return
         self._session_store.save(data, append_from=self._saved_message_count)
+        self._forget_saved_archives(data)
         self._saved_message_count = len(data["messages"])
 
     async def save_async(self, *, allow_empty: bool = False) -> None:
@@ -580,6 +587,11 @@ class AgentContext:
                 # durable_io drains cancellation, so this flag is settled.
                 if saved and self._session_store is store:
                     self._saved_message_count = len(snapshot["messages"])
+                    self._forget_saved_archives(snapshot)
+
+    def _forget_saved_archives(self, data: dict) -> None:
+        for identity in data.get("_pending_tool_archives", {}):
+            self._pending_tool_archives.pop(identity, None)
 
     def _prepare_save(self, *, allow_empty: bool) -> dict | None:
         if not self._session_path or not self._session_store:
@@ -621,6 +633,8 @@ class AgentContext:
         }
         if self.guidance_snapshot:
             data["guidance_snapshot"] = copy.deepcopy(self.guidance_snapshot)
+        if self._pending_tool_archives:
+            data["_pending_tool_archives"] = self._pending_tool_archives.copy()
         return data
 
     def stage_session(self, path: str, *, branch_id: str | None = None):
@@ -651,6 +665,7 @@ class AgentContext:
             return False
         if not self._session_store:
             self._session_store = SessionStore(self._session_path)
+            self._session_branch_id = self._session_store.branch_id
         if not self._session_store.exists:
             return False
         try:
@@ -724,6 +739,7 @@ class AgentContext:
                     self.persona_affect = ""
                 self._system_token_cost = _estimate_value_tokens(self.effective_system_prompt)
             self.messages = normalized
+            self._pending_tool_archives = {}
             self._rebuild_token_cache()
             self.show_reasoning = data.get("show_reasoning", True)
             self.total_prompt_tokens = data.get("total_prompt_tokens", 0)
@@ -820,6 +836,7 @@ class AgentContext:
             model_message["content"] = copy.deepcopy(content_override)
         from .appshot_media import hydrate_content
         model_message["content"] = hydrate_content(model_message.get("content"), self.session_path)
+        compacted_results.project(model_message, self.branch_id)
         if model_message.get("role") == "user":
             marker = _model_timestamp_marker(timestamp)
             model_message["content"] = _timestamped_content(
@@ -1132,7 +1149,10 @@ class AgentContext:
         report: dict[str, Any] = {"tokens_before": tokens_before, "target_tokens": self.max_prompt_tokens,
                                   "method": "summary", "trigger": "idle", "dropped_steps": 0, "cleared_results": 0}
         self.report_compaction("started", before, details=report)
+        original = self.messages
         self.messages = compressed[1:] if compressed and compressed[0].get("role") == "system" else compressed
+        if self._session_store is not None:
+            self._preserve_compacted_results(original)
         self._message_token_costs.clear()
         self.last_prompt_tokens = 0
         self._saved_message_count = 0
@@ -1189,6 +1209,7 @@ class AgentContext:
 
     def reset(self):
         self._sent_request = None
+        self._pending_tool_archives = {}
         self._forget_idle_summary()
         self.guidance_snapshot = {}
         self.system_projection.reset()
@@ -1288,11 +1309,14 @@ class AgentContext:
         }
         self.report_compaction("started", before, details=report)
         outcome = "failed"
+        original = list(self.messages) if self._session_store is not None else []
         try:
             changed = await self._compress_history(
                 force, preserve_on_failure=preserve_on_failure,
                 measure_tokens=measure, target_tokens=target, report=report, deterministic=deterministic,
             )
+            if changed and original:
+                self._preserve_compacted_results(original)
             outcome = "completed" if changed else "failed"
         except asyncio.CancelledError:
             outcome = "cancelled"
@@ -1309,6 +1333,16 @@ class AgentContext:
             self.report_compaction(outcome, before, details=report)
             self._log_compaction(outcome, force=force, trigger=trigger, tokens_before=tokens_before,
                                  messages_before=before, report=report)
+
+    def _preserve_compacted_results(self, before: list[dict]) -> None:
+        branch = self.branch_id
+        group = compacted_results.preserve(before, self.messages, self.tool_request_local_provider or (lambda _: False),
+                                           branch)
+        if group:
+            self._pending_tool_archives = {**self._pending_tool_archives, group["id"]: group}
+        if group or compacted_results.archive_head(before, branch):
+            self._message_token_costs.clear()
+            self._saved_message_count = 0
 
     def _log_compaction(self, outcome: str, *, force: bool, trigger: int, tokens_before: int,
                         messages_before: int, report: dict) -> None:

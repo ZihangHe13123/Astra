@@ -117,8 +117,8 @@ def _placeholder(content: str, tool_name: str) -> str:
     if artifact:
         details.append(f"artifact={artifact.group(1).strip()}")
     details.append(
-        "The durable session still contains the bounded original result. "
-        "Re-read its artifact or rerun the read-only tool if exact details are needed."
+        "For the original observation, use the conversation's compacted tool results index "
+        "or the recorded result artifact when available."
     )
     return "; ".join(details)
 

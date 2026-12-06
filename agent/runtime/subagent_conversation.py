@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .instance_lock import InstanceLock
+from .compacted_results import journal_groups
 from .session_journal import SessionWriteConflict, session_journal
 from .session_store import SessionStore
 
@@ -147,7 +148,8 @@ class SubagentConversation:
                             break
                         raise ConversationCorrupt(f"invalid complete record at line {line_number}") from exc
                     try:
-                        messages, state = apply_checkpoint(event, messages)
+                        if not isinstance(event, dict) or event.get("type") != "tool_archive":
+                            messages, state = apply_checkpoint(event, messages)
                     except ConversationCorrupt as exc:
                         raise ConversationCorrupt(f"line {line_number}: {exc}") from exc
                     needs_newline = not complete
@@ -177,15 +179,15 @@ class SubagentConversation:
         finally:
             os.close(descriptor)
 
-    def save(self, messages: list[dict[str, Any]], state: dict[str, Any]) -> None:
+    def save(self, messages: list[dict[str, Any]], state: dict[str, Any], *, archives: list[dict] | None = None) -> None:
         self._require_lease()
         with self._journal.lock:
             if self._loaded and self._journal.changed(self._journal.state()):
                 raise SessionWriteConflict(self.store.logical_path, {"messages": messages, "state": state})
-            self._save(messages, state)
+            self._save(messages, state, archives)
             self._journal.seen = self._journal.state()
 
-    def _save(self, messages: list[dict[str, Any]], state: dict[str, Any]) -> None:
+    def _save(self, messages: list[dict[str, Any]], state: dict[str, Any], archives: list[dict] | None = None) -> None:
         if not self._loaded:
             self._read()
         # Snapshot before comparisons/serialization so callers cannot mutate the
@@ -216,6 +218,9 @@ class SubagentConversation:
             with path.open("ab") as handle:
                 if self._needs_newline:
                     handle.write(b"\n")
+                if archives:
+                    for record in journal_groups(self.store, archives):
+                        handle.write(record.encode("utf-8") + b"\n")
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())

@@ -98,6 +98,15 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
     window = max(0, min(10, int(window)))
     scroll_window = max(1, min(20, int(scroll_window)))
     if record_id:
+        if record_id.startswith("tool-results:"):
+            if query.strip() or session_id or around_message_id or source_type:
+                raise ValueError("Use a compacted tool reference as record_id alone.")
+            from ..compacted_results import read
+            try:
+                return json.dumps(read(record_id), ensure_ascii=False)
+            except ValueError as exc:
+                return ToolFailure(code="compacted_result_unavailable", message=str(exc), retryable=False,
+                                   recovery_hint="Use a reference from this branch's compaction index.")
         if query.strip() or session_id or around_message_id or source_type not in {"", "learning"}:
             raise ValueError("Use record_id alone, optionally with source_type='learning'")
         return _render({
@@ -216,7 +225,8 @@ def register_session_recall_tools(registry: ToolRegistry):
             "recent sessions and observations; `session_id` + `around_message_id` scroll a session around a "
             "message_id from a result, or from a browse row's first_message_id / last_message_id; only "
             "`record_id` (e.g. 'learning:lr_...') reads one observation with "
-            "its date, source session and evidence. Expand a match before deriving exact commands or "
+            "its date, source session and evidence. A tool-results: record_id from a compaction reads an index "
+            "or an exact result page in this branch; follow next_record_id for more. Expand a match before deriving exact commands or "
             "procedures from it instead of guessing from an excerpt, and check `truncated`: a cut item "
             "carries content_chars, and a scroll returns its anchor message whole. "
             "Conversation search supports FTS5 quoted phrases, OR, NOT, prefix*. A query with any term "
@@ -287,7 +297,7 @@ def register_session_recall_tools(registry: ToolRegistry):
                 },
                 "record_id": {
                     "type": "string",
-                    "description": "Read a historical observation by learning:lr_... ID from a search result. Do not combine with query or session scrolling.",
+                    "description": "Read a learning:lr_... observation or a tool-results: index/result page. Pass the returned reference alone.",
                     "default": "",
                 },
             },

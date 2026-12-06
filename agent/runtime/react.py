@@ -70,6 +70,7 @@ from .session_journal import SessionWriteConflict
 from .tool_failure import ToolFailure
 from .tools.disclosure import CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools
 from .tools.registry import ApprovalTier, ToolRegistry, approval_conversation_scope
+from . import compacted_results
 from .tracing import TraceContext, trace_span
 from .vision_policy import VisionPreprocessPolicy
 
@@ -3330,7 +3331,9 @@ class ReActAgent(AgentBase):
                 batch_entered()
 
         tool_trace_ctx = trace_ctx.with_tool_call(str(tc.get("id") or "")) if trace_ctx else None
-        with trace_span("agent.react.tool", {"agent.tool.name": name}, ctx=tool_trace_ctx) as tool_span:
+        with (trace_span("agent.react.tool", {"agent.tool.name": name}, ctx=tool_trace_ctx) as tool_span,
+              compacted_results.result_scope(self.context._session_store, self.context.messages,
+                                             self.context._pending_tool_archives, self.tools.artifact_dir)):
             try:
                 result = await self.tools.execute(
                     name,
@@ -3531,6 +3534,7 @@ class ReActAgent(AgentBase):
             "artifact_path",
             "artifact_chars",
             "artifact_bytes",
+            "artifact_sha256",
             "error_type",
             "recoverable",
             "retryable",
@@ -3985,6 +3989,7 @@ class ReActAgent(AgentBase):
             self._note_failure_streak(tc, event, refusals)
             context_result = self._tool_result_context(event)
         self.context.add_tool(tc["id"], context_result)
+        self.context.messages[-1].update(compacted_results.result_metadata(event, tool_def, self.tools.artifact_dir))
         if event.get("_tool_disclosures"):
             self.context.messages[-1]["_tool_disclosures"] = list(event["_tool_disclosures"])
         fresh_output = event.pop("_fresh_output", None)

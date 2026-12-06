@@ -25,10 +25,8 @@ class ReplayBudgetExceeded(ValueError):
 
 def _provider_messages(messages: list[dict]) -> list[dict]:
     """Dispatch-time risk is private recovery state, never provider input."""
-    return [
-        {key: value for key, value in message.items() if key != "_recovery_tool_risks"}
-        for message in messages
-    ]
+    from .subagent_resume import provider_messages
+    return provider_messages(messages)
 
 
 def _positive_int(value, default: int = 0) -> int:
