@@ -924,7 +924,8 @@ def test_worktree_delegate_child_edits_stay_out_of_parent_ledger(tmp_path, monke
     note.write_text("old\n", encoding="utf-8")
     monkeypatch.setattr(delegate_tools, "_create_detached_worktree", lambda _sandbox, _name="": worktree)
     monkeypatch.setattr(
-        delegate_tools, "_finalize_detached_worktree", lambda _root, _worktree: False
+        delegate_tools, "_finalize_detached_worktree",
+        lambda _root, _worktree, **_options: {"worktree_path": "", "worktree_retained": False}
     )
     registry, _manager, _llm = make_delegate_registry(
         tmp_path,

@@ -8,6 +8,17 @@ import { subagentGroups } from "../src/renderer/subagents.js";
 import { SubagentPanel } from "../src/renderer/delegates.js";
 
 const run = (process_id: string, fields: Partial<DelegateView>): DelegateView => ({ process_id, goal: `goal ${process_id}`, status: "completed", ...fields });
+
+test("a retained checkout shows its directory, commit and recovery ref on the worker's card", () => {
+  const head = "abcd0123".repeat(5);
+  const d = run("retained", { worktree_path: "/repo/.astra/delegate-worktrees/builder",
+    worktree_retained: true, worktree_head: head, worktree_branch: "", worktree_ref: "refs/astra/delegate-recovery/" + head });
+  const html = renderToStaticMarkup(React.createElement(SubagentPanel, { delegates: { retained: d }, fail: () => {} }));
+  for (const label of ["已保留工作树", d.worktree_path!, "分离 HEAD", head, d.worktree_ref!]) assert.ok(html.includes(label));
+  const released = run("old", { worktree_retained: false, worktree_path: "/old-tree", worktree_branch: "feature", worktree_head: head });
+  const old = renderToStaticMarkup(React.createElement(SubagentPanel, { delegates: { old: released }, fail: () => {} }));
+  for (const label of ["已回收工作树", "/old-tree", "feature", head]) assert.ok(old.includes(label));
+});
 const team: AgentTeamView = {
   id: "t1", name: "资料组", goal: "整理三份报告", status: "active", leadAgentId: "lead", messageCount: 4,
   agents: [

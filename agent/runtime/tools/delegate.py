@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlparse
 
 from ..deepseek import is_deepseek_model
+from ..delegate_worktree import finalize_worktree as _finalize_detached_worktree, verify_worker_checkout
 from ..execution_limits import (
     DELEGATE_FOREGROUND_MAX_MS, POLL_MAX_MS, WORKER_TIMEOUT_DEFAULT_SECONDS, WORKER_TIMEOUT_MAX_SECONDS, validate_wait_ms,
 )
@@ -1485,13 +1486,8 @@ def _create_detached_worktree(sandbox, name: str = "") -> Path:
     parent.mkdir(parents=True, exist_ok=True)
     path = parent / (re.sub(r"[^A-Za-z0-9_-]", "", name)[:40] or uuid.uuid4().hex[:12])
     if name and path.exists():
-        kept = subprocess.run(
-            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, timeout=15, creationflags=hidden_process_creationflags(),
-        )
-        if kept.returncode == 0 and Path(kept.stdout.strip()).resolve() == path.resolve():
-            return path
-        raise ValueError(f"The subagent's worktree {path} exists but is not a Git worktree; remove it or start another subagent.")
+        verify_worker_checkout(root, path)
+        return path
     completed = subprocess.run(
         ["git", "-C", str(root), "worktree", "add", "--detach", str(path), "HEAD"],
         capture_output=True, text=True, timeout=30,
@@ -1500,27 +1496,6 @@ def _create_detached_worktree(sandbox, name: str = "") -> Path:
     if completed.returncode != 0:
         raise ValueError("Could not create isolated worker worktree: " + (completed.stderr.strip() or completed.stdout.strip()))
     return path
-
-
-def _finalize_detached_worktree(root: Path, worktree: Path) -> bool:
-    """Remove a clean worktree; retain a changed one for review/merge."""
-    status = subprocess.run(
-        ["git", "-C", str(worktree), "status", "--porcelain"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        creationflags=hidden_process_creationflags(),
-    )
-    changed = bool(status.stdout.strip()) or status.returncode != 0
-    if not changed:
-        subprocess.run(
-            ["git", "-C", str(root), "worktree", "remove", "--force", str(worktree)],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            creationflags=hidden_process_creationflags(),
-        )
-    return changed
 
 
 def _worker_request_frame(spec, messages, registry, *, finalizing, evidence, notes,
@@ -3022,10 +2997,18 @@ def register_delegate_tools(
                     logger.exception("delegate display callback failed")
 
         worktree: Path | None = None
+        base_sandbox = getattr(sandbox, "current", sandbox)
         worker_registry: ToolRegistry | None = None
+
+        def create_checkout() -> Path:
+            nonlocal worktree
+            worktree = _create_detached_worktree(base_sandbox, spec.team_agent_id)
+            return worktree
+
         try:
             if isolation == "worktree":
-                worktree = await asyncio.to_thread(_create_detached_worktree, sandbox, spec.team_agent_id)
+                worktree = await durable_io(create_checkout)
+                display["worktree_path"] = str(worktree)
                 worker_registry = _create_worker_worktree_registry(registry, sandbox, worktree)
             elif spec.workspace_root:
                 worker_registry = _create_workspace_registry(
@@ -3037,13 +3020,15 @@ def register_delegate_tools(
         except BaseException as exc:
             # No process exists yet; retain a unique display ID for this failed
             # accepted dispatch without manufacturing a cancellable process.
+            if worktree is not None:
+                display.update(worktree_path=str(worktree), worktree_retained=True)
             _delegate_event("queued")
             _delegate_event("cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
                             error="Subagent startup cancelled" if isinstance(exc, asyncio.CancelledError)
                             else f"{type(exc).__name__}: {exc}")
             raise
         execution_registry = worker_registry or sub_registry
-        base_sandbox = getattr(sandbox, "current", sandbox)
+        worktree_root = Path(getattr(base_sandbox, "workdir", ".")).resolve() if worktree is not None else None
         effective_root = str(
             worktree or spec.workspace_root
             or Path(getattr(base_sandbox, "workdir", Path.cwd())).resolve()
@@ -3194,6 +3179,14 @@ def register_delegate_tools(
                 if lifetime_seconds > 0
                 else None
             )
+            cancelled = False
+            checkout: dict[str, Any] = {}
+
+            def finish_checkout(root: Path, tree: Path) -> None:
+                # durable_io drains an operation before propagating late cancellation.
+                # Keep its result so the terminal status can still describe the checkout.
+                checkout.update(_finalize_detached_worktree(root, tree, remove_clean=not cancelled))
+
             try:
                 conversation_data = None
                 conversation_session_id = run_session_id
@@ -3249,6 +3242,7 @@ def register_delegate_tools(
                     "worker_status": WorkerStatus.TIMED_OUT.value,
                 }
             except asyncio.CancelledError:
+                cancelled = True
                 lifecycle.transition("terminal", reason="cancelled")
                 if spec.team_agent_id:
                     try:
@@ -3263,13 +3257,6 @@ def register_delegate_tools(
                         )
                     except Exception:
                         logger.exception("could not mark cancelled team agent")
-                _record_session_event({
-                    "type": "terminal",
-                    "status": WorkerStatus.CANCELLED.value,
-                    "error": "Subagent was cancelled",
-                    "completion_reason": "cancelled",
-                    "lifecycle": lifecycle.snapshot(),
-                })
                 raise
             except Exception as exc:
                 # Provider/configuration failures before the inner loop's try
@@ -3285,16 +3272,29 @@ def register_delegate_tools(
                     "worker_status": WorkerStatus.FAILED.value,
                 }
             finally:
-                if conversation is not None:
-                    conversation.close()
-                if slot_lease is not None:
-                    slot_lease.release()
-                elif acquired:
-                    child_slots.release(owner_id)
+                try:
+                    if worktree is not None and worktree_root is not None:
+                        await durable_io(finish_checkout, worktree_root, worktree)
+                finally:
+                    if worktree is not None:
+                        display.update({**checkout, "worktree_path": str(worktree)})
+                    if cancelled:
+                        _record_session_event({
+                            "type": "terminal", "status": WorkerStatus.CANCELLED.value,
+                            "error": "Subagent was cancelled", "completion_reason": "cancelled",
+                            "lifecycle": lifecycle.snapshot(),
+                        })
+                    if conversation is not None:
+                        conversation.close()
+                    if slot_lease is not None:
+                        slot_lease.release()
+                    elif acquired:
+                        child_slots.release(owner_id)
             if lifecycle.state != "terminal":
                 lifecycle.transition("terminal", reason=str(result.get("error_code") or result.get("worker_status") or "failed"))
             result["lifecycle"] = lifecycle.snapshot()
             result["completion_reason"] = lifecycle.completion_reason
+            result.update(checkout)
             _record_session_event({
                 "type": "terminal",
                 "status": str(result.get("worker_status") or "completed"),
@@ -3305,20 +3305,6 @@ def register_delegate_tools(
                 "completion_reason": result["completion_reason"],
                 "lifecycle": result["lifecycle"],
             })
-            if worktree is not None:
-                try:
-                    root = Path(getattr(getattr(sandbox, "current", sandbox), "workdir", ".")).resolve()
-                    changed = await asyncio.to_thread(
-                        _finalize_detached_worktree,
-                        root,
-                        worktree,
-                    )
-                    result["worktree_path"] = str(worktree) if changed else ""
-                    result["worktree_retained"] = changed
-                except Exception as exc:
-                    result["worktree_path"] = str(worktree)
-                    result["worktree_retained"] = True
-                    result["worktree_cleanup_error"] = f"{type(exc).__name__}: {exc}"
             if delegate_step_id and task_store is not None:
                 try:
                     task_store.finish_step(
@@ -3330,6 +3316,7 @@ def register_delegate_tools(
                             else "failed"
                         ),
                         output={
+                            **checkout,
                             "worker_status": result.get("worker_status"),
                             "result": str(result.get("result") or "")[:6000],
                             "partial": bool(result.get("partial")),

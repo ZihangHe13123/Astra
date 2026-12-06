@@ -466,6 +466,7 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
 .delegate-card { border: 1px solid var(--line); border-radius: var(--r-2); padding: 13px; margin: 10px 0; overflow-wrap: anywhere; }
 .delegate-goal { font-size: var(--fs-small); line-height: 1.65; margin: 10px 0 6px; white-space: pre-wrap; max-height: 8em; overflow: auto; }
 .delegate-activity,.delegate-meta { font-size: var(--fs-micro); line-height: 1.6; color: var(--muted); margin: 6px 0; }
+.delegate-worktree { line-height: 1.6; margin: 6px 0; user-select: text; }
 .delegate-card .error-text { font-size: var(--fs-small); line-height: 1.6; }
 .delegate-result { margin-top: 10px; font-size: var(--fs-small); }
 .delegate-result .message { font-size: var(--fs-small); margin: 10px 0 0; }

@@ -11,6 +11,8 @@ import json
 import re
 import subprocess
 
+import pytest
+
 from agent.runtime.agent_team import MESSAGE_ENVELOPE_START
 from agent.runtime.session_store import SessionStore
 from agent.runtime.task_store import TaskStore
@@ -256,6 +258,75 @@ def test_a_worker_in_a_worktree_goes_on_in_the_same_worktree(tmp_path, monkeypat
     root = tmp_path / "repo"
     root.mkdir()
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["completed", "cancelled"])
+def test_committed_worker_result_can_be_recovered_from_its_session(tmp_path, monkeypatch, cancel):
+    from agent.ui.delegates import delegate_history
+
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    def git(folder, *args):
+        return subprocess.run(["git", "-C", str(folder), "-c", "user.name=Fixture",
+                               "-c", "user.email=fixture@example.invalid", *args],
+                              check=True, text=True, capture_output=True).stdout.strip()
+
+    git(root, "init", "-q", "-b", "main")
+    git(root, "commit", "--allow-empty", "-qm", "initial")
+    original = git(root, "rev-parse", "HEAD")
+    session = SessionStore(tmp_path / "session.json")
+    committed = asyncio.Event()
+
+    class CommittedWork:
+        async def chat(self, **_kwargs):
+            tree, = (root / ".astra" / "delegate-worktrees").iterdir()
+            (tree / "added-1.txt").write_text("1\n")
+            git(tree, "add", "added-1.txt")
+            git(tree, "commit", "-qm", "finished work")
+            assert not git(tree, "status", "--porcelain")
+            committed.set()
+            if cancel:
+                await asyncio.Event().wait()
+            return {"content": "Committed the result.", "tool_calls": []}
+
+    async def run():
+        registry = ToolRegistry()
+        registry.yolo = True
+        register_file_tools(registry, workdir=str(root))
+        monkeypatch.setattr(delegate, "_sub_processes", ProcessManager(artifact_dir=tmp_path / "processes"))
+        tasks = TaskStore(tmp_path / "tasks.db")
+        task = tasks.start_run("request", "first", session_id="session")
+        llm = CommittedWork()
+        register_delegate_tools(registry, llm_getter=lambda: llm, task_store=tasks,
+                                session_id_getter=lambda: "session", sandbox=LocalSandbox(workdir=str(root)),
+                                on_session_event=lambda _sid, event: str(session.append_subagent_event(event)),
+                                conv_store_for=lambda _sid, key: SessionStore.for_subagent(session.legacy_path, key))
+        result = await registry.execute("delegate_task", {"goal": "Write a result", "name": "builder", "background": cancel,
+                                        "mode": "worker", "isolation": "worktree", "timeout": 30}, task_id=task["id"])
+        assert not result["error"], result
+        response = json.loads(result["output"])
+        if cancel:
+            await asyncio.wait_for(committed.wait(), 5)
+            stopped = await registry.execute("delegate_cancel", {"process_id": response["process_id"]}, task_id=task["id"])
+            assert not stopped["error"], stopped
+        return response
+
+    result = asyncio.run(run())
+    [record] = delegate_history(SessionStore(session.legacy_path))
+    assert record["status"] == ("cancelled" if cancel else "completed")
+    assert record["worktree_retained"] is True
+    tree = record["worktree_path"]
+    if not cancel:
+        assert result["worktree_retained"] is True and result["worktree_path"] == tree
+    assert record["worktree_branch"] == ""
+    assert record["worktree_head"] == git(tree, "rev-parse", "HEAD") != original
+    assert git(root, "rev-parse", "main") == original
+    git(root, "worktree", "remove", tree)
+    restored = tmp_path / "restored"
+    git(root, "worktree", "add", "--detach", str(restored), record["worktree_ref"])
+    assert git(restored, "rev-parse", "HEAD") == record["worktree_head"]
+    assert (restored / "added-1.txt").read_text() == "1\n"
 
 
 class ToolCallingLLM:

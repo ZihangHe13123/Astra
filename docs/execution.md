@@ -25,9 +25,14 @@ A subagent writes to its parent with `delegate_send(to="parent")`; that arrives
 in the parent's conversation between its steps and wakes a parent waiting for
 it. Subagents given the same `group` may also write to each other by name; one
 without a group writes only to its parent, and a subagent reads messages only
-while it works. A worker with `isolation=worktree` keeps its own worktree,
-`.astra/delegate-worktrees/<id>`, from one assignment to the next: a clean one is
-removed after an assignment and made again at the same path.
+while it works. A worker with `isolation=worktree` keeps its checkout under
+`.astra/delegate-worktrees/<id>` when it has local files or its commit is unique
+to that checkout. A clean checkout can be reclaimed once a local branch or tag
+contains its commit. The desktop subagent card records the directory, branch
+(or detached HEAD), commit, and recovery ref when present. To reopen a saved
+commit in a new directory, run `git worktree add --detach <new-directory> <recovery-ref>`
+from the repository. The recovery ref preserves committed files. Local edits remain
+in the retained directory.
 
 Subagents have no turn limit. A run ends when its model answers without a tool
 call, when it is stopped, or when its time limit passes (`timeout`, 1,800
