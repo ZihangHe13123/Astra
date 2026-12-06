@@ -77,7 +77,7 @@ _REQUEST_TEXT_FIELDS = (
     "grant_label",
     "consequential",
 )
-_REQUEST_BOOL_FIELDS = ("outside_workspace",)
+_REQUEST_BOOL_FIELDS = ("outside_workspace", "credential_outbound")
 _REQUEST_INT_FIELDS = ("compound_command_count",)
 _TAKEOVER_TEXT_FIELDS = frozenset({
     "call_id",

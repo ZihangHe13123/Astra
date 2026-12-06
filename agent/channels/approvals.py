@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from agent.runtime.tools.consequence import DRAFT_TEXT_FIELDS, LABELS, complete_approval_draft
+from agent.channels.approval_display import visible_approval_text
 from agent.channels.base import ChannelMessage
 from agent.runtime.approval_inbox import ApprovalError
 
@@ -75,6 +76,7 @@ _DRAFT_CHARS = 800
 _DRAFT_LABELS = {"to": "发给", "cc": "抄送", "bcc": "密送", "destination": "目标位置", "subject": "主题", "via": "通过"}
 _CHAT_PROMPT_BYTES = 2_000  # Conservative budget for one unsplit plain-text message.
 _DESKTOP_DRAFT = "无法在当前聊天中完整展示这份草稿。请在桌面端核对，或回复“丢弃”取消。"
+_CREDENTIAL_WARNING = "此操作可能向外发送凭证，请核对接收方。"
 
 
 def hide_credentials(text: str, *, counts: dict[str, int] | None = None) -> str:
@@ -83,6 +85,10 @@ def hide_credentials(text: str, *, counts: dict[str, int] | None = None) -> str:
         if counts is not None and matched:
             counts[category] = counts.get(category, 0) + matched
     return text
+
+
+def _display(value: object) -> str:
+    return visible_approval_text(hide_credentials(str(value))).strip()
 
 
 @dataclass
@@ -165,7 +171,8 @@ def approval_prompt(request: Mapping[str, Any], timeout: float, *, reply_code: s
 def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, limit: int,
                 reply_code: str = "") -> tuple[str, bool]:
     footer = f"\n卡号 #{reply_code}" if reply_code else ""
-    desktop_draft = _DESKTOP_DRAFT + footer
+    warning = _CREDENTIAL_WARNING if request.get("credential_outbound") is True else ""
+    desktop_draft = _DESKTOP_DRAFT + ("\n" + warning if warning else "") + footer
     draft = request.get("draft")
     if "draft" in request:
         if (not private or request.get("risk") == "secret" or not isinstance(draft, Mapping)
@@ -178,19 +185,27 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
             if (len(text) > (_DRAFT_CHARS if key == "text" else 500) or hide_credentials(text) != text
                     or any(not c.isprintable() and not (c == "\n" and key == "text") for c in text)):
                 return desktop_draft, False
-    title = hide_credentials(str(request.get("approval_title") or request.get("operation")
-                                 or f"使用工具 {request.get('tool_name') or ''}"))
-    target = hide_credentials(str(request.get("target") or "")).strip()
+            parts = text.split("\n") if key == "text" else [text]
+            if any(visible_approval_text(part) != part for part in parts):
+                return desktop_draft, False
+    title = _display(request.get("approval_title") or request.get("operation") or f"使用工具 {request.get('tool_name') or ''}")
+    target_value = request.get("target") or ""
+    arguments = request.get("arguments")
+    if (not target_value and request.get("tool_name") in ("execute_shell", "bash") and isinstance(arguments, Mapping)
+            and isinstance(arguments.get("command"), str) and arguments["command"]):
+        target_value = arguments["command"]
+    target = _display(target_value)
     if len(target) > _TARGET_CHARS:
-        target = target[:_TARGET_CHARS] + "…"
-    reason = hide_credentials(str(request.get("agent_reason") or request.get("reason") or "")).strip()
-    lines = [f"需要你批准：{title.strip()}"]
+        half = _TARGET_CHARS // 2
+        target = f"{target[:half]}〔预览省略 {len(target) - 2 * half} 字〕{target[-half:]}"
+    reason = _display(request.get("agent_reason") or request.get("reason") or "")
+    lines = [f"需要你批准：{title}"]
     memory_card = str(request.get("kind") or "").startswith("memory_")
     if memory_card:
-        summary = hide_credentials(str(request.get("approval_summary") or "")).strip()
+        summary = _display(request.get("approval_summary") or "")
         if summary:
             lines.append("对象：" + (summary[:200] + "…" if len(summary) > 200 else summary))
-        if scope := hide_credentials(str(request.get("scope") or "")).strip():
+        if scope := _display(request.get("scope") or ""):
             lines.append(f"范围：{scope}")
     category = str(request.get("consequential") or "")
     if category:
@@ -201,7 +216,7 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
         lines.extend(fields)
         lines.append(draft["text"])
     if request.get("action_label"):
-        lines.append(f"将点击：{hide_credentials(str(request['action_label']))}")
+        lines.append(f"将点击：{_display(request['action_label'])}")
     if target:
         lines.append(target)
     if reason:
@@ -229,22 +244,26 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
         ("always", "“以后都允许”以后不再问"),
         ("deny", "“丢弃”不发" if draft is not None else "“拒绝”取消"),
     ) if choice in choices]
-    lines.append(f"回复{'，'.join(replies)}；{minutes} 分钟内没回复就不执行。")
-    prompt = "\n".join(lines) + footer
-    if memory_card and draft is None and (len(prompt) > limit or len(prompt.encode("utf-8")) > _CHAT_PROMPT_BYTES):
-        # Keep the voting instructions and card number together when a long memory fills the message.
-        ending = "…\n" + lines[-1] + footer
-        body = "\n".join(lines[:-1])[:max(0, limit - len(ending))]
+    ending = f"\n回复{'，'.join(replies)}；{minutes} 分钟内没回复就不执行。" + footer
+    if warning:
+        ending = "\n" + warning + ending
+    body = "\n".join(lines)
+    prompt = body + ending
+    if len(prompt) > limit or len(prompt.encode("utf-8")) > _CHAT_PROMPT_BYTES:
+        if draft is not None:
+            return desktop_draft, False
+        # Keep the warning, voting instructions and card number together after escaping.
+        marker = "〔预览已截断，完整内容见桌面〕"
+        if len(marker + ending) >= limit:
+            compact_choices = {"once": "同意", "task": "本任务", "session": "本会话", "always": "以后都允许", "deny": "拒绝"}
+            if request.get("kind") == "computer_foreground_takeover":
+                compact_choices["session"] = "本会话（同窗口2分钟）"
+            labels = "、".join(label for key, label in compact_choices.items() if key in choices)
+            ending = ("\n" + warning if warning else "") + f"\n{minutes} 分钟内回复：{labels}" + footer
+        ending = marker + ending
+        body = body[:max(0, limit - len(ending))]
         budget = max(0, _CHAT_PROMPT_BYTES - len(ending.encode("utf-8")))
         prompt = body.encode("utf-8")[:budget].decode("utf-8", errors="ignore") + ending
-    if draft is not None:
-        if len(prompt) > limit or len(prompt) > _CHAT_PROMPT_BYTES:
-            return desktop_draft, False
-        try:
-            if len(prompt.encode("utf-8")) > _CHAT_PROMPT_BYTES:
-                return desktop_draft, False
-        except UnicodeEncodeError:
-            return desktop_draft, False
     return prompt, True
 
 
@@ -311,12 +330,9 @@ async def await_chat_approval(
                     if allocate_code is not None:
                         registration.code = allocate_code(message)
                     reply_code = registration.code
-                    if has_draft or str(request.get("kind") or "").startswith("memory_"):
-                        private = not message.is_group and bool(message.sender_id) and message.sender_id == message.conversation_id
-                        prompt, can_send = _chat_offer(request, timeout, private=private,
-                            limit=getattr(approver, "approval_prompt_limit", _CHAT_PROMPT_BYTES), reply_code=reply_code)
-                    else:
-                        prompt = approval_prompt(request, timeout, reply_code=reply_code)
+                    private = not message.is_group and bool(message.sender_id) and message.sender_id == message.conversation_id
+                    prompt, can_send = _chat_offer(request, timeout, private=private,
+                        limit=getattr(approver, "approval_prompt_limit", _CHAT_PROMPT_BYTES), reply_code=reply_code)
                     if await approver.ask_approval(message, prompt, registration) is not False:
                         registration.mark_delivered()
                 except Exception:

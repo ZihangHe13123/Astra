@@ -221,6 +221,7 @@ in `.astra/channels.json`. `/weixin status`, `/weixin off`, `/weixin on`,
   next message. A value that is not one of the levels is named by
   `/weixin status` and followed as `/mode`. A model whose adapter takes no
   effort ignores it.
+- **Approval previews.** Directional controls, invisible characters and long runs of spaces have visible markers. A separate warning identifies shell commands that may send credentials. The approval still applies to the original action.
 - **Approvals.** A step that needs approval (a command on this computer, a
   file outside the workspace) is sent to the chat with what it will do,
   credentials hidden, and waits for a reply: 同意 runs it once, 本任务 allows

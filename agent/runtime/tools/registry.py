@@ -25,7 +25,7 @@ from ..metrics import runtime_metrics
 from ..tool_failure import ToolFailure
 from ..tool_execution import ExecutionFailure, ExecutionResult, PartialResult, StateChanged
 from ..tracing import trace_span
-from .consequence import draft_approval_choices
+from .consequence import draft_approval_choices, shell_may_send_credentials
 from .disclosure import CORE_TOOLS, DISPATCH_TOOLS, LATER_CORE, SEARCH_TOOL, DisclosureResult, catalog, disclosure_mode
 from .grants import DECISIONS, GrantLedger, granted_keys, request_keys, rule_key
 from .policy import VALID_RISKS, ToolPolicy, policy_call_scope
@@ -575,6 +575,11 @@ class ToolRegistry:
             **descriptor,
             **(request or {}),
         }
+        # Only the hint leaves this boundary. The channel still receives the usual
+        # bounded, redacted preview, even when the evidence occurs beyond its cut.
+        command = args.get("command")
+        if tool.name in {"execute_shell", "bash"} and isinstance(command, str) and shell_may_send_credentials(command):
+            payload["credential_outbound"] = True
         payload["reason_source"] = "agent" if agent_reason else "backend"
         if choices:
             payload["choices"] = list(choices)
