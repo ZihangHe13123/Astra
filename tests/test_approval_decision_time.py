@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from agent.channels.approvals import ChatApprovalOutcome, await_chat_approval
+from agent.channels.base import ChannelMessage
 from agent.runtime import approval_time
 from agent.runtime.approval_inbox import APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, ApprovalError, ApprovalInbox
 from agent.runtime.computer_policy import ComputerApprovalRequest
@@ -60,7 +61,8 @@ def _backend(inbox, durable_io, send, *, channel="", chat=None):
               approval_resolutions={}, approval_inbox=inbox, shadow_reviewer=None, durable_io=durable_io or direct, _send=send,
               tools=SimpleNamespace(yolo=False), agent_holder={}, active_channel=SimpleNamespace(get=lambda: channel),
               active_task_id="fixture", approval_choices=lambda card: card["choices"], await_chat_approval=await_chat_approval,
-              active_channel_message=SimpleNamespace(get=lambda: SimpleNamespace(channel=channel)),
+              active_channel_message=SimpleNamespace(get=lambda: ChannelMessage(
+                  channel=channel, conversation_id="fixture-peer", sender_id="fixture-peer", text="")),
               channel_manager_holder={"manager": SimpleNamespace(approver=lambda _: chat)})
     backend_functions(ns, {"request_tool_approval", "resolve_tool_approval", "reject_late_approval"})
     return ns
