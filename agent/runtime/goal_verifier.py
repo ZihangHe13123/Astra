@@ -14,6 +14,8 @@ import os
 import re
 from typing import Any
 
+from .goal_checks import label as check_label, receipt_lines
+
 
 DEFAULT_MAX_MESSAGES = 14
 DEFAULT_MAX_CHARS = 9000
@@ -224,6 +226,8 @@ def decide_goal_continuation(goal: dict[str, Any], verdict: dict[str, Any]) -> s
     criteria = str(goal.get("criteria") or "").strip()
     if criteria:
         lines.append(f"Criteria: {criteria}")
+    if goal.get("checks"):
+        lines.append("Binding checks: " + " | ".join(check_label(check) for check in goal["checks"]))
     lines.append("Verifier verdict: NOT MET.")
     evidence = str(verdict.get("evidence") or "").strip()
     lines.append(f"Evidence so far: {evidence or '(none recorded)'}")
@@ -251,6 +255,8 @@ def build_goal_resume_message(goal: dict[str, Any]) -> str:
     criteria = str(goal.get("criteria") or "").strip()
     if criteria:
         lines.append(f"Criteria: {criteria}")
+    if goal.get("checks"):
+        lines.append("Binding checks: " + " | ".join(check_label(check) for check in goal["checks"]))
     verdict = goal.get("last_verdict") or {}
     evidence = str(verdict.get("evidence") or "").strip()
     if evidence:
@@ -279,6 +285,8 @@ def build_goal_start_message(goal: dict[str, Any]) -> str:
     criteria = str(goal.get("criteria") or "").strip()
     if criteria:
         lines.append(f"Criteria: {criteria}")
+    if goal.get("checks"):
+        lines.append("Binding checks: " + " | ".join(check_label(check) for check in goal["checks"]))
     lines.append(
         "Start working toward the goal now. Take concrete, verifiable actions "
         "(run the checks, show real outputs). Do not ask for confirmation unless truly blocked."
@@ -316,7 +324,8 @@ class GoalVerifier:
 
     async def verify(self, goal: dict[str, Any], messages: list[dict[str, Any]]) -> dict[str, Any]:
         transcript = build_transcript(messages)
-        if not transcript.strip():
+        acceptance = receipt_lines(goal.get("check_receipts") or [])
+        if not transcript.strip() and not acceptance:
             return {
                 "met": False,
                 "evidence": "",
@@ -324,6 +333,7 @@ class GoalVerifier:
                 "verifier": "goal-verifier",
             }
         criteria = str(goal.get("criteria") or "").strip() or "(none stated)"
+        evidence = f"Executable acceptance receipts from this check:\n{acceptance}\n\n" if acceptance else ""
         prompt = [
             {"role": "system", "content": _VERIFIER_SYSTEM_PROMPT},
             {
@@ -332,7 +342,7 @@ class GoalVerifier:
                     f"Objective: {goal.get('objective', '')}\n"
                     f"Criteria: {criteria}\n"
                     f"Rounds already spent: {goal.get('round', 0)}\n\n"
-                    f"Conversation transcript (most recent last):\n{transcript}"
+                    f"{evidence}Conversation transcript (most recent last):\n{transcript}"
                 ),
             },
         ]

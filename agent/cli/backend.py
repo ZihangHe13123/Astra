@@ -160,6 +160,7 @@ from agent.runtime.goal_verifier import (
     verdict_is_usable,
 )
 from agent.runtime.tools.goals import register_goal_tools
+from agent.runtime.goal_checks import parse_gated_goal, receipt_lines, verify_with_checks, waiting_for_workspace
 from agent.runtime.tools.plans import register_plan_tools
 from agent.runtime.tools.user_questions import register_user_question_tools
 from agent.runtime.memory_consolidation import MemoryConsolidator
@@ -1039,6 +1040,7 @@ async def _main(startup_started: float):
         tools,
         task_store,
         session_id=lambda: agent_holder["agent"].context.session_scope if agent_holder else "default",
+        workspace=lambda: agent_holder["agent"]._source_tracking_workdir(),
         on_goal_event=lambda goal: _send({"type": "goal_status", "goal": goal}),
     )
     register_plan_tools(
@@ -2012,6 +2014,7 @@ async def _main(startup_started: float):
     startup_tasks: set[asyncio.Task] = set()
     agent_turn_lock = asyncio.Lock()
     goal_tasks: set[asyncio.Task] = set()
+    goal_ci_timer: asyncio.TimerHandle | None = None
 
     async def _run_skill_command(parts: list[str]) -> None:
         _send({"type": "learning_review_status", "status": "running"})
@@ -2036,6 +2039,10 @@ async def _main(startup_started: float):
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def _cancel_goal_verifications(*, exclude: asyncio.Task | None = None) -> None:
+        nonlocal goal_ci_timer
+        if goal_ci_timer is not None:
+            goal_ci_timer.cancel()
+            goal_ci_timer = None
         pending = [
             task for task in goal_tasks
             if task is not exclude and not task.done()
@@ -2049,6 +2056,8 @@ async def _main(startup_started: float):
         session_id: str,
         messages: list[dict],
         turn_generation: int,
+        expected_goal: str,
+        poll_ci: bool = False,
     ) -> None:
         """Verify the live session goal after a completed turn.
 
@@ -2063,10 +2072,30 @@ async def _main(startup_started: float):
                 goal = await durable_io(task_store.active_goal_for_session, session_id)
             except Exception:
                 return
-            if goal is None or goal.get("status") != "active":
+            if goal is None or goal.get("status") != "active" or goal["id"] != expected_goal:
                 return
             _send({"type": "goal_status", "goal": goal, "stage": "verifying"})
-            verdict = await goal_verifier.verify(goal, messages)
+            token = ""
+            if goal.get("checks"):
+                store = task_store
+                token = await durable_io(store.begin_goal_checks, goal["id"])
+                if not token:
+                    return
+
+                async def execute_check(name: str, args: dict) -> dict:
+                    return await tools.execute(name, args, sandbox=sandbox, execution_origin="goal_check",
+                                               task_id="goal-" + goal["id"])
+
+                async def save_checks(receipts: list[dict]) -> bool:
+                    return await durable_io(store.save_goal_checks, goal["id"], token, receipts)
+
+                verdict = await verify_with_checks(goal, messages, workspace=agent._source_tracking_workdir,
+                                                   execute=execute_check, save=save_checks, judge=goal_verifier.verify,
+                                                   poll_ci=poll_ci)
+                if verdict.get("superseded"):
+                    return
+            else:
+                verdict = await goal_verifier.verify(goal, messages)
             async with agent_turn_lock:
                 # Re-check after the LLM call: the user may have paused or
                 # cleared the goal, or started a new turn that outranks the
@@ -2088,6 +2117,20 @@ async def _main(startup_started: float):
                     return
                 if active_task is not None and not active_task.done():
                     return
+                if token and agent._source_tracking_workdir() != Path(current["workspace"]):
+                    receipts = waiting_for_workspace(current)
+                    if not await durable_io(task_store.save_goal_checks, current["id"], token, receipts):
+                        return
+                    current = {**current, "check_receipts": receipts}
+                    verdict = {"pending_checks": True}
+                if verdict.get("pending_checks"):
+                    _send({"type": "goal_status", "goal": current, "stage": "checks_pending"})
+                    if not poll_ci or current["check_receipts"] != goal["check_receipts"]:
+                        _send({"type": "tool_result", "name": "goal", "output": "等待目标验收 · /goal check 可复查\n"
+                               + receipt_lines(current["check_receipts"]), "error": "", "code": ""})
+                    if verdict.get("poll_ci"):
+                        schedule_ci_recheck(session_id, expected_goal, turn_generation)
+                    return
                 if not verdict_is_usable(verdict):
                     _send({
                         "type": "goal_status",
@@ -2103,9 +2146,15 @@ async def _main(startup_started: float):
                     )
                     return
                 try:
-                    updated = await durable_io(task_store.record_goal_round, goal["id"], verdict)
+                    updated = await durable_io(task_store.record_goal_round, goal["id"], verdict, check_token=token)
                 except (KeyError, ValueError):
                     return
+                if updated["round"] == current["round"]:
+                    return
+                if token:
+                    _send({"type": "tool_result", "name": "goal",
+                           "output": f"目标验收 · {updated['status']}\n" + receipt_lines(updated["check_receipts"]),
+                           "error": "", "code": ""})
                 _send({"type": "goal_status", "goal": updated, "verdict": verdict})
                 continuation = decide_goal_continuation(updated, verdict)
                 if continuation is None:
@@ -2129,8 +2178,23 @@ async def _main(startup_started: float):
         except Exception as exc:
             print(f"[backend] goal verification failed: {exc}", file=sys.stderr, flush=True)
 
-    async def _maybe_start_goal_verification(turn_generation: int) -> None:
-        if restart.draining:
+    def schedule_ci_recheck(session_id: str, goal_id: str, generation: int) -> None:
+        nonlocal goal_ci_timer
+
+        def due() -> None:
+            if (session_id == _current_memory_session() and generation == goal_turn_generation
+                    and (active_task is None or active_task.done())):
+                task = asyncio.create_task(_maybe_start_goal_verification(generation, poll_goal=goal_id))
+                goal_tasks.add(task)
+                task.add_done_callback(goal_tasks.discard)
+
+        if goal_ci_timer is not None:
+            goal_ci_timer.cancel()
+        goal_ci_timer = asyncio.get_running_loop().call_later(60, due)
+
+    async def _maybe_start_goal_verification(turn_generation: int, *, poll_goal: str = "") -> None:
+        nonlocal goal_ci_timer
+        if restart.draining or any(not task.done() and task is not asyncio.current_task() for task in goal_tasks):
             return
         if task_store is None or not goal_mode_enabled() or bar_mode.active or minimal_mode.active or local_mode.active:
             return
@@ -2139,18 +2203,23 @@ async def _main(startup_started: float):
             goal = await durable_io(task_store.active_goal_for_session, session_id)
         except Exception:
             return
-        if goal is None or goal.get("status") != "active":
+        if goal is None or goal.get("status") != "active" or (poll_goal and goal["id"] != poll_goal):
             return
         if (completions.pending(session_id) or delegate_mailbox.undelivered(session_id)
                 or delegate_mailbox.lead_waiting(session_id) or delegate_mailbox.session_working(session_id)):
             # Background work still reports in a turn of its own; the goal is checked after that
             # turn, so a round is not spent, nor a continuation started, while results are on the way.
             return
+        if goal_ci_timer is not None:
+            goal_ci_timer.cancel()
+            goal_ci_timer = None
         verification = asyncio.create_task(
             _run_goal_verification(
                 session_id,
                 list(agent.context.messages),
                 turn_generation,
+                goal["id"],
+                poll_ci=bool(poll_goal),
             ),
             name="goal-verification",
         )
@@ -4199,8 +4268,19 @@ async def _main(startup_started: float):
             try:
                 if not argument:
                     output, error = (await durable_io(task_store.format_goal_status, goal_session)), ""
+                elif lowered == "history":
+                    output, error = await durable_io(task_store.format_goal_history, goal_session), ""
+                elif lowered == "check":
+                    goal = await durable_io(task_store.active_goal_for_session, goal_session)
+                    if not goal or goal["status"] != "active" or not goal.get("checks"):
+                        raise ValueError("No active goal with executable checks.")
+                    if active_task is not None and not active_task.done():
+                        raise ValueError("Checks will run when the current work turn finishes.")
+                    await _maybe_start_goal_verification(goal_turn_generation)
+                    output, error = "Requested a recheck of this goal's acceptance criteria.", ""
                 elif lowered == "pause":
                     goal = await durable_io(task_store.pause_goal, goal_session)
+                    await _cancel_goal_verifications()
                     output, error = (
                         (f"Goal paused at round {goal['round']}/{goal['max_rounds']}. Use /goal resume to continue.", "")
                         if goal else ("", "No active goal to pause.")
@@ -4216,11 +4296,18 @@ async def _main(startup_started: float):
                     else:
                         output, error = "", "No paused or active goal to resume."
                 elif lowered == "clear":
-                    goal = await durable_io(task_store.clear_goal, goal_session)
+                    goal = await durable_io(task_store.clear_goal, goal_session, allow_gated=True)
+                    await _cancel_goal_verifications()
                     output, error = (f"Goal cleared: {goal['objective']}", "") if goal else ("", "No live goal to clear.")
                 else:
-                    objective = argument.split(maxsplit=1)[1].strip() if lowered.startswith("replace ") else argument
-                    goal = await durable_io(task_store.set_goal, goal_session, objective)
+                    replacing = lowered.startswith("replace ")
+                    objective = argument.split(maxsplit=1)[1].strip() if replacing else argument
+                    options = {}
+                    if objective.split(maxsplit=1)[0].lower() == "gated":
+                        options = parse_gated_goal(objective.partition(" ")[2])
+                        objective = options.pop("objective")
+                        options["workspace"] = agent._source_tracking_workdir()
+                    goal = await durable_io(task_store.set_goal, goal_session, objective, replace_gated=replacing, **options)
                     output, error = (
                         f"Goal set (round 0/{goal['max_rounds']}): {goal['objective']}\n"
                         "Every completed turn is now checked by an independent verifier against real "

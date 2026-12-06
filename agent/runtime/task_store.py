@@ -166,6 +166,11 @@ class TaskStore:
                     ON session_goals(session_id, updated_at DESC);
                 """
             )
+            db.execute("BEGIN IMMEDIATE")
+            goal_columns = {row["name"] for row in db.execute("PRAGMA table_info(session_goals)")}
+            for name, default in (("checks_json", "[]"), ("workspace", ""), ("check_receipts_json", "[]"), ("check_token", "")):
+                if name not in goal_columns:
+                    db.execute(f"ALTER TABLE session_goals ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
             columns = {str(row["name"]) for row in db.execute("PRAGMA table_info(task_runs)")}
             # Phase 4: task lifecycle columns
             if "block_reason" not in columns:
@@ -634,6 +639,9 @@ class TaskStore:
         result = dict(row)
         result["last_verdict"] = _loads(result.pop("last_verdict_json", None), {})
         result["history"] = _loads(result.pop("history_json", None), [])
+        result.pop("check_token", None)
+        result["checks"] = _loads(result.pop("checks_json"), [])
+        result["check_receipts"] = _loads(result.pop("check_receipts_json"), [])
         return result
 
     def set_goal(
@@ -643,6 +651,9 @@ class TaskStore:
         *,
         criteria: str = "",
         max_rounds: int = 0,
+        checks: list[dict] | None = None,
+        workspace: Path | None = None,
+        replace_gated: bool = False,
     ) -> dict[str, Any]:
         """Set the session goal, replacing any previous unfinished goal.
 
@@ -654,11 +665,20 @@ class TaskStore:
             raise ValueError("Goal objective must not be empty")
         if len(text) > 2000:
             raise ValueError("Goal objective is too long (max 2000 chars)")
+        from .goal_checks import normalize_checks
+        normalized = normalize_checks(checks) if checks is not None else []
+        if normalized and (workspace is None or not workspace.is_dir()):
+            raise ValueError("Executable checks need the active workspace.")
+        bound_root = str(workspace.resolve()) if normalized and workspace is not None else ""
         budget = int(max_rounds) if int(max_rounds) > 0 else int(os.getenv("GOAL_MAX_ROUNDS", "20") or 20)
         budget = max(1, min(budget, 50))
         now = _now()
         goal_id = uuid.uuid4().hex[:16]
         with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not replace_gated and db.execute("SELECT 1 FROM session_goals WHERE session_id=? AND status IN "
+                    "('active','paused') AND checks_json != '[]'", (session_id,)).fetchone():
+                raise ValueError("This goal has binding checks. Use /goal replace or /goal clear to change it.")
             db.execute(
                 "UPDATE session_goals SET status='cleared', updated_at=?, finished_at=? "
                 "WHERE session_id=? AND status IN ('active', 'paused')",
@@ -666,9 +686,9 @@ class TaskStore:
             )
             db.execute(
                 "INSERT INTO session_goals (id, session_id, objective, criteria, status, "
-                "round, max_rounds, last_verdict_json, history_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 'active', 0, ?, '{}', '[]', ?, ?)",
-                (goal_id, session_id, text, str(criteria or "").strip()[:2000], budget, now, now),
+                "round, max_rounds, last_verdict_json, history_json, created_at, updated_at, checks_json, workspace) "
+                "VALUES (?, ?, ?, ?, 'active', 0, ?, '{}', '[]', ?, ?, ?, ?)",
+                (goal_id, session_id, text, str(criteria or "").strip()[:2000], budget, now, now, _json(normalized), bound_root),
             )
         row = self.get_goal(goal_id)
         assert row is not None
@@ -689,10 +709,12 @@ class TaskStore:
             ).fetchone()
         return self._goal_dict(row) if row is not None else None
 
-    def _transition_session_goal(self, session_id: str, *, from_status: str, to_status: str) -> dict[str, Any] | None:
+    def _transition_session_goal(self, session_id: str, *, from_status: str, to_status: str,
+                                 allow_gated: bool = True) -> dict[str, Any] | None:
         now = _now()
         finished = now if to_status in GOAL_TERMINAL_STATUSES else None
         with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT * FROM session_goals WHERE session_id=? AND status=? "
                 "ORDER BY updated_at DESC LIMIT 1",
@@ -700,8 +722,10 @@ class TaskStore:
             ).fetchone()
             if row is None:
                 return None
+            if not allow_gated and row["checks_json"] != "[]":
+                raise ValueError("Use /goal clear to remove a goal with binding checks.")
             db.execute(
-                "UPDATE session_goals SET status=?, updated_at=?, finished_at=? WHERE id=?",
+                "UPDATE session_goals SET status=?, updated_at=?, finished_at=?,check_token='' WHERE id=?",
                 (to_status, now, finished, row["id"]),
             )
         return self.get_goal(str(row["id"]))
@@ -714,14 +738,30 @@ class TaskStore:
         """Resume a paused session goal."""
         return self._transition_session_goal(session_id, from_status="paused", to_status="active")
 
-    def clear_goal(self, session_id: str) -> dict[str, Any] | None:
+    def clear_goal(self, session_id: str, *, allow_gated: bool = False) -> dict[str, Any] | None:
         """Clear the live session goal (active or paused)."""
-        goal = self._transition_session_goal(session_id, from_status="active", to_status="cleared")
+        goal = self._transition_session_goal(session_id, from_status="active", to_status="cleared", allow_gated=allow_gated)
         if goal is None:
-            goal = self._transition_session_goal(session_id, from_status="paused", to_status="cleared")
+            goal = self._transition_session_goal(session_id, from_status="paused", to_status="cleared", allow_gated=allow_gated)
         return goal
 
-    def record_goal_round(self, goal_id: str, verdict: dict[str, Any]) -> dict[str, Any]:
+    def begin_goal_checks(self, goal_id: str) -> str:
+        token = uuid.uuid4().hex
+        with self._lock, self._connection() as db:
+            changed = db.execute("UPDATE session_goals SET check_token=?,check_receipts_json='[]' "
+                "WHERE id=? AND status='active' AND checks_json!='[]'", (token, goal_id)).rowcount
+        return token if changed else ""
+
+    def save_goal_checks(self, goal_id: str, token: str, receipts: list[dict]) -> bool:
+        if not token or not receipts or any(r.get("state") not in {"pending", "passed", "failed"}
+                                           or not isinstance(r.get("check"), dict) for r in receipts):
+            return False
+        with self._lock, self._connection() as db:
+            return bool(db.execute("UPDATE session_goals SET check_receipts_json=?,updated_at=? "
+                "WHERE id=? AND status='active' AND check_token=? AND checks_json=?",
+                (_json(receipts), _now(), goal_id, token, _json([r["check"] for r in receipts]))).rowcount)
+
+    def record_goal_round(self, goal_id: str, verdict: dict[str, Any], *, check_token: str = "") -> dict[str, Any]:
         """Record one verification round and advance the goal state machine.
 
         met=True completes the goal. Otherwise the round counter advances and
@@ -744,11 +784,19 @@ class TaskStore:
             "next_step": str(verdict.get("next_step") or "")[:1000],
         }
         with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM session_goals WHERE id=?", (goal_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown goal: {goal_id}")
             if row["status"] != "active":
                 raise ValueError(f"Goal {goal_id} is {row['status']}; only active goals log rounds")
+            if row["checks_json"] != "[]":
+                receipts = _loads(row["check_receipts_json"], [])
+                states = {r["state"] for r in receipts}
+                if (not check_token or check_token != row["check_token"] or not states
+                        or (met and states != {"passed"}) or (not met and "failed" not in states and "pending" in states)):
+                    return self._goal_dict(row)
+                entry["checks"] = receipts
             round_no = int(row["round"]) + 1
             entry["round"] = round_no
             history = _loads(row["history_json"], [])
@@ -764,7 +812,7 @@ class TaskStore:
                 status, finished = "active", None
             db.execute(
                 "UPDATE session_goals SET round=?, status=?, last_verdict_json=?, history_json=?, "
-                "updated_at=?, finished_at=? WHERE id=?",
+                "updated_at=?, finished_at=?,check_token='' WHERE id=?",
                 (round_no, status, _json({**entry, "verifier": str(verdict.get("verifier") or "")}),
                  _json(history), now, finished, goal_id),
             )
@@ -783,12 +831,54 @@ class TaskStore:
         ]
         if goal.get("criteria"):
             lines.append(f"Criteria: {goal['criteria']}")
+        if goal.get("checks"):
+            from .goal_checks import label, receipt_lines
+            lines.append(f"Acceptance workspace: {goal['workspace']}")
+            receipts = goal["check_receipts"]
+            lines.append(receipt_lines(receipts) if receipts else "\n".join("[unchecked] " + label(c) for c in goal["checks"]))
         verdict = goal.get("last_verdict") or {}
         if verdict:
             lines.append(
                 f"Last verdict: {'MET' if verdict.get('met') else 'not met'}"
                 + (f" — next: {verdict['next_step']}" if verdict.get("next_step") else "")
             )
+        return "\n".join(lines)
+
+    def format_goal_history(self, session_id: str) -> str:
+        from .goal_checks import receipt_lines
+        pair = self.get_goal_history(session_id)
+        if pair is None:
+            return "No live goal. Set one with the goal tool (action=set)."
+        goal, history = pair
+        pending = ("\n" + receipt_lines(goal["check_receipts"])) if goal.get("check_receipts") else ""
+        if not history:
+            return (
+                f"Goal [{goal['status']}] round {goal['round']}/{goal['max_rounds']} has "
+                f"no verification rounds yet: {goal['objective']}{pending}"
+            )
+        total = int(goal.get("round") or 0)
+        lines = [
+            f"Goal [{goal['status']}] history — "
+            + (
+                # Only the newest rounds are stored; say so instead of presenting them as all.
+                f"the last {len(history)} of {total} verification rounds (earlier ones are not kept): "
+                if total > len(history) else f"{len(history)} verification round(s): "
+            )
+            + f"{goal['objective']}"
+        ]
+        for entry in history:
+            round_no = entry.get("round", "?")
+            mark = "MET" if entry.get("met") else "not met"
+            evidence = str(entry.get("evidence") or "(none)").strip()
+            line = f"round {round_no}: {mark} — evidence: {evidence}"
+            next_step = str(entry.get("next_step") or "").strip()
+            if next_step:
+                line += f" | next: {next_step}"
+            lines.append(line)
+            if entry.get("checks"):
+                lines.append(receipt_lines(entry["checks"]))
+        if pending and goal["check_receipts"] != history[-1].get("checks"):
+            lines.append(pending.lstrip())
         return "\n".join(lines)
 
     def get_goal_history(self, session_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]] | None:

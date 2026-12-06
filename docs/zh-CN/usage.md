@@ -154,6 +154,17 @@ Claude 通过本地桥接原生调用 Astra 的工具，桥接从不执行工具
 
 较复杂的编码任务可能出现带选项和自定义回答的问题卡。回答后继续同一轮；需求明确且原请求已授权实施时，Astra 可填写 Working Plan、建立 Goal Mode 并开始执行。
 
+长期目标可以绑定可执行的验收条件。例如：
+
+~~~text
+/goal gated {"objective":"生成测试报告","checks":[{"type":"command","command":"python -m pytest -q"},{"type":"artifact","path":"out/report.txt"}]}
+~~~
+
+命令在目标工作区运行，沿用 Shell 工具的权限。产物必须是非空普通文件，可用 `sha256` 指定预期校验和。
+GitHub Actions 检查写作 `{"type":"github_job","repo":"owner/repo","id":12345,"sha":"完整提交 SHA"}`，其中 `id` 是具体作业的编号，验收环境中的 `gh` 需要能读取该仓库。
+CI 排队或运行期间，会话打开时每分钟复查一次，不消耗目标轮次。CI 通过后会重验本地命令和文件，再交给独立验证器判断。
+重新打开会话后可以用 `/goal check` 立即复查，`/goal history` 查看回执，`/goal replace gated {...}` 更换条件。
+
 选择答案不等于工具授权。文件、Shell、MCP、工作流和主机执行仍遵循原有权限检查。消息渠道无法显示交互卡时，工具返回可恢复错误，模型可改用普通文字提问，避免等待不可见的界面。
 
 <a id="tui-themes"></a>

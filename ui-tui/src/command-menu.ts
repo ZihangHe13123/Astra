@@ -70,7 +70,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/usage", description: "model tokens and cost today and in this session; set a daily budget or model prices", takesArgs: true, group: "SESSION" },
   { command: "/resume", description: "resume an interrupted task", takesArgs: true, argsRequired: true, usage: "Usage: /resume <task-id>", group: "SESSION" },
   { command: "/cancel", description: "cancel the active or selected task", takesArgs: true, group: "SESSION" },
-  { command: "/goal", description: "set/show/pause/resume the session goal (long-horizon verification mode)", takesArgs: true, group: "SESSION" },
+  { command: "/goal", description: "manage a goal or verify its acceptance checks (/goal gated, /goal check)", takesArgs: true, group: "SESSION" },
   { command: "/today", description: "list today's task runs", group: "SESSION" },
   { command: "/onboard", description: "let Astra get to know you: name, routine, preferences; saves what you confirm", group: "CHAT" },
   { command: "/session", description: "list or switch sessions", takesArgs: true, group: "SESSION" },

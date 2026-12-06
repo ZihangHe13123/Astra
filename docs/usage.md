@@ -232,6 +232,21 @@ selectable options and a custom answer. The answer resumes the same agent turn.
 Once the request is clear, Astra can populate the Working Plan panel, establish
 Goal Mode, and begin work when the original request authorized implementation.
 
+A goal can require executable acceptance checks. For example:
+
+~~~text
+/goal gated {"objective":"Produce the test report","checks":[{"type":"command","command":"python -m pytest -q"},{"type":"artifact","path":"out/report.txt"}]}
+~~~
+
+The command runs in the selected workspace through the usual shell permissions. An artifact must be
+a nonempty regular file. Add `sha256` to require an exact digest. A GitHub Actions job check accepts
+`{"type":"github_job","repo":"owner/repo","id":12345,"sha":"<full commit SHA>"}`.
+It queries GitHub through `gh` in the active execution environment. Queued jobs are checked every
+minute while the session stays open, without spending a goal round. Once CI passes, Astra checks
+the command and files again before asking the independent verifier. Use `/goal check` to recheck
+after reopening the session, `/goal history` for receipts, and `/goal replace gated {...}` to change
+binding checks.
+
 A choice is not a security approval. Filesystem, shell, MCP, workflow, and
 host-execution operations still use their existing approval checks. On
 messaging channels the interactive question tool returns a recoverable failure,
