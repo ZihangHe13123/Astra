@@ -380,9 +380,9 @@
   },
   "goal": {
     "sha256": [
-      "41cea48dac7f5181"
+      "0abe971c4d09c236"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "Set accepts executable acceptance checks for commands, artifacts and a commit-pinned GitHub Actions job (2026-12-07)."
   },
   "inspect_image_metadata": {
     "sha256": [
@@ -392,9 +392,9 @@
   },
   "jobs": {
     "sha256": [
-      "9d72b0370a0a159c"
+      "0de5a5779ea760c2"
     ],
-    "reason": "jobs: list personal follow-ups and dismiss a follow-up id with pause (brief D)"
+    "reason": "Describe signed webhook triggers, HTTP change monitoring with an optional JSON Pointer, and selected workspace files delivered to the owner's WeChat (2026-12-07)."
   },
   "load_workspace_dependencies": {
     "sha256": [
@@ -554,15 +554,15 @@
   },
   "session_search": {
     "sha256": [
-      "88038d5a442d0356"
+      "6b42827474f916b7"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "Record_id can page through a branch's archived tool results after compaction using the returned next_record_id (2026-12-07)."
   },
   "skill_manage": {
     "sha256": [
-      "3ef28538e84aa049"
+      "303500cf1d6d77c2"
     ],
-    "reason": "2026-12-06 skill/memory P0: a core tool now; shorter description that sends steps here and facts or machine state to memory, gives the update-before-create order, asks for a revision when the right skill cannot be changed, and asks the model to say which skill it changed."
+    "reason": "Allow flag with a note for a skill revision. Creating or editing a skill still requires its origin (2026-12-07)."
   },
   "skill_review_apply": {
     "sha256": [
