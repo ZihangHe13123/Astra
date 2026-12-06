@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from agent.runtime.followups import timing
-from agent.runtime.jobs.store import JobStore
+from agent.runtime.jobs.store import SCHEMA_VERSION, JobStore
 from test_followup_planner import ts
 from test_followup_storage import DAY, item_values, store_at
 
@@ -34,7 +34,7 @@ def test_v6_rows_survive_upgrade_and_reopen(tmp_path):
     for _ in range(2):
         jobs = JobStore(tmp_path)
         with jobs.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+            assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
             for table, rows in original.items():
                 for row in rows:
                     actual = db.execute(f"SELECT * FROM {table} WHERE id=?", (row["id"],)).fetchone()

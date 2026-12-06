@@ -66,20 +66,7 @@ async def _write_followup(store: JobStore, run: dict, client: LLMClient, progres
 
 
 async def run_check(store: JobStore, run: dict) -> None:
-    # Import and resolve provider configuration only after home/ownership is fixed.
-    from agent.cli.connections import is_local_url
     from agent.cli.environment import load_project_env
-    from agent.cli.model_catalog import configured_model_catalog
-    from agent.cli.models import prompt_token_budget
-    from agent.core.msg import ContentBlock, Msg
-    from agent.runtime.llm import LLMClient, LLMConfig
-    from agent.runtime.react import ReActAgent
-    from agent.runtime.tools.files import register_file_tools
-    from agent.runtime.tools.registry import ToolRegistry
-    from agent.runtime.tools.time import register_time_tools
-    from agent.sandbox.local import LocalSandbox
-
-    from agent.runtime.followups.research import CHECK_PROMPT, check_text, split_result
 
     spec = run["spec"]
     followup = spec["kind"] == "followup"
@@ -89,8 +76,35 @@ async def run_check(store: JobStore, run: dict) -> None:
     progress.touch()
     load_project_env(Path(__file__).resolve().parents[2])
     os.chdir(spec["workdir"])
+    monitor_content, monitor_evidence = None, ""
+    if source_config := spec.get("monitor"):
+        from agent.runtime.jobs.monitor import SourceReadError, evidence, read_source
+
+        try:
+            monitor_content = await read_source(source_config)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, SourceReadError) else type(exc).__name__
+            store.finish(run["id"], "failed", detail=f"source_check_failed: {reason}")
+            return
+        previous = store.monitor_baseline(run["job_id"], spec["monitor_revision"])
+        if monitor_content == previous:
+            store.finish(run["id"], "completed", detail="source_unchanged", quiet=True,
+                         usage={"prompt_tokens": 0, "completion_tokens": 0, "cache_hit_tokens": 0})
+            return
+        monitor_evidence = evidence(source_config, previous, monitor_content)
     # A check without a model of its own uses the default model as it is now.
+    from agent.cli.connections import is_local_url
     from agent.cli.jobs_commands import job_model_key
+    from agent.cli.model_catalog import configured_model_catalog
+    from agent.cli.models import prompt_token_budget
+    from agent.core.msg import ContentBlock, Msg
+    from agent.runtime.followups.research import CHECK_PROMPT, check_text, split_result
+    from agent.runtime.llm import LLMClient, LLMConfig
+    from agent.runtime.react import ReActAgent
+    from agent.runtime.tools.files import register_file_tools
+    from agent.runtime.tools.registry import ToolRegistry
+    from agent.runtime.tools.time import register_time_tools
+    from agent.sandbox.local import LocalSandbox
 
     entry = configured_model_catalog().resolve_persisted(spec["model"] or job_model_key(""))
     if entry is None:
@@ -176,6 +190,7 @@ async def run_check(store: JobStore, run: dict) -> None:
     usage_tokens = set_usage_context(source="job", session=f"job:{run['job_id']}")
     try:
         text = f"Original user request:\n{spec['original_request']}\n\nScheduled check:\n{spec['prompt']}"
+        text += monitor_evidence
         event = spec.get("event")
         if event and event.get("type") == "mail":
             mailbox = f" of the {event['account']} mailbox" if event.get("account") else ""
@@ -250,7 +265,8 @@ async def run_check(store: JobStore, run: dict) -> None:
         if research:
             quiet = not error and re.sub(r"^[`*.\s]+|[`*.\s]+$", "", output) == NO_UPDATE
         store.finish(run["id"], "failed" if error else "completed", output=output, meta=meta,
-                     detail=error or stopped_early, quiet=quiet, usage=usage)
+                     detail=error or stopped_early, quiet=quiet, usage=usage,
+                     monitor_content=monitor_content if not stopped_early else None)
     finally:
         reset_usage_context(usage_tokens)
         agent.end_session("scheduled_job_finished")

@@ -17,12 +17,13 @@ from typing import Iterator
 from agent.runtime.instance_lock import InstanceLock
 from agent.runtime.jobs.calendar import calendar_schedule, next_slot
 from agent.runtime.jobs.followup_work import create_work, remove_work
+from agent.runtime.jobs.monitor import source_settings, updated_source
 from agent.runtime.sqlite_wal import enable_wal
 
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT = 64_000
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 # A job started by events (new mail, a new file) has no time of its own.
 NEVER = 253402300799.0
 TRIGGER_TYPES = frozenset({"mail", "file"})
@@ -139,7 +140,7 @@ class JobStore:
         self.path = self.root / "jobs.sqlite3"
         with self.connect() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, 5, 6, SCHEMA_VERSION}:
+            if not 0 <= version <= SCHEMA_VERSION:
                 raise ValueError("Unsupported jobs database version; preserve it for inspection.")
             if version == SCHEMA_VERSION:
                 return
@@ -247,6 +248,9 @@ class JobStore:
                     db.execute("ALTER TABLE runs ADD COLUMN meta TEXT NOT NULL DEFAULT ''")
                     db.execute("ALTER TABLE followup_passes ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0")
                     db.execute("ALTER TABLE followup_passes ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0")
+                if current < 8:
+                    db.execute("""CREATE TABLE IF NOT EXISTS monitor_baselines (
+                        job_id TEXT PRIMARY KEY REFERENCES jobs(id), revision TEXT NOT NULL, content TEXT NOT NULL)""")
                 if current < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             except BaseException:
@@ -321,9 +325,10 @@ class JobStore:
             grace_seconds: float = 300, kind: str = "check", model: str = "",
             web: bool = False, mail: bool = False, read_calendar: bool = False, idle_seconds: float = 120,
             timeout_seconds: float | None = None, max_iterations: int | None = None, series: str = "",
-            now: float | None = None) -> dict:
+            monitor_url: str = "", monitor_pointer: str = "", now: float | None = None) -> dict:
         now = time.time() if now is None else now
         series = _series(series)
+        monitor = source_settings(monitor_url, monitor_pointer, kind=kind, event=bool(trigger))
         if max_iterations is None:
             max_iterations = WEB_CHECK_ROUNDS if web else CHECK_ROUNDS
         if timeout_seconds is None:
@@ -361,6 +366,9 @@ class JobStore:
                 "idle_seconds": idle_seconds, "timeout_seconds": timeout_seconds,
                 "max_iterations": max_iterations, "notify": notify, "targets": targets, "mail": mail,
                 "read_calendar": read_calendar}
+        if monitor:
+            spec["monitor"] = monitor
+            spec["monitor_revision"] = uuid.uuid4().hex
         if calendar:
             spec["calendar"] = calendar
         if trigger:
@@ -474,7 +482,8 @@ class JobStore:
                notify: str | None = None, web: bool | None = None, targets: list[str] | None = None,
                mail: bool | None = None, read_calendar: bool | None = None, max_iterations: int | None = None,
                timeout_seconds: float | None = None, model: str | None = None, grace_seconds: float | None = None,
-               series: str | None = None, now: float | None = None) -> dict:
+               series: str | None = None, monitor_url: str | None = None,
+               monitor_pointer: str | None = None, now: float | None = None) -> dict:
         """Change a job's future runs; ``request`` is the person's words asking for the change."""
         self.user_job(identity)
         now = time.time() if now is None else now
@@ -487,6 +496,15 @@ class JobStore:
             if row["state"] in {"removed", "completed"}:
                 raise ValueError("A removed or completed job cannot be changed; create a new job.")
             spec = json.loads(row["spec"])
+            previous = spec.get("monitor", {})
+            monitor = updated_source(spec, monitor_url, monitor_pointer)
+            if monitor != previous or (monitor and isinstance(prompt, str) and prompt.strip() != spec["prompt"]):
+                db.execute("DELETE FROM monitor_baselines WHERE job_id=?", (identity,))
+                if monitor:
+                    spec["monitor"], spec["monitor_revision"] = monitor, uuid.uuid4().hex
+                else:
+                    spec.pop("monitor", None)
+                    spec.pop("monitor_revision", None)
             for key, value, limit in (("name", name, 120), ("prompt", prompt, 4000)):
                 if value is not None:
                     if not isinstance(value, str) or not value.strip() or len(value) > limit:
@@ -778,8 +796,15 @@ class JobStore:
         with self.transaction() as db:
             return db.execute("UPDATE runs SET state='running' WHERE id=? AND state='claimed'", (identity,)).rowcount == 1
 
+    def monitor_baseline(self, job_id: str, revision: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute("SELECT content FROM monitor_baselines WHERE job_id=? AND revision=?",
+                             (job_id, revision)).fetchone()
+            return row["content"] if row else None
+
     def finish(self, identity: str, state: str, *, output: str = "", detail: str = "",
-               quiet: bool = False, usage: dict | None = None, meta: str = "", now: float | None = None) -> bool:
+               quiet: bool = False, usage: dict | None = None, meta: str = "", now: float | None = None,
+               monitor_content: str | None = None) -> bool:
         if state not in {"completed", "failed", "unknown"}:
             raise ValueError("Invalid occurrence outcome.")
         with self.transaction() as db:
@@ -789,6 +814,11 @@ class JobStore:
                                   int(quiet and state == "completed"), json.dumps(usage) if usage else "", meta,
                                   identity)).rowcount
             if changed:
+                if state == "completed" and monitor_content is not None:
+                    db.execute("""INSERT OR REPLACE INTO monitor_baselines(job_id,revision,content)
+                        SELECT j.id,json_extract(j.spec,'$.monitor_revision'),? FROM runs r JOIN jobs j ON j.id=r.job_id
+                        WHERE r.id=? AND json_extract(j.spec,'$.monitor_revision')=json_extract(r.spec,'$.monitor_revision')""",
+                               (monitor_content, identity))
                 if state != "completed":
                     self._pause_after_failures(db, identity)
                 db.execute("INSERT INTO deliveries (run_id,state) VALUES (?,'pending')", (identity,))

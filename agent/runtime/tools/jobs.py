@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from agent.runtime.jobs.calendar import WEEKDAYS, calendar_schedule, describe, local_timezone_name, set_quiet_hours, zone
+from agent.runtime.jobs.monitor import source_settings, updated_source
 from agent.runtime.jobs.store import DEFAULT_TARGETS, NOTIFY_POLICIES, PUSH_TARGETS, JobStore, normalize_trigger
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
@@ -57,6 +58,9 @@ PARAMETERS = {"type": "object", "properties": {
     "notify": {"type": "string", "enum": sorted(NOTIFY_POLICIES),
                "description": "on_change: tell the person only when a check finds something new."},
     "web": {"type": "boolean", "description": "Let a check search and fetch web pages."},
+    "monitor_url": {"type": "string", "description": "For a scheduled check of one public HTTP(S) source: call the model "
+                    "on the first successful fetch and when the source changes. Empty on update disables this comparison."},
+    "monitor_pointer": {"type": "string", "description": "Compare just this JSON Pointer, e.g. /tag_name or /items/0/id."},
     "mail": {"type": "boolean", "description": "Let a check read the person's email (read-only)."},
     "read_calendar": {"type": "boolean", "description": "Let a check read the person's Calendar and Reminders "
                                                         "(read-only, macOS)."},
@@ -201,6 +205,7 @@ def _summary(job: dict) -> dict[str, Any]:
             "next_run": _local(job["next_at"], spec) if job["state"] == "enabled" and not spec.get("trigger") else "",
             "notify": spec.get("notify", "always"), "web": spec.get("web", False), "mail": spec.get("mail", False),
             "read_calendar": spec.get("read_calendar", False), "targets": spec.get("targets", list(PUSH_TARGETS)),
+            **({"monitor": spec["monitor"]} if spec.get("monitor") else {}),
             **({"model": spec.get("model") or "default", "max_rounds": spec.get("max_iterations"),
                 "time_limit_minutes": spec.get("timeout_seconds", 0) / 60} if spec["kind"] == "check" else {}),
             "catch_up_minutes": job.get("grace_seconds", 0) / 60, "series": spec.get("series", ""),
@@ -219,11 +224,18 @@ def trigger_text(trigger: dict, folder: str = "") -> str:
     return f"「{folder}」里出现新的 {trigger.get('pattern', '*')} 文件时"
 
 
+def _monitor_text(source: dict) -> str:
+    if not source:
+        return ""
+    field = f"（JSON 字段 {source['pointer']}）" if source.get("pointer") else ""
+    return f"；先读取 {source['url']}{field}，首次或内容变化时调用模型"
+
+
 def job_schedule_text(spec: dict, interval: float, first: float | None) -> str:
     """A saved job's schedule or event, as the person reads it."""
     if spec.get("trigger"):
         return trigger_text(spec["trigger"], spec.get("workdir", ""))
-    return schedule_text(spec.get("calendar"), interval, first)
+    return schedule_text(spec.get("calendar"), interval, first) + _monitor_text(spec.get("monitor", {}))
 
 
 def schedule_text(calendar: dict | None, interval: float, first: float | None) -> str:
@@ -304,6 +316,8 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
         if action == "quiet":
             _quiet(args.get("quiet_hours"))
         elif action == "add":
+            source_settings(args.get("monitor_url", ""), args.get("monitor_pointer", ""),
+                            kind=args.get("kind", "check"), event=bool(args.get("on_new_mail") or args.get("on_new_file")))
             if not str(args.get("name") or "").strip() or not str(args.get("prompt") or "").strip():
                 raise ValueError("add needs a name and a prompt.")
             if _schedule(args, now) is None:
@@ -319,6 +333,7 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                 raise ValueError(f"{action} needs a job_id from list.")
             job = store().user_job(str(args["job_id"]))
             if action == "update":
+                updated_source(job["spec"], args.get("monitor_url"), args.get("monitor_pointer"))
                 if args.get("on_new_mail") or args.get("on_new_file"):
                     raise ValueError("To start a job on an event, add a new one; update keeps the kind of start.")
                 _schedule(args, now)
@@ -348,18 +363,25 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
             reads = ("一次只读检查：" + "、".join(sources)) if kind == "check" else "一条提醒"
             title = f"新建定时任务：{str(args.get('name') or '').strip()}"
             target = f"{_plan(args, now)}；{reads}" + _limits_text(args)
+            if args.get("monitor_url"):
+                target += _monitor_text({"url": args["monitor_url"], "pointer": args.get("monitor_pointer")})
             where = _where(args["targets"] if args.get("targets") is not None else DEFAULT_TARGETS)
             effect = f"到点在本机运行{reads}，结果{where}。不会写入文件、替你发消息或操作电脑。"
             question = "要创建这个定时任务吗？"
         else:
             job = store().job(str(args.get("job_id") or ""))
             name = job["spec"]["name"]
-            target = (_plan(args, now) if action == "update" else "") or job_schedule_text(
-                job["spec"], job["interval_seconds"], job["next_at"])
             if action == "update":
-                target += _limits_text(args)
+                source = updated_source(job["spec"], args.get("monitor_url"), args.get("monitor_pointer"))
+                target = _plan(args, now) or job_schedule_text(
+                    {**job["spec"], "monitor": {}}, job["interval_seconds"], job["next_at"])
+                target += _monitor_text(source) + _limits_text(args)
+                if job["spec"].get("monitor") and not source:
+                    target += "；关闭来源比较"
                 if isinstance(args.get("series"), str) and not args["series"].strip() and job["spec"].get("series"):
                     target += f"；离开「{job['spec']['series']}」系列"
+            else:
+                target = job_schedule_text(job["spec"], job["interval_seconds"], job["next_at"])
             title, effect, question = {
                 "update": (f"修改定时任务：{name}", "之后的运行按新的设置进行" + (
                     f"，结果{_where(args['targets'])}" if args.get("targets") is not None else "") + "。", "要这样修改吗？"),
@@ -378,7 +400,8 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                    targets: list[str] | None = None,
                    quiet_hours: str = "", on_new_mail: dict | None = None, on_new_file: dict | None = None,
                    max_rounds: int | None = None, time_limit_minutes: float | None = None,
-                   catch_up_minutes: float | None = None, series: str | None = None) -> str:
+                   catch_up_minutes: float | None = None, series: str | None = None,
+                   monitor_url: str | None = None, monitor_pointer: str | None = None) -> str:
         args = {"time": time, "days": days, "every_minutes": every_minutes, "at": at, "after_minutes": after_minutes,
                 "on_new_mail": on_new_mail, "on_new_file": on_new_file}
         timeout = time_limit_minutes * 60 if time_limit_minutes is not None else None
@@ -422,7 +445,7 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                 web=bool(web) if check else False, mail=bool(mail) if check else False,
                 read_calendar=bool(read_calendar) if check else False,
                 max_iterations=max_rounds if check else None, timeout_seconds=timeout if check else None,
-                series=series or "", now=now)
+                series=series or "", monitor_url=monitor_url or "", monitor_pointer=monitor_pointer or "", now=now)
         elif action == "update":
             schedule = _schedule(args, now) or {}
             job = jobs_store.update(
@@ -430,7 +453,8 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                 interval_seconds=schedule.get("interval_seconds", 0) if schedule else None,
                 calendar=schedule.get("calendar"), at=schedule.get("at"), notify=notify, web=web,
                 targets=targets, mail=mail, read_calendar=read_calendar, max_iterations=max_rounds,
-                timeout_seconds=timeout, grace_seconds=grace, series=series, now=now)
+                timeout_seconds=timeout, grace_seconds=grace, series=series, monitor_url=monitor_url,
+                monitor_pointer=monitor_pointer, now=now)
         elif action == "run":
             job = jobs_store.request_run(job_id, now=now)
         else:
