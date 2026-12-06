@@ -1292,8 +1292,7 @@ class ReActAgent(AgentBase):
                 # charged to its prompt.
                 return 0
             from .token_estimator import estimate_value_tokens
-            self._keep_conversation_disclosure()
-            applied = self._applied_tool_schemas()
+            applied = self._keep_conversation_disclosure()
             if applied is not None:
                 return estimate_value_tokens(applied)
             allowlist = getattr(self, "tool_allowlist", None)
@@ -1481,7 +1480,7 @@ class ReActAgent(AgentBase):
             return None
         return "deferred" if applied["key"].get("disclosure") == "deferred" else "full"
 
-    def _keep_conversation_disclosure(self) -> None:
+    def _keep_conversation_disclosure(self) -> list[dict] | None:
         """A conversation keeps the disclosure its tool list was applied with (agent/runtime/AGENTS.md).
 
         Restoring one applied under another default changes neither the list it is sent nor how its calls
@@ -1491,11 +1490,19 @@ class ReActAgent(AgentBase):
         if applied is None:
             if self._process_disclosure is not None:
                 self.tools.disclosure, self._process_disclosure = self._process_disclosure, None
-            return
-        if self.tools.disclosure != applied:
+        elif self.tools.disclosure != applied:
             if self._process_disclosure is None:
                 self._process_disclosure = self.tools.disclosure
             self.tools.disclosure = applied
+
+        schemas = self._applied_tool_schemas()
+        if schemas is None:
+            self.tools.conversation_core = None
+        else:
+            core = self.context.guidance_snapshot["tools"].get("core")
+            self.tools.conversation_core = (frozenset(core) if core is not None else
+                                           self.tools.core_for_legacy_list({item["function"]["name"] for item in schemas}))
+        return schemas
 
     def _applied_tool_schemas(self) -> list[dict] | None:
         snapshot = getattr(self.context, "guidance_snapshot", {})
@@ -1522,7 +1529,7 @@ class ReActAgent(AgentBase):
     ) -> list[dict]:
         if not self.tools_enabled:
             return []
-        self._keep_conversation_disclosure()
+        applied = self._keep_conversation_disclosure()
         if self.prompt_cache_stable_tools and (
             self.tool_allowlist is None or self.minimal_mode
         ):
@@ -1533,13 +1540,13 @@ class ReActAgent(AgentBase):
             )
             snapshot = getattr(self.context, "guidance_snapshot", {})
             application_key = self._tool_application_key()
-            applied = self._applied_tool_schemas()
             if applied is not None:
                 return copy.deepcopy(applied)
             key = (
                 allowlist,
                 tuple(self.tools.tool_names),
                 self.tools.schema_revision,
+                self.tools.disclosure,
                 self.code_mode,
                 self._vision_tile_tool_enabled(),
             )
@@ -1552,8 +1559,10 @@ class ReActAgent(AgentBase):
                 self._stable_tool_schema_key = key
                 self._stable_tool_schemas = copy.deepcopy(self._apply_code_mode(schemas))
             if snapshot.get("version") == 1:
+                core = self.tools.core_names()
                 snapshot["tools"] = {"key": application_key, "revision": self.tools.schema_revision,
-                                     "schemas": copy.deepcopy(self._stable_tool_schemas)}
+                                     "schemas": copy.deepcopy(self._stable_tool_schemas), "core": sorted(core)}
+                self.tools.conversation_core = core
             # Availability, call budgets and circuit breakers are enforced by
             # the execution layer. Removing schemas mid-loop destroys the
             # provider's cached prefix without adding safety.

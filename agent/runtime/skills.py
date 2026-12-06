@@ -16,6 +16,7 @@ from .learning_scope import learning_scope, scope_key
 from .skill_provenance import automatic_names, read_learning_state
 
 
+BUILTIN_SKILL_NAMES = frozenset({CORE_SKILL_NAME, CARD_SKILL_NAME})
 _SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _CATEGORY_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _SUPPORT_DIRS = {"references", "templates", "scripts", "assets"}

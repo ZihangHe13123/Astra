@@ -410,9 +410,9 @@
   },
   "memory": {
     "sha256": [
-      "c2f04b658d7abaef"
+      "7b7c80e5d7a83245"
     ],
-    "reason": "memory: list action and page parameter (brief B)"
+    "reason": "2026-12-06 skill/memory P0: steps, commands and pitfalls go to a skill (skill_manage); memory keeps the facts they depend on; wording shortened to stay under the 2,000-character Claude Code cap."
   },
   "memory_correct": {
     "sha256": [
@@ -560,9 +560,9 @@
   },
   "skill_manage": {
     "sha256": [
-      "03daf66a9df0e4ba"
+      "3ef28538e84aa049"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-06 skill/memory P0: a core tool now; shorter description that sends steps here and facts or machine state to memory, gives the update-before-create order, asks for a revision when the right skill cannot be changed, and asks the model to say which skill it changed."
   },
   "skill_review_apply": {
     "sha256": [
@@ -590,10 +590,9 @@
   },
   "tool_search": {
     "sha256": [
-      "cba0eb28c40548fe",
-      "8cf81d3c8bb6dcef"
+      "4e7181c9d3fbd949"
     ],
-    "reason": " 2026-10-29: the subagents family lost the Agent Team tools."
+    "reason": "2026-12-06 skill/memory P0: skill_manage became a core tool, so the skills family names skill review and workflow approval."
   },
   "wakeup_status": {
     "sha256": [

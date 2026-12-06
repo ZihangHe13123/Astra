@@ -192,7 +192,7 @@ def test_code_mode_can_read_core_through_real_program_transport(tmp_path):
     asyncio.run(say(agent, "检查这个项目"))
     assert len(agent.llm.requests) == 2
     body = str(agent.llm.requests[-1]["messages"])
-    assert "工作原则：" in body and "Skill 纪律：" in body
+    assert "工作原则：" in body and "技能和记忆：" in body
     assert "Active skill contract: astra-core" not in body
     assert CORE_SKILL_NAME in agent._active_skill_names
 

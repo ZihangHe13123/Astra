@@ -29,15 +29,19 @@ SEARCH_LIMIT = 20
 
 # Measured on 2026-10-27 (specs/tool-disclosure.md §3): what most conversations use. ``run_code`` and
 # ``read_image_tiles`` are filtered by their own rules (Code Mode, the vision-tile preference), so they
-# are never deferred either.
+# are never deferred either. skill_manage joined in December 2026: while it was deferred, models saved
+# their lessons to memory, which is always at hand.
 CORE_TOOLS = frozenset({
     "read_file", "write_file", "edit_file", "apply_patch", "search_text", "search_files", "stat_file",
     "execute_shell", "execute_python", "process_poll", "process_read", "process_cancel", "process_list",
-    "ask_user_question", "plan_update", "goal", "memory", "skill_view", "session_search", "activity_search",
+    "ask_user_question", "plan_update", "goal", "memory", "skill_view", "skill_manage", "session_search", "activity_search",
     "context_open", "search_web", "web_extract", "fetch_url", "read_image", "current_time", "delegate_task",
     "delegate_send",
     "run_code", "read_image_tiles",
 })
+# Tools that joined CORE_TOOLS after applied tool lists began to record their core set. A list applied
+# before that predates them, so they stay deferred there and are found with tool_search as before.
+LATER_CORE = frozenset({"skill_manage"})
 
 
 def disclosure_mode() -> str:
@@ -65,7 +69,7 @@ FAMILIES: tuple[tuple[str, str, Callable[[str], bool]], ...] = (
     ("mail", "the user's mailbox", _prefixed(names=("mail",))),
     ("peers", "other Astra conversations and machines: list them, hand them tasks, report on a task",
      _prefixed("peer_")),
-    ("skills", "create, edit and review skills; approve a workflow design",
+    ("skills", "review learned skills and apply the review; approve a workflow design",
      _prefixed("skill_", names=("workflow_design_approval",))),
     ("memory", "inspect, correct or forget saved memories", _prefixed("memory_", "hindsight_")),
     ("images", "search the web for images; read an image file's metadata",

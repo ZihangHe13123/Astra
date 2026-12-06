@@ -48,11 +48,11 @@ def _write(path: Path, text: str) -> None:
 
 
 class LearnedSkills:
-    def __init__(self, skills: SkillStore):
+    def __init__(self, skills: SkillStore, *, recover: bool = True):
         self.skills = skills
         self.root = skills.root.absolute()
         self.home = learning_home(self.root)
-        if self.skills.read_allowed and (self.home / "journal.json").exists():
+        if recover and self.skills.read_allowed and (self.home / "journal.json").exists():
             try:
                 with self.locked():
                     pass  # Recover file writes only; never restart a model task.
@@ -188,6 +188,17 @@ class LearnedSkills:
             self._recover()
             raise
         return record
+
+    def changeable(self, name: str) -> bool:
+        """Whether automatic learning may change this skill now: the checks of owned(), without writing.
+
+        Advisory for skill_view: any failure, including a malformed index entry, reads as "not now".
+        """
+        try:
+            self.owned(name, self._state())
+        except Exception:  # noqa: BLE001
+            return False
+        return True
 
     def owned(self, name: str, state: dict) -> dict[str, str]:
         meta = state["skills"].get(name)
