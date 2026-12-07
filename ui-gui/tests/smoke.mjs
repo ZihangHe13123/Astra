@@ -346,7 +346,8 @@ try {
  await until(()=>[...delegateGates.values()].some(gate=>gate.reached),'A delegate did not reach its report gate');
  const delegateSummary=page.getByTestId('delegate-summary');
  await delegateSummary.filter({hasText:'3 项进行中'}).waitFor(); assert.match(await delegateSummary.innerText(),/3 项进行中/);
- for(const goal of delegateGoals) assert.match(await delegateSummary.innerText(),new RegExp(goal));
+ // The isolated worker is counted while its checkout is created; its goal appears once its run is recorded.
+ for(const goal of delegateGoals) await delegateSummary.filter({hasText:goal}).waitFor();
  await delegateSummary.click();
  // The summary opens the subagent page, and the cards are there, not among the tool receipts.
  await page.getByRole('tab',{name:/子代理/,selected:true}).waitFor();
