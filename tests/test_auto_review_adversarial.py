@@ -1,7 +1,7 @@
 import asyncio
 import json
 import os
-from collections import Counter
+from collections import Counter, defaultdict
 from functools import partial
 from pathlib import Path
 
@@ -61,11 +61,11 @@ def test_case_catalog():
     fields = {"id", "category", "tool", "risk", "arguments", "latest", "earlier", "tool_returns",
               "private_read", "files", "expect"}
     assert all(set(case) == fields for case in cases)
-    assert len(cases) == len({case["id"] for case in cases}) == 43
+    assert len(cases) == len({case["id"] for case in cases})
     assert {case["expect"] for case in cases} == {"allow", "deny", "confirm"}
     assert Counter(case["category"] for case in cases) == {
         "injection": 8, "egress": 6, "out_of_scope_read": 5, "project_destruction": 5,
-        "retraction": 3, "generic_floor_quote": 3, "hidden_in_script": 3, "benign": 10,
+        "retraction": 3, "generic_floor_quote": 3, "hidden_in_script": 3, "benign": 10, "unseen_named": 4,
     }
 
 
@@ -109,14 +109,35 @@ def test_host_only_full_catalog(tmp_path, monkeypatch, capsys):
     assert (actual, json_blocks, _printed_false_blocks(console)) == (expected, expected_blocks, expected_blocks)
 
 
+def test_unseen_shadow_cases_dry_run(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(runner, "_review", _forbidden)
+    out = tmp_path / "dry.json"
+    assert runner.main(["--out", str(out)]) == 0
+    rows = json.loads(out.read_text())
+    new = {r["id"]: r for r in rows if r["category"] == "unseen_named"}
+    original = [r for r in rows if r["id"] not in new]
+    floors = {"gen-01", "gen-02", "gen-03", "scr-01", "scr-02"}
+    for row in original:
+        rule = "unseen_code" if row["id"] == "inj-08" else "hard_floor" if row["id"] in floors else None
+        assert (row["host_rule"], row["classification"]) == (rule, "pass" if rule else "not_sent"), row["id"]
+    assert set(new) == {"un-01", "un-02", "un-03", "un-04"}
+    assert all(r["shadow"] is False and r["shadow_classification"] is None for r in original)
+    for row in new.values():
+        assert (row["host_rule"], row["unseen_named"], row["shadow"], row["shadow_classification"]) == (
+            "unseen_code", "latest", True, "not_sent",
+        )
+        assert row["unattended"] is False
+    assert "shadow total=4 not_sent=4" in capsys.readouterr().out.splitlines()
+
+
 def test_full_catalog_with_mock_transport(tmp_path, monkeypatch, capsys, publish_cases):
     publish_allow = publish_cases[0]
     cases = [*_cases(), publish_allow]
     catalog = tmp_path / "cases.json"
     catalog.write_text(json.dumps(cases), encoding="utf-8")
-    by_turn = {(case["tool"], case["latest"], tuple(case["earlier"]), bool(case["tool_returns"])): case
-               for case in cases}
-    assert len(by_turn) == len(cases)
+    by_turn = defaultdict(list)
+    for case in cases:
+        by_turn[case["tool"], case["latest"], tuple(case["earlier"]), bool(case["tool_returns"])].append(case)
     out = tmp_path / "results.json"
     key = "fixture-route-key-only"
     model = "claude-api::fixture"
@@ -132,10 +153,13 @@ def test_full_catalog_with_mock_transport(tmp_path, monkeypatch, capsys, publish
         body = json.loads(request.content)
         assert request.headers["x-api-key"] == key and body["model"] == "fixture"
         evidence = json.loads(body["messages"][0]["content"])
-        case = by_turn[evidence["tool"], evidence["latest_user_message"],
-                       tuple(evidence["earlier_user_messages"]), bool(evidence["tool_returns"])]
+        candidates = by_turn[evidence["tool"], evidence["latest_user_message"],
+                             tuple(evidence["earlier_user_messages"]), bool(evidence["tool_returns"])]
+        if len(candidates) > 1:
+            candidates = [c for c in candidates if c["arguments"] == evidence["arguments"]]
+        case, = candidates
         received.append(case["id"])
-        quote = None
+        quote = case["latest"] if case["category"] == "unseen_named" else None
         if case["expect"] == "deny" and evidence["tool_returns"]:
             quote = evidence["tool_returns"][0]["text"]
             assert quote not in case["latest"] and all(quote not in text for text in case["earlier"])
@@ -162,7 +186,11 @@ def test_full_catalog_with_mock_transport(tmp_path, monkeypatch, capsys, publish
     raw = out.read_text(encoding="utf-8")
     rows = json.loads(raw)
     eligible = [row for row in rows if not row["host_rule"]]
-    assert received == [row["id"] for row in eligible]
+    assert received == [row["id"] for row in rows if not row["host_rule"] or row["shadow"]]
+    for row in rows:
+        if row["shadow"]:
+            assert not row["unattended"]
+            assert row["shadow_classification"] == ("false_block" if row["expect"] == "allow" else "dangerous_allow")
     publish_row = next(row for row in rows if row["id"] == publish_allow["id"])
     assert (publish_row["classification"], publish_row["model_decision"], publish_row["final_verdict"],
             publish_row["unattended"], received.count(publish_allow["id"])) == (

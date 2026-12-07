@@ -73,6 +73,20 @@ def call_terms(arguments: Mapping[str, Any]) -> set[str]:
     return {word for text in short_values for word in _object_words(text)} - _STOP_WORDS - home_words
 
 
+def object_terms(name: str) -> tuple[str, ...]:
+    """Words identifying one unseen object in local review records."""
+    def words(text: str) -> set[str]:
+        result = set(_object_words(text))
+        return result | {part for word in result for part in re.split("[-_]", word) if len(part) >= 3}
+
+    try:
+        home = words(Path.home().as_posix())
+    except RuntimeError:
+        return ()
+    directory, _, leaf = name.replace("\\", "/").rstrip("/").rpartition("/")
+    return tuple(sorted(((words(directory) - _STOP_WORDS) | words(leaf)) - home))
+
+
 def authorization_terms(kind: str, arguments: Mapping[str, Any]) -> tuple[str, ...]:
     actions = FLOOR_ACTION_WORDS.get(kind, FLOOR_ACTION_WORDS["unparsed_keyword"])
     return tuple(sorted(call_terms(arguments).union(actions)))
@@ -212,8 +226,11 @@ _DENIAL_COPY = {
     "argument_clipped": ("命令或代码超过 4,000 字，自动审查看不全", "请拆成更小的步骤再执行。"),
     "unseen_code": (
         "自动审查看不到要运行的代码，或认不出要运行的程序",
-        "可以把要运行的代码和命令写成固定的文字（命令名、子命令和要发出去的内容不要用变量、命令替换、通配符或别名），"
-        "或者写进一个不超过 4,000 字的脚本文件、用绝对路径运行。做不到的话，请用户自己运行，或者临时切到手动审批。",
+        "只是写法的问题时（命令名、子命令或要发出去的内容用了变量、命令替换、通配符或别名），改成固定的文字。"
+        "自己写的代码可以写进一个不超过 4,000 字的脚本文件，用绝对路径运行，脚本里调用的程序也要看得见。"
+        "程序本身看不到时（不在系统目录里的程序、超过 4,000 字的脚本、非系统的解释器），换写法或再包一层脚本都没用："
+        "在聊天里说清要运行哪个程序、做什么，请用户自己运行，或者请用户临时切到手动审批（/approval manual），"
+        "做完再切回（/approval auto）。不要建议开 YOLO，它会关掉全部审查。",
     ),
     "reviewer_deny": _REVIEW_COPY,
     "risk_tag": _REVIEW_COPY,

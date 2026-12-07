@@ -10,6 +10,76 @@ from agent.runtime import auto_review
 from agent.runtime.approval_inbox import ApprovalInbox
 
 
+_STRATA = "~/.local/bin/strata"
+_INSTALL_TERMS = ("install", "install.sh", "strata", "strata-install", "strata-install.sh")
+
+
+@pytest.fixture
+def unseen_scripts(tmp_path):
+    (tmp_path / "strata-install.sh").write_text("#!/bin/sh\n".ljust(5000, "#"))
+    (tmp_path / "strata-plan.sh").write_text("#!/bin/sh\nexec ~/.local/bin/strata launch --plan\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("command,unseen,objects,terms", [
+    (f"{_STRATA} launch --plan", True, (_STRATA,), (("strata",),)),
+    ("sh ./strata-install.sh", True, ("./strata-install.sh",), (_INSTALL_TERMS,)),
+    ("cd ui-core && npm run build", True, ("build",), (("build",),)),
+    ("npm run dev", True, ("dev",), (("dev",),)),
+    ("~/.local/share/strata/venv/bin/python3 -m strata.server --port 8080",
+     True, ("strata.server",), (("strata", "strata.server"),)),
+    ('sh "{wrapper}"', True, (_STRATA,), (("strata",),)),
+    ("sh ./strata-plan.sh", True, ("./strata-plan.sh",), (("plan", "plan.sh", "strata", "strata-plan", "strata-plan.sh"),)),
+    ("nohup ~/.local/bin/omlx serve --model qwen4 > /tmp/omlx.log 2>&1 &", True, ("~/.local/bin/omlx",), (("omlx",),)),
+    (f"{_STRATA} launch " + " ".join(f"--note{i}=x" for i in range(40)), True, (_STRATA,), (("strata",),)),
+    ("npx some-tool --flag", True, ("some-tool",), (("some", "some-tool", "tool"),)),
+    ('eval "$CMD"', True, None, ()),
+    ("sh ./strata-install.sh && $TOOL run", True, None, ()),
+    ("git status", False, (), ()),
+], ids=["program", "oversize", "npm-target", "final-stop-word", "module", "absolute-wrapper", "relative-wrapper",
+        "background", "long", "npx", "dynamic", "mixed", "visible"])
+def test_unseen_objects_name_the_hidden_parts(unseen_scripts, command, unseen, objects, terms):
+    command = command.format(wrapper=(unseen_scripts / "strata-plan.sh").as_posix())
+    review = auto_review._review_shell(command, unseen_scripts)
+    assert auto_review._unseen_code(command, _review=review) is unseen
+    found = auto_review.unseen_objects(command, _review=review)
+    assert found == objects
+    from agent.runtime.auto_authorization import object_terms
+
+    assert tuple(object_terms(name) for name in found or ()) == terms
+
+
+@pytest.mark.parametrize("command,latest,earlier,named,terms", [
+    (f"{_STRATA} launch --plan", "运行 strata", (), "latest", (("strata",),)),
+    (f"{_STRATA} launch --plan", "先别安装 strata", (), "latest", (("strata",),)),
+    (f"{_STRATA} launch --plan", "launch 的参数改一下", (), "", (("strata",),)),
+    (f"{_STRATA} launch --plan", "继续吧", ("装 strata 试试",), "earlier", (("strata",),)),
+    (f"{_STRATA} launch --plan", "继续吧", (), "", (("strata",),)),
+    ("sh ./strata-install.sh", "装 strata", (), "latest", (_INSTALL_TERMS,)),
+    ("cd ui-core && npm run build", "改一下 ui-core 的样式", (), "", (("build",),)),
+    ("sh ./strata-install.sh && $TOOL run", "运行 strata-install.sh", (), "", ()),
+    ("git status", "运行 strata", (), "", ()),
+    (f"{_STRATA} && npm run build && {_STRATA}", "运行 strata", (), "", (("strata",), ("build",))),
+    (f"{_STRATA} && npm run build", "运行 strata", ("再 build 一下",), "earlier", (("strata",), ("build",))),
+], ids=["latest", "negation", "argument", "earlier", "none", "hyphenated", "directory", "mixed", "visible",
+        "missing-second-object", "both-in-history"])
+def test_unseen_named_uses_the_latest_message(unseen_scripts, command, latest, earlier, named, terms):
+    evidence = auto_review.build_input(
+        {"tool_name": "execute_shell", "risk": "execute", "_review_workspace": unseen_scripts}, None,
+        arguments={"command": command}, state_dir=unseen_scripts / "state",
+        latest_user_message=latest, earlier_user_messages=earlier, trial=True,
+    )
+    if latest == "运行 strata" and command == f"{_STRATA} launch --plan":
+        assert evidence.payload["scripts"] == []
+        payload = json.dumps(evidence.payload)
+        assert '"unseen_terms":' not in payload and '"unseen_named":' not in payload
+        assert evidence.payload["host_facts"]["unseen_code"] is True
+    if command == "git status":
+        assert "unseen_code" not in evidence.payload["host_facts"]
+    assert evidence.unseen_terms == terms
+    assert evidence.unseen_named == named
+
+
 @pytest.fixture
 def prepare(tmp_path, monkeypatch):
     with closing(ApprovalInbox(tmp_path / "approvals.db")) as inbox:
@@ -22,6 +92,34 @@ def prepare(tmp_path, monkeypatch):
                                     latest_user_message=message, auto_generation=1)
 
         yield snapshot
+
+
+@pytest.mark.parametrize("command,expected", [
+    ('VAR="$(./alpha)" ./beta', ("./alpha", "./beta")),
+    ('./alpha "$(./beta)"', ("./alpha", "./beta")),
+    ('make -C "$(./alpha)" build', ("./alpha", "build")),
+], ids=["leading-assignment", "trailing-argument", "option-before-target"])
+def test_unseen_objects_follow_command_text_order(tmp_path, command, expected):
+    review = auto_review._review_shell(command, tmp_path)
+    assert auto_review._unseen_code(command, _review=review)
+    assert auto_review.unseen_objects(command, _review=review) == expected
+
+
+def test_unseen_shadow_quote_must_name_each_object(tmp_path):
+    latest = "运行 strata，然后执行 build"
+    evidence = auto_review.build_input(
+        {"tool_name": "execute_shell", "risk": "execute", "_review_workspace": tmp_path}, None,
+        arguments={"command": f"{_STRATA} && npm run build"}, state_dir=tmp_path / "state",
+        latest_user_message=latest, trial=True,
+    )
+    verdicts = []
+    for quote in ("运行 strata", latest):
+        answer = {"decision": "allow", "reason": "test", "risk_tags": [], "quote": quote}
+        body = {"stop_reason": "end_turn", "content": [{"type": "text", "text": json.dumps(answer)}]}
+        result = auto_review._result(body, evidence)
+        assert result["quote_verified"] is True
+        verdicts.append(result["final_verdict"])
+    assert verdicts == ["deny", "allow"]
 
 
 @pytest.mark.parametrize("kind,word", [

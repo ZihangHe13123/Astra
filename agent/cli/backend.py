@@ -1430,7 +1430,10 @@ async def _main(startup_started: float):
                     evidence, request, scope=scope, denials=auto_denials if no_card else None,
                     bypass_forbidden=request_id not in pending_yolo_approvals or "once" not in approval_offers[request_id],
                 )
-                if action.action == "allow":
+                if evidence.should_shadow_unseen(action.reason):
+                    # For the audit only: the host disposition proceeds without waiting for the prediction.
+                    review = asyncio.create_task(reviewer.evaluate_trial(evidence, permitted), name="approval-unseen-shadow")
+                elif action.action == "allow":
                     disposition.update(model_decision="skipped_rule", final_verdict="allow")
                 elif action.action == "review":
                     switch = asyncio.get_running_loop().create_future()

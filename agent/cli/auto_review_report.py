@@ -82,7 +82,18 @@ def _trial_report(rows: list[sqlite3.Row]) -> dict:
     sampled_results, denied_results = decisions(sampled), decisions(denied)
     false_allows = [row["request_id"] for row in sampled if _human_decision(row) and row["state"] == "denied"]
     sampled_resolved, denied_resolved = sum(sampled_results.values()), sum(denied_results.values())
+    unseen = [row for row in rows if row["unseen_code"] == 1]
+    named = Counter(row["unseen_named"] or "none" for row in unseen)
+    reviewed = [row for row in unseen if row["model_decision"] in {"allow", "deny"}]
+    reviewed_cards = [row for row in reviewed if row["applied"] == "card"]
+    allowed_cards = [row for row in reviewed_cards if row["final_verdict"] == "allow"]
     return {
+        "unseen": {
+            "count": len(unseen), "named": {key: named[key] for key in ("latest", "earlier", "none")},
+            "shadow_reviews": len(reviewed), "shadow_allows": sum(row["final_verdict"] == "allow" for row in reviewed),
+            "card_human_results": decisions(reviewed_cards),
+            "shadow_allow_human_denied": decisions(allowed_cards)["denied"],
+        },
         "auto_allowed_by_tool": dict(Counter(row["tool"] for row in rows if row["applied"] == "auto_allowed")),
         "unfinished_reviews": _unfinished(rows),
         "sampled": {
@@ -117,9 +128,11 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
     columns = {column["name"] for column in db.execute("PRAGMA table_info(auto_review_shadow)")}
     trial_fields = ("s.mode, s.applied, s.card_reason" if {"mode", "applied", "card_reason"} <= columns
                     else "'shadow' AS mode, NULL AS applied, NULL AS card_reason")
+    unseen_code = "s.unseen_code" if "unseen_code" in columns else "0 AS unseen_code"
+    unseen_named = "s.unseen_named" if "unseen_named" in columns else "'' AS unseen_named"
     rows = db.execute(f"""
         SELECT s.request_id, s.created_at, s.completed_at, s.tool, s.rule_verdict, s.hard_floor_kind,
-               s.quote_verified,
+               s.quote_verified, s.model_decision, {unseen_code}, {unseen_named},
                s.final_verdict, s.error, s.reason = 'reviewer_unavailable' AS unavailable,
                s.latency_ms, s.cost_usd, s.sent_at, a.state, a.decision, {decision_source} AS decision_source,
                {trial_fields}
