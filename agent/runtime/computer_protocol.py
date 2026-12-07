@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from itertools import pairwise
-from typing import Any
+from typing import Any, TypeGuard
 
 PROTOCOL_VERSION = 4
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -112,7 +112,7 @@ class TakeoverRestoration(str, Enum):
     RESTORE_FAILED = "restore_failed"
 
 
-DISPATCH_ACTION_CLASSES = frozenset({"press", "text", "click", "double_click", "scroll", "drag"})
+DISPATCH_ACTION_CLASSES = frozenset({"press", "text", "click", "double_click", "scroll", "drag", "open"})
 COMPUTER_OPERATIONS = frozenset({
     "status", "apps", "select", "snapshot", "snapshot_subtree", "get_app_state", "plan_actions",
     "takeover_begin", "act", "fragment_stage_commit", "takeover_end", "presentation_apps", "cancel_presentation",
@@ -519,7 +519,7 @@ class DispatchPlanSummary:
             not isinstance(raw_pid_action_classes, list)
             or len(raw_pid_action_classes) > len(DISPATCH_ACTION_CLASSES)
             or not all(
-                isinstance(label, str) and label in DISPATCH_ACTION_CLASSES
+                isinstance(label, str) and label in DISPATCH_ACTION_CLASSES and label != "open"
                 for label in raw_pid_action_classes
             )
             or len(set(raw_pid_action_classes)) != len(raw_pid_action_classes)
@@ -767,19 +767,26 @@ class ComputerAction:
 
 @dataclass(frozen=True)
 class KeyboardFailureDiagnostics:
-    """Bounded execution evidence; never proof of an application's effect."""
+    """Keyboard execution evidence. Text counts use Unicode scalars of the original input.
+
+    dispatched_characters counts completed key pairs' text. uncertain_characters counts
+    the following chunk when its events may have started. Application edits can differ.
+    """
 
     stage: str
     cause: str
     input_may_have_started: bool
     cleanup_failed: bool
+    dispatched_characters: int | None = None
+    uncertain_characters: int | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> KeyboardFailureDiagnostics:
         _require_object(value, "input diagnostics")
         fields = {"stage", "cause", "input_may_have_started", "cleanup_failed"}
-        if set(value) != fields:
-            raise ValueError("input diagnostics require only the fixed execution fields")
+        counts = {"dispatched_characters", "uncertain_characters"}
+        if set(value) not in (fields, fields | counts):
+            raise ValueError("input diagnostics require the execution fields and an optional pair of text counts")
         if not isinstance(value["stage"], str) or value["stage"] not in {
             "before_key_down", "key_down", "before_key_up", "key_up", "after_key_up",
         }:
@@ -799,14 +806,31 @@ class KeyboardFailureDiagnostics:
             value["cleanup_failed"] or value["stage"] in {"before_key_up", "key_up", "after_key_up"}
         ):
             raise ValueError("input diagnostics contradict the input boundary")
+        if "dispatched_characters" in value:
+            dispatched = _exact_integer(value["dispatched_characters"], "dispatched_characters",
+                                        minimum=0, maximum=MAX_TEXT_CHARACTERS)
+            uncertain = _exact_integer(value["uncertain_characters"], "uncertain_characters",
+                                       minimum=0, maximum=MAX_TEXT_CHARACTERS)
+            if dispatched + uncertain > MAX_TEXT_CHARACTERS:
+                raise ValueError("text dispatch counts exceed the action text limit")
+            if not value["input_may_have_started"] and (dispatched or uncertain):
+                raise ValueError("text dispatch counts require input to have started")
+            if value["stage"] in {"before_key_down", "after_key_up"} and uncertain:
+                raise ValueError("uncertain characters contradict the key event stage")
         return cls(**value)
 
     def to_mapping(self) -> dict[str, Any]:
-        return {
+        result = {
             "stage": self.stage, "cause": self.cause,
             "input_may_have_started": self.input_may_have_started,
             "cleanup_failed": self.cleanup_failed,
         }
+        if self.dispatched_characters is not None and self.uncertain_characters is not None:
+            result.update(dispatched_characters=self.dispatched_characters, uncertain_characters=self.uncertain_characters)
+        return result
+
+
+KEY_TRANSITIONS = frozenset({"sheet_parent", "attached_sheet", "new_window"})
 
 
 @dataclass(frozen=True)
@@ -817,13 +841,16 @@ class ComputerActionOutcome:
     effect_verification: ActionEffectVerification | None = None
     input_diagnostics: KeyboardFailureDiagnostics | None = None
     observation_required: bool = False
+    key_transition: str | None = None
+    ax_error_raw: int | None = None
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any], *, expected_index: int) -> ComputerActionOutcome:
         _require_object(value, "action outcome")
         _reject_unknown_fields(
             value,
-            {"index", "ok", "error_code", "effect_verification", "input_diagnostics", "observation_required"},
+            {"index", "ok", "error_code", "effect_verification", "input_diagnostics", "observation_required",
+             "key_transition", "ax_error_raw"},
             "action outcome",
         )
         if "index" not in value or "ok" not in value:
@@ -839,11 +866,23 @@ class ComputerActionOutcome:
         if "observation_required" in value and (observation_required is not True or not ok):
             raise ValueError("observation checkpoint requires a successful outcome and literal true")
         raw_effect = value.get("effect_verification")
+        key_transition = value.get("key_transition")
+        if "key_transition" in value and (
+            not isinstance(key_transition, str) or key_transition not in KEY_TRANSITIONS
+            or not ok or raw_effect != "unverified" or observation_required is not True
+        ):
+            raise ValueError("key_transition requires a known transition and an unverified successful checkpoint")
         input_diagnostics = None
         if "input_diagnostics" in value:
             if ok:
                 raise ValueError("successful action outcome must omit failure diagnostics")
             input_diagnostics = KeyboardFailureDiagnostics.from_mapping(value["input_diagnostics"])
+        ax_error_raw = None
+        if "ax_error_raw" in value:
+            raw = value["ax_error_raw"]
+            if ok or not is_ax_error_raw(raw):
+                raise ValueError("ax_error_raw must be a nonzero signed 32-bit error on a failed outcome")
+            ax_error_raw = raw
         if ok:
             if "error_code" in value:
                 raise ValueError("successful action outcome must omit error_code")
@@ -876,6 +915,8 @@ class ComputerActionOutcome:
             effect_verification=effect_verification,
             input_diagnostics=input_diagnostics,
             observation_required=observation_required,
+            key_transition=key_transition,
+            ax_error_raw=ax_error_raw,
         )
 
     def to_mapping(self) -> dict[str, Any]:
@@ -888,7 +929,15 @@ class ComputerActionOutcome:
             value["input_diagnostics"] = self.input_diagnostics.to_mapping()
         if self.observation_required:
             value["observation_required"] = True
+        if self.key_transition is not None:
+            value["key_transition"] = self.key_transition
+        if self.ax_error_raw is not None:
+            value["ax_error_raw"] = self.ax_error_raw
         return value
+
+
+def is_ax_error_raw(value: object) -> TypeGuard[int]:
+    return type(value) is int and -(2**31) <= value < 2**31 and value != 0
 
 
 @dataclass(frozen=True)

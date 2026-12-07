@@ -31,14 +31,17 @@ def test_concurrent_backend_can_finish_wal_transition(store, tmp_path, monkeypat
     connect = sqlite3.connect
     contended = threading.Event()
 
-    class Observed(sqlite3.Connection):
-        def execute(self, sql, parameters=(), /):
-            try:
-                return super().execute(sql, parameters)
-            except sqlite3.OperationalError as exc:
-                if (exc.sqlite_errorcode & 0xff) == sqlite3.SQLITE_BUSY:
-                    contended.set()
-                raise
+    def observed(factory: type[sqlite3.Connection]) -> type[sqlite3.Connection]:
+        # Wrap the store's own connection class, so a store that needs one (JobStore) keeps it.
+        class Observed(factory):
+            def execute(self, sql, parameters=(), /):
+                try:
+                    return super().execute(sql, parameters)
+                except sqlite3.OperationalError as exc:
+                    if (exc.sqlite_errorcode & 0xff) == sqlite3.SQLITE_BUSY:
+                        contended.set()
+                    raise
+        return Observed
 
     def initialize():
         actual = store(tmp_path if store is JobStore else path)
@@ -49,7 +52,8 @@ def test_concurrent_backend_can_finish_wal_transition(store, tmp_path, monkeypat
         owner.execute("CREATE TABLE existing (message TEXT)")
         owner.execute("INSERT INTO existing VALUES ('preserve')")
         with ThreadPoolExecutor(max_workers=1) as executor:
-            monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, **kwargs, factory=Observed))
+            monkeypatch.setattr(sqlite3, "connect", lambda *args, factory=sqlite3.Connection, **kwargs:
+                                connect(*args, **kwargs, factory=observed(factory)))
             pending = executor.submit(initialize)
             try:
                 assert contended.wait(4), "the second backend reached the actual SQLite write lock"

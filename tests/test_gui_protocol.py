@@ -102,6 +102,8 @@ def test_recovery_preserves_other_live_sessions(tmp_path):
     approvals = ApprovalInbox(tmp_path / "approvals.db")
     approvals.create({"tool_name": "write_file"}, request_id="one", session_id="one")
     approvals.create({"tool_name": "write_file"}, request_id="two", session_id="two")
+    assert approvals.recover_orphaned(session_id="one") == []
+    approvals.close()
     assert len(approvals.recover_orphaned(session_id="one")) == 1
     assert approvals.get("two").state == "pending"
 

@@ -388,6 +388,10 @@ class AgentContext:
         return self._session_store.branch_id if self._session_store is not None else "main"
 
     @property
+    def session_write_conflicted(self) -> bool:
+        return self._session_store is not None and self._session_store.write_conflicted
+
+    @property
     def session_scope(self) -> str:
         return self._session_store.session_scope if self._session_store is not None else "default"
 
@@ -626,8 +630,10 @@ class AgentContext:
         candidate.set_session(path, branch_id=branch_id)
         candidate.reset()
         assert candidate._session_store is not None  # initialized by set_session
-        if candidate._session_store.exists and not candidate.load(readonly=True):
-            raise OSError("session_load_failed")
+        if candidate._session_store.exists:
+            if not candidate.load(readonly=True):
+                raise OSError("session_load_failed")
+            candidate._session_store.observe_staged_load()
         candidate.compressor = self.compressor
         return candidate
 
@@ -1296,6 +1302,24 @@ class AgentContext:
                 logger.warning("compaction token readback failed")
             self._last_compaction_report = dict(report)
             self.report_compaction(outcome, before, details=report)
+            self._log_compaction(outcome, force=force, trigger=trigger, tokens_before=tokens_before,
+                                 messages_before=before, report=report)
+
+    def _log_compaction(self, outcome: str, *, force: bool, trigger: int, tokens_before: int,
+                        messages_before: int, report: dict) -> None:
+        """One log line per compaction, with sizes only, never conversation text."""
+        try:
+            config = getattr(getattr(self.compressor, "llm", None), "config", None)
+            logger.info(
+                "context compaction %s: session=%s provider=%s trigger=%s line=%d "
+                "tokens %d -> %s messages %d -> %d method=%s",
+                outcome, self.session_scope, getattr(config, "provider", "") or "unknown",
+                "forced" if force else f"over_{trigger}", self.max_prompt_tokens, tokens_before,
+                report.get("tokens_after", "unknown"), messages_before, len(self.messages), report.get("method"),
+            )
+        except Exception:
+            # Optional diagnostics must never mask cancellation or failure.
+            logger.debug("compaction log line failed", exc_info=True)
 
     def _retire_superseded_snapshots(self, report: dict) -> bool:
         """When no summary shortened the history: keep only the latest runtime and memory snapshots.

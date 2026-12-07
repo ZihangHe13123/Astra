@@ -48,7 +48,8 @@ const saveAsLabels = { source: "源文档", directory: "保存到", filename: "�
 
 /** Undefined for a different kind of card; empty when Save As disclosure is incomplete. */
 export function saveAsIntentFacts(card: object): { label: string; value: string }[] | undefined {
-  if (!("kind" in card) || card.kind !== "computer_foreground_takeover" || !("arguments" in card)) return;
+  if (!("kind" in card) || (card.kind !== "computer_foreground_takeover" && card.kind !== "computer_write") ||
+      !("arguments" in card)) return;
   const args = card.arguments;
   if (!args || typeof args !== "object" || !("save_as_intent" in args)) return;
   const intent = args.save_as_intent;

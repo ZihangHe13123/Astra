@@ -1,5 +1,5 @@
 import React from "react";
-import { CORE_TITLES, coreRoom, dateLabel, filterMemories, kindLabel, proposalLabel, sizeLabel, statusLabel, usedLabel,
+import { CORE_TITLES, STANDING_LABELS, coreRoom, dateLabel, filterMemories, kindLabel, proposalLabel, proposalText, sizeLabel, standingUsage, statusLabel, usedLabel,
   wipeSummary, type CoreEntry, type CoreFile, type DataPlan, type MemoryOverview, type SavedMemory } from "./memory-view.js";
 
 type Change = Parameters<typeof window.astra.memory>[0];
@@ -7,19 +7,25 @@ type Change = Parameters<typeof window.astra.memory>[0];
 /** One core entry: read, edit in place, or remove. */
 function CoreRow({ entry, busy, change }: { entry: CoreEntry; busy: boolean; change: (action: Change, ...values: string[]) => Promise<boolean> }) {
   const [draft, setDraft] = React.useState<string>();
+  const critical = entry.scope === "critical";
   if (draft !== undefined) return <li className="memory-row editing">
-    <textarea aria-label="编辑这条记忆" value={draft} onChange={event => setDraft(event.target.value)} rows={3}/>
+    <textarea aria-label={critical ? "改正这条记忆" : "编辑这条记忆"} value={draft} onChange={event => setDraft(event.target.value)} rows={3}/>
     <div className="memory-actions">
       <button disabled={busy || !draft.trim() || draft === entry.content}
-        onClick={() => { void change("core-edit", entry.id, entry.content, draft.trim()).then(done => { if (done) setDraft(undefined); }); }}>保存</button>
+        onClick={async () => {
+          const done = critical ? await change("correct", entry.record_id, draft.trim()) : await change("core-edit", entry.id, entry.content, draft.trim());
+          if (done) setDraft(undefined);
+        }}>保存</button>
       <button disabled={busy} onClick={() => setDraft(undefined)}>取消</button>
     </div>
   </li>;
   return <li className="memory-row">
     <p>{entry.content}</p>
     <div className="memory-actions">
-      <button disabled={busy} onClick={() => setDraft(entry.content)}>编辑</button>
-      <button disabled={busy} onClick={() => { if (window.confirm("删除这条？")) void change("core-remove", entry.id); }}>删除</button>
+      <button disabled={busy} onClick={() => setDraft(entry.content)}>{critical ? "改正" : "编辑"}</button>
+      {critical
+        ? <button disabled={busy} onClick={() => { void change("standing", entry.record_id, "none"); }}>取消常驻</button>
+        : <button disabled={busy} onClick={() => { if (window.confirm("删除这条？")) void change("core-remove", entry.id); }}>删除</button>}
     </div>
   </li>;
 }
@@ -48,7 +54,10 @@ function SavedRow({ memory, busy, change }: { memory: SavedMemory; busy: boolean
   const status = statusLabel(memory.status);
   return <li className={`memory-row saved ${status ? "inactive" : ""}`} data-memory={memory.id}>
     <button className="memory-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-      <span>{memory.summary}</span>
+      <span>{memory.summary}{memory.standing && <>
+        <span className="memory-tag">{STANDING_LABELS[memory.standing]}</span>
+        {!memory.standing_shown && <span className="memory-tag muted">暂未显示</span>}
+      </>}</span>
       <span className="muted small">{kindLabel(memory.kind)}{memory.scope === "project" ? " · 项目" : ""} · {dateLabel(memory.created_at)}{status ? ` · ${status}` : ""}</span>
     </button>
     {open && <>
@@ -58,6 +67,13 @@ function SavedRow({ memory, busy, change }: { memory: SavedMemory; busy: boolean
         ? <div className="memory-actions">
             <button disabled={busy} onClick={() => setDraft(memory.content)}>改正</button>
             <button disabled={busy} onClick={() => { if (window.confirm("忘记这条？她以后不会再用它；旧版本留在本机，可以在「显示旧版本」里看到。")) void change("forget", memory.id); }}>忘记</button>
+            {memory.kind !== "episode" && <label>常驻：
+              <select aria-label="常驻" disabled={busy} value={memory.standing || "none"}
+                onChange={event => { void change("standing", memory.id, event.target.value); }}>
+                <option value="none">无</option>
+                {Object.entries(STANDING_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>}
           </div>
         : <>
             <textarea aria-label="改正这条记忆" value={draft} rows={4} onChange={event => setDraft(event.target.value)}/>
@@ -152,6 +168,12 @@ export function MemoryPanel({ fail }: { fail: (error: unknown) => void }) {
   return <div className="memory-page">
     <p className="muted small">这里是 Astra 记着的关于你的东西。改动是你自己的，不需要批准，从下一轮对话起生效。删除一段对话不会删掉从中记下的记忆，要在这里忘记它。</p>
     {notice && <p className="small" role="status">{notice}</p>}
+    {view.standing_usage && <p className="small">{standingUsage(view.standing_usage)}</p>}
+    <section className="memory-core" data-scope="critical">
+      <h3>{STANDING_LABELS.critical}</h3>
+      <ul className="memory-list">{view.critical?.map(entry =>
+        <CoreRow key={entry.record_id} entry={entry} busy={busy} change={change}/>)}</ul>
+    </section>
     {view.core.map(file => <CoreSection key={file.scope} file={file} busy={busy} change={change}/>)}
     <section className="memory-saved">
       <h3>已保存的记忆</h3>
@@ -166,7 +188,7 @@ export function MemoryPanel({ fail }: { fail: (error: unknown) => void }) {
     {!!view.proposals.length && <section className="memory-proposals">
       <h3>待确认的整理建议</h3>
       <ul className="memory-list">{view.proposals.map(proposal => <li key={proposal.id} className="memory-row" data-proposal={proposal.id}>
-        <p><strong>{proposalLabel(proposal)}</strong>：{proposal.summary || proposal.content || proposal.previous}</p>
+        <p><strong>{proposalLabel(proposal)}</strong>：{proposalText(proposal)}</p>
         {proposal.evidence.map((ref, index) => <p key={index} className="muted small">{ref.date} 你说过：{ref.text}</p>)}
         <div className="memory-actions">
           <button disabled={busy} onClick={() => { void change("accept", String(proposal.id)); }}>采纳</button>

@@ -190,6 +190,7 @@ struct CatalogWindowIdentityKey: Hashable {
 struct CatalogWindowIdentityRecord {
     let element: AXUIElement
     let reference: String
+    var standardSaveSheet = false
 }
 
 func catalogWindowJSON(
@@ -1294,12 +1295,32 @@ final class SystemWindowObserver: WindowObserving {
         },
         takePlan: { [weak self] planRef in
             guard let self else { return nil }
-            self.pruneCooperativeFragmentDraftsLocked(now: self.cooperativePlanClock())
-            guard
-                  let stored = self.cooperativePlans.removeValue(forKey: planRef),
-                  let target = stored.snapshotContext.target,
-                  let application = self.pidTargetApplication(pid: target.pid)
-            else { return nil }
+            let now = self.cooperativePlanClock()
+            let previous = self.cooperativePlans[planRef]
+            self.pruneCooperativeFragmentDraftsLocked(now: now)
+            let planCount = self.cooperativePlans.count
+            let diagnose: (String) -> Void = { detail in
+                let pid = previous.map { String($0.context.guardValue.pid) } ?? "unknown"
+                let age = previous.map { String(Int(max(0, now - $0.createdAt) * 1_000)) } ?? "unknown"
+                self.planDiag(
+                    "TAKEOVER-TAKE-PLAN \(detail) pid=\(pid) planRef=\(planRef.prefix(8)) plans=\(planCount) age_ms=\(age)"
+                )
+            }
+            guard let stored = self.cooperativePlans.removeValue(forKey: planRef) else {
+                diagnose(previous == nil ? "reason=plan_missing" : "reason=plan_pruned")
+                return nil
+            }
+            guard let target = stored.snapshotContext.target else {
+                diagnose("reason=snapshot_target_missing")
+                return nil
+            }
+            guard let application = Self.pidTargetApplication(
+                pid: target.pid,
+                onUnavailable: { diagnose("reason=\($0)") },
+                onProcIdentity: { diagnose("identity_source=proc_pidpath") }
+            ) else {
+                return nil
+            }
             return ForegroundTakeoverPlanAuthority(
                 target: target,
                 guardValue: stored.context.guardValue,
@@ -1485,6 +1506,7 @@ final class SystemWindowObserver: WindowObserving {
         var localTargets: [String: WindowTarget] = [:]
         var localWindowIdentities: [CatalogWindowIdentityKey: [CatalogWindowIdentityRecord]] = [:]
         var sheetParents: [String: (CatalogWindowIdentityKey, AXUIElement)] = [:]
+        var overwriteSheets = Set<String>()
         var usedWindowIdentityReferences: Set<String> = []
         var grouped: [pid_t: (
             appRef: String,
@@ -1527,16 +1549,31 @@ final class SystemWindowObserver: WindowObserving {
             )
             let accessibilityTrusted = permissions.accessibilityTrusted
             try budget.check()
-            let axWindow: AXUIElement?
+            var axWindow: AXUIElement?
             var bindingReason: String?
+            var coveredSavePanel = false
+            var overwriteParent: (element: AXUIElement, windowID: CGWindowID)?
             if accessibilityTrusted {
                 if let catalogAXWindowMatcher {
                     axWindow = catalogAXWindowMatcher(AXUIElementCreateApplication(window.pid), target)
                 } else {
                     let inventory = inventories.value(for: window.pid) {
-                        catalogAXWindows?(window.pid) ?? catalogAXWindowRecords(pid: window.pid)
+                        if let catalogAXWindows { return catalogAXWindows(window.pid) }
+                        let panels = previousIdentities.filter { $0.key.pid == window.pid }.values
+                            .flatMap { $0 }.filter(\.standardSaveSheet).map(\.element)
+                        return catalogAXWindowRecords(pid: window.pid, knownSavePanels: panels)
                     }
                     axWindow = matchingCatalogAXWindow(target: target, records: inventory) { bindingReason = $0 }
+                    if let matched = axWindow, let record = inventory.first(where: { CFEqual($0.element, matched) }),
+                       record.coveredSavePanel || record.overwriteParent != nil {
+                        if record.windowID == window.windowID && record.bounds == window.bounds {
+                            coveredSavePanel = record.coveredSavePanel
+                            overwriteParent = record.overwriteParent
+                        } else {
+                            axWindow = nil
+                            bindingReason = "window_bounds_mismatch"
+                        }
+                    }
                 }
             } else { axWindow = nil }
             let documentPath: String?
@@ -1566,10 +1603,17 @@ final class SystemWindowObserver: WindowObserving {
                 let token = reusable ?? opaqueReference(prefix: "identity")
                 usedWindowIdentityReferences.insert(token)
                 localWindowIdentities[key, default: []].append(
-                    CatalogWindowIdentityRecord(element: axWindow, reference: token)
+                    CatalogWindowIdentityRecord(element: axWindow, reference: token,
+                        standardSaveSheet: coveredSavePanel || (AXNodeReader.stringAttribute(axWindow, kAXRoleAttribute).value == kAXSheetRole
+                            && isStandardSavePanelRoot(axWindow)))
                 )
                 windowIdentityRef = token
-                if AXNodeReader.stringAttribute(axWindow, kAXRoleAttribute).value == kAXSheetRole,
+                if let parent = overwriteParent {
+                    overwriteSheets.insert(windowRef)
+                    let key = CatalogWindowIdentityKey(pid: window.pid, windowID: parent.windowID,
+                                                       axIdentity: catalogAXIdentityHash(parent.element))
+                    sheetParents[windowRef] = (key, parent.element)
+                } else if !coveredSavePanel, AXNodeReader.stringAttribute(axWindow, kAXRoleAttribute).value == kAXSheetRole,
                    attachedSheetRoot(axWindow, pid: window.pid) != nil,
                    let parent = observedAXParent(axWindow), let parentID = observedAXWindowID(parent) {
                     let key = CatalogWindowIdentityKey(pid: window.pid, windowID: parentID,
@@ -1588,6 +1632,14 @@ final class SystemWindowObserver: WindowObserving {
                 exactAXWindowFound: axWindow != nil,
                 windowIdentityRef: windowIdentityRef
             )
+            if coveredSavePanel {
+                windowValues["bindable"] = .bool(false)
+                windowValues["binding_status"] = .string("ax_window_unmatched")
+                windowValues["binding_reason"] = .string("covered_by_save_panel_overwrite")
+                values.windows.append(.object(windowValues))
+                grouped[window.pid] = values
+                continue  // Retain the original identity but publish no actionable target.
+            }
             if let bindingReason { windowValues["binding_reason"] = .string(bindingReason) }
             var catalogTarget = target
             if let axWindow {
@@ -1633,7 +1685,9 @@ final class SystemWindowObserver: WindowObserving {
                 "name": .string(bounded(value.name)),
                 "bundle_id": value.bundleID.map { .string(bounded($0)) } ?? .null,
                 "app_version": value.appVersion.map { .string(bounded($0)) } ?? .null,
-                "windows": .array(relatedWindows),
+                "windows": .array(completeOverwriteCatalogPairs(relatedWindows, overwriteSheets: overwriteSheets) {
+                    localTargets.removeValue(forKey: $0)
+                }),
             ])
         }.sorted { lhs, rhs in
             appName(lhs) < appName(rhs)
@@ -2299,6 +2353,7 @@ final class SystemWindowObserver: WindowObserving {
                         rootIsExpectedWindow: CFEqual(serializationRoot, expectedAfter)
                     ),
                     recoverFocusedBranch: subtree == nil && CFEqual(serializationRoot, expectedAfter),
+                    subtree: subtree != nil,
                     budget: contentBudget
                 ) }
                 try budget.check()
@@ -2349,12 +2404,13 @@ final class SystemWindowObserver: WindowObserving {
                 let savePanel = subtree == nil ? standardSavePanelObservation(
                     tree: tree, window: serializationRoot, budget: contentBudget
                 ) : nil
+                let overwrite = savePanelOverwriteObservation(tree: tree, pid: target.pid, budget: contentBudget)
                 metrics.recordContentBudget(contentBudget)
                 try budget.check()
                 if let subtree, !axSubtreeBelongsToWindow(subtree, window: expectedAfter, pid: target.pid) {
                     throw WindowObservationError.staleTarget
                 }
-                return (tree: tree, detail: detail, defaultButton: defaultButton, savePanel: savePanel)
+                return (tree: tree, detail: detail, defaultButton: defaultButton, savePanel: savePanel, overwrite: overwrite)
             } catch let error as WindowObservationError {
                 if !budget.available { throw WindowObservationError.observationTimedOut }
                 throw error
@@ -2380,7 +2436,8 @@ final class SystemWindowObserver: WindowObserving {
                     ]),
                     "backing_scale": .number(Double(backingScale)),
                     "capture_bounds": CGRectJSON.encode(captureBounds),
-                    "ax_tree": snapshotAXTreeJSON(prepared.tree, subtree: subtree != nil, standardSavePanel: prepared.savePanel),
+                    "ax_tree": snapshotAXTreeJSON(prepared.tree, subtree: subtree != nil, standardSavePanel: prepared.savePanel,
+                                                  savePanelOverwrite: prepared.overwrite),
                     "has_default_button": .bool(prepared.defaultButton.hasDefaultButton),
                 ]
                 if let elementRef = prepared.defaultButton.elementRef {
@@ -2565,11 +2622,14 @@ final class SystemWindowObserver: WindowObserving {
             },
             register: { authority, prepared in
                 let panel: WPSPanelSnapshot?
-                if let application = self.pidTargetApplication(pid: target.pid),
+                if let application = Self.pidTargetApplication(pid: target.pid),
                    self.pidCompatibility.allows(application: application, backend: .axSelectedText, action: .text),
                    self.pidCompatibility.allows(application: application, backend: .axPress, action: .press) {
                     panel = WPSPanelSnapshot.capture(tree: prepared.tree, target: target,
-                            front: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                            frontmostPID: liveFrontmostPID)
+                } else if prepared.savePanel != nil {
+                    panel = WPSPanelSnapshot.capture(tree: prepared.tree, target: target,
+                        frontmostPID: liveFrontmostPID, onlyStandardFilename: true)
                 } else { panel = nil }
                 snapshotReferences.register(
                     snapshotID: snapshotID,
@@ -2955,7 +3015,7 @@ final class SystemWindowObserver: WindowObserving {
         let performer = makeActionPerformer(target: target, snapshotContext: snapshotContext)
         let dispatcher = InputDispatcher(
             performer: performer,
-            application: pidTargetApplication(pid: target.pid),
+            application: Self.pidTargetApplication(pid: target.pid),
             syntheticPolicy: SyntheticInputPlanningPolicy(
                 pointerCapability: pidPointerCapability,
                 keyboardCapability: foregroundKeyboardCapability,
@@ -3026,6 +3086,7 @@ final class SystemWindowObserver: WindowObserving {
                     actions: actions,
                     snapshotContext: snapshotContext,
                     fragmentRequest: fragment,
+                    createdAt: planTime,
                     fragmentDraftExpiresAt: fragment == nil
                         ? nil
                         : planTime + InputDispatcher.fragmentDraftLifetime,
@@ -3205,7 +3266,9 @@ final class SystemWindowObserver: WindowObserving {
                     error: batch.error.map(NativeCooperativeError.action)
                 )
             }
-            if let panel = consumedSnapshot.wpsPanel, resolvedActions.contains(where: panel.handles) {
+            let panel = consumedSnapshot.wpsPanel
+            if stored.plan.backends.contains(.axOpen)
+                || panel.map({ resolvedActions.contains(where: $0.handles) }) == true {
                 let marker = UInt64.random(in: 1...UInt64.max)
                 let lease = try userActivity.arm(marker: marker, notification: UserActivityPauseSignal())
                 var closed = false
@@ -3213,7 +3276,7 @@ final class SystemWindowObserver: WindowObserving {
                 try userActivity.beginFragment(lease: lease)
                 let batch = try stored.dispatcher.execute(stored.plan, context: stored.context) {
                     try self.userActivity.assertNotPaused(lease: lease)
-                    try panel.validateFront(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                    try panel?.validateFront()
                 }
                 userActivity.endFragment(lease: lease)
                 let interrupted = try userActivity.disarm(lease: lease)
@@ -3297,7 +3360,7 @@ final class SystemWindowObserver: WindowObserving {
                 (try? validator.revalidate(expected: expected, point: nil)) != nil
             }
         )
-        let application = pidTargetApplication(pid: target.pid)
+        let application = Self.pidTargetApplication(pid: target.pid)
         guard let application else {
             throw ActionExecutionError.targetGone
         }
@@ -3447,6 +3510,22 @@ final class SystemWindowObserver: WindowObserving {
                     windowBounds: snapshotContext.guardValue.bounds
                 )
             },
+            focusedBoundTextLookup: { [weak self] reference, requestedSnapshotID in
+                guard let self, requestedSnapshotID == snapshotContext.guardValue.snapshotID,
+                      let retained = snapshotContext.references[reference], retained.element != nil,
+                      retained.role == kAXTextFieldRole as String || retained.role == kAXTextAreaRole as String,
+                      let root = target.axElement,
+                      let focused = self.currentFocusedAXElement(in: AXUIElementCreateApplication(target.pid))
+                else { return nil }
+                let current = self.readActionElement(snapshotElement: retained, target: target,
+                    windowBounds: snapshotContext.guardValue.bounds) { element, _ in
+                    CFEqual(focused, element) && focusedElementBelongsToExactAXRoot(element: element, root: root, pid: target.pid)
+                }
+                guard let current, current.roleResult.status == .complete, current.roleResult.value == retained.role,
+                      current.subroleResult.status == .complete, current.subroleResult.value == retained.subrole,
+                      !current.isSecure else { return nil }
+                return current
+            },
             pointerLookup: { [weak self] reference, requestedSnapshotID in
                 guard requestedSnapshotID == snapshotContext.guardValue.snapshotID,
                       let snapshotElement = snapshotContext.references[reference]
@@ -3537,6 +3616,7 @@ final class SystemWindowObserver: WindowObserving {
                 guard let root = target.axElement, axSubtreeBelongsToWindow(element, window: root, pid: target.pid)
                 else { throw ActionExecutionError.staleSnapshot }
             },
+            axMutationObserver: .live(pid: target.pid),
             // 键盘焦点获取能力在此**显式装配**（默认 nil ＝ 不获取）。有了它，`type` 才可能
             // 在目标未被点击聚焦时把焦点带过去，走纯 AX 写入而不是合成键盘事件。
             focusAcquisition: acquireKeyboardFocusViaAX,
@@ -3878,6 +3958,9 @@ final class SystemWindowObserver: WindowObserving {
             } : nil,
             captureSheetOpening: entries.count == 1 ? {
                 target.axElement.flatMap { sheetOpeningWitness(for: $0, pid: target.pid) }
+            } : nil,
+            captureWindowOpening: entries.count == 1 ? {
+                target.axElement.flatMap { windowOpeningWitness(for: $0, pid: target.pid) }
             } : nil
         )
         let result = ForegroundPlanExecutor(
@@ -3922,13 +4005,68 @@ final class SystemWindowObserver: WindowObserving {
         return CooperativeActionResult(batch: batch, error: result.error.map(NativeCooperativeError.action))
     }
 
-    private func pidTargetApplication(pid: pid_t) -> PIDTargetApplication? {
-        guard let application = NSRunningApplication(processIdentifier: pid),
-              !application.isTerminated,
-              let identifier = application.bundleIdentifier,
-              !identifier.isEmpty,
-              let version = exactApplicationVersion(bundleURL: application.bundleURL)
-        else { return nil }
+    static func pidTargetApplication(
+        pid: pid_t,
+        onUnavailable: ((String) -> Void)? = nil,
+        onProcIdentity: (() -> Void)? = nil,
+        runningApplication: (pid_t) -> NSRunningApplication? = { NSRunningApplication(processIdentifier: $0) },
+        processExecutable: (pid_t) -> URL? = processExecutableURL,
+        processIsAlive: (pid_t) -> Bool = { Darwin.kill($0, 0) == 0 || errno == EPERM }
+    ) -> PIDTargetApplication? {
+        func fallback(_ originalFailure: String) -> PIDTargetApplication? {
+            if pid > 0, let executable = processExecutable(pid),
+               let identity = bundleIdentity(forExecutable: executable), processIsAlive(pid) {
+                onProcIdentity?()
+                return identity
+            }
+            onUnavailable?(originalFailure)
+            return nil
+        }
+
+        guard let application = runningApplication(pid) else {
+            return fallback("running_application_missing")
+        }
+        guard !application.isTerminated else {
+            onUnavailable?("running_application_terminated")
+            return nil
+        }
+        guard let identifier = application.bundleIdentifier, !identifier.isEmpty else {
+            return fallback("bundle_identifier_missing")
+        }
+        guard let bundleURL = application.bundleURL else {
+            return fallback("bundle_url_missing")
+        }
+        guard let version = exactApplicationVersion(bundleURL: bundleURL) else {
+            onUnavailable?("exact_application_version_missing")
+            return nil
+        }
+        return PIDTargetApplication(bundleIdentifier: identifier, version: version)
+    }
+
+    private static func processExecutableURL(pid: pid_t) -> URL? {
+        // PROC_PIDPATHINFO_MAXSIZE is a C arithmetic macro that Swift does not import.
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let count = buffer.withUnsafeMutableBytes { bytes in
+            proc_pidpath(pid, bytes.baseAddress, UInt32(bytes.count))
+        }
+        guard count > 0, let path = String(validatingCString: buffer), path.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
+    private static func bundleIdentity(forExecutable executable: URL) -> PIDTargetApplication? {
+        guard executable.isFileURL else { return nil }
+        let executable = executable.standardizedFileURL
+        let macOS = executable.deletingLastPathComponent()
+        let contents = macOS.deletingLastPathComponent()
+        let bundleURL = contents.deletingLastPathComponent()
+        // An ordinary app executable must sit directly inside the nearest app
+        // bundle's Contents/MacOS directory, with the manifest's exact name.
+        guard macOS.lastPathComponent == "MacOS", contents.lastPathComponent == "Contents",
+              bundleURL.pathExtension.lowercased() == "app", let bundle = Bundle(url: bundleURL),
+              let declaredExecutable = bundle.object(forInfoDictionaryKey: "CFBundleExecutable") as? String,
+              declaredExecutable == executable.lastPathComponent,
+              let identifier = bundle.bundleIdentifier, !identifier.isEmpty,
+              let version = exactApplicationVersion(bundleURL: bundleURL) else { return nil }
         return PIDTargetApplication(bundleIdentifier: identifier, version: version)
     }
 
@@ -4117,6 +4255,16 @@ final class SystemWindowObserver: WindowObserving {
         windowBounds: CGRect,
         requiresExactBounds: Bool = false
     ) -> ActionElement? {
+        readActionElement(snapshotElement: snapshotElement, target: target, windowBounds: windowBounds) { _, bounds in
+            requiresExactBounds ? pointerSafeRegionBoundsMatch(bounds, snapshotElement.bounds)
+                : approximatelyEqual(bounds, snapshotElement.bounds)
+        }
+    }
+
+    private func readActionElement(
+        snapshotElement: SnapshotElement, target: WindowTarget, windowBounds: CGRect,
+        validate: (AXUIElement, CGRect) -> Bool
+    ) -> ActionElement? {
         guard let element = snapshotElement.element,
               let globalBounds = AXNodeReader.frameAttribute(element)
         else { return nil }
@@ -4126,25 +4274,33 @@ final class SystemWindowObserver: WindowObserving {
             width: globalBounds.width,
             height: globalBounds.height
         )
-        guard requiresExactBounds
-            ? pointerSafeRegionBoundsMatch(localBounds, snapshotElement.bounds)
-            : approximatelyEqual(localBounds, snapshotElement.bounds)
-        else { return nil }
+        guard validate(element, localBounds) else { return nil }
         let role = AXNodeReader.stringAttribute(element, kAXRoleAttribute)
         if applicationMenuRole(role.value) {
             guard let root = target.axElement, axSubtreeBelongsToWindow(element, window: root, pid: target.pid)
             else { return nil }
         }
         let subrole = AXNodeReader.stringAttribute(element, kAXSubroleAttribute)
-        return ActionElement(
+        var current = ActionElement(
             element: element,
             identityToken: "ax:\(CFHash(element))",
             bounds: localBounds,
             roleResult: role,
             subroleResult: subrole,
             enabled: actionTextAreaEnabled(element),
-            actionNames: AXNodeReader.actionNameResults(element)
+            actionNames: AXNodeReader.actionNameResults(element),
+            saveRowPath: snapshotElement.saveRowPath
         )
+        if let path = current.saveRowPath, path.kind == "directory",
+           Self.pidTargetApplication(pid: target.pid)?.bundleIdentifier == "com.apple.finder" {
+            let live = AXNodeReader.liveSaveRowPath(element, finderList: path.finderListFilename != nil)
+            if !path.matchesDirectory(live) {
+                current.saveRowPath = nil
+            } else if current.actionNames.completeNames?.contains(kAXOpenAction as String) == false {
+                current.directoryOpenChild = live?.finderListFilename ?? AXNodeReader.finderColumnFilename(element, directory: path)
+            }
+        }
+        return current
     }
 
     private func systemCatalogWindows() throws -> [CatalogSCWindow] {
@@ -4525,6 +4681,7 @@ private struct StoredCooperativePlan {
     let actions: [NativeAction]
     let snapshotContext: SnapshotActionContext
     let fragmentRequest: ForegroundFragmentPlanRequest?
+    let createdAt: TimeInterval
     let fragmentDraftExpiresAt: TimeInterval?
     let sequence: UInt64
 }

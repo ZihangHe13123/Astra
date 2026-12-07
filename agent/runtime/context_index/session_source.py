@@ -11,12 +11,13 @@ from pathlib import Path
 from ..session_recall import CJK_PAIRS_TABLE, CJK_PAIRS_THROUGH
 from .models import (
     EvidenceResult,
+    MemoryChainNote,
     RecommendationCandidate,
     SourceLocator,
     SourceResult,
 )
 from .sqlite_reader import observe_stage, open_readonly, set_read_window
-from .lexical import LexicalQuery, PairIndex
+from .lexical import LexicalQuery, PairIndex, idf_enabled
 from .query import QueryPlan
 from .workspace import WorkspaceIdentity
 
@@ -335,6 +336,10 @@ class SessionRecommendationSource:
         # Diagnostic-only channel bound for production acceptance fixtures.
         self.max_rows_observed = 0
 
+    @property
+    def database_path(self) -> Path:
+        return self._database_path
+
     def _observe(
         self, rows: Sequence[_PreparedSessionRow]
     ) -> list[_PreparedSessionRow]:
@@ -413,9 +418,14 @@ class SessionRecommendationSource:
                         "deadline" if _is_deadline(exc) else "database_error"
                     )
 
+                weighted = None
                 try:
                     with observe_stage(stages, "relevance"):
                         relevance_reader = self._native_relevance_rows if plan is not None else self._relevance_rows
+                        options = {}
+                        if plan is not None and idf_enabled():
+                            weighted = self._idf_lexical(connection, query, current_message_id, bounded_active_fingerprints)
+                            options["lexical"] = weighted
                         relevance_rows = self._observe(
                             _eligible_rows(
                                 relevance_reader(
@@ -426,6 +436,7 @@ class SessionRecommendationSource:
                                     current_message_id,
                                     bounded_active_fingerprints,
                                     has_workspace_key="workspace_key" in session_columns,
+                                    **options,
                                 ),
                                 workspace,
                                 resolved_session_id or "",
@@ -457,6 +468,7 @@ class SessionRecommendationSource:
                         for name in ("relevance_omitted", "recency_omitted")
                         if name in channel_errors
                     ),
+                    lexical=weighted,
                 )
         except FileNotFoundError:
             return SourceResult(stages=tuple(stages), availability="absent")
@@ -561,6 +573,19 @@ class SessionRecommendationSource:
             params = (current_session_id,)
         return guards, params
 
+    def _idf_lexical(self, connection: sqlite3.Connection, query: str, current_message_id: int | None,
+                     active_fingerprints: frozenset[str]) -> LexicalQuery:
+        lexical = LexicalQuery.from_text(query, use_switches=True)
+        guards, _ = self._pool_guards()
+        eligible = f"m.role IN ('user', 'assistant') {guards} AND m.id != ?"
+        if active_fingerprints:
+            connection.create_function("context_index_outside_active", 1,
+                                       lambda text: content_fingerprint(text) not in active_fingerprints,
+                                       deterministic=True)
+            eligible += " AND context_index_outside_active(m.content)"
+        return lexical.with_idf(connection, "messages AS m JOIN sessions AS s ON s.id = m.session_id",
+                                "m.content", eligible, (current_message_id or 0,))
+
     def _relevance_rows(
         self,
         connection: sqlite3.Connection,
@@ -654,8 +679,10 @@ class SessionRecommendationSource:
         current_message_id: int | None,
         active_fingerprints: frozenset[str],
         has_workspace_key: bool,
+        *,
+        lexical: LexicalQuery | None = None,
     ) -> list[sqlite3.Row]:
-        lexical = LexicalQuery.from_text(query)
+        lexical = lexical or LexicalQuery.from_text(query, use_switches=True)
         terms = lexical.terms
         if not terms:
             return []
@@ -1019,7 +1046,8 @@ class SessionRecommendationSource:
                 break
         return tuple(candidates)
 
-    def open(self, locator: SourceLocator, window: int, plan: QueryPlan | None = None) -> EvidenceResult:
+    def open(self, locator: SourceLocator, window: int, plan: QueryPlan | None = None, *,
+             notes: tuple[MemoryChainNote, ...] = ()) -> EvidenceResult:
         empty = EvidenceResult(
             source="session",
             trust_label="historical_context",
@@ -1063,14 +1091,15 @@ class SessionRecommendationSource:
                     (locator.primary, anchor["msg_index"], bounded_window),
                 ).fetchall()
                 rows = list(reversed(before)) + [anchor] + list(after)
-                return EvidenceResult(
-                    source="session",
-                    trust_label="historical_context",
-                    title=_bounded_text(anchor["title"], 200) or "Historical session",
-                    items=tuple(
-                        f"{row['role']}: {str(row['content'] or '')[:_MAX_EVIDENCE_CONTENT_CHARS]}"
-                        for row in rows
-                    ),
-                )
+                items = [f"{row['role']}: {str(row['content'] or '')[:_MAX_EVIDENCE_CONTENT_CHARS]}" for row in rows]
         except (FileNotFoundError, _IncompatibleSchema, sqlite3.DatabaseError):
             return empty
+        if notes and anchor["role"] == "user":
+            from .memory_chains import opened_lines
+            items[len(before)] = "\n".join([items[len(before)], *opened_lines(notes)])
+        return EvidenceResult(
+            source="session",
+            trust_label="historical_context",
+            title=_bounded_text(anchor["title"], 200) or "Historical session",
+            items=tuple(items),
+        )

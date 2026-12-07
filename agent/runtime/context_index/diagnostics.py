@@ -6,6 +6,7 @@ import math
 
 from .models import ContextIndexTrace, RetrievalStage
 from .ranking import INDEX_TOKEN_BUDGET
+from .retrieval_config import RetrievalStrategy
 
 CHANNELS = frozenset({
     "session-lexical", "session-vector", "session-recent",
@@ -18,7 +19,10 @@ ERROR_CATEGORIES = frozenset({
     "recency_omitted", "habit_omitted", "source_timeout", "source_error", "broker_error",
 })
 _STATUSES = frozenset({"available", "absent", "error", "timeout", "disabled", "cold"})
-_OMISSIONS = frozenset({"empty_preview", "character_budget", "token_budget"})
+_OMISSIONS = frozenset({"empty_preview", "character_budget", "token_budget", "memory_chain_note"})
+_CHAIN_REASONS = frozenset({"unlinked", "absent", "deadline", "database_error", "source_error", "invalid_origin",
+                            "still_valid", "invalid_metadata", "pinned", "scope_mismatch", "conflict_pending",
+                            "future_valid_from", "future_successor", "broken_chain", "forgotten", "revised", "ended"})
 _SLOTS = frozenset(f"R{i}" for i in range(1, 7))
 _STAGES = frozenset({
     "recency", "relevance", "habit", "summary", "event", "summary_recent", "event_recent",
@@ -35,11 +39,23 @@ def _stage_metadata(values: tuple[RetrievalStage, ...]) -> list[dict[str, object
     ]
 
 
+def format_retrieval_strategy(strategy: RetrievalStrategy) -> str:
+    config = strategy.config
+    overrides = ", ".join(config.overrides) or "none"
+    return (
+        f"Retrieval strategy {config.tier} | minimum similarity {config.minimum_similarity} | "
+        f"fusion {config.fusion} | alpha {config.fusion_alpha} | threshold {config.fusion_threshold} | "
+        f"selection {strategy.selection_path} | overrides {overrides}"
+    )
+
+
 def trace_metadata(trace: ContextIndexTrace) -> dict[str, object]:
     """No queries, previews, handles, archive locators, paths or exception text."""
     return {
         "decision": trace.decision if trace.decision in {"selected", "no-match", "not-needed", "inspection", "error"} else "error",
         "intent": trace.intent if trace.intent in {"lookup", "resume", "history", "preference", "temporal", "inspect"} else "lookup",
+        **({"memory_chains": {k: max(0, v) for k, v in trace.memory_chains.items()
+                              if k.removeprefix("open_") in _CHAIN_REASONS}} if trace.memory_chains else {}),
         "candidate_count": max(0, trace.candidate_count),
         "selected_count": max(0, trace.selected_count),
         "displayed_count": len(trace.displayed[:6]),

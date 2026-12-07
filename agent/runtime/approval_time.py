@@ -62,12 +62,14 @@ def _is_allow(answer: str) -> bool:
 class TimedApprovalDecision(str):
     """The backend's in-process answer; neither time nor frontmost PID comes from the frontend."""
 
-    __slots__ = ("private_decided_at", "private_frontmost_pid")
+    __slots__ = ("private_decided_at", "private_frontmost_pid", "source")
     private_decided_at: float
     private_frontmost_pid: int | None
+    source: str
 
-    def __new__(cls, decision: str, *, foreground: bool = False) -> TimedApprovalDecision:
+    def __new__(cls, decision: str, *, foreground: bool = False, source: str = "") -> TimedApprovalDecision:
         answer = super().__new__(cls, decision)
+        answer.source = source
         # Input during a potentially blocking PID lookup must be later than the decision.
         answer.private_decided_at = continuous_now()
         answer.private_frontmost_pid = frontmost_pid_now() if foreground and _is_allow(decision) else None

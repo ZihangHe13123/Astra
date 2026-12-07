@@ -1,3 +1,4 @@
+import { followupJobArgs } from "./followup-jobs.js";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, Notification, powerMonitor, protocol, shell, Tray } from "electron";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -6,7 +7,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
-import { PERSONAL_SESSION, type CreateSessionOptions, type DesktopEvent, type Preferences } from "../bridge.js";
+import { PERSONAL_SESSION, channelSessionLabel, type CreateSessionOptions, type DesktopEvent, type Preferences } from "../bridge.js";
 import type { SessionState } from "@astra/ui-core/session-state";
 import { Runtime } from "./runtime.js";
 import { ChannelHost, type HostedBackend } from "./channel-host.js";
@@ -188,6 +189,7 @@ register("bootstrap", () => {
 function openSession(options: CreateSessionOptions = {}, select = true): SessionState | { missingWorkspace: string } {
   if (!options || typeof options !== "object") throw new Error("Invalid session options");
   if (wiping) throw new Error("正在清除数据，请稍候。");
+  if (channelSessionLabel(options.session)) throw new Error("这是微信/QQ 对话，只能在对应渠道里回复；可以在桌面只读查看历史");
   const mode = options.mode || "work";
   if (!["work", "local", "minimal", "bar"].includes(mode)) throw new Error("Unknown mode");
   const moveFrom = options.moveFrom;
@@ -291,9 +293,11 @@ function runQuery(method: any, params: any = {}, id?: unknown) {
 }
 register("query", runQuery);
 /** The person's own changes to scheduled jobs, from the jobs page: the same as `astra jobs` in a terminal. */
-function runJobs(action: unknown, value?: unknown, extra?: unknown): Promise<unknown> {
+function runJobs(action: unknown, value?: unknown, extra?: unknown, desktop = false): Promise<unknown> {
   let args: string[];
-  if (action === "quiet") {
+  if (desktop && typeof action === "string" && action.startsWith("followups-")) {
+    args = followupJobArgs(action, value, extra);
+  } else if (action === "quiet") {
     const clock = (text: unknown) => { const v = checkedString(text, "time", 5); if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(v)) throw new Error("Invalid time"); return v; };
     args = value === "off" ? ["quiet", "off"] : ["quiet", clock(value), clock(extra)];
   } else {
@@ -314,10 +318,10 @@ function runJobs(action: unknown, value?: unknown, extra?: unknown): Promise<unk
     { cwd: root, env: process.env, timeout: 30_000, windowsHide: true, encoding: "utf8" },
     (error, stdout, stderr) => error ? fail(new Error(String(stderr).trim().split("\n").at(-1) || error.message)) : done(JSON.parse(stdout || "null"))));
 }
-register("jobs", runJobs);
+register("jobs", (action, value, extra) => runJobs(action, value, extra, true));
 /** The person's own change to their memory, from the memory page: no approval, it is theirs. */
 function runMemory(action: unknown, ...values: unknown[]): Promise<unknown> {
-  const allowed: Record<string, number> = { "core-add": 2, "core-edit": 3, "core-remove": 1, forget: 1, correct: 2, accept: 1, dismiss: 1 };
+  const allowed: Record<string, number> = { "core-add": 2, "core-edit": 3, "core-remove": 1, forget: 1, correct: 2, standing: 2, accept: 1, dismiss: 1 };
   const name = checkedString(action, "action", 20);
   if (!(name in allowed) || values.length !== allowed[name]) throw new Error("Unsupported memory change");
   const args = values.map(value => checkedString(value, "memory", 4000));

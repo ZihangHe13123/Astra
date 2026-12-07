@@ -97,7 +97,13 @@ def render_markdown(report: dict[str, Any]) -> str:
         *category_table(report["modes"]),
     ]
     if meta["tier"] == "live":
-        lines.extend(["", f"## Live answers ({report.get('model', '?')})", "", *live_tables(report["modes"])])
+        migration = "enabled" if report.get("migrate_core") else "disabled"
+        lines.extend(["", f"## Live answers ({report.get('model', '?')})", "",
+                      f"Core migration before each scenario is {migration}.", "", *live_tables(report["modes"])])
+        if report.get("migrate_core"):
+            for mode, data in report["modes"].items():
+                for failure in data.get("failures", []):
+                    lines.append(f"- {mode} / {failure['id']} failed with {failure['error']}")
     violations = report.get("isolation", {}).get("violations", [])
     lines.extend(["", f"Isolation violations: {len(violations)}"])
     return "\n".join(lines) + "\n"

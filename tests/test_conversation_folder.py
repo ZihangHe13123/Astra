@@ -262,3 +262,54 @@ def test_listing_reuses_header_read_until_the_header_changes(tmp_path, monkeypat
     store.header_path.write_text(json.dumps(header), encoding="utf-8")
     assert conversation_folder.listing_folder(store) == (new_folder, "recorded")
     assert reads == [store.header_path, store.header_path]
+
+
+def test_listing_builds_a_store_only_for_branched_conversations(tmp_path, monkeypatch):
+    from agent.runtime.conversation_branches import ConversationBranches
+    from agent.runtime.message_source import message_source_ref
+
+    sessions = tmp_path / "sessions"
+    (sessions / "bar").mkdir(parents=True)
+    monkeypatch.setattr(queries.sessions, "SESSION_DIR", sessions)
+    monkeypatch.setattr(queries.sessions, "SESSION_DEFAULT", sessions / "default.json")
+    main, branch, plain, bar, recalled = (str(tmp_path / name) for name in ("main", "branch", "plain", "bar", "recalled"))
+    messages = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a1"}]
+
+    SessionStore(sessions / "plain.json").save({"workspace": plain, "messages": messages})
+    SessionStore(sessions / "recalled.json").save({"messages": messages})
+    SessionStore(sessions / "bar" / "bar-plain.json").save({"workspace": bar, "messages": messages})
+    recall = SessionRecall()
+    try:
+        recall.init_db()
+        recall.get_or_create_session("recalled", workspace_root=recalled)
+    finally:
+        recall.close()
+
+    # The active branch has its own header, which records a different folder from main's.
+    branched = sessions / "branched.json"
+    SessionStore(branched).save({"workspace": main, "messages": messages})
+    branches = ConversationBranches(branched)
+    ticket = branches.prepare_retry(message_source_ref(messages[-1], 1), branch_id="main", expected_revision=0)
+    seed = ticket["seed"]
+    seed["messages"].append({"role": "assistant", "content": "a2"})
+    seed["workspace"] = branch
+    candidate = SessionStore(branched, branch_id=ticket["candidate_branch_id"])
+    candidate.save(seed)
+    branches.finish_candidate(candidate.branch_id)
+
+    constructed = []
+    original_init = SessionStore.__init__
+
+    def counted_init(self, path, branch_id=None):
+        constructed.append(Path(path).stem)
+        return original_init(self, path, branch_id=branch_id)
+
+    monkeypatch.setattr(SessionStore, "__init__", counted_init)
+    result = {item["name"]: (item["workspace"], item["workspace_source"]) for item in queries.list_sessions()}
+    assert result == {
+        "branched": (branch, "recorded"),
+        "plain": (plain, "recorded"),
+        "recalled": (recalled, "recall"),
+        "bar-plain": (bar, "recorded"),
+    }
+    assert constructed == ["branched"]

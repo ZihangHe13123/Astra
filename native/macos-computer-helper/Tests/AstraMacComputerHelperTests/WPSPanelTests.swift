@@ -22,15 +22,11 @@ private func node(_ index: Int, _ role: String, title: String? = nil, value: Str
         let target = WindowTarget(appRef: "app", windowRef: "dialog", pid: 42, windowID: 77,
                                   bounds: .zero, title: "查找和替换", axElement: root.sourceElement)
         let tree = SerializedAXTree(root: root, nodeCount: 8, jsonByteCount: 1000)
-        let snapshot = try #require(WPSPanelSnapshot.capture(tree: tree, target: target, front: 18,
+        let snapshot = try #require(WPSPanelSnapshot.capture(tree: tree, target: target, frontmostPID: { 18 },
                                                              identifier: { _ in nil }, readValue: { _ in "" }))
         #expect(snapshot.boundField(reference: first.elementRef.wireValue) == (lastLabel == "替换为(I)" ? .find : nil))
         #expect(snapshot.boundField(reference: second.elementRef.wireValue) == (lastLabel == "替换为(I)" ? .replacement : nil))
-        #expect(throws: ActionExecutionError.staleSnapshot) { try snapshot.validateFront(42) }
-        #expect(throws: ActionExecutionError.staleSnapshot) { try snapshot.validateFront(19) }
-        try snapshot.validateFront(18)
-        #expect(WPSPanelSnapshot.capture(tree: tree, target: target, front: 42, identifier: { _ in nil }, readValue: { _ in "" }) == nil)
-        let changed = try #require(WPSPanelSnapshot.capture(tree: tree, target: target, front: 18,
+        let changed = try #require(WPSPanelSnapshot.capture(tree: tree, target: target, frontmostPID: { 18 },
                                                             identifier: { _ in nil }, readValue: { _ in "new value" }))
         #expect(changed.boundField(reference: first.elementRef.wireValue) == nil)
     }
@@ -51,7 +47,7 @@ private func node(_ index: Int, _ role: String, title: String? = nil, value: Str
         let target = WindowTarget(appRef: "app", windowRef: "dialog", pid: 42, windowID: 77,
                                   bounds: .zero, title: root.title ?? "", axElement: root.sourceElement)
         let panel = try #require(WPSPanelSnapshot.capture(
-            tree: SerializedAXTree(root: root, nodeCount: 8, jsonByteCount: 1000), target: target, front: 18,
+            tree: SerializedAXTree(root: root, nodeCount: 8, jsonByteCount: 1000), target: target, frontmostPID: { 18 },
             identifier: { element in
                 if CFEqual(element, save.sourceElement) { return "save-panel" }
                 if CFEqual(element, filename.sourceElement) { return "saveAsNameTextField" }
@@ -66,6 +62,36 @@ private func node(_ index: Int, _ role: String, title: String? = nil, value: Str
             #expect(panel.boundField(reference: ref) == kind)
         }
     }
+}
+
+@Test func wpsPanelSamplesLiveForegroundAtRegistrationAndValidation() throws {
+    let root = node(1, "AXWindow", title: "Save As")
+    let tree = SerializedAXTree(root: root, nodeCount: 1, jsonByteCount: 32)
+    let target = WindowTarget(appRef: "app", windowRef: "save", pid: 42, windowID: 77,
+                              bounds: .zero, title: "Save As", axElement: root.sourceElement)
+    var front: pid_t? = target.pid
+    var observations: [pid_t?] = []
+    let readFront = {
+        observations.append(front)
+        return front
+    }
+    func capture() -> WPSPanelSnapshot? {
+        WPSPanelSnapshot.capture(tree: tree, target: target, frontmostPID: readFront,
+                                 identifier: { _ in "save-panel" })
+    }
+
+    #expect(capture() == nil)
+    front = 18
+    let snapshot = try #require(capture())
+    #expect(snapshot.originalFront == 18)
+    try snapshot.validateFront()
+    front = target.pid
+    #expect(throws: ActionExecutionError.staleSnapshot) { try snapshot.validateFront() }
+    front = 19
+    #expect(throws: ActionExecutionError.staleSnapshot) { try snapshot.validateFront() }
+    front = nil
+    #expect(throws: ActionExecutionError.staleSnapshot) { try snapshot.validateFront() }
+    #expect(observations == [42, 18, 18, 42, 19, nil])
 }
 
 @Test func wpsPanelRetainedControlCannotMoveOrBeReplacedAtItsOldPosition() {
@@ -89,4 +115,35 @@ private func node(_ index: Int, _ role: String, title: String? = nil, value: Str
                 PIDTargetApplication(bundleIdentifier: "com.apple.TextEdit", version: wps.version)] {
         #expect(!registry.allows(application: app, backend: .axSelectedText, action: .text))
     }
+}
+
+@Test func nativeFilenamePathRetainsTheUniqueRawChildIndexAcrossFilteredSnapshots() throws {
+    let root = AXUIElementCreateApplication(91), group = AXUIElementCreateApplication(92)
+    let omitted = AXUIElementCreateApplication(93), field = AXUIElementCreateApplication(94)
+    let projected = WPSPanelPath(edges: [
+        .init(parent: root, index: 0, child: group), .init(parent: group, index: 3, child: field)
+    ])
+    let raw: (AXUIElement) -> [AXUIElement]? = { CFEqual($0, root) ? [group] : [omitted, field] }
+    let captured = try #require(projected.capturingNativeIndices(children: raw))
+    #expect(captured.matches(children: raw))
+    #expect(!captured.matches { CFEqual($0, root) ? [group] : [field, omitted] })
+    #expect(projected.capturingNativeIndices { CFEqual($0, root) ? [group] : [field, field] } == nil)
+    #expect(projected.capturingNativeIndices { CFEqual($0, root) ? [group] : [omitted] } == nil)
+}
+
+@Test func nativeMenuShortcutRetainsOnlyObservedKeysAndModifiers() throws {
+    let item = AXUIElementCreateApplication(44)
+    func shortcut(_ char: String?, code: Int? = nil, flags: Int?) -> MenuKeyEquivalent? {
+        let attributes: [String: Any?] = ["AXMenuItemCmdChar": char, "AXMenuItemCmdVirtualKey": code,
+                                          "AXMenuItemCmdModifiers": flags]
+        return MenuKeyEquivalent.observe(item) { _, key in
+            guard let attribute = attributes[key] ?? nil else { return (.noValue, nil) }
+            return (.success, attribute as CFTypeRef)
+        }
+    }
+    #expect(shortcut("S", flags: 3) == MenuKeyEquivalent(key: "s", modifiers: ["command", "shift", "option"]))
+    #expect(shortcut(nil, code: 36, flags: 12) == MenuKeyEquivalent(key: "return", modifiers: ["control"]))
+    #expect(shortcut("s", flags: nil) == nil)
+    #expect(shortcut("", code: nil, flags: 0) == nil)
+    #expect(shortcut("s", flags: 16) == nil)
 }

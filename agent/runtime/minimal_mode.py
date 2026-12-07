@@ -34,6 +34,7 @@ from .token_estimator import estimate_value_tokens
 
 if TYPE_CHECKING:
     from .react import ReActAgent
+    from .tools.registry import ApprovalTier
 
 
 MINIMAL_SYSTEM_PROMPT = "You are a helpful software engineer assistant."
@@ -80,7 +81,7 @@ class MinimalModeController:
         self._work_code_mode = "native"
         self._work_minimal_mode = False
         self._work_sandbox_mode: str | None = None
-        self._work_yolo = False
+        self._work_tier: ApprovalTier = "manual"
 
     @property
     def active(self) -> bool:
@@ -96,7 +97,7 @@ class MinimalModeController:
 
         leave() puts these back. A WeChat or QQ turn that borrows the agent meanwhile runs with them
         (channels/router.py): the work tools, memory and guidance, its tools run where the work agent's do,
-        not in Minimal's Docker sandbox, and it has the work agent's YOLO, whatever /yolo set for this mode.
+        not in Minimal's Docker sandbox, and it uses the work agent's approval tier.
         """
         if not self.active:
             return {}
@@ -115,7 +116,7 @@ class MinimalModeController:
             "code_mode": self._work_code_mode,
             "minimal_mode": self._work_minimal_mode,
             "sandbox_mode": self._work_sandbox_mode,
-            "yolo": self._work_yolo,
+            "approval_tier": self._work_tier,
         }
 
     @staticmethod
@@ -132,10 +133,7 @@ class MinimalModeController:
         """Compatibility alias for the former WSL-specific lifecycle hook."""
         MinimalModeController._close_persistent_bash(agent)
 
-    def _minimal_context(self, path: Path) -> AgentContext:
-        work = self._work_context
-        if work is None:
-            raise RuntimeError("Work context is not parked")
+    def _minimal_context(self, path: Path, work: AgentContext) -> AgentContext:
         minimal = AgentContext(
             system_prompt=MINIMAL_SYSTEM_PROMPT,
             max_messages=work.max_messages,
@@ -191,6 +189,9 @@ class MinimalModeController:
         if self.active:
             return False
 
+        work = self.agent.context
+        work.save()
+
         # A previous Minimal session must not leave cwd/env state behind for
         # the next isolated session.
         self._close_persistent_bash(self.agent)
@@ -201,18 +202,24 @@ class MinimalModeController:
         # so a failed router switch cannot leave a half-entered mode behind.
         sandbox = getattr(self.agent, "_sandbox", None)
         switch_sandbox = getattr(sandbox, "switch", None)
-        self._work_sandbox_mode = (
+        work_sandbox_mode = (
             str(getattr(sandbox, "mode"))
             if callable(switch_sandbox) and getattr(sandbox, "mode", None)
             else None
         )
-        if callable(switch_sandbox) and self._work_sandbox_mode != "docker":
+        if callable(switch_sandbox) and work_sandbox_mode != "docker":
             switch_sandbox("docker")
 
-        work = self.agent.context
+        try:
+            minimal = self._minimal_context(path, work)
+        except Exception:
+            if callable(switch_sandbox) and work_sandbox_mode is not None and work_sandbox_mode != "docker":
+                switch_sandbox(work_sandbox_mode)
+            raise
+
         self.agent.end_session("minimal_enter")
-        work.save()
         self._work_context = work
+        self._work_sandbox_mode = work_sandbox_mode
         self._work_memory_store = self.agent.memory_store
         self._work_external_memory_provider = self.agent.external_memory_provider
         self._work_skill_store = self.agent.skill_store
@@ -226,39 +233,40 @@ class MinimalModeController:
         self._work_forced_tool_name = self.agent.forced_tool_name
         self._work_code_mode = self.agent.code_mode
         self._work_minimal_mode = self.agent.minimal_mode
-        # YOLO is a process-wide approval bypass. Park it with the work
+        # The work approval tier stays parked with the work
         # context so a Minimal session always starts approval-safe and
         # leaving restores the user's previous work-mode choice.
-        self._work_yolo = bool(self.agent.tools.yolo)
-        self.agent.tools.yolo = False
+        self._work_tier = self.agent.tools.approval_tier
+        self.agent.tools.approval_tier = "manual"
 
         # Suppress skill/project-instruction suffix injection before the new
         # session begins (begin_session refreshes the skill catalog).
         self.agent.minimal_mode = True
-        self.agent.context = self._minimal_context(path)
+        self.agent.context = minimal
         self.agent.begin_session()
         self._apply_isolation()
         return True
 
     def switch(self, path: Path) -> None:
         """Save the active Minimal session and switch to another isolated one."""
-        if not self.active:
+        if self._work_context is None:
             raise RuntimeError("Minimal mode is not active")
+        self.agent.context.save()
+        minimal = self._minimal_context(path, self._work_context)
         self._close_persistent_bash(self.agent)
         self.agent.end_session("session_switch")
-        self.agent.context.save()
-        self.agent.context = self._minimal_context(path)
+        self.agent.context = minimal
         self.agent.begin_session()
-        self.agent.tools.yolo = False
+        self.agent.tools.approval_tier = "manual"
         self._apply_isolation()
 
     def leave(self) -> bool:
         if not self.active or self._work_context is None:
             return False
 
+        self.agent.context.save()
         self._close_persistent_bash(self.agent)
         self.agent.end_session("minimal_leave")
-        self.agent.context.save()
         self.agent.context = self._work_context
         # begin_session refreshes the skill catalog; the guard is still active
         # here so the restored suffix cannot be touched by the swap itself.
@@ -276,7 +284,7 @@ class MinimalModeController:
         self.agent.forced_tool_name = self._work_forced_tool_name
         self.agent.code_mode = self._work_code_mode
         self.agent.minimal_mode = self._work_minimal_mode
-        self.agent.tools.yolo = self._work_yolo
+        self.agent.tools.approval_tier = self._work_tier
 
         sandbox = getattr(self.agent, "_sandbox", None)
         switch_sandbox = getattr(sandbox, "switch", None)
@@ -297,7 +305,7 @@ class MinimalModeController:
         self._work_code_mode = "native"
         self._work_minimal_mode = False
         self._work_sandbox_mode = None
-        self._work_yolo = False
+        self._work_tier = "manual"
         return True
 
     def reset(self) -> bool:
@@ -324,6 +332,6 @@ class MinimalModeController:
             "total_completion_tokens": 0,
             "last_prompt_tokens": 0,
         })
-        self.agent.tools.yolo = False
+        self.agent.tools.approval_tier = "manual"
         self.agent.begin_session()
         return True

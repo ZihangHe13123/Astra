@@ -20,6 +20,7 @@ from typing import Any
 
 from .deepseek import DEEPSEEK_FLASH, canonical_deepseek_model, is_deepseek_model
 from .harness import default_llm_timeout
+from .minimax import is_minimax_endpoint, minimax_effort, minimax_image_detail
 from .network import active_proxy_for_url
 from .provider_errors import summarize_provider_error
 from .providers import DEFAULT_PROVIDER_REGISTRY, ProviderRegistry
@@ -719,6 +720,7 @@ class LLMConfig:
     # Local history compaction threshold, never an API request parameter.
     auto_compact_token_limit: int | None = None
     connection_required: bool = False
+    follow_redirects: bool = True
 
     def __post_init__(self) -> None:
         self.model = canonical_deepseek_model(self.model, self.base_url)
@@ -821,9 +823,9 @@ class OpenAICompatibleProvider:
         if AsyncOpenAI is None or DefaultAsyncHttpxClient is None:
             raise RuntimeError("openai package is required to create LLMClient")
         http_client = (
-            DefaultAsyncHttpxClient(trust_env=False, proxy=proxy_url)
+            DefaultAsyncHttpxClient(trust_env=False, proxy=proxy_url, follow_redirects=self.config.follow_redirects)
             if proxy_url
-            else DefaultAsyncHttpxClient(trust_env=False)
+            else DefaultAsyncHttpxClient(trust_env=False, follow_redirects=self.config.follow_redirects)
         )
         return AsyncOpenAI(
             # SDK construction requires a credential even in setup-only state.
@@ -1103,6 +1105,10 @@ class OpenAICompatibleProvider:
             )
         if self.config.thinking_mode and is_deepseek_model(self.config.model):
             extra_body["thinking"] = {"type": self.config.thinking_mode}
+        minimax = is_minimax_endpoint(self.config.base_url)
+        if minimax:
+            extra_body["reasoning_split"] = True
+            kwargs["messages"] = minimax_image_detail(kwargs["messages"])
         if extra_body:
             kwargs["extra_body"] = extra_body
 
@@ -1111,11 +1117,15 @@ class OpenAICompatibleProvider:
             and is_deepseek_model(self.config.model)
         ):
             kwargs["reasoning_effort"] = self.config.reasoning_effort
+        elif minimax:
+            effort = minimax_effort(self.config.reasoning_effort, self.config.reasoning_levels)
+            if effort is not None:
+                kwargs["reasoning_effort"] = effort
         self._apply_reasoning_budget(kwargs)
 
-        if tools:
+        if tools and not (minimax and tool_choice == "none"):
             kwargs["tools"] = tools
-            if not omit_tool_choice:
+            if not omit_tool_choice and not minimax:
                 kwargs["tool_choice"] = tool_choice or "auto"
         return kwargs
 
@@ -1151,9 +1161,11 @@ class OpenAICompatibleProvider:
         """Whether the current thinking endpoint accepts tool_choice.
 
         DeepSeek V4's official OpenAI endpoint supports tools in thinking mode
-        but rejects the tool_choice parameter itself. Other configured
-        OpenAI-compatible endpoints keep the normal forced-function path.
+        but rejects the tool_choice parameter itself. MiniMax also uses the
+        single-tool path because its API does not document tool_choice.
         """
+        if is_minimax_endpoint(self.config.base_url):
+            return False
         host = urllib.parse.urlparse(self.config.base_url).hostname or ""
         return not (host.lower() == "api.deepseek.com" and "reasoning" in self.config.capabilities)
 
@@ -1471,6 +1483,11 @@ class OpenAICompatibleProvider:
         kwargs = self._completion_kwargs(messages, tools)
         if reasoning_effort is not None and is_deepseek_model(self.config.model):
             kwargs["reasoning_effort"] = reasoning_effort
+        elif is_minimax_endpoint(self.config.base_url) and (disable_thinking or reasoning_effort is not None):
+            requested = "low" if disable_thinking else reasoning_effort
+            effort = minimax_effort(requested, self.config.reasoning_levels)
+            if effort is not None:
+                kwargs["reasoning_effort"] = effort
         kwargs["max_tokens"] = max(64, int(max_tokens))
         kwargs["temperature"] = float(temperature)
         injected_disable_thinking = (
@@ -1634,7 +1651,7 @@ class LLMClient:
         generation_settings.setdefault("context_limit", None)
         generation_settings.setdefault("auto_compact_token_limit", None)
         generation_settings.setdefault("connection_required", False)
-        if provider_name and provider_name != self.config.provider:
+        if model != self.config.model or (provider_name and provider_name != self.config.provider):
             generation_settings.setdefault("reasoning_levels", ())
         next_config = replace(
             self.config,

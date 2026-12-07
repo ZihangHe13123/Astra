@@ -4,6 +4,7 @@ import type { ApprovalDraft } from "./approval-choices.js";
 import type { TurnChangesEventData } from "./turn-changes.js";
 
 export type RuntimeMode = "work" | "bar" | "minimal" | "local";
+export type ApprovalTier = "manual" | "auto" | "yolo";
 
 export type LocalModeDefinition = {
   command: string;
@@ -14,6 +15,9 @@ export type LocalModeDefinition = {
 
 /** A memory change the background review proposed, waiting for /memory accept or dismiss by its id. */
 export type PendingProposal = { id: number; action: "remember" | "revise" | "forget"; summary: string };
+
+export type ConsolidationPauseReason =
+  | "" | "no_model" | "model_unavailable" | "model_unsupported" | "key_missing" | "consent_needed" | "mode_off";
 
 export type GenerationStats = {
   completion_tokens: number;
@@ -235,6 +239,8 @@ export type PyEvent =
       preview?: string;
       arguments?: Record<string, unknown>;
       choices?: ("once" | "task" | "session" | "always" | "deny")[];
+      /** A person's decision is required for this exact call. */
+      human_only?: boolean;
       /** pay, send, delete or publish: asked per call, offered once and deny only. */
       consequential?: string;
       /** What a send would put out, shown as is; the card then reads 发送 / 丢弃. */
@@ -246,6 +252,7 @@ export type PyEvent =
       channel?: string;
       state?: "pending";
     }
+  | { type: "approval_storage_unavailable"; message: string }
   | {
       type: "approval_inbox_snapshot";
       orphaned: ({
@@ -259,11 +266,12 @@ export type PyEvent =
   | {
       type: "approval_resolved";
       request_id: string;
-      state: "approved" | "denied" | "cancelled" | "orphaned";
+      state: "approved" | "denied" | "cancelled" | "orphaned" | "timed_out";
       decision?: "once" | "task" | "session" | "always" | "deny" | "";
     }
   | {
       type: "approval_response_rejected";
+      code?: string;
       request_id: string;
       reason: string;
     }
@@ -299,12 +307,17 @@ export type PyEvent =
   | { type: "wakeup_status"; plan: Record<string, unknown>; message: string }
   | { type: "peer_message"; direction: "in" | "out"; peer: string; task_id: string; state: string; text: string }
   | { type: "background_wakeup"; state: "started" | "limited"; message: string }
-  | { type: "memory_notice"; event: "saved" | "revised" | "forgotten"; memory_id: string; summary: string; kind: string; scope: string; previous_id?: string; origin?: "consolidation" }
+  | { type: "memory_notice"; event: "saved" | "revised" | "forgotten" | "standing"; memory_id: string; summary: string; kind: string; scope: string; previous_id?: string; origin?: "consolidation"; standing?: string; previous_standing?: string }
   | { type: "memory_notice"; event: "proposed"; count: number; summary: string }
   /** Today's model usage went over the person's daily budget (once a day). */
   | { type: "usage_notice"; message: string; day: string }
-  // The background review's mode; the answer to a /memory consolidation command adds message or error.
-  | { type: "memory_consolidation_status"; mode: "off" | "review" | "auto"; pending: number; proposals?: PendingProposal[]; message?: string; error?: string }
+  // The background review and its configured destination. A command answer adds message or error.
+  | { type: "memory_consolidation_status"; mode: "off" | "review" | "auto"; pending: number;
+      reasoning?: "off" | "high";
+      model: string; model_label: string; destination: "" | "local" | "cloud"; endpoint_host: string;
+      destination_id: string; egress: "" | "allowed" | "needed" | "not_needed";
+      ready: boolean; reason: ConsolidationPauseReason; proposals?: PendingProposal[]; message?: string; error?: string }
+  | { type: "approval_shadow_status"; enabled: boolean; model: string; message: string; error: string }
   | { type: "memory_recall"; count: number; items: string[] }
   // The WeChat channel (iLink). qr is present while a login code waits to be scanned; the answer to a /weixin command adds message or error.
   | { type: "weixin_status"; enabled: boolean; logged_in: boolean; account: string; state: "off" | "logged_out" | "stopped" | "standby" | "online" | "expired";
@@ -369,7 +382,7 @@ export type PyEvent =
   | { type: "learning_review_status"; status: "queued" | "running" | "cancelled" | "idle" }
   | { type: "task_started"; task: TaskInfo }
   | { type: "task_status"; task: TaskInfo | null }
-  | { type: "yolo_status"; yolo: boolean; error?: string }
+  | { type: "yolo_status"; yolo: boolean; tier?: ApprovalTier; error?: string }
   | { type: "voice_status"; enabled: boolean; configured: boolean; state: "off" | "idle" | "starting" | "speaking"; voice: string; voices: string[]; error?: string; message?: string }
   // Speech the backend handed to a paired phone instead of playing it (a unit's WAV id), or a request to stop it.
   | { type: "voice_audio"; id?: string; seconds?: number; at: number; stop?: boolean }
@@ -488,7 +501,7 @@ export type TuiCommand =
   | { type: "connect_provider"; request_id: string; route_id: string; base_url: string; api_key: string; api_key_env: string }
   | { type: "cancel_connection"; request_id: string }
   | { type: "event_replay"; after_cursor: number; limit?: number }
-  | { type: "tool_approval_response"; request_id: string; decision: "once" | "task" | "session" | "always" | "deny" }
+  | { type: "tool_approval_response"; request_id: string; delivery_id?: string; decision: "once" | "task" | "session" | "always" | "deny" }
   | { type: "user_question_response"; request_id: string; answers: UserQuestionAnswer[] }
   | { type: "user_question_cancel"; request_id: string }
   | { type: "user_question_editing"; request_id: string; editing: boolean }

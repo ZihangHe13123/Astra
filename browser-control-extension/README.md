@@ -67,6 +67,25 @@ for ACL, policy and source-installation boundaries and the manual smoke test.
 - Version 0.4.1 verifies an empty replacement input after clearing when the same
   document, grant, form and unique field identity are retained. This is read-only
   result verification, with no new input or authority for the replacement node.
+- Version 0.4.2 replaces Monaco, CodeMirror 5/6 and Ace documents with one
+  synthetic paste and checks the rendered lines. Clicks now send a full
+  synthetic pointer and mouse sequence. Page version 12 advertises
+  `codeEditor` and `pointerClick` in snapshot capabilities.
+- Version 0.4.3 adds a fixed top-frame Monaco writer for textarea and EditContext
+  editors. It receives only a temporary target token and the replacement text.
+  The receipt reports model readback or the fallback paste route. An unchanged
+  paste can be pending on a browser permission prompt. Read before writing again.
+- Version 0.4.4 binds Monaco observation and writes to Chromium document IDs and
+  checks the observed model version before writing. The receipt includes a rendered
+  cross-check. An unconfirmed paste blocks further writes to that editor until its
+  full render shows the expected text or the page grant is invalidated. Monaco
+  can cancel a pending paste when the user edits during a clipboard read. That
+  cancellation is invisible to the isolated world, so the guard stays in place
+  while the editor shows the user’s edit.
+- Version 0.4.5 checks Monaco model IDs using the same first 200 characters at
+  observation and write time. A write with an observed model never falls back
+  to paste if its preflight fails. If the editor is removed or replaced before
+  the post-write check completes, the receipt is `unknown_outcome`.
 - In 0.3.3, the worker announces its actual controller operations before the
   unchanged protocol-1 ready frame. Astra combines those capabilities with the
   page helper's capabilities, rather than assuming page support means the
@@ -98,7 +117,10 @@ for ACL, policy and source-installation boundaries and the manual smoke test.
   internal browser pages are rejected. Navigation binds permission to origin;
   cross-origin changes revoke the tab grant. Same-origin navigation invalidates
   references. Detach/regrant and worker restarts also invalidate references.
-- Page code runs in the isolated world. Snapshot references use `ref:<id>` in the
+- Page operations run in the isolated world by default. The top-frame Monaco adapter alone
+  uses two fixed main-world functions: model identity/version observation and the
+  prepared fill/type. Both target their originating document.
+  Snapshot references use `ref:<id>` in the
   selector field. Metadata-only snapshots check live URL without invalidating
   references. Writes require the approved `expectedOrigin` on the wire and check it against
   the current grant and live page. Grant replacement cancels an older request.

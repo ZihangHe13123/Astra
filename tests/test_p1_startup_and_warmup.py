@@ -19,13 +19,15 @@ from agent.runtime.llm import LLMConfig, OpenAICompatibleProvider
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _run_clean_python(code: str, *, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _run_clean_python(
+    code: str, *, env_extra: dict[str, str] | None = None, site: bool = True
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(PROJECT_ROOT)
     if env_extra:
         env.update(env_extra)
     return subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, *(() if site else ("-S",)), "-c", code],
         cwd=PROJECT_ROOT,
         env=env,
         capture_output=True,
@@ -654,7 +656,9 @@ assert install.kind == "source"
 assert "importlib.metadata" not in sys.modules
 print("OK")
 """
-    proc = _run_clean_python(code)
+    # Without site: a .pth startup hook in site-packages may import importlib.metadata
+    # before any Astra code runs. These modules need only the standard library.
+    proc = _run_clean_python(code, site=False)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "OK"
 

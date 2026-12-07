@@ -93,7 +93,7 @@ class LocalMode:
     def work_settings(self) -> dict[str, Any]:
         """The work agent's own value of each agent attribute the open mode has replaced; empty while it is closed.
 
-        A controller that replaces settings on the shared agent (memory, tools, runtime providers, YOLO) names
+        A controller that replaces settings on the shared agent (memory, tools, runtime providers, approval tier) names
         them, with the values its leave() puts back, in an optional ``work_settings()`` of its own. A WeChat or
         QQ turn that borrows the agent meanwhile runs with them (channels/router.py). A controller without that
         method lends nothing.

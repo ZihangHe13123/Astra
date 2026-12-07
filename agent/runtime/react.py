@@ -19,6 +19,7 @@ import shlex
 import sys
 import time as _time
 import uuid
+import weakref
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,9 +66,10 @@ from .project_instructions import ProjectInstructions, tool_paths
 from .prompt_budget import completion_safe_limit, prompt_cache_seconds
 from .prompts import DEFAULT_SYSTEM_PROMPT, persona_generation_overrides
 from .query_profiler import PROVIDER_PHASES_KEY, QueryProfiler
+from .session_journal import SessionWriteConflict
 from .tool_failure import ToolFailure
 from .tools.disclosure import CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools
-from .tools.registry import ToolRegistry
+from .tools.registry import ApprovalTier, ToolRegistry, approval_conversation_scope
 from .tracing import TraceContext, trace_span
 from .vision_policy import VisionPreprocessPolicy
 
@@ -456,10 +458,14 @@ class ReActAgent(AgentBase):
         # Work mode: core memory, sent by the context's standing-memory stream (see get_prompt).
         self._standing_memory_block = ""
         self._last_ended_session: str | None = None
-        append_approval_audit = self.context.append_approval_audit
+        initial_context = self.context
+        agent_ref = weakref.ref(self)
 
         async def record_approval_audit(event: dict) -> None:
-            await durable_io(append_approval_audit, copy.deepcopy(event))
+            # A channel turn borrows this agent with its own context. Bind the writer before yielding.
+            owner = agent_ref()
+            context = owner.context if owner is not None else initial_context
+            await durable_io(context.append_approval_audit, copy.deepcopy(event))
 
         self.tools.set_approval_audit_handler(record_approval_audit)
         # External memory is best-effort bookkeeping. A failed retain must not
@@ -492,6 +498,14 @@ class ReActAgent(AgentBase):
     def yolo(self, enabled: bool) -> None:
         # Set like the settings a private mode replaces, so a chat's turn can run with the work agent's.
         self.tools.yolo = bool(enabled)
+
+    @property
+    def approval_tier(self) -> ApprovalTier:
+        return self.tools.approval_tier
+
+    @approval_tier.setter
+    def approval_tier(self, tier: ApprovalTier) -> None:
+        self.tools.approval_tier = tier
 
     def end_session(self, reason: str = "shutdown") -> None:
         """Dispatch session lifecycle hooks once for the current session."""
@@ -2534,6 +2548,9 @@ class ReActAgent(AgentBase):
         *,
         occurrence_id: str,
     ) -> tuple[object, object, dict | None] | None:
+        if getattr(self._sandbox, "remote_workspace", False) is True:
+            # A filename printed by a guest process is text, never a host image attachment.
+            return None
         payload = event.get("_request_local_image_attachment")
         request_local_attachment = isinstance(payload, dict)
         if event.get("error") and not request_local_attachment:
@@ -2877,6 +2894,11 @@ class ReActAgent(AgentBase):
                                 "task_text": task_text,
                                 "memory_path": self.memory_store.path if self.memory_store is not None else None,
                                 "active_text": active_memory_text,
+                                # The backend logs every branch's messages under the
+                                # conversation's stem; a branch scope names no archive row.
+                                "archive_session_key": (
+                                    Path(self.context.session_path).stem if self.context.session_path else ""
+                                ),
                             } if getattr(context_index_broker, "native_memory", False) else {}),
                         )
                     except Exception:
@@ -3150,7 +3172,7 @@ class ReActAgent(AgentBase):
             return safety_failure
         mutation_intent = self._source_mutation_intent(name, args)
         tracking_before: dict[str, str] | None = None
-        if mutation_intent["mode"] == "track":
+        if mutation_intent["mode"] == "track" and getattr(self._sandbox, "remote_workspace", False) is not True:
             # A process_id returned before completion cannot be diffed safely.
             # Keep approved source-mutating commands in the foreground so the
             # second snapshot always observes their final worktree state.
@@ -4254,7 +4276,7 @@ class ReActAgent(AgentBase):
             self._clear_request_local_tool_context()
             self._clear_request_local_image_overlays()
             try:
-                if carried_images:
+                if carried_images and not isinstance(sys.exc_info()[1], SessionWriteConflict):
                     # History holds only placeholders, so nothing is rewritten:
                     # a turn that ends on an error still keeps them durable.
                     await self.context.save_async()
@@ -5621,6 +5643,9 @@ class ReActAgent(AgentBase):
 
     def _begin_turn_changes(self, msg: Msg):
         """Begin the turn ledger; returns (store, scope_cm) or (None, None)."""
+        if getattr(self._sandbox, "remote_workspace", False) is True:
+            # A remote sandbox owns its own diff. Guest paths do not identify host files.
+            return None, None
         store = self._current_turn_change_store()
         self._turn_changes_ready = None
         if store is None:
@@ -5749,6 +5774,7 @@ class ReActAgent(AgentBase):
     async def reply_stream(self, msg: Msg):
         """流式回复，yield 事件供 CLI 渲染"""
         turn_store, turn_scope_cm = self._begin_turn_changes(msg)
+        approval_scope = approval_conversation_scope.set((self.context.session_path, self.context.branch_id))
         try:
             source = self._run_react_loop(msg, emit_events=True)
             react_events = budgeted_events(source, getattr(self, "turn_timeout_seconds", 0.0))
@@ -5840,6 +5866,7 @@ class ReActAgent(AgentBase):
             }
             yield {"type": "done", "request_id": msg.metadata.get("request_id") or msg.id}
         finally:
+            approval_conversation_scope.reset(approval_scope)
             self._end_turn_changes(turn_store, turn_scope_cm)
 
     async def reply(self, msg: Msg) -> Optional[Msg]:
@@ -5851,6 +5878,7 @@ class ReActAgent(AgentBase):
         turn_store, turn_scope_cm = self._begin_turn_changes(msg)
         source = self._run_react_loop(msg, emit_events=False)
         react_events = budgeted_events(source, getattr(self, "turn_timeout_seconds", 0.0))
+        approval_scope = approval_conversation_scope.set((self.context.session_path, self.context.branch_id))
         try:
             async for event in react_events:
                 if event["type"] == "done":
@@ -5879,10 +5907,13 @@ class ReActAgent(AgentBase):
             raise
         finally:
             try:
-                await react_events.aclose()
+                try:
+                    await react_events.aclose()
+                finally:
+                    await source.aclose()
             finally:
-                await source.aclose()
-            self._end_turn_changes(turn_store, turn_scope_cm)
+                approval_conversation_scope.reset(approval_scope)
+                self._end_turn_changes(turn_store, turn_scope_cm)
 
         return Msg(sender=self.name, role="assistant",
                    content=[ContentBlock.text(last_text or "(no response)")],

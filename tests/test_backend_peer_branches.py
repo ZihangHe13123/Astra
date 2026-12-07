@@ -45,7 +45,7 @@ def harness(tmp_path):
               minimal_mode=SimpleNamespace(active=False), local_mode=SimpleNamespace(active=False),
               _first_request=lambda messages: "", _peer_event=lambda *args: events.append(args),
               _start_message=lambda msg, text: launched.append(msg) or True, logger=logging.getLogger(__name__),
-              _send=events.append, pending_tool_approvals={}, approval_resolutions={},
+              _send=events.append, creating_approvals=set(), pending_tool_approvals={}, approval_resolutions={},
               question_broker=SimpleNamespace(pending_count=0, queued_request_ids=[]),
               wakeups=SimpleNamespace(status=lambda: {"state": "idle"}), process_manager=SimpleNamespace(list=lambda **kw: []),
               delegate_mailbox=SimpleNamespace(manager=SimpleNamespace(list=lambda **kw: [])), delegate_statuses={},

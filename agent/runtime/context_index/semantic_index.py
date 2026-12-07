@@ -192,9 +192,12 @@ def rebuild_source(path: Path, vectors_db: Path, source: str, *, backend=None,
         store.close()
 
 
-def read_snapshot(vectors_db: Path, source: str, archive_path: Path) -> tuple:
+def read_snapshot(
+    vectors_db: Path, source: str, archive_path: Path, *,
+    deadline_ms: int = 75, cancelled: Callable[[], bool] | None = None,
+) -> tuple:
     """Cache at most four immutable archive snapshots; any commit invalidates it."""
-    return _read_snapshot(vectors_db, source, archive_path, deadline_ms=75)[0]
+    return _read_snapshot(vectors_db, source, archive_path, deadline_ms=deadline_ms, cancelled=cancelled)[0]
 
 
 def warm_snapshot(vectors_db: Path, source: str, archive_path: Path, *,

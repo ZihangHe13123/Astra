@@ -73,12 +73,25 @@ references, and observations retain provenance, confidence, and lifecycle
 metadata. Core Markdown and the saved-memory index are always visible. Other
 records reach the model in two ways: automatically only through the Context
 Index (`session` or `all` mode, below), and on demand when the model calls
-`memory(action="search")`. With the Context Index off, nothing is recalled into
-a turn. Search uses the Context Index's query rules (conversational words
+`memory(action="search")`. Disabling the Context Index turns off automatic
+recall. On-demand search uses the Context Index's query rules (conversational words
 dropped, short Chinese words kept whole, a relative date such as 上周 read as a
 time window) and lists up to eight current memories for all projects and the
-current one, best match first, each with its date. When no memory contains two
-of the query's words, memories containing any one of them are listed.
+current one, best match first, each with its date. The default hybrid search
+(recipe B) combines ranked word matches and local vector matches with RRF
+and a 0.75 cosine floor. When strict lookup is empty, R1 lowers the minimum
+to one matching query term. Set `ASTRA_MEMORY_SEARCH_MODE=lexical` to restore the
+earlier ordering. Both modes check each record again after Hindsight returns
+and drop invalid versions. Turning embeddings off selects lexical mode. A
+temporarily unavailable vector lane falls back to words and explains an empty result.
+Within one process only one simultaneous encode can acquire the encoder lock.
+The other requests use word matches for that search.
+
+B passed all 11 development guardrails. Warm model-query reachable R@8 rose
+by 3.76 percentage points (95% interval +0.77 to +6.98). This evidence covers the
+development set only. Recipe C scored higher overall and failed the `implicit_need`
+guardrail. Live shared-MLX p95 increased by 58.71–62.92 ms across the four warm
+model-query cells. [Search settings and timings](context-index-platforms.md#explicit-memory-search)
 
 Personal facts and corrections are written through the model's memory tools or
 explicit `/memory` commands. When something changes, Astra revises the memory:
@@ -105,20 +118,44 @@ rewritten on upgrade; use `/memory inspect`, `correct` and `forget` to review th
 Memory consolidation reviews new conversations while Astra is idle and proposes
 changes. When the desktop or terminal app has
 had no turn for 10 minutes and you have sent at least four messages since the
-last review (at most every 30 minutes), DeepSeek Flash reads those messages
+last review (at most every 30 minutes), the selected consolidation model reads those messages
 (your own in full, the assistant's shortened) with what memory already holds,
 and proposes up to five changes: remember a lasting fact or preference you
 stated, revise a memory a later statement changed, or forget one you withdrew.
 Each proposal quotes the message it rests on; only your own messages count as
-evidence, and secret-looking text is dropped. A notice says how many are
-waiting. `/memory proposals` lists them, `/memory accept <n|all>` applies them
+evidence, and secret-looking text is dropped. A review shows the model the global
+memories and those of the projects its messages came from. Each message and
+memory carries a project tag that holds only the project's folder name (home for
+your home folder), never its full path. The messages and memories themselves
+are sent as written. A project memory is revised or forgotten only on your
+messages from that project. A new project memory needs messages from one project
+and is never saved from a conversation outside any project. A fact counts as
+already saved only if a memory that applies where it would be saved says it.
+A notice says how many are waiting. `/memory proposals` lists them, `/memory accept <n|all>` applies them
 as ordinary saved-memory changes with that message as the source, and
 `/memory dismiss <n|all>` drops them. In the terminal menu, each waiting
 proposal is offered after `/memory proposals`, `accept` and `dismiss`, and the
 desktop command palette offers them under accept and dismiss. The first review reads only the last
-three days. Conversations are sent to DeepSeek and need a DeepSeek key; the
-archive holds only your messages and the assistant's replies, never tool
-output, and Minimal, bar and installed local modes are not recorded. Consolidation has
+three days. The archive holds your messages and the assistant's replies.
+It excludes tool output and conversations in Minimal, bar and installed local modes.
+
+Select a model in Settings → 记忆整理 or run `/memory consolidation model <key>`.
+Existing installations start without a model or sending consent. External
+endpoints require separate consent for the displayed destination.
+`/memory consolidation` shows its host, destination ID and the full
+`/memory consolidation allow <destination_id>` command. Selecting another model at
+the same destination retains consent. A different destination requires consent
+again. Use `/memory consolidation revoke` to withdraw it. Astra checks consent
+again before handing each batch to the client. A request already handed off
+can continue through the provider's transport.
+Local endpoints at `localhost`, `127.0.0.1` and `::1` need no separate consent.
+A local endpoint may forward through a proxy. Inference and data may leave
+this computer. The Codex and Claude Code subscription routes are unavailable
+for background consolidation.
+Without a selected, available model, a required API key or the required
+sending consent, consolidation pauses without advancing the archive cursor.
+
+Consolidation has
 three modes. `review`, the default, only proposes: nothing changes until you
 accept. `auto` applies remember and revise proposals at once; each change shows
 as an ordinary memory notice marked 记忆整理, a revised memory keeps its old
@@ -127,8 +164,9 @@ Forget proposals still wait for you. `off` stops the reviews.
 `/memory consolidation off|review|auto` sets the mode (an earlier `on` reads as
 `review`), also during a reply, and `now` runs a review at the next idle moment.
 In the desktop app the same three choices are under Settings → 记忆整理, with
-the number of proposals waiting. The mode is saved for the installation, and
-every open session follows it from its next review.
+the number of proposals waiting. The settings apply across the installation.
+If you switch from auto to review during a request, its proposals wait for your
+approval.
 Semantic recall treats ordinary English words in Chinese questions as soft terms;
 explicit literals and code identifiers still constrain matching results.
 
@@ -223,7 +261,7 @@ into place, so a link at that name is replaced, never written through.
 /memory proposals
 /memory accept <n|all>
 /memory dismiss <n|all>
-/memory consolidation [off|review|auto|now]
+/memory consolidation [off|review|auto|now|model <key>|model none|allow <destination_id>|revoke]
 ```
 
 The model can use the `memory` tool to maintain the same stores. Credential-like
@@ -238,8 +276,14 @@ or select a deletion in `/memory review`.
 ## Proactive Context Index
 
 The Proactive Context Index is Astra's **native, optional memory recommendation
-pipeline**. Query planning, reciprocal-rank fusion (RRF), diversity selection
-(MMR), evidence budgets, and feedback all run in Astra's Python components.
+pipeline**. Query planning, score fusion, reciprocal-rank fallback, diversity
+selection (MMR), evidence budgets, and feedback run in Astra's Python components.
+Plans that set `include_recent` use the time-anchored values
+`0.75 / rrf / 0.7 / 0` for the session and record cosine floor, fusion mode,
+alpha, and fusion threshold. Other requests use `0.60 / score / 0.8 / 0.55`.
+An explicit environment override applies to its setting in both tiers. A
+request without a query vector uses reciprocal-rank fusion (RRF).
+`/context-index why` reports the strategy and actual fusion path.
 It requires no external memory framework, memory server, graph database, or
 auxiliary LLM. Existing embedding backends remain optional. It is **off by
 default**, and ordinary Markdown core memory stays unchanged. It is the only
@@ -270,6 +314,10 @@ retrieval behavior, budgets, diagnostics, feedback and quality checks, and
 The initial preview defaults to 900 characters (at most 2,000) and a 500-token
 estimate. Context Index can return no recommendation; retrieved notes remain
 historical evidence, not current instructions or proof of a fact.
+
+A retrieved user message can carry a dated note when a memory saved from it has since been revised.
+The note applies only to that memory from the date shown. The eligibility rules, replay results and rollback setting are described in
+[memory change notes](context-index-platforms.md#memory-change-notes).
 
 ## Evaluating memory
 

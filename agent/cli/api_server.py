@@ -51,8 +51,10 @@ from starlette.routing import Route
 
 from agent.cli.context_index_preferences import load_context_index_preferences
 from agent.cli.sessions import (
+    ChannelSessionReadOnly,
     SessionNameError,
     api_session_path,
+    require_writable_session_name,
     validate_api_session_id,
 )
 from agent.runtime.context import AgentContext
@@ -60,6 +62,8 @@ from agent.runtime.context_compressor import ContextCompressor
 from agent.runtime.context_index import create_context_index_broker
 from agent.runtime.context_index.workspace import resolve_workspace
 from agent.runtime.conversation_folder import rebind_system_context
+from agent.runtime.session_recall import hide_turn_messages, restore_turn_messages, turn_messages
+from agent.runtime.session_store import SessionWriteConflict
 from agent.runtime.tools.context_index import register_context_index_tools
 
 if TYPE_CHECKING:
@@ -414,7 +418,9 @@ def _request_session_id(
         return None
     if not isinstance(raw, str):
         raise SessionNameError("session_id must be a string")
-    return validate_api_session_id(raw)
+    session_id = validate_api_session_id(raw)
+    require_writable_session_name(session_id)
+    return session_id
 
 
 async def chat_completions(request: Request) -> Any:
@@ -440,6 +446,9 @@ async def chat_completions(request: Request) -> Any:
         body = _validate_chat_body(body)
         session_id = _request_session_id(body, request.headers)
         user_input = _chat_input(body, session_id)
+    except ChannelSessionReadOnly as exc:
+        failure = TurnFailed(400, str(exc), exc.code, "invalid_request_error")
+        return JSONResponse(failure.payload(), status_code=failure.status)
     except (SessionNameError, ValueError) as exc:
         return JSONResponse(
             {"error": {"message": str(exc), "type": "invalid_request_error"}},
@@ -593,6 +602,8 @@ async def _agent_events(user_text: str | ChatInput, session_id: str | None, usag
         recall = None
         recall_session_id = ""
         assistant_chunks: list[str] = []
+        write_conflicted = False
+        hidden_token = None
         try:
             if session_id is not None:
                 try:
@@ -606,7 +617,9 @@ async def _agent_events(user_text: str | ChatInput, session_id: str | None, usag
                         workspace_key=workspace.key,
                         workspace_root=workspace.root,
                     )
-                    recall.log_message(recall_session_id, "user", log_text)
+                    message_id = recall.log_message(recall_session_id, "user", log_text)
+                    # session_search must not hand this turn its own request back.
+                    hidden_token = hide_turn_messages(turn_messages(recall, message_id))
                 except Exception:
                     recall = None
                     logger.exception("session recall: API user logging failed")
@@ -632,9 +645,14 @@ async def _agent_events(user_text: str | ChatInput, session_id: str | None, usag
                 completion = context.total_completion_tokens - initial_usage[1]
                 if prompt or completion:
                     usage.update(prompt_tokens=prompt, completion_tokens=completion, total_tokens=prompt + completion)
+        except SessionWriteConflict:
+            write_conflicted = True
+            raise
         finally:
+            if hidden_token is not None:
+                restore_turn_messages(hidden_token)
             try:
-                if session_id is not None:
+                if session_id is not None and not write_conflicted:
                     context.save()
             finally:
                 (
@@ -710,6 +728,10 @@ class _TurnOutcome:
 
 def _raised_failure(exc: Exception) -> TurnFailed:
     """Classify an exception that escaped the turn without echoing provider text."""
+    if isinstance(exc, ChannelSessionReadOnly):
+        return TurnFailed(400, str(exc), exc.code, "invalid_request_error")
+    if isinstance(exc, SessionWriteConflict):
+        return TurnFailed(409, str(exc), exc.code)
     from agent.runtime import llm as llm_module
     from agent.runtime.provider_errors import summarize_provider_error
 

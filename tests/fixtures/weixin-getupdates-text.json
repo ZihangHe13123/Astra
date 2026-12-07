@@ -1,0 +1,51 @@
+{
+  "msgs": [
+    {
+      "seq": 10,
+      "message_id": 9000000000000000101,
+      "from_user_id": "owner-0001@im.wechat",
+      "to_user_id": "bot-0001@im.bot",
+      "create_time_ms": 1800000002100,
+      "item_list": [{"type": 1, "text_item": {"text": "同意"}}],
+      "context_token": "fixture-context"
+    },
+    {
+      "seq": 11,
+      "message_id": 9000000000000000102,
+      "from_user_id": "owner-0001@im.wechat",
+      "to_user_id": "bot-0001@im.bot",
+      "client_id": "fixture-client",
+      "create_time_ms": 1800000003100,
+      "update_time_ms": 1800000003200,
+      "delete_time_ms": 0,
+      "session_id": "",
+      "group_id": "",
+      "message_type": 1,
+      "message_state": 2,
+      "item_list": [{
+        "type": 1,
+        "create_time_ms": 1800000003100,
+        "update_time_ms": 1800000003100,
+        "is_completed": true,
+        "msg_id": "fixture-item",
+        "ref_msg": {"message_item": {
+          "type": 0,
+          "create_time_ms": 1799999999000,
+          "update_time_ms": 1799999999000,
+          "is_completed": true,
+          "msg_id": "9000000000000000101",
+          "button_item_list": [],
+          "at_bot_username_list": []
+        }},
+        "button_item_list": [],
+        "at_bot_username_list": [],
+        "text_item": {"text": "同意"}
+      }],
+      "context_token": "fixture-context",
+      "root_id": 0,
+      "parent_id": 0
+    }
+  ],
+  "sync_buf": "fixture-sync",
+  "get_updates_buf": "fixture-cursor"
+}

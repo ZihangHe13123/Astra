@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -15,10 +16,13 @@ from typing import Iterator
 
 from agent.runtime.instance_lock import InstanceLock
 from agent.runtime.jobs.calendar import calendar_schedule, next_slot
+from agent.runtime.jobs.followup_work import create_work, remove_work
 from agent.runtime.sqlite_wal import enable_wal
 
+logger = logging.getLogger(__name__)
+
 MAX_OUTPUT = 64_000
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 # A job started by events (new mail, a new file) has no time of its own.
 NEVER = 253402300799.0
 TRIGGER_TYPES = frozenset({"mail", "file"})
@@ -119,6 +123,14 @@ def _targets(targets: list[str] | tuple[str, ...] | None) -> list[str]:
     return chosen
 
 
+class JobConnection(sqlite3.Connection):
+    """Keep workspace creation and removal paired with the owning SQLite transaction."""
+
+    created_work: list[str]
+    settled_work: list[str]
+    failed_items: set[str]
+
+
 class JobStore:
     def __init__(self, home: Path):
         self.home = Path(home).expanduser().resolve()
@@ -127,7 +139,7 @@ class JobStore:
         self.path = self.root / "jobs.sqlite3"
         with self.connect() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, SCHEMA_VERSION}:
+            if version not in {0, 1, 2, 3, 4, 5, 6, SCHEMA_VERSION}:
                 raise ValueError("Unsupported jobs database version; preserve it for inspection.")
             if version == SCHEMA_VERSION:
                 return
@@ -158,8 +170,7 @@ class JobStore:
                 CREATE INDEX IF NOT EXISTS jobs_due ON jobs(state, next_at);
                 CREATE INDEX IF NOT EXISTS runs_owner ON runs(job_id, state);
             """)
-            # Later versions only add columns and tables, in one transaction, so
-            # older rows keep their meaning and a concurrent opener sees all or none.
+            # Migrate in one transaction so a concurrent opener sees all changes or none.
             db.execute("BEGIN IMMEDIATE")
             try:
                 current = db.execute("PRAGMA user_version").fetchone()[0]
@@ -188,6 +199,54 @@ class JobStore:
                     db.execute("ALTER TABLE pushes ADD COLUMN piece_plan TEXT NOT NULL DEFAULT ''")
                     db.execute("ALTER TABLE pushes ADD COLUMN next_piece INTEGER NOT NULL DEFAULT 0")
                     db.execute("ALTER TABLE pushes ADD COLUMN sending_piece INTEGER NOT NULL DEFAULT 0")
+                if current < 6:
+                    db.execute("""CREATE TABLE personal_messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL,
+                        place TEXT NOT NULL CHECK(place IN ('personal','weixin')), text TEXT NOT NULL)""")
+                    db.execute("CREATE INDEX personal_messages_at ON personal_messages(at)")
+                    db.execute("""CREATE TABLE followups (
+                        id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('event','commitment')),
+                        what TEXT NOT NULL, event_at REAL NOT NULL, all_day INTEGER NOT NULL,
+                        evidence TEXT NOT NULL, plan_at REAL NOT NULL, plan_how TEXT NOT NULL,
+                        state TEXT NOT NULL CHECK(state IN ('open','firing','mentioned','closed')),
+                        closed_reason TEXT NOT NULL DEFAULT '', mentioned_at REAL, mentioned_place TEXT NOT NULL DEFAULT '',
+                        job_id TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL)""")
+                    db.execute("CREATE INDEX followups_plan ON followups(state,plan_at)")
+                    db.execute("CREATE INDEX followups_event ON followups(state,event_at)")
+                    db.execute("""CREATE TABLE followup_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, at REAL NOT NULL,
+                        event TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '')""")
+                    db.execute("""CREATE TABLE followup_passes (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT, started_at REAL NOT NULL, finished_at REAL,
+                        outcome TEXT NOT NULL CHECK(outcome IN ('ok','failed')), through INTEGER NOT NULL DEFAULT 0,
+                        messages INTEGER NOT NULL DEFAULT 0, added INTEGER NOT NULL DEFAULT 0,
+                        updated INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0,
+                        rejected TEXT NOT NULL DEFAULT '{}', model TEXT NOT NULL DEFAULT '',
+                        reasoning TEXT NOT NULL DEFAULT '')""")
+                if current < 7:
+                    db.execute("""CREATE TABLE followups_v7 (
+                        id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('event','commitment','followup')),
+                        what TEXT NOT NULL, event_at REAL NOT NULL, all_day INTEGER NOT NULL,
+                        evidence TEXT NOT NULL, plan_at REAL NOT NULL, plan_how TEXT NOT NULL,
+                        state TEXT NOT NULL CHECK(state IN ('open','firing','mentioned','closed')),
+                        closed_reason TEXT NOT NULL DEFAULT '', mentioned_at REAL, mentioned_place TEXT NOT NULL DEFAULT '',
+                        job_id TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                        question TEXT NOT NULL DEFAULT '', known TEXT NOT NULL DEFAULT '', window_from REAL, window_to REAL,
+                        waiting INTEGER NOT NULL DEFAULT 0, urgent INTEGER NOT NULL DEFAULT 0,
+                        checks_done INTEGER NOT NULL DEFAULT 0, anchor_done INTEGER NOT NULL DEFAULT 0,
+                        last_report TEXT NOT NULL DEFAULT '', last_report_at REAL,
+                        closed_run TEXT NOT NULL DEFAULT '')""")
+                    columns = ("id,kind,what,event_at,all_day,evidence,plan_at,plan_how,state,closed_reason,"
+                               "mentioned_at,mentioned_place,job_id,created_at,updated_at")
+                    db.execute(f"INSERT INTO followups_v7({columns}) SELECT {columns} FROM followups")
+                    db.execute("DROP TABLE followups")
+                    db.execute("ALTER TABLE followups_v7 RENAME TO followups")
+                    db.execute("CREATE INDEX followups_plan ON followups(state,plan_at)")
+                    db.execute("CREATE INDEX followups_event ON followups(state,event_at)")
+                    db.execute("CREATE INDEX followup_events_at ON followup_events(event,at)")
+                    db.execute("ALTER TABLE runs ADD COLUMN meta TEXT NOT NULL DEFAULT ''")
+                    db.execute("ALTER TABLE followup_passes ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0")
+                    db.execute("ALTER TABLE followup_passes ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0")
                 if current < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             except BaseException:
@@ -196,8 +255,9 @@ class JobStore:
             db.commit()
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+    def connect(self) -> Iterator[JobConnection]:
+        db = sqlite3.connect(self.path, timeout=5, isolation_level=None, factory=JobConnection)
+        db.created_work, db.settled_work, db.failed_items = [], [], set()
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
@@ -208,16 +268,42 @@ class JobStore:
             db.close()
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self) -> Iterator[JobConnection]:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 yield db
+                db.commit()
             except BaseException:
                 db.rollback()
+                for identity in db.created_work:
+                    remove_work(self.root, identity)
                 raise
-            else:
-                db.commit()
+            for identity in db.settled_work:
+                remove_work(self.root, identity)
+
+    @contextmanager
+    def followup_step(self, db: JobConnection, identity: str) -> Iterator[None]:
+        created, settled = len(db.created_work), len(db.settled_work)
+        db.execute("SAVEPOINT followup_item")
+        try:
+            yield
+        except Exception as exc:
+            db.execute("ROLLBACK TO followup_item")
+            for job in db.created_work[created:]:
+                remove_work(self.root, job)
+            del db.created_work[created:]
+            del db.settled_work[settled:]
+            db.failed_items.add(identity)
+            logger.warning("Follow-up item: %s", type(exc).__name__)
+        finally:
+            db.execute("RELEASE followup_item")
+
+    def settle_followup_work(self, db: JobConnection, job: str) -> None:
+        row = db.execute("SELECT json_extract(spec,'$.workdir') FROM jobs WHERE id=? "
+                         "AND json_extract(spec,'$.kind')='followup'", (job,)).fetchone()
+        if row is not None and row[0] == str(self.root / "followup-work" / job):
+            db.settled_work.append(job)
 
     @staticmethod
     def record(row: sqlite3.Row) -> dict:
@@ -281,13 +367,46 @@ class JobStore:
             spec["trigger"] = trigger
         if series:
             spec["series"] = series
-        identity = uuid.uuid4().hex
         with self.transaction() as db:
-            db.execute("INSERT INTO jobs (id,name,spec,state,next_at,interval_seconds,grace_seconds,created_at,"
-                       "active_since) VALUES (?,?,?,'enabled',?,?,?,?,?)",
-                       (identity, spec["name"], json.dumps(spec), next_at, interval_seconds, grace_seconds, now, now))
+            identity = self._insert_job(db, spec, next_at, interval_seconds, grace_seconds, now)
         self._sync_active()
         return self.job(identity)
+
+    @staticmethod
+    def _insert_job(db: sqlite3.Connection, spec: dict, next_at: float, interval: float, grace: float,
+                    now: float, *, identity: str | None = None) -> str:
+        identity = identity or uuid.uuid4().hex
+        db.execute("INSERT INTO jobs (id,name,spec,state,next_at,interval_seconds,grace_seconds,created_at,"
+                   "active_since) VALUES (?,?,?,'enabled',?,?,?,?,?)",
+                   (identity, spec["name"], json.dumps(spec), next_at, interval, grace, now, now))
+        return identity
+
+    def _insert_followup(self, db: JobConnection, spec: dict, now: float) -> str:
+        identity = uuid.uuid4().hex
+        spec["workdir"] = str(create_work(self.root, identity, db.created_work))
+        return self._insert_job(db, spec, now, 0, 3600, now, identity=identity)
+
+    def add_followup(self, db: JobConnection, item: sqlite3.Row, now: float, *, today: bool) -> str:
+        """Create the internal one-shot in the transaction that claims its item."""
+        label = f"跟进事项 {item['id']}"
+        spec = {"kind": "followup", "followup_id": item["id"], "name": item["what"], "prompt": label,
+                "original_request": f"{label}：{item['what']}", "model": "",
+                "max_iterations": 2, "timeout_seconds": 300, "idle_seconds": 120, "notify": "always",
+                "web": False, "mail": False, "read_calendar": False, "targets": ["desktop"] if today else []}
+        return self._insert_followup(db, spec, now)
+
+    def add_followup_check(self, db: JobConnection, item: sqlite3.Row, now: float, *, waiting: bool) -> str:
+        label = f"跟进事项 {item['id']}"
+        spec = {"kind": "followup", "followup_id": item["id"], "check": True, "name": item["what"],
+                "prompt": f"{label} 第 {item['checks_done'] + 1} 次检查", "original_request": f"{label}：{item['question']}",
+                "model": "", "max_iterations": 15, "timeout_seconds": 900,
+                "idle_seconds": 180, "web": True, "targets": ["desktop"] if waiting else []}
+        return self._insert_followup(db, spec, now)
+
+    def followup_closed(self, identity: str, run_id: str) -> bool:
+        with self.connect() as db:
+            row = db.execute("SELECT state,closed_run FROM followups WHERE id=?", (identity,)).fetchone()
+        return row is None or (row["state"] == "closed" and row["closed_run"] != run_id)
 
     @staticmethod
     def _schedule(calendar: dict | None, interval_seconds: float, next_at: float | None,
@@ -323,7 +442,14 @@ class JobStore:
             raise ValueError("Unknown job ID.")
         return self.record(row)
 
+    def user_job(self, identity: str) -> dict:
+        job = self.job(identity)
+        if job["spec"]["kind"] == "followup":
+            raise ValueError("这是 Astra 的跟进事项，请使用跟进事项编号管理。")
+        return job
+
     def set_state(self, identity: str, state: str, *, now: float | None = None) -> dict:
+        self.user_job(identity)
         if state not in {"enabled", "paused", "removed"}:
             raise ValueError("Invalid job state.")
         now = time.time() if now is None else now
@@ -350,6 +476,7 @@ class JobStore:
                timeout_seconds: float | None = None, model: str | None = None, grace_seconds: float | None = None,
                series: str | None = None, now: float | None = None) -> dict:
         """Change a job's future runs; ``request`` is the person's words asking for the change."""
+        self.user_job(identity)
         now = time.time() if now is None else now
         if not isinstance(request, str) or not request.strip():
             raise ValueError("A change needs the person's request.")
@@ -424,6 +551,7 @@ class JobStore:
 
     def request_run(self, identity: str, *, now: float | None = None) -> dict:
         """Ask the scheduler for one extra occurrence now, outside the schedule."""
+        self.user_job(identity)
         with self.transaction() as db:
             if not db.execute("UPDATE jobs SET run_requested_at=? WHERE id=? AND state!='removed'",
                               (time.time() if now is None else now, identity)).rowcount:
@@ -493,6 +621,8 @@ class JobStore:
                   over_budget: bool = False) -> dict | None:
         """The next run to execute. ``over_budget``: checks that come due are recorded as skipped (not pushed);
         reminders and runs the person asked for still run."""
+        if manual_job:
+            self.user_job(manual_job)
         now = time.time() if now is None else now
         identity = ""
         with self.transaction() as db:
@@ -649,19 +779,24 @@ class JobStore:
             return db.execute("UPDATE runs SET state='running' WHERE id=? AND state='claimed'", (identity,)).rowcount == 1
 
     def finish(self, identity: str, state: str, *, output: str = "", detail: str = "",
-               quiet: bool = False, usage: dict | None = None, now: float | None = None) -> bool:
+               quiet: bool = False, usage: dict | None = None, meta: str = "", now: float | None = None) -> bool:
         if state not in {"completed", "failed", "unknown"}:
             raise ValueError("Invalid occurrence outcome.")
         with self.transaction() as db:
-            changed = db.execute("UPDATE runs SET state=?,finished_at=?,output=?,detail=?,quiet=?,usage=? "
+            changed = db.execute("UPDATE runs SET state=?,finished_at=?,output=?,detail=?,quiet=?,usage=?,meta=? "
                                  "WHERE id=? AND state IN ('claimed','running')",
                                  (state, time.time() if now is None else now, output[:MAX_OUTPUT], detail[:1000],
-                                  int(quiet and state == "completed"), json.dumps(usage) if usage else "",
+                                  int(quiet and state == "completed"), json.dumps(usage) if usage else "", meta,
                                   identity)).rowcount
             if changed:
                 if state != "completed":
                     self._pause_after_failures(db, identity)
                 db.execute("INSERT INTO deliveries (run_id,state) VALUES (?,'pending')", (identity,))
+                # A person or the planner can close the item while its worker still needs the directory.
+                closed = db.execute("""SELECT f.job_id FROM runs r JOIN followups f ON f.id=json_extract(r.spec,'$.followup_id')
+                    WHERE r.id=? AND f.state='closed' AND f.job_id=r.job_id""", (identity,)).fetchone()
+                if closed:
+                    self.settle_followup_work(db, closed["job_id"])
         return bool(changed)
 
     @staticmethod
@@ -692,7 +827,10 @@ class JobStore:
                 # Quiet results and records of missed slots stay in the inbox only.
                 if run["quiet"] or (run["state"] == "skipped" and run["skipped_count"]):
                     continue
-                for target in (*json.loads(run["spec"]).get("targets", PUSH_TARGETS), THREAD_TARGET):
+                spec = json.loads(run["spec"])
+                if spec["kind"] == "followup" and run["state"] != "completed":
+                    continue
+                for target in (*spec.get("targets", PUSH_TARGETS), THREAD_TARGET):
                     db.execute("INSERT OR IGNORE INTO pushes (run_id,target,state,next_try,updated_at) "
                                "VALUES (?,?,'pending',?,?)", (run["id"], target, now, now))
         if pending:
@@ -777,12 +915,13 @@ class JobStore:
         except OSError:
             pass
 
-    def inbox(self, *, limit: int = 50) -> list[dict]:
+    def inbox(self, *, limit: int = 50, include_internal: bool = True) -> list[dict]:
         with self.connect() as db:
             return [self.record(row) for row in db.execute(
                 "SELECT runs.*,inbox.received_at,inbox.read_at,deliveries.state AS delivery_state,deliveries.delivered_at "
                 "FROM inbox JOIN runs ON runs.id=inbox.run_id JOIN deliveries ON deliveries.run_id=runs.id "
-                "ORDER BY inbox.received_at DESC,runs.id DESC LIMIT ?", (min(100, max(1, limit)),))]
+                "WHERE (? OR json_extract(runs.spec,'$.kind') IS NOT 'followup') "
+                "ORDER BY inbox.received_at DESC,runs.id DESC LIMIT ?", (include_internal, min(100, max(1, limit))))]
 
     def mark_read(self, identity: str) -> None:
         with self.transaction() as db:

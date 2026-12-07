@@ -30,6 +30,8 @@ store = MemoryStore()
 store.add_core("user", "称呼：小林")
 store.remember(kind="preference", summary="喜欢简短的回答", content="回答尽量简短，先说结论。")
 store.remember(kind="user_fact", summary="养了一只猫", content="养了一只猫，叫团子。")
+store.remember(kind="episode", summary="一次散步")
+store.record_store.add_proposals([({"action":"standing","previous":"喜欢简短的回答","previous_standing":"","standing":"critical"}, [])], model="fixture")
 `);
 const core = () => JSON.parse(run('import json\nfrom agent.runtime.memory import MemoryStore\nprint(json.dumps([e["content"] for e in MemoryStore().list_core("user")], ensure_ascii=False))'));
 const active = () => JSON.parse(run('import json\nfrom agent.runtime.memory import MemoryStore\nprint(json.dumps(sorted(r.content for r in MemoryStore().record_store.list_records(status="active")), ensure_ascii=False))'));
@@ -47,6 +49,29 @@ try {
   await dialog.locator('.memory-row.saved', { hasText: '喜欢简短的回答' }).waitFor();
   console.log('PASS the memory page shows the core files with their room and the saved memories');
 
+  const critical = dialog.locator('section').filter({ has: page.getByRole('heading', { name: '必须知道', exact: true }) });
+  await critical.getByRole('heading', { name: '必须知道' }).waitFor({ timeout: 7000 });
+  assert.equal(await critical.getByRole('textbox').count(), 0);
+  await dialog.getByText('常驻段已用 0 / 6000 字', { exact: true }).waitFor();
+  await dialog.getByText('常驻调整：喜欢简短的回答 → 必须知道', { exact: true }).waitFor();
+  const episode = dialog.locator('.memory-row.saved', { hasText: '一次散步' });
+  await episode.locator('.memory-head').click();
+  assert.equal(await episode.getByRole('combobox').count(), 0);
+  const preference = dialog.locator('.memory-row.saved', { hasText: '喜欢简短的回答' });
+  await preference.locator('.memory-head').click();
+  await preference.getByRole('combobox', { name: '常驻' }).selectOption('notes');
+  await preference.getByText('长期笔记', { exact: true }).filter({ visible: true }).first().waitFor();
+  await preference.getByRole('combobox', { name: '常驻' }).selectOption('critical');
+  await critical.getByText('回答尽量简短，先说结论。', { exact: true }).waitFor();
+  await critical.getByRole('button', { name: '改正', exact: true }).click();
+  await critical.getByRole('textbox').fill('答复简短，先给结论。');
+  await critical.getByRole('button', { name: '保存', exact: true }).click();
+  await critical.getByText('答复简短，先给结论。', { exact: true }).waitFor();
+  await critical.getByRole('button', { name: '取消常驻' }).click();
+  await dialog.getByText('常驻段已用 0 / 6000 字', { exact: true }).waitFor();
+  await dialog.locator('.memory-row.saved', { hasText: '答复简短，先给结论。' }).waitFor();
+  console.log('PASS standing usage, group picker and labels, critical correction and demotion reach persistent storage');
+
   await user.locator('.memory-row', { hasText: '称呼：小林' }).getByRole('button', { name: '编辑' }).click();
   await user.getByLabel('编辑这条记忆').fill('称呼：林林');
   await user.getByRole('button', { name: '保存' }).click();
@@ -62,7 +87,7 @@ try {
   await cat.locator('.memory-head').click();
   await cat.getByRole('button', { name: '忘记' }).click();
   await cat.waitFor({ state: 'detached' });
-  assert.deepEqual(active(), ['回答尽量简短，先说结论。']);
+  assert.deepEqual(active(), ['一次散步', '答复简短，先给结论。']);
   await dialog.getByLabel('显示旧版本和已忘记的').check();
   await dialog.locator('.memory-row.saved', { hasText: '养了一只猫' }).getByText('已忘记').waitFor();
   console.log('PASS forgetting a saved memory takes it out of use and keeps it in the history');

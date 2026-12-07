@@ -11,13 +11,15 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from ..approval_time import TimedApprovalRequest
+from ..approval_time import TimedApprovalDecision, TimedApprovalRequest
+from ..approval_inbox import ApprovalError
 from ..hooks import HookRegistry, HookReject
 from ..metrics import runtime_metrics
 from ..tool_failure import ToolFailure
@@ -33,7 +35,9 @@ logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 ApprovalHandler = Callable[[dict[str, Any]], Awaitable[str]]
+ApprovalTier = Literal["manual", "auto", "yolo"]
 ApprovalAuditHandler = Callable[[dict[str, Any]], None | Awaitable[None]]
+ApprovalSnapshotBuilder = Callable[[dict[str, Any], "ToolDef", dict[str, Any]], object | None]
 PermissionCleanup = Callable[[], None]
 ApprovalFormatter = Callable[[dict], dict[str, str]]
 CompletionFinalizer = Callable[
@@ -49,6 +53,17 @@ _APPROVAL_DESCRIPTOR_FIELDS = (
     "approval_question",
 )
 _MAX_APPROVAL_JUSTIFICATION_CHARS = 2_000
+_approval_snapshot: contextvars.ContextVar[tuple[str, object] | None] = contextvars.ContextVar(
+    "approval_snapshot", default=None,
+)
+approval_conversation_scope: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "approval_conversation_scope", default=None,
+)
+
+
+def current_approval_snapshot(request_id: str) -> object | None:
+    snapshot = _approval_snapshot.get()
+    return snapshot[1] if snapshot is not None and snapshot[0] == request_id else None
 
 _OMISSION_MARKER = "\n\n... [middle omitted] ...\n\n"
 # An output over the inline limit reaches the next model request whole and every later one as a
@@ -304,8 +319,48 @@ def _set_tool_timeout_failure(failure: ToolFailure) -> None:
 
 
 @dataclass
-class _YoloState:
-    enabled: bool = False
+class _ApprovalTierState:
+    tier: ApprovalTier = "manual"
+    generation: int = 0
+
+
+class _PrivateReadState:
+    """Conversation-local text returned after automatic model approvals."""
+
+    def __init__(self) -> None:
+        self._returns: deque[bytes] = deque()
+        self._bytes = 0
+
+    def remember(self, text: str) -> None:
+        tail = text.encode("utf-8", errors="replace")[-65_536:]
+        if not tail:
+            return
+        self._returns.append(tail)
+        self._bytes += len(tail)
+        while self._bytes > 65_536:
+            oldest = self._returns.popleft()
+            trim = min(len(oldest), self._bytes - 65_536)
+            self._bytes -= trim
+            if trim < len(oldest):
+                self._returns.appendleft(oldest[trim:])
+
+    def occurs_in(self, args: dict[str, Any]) -> bool:
+        def strings(value: Any):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for key, child in value.items():
+                    yield str(key)
+                    yield from strings(child)
+            elif isinstance(value, (tuple, list)):
+                for child in value:
+                    yield from strings(child)
+
+        windows: set[str] = set()
+        for raw in self._returns:
+            text = raw.decode("utf-8", errors="ignore")
+            windows.update(text[i:i + 24] for i in range(len(text) - 23))
+        return any(value[i:i + 24] in windows for value in strings(args) for i in range(len(value) - 23))
 
 
 class ToolRegistry:
@@ -327,13 +382,16 @@ class ToolRegistry:
         self.hooks = hooks or HookRegistry()
         self.approval_handler: ApprovalHandler | None = None
         self.approval_audit_handler: ApprovalAuditHandler | None = None
+        self.approval_snapshot_builder: ApprovalSnapshotBuilder | None = None
         # Resolved filesystem policy of the registered file tools; runtime
         # bookkeeping uses it to resolve tool-reported paths to the stable
         # identity the capture chain records (M2 review P2).
         self.filesystem_policy: Any | None = None
         # YOLO is a transient bypass. It must not create durable grants,
         # otherwise turning it off would not restore the approval boundary.
-        self._yolo_state = _YoloState()
+        self._approval_tier_state = _ApprovalTierState()
+        self._private_reads: dict[tuple[str, str] | None, _PrivateReadState] = {}
+        self._parent_approval_scope: tuple[str, str] | None = None
         # Resource-scoped session grants shared by independently registered
         # tool families (for example browser_open and fetch_url on one origin).
         self.approved_permission_scopes: set[str] = set()
@@ -418,15 +476,28 @@ class ToolRegistry:
 
     @property
     def yolo(self) -> bool:
-        return self._yolo_state.enabled
+        return self.approval_tier == "yolo"
 
     @yolo.setter
     def yolo(self, enabled: bool) -> None:
-        self._yolo_state.enabled = enabled
+        self.approval_tier = "yolo" if enabled else "manual"
 
-    def share_yolo_with(self, parent: "ToolRegistry") -> None:
-        """Delegates observe the parent's live switch, including revocation."""
-        self._yolo_state = parent._yolo_state
+    @property
+    def approval_tier(self) -> ApprovalTier:
+        return self._approval_tier_state.tier
+
+    @approval_tier.setter
+    def approval_tier(self, tier: ApprovalTier) -> None:
+        if self._approval_tier_state.tier != tier:
+            self._approval_tier_state.tier = tier
+            self._approval_tier_state.generation += 1
+
+    @property
+    def approval_generation(self) -> int:
+        return self._approval_tier_state.generation
+
+    def clear_private_reads(self, scope: tuple[str, str]) -> None:
+        self._private_reads.pop(scope, None)
 
     def share_session_with(self, parent: "ToolRegistry") -> None:
         """Rebound tools keep the parent's policy, hooks, grants and audit sink.
@@ -438,8 +509,13 @@ class ToolRegistry:
         self.policy = parent.policy
         self.hooks = parent.hooks
         self.approval_handler = parent.approval_handler
+        self.approval_snapshot_builder = parent.approval_snapshot_builder
         self.approval_audit_handler = parent.approval_audit_handler
-        self.share_yolo_with(parent)
+        # Delegates observe the parent's live switch, including revocation.
+        self._approval_tier_state = parent._approval_tier_state
+        self._private_reads = parent._private_reads
+        # Keep the spawning conversation when the delegate runs with its own transcript.
+        self._parent_approval_scope = parent._parent_approval_scope or approval_conversation_scope.get()
         self.approved_permission_scopes = parent.approved_permission_scopes
         self._session_policy_allows = parent._session_policy_allows
         self.grants = parent.grants
@@ -460,11 +536,26 @@ class ToolRegistry:
         bypass_yolo: bool = True,
         choices: list[str] | None = None,
         grant_key: str = "",
-    ) -> str | None:
+        private_egress: bool = False,
+        private_read: bool = False,
+        on_decision_source: Callable[[str], None] | None = None,
+    ) -> str | ApprovalError | None:
         if self.yolo and bypass_yolo:
             return "once"
         request_id = uuid.uuid4().hex
         descriptor = self._safe_approval_descriptor(tool.approval_formatter, args)
+        snapshot = None
+        if self.approval_handler is not None and self.approval_snapshot_builder is not None:
+            try:
+                snapshot = self.approval_snapshot_builder({
+                    "request_id": request_id, "call_id": call_id, "tool_name": tool.name, "risk": tool.risk,
+                    "kind": "tool_policy", **descriptor, **(request or {}),
+                    "_private_egress": private_egress,
+                    "_private_read_conversation": private_read,
+                    "_review_workspace": getattr(self.filesystem_policy, "workspace", None),
+                }, tool, args)
+            except Exception as exc:
+                logger.warning("approval shadow snapshot failed error_type=%s", type(exc).__name__)
         payload = {
             "request_id": request_id,
             "call_id": call_id,
@@ -522,17 +613,34 @@ class ToolRegistry:
                     "duration_ms": 0,
                 })
                 return None
-            answer = await self.approval_handler(payload)
+            # Carry the prepared snapshot outside the card's display and persistence contracts.
+            token = _approval_snapshot.set((str(payload["request_id"]), snapshot) if snapshot is not None else None)
+            try:
+                answer = await self.approval_handler(payload)
+            finally:
+                _approval_snapshot.reset(token)
             if isinstance(request, TimedApprovalRequest) and not request.record_decision_time(answer):
                 answer = "deny"
             raw_decision = str(answer).strip().lower()
             if raw_decision in offered and raw_decision in DECISIONS:
+                if on_decision_source is not None and isinstance(answer, TimedApprovalDecision):
+                    on_decision_source(answer.source)
                 decision = raw_decision
             elif not has_draft and not payload.get("human_only") and raw_decision in {"task", "session", "always"} and "once" in offered:
                 # A frontend may not broaden what the card offered: the exact call at most.
                 decision = "once"
             else:
                 decision = "deny"
+        except ApprovalError as exc:
+            if exc.code != "approval_already_closed":
+                await self._audit_approval({
+                    "type": "approval_decided", "request_id": request_id, "call_id": call_id, "tool_name": tool.name,
+                    "decision": {"approval_timeout": "timed_out", "auto_review_denied": "auto_denied"}.get(exc.code, "error"),
+                    "error_type": exc.code,
+                    "source": "timer" if exc.code == "approval_timeout" else "backend",
+                    "duration_ms": int((time.time() - asked_at) * 1000),
+                })
+            return exc
         except BaseException as exc:
             await self._audit_approval({
                 "type": "approval_decided",
@@ -1267,6 +1375,8 @@ class ToolRegistry:
         # When the current timed attempt began, to tell this registry's own
         # deadline from a TimeoutError raised by a shorter wait inside the tool.
         timed_attempt_started: float | None = None
+        conversation = self._parent_approval_scope or approval_conversation_scope.get()
+        private_approval: _PrivateReadState | None = None
 
         async def finalize(result: dict) -> dict:
             # Only the tool's registered completion finalizer can attest that this
@@ -1292,9 +1402,24 @@ class ToolRegistry:
                 self.persistence_safe_result(tool, result),
                 tool,
             )
+            if private_approval is not None:
+                text = result.get("fresh_output") or result.get("output") or result.get("error") or ""
+                private_approval.remember(str(text))
             return result
 
-        interactive_decision: str | None = None
+        async def approval_failure(answer: ApprovalError | str | None, reason: str, detail: str) -> dict:
+            if isinstance(answer, ApprovalError):
+                code, message, error = answer.code, str(answer), str(answer)
+            elif answer is None:
+                code, message = "approval_required", reason
+                error = f"[ToolApprovalRequired] {reason}" + (f". {detail}" if detail else "")
+            else:
+                code, message = "approval_denied", f"User denied approval for {name}"
+                error = f"[ToolApprovalDenied] {message}"
+            report("denied" if code == "approval_denied" else "blocked", status="failed", message=message)
+            return await finalize({"output": "", "error": error, "risk": tool.risk, "code": code,
+                                   "error_type": code, "recoverable": code == "approval_required"})
+
         policy_reason = ""
         permission_cleanup: PermissionCleanup | None = None
         permission_args: dict[str, Any] | None = None
@@ -1404,182 +1529,174 @@ class ToolRegistry:
                     "recoverable": False,
                 })
 
-            permission_args = dict(args)
-            permission_args["__permission_call_id"] = permission_call_id
-            if execution_origin:
-                permission_args["__execution_origin"] = execution_origin
-            if agent_reason:
-                permission_args["__approval_justification"] = agent_reason
-            authoritative, exact_permission_request = await self._exact_approval(tool, permission_args)
+            async def authorize_validated_call() -> dict | None:
+                nonlocal permission_args, permission_cleanup, policy_reason
+                interactive_decision: str | None = None
+                decision_source = ""
+                approval_asked = False
+                private_read = self.approval_tier == "auto" and conversation in self._private_reads
+                permission_args = dict(args)
+                permission_args["__permission_call_id"] = permission_call_id
+                if execution_origin:
+                    permission_args["__execution_origin"] = execution_origin
+                if agent_reason:
+                    permission_args["__approval_justification"] = agent_reason
+                authoritative, exact_permission_request = await self._exact_approval(tool, permission_args)
 
-            # Authorization happens only after transform hooks and structural argument
-            # validation, so malformed/incomplete actions can never trigger an
-            # approval prompt.
-            report("authorizing")
-            allowed_by_policy, policy_reason = self.policy.authorize(
-                name,
-                tool.risk,
-                tool.approval,
-                args=args,
-            )
-            if allowed_by_policy and hook_decision.kind == "ask":
-                allowed_by_policy = False
-                policy_reason = hook_decision.reason or "approval requested by tool decision hook"
-            if not allowed_by_policy:
-                hard_denied = (
-                    policy_reason.startswith("Denied by rule:")
-                    or "is denied for this process" in policy_reason
+                # Authorization happens only after transform hooks and structural argument
+                # validation, so malformed/incomplete actions can never trigger an
+                # approval prompt.
+                report("authorizing")
+                private_reads = None
+                if self.approval_tier == "auto" and tool.risk == "network":
+                    private_reads = self._private_reads.get(conversation)
+                private_egress = private_reads is not None and private_reads.occurs_in(args)
+
+                def observe_source(source: str) -> None:
+                    nonlocal decision_source, private_approval
+                    decision_source = source
+                    if tool.risk != "network" and source == "auto_model":
+                        private_approval = self._private_reads.get(conversation)
+                        if private_approval is None:
+                            private_approval = self._private_reads[conversation] = _PrivateReadState()
+
+                async def ask_approval(**options: Any) -> str | ApprovalError | None:
+                    nonlocal approval_asked
+                    approval_asked = True
+                    return await self._request_approval(
+                        call_id=call_id, tool=tool, args=args, agent_reason=agent_reason,
+                        private_egress=private_egress, private_read=private_read,
+                        on_decision_source=observe_source, **options,
+                    )
+
+                allowed_by_policy, policy_reason = self.policy.authorize(
+                    name,
+                    tool.risk,
+                    tool.approval,
+                    args=args,
                 )
-                if hard_denied:
-                    report("blocked", status="failed", message=policy_reason)
-                    return await finalize({
-                        "output": "",
-                        "error": f"[ToolDenied] {policy_reason}",
-                        "risk": tool.risk,
-                        "code": "sandbox_denied",
-                        "error_type": "policy_denied",
-                        "recoverable": False,
-                    })
-                hook_ask = hook_decision.kind == "ask"
-                call_scope = policy_call_scope(name, args)
-                policy_keys = request_keys(name, None, call_scope)
-                covered = "" if hook_ask or authoritative else self.grants.covering(policy_keys, task_id)
-                if authoritative:
-                    policy_reason = f"{policy_reason}; exact permission is authoritative"
-                elif covered:
-                    # Allowed earlier for this task, this conversation or always; still one call at a time.
-                    policy_reason = f"{covered} approval"
-                    report("approved", message=policy_reason)
-                else:
-                    report("awaiting_approval", message=policy_reason)
-                    approval_started = time.perf_counter()
-                    policy_rule = "" if hook_ask else rule_key(name, None, call_scope)
-                    decision = await self._request_approval(
-                        call_id=call_id,
-                        tool=tool,
-                        args=args,
-                        reason=policy_reason,
-                        agent_reason=agent_reason,
-                        choices=self._approval_choices(tool, None, task_id, consequential=False, rule=policy_rule,
-                                                       hook_ask=hook_ask),
-                        grant_key=policy_rule,
+                if allowed_by_policy and hook_decision.kind == "ask":
+                    allowed_by_policy = False
+                    policy_reason = hook_decision.reason or "approval requested by tool decision hook"
+                if not allowed_by_policy:
+                    hard_denied = (
+                        policy_reason.startswith("Denied by rule:")
+                        or "is denied for this process" in policy_reason
                     )
-                    runtime_metrics.observe(
-                        "approval_wait_ms",
-                        (time.perf_counter() - approval_started) * 1000,
-                    )
-                    if decision is None:
+                    if hard_denied:
                         report("blocked", status="failed", message=policy_reason)
                         return await finalize({
                             "output": "",
-                            "error": (
-                                f"[ToolApprovalRequired] {policy_reason}. "
-                                f"Run /permissions allow {name} and retry."
-                            ),
+                            "error": f"[ToolDenied] {policy_reason}",
                             "risk": tool.risk,
-                            "code": "approval_required",
-                            "error_type": "approval_required",
-                            "recoverable": True,
-                        })
-                    if decision == "deny":
-                        message = f"User denied approval for {name}"
-                        report("denied", status="failed", message=message)
-                        return await finalize({
-                            "output": "",
-                            "error": f"[ToolApprovalDenied] {message}",
-                            "risk": tool.risk,
-                            "code": "approval_denied",
-                            "error_type": "approval_denied",
+                            "code": "sandbox_denied",
+                            "error_type": "policy_denied",
                             "recoverable": False,
                         })
-                    if decision in {"task", "session", "always"}:
-                        summary = ", ".join(f"{key}={value}" for key, value in
-                                            self._safe_argument_summary(self.persistence_safe_args(tool, args)).items())
-                        self.grants.remember(decision, policy_keys[:1], task_id=task_id, rule=policy_rule,
-                                             label=f"{name}：{summary}"[:300] if summary else name, tool=name)
-                    interactive_decision = decision
-                    policy_reason = f"interactive {decision} approval"
-                    report("approved", message=policy_reason)
-
-            if tool.permission_check is not None and (
-                authoritative or not self.yolo
-            ):
-                permission_request = (
-                    exact_permission_request
-                    if authoritative
-                    else tool.permission_check(permission_args)
-                )
-                if inspect.isawaitable(permission_request):
-                    permission_request = await permission_request
-                if permission_request is not None:
-                    reason = str(permission_request.get("reason") or f"{name} requires approval")
-                    has_draft = "draft" in permission_request
-                    yolo_eligible = self._yolo_eligible(tool, permission_request, authoritative)
-                    auto_grant = self.yolo and authoritative and yolo_eligible
-                    # Sending, paying, deleting, publishing: decided per call, whatever was allowed before.
-                    consequential = has_draft or bool(permission_request.get("human_only") or permission_request.get("consequential"))
-                    covered = "" if auto_grant or consequential or tool.owns_session_grants else \
-                        self.grants.covering(request_keys(name, permission_request), task_id)
-                    if not auto_grant and not covered:
-                        report("awaiting_approval", message=reason)
-                    if auto_grant or covered:
-                        decision = "once"
-                    elif interactive_decision and not authoritative and not has_draft:
-                        decision = "once" if consequential and interactive_decision != "deny" else interactive_decision
+                    hook_ask = hook_decision.kind == "ask"
+                    call_scope = policy_call_scope(name, args)
+                    policy_keys = request_keys(name, None, call_scope)
+                    covered = "" if hook_ask or authoritative else self.grants.covering(policy_keys, task_id)
+                    if authoritative:
+                        policy_reason = f"{policy_reason}; exact permission is authoritative"
+                    elif covered:
+                        # Allowed earlier for this task, this conversation or always; still one call at a time.
+                        policy_reason = f"{covered} approval"
+                        report("approved", message=policy_reason)
                     else:
+                        report("awaiting_approval", message=policy_reason)
                         approval_started = time.perf_counter()
-                        permission_rule = "" if consequential or tool.owns_session_grants else \
-                            rule_key(name, permission_request)
-                        decision = await self._request_approval(
-                            call_id=call_id,
-                            tool=tool,
-                            args=args,
-                            reason=reason,
-                            agent_reason=agent_reason,
-                            request=permission_request,
-                            bypass_yolo=yolo_eligible,
-                            choices=self._approval_choices(tool, permission_request, task_id,
-                                                           consequential=consequential, rule=permission_rule),
-                            grant_key=permission_rule,
+                        policy_rule = "" if hook_ask else rule_key(name, None, call_scope)
+                        decision = await ask_approval(
+                            reason=policy_reason,
+                            choices=self._approval_choices(tool, None, task_id, consequential=False, rule=policy_rule,
+                                                           hook_ask=hook_ask),
+                            grant_key=policy_rule,
                         )
                         runtime_metrics.observe(
                             "approval_wait_ms",
                             (time.perf_counter() - approval_started) * 1000,
                         )
-                    if decision is None:
-                        report("blocked", status="failed", message=reason)
-                        detail = str(permission_request.get("detail") or "").strip()
-                        return await finalize({
-                            "output": "",
-                            "error": f"[ToolApprovalRequired] {reason}" + (f". {detail}" if detail else ""),
-                            "risk": tool.risk,
-                            "code": "approval_required",
-                            "error_type": "approval_required",
-                            "recoverable": True,
-                        })
-                    if decision == "deny":
-                        message = f"User denied approval for {name}"
-                        report("denied", status="failed", message=message)
-                        return await finalize({
-                            "output": "",
-                            "error": f"[ToolApprovalDenied] {message}",
-                            "risk": tool.risk,
-                            "code": "approval_denied",
-                            "error_type": "approval_denied",
-                            "recoverable": False,
-                        })
-                    if tool.permission_grant is None:
-                        raise RuntimeError(f"{name} requested approval without a permission grant handler")
-                    # The handler applies this call's grant; broader ones are the ledger's, per conversation.
-                    permission_cleanup = tool.permission_grant(
-                        args, permission_request, decision if tool.owns_session_grants else "once")
-                    if not tool.owns_session_grants and decision in {"task", "session", "always"}:
-                        self.grants.remember(
-                            decision, granted_keys(name, permission_request), task_id=task_id,
-                            rule=rule_key(name, permission_request), label=self._grant_label(tool, permission_request),
-                            tool=name)
-                    source = "YOLO automatic" if auto_grant else covered or "interactive"
-                    report("approved", message=f"{source} {decision} approval")
+                        if not isinstance(decision, str) or decision == "deny":
+                            return await approval_failure(decision, policy_reason, f"Run /permissions allow {name} and retry.")
+                        if decision in {"task", "session", "always"}:
+                            summary = ", ".join(f"{key}={value}" for key, value in
+                                                self._safe_argument_summary(self.persistence_safe_args(tool, args)).items())
+                            self.grants.remember(decision, policy_keys[:1], task_id=task_id, rule=policy_rule,
+                                                 label=f"{name}：{summary}"[:300] if summary else name, tool=name)
+                        interactive_decision = decision
+                        policy_reason = f"interactive {decision} approval"
+                        report("approved", message=policy_reason)
+
+                if tool.permission_check is not None and (
+                    authoritative or not self.yolo
+                ):
+                    permission_request = (
+                        exact_permission_request
+                        if authoritative
+                        else tool.permission_check(permission_args)
+                    )
+                    if inspect.isawaitable(permission_request):
+                        permission_request = await permission_request
+                    if permission_request is not None:
+                        reason = str(permission_request.get("reason") or f"{name} requires approval")
+                        has_draft = "draft" in permission_request
+                        yolo_eligible = self._yolo_eligible(tool, permission_request, authoritative)
+                        auto_grant = self.yolo and authoritative and yolo_eligible
+                        # Sending, paying, deleting, publishing: decided per call, whatever was allowed before.
+                        consequential = has_draft or bool(permission_request.get("human_only") or permission_request.get("consequential"))
+                        policy_auto_allowed = decision_source in ("auto_model", "auto_rule")
+                        covered = ""
+                        if not (auto_grant or consequential or tool.owns_session_grants or policy_auto_allowed):
+                            covered = self.grants.covering(request_keys(name, permission_request), task_id)
+                        if not auto_grant and not covered:
+                            report("awaiting_approval", message=reason)
+                        if auto_grant or covered:
+                            decision = "once"
+                        elif interactive_decision and not (authoritative or has_draft or policy_auto_allowed):
+                            decision = "once" if consequential and interactive_decision != "deny" else interactive_decision
+                        else:
+                            approval_started = time.perf_counter()
+                            permission_rule = "" if consequential or tool.owns_session_grants else \
+                                rule_key(name, permission_request)
+                            decision = await ask_approval(
+                                reason=reason,
+                                request=permission_request,
+                                bypass_yolo=yolo_eligible,
+                                choices=self._approval_choices(tool, permission_request, task_id,
+                                                               consequential=consequential, rule=permission_rule),
+                                grant_key=permission_rule,
+                            )
+                            runtime_metrics.observe(
+                                "approval_wait_ms",
+                                (time.perf_counter() - approval_started) * 1000,
+                            )
+                        if not isinstance(decision, str) or decision == "deny":
+                            return await approval_failure(decision, reason, str(permission_request.get("detail") or "").strip())
+                        if tool.permission_grant is None:
+                            raise RuntimeError(f"{name} requested approval without a permission grant handler")
+                        # The handler applies this call's grant; broader ones are the ledger's, per conversation.
+                        permission_cleanup = tool.permission_grant(
+                            args, permission_request, decision if tool.owns_session_grants else "once")
+                        if not tool.owns_session_grants and decision in {"task", "session", "always"}:
+                            self.grants.remember(
+                                decision, granted_keys(name, permission_request), task_id=task_id,
+                                rule=rule_key(name, permission_request), label=self._grant_label(tool, permission_request),
+                                tool=name)
+                        source = "YOLO automatic" if auto_grant else covered or "interactive"
+                        report("approved", message=f"{source} {decision} approval")
+
+                if private_reads is not None and not approval_asked and self.approval_tier == "auto":
+                    reason = "Network operation following an automatically approved tool call"
+                    report("awaiting_approval", message=reason)
+                    decision = await ask_approval(reason=reason, choices=["once", "deny"])
+                    if not isinstance(decision, str) or decision == "deny":
+                        return await approval_failure(decision, reason, "")
+                    report("approved", message="once approval")
+                return None
+
+            if (rejected := await authorize_validated_call()) is not None:
+                return rejected
 
             with trace_span("agent.tool", {
                 "agent.tool.name": name,

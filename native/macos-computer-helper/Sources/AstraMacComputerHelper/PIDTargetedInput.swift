@@ -621,7 +621,7 @@ final class PIDTargetedActionExecutor {
                 endPoint: try screenPoint(local: CGPoint(x: endX, y: endY), expected: expected),
                 safeRegion: safeRegion
             )
-        case .press, .text:
+        case .press, .open, .text:
             throw PIDTargetedActionFailure.compatibilityDisabled
         }
     }
@@ -736,7 +736,7 @@ final class PIDTargetedActionExecutor {
                 lease: lease,
                 deadline: deadline
             )
-        case .press, .text:
+        case .press, .open, .text:
             throw PIDTargetedActionFailure.compatibilityDisabled
         }
     }

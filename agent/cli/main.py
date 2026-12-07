@@ -88,6 +88,7 @@ from .render import render_text, render_tool_block, StreamRenderer, ReasoningRen
 from .search_preferences import SEARCH_PROVIDERS, resolve_startup_search_provider, save_selected_search_provider
 
 from .sessions import (
+    ChannelSessionReadOnly,
     SessionNameError,
     delete_session,
     export_session_markdown,
@@ -97,6 +98,7 @@ from .sessions import (
     session_msg_count,
     startup_session_path,
     session_path,
+    writable_session_path,
 )
 
 def _resolve_context_limit_simple(model: str, configured_limit: int | None = None) -> int:
@@ -499,7 +501,7 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
 
             elif arg:
                 target = arg
-                target_path = session_path(target)
+                target_path = writable_session_path(target)
                 exists = session_exists(target)
                 here = "--here" in parts[2:]
                 decision = conversation_folder.decide(target_path, conversation_folder.current_folder(), here=here)
@@ -1017,7 +1019,11 @@ async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str)
         auto_compact_token_limit=llm_config.auto_compact_token_limit,
     )
     agent.llm.config.context_limit = limit
-    initial_session_path = startup_session_path()
+    try:
+        initial_session_path = startup_session_path()
+    except ChannelSessionReadOnly as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from exc
     folder_decision = conversation_folder.decide(
         initial_session_path, conversation_folder.current_folder(), move_from="", system=False)
     if folder_decision.status == "refuse":

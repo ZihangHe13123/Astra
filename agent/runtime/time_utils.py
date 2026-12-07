@@ -37,6 +37,17 @@ def current_datetime(timezone_name: str | None = None):
         return datetime.now().astimezone()
 
 
+def user_zone() -> ZoneInfo | None:
+    """The configured ``AGENT_TIMEZONE``, or ``None`` for the system's local time."""
+    name = os.getenv("AGENT_TIMEZONE", "").strip()
+    if not name:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
 def weekday_label(value: date) -> str:
     """Locale-independent weekday for an already resolved local date."""
     return "周" + "一二三四五六日"[value.weekday()]

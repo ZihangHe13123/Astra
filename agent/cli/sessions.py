@@ -6,8 +6,10 @@ import os
 import re
 import time
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 
+from agent.runtime.session_journal import move_journal_file
 from agent.runtime.session_store import SessionStore
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
@@ -42,8 +44,12 @@ def _scan_session_mtimes(
     include_header: bool = False,
     include_artifacts: bool = False,
     path_for_branch=None,
+    stores: dict[str, SessionStore] | None = None,
 ) -> dict[str, float]:
-    """Scan one session mode directory in a single os.scandir pass."""
+    """Scan one session mode directory in a single os.scandir pass.
+
+    `stores` receives the SessionStore built for each conversation with branch state, for reuse.
+    """
     modified: dict[str, float] = {}
     header_mtimes: dict[str, float] = {}
     has_branches = False
@@ -175,6 +181,8 @@ def _scan_session_mtimes(
                         continue
                     for canonical in targets:
                         store = SessionStore(path_for_branch(canonical))
+                        if stores is not None:
+                            stores[canonical] = store
                         paths = (
                             store.related_paths()
                             if include_artifacts
@@ -192,6 +200,18 @@ def _scan_session_mtimes(
 
 class SessionNameError(ValueError):
     pass
+
+
+class ChannelSessionReadOnly(SessionNameError):
+    code = "channel_session_read_only"
+
+    def __init__(self):
+        super().__init__("这是微信/QQ 对话，只能在对应渠道里回复；可以在桌面只读查看历史")
+
+
+def require_writable_session_name(name: str) -> None:
+    if name.strip().casefold().startswith("channel_"):
+        raise ChannelSessionReadOnly()
 
 
 def validate_session_name(name: str) -> str:
@@ -232,7 +252,7 @@ def create_session_name(seed: str) -> str:
 def startup_session_path() -> Path:
     name = os.getenv("AGENT_SESSION", "").strip()
     if name:
-        return session_path(name)
+        return writable_session_path(name)
     # A backend process owns its default session. Include the PID so two CLI
     # windows started during the same second cannot accidentally share the
     # same append-only session files.
@@ -248,10 +268,18 @@ def session_path(name: str) -> Path:
     return path
 
 
+def writable_session_path(name: str, resolve_name: Callable[[str], Path] = session_path) -> Path:
+    require_writable_session_name(name)
+    path = resolve_name(name)
+    require_writable_session_name(path.stem)
+    return path
+
+
 def api_session_path(session_id: str) -> Path:
     """Return the durable path for one validated OpenAI API conversation."""
     safe = validate_api_session_id(session_id)
-    return session_path(f"session_api_{safe}")
+    require_writable_session_name(safe)
+    return writable_session_path(f"session_api_{safe}")
 
 
 def create_bar_session_name() -> str:
@@ -288,7 +316,7 @@ def bar_session_msg_count(name: str) -> int:
     if not store.exists:
         return 0
     try:
-        return len(store.load().get("messages", []))
+        return len(store.load(readonly=True).get("messages", []))
     except KeyError:
         return 0
 
@@ -332,7 +360,7 @@ def minimal_session_msg_count(name: str) -> int:
     if not store.exists:
         return 0
     try:
-        return len(store.load().get("messages", []))
+        return len(store.load(readonly=True).get("messages", []))
     except KeyError:
         return 0
 
@@ -353,7 +381,7 @@ def session_msg_count(name: str) -> int:
     if not store.exists:
         return 0
     try:
-        data = store.load()
+        data = store.load(readonly=True)
         return len(data.get("messages", []))
     except KeyError:
         return 0
@@ -375,7 +403,7 @@ def export_session_markdown(name: str) -> Path:
 
 def rename_session(old_name: str, new_name: str) -> None:
     from agent.ui.session_ownership import claim_session
-    leases = [claim_session(path) for path in sorted((session_path(old_name), session_path(new_name)))]
+    leases = [claim_session(path) for path in sorted((writable_session_path(old_name), writable_session_path(new_name)))]
     try:
         _rename_session(old_name, new_name)
     finally:
@@ -412,7 +440,10 @@ def _rename_session(old_name: str, new_name: str) -> None:
     for old_path, new_path in pairs:
         if old_path.exists():
             new_path.parent.mkdir(parents=True, exist_ok=True)
-            old_path.rename(new_path)
+            if old_path in {old_store.jsonl_path, old_store.legacy_path} or old_path.name.endswith((".conv.json", ".conv.jsonl")):
+                move_journal_file(old_path, new_path)
+            else:
+                old_path.rename(new_path)
 
 
 def delete_session(name: str) -> None:

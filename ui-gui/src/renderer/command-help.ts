@@ -10,7 +10,7 @@ export const names: Record<string, string> = {
   tools:"可用工具", browser:"浏览器控制", computer:"电脑控制", conclave:"专家研究", appshot:"窗口捕获", tasks:"任务", budget:"时间预算",
   resume:"恢复任务", cancel:"停止任务", goal:"目标", today:"今日任务", session:"会话管理", handoff:"交接", theme:"外观", timeline:"时间线", voice:"语音朗读",
   health:"运行健康", doctor:"诊断", diagnostics:"诊断详情", maintenance:"维护", sandbox:"沙箱", "vision-tiles":"图像分块",
-  "context-index":"上下文索引", mcp:"MCP 集成", yolo:"权限模式", permissions:"工具权限", reload:"热重载", reconnect:"重新连接",
+  "context-index":"上下文索引", mcp:"MCP 集成", approval:"审批档位", yolo:"权限模式", permissions:"工具权限", reload:"热重载", reconnect:"重新连接",
   restart:"受控重启", wakeup:"会话提醒", peers:"会话互通", help:"帮助",
 };
 const descriptions: Record<string, string> = {
@@ -25,7 +25,7 @@ const descriptions: Record<string, string> = {
   theme:"选择界面外观", timeline:"显示或隐藏消息时间", voice:"朗读回复：开关、停止、选择音色或试听", health:"查看运行健康报告", doctor:"讨论诊断与修复；--raw 查看原始报告",
   diagnostics:"解释运行状态；--raw 查看原始快照", maintenance:"预览或执行运行数据维护", sandbox:"查看或切换 Docker 隔离",
   "vision-tiles":"查看或切换 DeepSeek 原始像素图像分块", "context-index":"设置历史上下文建议", mcp:"查看 MCP 服务器与工具状态",
-  yolo:"切换工具审批，也可指定 on / off / status", permissions:"打开工具审批与对话模式设置", reload:"重新加载代码、人格、技能或模型配置",
+  approval:"选择按需审批、自动审批试用档或完全访问", yolo:"切换工具审批，也可指定 on / off / status", permissions:"打开工具审批与对话模式设置", reload:"重新加载代码、人格、技能或模型配置",
   reconnect:"重新连接已断开的会话后端", restart:"当前工作交付后受控重启后端", wakeup:"查看、取消或设置会话提醒", peers:"查看本机其他 Astra 会话和往来任务；name 可给本会话改名", help:"打开全部命令与功能",
 };
 const usage: Record<string, string> = {

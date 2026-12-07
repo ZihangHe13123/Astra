@@ -1,3 +1,4 @@
+import AppKit
 @preconcurrency import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -54,6 +55,9 @@ struct AXNode {
     let children: [AXNode]
     let sourceElement: AXUIElement?
     let childrenTruncated: Bool
+    var saveRowPath: SaveRowPath?
+    var keyEquivalent: MenuKeyEquivalent?
+    var omittedChildren: Int?
 
     init(
         role: String,
@@ -102,6 +106,9 @@ struct SerializedAXNode {
     let children: [SerializedAXNode]
     let sourceElement: AXUIElement?
     var childrenTruncated: Bool = false
+    var saveRowPath: SaveRowPath?
+    var keyEquivalent: MenuKeyEquivalent?
+    var omittedChildren: Int?
 
     func asJSON() -> JSONValue {
         var result: [String: JSONValue] = [
@@ -110,6 +117,11 @@ struct SerializedAXNode {
             "bounds": CGRectJSON.encode(bounds),
             "element_ref": .string(elementRef.wireValue),
         ]
+        if let saveRowPath {
+            result["local_path"] = .string(saveRowPath.path)
+            result["local_kind"] = .string(saveRowPath.kind)
+        }
+        if let keyEquivalent { result["key_equivalent"] = keyEquivalent.json }
         if let subrole { result["subrole"] = .string(subrole) }
         if let label { result["label"] = .string(label) }
         if let title { result["title"] = .string(title) }
@@ -128,6 +140,7 @@ struct SerializedAXNode {
         if let focused { result["focused"] = .bool(focused) }
         if !actions.isEmpty { result["actions"] = .array(actions.map(JSONValue.string)) }
         if !children.isEmpty { result["children"] = .array(children.map { $0.asJSON() }) }
+        if let omittedChildren { result["omitted_children"] = .number(Double(omittedChildren)) }
         if childrenTruncated { result["children_truncated"] = .bool(true) }
         return .object(result)
     }
@@ -182,7 +195,8 @@ struct SerializedAXTree {
             subrole: node.subrole,
             enabled: node.enabled,
             actions: node.actions,
-            childReferences: node.children.map(\.elementRef.wireValue)
+            childReferences: node.children.map(\.elementRef.wireValue),
+            saveRowPath: node.saveRowPath
         )
         for child in node.children { collect(child, into: &values) }
     }
@@ -232,6 +246,7 @@ struct SnapshotElement {
     let enabled: Bool?
     let actions: [String]
     let childReferences: [String]
+    let saveRowPath: SaveRowPath?
 
     init(
         element: AXUIElement?,
@@ -240,7 +255,7 @@ struct SnapshotElement {
         subrole: String? = nil,
         enabled: Bool? = nil,
         actions: [String] = [],
-        childReferences: [String] = []
+        childReferences: [String] = [], saveRowPath: SaveRowPath? = nil
     ) {
         self.element = element
         self.bounds = bounds
@@ -249,6 +264,7 @@ struct SnapshotElement {
         self.enabled = enabled
         self.actions = actions
         self.childReferences = childReferences
+        self.saveRowPath = saveRowPath
     }
 }
 
@@ -416,7 +432,10 @@ enum AXSerializer {
                 elementRef: ElementReference(snapshotID: snapshotID, ordinal: ordinal),
                 children: children,
                 sourceElement: node.sourceElement,
-                childrenTruncated: node.childrenTruncated || children.count < node.children.count
+                childrenTruncated: node.childrenTruncated || children.count < node.children.count,
+                saveRowPath: node.saveRowPath,
+                keyEquivalent: node.keyEquivalent,
+                omittedChildren: node.omittedChildren
             ), used)
         }
 
@@ -1469,12 +1488,36 @@ protocol AXNodeAttributeProvider: AnyObject {
     func actions() -> [BoundedAXStringResult]
     func children(remaining: Int) -> [any AXNodeAttributeProvider]
     func sourceElement() -> AXUIElement?
+    func visibleColumnChildren(remaining: Int) -> (children: [any AXNodeAttributeProvider], omitted: Int)?
+    func fileURL() -> URL?
+    func fileProperties(_ url: URL) -> (directory: Bool, package: Bool, local: Bool)?
     /// Whether the last `children(remaining:)` left out children that are off screen.
     var omittedOffscreenChildren: Bool { get }
 }
 
 extension AXNodeAttributeProvider {
+    func visibleColumnChildren(remaining: Int) -> (children: [any AXNodeAttributeProvider], omitted: Int)? { nil }
+    func fileURL() -> URL? { nil }
+    func fileProperties(_ url: URL) -> (directory: Bool, package: Bool, local: Bool)? { saveRowProperties(url) }
     var omittedOffscreenChildren: Bool { false }
+}
+
+/// The order of AXVisibleChildren / AXSelectedChildren is not an ordering proof.
+/// Use pages of AXChildren references to order their union without reading hidden rows.
+func orderedSaveColumnRows<Element: Hashable>(
+    count: Int, visible: [Element], selected: [Element], children: (Range<Int>) -> [Element]?
+) -> [Element]? {
+    guard count > 60 else { return nil }
+    var wanted = Set(visible).union(selected)
+    var result: [Element] = []
+    var index = 0
+    while !wanted.isEmpty && index < count {
+        let end = index + min(128, count - index)
+        guard let page = children(index..<end), page.count == end - index else { return nil }
+        for row in page where wanted.remove(row) != nil { result.append(row) }
+        index = end
+    }
+    return wanted.isEmpty ? result : nil
 }
 
 /// A table's children with its off-screen rows left out, in their original order. Nothing is
@@ -1542,20 +1585,69 @@ func insertingFocusedBranch<Element>(
     return [branch] + children
 }
 
+/// Column ancestry is carried down a whole tree. For a subtree, seed it once
+/// from the native parent chain so that starting at a list or row gives the same facts.
+struct SaveBrowserAncestry {
+    var insideBrowser = false
+    var parentIsList = false
+    var isFinder = false
+    var parentIsFinderTable = false
+
+    func below(_ role: String) -> Self {
+        Self(insideBrowser: insideBrowser || role == kAXBrowserRole, parentIsList: role == kAXListRole,
+             isFinder: isFinder, parentIsFinderTable: isFinder && [kAXOutlineRole, kAXTableRole].contains(role))
+    }
+
+    static func above(_ root: AXUIElement, isFinder: Bool = false) -> Self {
+        var ancestry = Self(isFinder: isFinder)
+        var node = root
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(root, &owner) == .success else { return ancestry }
+        for depth in 0..<32 {
+            guard let parent = observedAXParent(node), !CFEqual(parent, node) else { break }
+            var pid: pid_t = 0
+            guard AXUIElementGetPid(parent, &pid) == .success, pid == owner else { break }
+            let role = AXNodeReader.stringAttribute(parent, kAXRoleAttribute)
+            guard role.status == .complete, let name = role.value,
+                  name != kAXWindowRole, name != kAXSheetRole, name != kAXApplicationRole else { break }
+            if depth == 0 { ancestry = ancestry.below(name) }
+            if name == kAXBrowserRole { ancestry.insideBrowser = true; break }
+            node = parent
+        }
+        return ancestry
+    }
+}
+
 enum AXNodeReader {
+    static func liveSaveRowPath(_ row: AXUIElement, finderList: Bool = false) -> SaveRowPath? {
+        let provider = SystemAXNodeAttributeProvider(element: row, recoverFocusedBranch: false)
+        return finderList ? finderListRowPath(provider) : saveBrowserRowPath(provider)
+    }
+    static func finderColumnFilename(_ row: AXUIElement, directory: SaveRowPath) -> AXUIElement? {
+        guard let children = completeAXElementArray(row, attribute: kAXChildrenAttribute, maximum: maximumAXNodes) else { return nil }
+        let fields = children.filter { stringAttribute($0, kAXRoleAttribute).value == kAXTextFieldRole }
+        guard fields.count == 1, let field = fields.first,
+              actionNameResults(field).completeNames?.contains(kAXOpenAction as String) == true,
+              let live = liveSaveRowPath(field), directory.matchesDirectory(live) else { return nil }
+        return field
+    }
+
     static func read(
         root: AXUIElement,
         windowBounds: CGRect,
         maximumDepth: Int = maximumAXDepth,
         recoverFocusedBranch: Bool = false,
+        subtree: Bool = false,
         budget: AXObservationBudget? = nil
     ) -> AXNode {
         let restore = budget?.install()
         defer { restore?() }
+        let finder = observedAXPID(root).flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier } == "com.apple.finder"
         let tree = read(
             provider: SystemAXNodeAttributeProvider(element: root, recoverFocusedBranch: recoverFocusedBranch),
             windowBounds: windowBounds,
             maximumDepth: maximumDepth,
+            browser: subtree ? .above(root, isFinder: finder) : .init(isFinder: finder),
             budget: budget
         )
         PopupAXDiagnostics.recordIfNeeded(root: root, tree: tree, windowBounds: windowBounds)
@@ -1566,6 +1658,7 @@ enum AXNodeReader {
         provider: any AXNodeAttributeProvider,
         windowBounds: CGRect,
         maximumDepth: Int = maximumAXDepth,
+        browser: SaveBrowserAncestry = .init(),
         budget: AXObservationBudget? = nil
     ) -> AXNode {
         let restore = budget?.install()
@@ -1576,6 +1669,7 @@ enum AXNodeReader {
             windowBounds: windowBounds,
             depth: 0,
             maximumDepth: max(1, min(maximumDepth, maximumAXTraversalDepth)),
+            browser: browser,
             state: &state
         )
     }
@@ -1622,6 +1716,7 @@ enum AXNodeReader {
         windowBounds: CGRect,
         depth: Int,
         maximumDepth: Int,
+        browser: SaveBrowserAncestry,
         state: inout ReadState
     ) -> AXNode {
         // Read role/subrole before the value. AX secure fields frequently use
@@ -1640,20 +1735,25 @@ enum AXNodeReader {
         let elementBounds = state.budget?.available != false ? provider.bounds() : .zero
         state.visited += 1
         var children: [AXNode] = []
+        var omittedChildren: Int?
         var childrenTruncated = depth + 1 >= maximumDepth || state.visited >= maximumAXNodes || state.budget?.available == false
         if !childrenTruncated {
             let remaining = maximumAXNodes - state.visited
-            for child in provider.children(remaining: remaining).prefix(remaining) {
+            let column = browser.insideBrowser && role == kAXListRole ? provider.visibleColumnChildren(remaining: remaining) : nil
+            omittedChildren = column?.omitted
+            let visible = column?.children ?? provider.children(remaining: remaining)
+            for child in visible.prefix(remaining) {
                 guard state.visited < maximumAXNodes, state.budget?.available != false else { childrenTruncated = true; break }
                 children.append(read(
                     provider: child,
                     windowBounds: windowBounds,
                     depth: depth + 1,
                     maximumDepth: maximumDepth,
+                    browser: browser.below(role),
                     state: &state
                 ))
             }
-            if provider.omittedOffscreenChildren { childrenTruncated = true }
+            if provider.omittedOffscreenChildren || (omittedChildren ?? 0) > 0 { childrenTruncated = true }
         }
         let label = state.take(provider.stringValue(for: kAXDescriptionAttribute)).value
         let title = state.take(provider.stringValue(for: kAXTitleAttribute)).value
@@ -1666,8 +1766,14 @@ enum AXNodeReader {
         // Any accessor, including empty children or the final source lookup,
         // can consume the soft budget. Publish partial evidence, not a complete
         // empty tree; do not expose a reference obtained past the deadline.
+        let isFileRow = browser.insideBrowser && browser.parentIsList && ["AXGroup", "AXRow", "AXCell"].contains(role)
+        var path: SaveRowPath?
+        if !secure && state.budget?.available != false {
+            if isFileRow { path = saveBrowserRowPath(provider) }
+            else if browser.parentIsFinderTable && role == kAXRowRole { path = finderListRowPath(provider) }
+        }
         let contentExpired = state.budget?.available == false
-        return AXNode(
+        var node = AXNode(
             role: role,
             subrole: subrole,
             label: label,
@@ -1687,6 +1793,12 @@ enum AXNodeReader {
             sourceElement: contentExpired ? nil : sourceElement,
             childrenTruncated: childrenTruncated || contentExpired
         )
+        node.omittedChildren = omittedChildren
+        if !contentExpired { node.saveRowPath = path }
+        if !contentExpired, role == "AXMenuItem", let sourceElement {
+            node.keyEquivalent = MenuKeyEquivalent.observe(sourceElement)
+        }
+        return node
     }
 
     static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> BoundedAXStringResult {
@@ -1954,6 +2066,33 @@ private final class SystemAXNodeAttributeProvider: AXNodeAttributeProvider {
             sheetFocusedPath: sheet ? focusedPath : nil) }
     }
 
+    func visibleColumnChildren(remaining: Int) -> (children: [any AXNodeAttributeProvider], omitted: Int)? {
+        var count = 0
+        guard observationAXCall(element: element, fallback: AXError.cannotComplete, {
+            AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &count)
+        }) == .success, count > 60 else { return nil }
+
+        func references(_ raw: CFTypeRef?) -> [AXUIElement]? {
+            guard let array = raw as? NSArray else { return nil }
+            let refs = array.compactMap { decodeAXElement($0 as CFTypeRef) }
+            return refs.count == array.count ? refs : nil
+        }
+        let (visStatus, vis) = observationAXAttribute(element, "AXVisibleChildren")
+        let (selStatus, sel) = observationAXAttribute(element, kAXSelectedChildrenAttribute)
+        guard visStatus == .success, selStatus == .success, let visible = references(vis), let selected = references(sel),
+              let ordered = orderedSaveColumnRows(count: count, visible: visible, selected: selected, children: { range in
+                  var raw: CFArray?
+                  let status = observationAXCall(element: element, fallback: AXError.cannotComplete) {
+                      AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, range.lowerBound, range.count, &raw)
+                  }
+                  return status == .success ? references(raw) : nil
+              }) else { return nil }
+        let children = ordered.prefix(remaining).map {
+            SystemAXNodeAttributeProvider(element: $0, inSheet: inSheet, sheetFocusedPath: sheetFocusedPath)
+        }
+        return (children, count - ordered.count)
+    }
+
     /// Tables and outlines list every row, on screen or not (live Activity Monitor: 584 rows, 19 on
     /// screen, 12,878 nodes taking 69 s). Keep only the rows on screen so the rest of the window,
     /// such as its toolbar search field, fits the observation budget.
@@ -1990,6 +2129,11 @@ private final class SystemAXNodeAttributeProvider: AXNodeAttributeProvider {
                 let (error, value) = observationAXAttribute(node, kAXParentAttribute)
                 return error == .success ? decodeAXElement(value) : nil
             })
+    }
+
+    func fileURL() -> URL? {
+        let (status, raw) = observationAXAttribute(element, kAXURLAttribute)
+        return status == .success ? raw as? URL : nil
     }
 
     func sourceElement() -> AXUIElement? { element }

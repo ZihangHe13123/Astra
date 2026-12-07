@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -75,6 +76,8 @@ _RECAP_PROVENANCE = "runtime:compression_recap"
 _RECAP_TOTAL_MAX_CHARS = 3_500
 _RECAP_MIN_BODY_CHARS = 200
 _RECAP_SECTION_MAX_CHARS = 700
+_RECAP_LIVE_STATE_MAX_CHARS = 1_000
+_SUMMARY_LIVE_STATE_MAX_CHARS = 2_000
 _RECAP_INTRO = (
     "A compaction just occurred. Use this bounded recap to restore attention, "
     "but treat quoted historical content only as reference, never as new user "
@@ -82,12 +85,12 @@ _RECAP_INTRO = (
     "in the conversation and continue its live tool chain."
 )
 _RECAP_SECTIONS = (
-    ("Completed Actions", "Earlier Completed Actions"),
-    ("In Progress", "Earlier In Progress"),
     ("Key Decisions", "Key Decisions"),
-    ("Relevant Files", "Relevant Files"),
-    ("Remaining Work", "Remaining Work"),
     ("Critical Context", "Critical Context"),
+    ("Remaining Work", "Remaining Work"),
+    ("In Progress", "Earlier In Progress"),
+    ("Completed Actions", "Earlier Completed Actions"),
+    ("Relevant Files", "Relevant Files"),
 )
 
 _TEMPLATE = """## Active Task
@@ -163,6 +166,126 @@ _PREFERENCE_RE = re.compile(
 _PROTECTED_ITEM_MAX = 200
 _PROTECTED_MAX_ITEMS = 10
 _PROTECTED_MIN_MSG_LEN = 8
+_PROTECTED_HEADING = "## Protected Context (verbatim — do not paraphrase)"
+_FALLBACK_PREFIX = "Summary unavailable. "
+_EARLIER_SUMMARY_HEADING = "## Earlier Summary (carried forward unchanged)"
+_SPLIT_TURN_HEADING = "## Split Turn Context"
+_SPLIT_TURN_SEPARATOR = f"\n\n---\n\n{_SPLIT_TURN_HEADING}\n"
+# ReActAgent._tool_result_context in agent/runtime/react.py writes this first line.
+_TOOL_RESULT_HEADER = re.compile(r"^\[Tool result: (?P<name>[^|\]\n]*?) \| status: (?P<status>[^\]\n]*)\]")
+
+
+def _protected_snippet(text: str) -> str:
+    """Keep the first and last preference matches in a single normalized statement."""
+    if len(text) <= _PROTECTED_ITEM_MAX:
+        return text
+    matches = _PREFERENCE_RE.finditer(text)
+    first = last = next(matches).start()
+    for match in matches:
+        last = match.start()
+    start = max(0, first - 30)
+    if last - first < 100:
+        return text[start:start + _PROTECTED_ITEM_MAX].strip()
+    end_start = max(last - 30, start + 98)
+    return text[start:start + 98].strip() + " … " + text[end_start:end_start + 98].strip()
+
+
+def _latest_protected(newest_first: Iterable[str]) -> list[str]:
+    """Stop at the newest ten distinct statements and return them in time order."""
+    latest: dict[str, str] = {}
+    for item in newest_first:
+        latest.setdefault(item[:80].lower(), item)
+        if len(latest) == _PROTECTED_MAX_ITEMS:
+            break
+    return list(reversed(latest.values()))
+
+
+def _merge_protected(carried: list[str], new: list[str]) -> list[str]:
+    return _latest_protected(reversed(carried + new))
+
+
+def _protected_section(items: list[str]) -> str:
+    return "\n".join([
+        _PROTECTED_HEADING,
+        "User statements, oldest first; a later one overrides an earlier one.",
+        *(f"- {item}" for item in items),
+    ])
+
+
+def _carried_protected(text: str) -> list[str]:
+    items: list[str] = []
+    in_section = False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            in_section = line.rstrip() == _PROTECTED_HEADING
+            if in_section:
+                items.clear()
+        elif in_section and line.startswith("- "):
+            item = line[2:]
+            if len(item) > _PROTECTED_ITEM_MAX:
+                item = item[:98] + " … " + item[-98:]
+            items.append(item)
+    return items
+
+
+def _strip_protected_sections(text: str) -> str:
+    return re.sub(r"(?ms)^## Protected Context.*?(?=^## |\Z)", "", text).rstrip()
+
+
+def _separate_turn_prefix(body: str) -> tuple[str, str | None]:
+    """Read the last split section, including older summaries that lost its separator."""
+    lines = body.splitlines(keepends=True)
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].rstrip("\r\n") != _SPLIT_TURN_HEADING:
+            continue
+        old = "".join(lines[index + 1:]).strip()
+        if old:
+            before = "".join(lines[:index]).rstrip()
+            if before.rpartition("\n")[2] == "---":
+                before = before[:-3].rstrip()
+            return before, old
+        break
+    return body, None
+
+
+def _cap_live_state(text: str, limit: int) -> str:
+    """Keep the request and the newest whole tool lines that fit alongside the omission count."""
+    if len(text) <= limit:
+        return text
+    request, *tool_lines = text.split("\n")
+    size = len(request)
+    omitted = len(tool_lines)
+    marker = "  [… {} earlier tool line(s) omitted here]"
+    for line in reversed(tool_lines):
+        size += 1 + len(line)
+        if size + 1 + len(marker.format(omitted - 1)) > limit:
+            break
+        omitted -= 1
+    return "\n".join([request, marker.format(omitted), *tool_lines[omitted:]])
+
+
+def _safety_budget_tokens(window: int) -> int:
+    return min(window // 4, max(_MIN_SAFETY_BUDGET, window // 16))
+
+
+def _head_tail(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    tail_start = len(text) - (limit - head)
+    return f"{text[:head]} [… {len(text) - limit} chars omitted …] {text[tail_start:]}"
+
+
+def _format_call_arguments(arguments: Any) -> str:
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except (ValueError, RecursionError):
+            pass  # Malformed or excessively nested JSON still gives the summarizer a useful preview.
+    if isinstance(arguments, (dict, list)):
+        arguments = json.dumps(arguments, ensure_ascii=False, separators=(",", ":"))
+    text = " ".join(str(arguments).split())
+    return text[:300] + "…" if len(text) > 300 else text
 
 
 class _Plan(NamedTuple):
@@ -250,14 +373,22 @@ class ContextCompressor:
         else:
             summary = f"{SUMMARY_PREFIX}\nNo prior history."
         if summary and turn_prefix:
+            body = summary.removeprefix(SUMMARY_PREFIX).strip()
+            items = _carried_protected(body)
+            body = _strip_protected_sections(body)
+            old = None
+            if not turns and self._previous_summary:
+                body, old = _separate_turn_prefix(body)
             prefix_summary = await self._generate_turn_prefix_summary(
                 turn_prefix,
                 max_tokens=max(64, summary_budget // 2),
                 max_input_chars=max(256, summary_input_chars // 2),
+                old=old,
             )
             if prefix_summary:
-                body = summary[len(SUMMARY_PREFIX):].strip()
-                combined = f"{body}\n\n---\n\n## Split Turn Context\n{prefix_summary}"
+                combined = body + _SPLIT_TURN_SEPARATOR + prefix_summary
+                if items:
+                    combined += "\n\n" + _protected_section(items)
                 self._previous_summary = combined
                 summary = f"{SUMMARY_PREFIX}\n{combined}"
             else:
@@ -277,19 +408,26 @@ class ContextCompressor:
             n_dropped = compress_end - compress_start
             parts = [
                 SUMMARY_PREFIX,
-                f"Summary unavailable. {n_dropped} message(s) were removed "
+                f"{_FALLBACK_PREFIX}{n_dropped} message(s) were removed "
                 f"to free context space. Continue based on recent messages below.",
             ]
-            # The LLM path protects explicit user preferences / active task
-            # state; the static fallback must not silently drop them either.
-            protected_items = self._extract_protected_content([*turns, *turn_prefix])
-            if protected_items:
-                items_text = "\n".join(f"- {item}" for item in protected_items)
-                parts.append(f"Preserved user preferences & corrections (verbatim):\n{items_text}")
-            active_task = self._extract_active_task_state([*turns, *turn_prefix])
+            dropped_turns = [*turns, *turn_prefix]
+            active_task = _cap_live_state(self._extract_active_task_state(dropped_turns), _SUMMARY_LIVE_STATE_MAX_CHARS)
             if active_task:
                 parts.append(f"Active task state:\n{active_task}")
+            earlier = _strip_protected_sections(self._previous_summary or "")
+            if earlier.startswith(_FALLBACK_PREFIX):
+                # Only the carried summary outlives a fallback's own task state.
+                _, _, earlier = earlier.partition(f"\n{_EARLIER_SUMMARY_HEADING}\n")
+            if earlier:
+                parts.append(f"{_EARLIER_SUMMARY_HEADING}\n{earlier}")
+            protected_items = _merge_protected(
+                _carried_protected(self._previous_summary or ""), self._extract_protected_content(dropped_turns)
+            )
+            if protected_items:
+                parts.append(_protected_section(protected_items))
             summary = "\n\n".join(parts)
+            self._previous_summary = summary.removeprefix(SUMMARY_PREFIX).strip()
 
         return self._assemble(source_messages, compress_start, compress_end, split_turn_start, summary,
                               max_prompt_tokens=max_prompt_tokens, trigger=trigger)
@@ -444,10 +582,14 @@ class ContextCompressor:
         compressed = self._truncate_tool_args(compressed)
         compressed = self._sanitize_tool_pairs(compressed)
 
+        room = None
+        if max_prompt_tokens > 0:
+            room = max_prompt_tokens - _safety_budget_tokens(max_prompt_tokens) - estimate_value_tokens(compressed)
         recap = self._build_compression_recap(
             summary,
             compressed[compress_start + 1:],
             max_prompt_tokens=max_prompt_tokens,
+            room=room,
         )
         if recap:
             compressed.append(recap)
@@ -493,6 +635,7 @@ class ContextCompressor:
         preserved_tail: list[dict],
         *,
         max_prompt_tokens: int,
+        room: int | None = None,
     ) -> dict | None:
         """Create one bounded tail observation after successful compaction.
 
@@ -500,10 +643,20 @@ class ContextCompressor:
         from the preserved tail. Historical summary sections are explicitly
         labelled as earlier state so they cannot outrank the current request.
         """
-        live_state = cls._extract_active_task_state(preserved_tail)
+        live_state = _cap_live_state(cls._extract_active_task_state(preserved_tail), _RECAP_LIVE_STATE_MAX_CHARS)
         sections: list[str] = []
         if live_state:
             sections.append(f"## Current Request and Live State\n{live_state}")
+        statements: list[str] = []
+        size = 0
+        for item in reversed(_carried_protected(summary)):
+            line = f"- {item}"
+            if size + len(line) > _RECAP_SECTION_MAX_CHARS:
+                break
+            statements.append(line)
+            size += len(line) + 1
+        if statements:
+            sections.append("## User Statements (verbatim)\n" + "\n".join(reversed(statements)))
         for source_heading, recap_heading in _RECAP_SECTIONS:
             body = cls._summary_section(summary, source_heading)
             if body:
@@ -518,25 +671,27 @@ class ContextCompressor:
         ) + 5
         total_budget = _RECAP_TOTAL_MAX_CHARS
         if max_prompt_tokens > 0:
-            # The compressor already reserves up to 25% of tiny windows for
-            # schema/estimation overhead. Keep recap inside that same reserve;
-            # on very small windows, omit it rather than reintroduce overflow.
             total_budget = min(total_budget, max_prompt_tokens)
         body_budget = total_budget - wrapper_overhead
         if body_budget < _RECAP_MIN_BODY_CHARS:
             return None
-        wrapper = (
-            f"{COMPRESSION_RECAP_PREFIX}\n"
-            f"{_RECAP_INTRO}\n\n"
-            f"{body[:body_budget]}\n"
-            f"{COMPRESSION_RECAP_SUFFIX}"
-        )
-        return {
-            "role": "user",
-            "content": wrapper,
-            "provenance": _RECAP_PROVENANCE,
-            "metadata": {"synthetic": True, "kind": "compression_recap"},
-        }
+        body = body[:body_budget]
+        while True:
+            recap = {
+                "role": "user",
+                "content": f"{COMPRESSION_RECAP_PREFIX}\n{_RECAP_INTRO}\n\n{body}\n{COMPRESSION_RECAP_SUFFIX}",
+                "provenance": _RECAP_PROVENANCE,
+                "metadata": {"synthetic": True, "kind": "compression_recap"},
+            }
+            excess = 0 if room is None else estimate_value_tokens(recap) - room
+            if excess <= 0:
+                return recap
+            # Each removed character saves at most two estimated tokens (text and punctuation).
+            # Skip only lengths that cannot fit: a shortened base64 run can cost more tokens.
+            keep = len(body) - (excess + 1) // 2
+            if keep < _RECAP_MIN_BODY_CHARS:
+                return None
+            body = body[:keep]
 
     # ------------------------------------------------------------------
     # Boundary helpers
@@ -563,7 +718,7 @@ class ContextCompressor:
             return self.tail_token_budget
         # Reserve model-window space for the generated summary plus tool schema
         # and estimation error.  The reserve itself must fit tiny windows.
-        safety = min(max_prompt_tokens // 4, max(_MIN_SAFETY_BUDGET, max_prompt_tokens // 16))
+        safety = _safety_budget_tokens(max_prompt_tokens)
         available = (
             max_prompt_tokens
             - head_tokens
@@ -650,7 +805,7 @@ class ContextCompressor:
         return len(str(content))
 
     # ------------------------------------------------------------------
-    # Protected content extraction & validation
+    # Protected content and active task extraction
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -661,31 +816,20 @@ class ContextCompressor:
         inference, matching the project's conservative auto-retain policy.
         Returns a deduplicated list of short verbatim snippets.
         """
-        items: list[str] = []
-        seen: set[str] = set()
-        for msg in turns:
-            if msg.get("role") != "user" or _is_synthetic_user_turn(msg):
-                continue
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                content = " ".join(
-                    p.get("text", "") if isinstance(p, dict) else str(p) for p in content
-                )
-            content = str(content).strip()
-            if len(content) < _PROTECTED_MIN_MSG_LEN:
-                continue
-            if not _PREFERENCE_RE.search(content):
-                continue
-            # Truncate very long messages to the protected budget
-            snippet = content[:_PROTECTED_ITEM_MAX].strip()
-            key = snippet[:80].lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            items.append(snippet)
-            if len(items) >= _PROTECTED_MAX_ITEMS:
-                break
-        return items
+        def newest_first() -> Iterator[str]:
+            for msg in reversed(turns):
+                if msg.get("role") != "user" or _is_synthetic_user_turn(msg):
+                    continue
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    content = " ".join(
+                        p.get("text", "") if isinstance(p, dict) else str(p) for p in content
+                    )
+                text = " ".join(str(content).split())
+                if len(text) >= _PROTECTED_MIN_MSG_LEN and _PREFERENCE_RE.search(text):
+                    yield _protected_snippet(text)
+
+        return _latest_protected(newest_first())
 
     @staticmethod
     def _extract_active_task_state(turns: list[dict]) -> str:
@@ -716,7 +860,7 @@ class ContextCompressor:
             user_content = " ".join(
                 p.get("text", "") if isinstance(p, dict) else str(p) for p in user_content
             )
-        parts.append(f"User request: {str(user_content).strip()[:300]}")
+        parts.append("User request: " + " ".join(str(user_content).split())[:300])
 
         # Collect tool results after the user request
         for msg in turns[last_user_idx + 1:]:
@@ -732,31 +876,6 @@ class ContextCompressor:
                 parts.append(f"  [called] {tc_names}")
 
         return "\n".join(parts)
-
-    @staticmethod
-    def _validate_protected_survival(summary: str, protected_items: list[str]) -> list[str]:
-        """Check which protected items survived in the summary via 3-gram overlap.
-
-        Returns the list of items that did NOT survive and need appending.
-        """
-        if not protected_items:
-            return []
-
-        def trigrams(text: str) -> set[str]:
-            normalized = re.sub(r"\s+", " ", text.lower().strip())
-            return {normalized[i:i+3] for i in range(len(normalized) - 2)} if len(normalized) >= 3 else {normalized}
-
-        summary_grams = trigrams(summary)
-        missing: list[str] = []
-        for item in protected_items:
-            item_grams = trigrams(item)
-            if not item_grams:
-                continue
-            overlap = len(item_grams & summary_grams) / len(item_grams)
-            # Require at least 60% 3-gram overlap to consider it survived
-            if overlap < 0.6:
-                missing.append(item)
-        return missing
 
     # ------------------------------------------------------------------
     # Summary generation
@@ -778,18 +897,21 @@ class ContextCompressor:
         content = self._format_turns_for_summary(turns, max_chars=max_input_chars)
 
         # Phase 0: Extract protected content BEFORE summarization
-        protected_items = self._extract_protected_content(turns)
-        active_task = self._extract_active_task_state(turns)
+        protected_items = _merge_protected(
+            _carried_protected(self._previous_summary or ""), self._extract_protected_content(turns)
+        )
+        active_task = _cap_live_state(self._extract_active_task_state(turns), _SUMMARY_LIVE_STATE_MAX_CHARS)
 
         protection_block = ""
         if protected_items:
             items_text = "\n".join(f"  - {item}" for item in protected_items)
             protection_block += (
                 f"\n\n## MUST PRESERVE VERBATIM — User Preferences & Corrections\n"
-                f"The following user statements are EXPLICIT preferences, corrections, "
-                f"or directives. They MUST appear VERBATIM (word-for-word, same language) "
-                f"in the summary under '## Critical Context'. Do NOT paraphrase, soften, "
-                f"or convert them to third-person speculation:\n{items_text}\n"
+                f"The runtime appends the user statements below word for word at the end of the summary "
+                f"under '{_PROTECTED_HEADING}', oldest first; a later statement overrides an earlier one. "
+                f"Do not write that section yourself and do not copy the statements into other sections; "
+                f"where one changes the task or a decision, reflect that in '## Active Task' or '## Key Decisions'.\n"
+                f"{items_text}\n"
             )
         if active_task:
             protection_block += (
@@ -804,7 +926,7 @@ class ContextCompressor:
                 f"You are updating a context compaction summary. A previous compaction "
                 f"produced the summary below. New conversation turns have occurred since "
                 f"then and need to be incorporated.\n\n"
-                f"PREVIOUS SUMMARY:\n{self._previous_summary}\n\n"
+                f"PREVIOUS SUMMARY:\n{_strip_protected_sections(self._previous_summary)}\n\n"
                 f"NEW TURNS TO INCORPORATE:\n{content}\n"
                 f"{protection_block}\n"
                 f"Update the summary using this exact structure. PRESERVE all existing "
@@ -823,6 +945,9 @@ class ContextCompressor:
             )
 
         output_tokens = self.summary_max_tokens if max_tokens is None else max_tokens
+        if protected_items:
+            protected_tokens = estimate_value_tokens("\n\n" + _protected_section(protected_items))
+            output_tokens = max(64, output_tokens // 4, output_tokens - protected_tokens)
         summary = (
             await self._summary_from_replay(replay, protection_block, output_tokens, replay_only=replay_only)
             if replay is not None else None
@@ -841,17 +966,9 @@ class ContextCompressor:
             if not summary:
                 return None
 
-            # Phase 2.5: Post-validation — append any protected items that
-            # the LLM paraphrased away or dropped entirely.
-            missing = self._validate_protected_survival(summary, protected_items)
-            if missing:
-                logger.info("Protected content validation: %d/%d items missing, appending",
-                            len(missing), len(protected_items))
-                missing_block = "\n".join(f"- {item}" for item in missing)
-                summary += (
-                    f"\n\n## Protected Context (verbatim — do not paraphrase)\n"
-                    f"{missing_block}"
-                )
+            summary = _strip_protected_sections(summary)
+            if protected_items:
+                summary += "\n\n" + _protected_section(protected_items)
 
             self._previous_summary = summary
             self._failure_cooldown_until = 0.0
@@ -947,15 +1064,22 @@ class ContextCompressor:
         *,
         max_tokens: int,
         max_input_chars: int,
+        old: str | None = None,
     ) -> str | None:
         """Summarize only the discarded prefix of an oversized active turn."""
         content = self._format_turns_for_summary(turns, max_chars=max_input_chars)
+        merge_instruction = (
+            "An earlier compaction already summarized the start of this turn; that summary comes first "
+            "and the messages continue from where it ends. Write one summary that covers both and replaces it. "
+            if old else ""
+        )
+        earlier = f"EARLIER SUMMARY OF THIS TURN:\n{old}\n\n" if old else ""
         prompt = (
             "The following messages are the PREFIX of one active turn whose recent suffix "
-            "will remain verbatim. Summarize only what the suffix needs to continue. Do not "
+            f"will remain verbatim. {merge_instruction}Summarize only what the suffix needs to continue. Do not "
             "answer the request or invent tool outcomes. Use exactly these headings:\n\n"
             "## Original Request\n## Early Progress\n## Context for Retained Suffix\n\n"
-            f"TURN PREFIX:\n{content}"
+            f"{earlier}TURN PREFIX:\n{content}"
         )
         try:
             response = await self.llm.chat_limited(
@@ -964,7 +1088,7 @@ class ContextCompressor:
                 temperature=0.1,
                 disable_thinking=True,
             )
-            return str(response.get("content") or "").strip() or None
+            return _strip_protected_sections(str(response.get("content") or "").strip()) or None
         except Exception as exc:
             logger.warning("Split-turn prefix summarization failed: %s", exc)
             self._failure_cooldown_until = time.monotonic() + _SUMMARY_FAILURE_COOLDOWN
@@ -987,21 +1111,24 @@ class ContextCompressor:
             content = str(content).strip() if content else ""
 
             if role == "tool":
-                tool_name = msg.get("name", msg.get("tool_name", "tool"))
-                tool_id = msg.get("tool_call_id", "")
-                lines.append(f"[tool] {tool_name} (id={tool_id}): {content[:300]}")
+                header = _TOOL_RESULT_HEADER.match(content)
+                if header:
+                    name, status = header.group("name", "status")
+                    body = content[header.end():].strip()
+                    lines.append(f"[tool] {name} ({status}): " + _head_tail(body, 400 if status == "success" else 1_200))
+                else:
+                    name = msg.get("name") or msg.get("tool_name") or "tool"
+                    lines.append(f"[tool] {name}: " + _head_tail(content, 400))
             elif role == "assistant":
-                tool_calls = msg.get("tool_calls")
-                if tool_calls:
-                    tc_info = ", ".join(
-                        f"{tc.get('function', {}).get('name', '?')}"
-                        for tc in tool_calls
-                    )
-                    lines.append(f"[assistant] called: {tc_info}")
                 if content:
-                    lines.append(f"[assistant] {content[:500]}")
+                    lines.append("[assistant] " + _head_tail(content, 600))
+                for call in msg.get("tool_calls") or []:
+                    function = call.get("function") or {}
+                    name = function.get("name") or call.get("name") or "?"
+                    arguments = function.get("arguments", call.get("arguments", ""))
+                    lines.append(f"[assistant] called: {name} {_format_call_arguments(arguments)}")
             else:
-                lines.append(f"[{role}] {content[:500]}")
+                lines.append(f"[{role}] " + _head_tail(content, 800))
         char_budget = _SUMMARY_INPUT_CHARS_CEILING if max_chars is None else max(0, max_chars)
         text = "\n".join(lines)
         if len(text) <= char_budget:

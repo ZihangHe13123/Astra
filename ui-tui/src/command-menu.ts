@@ -86,6 +86,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/vision-tiles", description: "show or toggle DeepSeek original-pixel image tiling", takesArgs: true, group: "SYSTEM" },
   { command: "/context-index", description: "show or set proactive historical context suggestions", takesArgs: true, group: "SYSTEM" },
   { command: "/mcp", description: "show MCP server and tool status", group: "SYSTEM" },
+  { command: "/approval", description: "select manual, auto trial or YOLO approvals", takesArgs: true, group: "SYSTEM" },
   { command: "/yolo", description: "toggle live approvals bypass · Ctrl+Y · [on|off|status]", group: "SYSTEM" },
   { command: "/permissions", description: "inspect or change tool policy", takesArgs: true, group: "SYSTEM" },
   { command: "/reload", description: "hot-reload agent runtime (code/persona/skills/model)", takesArgs: true, group: "SYSTEM" },
@@ -264,6 +265,19 @@ const SANDBOX_MODES: SlashCommandSuggestion[] = [
   { command: "off", description: "run on host with timeout and dangerous-command checks", completion: "/sandbox off", submitValue: "/sandbox off", kind: "command" },
   { command: "status", description: "show the active execution backend", completion: "/sandbox status", submitValue: "/sandbox status", kind: "command" },
 ];
+
+const APPROVAL_OPTIONS: SlashCommandSuggestion[] = [
+  ["manual", "ask for approval as needed"],
+  ["auto", "enable automatic approvals in trial mode"],
+  ["yolo", "bypass eligible approval prompts"],
+  ["status", "show the active approval tier"],
+  ["shadow on", "enable shadow approval review"],
+  ["shadow off", "disable shadow approval review"],
+  ["shadow status", "show shadow approval review settings"],
+].map(([command, description]) => ({
+  command, description, completion: "/approval " + command, submitValue: "/approval " + command,
+  group: "SYSTEM", kind: "command",
+}));
 
 const VISION_TILE_OPTIONS: SlashCommandSuggestion[] = [
   { command: "on", description: "preserve large-image detail with automatic tiles", completion: "/vision-tiles on", submitValue: "/vision-tiles on", kind: "command" },
@@ -587,6 +601,11 @@ export function slashCommandSuggestions(
   if (sandboxMatch && (trimmed.toLowerCase() === "/sandbox" || trimmed === "/sandbox " || sandboxMatch[1] !== undefined)) {
     const query = (sandboxMatch[1] ?? "").trim().toLowerCase();
     return SANDBOX_MODES.filter((mode) => mode.command.startsWith(query)).map((mode) => ({ ...mode, group: "SANDBOX" }));
+  }
+  const approvalMatch = trimmed.match(/^\/approval(?:\s+([\s\S]*))?$/i);
+  if (approvalMatch) {
+    const query = (approvalMatch[1] ?? "").trim().toLowerCase();
+    return APPROVAL_OPTIONS.filter(option => option.command.startsWith(query));
   }
   const visionTilesMatch = trimmed.match(/^\/vision-tiles(?:\s+([\s\S]*))?$/i);
   if (visionTilesMatch && (trimmed.toLowerCase() === "/vision-tiles" || trimmed === "/vision-tiles " || visionTilesMatch[1] !== undefined)) {

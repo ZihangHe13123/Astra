@@ -1,4 +1,6 @@
 import { needsApprovalDisclosure } from "@astra/ui-core/approval-choices";
+import { approvalTierFromStatus } from "@astra/ui-core/approval-tier";
+import type { ApprovalTier } from "@astra/ui-core/types";
 import type { ProviderInfo, ConnectionRoute } from "./types.js";
 import { workspaceLabel } from "./workspace-label.js";
 import { modelDisplayName } from "./model-label.js";
@@ -405,7 +407,7 @@ export function submitStreamLifecyclePolicy(
   text: string,
   timelineCommand: ReturnType<typeof resolveTimelineCommand> = resolveTimelineCommand(text, false),
 ): SubmitStreamLifecycle {
-  if (timelineCommand !== null || /^\/(?:cancel|theme|restart|wakeup|yolo|voice|help|memory\s+consolidation)(?:\s|$)/i.test(text.trim())) {
+  if (timelineCommand !== null || /^\/(?:cancel|theme|restart|wakeup|yolo|approval|voice|help|memory\s+consolidation)(?:\s|$)/i.test(text.trim())) {
     return "preserve";
   }
   return "clear";
@@ -757,7 +759,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
     setActiveTask(task);
   }, []);
   const [learningReviewStatus, setLearningReviewStatus] = useState<"queued" | "running" | null>(null);
-  const [yolo, setYolo] = useState(false);
+  const [approvalTier, setApprovalTier] = useState<ApprovalTier>("manual");
   const [voice, setVoice] = useState<{ badge?: "on" | "speaking"; voices: string[] }>({ voices: [] });
   const [proposals, setProposals] = useState<{ id: number; action: string; summary: string }[]>([]);
   // Ctrl+C reads these outside React's render cycle.
@@ -1387,22 +1389,30 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         if (event.message) addMessage("system", event.message);
         if (event.error) addMessage("error", event.error);
         break;
+      case "approval_shadow_status":
+        if (event.error) addMessage("error", event.error);
+        else if (event.message) addMessage("system", event.message);
+        break;
       case "weixin_status":
         // The login code is drawn once, when it is handed out (a code block keeps its spaces); later statuses say what changed.
         if (event.message && event.login === "scan" && event.qr?.text) addMessage("system", `${event.message}\n\n\`\`\`\n${event.qr.text}\n\`\`\``);
         else if (event.message) addMessage("system", event.message);
         if (event.error) addMessage("error", `微信：${event.error}`);
         break;
-      case "yolo_status":
-        setYolo(event.yolo);
+      case "yolo_status": {
+        const tier = approvalTierFromStatus(event);
+        setApprovalTier(tier);
         if (event.error) {
           addMessage("error", event.error);
-        } else if (event.yolo) {
+        } else if (tier === "yolo") {
           addMessage("system", "YOLO mode ON — eligible approvals bypassed · Ctrl+Y to switch off", { tone: "warning" });
+        } else if (tier === "auto") {
+          addMessage("system", "Auto approvals (trial) — sampled and uncertain actions still ask for approval");
         } else {
           addMessage("system", "YOLO mode OFF — approvals restored");
         }
         break;
+      }
       case "task_started":
         // An earlier task replayed after this one began cannot become current again.
         if (earlierTaskEvent(taskStartRef.current, envelope)) break;
@@ -1561,6 +1571,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         // dock borders for the same approval event.
         setApprovalRequests(approvalQueue.enqueue(event));
         break;
+      case "approval_storage_unavailable":
+        addMessage("system", event.message, { tone: "warning" });
+        break;
       case "approval_inbox_snapshot":
         if (event.orphaned.length) {
           addMessage(
@@ -1571,6 +1584,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         }
         break;
       case "approval_resolved":
+        if (event.state === "timed_out") addMessage("system", "审批等待回复超时，这一步没有执行。");
         setApprovalRequests(approvalQueue.remove(event.request_id));
         break;
       case "approval_response_rejected":
@@ -1851,7 +1865,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         if(pendingAppshot)appshotInputRef.current?.unknownSubmission(pendingAppshot.submissionId);
         clearTimeout(appshotStatusTimerRef.current);
         setBackendStatus("disconnected");
-        setYolo(false);
+        setApprovalTier("manual");
         setVoice({ voices: [] });
         setProposals([]);
         voiceRef.current = { speaking: false, error: "" };
@@ -2021,7 +2035,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
 
   const submit = useCallback((submission: InputSubmission) => {
     const text = submission.text;
-    if (restartPendingRef.current && !/^\/(?:restart(?: cancel)?|wakeup(?: cancel)?|cancel|yolo(?:\s.*)?|voice(?:\s.*)?|exit|quit)$/.test(text.trim())) {
+    if (restartPendingRef.current && !/^\/(?:restart(?: cancel)?|wakeup(?: cancel)?|cancel|yolo(?:\s.*)?|approval(?:\s.*)?|voice(?:\s.*)?|exit|quit)$/.test(text.trim())) {
       if (submission.submissionId) appshotInputRef.current?.rejectSubmission(submission.submissionId);
       addMessage("system", "Restart is pending. Use /restart cancel before starting more work.");
       return;
@@ -2130,7 +2144,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       return;
     }
     const timelineCommand = resolveTimelineCommand(text, timelineVisibleRef.current);
-    const controlWhileBusy = /^\/(?:cancel|theme|timeline|reconnect|restart|wakeup|yolo|voice|help|memory\s+consolidation)(?:\s|$)/i.test(trimmedText);
+    const controlWhileBusy = /^\/(?:cancel|theme|timeline|reconnect|restart|wakeup|yolo|approval|voice|help|memory\s+consolidation)(?:\s|$)/i.test(trimmedText);
     const streamLifecycle = submitStreamLifecyclePolicy(text, timelineCommand);
     if (busyRef.current && !controlWhileBusy) {
       // Auto-steering: send as a normal message; the backend routes it
@@ -2250,7 +2264,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         } else if (text === "/help") {
           addMessage("system", [
             "Shortcuts: Ctrl+L activity dock · Ctrl+O tool details · Ctrl+Y YOLO · Ctrl+C cancel/exit",
-            "YOLO: /yolo [on|off|status] works during replies. Ctrl+Y also works in approval panels.",
+            "/approval manual|auto|yolo|status works during replies. Ctrl+Y also works in approval panels.",
             `CHAT     /image  /bar  /minimal${localMode ? `  ${localMode.command}` : ""}  /reset  /compress  /undo  /retry  /changes  /think`,
             "MODEL    /model  /connect  /persona",
             "TOOLS    /search  /tool  /doc  /memory  /skills  /learn  /tools  /browser  /computer  /conclave",
@@ -2357,7 +2371,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
     const plainCtrl = key.ctrl && !key.meta && !key.shift;
     if (plainCtrl && input === "y") {
       // These cards require a specific human decision even while their first paint is pending.
-      if (inputFenced || needsApprovalDisclosure(approvalQueue.requests[0]) || needsApprovalDisclosure(pendingApproval)) return;
+      const first = approvalQueue.requests[0];
+      if (inputFenced || first?.human_only || pendingApproval?.human_only
+          || needsApprovalDisclosure(first) || needsApprovalDisclosure(pendingApproval)) return;
       send({ type: "command", cmd: "/yolo" });
       return;
     }
@@ -2656,7 +2672,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
           onAppshotRelease={releaseAppshot}
           onSubmit={submit}
           disabled={connectionOpen || Boolean(openToolResult) || approvalRequests.length > 0 || questionCapturesInput}
-          yolo={yolo}
+          approvalTier={approvalTier}
           voice={voice.badge}
           voices={voice.voices}
           proposals={proposals}

@@ -12,6 +12,7 @@ from agent.runtime.json_preferences import update_preferences
 from agent.runtime.deepseek import is_deepseek_model
 from agent.runtime.gemini_wire import supports_thinking
 from agent.runtime.llm import LLMConfig
+from agent.runtime.minimax import is_minimax_endpoint
 from agent.runtime.reasoning_efforts import DEFAULT_REASONING_EFFORT, REASONING_EFFORTS
 
 _LEGACY_MODES = {"coding": "max", "chat": "high"}
@@ -75,7 +76,9 @@ def set_reasoning_effort(llm, effort: str) -> None:
     save_reasoning_effort(effort)
 
 
-def applies_reasoning_effort(provider: str, model: str) -> bool:
+def applies_reasoning_effort(
+    provider: str, model: str, *, base_url: str = "", reasoning_levels: tuple[str, ...] = (),
+) -> bool:
     """Whether the model's adapter sends the effort with its requests; for any other it is only kept.
     Google AI Studio sends a thinking setting only to the Gemini models that think (2.5 and later)."""
     if provider == "google-gemini":
@@ -83,12 +86,16 @@ def applies_reasoning_effort(provider: str, model: str) -> bool:
     if provider == "anthropic-api":
         from agent.runtime.anthropic_wire import adaptive_thinking
         return adaptive_thinking(model)
+    if provider == "openai-compatible" and is_minimax_endpoint(base_url):
+        return bool(reasoning_levels)
     return provider in {"openai-codex", "claude-code"} or is_deepseek_model(model)
 
 
 def reasoning_effort_status(config: LLMConfig) -> str:
     text = f"Reasoning effort: {config.reasoning_effort}"
-    if not applies_reasoning_effort(config.provider, config.model):
+    if not applies_reasoning_effort(
+        config.provider, config.model, base_url=config.base_url, reasoning_levels=config.reasoning_levels,
+    ):
         text += "\nSaved preference only; the current model adapter does not apply reasoning effort."
     elif config.provider == "openai-codex":
         text += ("\nCodex returns reasoning summaries; max uses the model's highest advertised effort, "
@@ -101,6 +108,11 @@ def reasoning_effort_status(config: LLMConfig) -> str:
     elif config.provider == "google-gemini":
         text += ("\nGoogle AI Studio applies it as thinkingLevel (low, medium, high; xhigh only on "
                  "Gemini 4 Neon and Hydrogen; max uses the model's highest supported level).")
+    elif config.provider == "openai-compatible" and is_minimax_endpoint(config.base_url):
+        text += ("\nMiniMax applies it as reasoning_effort (low, high, xhigh, max); "
+                 "thinking cannot be turned off, so low is the cheapest setting. A change during a "
+                 "conversation makes the next request read the whole conversation again without "
+                 "MiniMax's prompt cache.")
     elif config.reasoning_effort == "xhigh":
         text += "\nDeepSeek runs xhigh as high."
     return text

@@ -657,6 +657,7 @@ def test_the_wechat_status_follows_settings_changed_elsewhere(tmp_path):
 
 def test_a_wechat_turn_asks_for_approval_in_wechat_and_follows_the_answer(tmp_path):
     from test_backend_task_protocol import _ApprovalOpenAIHandler
+    from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP
 
     target = tmp_path / "outside-workspace.txt"
     model = ThreadingHTTPServer(("127.0.0.1", 0), _ApprovalOpenAIHandler)
@@ -672,6 +673,8 @@ def test_a_wechat_turn_asks_for_approval_in_wechat_and_follows_the_answer(tmp_pa
         env_overrides={"ASTRA_HOME": str(tmp_path / "home"), "ASTRA_CHANNEL_CONFIG": str(channels),
                        "ASTRA_WEIXIN_BASE_URL": ilink.base, "ASTRA_WEIXIN_CDN_URL": ilink.cdn,
                        "ASTRA_CONTEXT_INDEX_EMBEDDING": "off"},
+        bootstrap_code=ilink.clock_bootstrap(tmp_path / "ilink-clock") + APPROVAL_DELIVERY_BOOTSTRAP
+        + "raise SystemExit(backend.run())",
     )
 
     def replies(count: int) -> list[str]:
@@ -692,6 +695,7 @@ def test_a_wechat_turn_asks_for_approval_in_wechat_and_follows_the_answer(tmp_pa
         request = wait_for(lambda e: e.get("type") == "tool_approval_request")
         assert request["surface"] == "channel" and request["channel"] == "weixin"
         assert not target.exists()
+        wait_for(lambda e: e.get("type") == "fixture_offer_delivered")
 
         ilink.inbound.put(ilink.text_message("同意", context_token="ctx-answer"))
         assert replies(2)[1] == "saved"
@@ -705,6 +709,7 @@ def test_a_wechat_turn_asks_for_approval_in_wechat_and_follows_the_answer(tmp_pa
         model.call_number, model.target_content = 0, "must not be written"  # type: ignore[attr-defined]
         ilink.inbound.put(ilink.text_message("再写一次", context_token="ctx-again"))
         assert replies(3)[2].startswith("需要你批准")
+        wait_for(lambda e: e.get("type") == "fixture_offer_delivered")
         ilink.inbound.put(ilink.text_message("拒绝", context_token="ctx-no"))
         replies(4)
         denied = wait_for(lambda e: e.get("type") == "approval_resolved" and e.get("decision") == "deny")

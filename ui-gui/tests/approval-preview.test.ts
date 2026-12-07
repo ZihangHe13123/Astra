@@ -68,3 +68,35 @@ test("a visible Save As takeover card discloses each exact path field", () => {
   assert.doesNotMatch(redacted, /data-approval-choice="once"/);
   assert.match(redacted, /data-approval-choice="deny"/);
 });
+
+test("a background Save As card displays the source, directory, and filename before approval", () => {
+  const intent = {source: "/tmp/source note.docx", directory: "/tmp/folder  with space", filename: "copy.docx"};
+  const card = {kind: "computer_write", tool_name: "computer_act", choices: ["once", "session", "deny"],
+    arguments: {save_as_intent: intent}};
+  const html = render(card);
+  for (const [label, value] of [["源文档", intent.source], ["保存到", intent.directory], ["文件名", intent.filename]]) {
+    assert.ok(html.includes(`<dt>${label}</dt><dd>${value}</dd>`));
+  }
+  assert.deepEqual([...html.matchAll(/data-approval-choice="([^"]+)"/g)].map(m => m[1]), ["once", "deny"]);
+});
+
+test("foreground and background computer cards display the operation and its control", () => {
+  const takeover = render({ kind: "computer_foreground_takeover", tool_name: "computer_act",
+    approval_summary: "click Review copies\u202e; type text (4 characters)", operation: "click ignored" });
+  assert.match(takeover, /点击「Review copies\\u\{202E\}」；输入 4 个字符/);
+  assert.doesNotMatch(takeover, /click ignored/);
+  const write = render({ kind: "computer_write", tool_name: "computer_act", operation: "scroll Folder list" });
+  assert.match(write, /滚动「Folder list」/);
+});
+
+test("permission grants show the manual boundary and exactly the once/deny buttons", () => {
+  const boundary = "Only this permission grant. You must confirm it yourself; YOLO, window loans, "
+    + "background leases, Save As approval and earlier approvals do not cover it.";
+  for (const kind of ["computer_write", "computer_foreground_takeover"]) {
+    const html = render({ tool_name: "computer_act", kind, human_only: true, yolo_bypass_allowed: false,
+      approval_summary: "click Grant access", choices: ["once", "deny"], approval_boundary: boundary });
+    assert.ok(html.includes(boundary));
+    assert.deepEqual([...html.matchAll(/data-approval-choice="([^"]+)"[^>]*>([^<]+)<\/button>/g)]
+      .map(match => [match[1], match[2]]), [["once", "允许一次"], ["deny", "拒绝"]]);
+  }
+});

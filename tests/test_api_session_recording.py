@@ -143,6 +143,20 @@ def _run(coroutine):
     return asyncio.run(coroutine)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_api_refuses_channel_session_ids(api_runtime, stream):
+    agent, sessions = api_runtime
+    response = _run(api_server.chat_completions(FakeRequest({
+        "session_id": "channel_qq_private_fixture_chat_v1",
+        "messages": [{"role": "user", "content": "from API"}],
+        "stream": stream,
+    })))
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["code"] == "channel_session_read_only"
+    assert agent.history_sizes == []
+    assert not sessions.exists()
+
+
 def test_api_session_path_uses_stable_prefixed_name(monkeypatch, tmp_path):
     monkeypatch.setattr(session_helpers, "SESSION_DIR", tmp_path)
 
@@ -366,6 +380,7 @@ def test_stateless_turn_detaches_session_memory_and_restores_agent(
 def test_react_reply_stream_closes_owned_loop_before_return():
     agent = object.__new__(ReActAgent)
     agent.context = AgentContext(system_prompt="system", max_prompt_tokens=4096)
+    agent._sandbox = None
     cleanup_seen = []
 
     async def inner_loop(_self, _msg, emit_events=True):

@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -43,6 +44,11 @@ ROUTES = (
     ConnectionRoute("zhipu", "Zhipu", "API", "https://open.bigmodel.cn/api/paas/v4", "ZHIPU_API_KEY"),
     ConnectionRoute("zhipu-coding", "Zhipu", "Coding Plan", "https://open.bigmodel.cn/api/coding/paas/v4", "ZHIPU_CODING_API_KEY"),
     ConnectionRoute("hunyuan", "Hunyuan", "TokenHub", "https://tokenhub.tencentmaas.com/v1", "HUNYUAN_API_KEY"),
+    # One host serves both a pay-as-you-go API key and an M Plan key; keys are tied to their platform.
+    ConnectionRoute("minimax", "MiniMax", "API / M Plan · Mainland China (platform.minimax.cn)",
+                    "https://api.minimax.cn/v1", "MINIMAX_API_KEY"),
+    ConnectionRoute("minimax-global", "MiniMax", "API / M Plan · Global (platform.minimax.io)",
+                    "https://api.minimax.io/v1", "MINIMAX_GLOBAL_API_KEY"),
     ConnectionRoute("openrouter", "OpenRouter", "API", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     ConnectionRoute("custom", "Custom OpenAI-compatible", "Enter base URL", "", "LLM_API_KEY"),
 )
@@ -66,6 +72,35 @@ def private_json_write(path: Path, data: dict) -> None:
 def connections_path() -> Path:
     override = os.getenv("AGENT_CONNECTIONS_DIR", "").strip()
     return Path(override).expanduser() if override else state_path("connections")
+
+
+# settings.json key for where a Claude Code conversation compacts, read when its profile is built
+# (so at the next start). Unset, the provider's own line applies (CLAUDE_CODE_COMPACT_TOKENS).
+CLAUDE_CODE_COMPACT_SETTING = "claude_code_compact_tokens"
+# Below this a conversation would compact every few turns; above it each request's replay of the
+# earlier turns gets close to the model's window and takes minutes (prompt_budget.py).
+CLAUDE_CODE_COMPACT_RANGE = (50_000, 900_000)
+
+
+def claude_code_compact_tokens() -> int | None:
+    """The configured compaction line for Claude Code models, or None for the default."""
+    override = os.getenv("AGENT_SETTINGS_PATH", "").strip()
+    path = (Path(override).expanduser() if override
+            else state_path("settings.json", root=Path(__file__).resolve().parents[2]))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or CLAUDE_CODE_COMPACT_SETTING not in data:
+        return None
+    value = data[CLAUDE_CODE_COMPACT_SETTING]
+    low, high = CLAUDE_CODE_COMPACT_RANGE
+    if type(value) is int and low <= value <= high:
+        return value
+    logging.getLogger(__name__).warning(
+        "Ignoring %s=%r in %s: it must be a whole number of tokens from %d to %d",
+        CLAUDE_CODE_COMPACT_SETTING, value, path.name, low, high)
+    return None
 
 
 def read_connections() -> dict[str, dict]:
@@ -122,6 +157,30 @@ def connection_record(route_id: str, *, base_url: str = "", api_key: str = "", a
                          "api_key": api_key.strip(), "api_key_env": api_key_env, "route_id": route.id}
 
 
+def minimax_endpoint_profile(
+    base_url: str,
+    *,
+    api_key_env: str,
+    api_key_resolver: Callable[[], str] | None,
+    provider_id: str,
+    label: str,
+) -> ModelProfile:
+    """Describe MiniMax chat models returned by a listing without model metadata."""
+    from agent.runtime.minimax import CONTEXT_LIMIT, MAX_OUTPUT_TOKENS, MINIMAX_EFFORTS
+
+    return ModelProfile(
+        base_url=base_url,
+        context_limit=CONTEXT_LIMIT,
+        max_tokens=MAX_OUTPUT_TOKENS,
+        api_key_env=api_key_env,
+        api_key_resolver=api_key_resolver,
+        catalog_provider=provider_id,
+        provider_label=label,
+        capabilities=frozenset({"streaming", "tools", "reasoning", "thinking-required", "vision"}),
+        reasoning_levels=MINIMAX_EFFORTS,
+    )
+
+
 def record_profile(provider_id: str, record: dict) -> ModelProfile:
     if record.get("route_id") == "claude-code":
         from agent.runtime.claude_code_provider import BASE_URL, claude_command
@@ -129,7 +188,8 @@ def record_profile(provider_id: str, record: dict) -> ModelProfile:
             api_key_env="", api_key_resolver=lambda: "claude-cli" if claude_command() else "",
             catalog_provider=provider_id, provider_label=str(record["label"]),
             capabilities=frozenset({"streaming", "tools", "reasoning", "vision"}),
-            reasoning_levels=("low", "medium", "high", "xhigh", "max"))
+            reasoning_levels=("low", "medium", "high", "xhigh", "max"),
+            auto_compact_token_limit=claude_code_compact_tokens())
     if record.get("route_id") == "codex":
         from agent.runtime.codex_auth import BASE_URL, credential_hint
         return ModelProfile(base_url=BASE_URL, context_limit=32_768, provider="openai-codex",
@@ -149,6 +209,14 @@ def record_profile(provider_id: str, record: dict) -> ModelProfile:
             provider_label=str(record["label"]),
             capabilities=frozenset({"streaming", "tools", "reasoning", "vision"}),
             reasoning_levels=EFFORTS,
+        )
+    if record.get("route_id") in {"minimax", "minimax-global"}:
+        return minimax_endpoint_profile(
+            validate_base_url(record["base_url"]),
+            api_key_env=record.get("api_key_env", ""),
+            api_key_resolver=lambda: str(record.get("api_key", "")),
+            provider_id=provider_id,
+            label=str(record["label"]),
         )
     if record.get("route_id") == "gemini":
         from agent.runtime.gemini_wire import (

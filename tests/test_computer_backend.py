@@ -6373,3 +6373,49 @@ def test_ndjson_end_without_presentation_success_frame_has_no_rollback(tmp_path,
         await _assert_terminal_trace(manager, processes, rollback=False, closed=True)
 
     run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["none", "duplicate_child", "wrong_relation", "ready_parent", "unnegotiated"])
+def test_native_catalog_retains_only_the_covered_save_panel_identity_during_overwrite(fault):
+    """The masked parent stays unbindable and its identity survives the confirm/cancel cycle."""
+    def decode(apps, negotiated=True):
+        transport = StaticTransport(ComputerResponse("unused", ok=True))
+
+        async def request(req):
+            if req.operation == "status":
+                fields = {"window_catalog_relations": True, "sheet_roles": True, "nested_save_panel_overwrite": negotiated}
+            else:
+                fields = {"catalog_generation": 1, "apps": apps}
+            return ComputerResponse(req.request_id, ok=True, result=fields)
+
+        transport.request = request
+        backend = MacComputerBackend(transport)
+        run(backend.status())
+        return run(backend.apps()).apps
+
+    raw = _native_catalog_result()["apps"]
+    app = raw[0]
+    panel = app["windows"][0]
+    original = panel["window_identity_ref"]
+    original_rows = deepcopy(raw)
+    assert decode(raw)[0]["windows"][0]["bindable"] is True
+    panel.update(bindable=False, binding_status="ax_window_unmatched", binding_reason="covered_by_save_panel_overwrite")
+    child = {**panel, "window_ref": "confirmed-child", "window_identity_ref": "nested-id", "bindable": True,
+             "binding_status": "ready", "role": "AXSheet", "parent_window_identity_ref": original}
+    child.pop("binding_reason")
+    app["windows"].append(child)
+    if fault == "duplicate_child":
+        app["windows"].append({**child, "window_ref": "other", "window_identity_ref": "other-id"})
+    elif fault == "wrong_relation":
+        child["parent_window_identity_ref"] = "unrelated"
+    elif fault == "ready_parent":
+        panel["binding_status"] = "ready"
+    if fault != "none":
+        with pytest.raises(HelperTransportError, match="malformed app catalog"):
+            decode(raw, negotiated=fault != "unnegotiated")
+        return
+    masked, *_, confirm = decode(raw)[0]["windows"]
+    assert masked["bindable"] is False and confirm["bindable"] is True
+    assert confirm["parent_window_identity_ref"] == masked["window_identity_ref"] == original
+    restored = decode(original_rows)[0]["windows"][0]
+    assert restored["bindable"] and restored["window_identity_ref"] == original

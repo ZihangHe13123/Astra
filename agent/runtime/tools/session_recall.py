@@ -1,6 +1,9 @@
 """On-demand history: Session Recall plus the read-only observation archive."""
 
+from datetime import datetime
 import json
+from collections.abc import Iterable
+from pathlib import Path
 import sqlite3
 from typing import Any
 
@@ -40,6 +43,50 @@ def _render(payload: dict[str, Any], how_to_read_more: str, more_exist: str = ""
     return PartialResult(json.dumps({**payload, "partial": " ".join(notes)}, indent=2, ensure_ascii=False))
 
 
+def _chain_workspace():
+    from ..context_index.workspace import resolve_workspace
+    return resolve_workspace(Path.cwd())
+
+
+def _annotate_messages(sr, messages: Iterable[dict[str, Any]]) -> None:
+    from ..context_index import memory_chains
+
+    if not memory_chains.enabled():
+        return
+    try:
+        users = [(row, row.get("message_id", row.get("id"))) for row in messages if row.get("role") == "user"]
+        if not users:
+            return
+        from ..memory import default_memory_path
+
+        reader = memory_chains.ChainReader(default_memory_path(), sr.db_path, _chain_workspace(), datetime.now().astimezone())
+        resolution = reader.resolve((n for _, n in users if isinstance(n, int)), 50)
+        updates = []
+        for row, n in users:
+            notes = resolution.notes.get(n, ()) if isinstance(n, int) else ()
+            if notes:
+                later = [
+                    {"since": note.date, "memory_id": note.memory_id[:8], "later": note.summary[:120]}
+                    for note in notes
+                ]
+                updates.append((row, later))
+        counts = dict(resolution.counts)
+    except Exception as exc:
+        memory_chains.log_source_error("session_search", exc)
+        counts = {"source_error": 1}
+        updates = []
+
+    if observer := memory_chains.chain_observer.get():
+        try:
+            observer(counts)
+        except Exception as exc:
+            memory_chains.log_source_error("session_search", exc)
+            return
+    memory_chains.logger.debug("session_search memory chain counts %s", counts)
+    for row, later in updates:
+        row["later_memory"] = later
+
+
 def _search(query: str = "", limit: int = 3, window: int = 3,
             session_id: str = "", around_message_id: int = 0,
             scroll_window: int = 5, sort: str = "",
@@ -64,7 +111,8 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
             raise ValueError("Scroll requires session_id and a positive around_message_id, without query")
         from agent.runtime.session_recall import SCROLL_ANCHOR_CHARS
 
-        result = _get_sr().scroll(session_id, around_message_id, window=scroll_window)
+        sr = _get_sr()
+        result = sr.scroll(session_id, around_message_id, window=scroll_window)
         if not result.get("window"):
             holder = str(result.get("anchor_session_id") or "")
             return ToolFailure(
@@ -81,6 +129,7 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
                 details={"anchor_session_id": holder} if holder else {},
             )
         result.pop("anchor_session_id", None)
+        _annotate_messages(sr, result["window"])
         return _render({
             "mode": "scroll", "notice": HISTORY_NOTICE,
             **result,
@@ -105,16 +154,23 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
         payload["sessions" if browse else "results"] = []
         payload["returned"] = 0
         try:
+            from agent.runtime.session_recall import hidden_message_ids
+
             sr = _get_sr()
+            # The request this turn answers is already archived; it is not history.
+            # Nothing hidden (a wakeup, no archive write) keeps the calls as they were.
+            hide = hidden_message_ids(sr)
+            hidden = {"hide": hide} if hide else {}
             if browse:
-                results = sr.browse(limit=limit, source_type=source_type)
-                count_key, total = "total_sessions", sr.count_sessions(source_type=source_type)
+                results = sr.browse(limit=limit, source_type=source_type, **hidden)
+                count_key, total = "total_sessions", sr.count_sessions(source_type=source_type, **hidden)
             else:
                 results = sr.search(
                     query, limit=limit, window=window,
                     sort=sort if sort in {"newest", "oldest"} else None,
-                    source_type=source_type,
+                    source_type=source_type, **hidden,
                 )
+                _annotate_messages(sr, (message for match in results for message in (match, *match.get("window_context", []))))
                 at_least = bool(getattr(results, "total_is_lower_bound", False))
                 count_key = "total_matches_at_least" if at_least else "total_matches"
                 total = int(getattr(results, "total", 0))

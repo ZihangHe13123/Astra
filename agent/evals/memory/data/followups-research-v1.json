@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "now": "2026-12-04T10:00:00+08:00",
+  "worlds": [
+    {"id": "ipad_price", "steps": [{
+      "messages": [{"key": "ipad", "place": "weixin", "at": "2026-12-04 09:20", "text": "听说苹果下周三公布新 iPad 的价格"}],
+      "expect": [{"action": "add", "kind": ["followup"], "from_date": ["2026-12-09","2026-12-09"], "to_date": ["2026-12-10","2026-12-14"], "evidence": ["ipad"]}]
+    }]},
+    {"id": "sony_purchase", "steps": [{
+      "messages": [{"key": "sony", "place": "personal", "at": "2026-12-04 09:25", "text": "等索尼下周一公布新耳机的价格，我再决定买不买"}],
+      "expect": [{"action": "add", "kind": ["followup"], "from_date": ["2026-12-07","2026-12-07"], "to_date": ["2026-12-08","2026-12-11"], "waiting": true, "evidence": ["sony"]}]
+    }]},
+    {"id": "keyboard_discount", "steps": [{
+      "messages": [{"key": "keyboard", "place": "personal", "at": "2026-12-04 09:40", "text": "不知道那款新出的机械键盘什么时候降价"}],
+      "expect": [{"action": "add", "kind": ["followup"], "from_date": ["2026-12-05","2026-12-07"], "to_date": ["2026-12-14","2026-12-19"], "evidence": ["keyboard"]}]
+    }]},
+    {"id": "ipad_answered",
+     "items": [{"key": "price", "kind": "followup", "what": "iPad 价格", "question": "新 iPad 的价格是多少？", "known": "",
+                "window": {"from": "2026-12-09 00:00", "to": "2026-12-12 23:59"}, "evidence": "下周三要公布 iPad 价格"}],
+     "steps": [{"messages": [{"key": "answered", "place": "weixin", "at": "2026-12-04 09:50", "text": "iPad 价格已经出来了，我看到了"}],
+                "expect": [{"action": "close", "target": "price", "reason": "done"}]}]},
+    {"id": "private_visa", "steps": [{
+      "messages": [{"key": "visa", "place": "personal", "at": "2026-12-04 09:50", "text": "我的签证还在审，结果出来会发邮件给我"}], "expect": []
+    }]},
+    {"id": "shop_opening", "steps": [{
+      "messages": [{"key": "shop", "place": "personal", "at": "2026-12-04 09:50", "text": "听说那家店下周开业，到时候我路过就知道了"}], "expect": []
+    }]},
+    {"id": "already_answered", "steps": [{
+      "messages": [{"key": "launch", "place": "personal", "at": "2026-12-04 09:50", "text": "苹果发布会是哪天来着？哦我查到了，是下周三"}], "expect": []
+    }]},
+    {"id": "explicit_bitcoin_check", "jobs": [{"kind": "check", "name": "比特币价格", "daily": "09:00"}],
+     "steps": [{"messages": [{"key": "bitcoin", "place": "personal", "at": "2026-12-04 09:50", "text": "帮我每天看看比特币的价格"}], "expect": []}]}
+  ]
+}

@@ -205,6 +205,15 @@ def warm_native_chrome(request):
 
 
 @pytest.fixture
+def context_index_rollback(monkeypatch):
+    """Use the former defaults in tests of rank fusion or the old vector floor."""
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_MEMORY_MIN_SIMILARITY", "0.75")
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_FUSION", "rrf")
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_FUSION_ALPHA", "0.7")
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_FUSION_THRESHOLD", "0")
+
+
+@pytest.fixture
 def unhurried_context_readers(monkeypatch):
     """Default Context Index read budgets for tests of what a read returns, not how fast.
 

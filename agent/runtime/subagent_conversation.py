@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .instance_lock import InstanceLock
+from .session_journal import SessionWriteConflict, session_journal
 from .session_store import SessionStore
 
 
@@ -97,6 +98,7 @@ class SubagentConversation:
 
     def __init__(self, store: SessionStore) -> None:
         self.store = store
+        self._journal = session_journal(store.legacy_path)
         self._lock = InstanceLock(Path(str(store.jsonl_path) + ".lock"))
         self._acquired = False
         self._loaded = False
@@ -155,12 +157,14 @@ class SubagentConversation:
         self._torn_offset = torn_offset
         self._needs_newline = needs_newline
         self._loaded = True
+        self._journal.seen = self._journal.state()
 
     def load(self) -> dict[str, Any]:
         self._require_lease()
-        if not self._loaded:
-            self._read()
-        return {"messages": deepcopy(self._messages), "state": deepcopy(self._state)}
+        with self._journal.lock:
+            if not self._loaded:
+                self._read()
+            return {"messages": deepcopy(self._messages), "state": deepcopy(self._state)}
 
     @staticmethod
     def _sync_directory(path: Path) -> None:
@@ -175,6 +179,13 @@ class SubagentConversation:
 
     def save(self, messages: list[dict[str, Any]], state: dict[str, Any]) -> None:
         self._require_lease()
+        with self._journal.lock:
+            if self._loaded and self._journal.changed(self._journal.state()):
+                raise SessionWriteConflict(self.store.logical_path, {"messages": messages, "state": state})
+            self._save(messages, state)
+            self._journal.seen = self._journal.state()
+
+    def _save(self, messages: list[dict[str, Any]], state: dict[str, Any]) -> None:
         if not self._loaded:
             self._read()
         # Snapshot before comparisons/serialization so callers cannot mutate the

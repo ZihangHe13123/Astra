@@ -56,6 +56,7 @@ from collections.abc import Callable, Iterable
 from typing import Any
 
 from .prompt_budget import prompt_cache_seconds
+from .session_journal import SessionWriteConflict
 from .usage import usage_context
 
 logger = logging.getLogger(__name__)
@@ -110,10 +111,12 @@ def model_identity(llm: Any) -> str:
 class IdleCompactor:
     """Writes the summary of one idle conversation at a time, between turns."""
 
-    def __init__(self, conversations: Callable[[], Iterable[tuple[Any, dict]]]):
+    def __init__(self, conversations: Callable[[], Iterable[tuple[Any, dict]]], *,
+                 on_write_conflict: Callable[[SessionWriteConflict, dict], None] | None = None):
         # Every conversation this process holds, each with how its requests are attributed in the
         # usage ledger (``usage_context`` arguments).
         self.conversations = conversations
+        self._on_write_conflict = on_write_conflict
         self._task: asyncio.Task | None = None
         self._checked = 0.0
         # Why the running summary was cancelled, for its log line.
@@ -135,6 +138,8 @@ class IdleCompactor:
             return
         tokens, gain = min_tokens(), min_gain()
         for context, attribution in self.conversations():
+            if getattr(context, "session_write_conflicted", False):
+                continue
             llm = getattr(getattr(context, "compressor", None), "llm", None)
             cached_for = cache_seconds_for(llm)
             if cached_for is None:
@@ -160,6 +165,11 @@ class IdleCompactor:
         except asyncio.TimeoutError:
             if getattr(context, "kept_idle_summary_id", None) == kept:
                 logger.info("idle compaction: no summary within %.0f s; given up", SUMMARY_TIMEOUT_SECONDS)
+        except SessionWriteConflict as exc:
+            if self._on_write_conflict is not None:
+                self._on_write_conflict(exc, attribution)
+            else:
+                logger.error("idle compaction could not save: %s", exc)
         except Exception:
             logger.exception("idle compaction failed")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -49,6 +50,21 @@ _SEARCH_STOP = frozenset({
     "之前", "上次", "继续", "一下", "这个", "那个", "什么", "怎么", "如何",
     "昨天", "今天", "前天", "最近", "刚才", "记得",
 })
+ENGLISH_STOPWORDS = frozenset("""
+    a an the
+    i me my mine myself you your yours yourself yourselves he him his himself
+    she her hers herself it its itself we us our ours ourselves they them their theirs themselves
+    am is are was were be been being do does did doing done have has had having
+    can could may might must shall should will would
+    about above across after against along among around as at before behind below beneath
+    beside between beyond by despite down during except for from in inside into near of off
+    on onto out outside over past per since through throughout till to toward under until up upon
+    via with within without
+    although and because but if nor or so than though unless whereas while yet
+    how what whatever when whenever where wherever whether which whichever who whoever whom whose why
+    any both each either every neither no some such that these this those
+    please
+""".split())
 _CJK_PHRASE_STOP = {term for term in _SEARCH_STOP if "\u3400" <= term[0] <= "\u9fff"} | {
     "帮我", "帮忙", "请问", "麻烦", "看看", "目前", "现在"}
 _CJK_SEARCH_STOP = re.compile("|".join(sorted(_CJK_PHRASE_STOP, key=lambda term: (-len(term), term))))
@@ -175,7 +191,7 @@ def text_features(text: str) -> frozenset[str]:
     )
 
 
-def retrieval_terms(text: str, *, word_split: bool = True) -> tuple[str, ...]:
+def retrieval_terms(text: str, *, word_split: bool = True, english_stopwords: bool | None = None) -> tuple[str, ...]:
     """Bounded Unicode terms, including CJK phrases without a tokenizer package.
 
     ``word_split`` splits CJK runs at function characters, which leaves
@@ -204,7 +220,10 @@ def retrieval_terms(text: str, *, word_split: bool = True) -> tuple[str, ...]:
             continue
         else:
             terms.append(token)
-    return tuple(term for term in dict.fromkeys(terms) if term not in _SEARCH_STOP)[:12]
+    if english_stopwords is None:
+        english_stopwords = os.getenv("ASTRA_CONTEXT_INDEX_STOPWORDS") == "english"
+    stops = _SEARCH_STOP | ENGLISH_STOPWORDS if english_stopwords else _SEARCH_STOP
+    return tuple(term for term in dict.fromkeys(terms) if term not in stops)[:12]
 
 
 def lexical_match_sql(column: str, terms: tuple[str, ...]) -> tuple[str, tuple[str, ...], int]:

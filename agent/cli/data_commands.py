@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from agent.launcher.common import LauncherError
+from agent.runtime.approval_inbox import approval_db_path, approval_owner_dir
 
 CONFIRMATION = "清除"
 ARCHIVE_ROOT = "astra-export"
@@ -80,7 +81,6 @@ def _env_path(name: str, default: Path) -> Path:
 
 def items() -> list[Item]:
     """Everything export and wipe act on, resolved the way the runtime resolves each path."""
-    from agent.runtime.approval_inbox import approval_db_path
     from agent.runtime.browser_session import browser_db_path
     from agent.runtime.event_stream import event_db_path
     from agent.runtime.learning import default_learning_path
@@ -98,13 +98,14 @@ def items() -> list[Item]:
     browser = _env_path("AGENT_BROWSER_DB", browser_db_path())
     # The personal thread's own workspace (the desktop's <ASTRA_HOME>/personal, specs/personal-thread.md D6).
     personal = state_path("personal")
+    approvals = approval_db_path()
     result = [
         Item("core-user", "核心记忆：关于你（USER.md）", memory.parent / "memory" / "USER.md", True),
         Item("core-memory", "核心记忆：Astra 的笔记（MEMORY.md）", memory.parent / "memory" / "MEMORY.md", True),
         Item("memory", "已保存的记忆", memory, True),
         Item("sessions", "对话记录", _env_path("AGENT_SESSION_DIR", sessions_dir()), True),
         Item("recall", "对话搜索索引", recall, True),
-        Item("jobs", "定时任务和结果", state_path("jobs"), True),
+        Item("jobs", "定时任务、跟进事项和结果", state_path("jobs"), True),
         Item("skills", "学到的技能", skills / "learned", True),
         Item("skills-journal", "技能学习记录", learning_home(skills), True),
         Item("learning", "技能学习建议", default_learning_path(), True),
@@ -114,7 +115,8 @@ def items() -> list[Item]:
                                                recall.with_name("context-index-feedback.db")), False),
         Item("tasks", "任务和步骤记录", _env_path("AGENT_TASK_DB", task_db_path()), False),
         Item("events", "运行事件", event_db_path(), False),
-        Item("approvals", "审批记录", approval_db_path(), False),
+        Item("approvals", "审批记录", approvals, False),
+        Item("approval-owners", "审批后端租约（退出所有后端后清除）", approval_owner_dir(approvals), False),
         Item("peers", "会话之间的消息", _env_path("ASTRA_PEER_DB", state_path("peers.db")), False),
         Item("channel-chats", "微信和 QQ 的会话对应", state_path("channels", "conversations.json"), False),
         Item("history-cache", "桌面端的历史缓存", _env_path("ASTRA_GUI_HISTORY_CACHE", state_path("gui", "history-index")),
@@ -180,6 +182,8 @@ def _reach(item: Item, state: Path) -> None:
     and the real path must stay inside it. A path configured elsewhere is checked as given, every step from the
     top: only the system's own links may lie on the way.
     """
+    if item.key == "approval-owners" and _is_link(approval_db_path()):
+        raise OSError(f"{approval_db_path()} is a link; its approval lease directory was left alone")
     path = Path(os.path.abspath(item.path))
     home = Path(os.path.abspath(state))
     inside = path != home and path.is_relative_to(home)
@@ -225,9 +229,11 @@ def _files(path: Path, apart: tuple[str, ...] = (), links: list[Path] | None = N
     if path.is_file():
         yield path
         return
+    owners = approval_owner_dir(approval_db_path()).absolute()
     for current, folders, names in _walk(path, links):
         top = current == path
-        folders[:] = [name for name in folders if name not in _SKIP_NAMES and not (top and name in apart)]
+        folders[:] = [name for name in folders if name not in _SKIP_NAMES and not (top and name in apart)
+                      and current.absolute() / name != owners]
         for name in names:
             if name in _SKIP_NAMES or name.endswith(".lock") or name.endswith(_SQLITE_SIDES):
                 continue

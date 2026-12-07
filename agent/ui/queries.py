@@ -9,7 +9,8 @@ from functools import lru_cache
 from pathlib import Path
 
 from agent.cli import sessions
-from agent.runtime.conversation_folder import listing_folder
+from agent.runtime.conversation_branches import branch_state_absent
+from agent.runtime.conversation_folder import listing_folder, listing_folder_at
 from agent.runtime.session_store import SessionStore
 from agent.ui.history_index import check_query_branch, history_page
 from agent.ui.delegates import delegate_history
@@ -28,6 +29,17 @@ def _session_path(name: str, mode: str = "work") -> Path:
     return resolver(name)
 
 
+def _listing_folder(name: str, path_resolver, stores: dict[str, SessionStore]) -> tuple[str, str]:
+    store = stores.get(name)
+    if store is None:
+        path = path_resolver(name)
+        if branch_state_absent(path):
+            # SessionStore would open the main head, the logical path itself.
+            return listing_folder_at(SessionStore.header_path_for(path), path.stem)
+        store = SessionStore(path)
+    return listing_folder(store)
+
+
 def list_sessions() -> list[dict]:
     result = []
     for mode, root, path_resolver in (
@@ -35,19 +47,21 @@ def list_sessions() -> list[dict]:
         ("bar", sessions.SESSION_DIR / "bar", sessions.bar_session_path),
         ("minimal", sessions.SESSION_DIR / "minimal", sessions.minimal_session_path),
     ):
+        stores: dict[str, SessionStore] = {}
         mtimes = sessions._scan_session_mtimes(
             root,
             include_header=False,
             include_artifacts=False,
             path_for_branch=path_resolver,
+            stores=stores,
         )
         if mode == "work" and "default" not in mtimes and sessions.SESSION_DEFAULT.exists():
-            store = SessionStore(sessions.session_path("default"))
+            store = stores["default"] = SessionStore(sessions.session_path("default"))
             files = [p for p in (store.jsonl_path, store.legacy_path, store.snapshot_path) if p.exists()]
             mtimes["default"] = max((p.stat().st_mtime for p in files), default=0.0)
         for name, modified in mtimes.items():
             try:
-                folder, source = listing_folder(SessionStore(path_resolver(name)))
+                folder, source = _listing_folder(name, path_resolver, stores)
             except (OSError, ValueError):
                 folder, source = "", ""
             result.append({"name": name, "mode": mode, "modified": modified,

@@ -1391,6 +1391,8 @@ final class ForegroundPlanExecutor {
             }
             let result: PIDTargetedActionResult
             switch entry.backend {
+            case .axOpen:
+                result = stopped(error: .invalidAction)
             case .pidPointer, .foregroundPointer:
                 result = pidExecutor.executePrepared(
                     sourceIndex: entry.sourceIndex,
@@ -1407,8 +1409,20 @@ final class ForegroundPlanExecutor {
                         var witness: AXKeyboardRangeWitness?
                         var validateComposition: (() throws -> Void)?
                         if entry.source.kind == .type, let ref = entry.source.elementRef {
-                            guard let element = performer.element(reference: ref, snapshotID: expected.snapshotID)
-                            else { throw ActionExecutionError.staleSnapshot }
+                            let element: ActionElement
+                            if let original = performer.element(reference: ref, snapshotID: expected.snapshotID) {
+                                element = original
+                            } else {
+                                let allowFallback = priorNonWaitInputMayHaveStarted && entry.source.textMatch == nil
+                                guard allowFallback,
+                                      let focused = performer.focusedBoundTextElement(reference: ref, snapshotID: expected.snapshotID)
+                                else {
+                                    logActionRejected("TYPE-ELEMENT index=\(entry.sourceIndex) stale fallback=\(allowFallback ? "unavailable" : "not_allowed")")
+                                    throw ActionExecutionError.staleSnapshot
+                                }
+                                logActionRejected("TYPE-ELEMENT index=\(entry.sourceIndex) source=focused_identity")
+                                element = focused
+                            }
                             if entry.source.textMatch != nil {
                                 witness = try performer.selectedUnicodeWitness(for: entry.source, element: element)
                             }
@@ -1460,10 +1474,18 @@ final class ForegroundPlanExecutor {
                     if outcomes.last?.index == entry.sourceIndex, let current = outcomes.last {
                         outcomes[outcomes.count - 1] = ActionOutcome(
                             index: current.index, ok: false, error: .unknownOutcome,
-                            inputDiagnostics: current.inputDiagnostics
+                            inputDiagnostics: current.inputDiagnostics, axErrorRaw: current.axErrorRaw
                         )
                     } else {
-                        outcomes.append(ActionOutcome(index: entry.sourceIndex, ok: false, error: .unknownOutcome))
+                        let keyboard = entry.backend == .foregroundKeyboard || entry.backend == .pidKeyboard
+                        let count = entry.source.kind == .type ? 0 : nil
+                        let diagnostics = keyboard ? KeyboardFailureDiagnostics(
+                            stage: .beforeKeyDown, cause: result.error, userActivityPaused: false,
+                            inputMayHaveStarted: false, cleanupFailed: false,
+                            dispatchedCharacters: count, uncertainCharacters: count
+                        ) : nil
+                        outcomes.append(ActionOutcome(index: entry.sourceIndex, ok: false, error: .unknownOutcome,
+                            inputDiagnostics: diagnostics))
                     }
                 }
                 return PIDTargetedActionResult(
@@ -1540,6 +1562,8 @@ final class ForegroundPlanExecutor {
         }
         for entry in entries {
             switch entry.backend {
+            case .axOpen:
+                throw ActionExecutionError.invalidAction
             case .axPress:
                 guard entry.actionClass == .press,
                       entry.resolved?.method == .accessibilityPress,
@@ -1688,14 +1712,14 @@ final class ForegroundPlanExecutor {
                 catch {
                     let error: ActionExecutionError? = failure.inputStarted ? .unknownOutcome : nil
                     return PIDTargetedActionResult(
-                        outcomes: [ActionOutcome(index: entry.sourceIndex, ok: false, error: error)],
+                        outcomes: [ActionOutcome(index: entry.sourceIndex, ok: false, error: error, axErrorRaw: failure.axErrorRaw)],
                         lastAcknowledgedAction: -1, error: error, cooperativeError: .userActivityPaused
                     )
                 }
             }
             let reported = failure.inputStarted ? ActionExecutionError.unknownOutcome : failure.error
             return PIDTargetedActionResult(
-                outcomes: [ActionOutcome(index: entry.sourceIndex, ok: false, error: reported)],
+                outcomes: [ActionOutcome(index: entry.sourceIndex, ok: false, error: reported, axErrorRaw: failure.axErrorRaw)],
                 lastAcknowledgedAction: -1,
                 error: reported,
                 cooperativeError: nil
@@ -1724,7 +1748,7 @@ final class ForegroundPlanExecutor {
             requiredAction = kAXIncrementAction as String
         case .axDecrement:
             requiredAction = kAXDecrementAction as String
-        case .axSelectedText, .pidPointer, .foregroundPointer, .pidKeyboard, .foregroundKeyboard, .wait:
+        case .axOpen, .axSelectedText, .pidPointer, .foregroundPointer, .pidKeyboard, .foregroundKeyboard, .wait:
             return
         }
         guard let reference = entry.source.elementRef,

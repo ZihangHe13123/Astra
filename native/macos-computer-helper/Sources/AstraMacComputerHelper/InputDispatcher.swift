@@ -493,7 +493,14 @@ final class InputDispatcher: InputDispatching {
                 _ = try preflightBackgroundAXEntry(entry, expected: record.guardValue)
                 let performance: ActionPerformance
                 do {
-                    if let panel = wpsPanel, panel.handles(entry.source), let current = currentElement {
+                    if entry.backend == .axOpen {
+                        performance = try performer.perform(action) {
+                            do { try validatePanelActivity() }
+                            catch let error as ActionExecutionError {
+                                throw ActionPerformFailure(error: error, inputStarted: false)
+                            }
+                        }
+                    } else if let panel = wpsPanel, panel.handles(entry.source), let current = currentElement {
                         func validate() throws {
                             try validatePanelActivity()
                             if IsSecureEventInputEnabled() { throw ActionExecutionError.secureInputActive }
@@ -519,7 +526,8 @@ final class InputDispatcher: InputDispatching {
                 } catch let failure as ActionPerformFailure {
                     let reported = failure.inputStarted ? ActionExecutionError.unknownOutcome : failure.error
                     logActionRejected("EXECUTE-PERFORM snapshotID=\(record.guardValue.snapshotID) error=\(reported) inputStarted=\(failure.inputStarted)")
-                    outcomes.append(ActionOutcome(index: entry.sourceIndex, ok: false, error: reported))
+                    outcomes.append(ActionOutcome(index: entry.sourceIndex, ok: false, error: reported,
+                                                  axErrorRaw: failure.axErrorRaw))
                     return ActionBatchResult(outcomes: outcomes, lastAcknowledgedAction: acknowledged, error: reported)
                 } catch {
                     logActionRejected("EXECUTE-PERFORM-OTHER snapshotID=\(record.guardValue.snapshotID) raw=\(error)")
@@ -673,7 +681,7 @@ final class InputDispatcher: InputDispatching {
         for entry in record.entries where entry.backend == .axSelectedText {
             guard let target = entry.resolved?.verifiedElement else { throw ActionExecutionError.staleSnapshot }
             if let panel = wpsPanel, panel.handles(entry.source) {
-                try panel.validateFront(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+                try panel.validateFront()
                 try panel.validate(entry.source, current: target)
                 continue
             }
@@ -695,7 +703,7 @@ final class InputDispatcher: InputDispatching {
         let element = action.elementRef.flatMap { performer.element(reference: $0, snapshotID: expected.snapshotID) }
         if action.elementRef != nil, element == nil { throw ActionExecutionError.staleSnapshot }
         if let panel = wpsPanel, panel.handles(action) {
-            try panel.validateFront(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+            try panel.validateFront()
             guard let element, let ax = element.element, action.modifiers.isEmpty, action.checked == nil
             else { throw ActionExecutionError.observationRequired }
             try panel.validate(action, current: element)
@@ -954,6 +962,20 @@ final class InputDispatcher: InputDispatching {
             )
         case .doubleClick:
             if let element, element.isSecure { return .unsupported(backend: .pidPointer, actionClass: .doubleClick) }
+            if expected.interactionMode == .background, action.elementRef != nil, action.x == nil, action.y == nil,
+               let element, let axElement = element.element,
+               (element.actionNames.completeNames?.contains(kAXOpenAction) == true
+                    || (application?.bundleIdentifier == "com.apple.finder" && element.directoryOpenChild != nil)),
+               element.saveRowPath?.kind == "directory" ||
+                    application.map({ syntheticPolicy.registry.allows(application: $0, backend: .axOpen, action: .open) }) == true {
+                guard element.enabled != false else { throw ActionExecutionError.controlDisabled }
+                return PlannedAction(
+                    resolved: ResolvedAction(source: action, method: .accessibilityOpen,
+                        screenPoint: nil, endScreenPoint: nil, element: axElement, verifiedElement: element,
+                        effectElement: element.actionNames.completeNames?.contains(kAXOpenAction) == true ? nil : element.directoryOpenChild),
+                    backend: .axOpen, actionClass: .open
+                )
+            }
             let pointerElement = pointerReference(for: action).flatMap {
                 performer.pointerElement(reference: $0, snapshotID: expected.snapshotID)
             }
@@ -1105,7 +1127,7 @@ final class InputDispatcher: InputDispatching {
                 actionClass: actionClass,
                 intent: .keyChord(chord)
             )
-        case .axPress, .axIncrement, .axDecrement, .axSelectedText, .wait:
+        case .axPress, .axOpen, .axIncrement, .axDecrement, .axSelectedText, .wait:
             return nil
         }
     }
@@ -1135,6 +1157,15 @@ final class InputDispatcher: InputDispatching {
         expected: ActionGuard
     ) throws -> ActionElement? {
         switch entry.backend {
+        case .axOpen:
+            guard entry.actionClass == .open, entry.resolved?.method == .accessibilityOpen
+            else { throw ActionExecutionError.invalidAction }
+            if let field = entry.resolved?.effectElement {
+                let current = try preflightFreshAXElement(entry, expected: expected, requiredAction: nil)
+                guard let receiver = current.directoryOpenChild, CFEqual(receiver, field) else { throw ActionExecutionError.staleSnapshot }
+                return current
+            }
+            return try preflightFreshAXElement(entry, expected: expected, requiredAction: kAXOpenAction)
         case .axIncrement:
             guard entry.actionClass == .scroll,
                   entry.resolved?.method == .accessibilityIncrement
@@ -1208,6 +1239,8 @@ final class InputDispatcher: InputDispatching {
         validateFocusMutation: () throws -> Void
     ) throws {
         switch entry.backend {
+        case .axOpen:
+            throw ActionExecutionError.invalidAction
         case .axPress:
             guard entry.resolved?.method == .accessibilityPress else {
                 throw ActionExecutionError.invalidAction

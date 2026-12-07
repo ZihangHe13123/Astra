@@ -40,6 +40,25 @@ test("side-command completion cannot end an active task", () => {
   state = projectEvent(state, {type:'task_status',task:{id:'t',status:'completed'}});
   assert.equal(state.busy,false);
 });
+
+test("approval tier survives a live turn and decodes old YOLO events", () => {
+  let state = projectEvent(initialSession("a"), { type: "task_started", task: { id: "t", status: "running" } });
+  state = projectEvent(state, { type: "yolo_status", yolo: false, tier: "auto" });
+  assert.equal(state.approvalTier, "auto");
+  assert.equal(state.busy, true);
+  state = projectEvent(state, { type: "yolo_status", yolo: true });
+  assert.equal(state.approvalTier, "yolo");
+  state = projectEvent(state, { type: "yolo_status", yolo: false });
+  assert.equal(state.approvalTier, "manual");
+});
+test('a timed-out approval closes only its own card and displays the timeout', () => {
+  let state = projectEvent(initialSession('a'), {type:'tool_approval_request', request_id:'wx'});
+  state = projectEvent(state, {type:'tool_approval_request', request_id:'other'});
+  state = projectEvent(state, {type:'approval_resolved', request_id:'wx', state:'timed_out', decision:''});
+  assert.deepEqual(state.approvals.map(card => card.request_id), ['other']);
+  assert.match(state.messages.at(-1)?.content ?? '', /等待回复超时/);
+});
+
 test('rejected controls retire stale approvals but retain a correctable question', () => {
   let state = projectEvent(initialSession('a'), {type:'tool_approval_request',request_id:'p'});
   state = projectEvent(state, {type:'approval_response_rejected',request_id:'p',reason:'Expired'});
@@ -139,6 +158,16 @@ test("another Astra session's message is a notice, never the user's words", () =
     ["system", "来自 跑测试（completed）：2 failures"], ["system", "发给 跑测试（submitted）：Run lint"]]);
   state = projectEvent(state, { type: "history", session_id: "s", messages: [{ role: "system", content: "PEER ← 跑测试 · submitted · mac:t-3\nHi" }] });
   assert.equal(state.messages[0].role, "system");
+});
+
+test("standing memory notices show the change and its origin", () => {
+  const base = { type: "memory_notice", event: "standing", memory_id: "0123456789abcdef",
+    summary: "常用中文", kind: "preference", scope: "global" } as const;
+  let state = projectEvent(initialSession("a"), { ...base, standing: "critical", previous_standing: "" });
+  state = projectEvent(state, { ...base, standing: "", previous_standing: "about_user", origin: "consolidation" });
+  assert.deepEqual(state.messages.map(m => m.content), [
+    "常驻记忆：设为「必须知道」：常用中文（#01234567）", "记忆整理 · 常驻记忆：取消「关于你」：常用中文（#01234567）",
+  ]);
 });
 
 test("saved memories and the ones a turn recalls are shown as notices", () => {
@@ -394,4 +423,13 @@ test("an earlier task's start and end replayed after the next task began leave t
   c.receive(JSON.stringify({ type: "event_replay_complete", after_cursor: 7, next_cursor: 10, has_more: false }));
   assert.equal(c.state.info.task_status.task.id, "B");
   assert.equal(c.state.busy, true);
+});
+
+test("unavailable approval storage is visible without consuming an approval or ending a turn", () => {
+  let state = projectEvent(initialSession("a"), { type: "task_started", task: { id: "t", status: "running" } });
+  const message = "审批库无法打开，需要审批的操作不会执行。";
+  state = projectEvent(state, { type: "approval_storage_unavailable", message });
+  assert.equal(state.busy, true);
+  assert.equal(state.messages.at(-1)?.content, message);
+  assert.equal(state.messages.at(-1)?.role, "system");
 });

@@ -23,6 +23,7 @@ from .computer_backend import (
     ComputerBackendAppState,
     ComputerTarget,
 )
+from .computer_forms import observation_capabilities
 from .computer_protocol import (
     MAX_RESPONSE_BYTES,
     ComputerAction,
@@ -127,7 +128,7 @@ def _decode_catalog_bounds(value: object) -> dict[str, int | float]:
 
 
 def _decode_catalog_apps(
-    value: object, *, focused_dialog_relations: bool = False, sheet_roles: bool = False,
+    value: object, *, focused_dialog_relations: bool = False, sheet_roles: bool = False, nested_overwrite: bool = False,
 ) -> tuple[dict[str, object], ...]:
     if not isinstance(value, list) or len(value) > _MAX_CATALOG_APPLICATIONS:
         raise ValueError("malformed catalog applications")
@@ -170,6 +171,7 @@ def _decode_catalog_apps(
             raise ValueError("too many catalog windows")
 
         decoded_windows: list[dict[str, object]] = []
+        covered_panels: set[str] = set()
         for window in windows:
             if (
                 not isinstance(window, Mapping)
@@ -214,6 +216,12 @@ def _decode_catalog_apps(
                 ):
                     raise ValueError("malformed ready catalog window")
                 identity_refs.add(identity_ref)
+            elif (nested_overwrite and sheet_roles and bindable is False and binding_status == "ax_window_unmatched"
+                  and window.get("binding_reason") == "covered_by_save_panel_overwrite"):
+                if not _valid_catalog_string(identity_ref, _MAX_CATALOG_REFERENCE_SCALARS, nonempty=True) or identity_ref in identity_refs:
+                    raise ValueError("malformed covered Save As panel identity")
+                covered_panels.add(identity_ref)
+                identity_refs.add(identity_ref)
             elif bindable is not False or identity_ref_present:
                 raise ValueError("malformed unbindable catalog window")
 
@@ -248,12 +256,18 @@ def _decode_catalog_apps(
                 if binding_status != "ax_window_unmatched" or reason not in {
                     "window_id_missing", "multiple_ax_matches", "no_ax_candidate",
                     "window_bounds_mismatch", "ax_identity_metadata_mismatch",
+                    *({"covered_by_save_panel_overwrite"} if nested_overwrite and identity_ref in covered_panels else set()),
                 }:
                     raise ValueError("malformed window binding reason")
                 decoded_window["binding_reason"] = reason
             decoded_windows.append(decoded_window)
 
         app_identities = {entry["window_identity_ref"] for entry in decoded_windows if "window_identity_ref" in entry}
+        for covered in covered_panels:
+            children = [entry for entry in decoded_windows if entry.get("parent_window_identity_ref") == covered]
+            if (len(children) != 1 or children[0].get("role") != "AXSheet" or children[0].get("bindable") is not True
+                    or any(entry.get("focused_dialog_document_identity_ref") == covered for entry in decoded_windows)):
+                raise ValueError("covered Save As panel needs one attached overwrite sheet")
         for relation in ("parent_window_identity_ref", "focused_dialog_document_identity_ref"):
             if any(entry[relation] not in app_identities for entry in decoded_windows if relation in entry):
                 raise ValueError("window relation not in same application catalog")
@@ -658,6 +672,8 @@ class MacComputerBackend:
         self._window_catalog_relations: bool | None = None
         self._focused_dialog_relations = False
         self._sheet_roles = False
+        self._nested_overwrite = False
+        self._observed_system_panel_routes = False
 
     async def status(self) -> dict[str, object]:
         response = await self._request("status", {})
@@ -665,6 +681,7 @@ class MacComputerBackend:
         self._window_catalog_relations = result.get("window_catalog_relations") is True
         self._focused_dialog_relations = self._window_catalog_relations and result.get("focused_dialog_relations") is True
         self._sheet_roles = self._window_catalog_relations and result.get("sheet_roles") is True
+        self._nested_overwrite = self._sheet_roles and result.get("nested_save_panel_overwrite") is True
         return result
 
     async def bind_artifact_directory(self, directory_fd: int) -> None:
@@ -691,13 +708,16 @@ class MacComputerBackend:
             options["focused_dialog_relations"] = True
         if self._sheet_roles:
             options["sheet_roles"] = True
+        if self._nested_overwrite:
+            options["nested_save_panel_overwrite"] = True
         return options
 
     async def apps(self) -> ComputerAppCatalog:
-        # WPS dialog ownership needs native catalog evidence. Discover it once
-        # on an ordinary read before the caller needs to follow its first dialog.
+        # Obtain advertised relation fields before following WPS dialogs or
+        # a native save sheet. Older helpers still receive only supported keys.
         if (self._window_catalog_relations is None and self._catalog is not None
-                and any(app.get("bundle_id") == "com.kingsoft.wpsoffice.mac" for app in self._catalog.apps)):
+                and (self._observed_system_panel_routes
+                     or any(app.get("bundle_id") == "com.kingsoft.wpsoffice.mac" for app in self._catalog.apps))):
             await self.status()
         return self._publish_catalog(await self._request("apps", self._catalog_options()))
 
@@ -726,7 +746,7 @@ class MacComputerBackend:
                 raise ValueError("malformed exact-window absence evidence")
             catalog = ComputerAppCatalog(
                 generation, _decode_catalog_apps(apps, focused_dialog_relations=self._focused_dialog_relations,
-                                                 sheet_roles=self._sheet_roles), tuple(absence),
+                                                 sheet_roles=self._sheet_roles, nested_overwrite=self._nested_overwrite), tuple(absence),
             )
         except (TypeError, ValueError) as exc:
             raise HelperTransportError("helper returned malformed app catalog") from exc
@@ -1246,6 +1266,9 @@ class MacComputerBackend:
             raise HelperTransportError("helper returned a malformed response")
         if response.request_id != request.request_id:
             raise HelperTransportError("helper response request_id did not match request")
+        if not self._observed_system_panel_routes and response.ok and response.snapshot is not None:
+            capabilities = observation_capabilities(response.snapshot.payload.get("ax_tree"))
+            self._observed_system_panel_routes = bool({"save_panel_overwrite_v1", "standard_save_panel_background_v1"}.intersection(capabilities))
         return response
 
     @staticmethod

@@ -13,9 +13,10 @@ from typing import Any
 import httpx
 
 from agent.runtime.deepseek import LEGACY_DEEPSEEK_MODELS, canonical_deepseek_model
+from agent.runtime.minimax import is_minimax_endpoint, is_retired_minimax_model
 
 from . import model_cache
-from .provider_connections import ROUTES, read_connections, record_profile
+from .provider_connections import ROUTES, minimax_endpoint_profile, read_connections, record_profile
 
 from .local_omlx import local_omlx_provider_spec
 from .models import (
@@ -367,6 +368,14 @@ def provider_endpoints() -> tuple[ProviderEndpoint, ...]:
                 catalog_provider=provider_id,
                 provider_label=profile.provider_label,
             )
+        elif is_minimax_endpoint(profile.base_url):
+            generic = minimax_endpoint_profile(
+                profile.base_url,
+                api_key_env=profile.api_key_env,
+                api_key_resolver=profile.api_key_resolver,
+                provider_id=provider_id,
+                label=profile.provider_label,
+            )
         else:
             generic = ModelProfile(profile.base_url, 32_768, provider=profile.provider,
                                    api_key_env=profile.api_key_env,
@@ -429,9 +438,10 @@ def entries_from_items(endpoint: ProviderEndpoint, items: list[dict], *, source:
                        fetched_at: float | None = None) -> list[CatalogEntry]:
     static = model_profiles()
     entries = {}
+    minimax = is_minimax_endpoint(endpoint.profile.base_url)
     for item in items:
         model_id = canonical_deepseek_model(str(item.get("id", "")), endpoint.profile.base_url)
-        if not model_id:
+        if not model_id or (minimax and is_retired_minimax_model(model_id)):
             continue
         override = next((p for name, p in static.items() if (p.model_id or name) == model_id
                          and p.base_url.rstrip("/") == endpoint.profile.base_url.rstrip("/")), None)

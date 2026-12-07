@@ -87,6 +87,7 @@ private func panelElements(_ e: AXUIElement, _ key: String, limit: Int) -> [AXUI
 struct SaveBrowserItem: Hashable {
     let original: URL
     let resolved: URL
+    var rowDisplayName: String? = nil
 }
 
 enum SaveBrowserSelection: Equatable {
@@ -118,8 +119,9 @@ func provenSaveBrowserDirectory(_ columns: [SaveBrowserSelection], popupLabel: S
         guard case let .directory(parent) = branch[branch.count - 2],
               parent.original.path != folder.original.path, folder.original.deletingLastPathComponent().path == parent.original.path
         else { return nil }
-    } else if folder.original.path != "/" { return nil }
-    guard popupLabel == folder.original.lastPathComponent || popupLabel == displayName(folder.original) else { return nil }
+    } else if folder.original.path != "/" && folder.original.deletingLastPathComponent().path != "/" { return nil }
+    guard popupLabel == folder.original.lastPathComponent || popupLabel == displayName(folder.original)
+            || popupLabel == folder.rowDisplayName else { return nil }
     return folder.resolved.path
 }
 
@@ -128,15 +130,86 @@ private func panelRole(_ e: AXUIElement) -> String? {
     return read.status == .complete ? read.value : nil
 }
 
-private func localItemURL(_ e: AXUIElement) -> SaveBrowserItem? {
-    let (status, raw) = observationAXAttribute(e, kAXURLAttribute)
-    guard status == .success, let url = raw as? URL, url.isFileURL,
+private func localItemURL(_ url: URL?) -> SaveBrowserItem? {
+    guard let url, url.isFileURL,
           url.host == nil || url.host == "" || url.host == "localhost",
           url.path.hasPrefix("/"), url.path.utf8.count <= 4096, url.query == nil, url.fragment == nil,
           !url.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
           let resolved = canonicalSaveItem(url)
     else { return nil }
     return SaveBrowserItem(original: URL(fileURLWithPath: url.path), resolved: resolved)
+}
+
+private func localItemURL(_ e: AXUIElement) -> SaveBrowserItem? {
+    let (status, raw) = observationAXAttribute(e, kAXURLAttribute)
+    return status == .success ? localItemURL(raw as? URL) : nil
+}
+
+struct SaveRowPath {
+    let path: String
+    let kind: String
+    var finderListFilename: AXUIElement? = nil
+
+    func matchesDirectory(_ live: Self?) -> Bool {
+        guard kind == "directory", let live, live.kind == kind, live.path == path else { return false }
+        switch (finderListFilename, live.finderListFilename) {
+        case (nil, nil): return true
+        case let (recorded?, observed?): return CFEqual(recorded, observed)
+        default: return false
+        }
+    }
+}
+
+func saveRowProperties(_ url: URL) -> (directory: Bool, package: Bool, local: Bool)? {
+    guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .volumeIsLocalKey]),
+          let directory = values.isDirectory, let package = values.isPackage, let local = values.volumeIsLocal
+    else { return nil }
+    return (directory, package, local)
+}
+
+func saveBrowserRowPath(_ row: any AXNodeAttributeProvider) -> SaveRowPath? {
+    let url: URL?
+    if let rowURL = row.fileURL() {
+        url = rowURL
+    } else {
+        // A bounded read must distinguish a unique text child from a truncated list.
+        let children = row.children(remaining: maximumAXNodes + 1)
+        guard children.count <= maximumAXNodes else { return nil }
+        let fields = children.filter {
+            let role = $0.stringValue(for: kAXRoleAttribute)
+            return role.status == .complete && role.value == kAXTextFieldRole
+        }
+        guard fields.count == 1 else { return nil }
+        url = fields[0].fileURL()
+    }
+    guard let item = localItemURL(url), let properties = row.fileProperties(item.resolved), properties.local,
+          !item.resolved.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    else { return nil }
+    return SaveRowPath(path: item.resolved.path, kind: properties.directory && !properties.package ? "directory" : "file")
+}
+
+/// Finder list and table rows expose their filename in one of their immediate cells.
+func finderListRowPath(_ row: any AXNodeAttributeProvider) -> SaveRowPath? {
+    let cells = row.children(remaining: maximumAXNodes + 1)
+    guard cells.count <= maximumAXNodes else { return nil }
+    var result: (field: any AXNodeAttributeProvider, path: String, kind: String)?
+    for cell in cells where cell.stringValue(for: kAXRoleAttribute).value == "AXCell" {
+        let contents = cell.children(remaining: maximumAXNodes + 1)
+        guard contents.count <= maximumAXNodes else { return nil }
+        for field in contents where field.stringValue(for: kAXRoleAttribute).value == kAXTextFieldRole {
+            guard let url = field.fileURL(), url.isFileURL,
+                  url.host == nil || url.host == "" || url.host == "localhost" else { continue }
+            guard let item = localItemURL(url), let properties = row.fileProperties(item.resolved) else { return nil }
+            guard properties.local else { continue }
+            guard result == nil else { return nil }
+            let kind = properties.directory && !properties.package ? "directory" : "file"
+            result = (field, item.resolved.path, kind)
+        }
+    }
+    guard let result, let filename = result.field.sourceElement(),
+          result.field.actions().contains(where: { $0.status == .complete && $0.value == kAXOpenAction })
+    else { return nil }
+    return SaveRowPath(path: result.path, kind: result.kind, finderListFilename: filename)
 }
 
 private func columnSelection(_ column: AXUIElement) -> SaveBrowserSelection? {
@@ -153,17 +226,31 @@ private func columnSelection(_ column: AXUIElement) -> SaveBrowserSelection? {
     guard selected.count == 1 else { return nil }
     // In NSSavePanel column view the selected row may be a group with the file URL
     // on its text child. Do not examine siblings, sidebar pins or generic file-list items.
-    var candidates = [selected[0]]
-    if panelRole(selected[0]) == kAXGroupRole as String {
-        guard let children = panelElements(selected[0], kAXChildrenAttribute, limit: 12) else { return nil }
-        candidates += children.filter { panelRole($0) == kAXTextFieldRole as String }
+    let row = selected[0]
+    let fields = panelElements(row, kAXChildrenAttribute, limit: 12)?.filter { panelRole($0) == kAXTextFieldRole as String }
+    var candidates = [row]
+    if panelRole(row) == kAXGroupRole as String {
+        guard let fields else { return nil }
+        candidates += fields
     }
     let items = Set(candidates.compactMap(localItemURL))
     if items.isEmpty { return .selectedVirtualItem }
-    guard items.count == 1, let item = items.first else { return nil }
+    guard items.count == 1, var item = items.first else { return nil }
     guard let props = try? item.resolved.resourceValues(forKeys: [.isDirectoryKey, .volumeIsLocalKey]),
           props.volumeIsLocal == true, let directory = props.isDirectory else { return .selectedVirtualItem }
-    return directory ? .directory(item) : .file(item)
+    guard directory else { return .file(item) }
+    var nameSources = [row]
+    if let fields, fields.count == 1 { nameSources += fields }
+    for element in nameSources {
+        for attribute in [kAXValueAttribute as String, kAXTitleAttribute as String] {
+            let text = AXNodeReader.stringAttribute(element, attribute)
+            if text.status == .complete, let label = savePanelLeafName(text.value) {
+                item.rowDisplayName = label
+                return .directory(item)
+            }
+        }
+    }
+    return .directory(item)
 }
 
 private func folderFromBrowser(_ browser: AXUIElement, popupLabel: String?, budget: AXObservationBudget) -> String? {
@@ -199,15 +286,19 @@ struct LiveSavePanel {
     var evidence: JSONValue { standardSavePanelFields(fields, complete: true) }
 }
 
+func isStandardSavePanelRoot(_ root: AXUIElement,
+                             read: (AXUIElement, String) -> (AXError, CFTypeRef?) = observationAXAttribute) -> Bool {
+    guard read(root, "AXIdentifier").1 as? String == "save-panel" else { return false }
+    let role = read(root, "AXRole").1 as? String
+    return role == "AXSheet" || (role == "AXWindow" && read(root, "AXSubrole").1 as? String == "AXDialog")
+}
+
 func readStandardSavePanel(_ root: AXUIElement, budget: AXObservationBudget,
                           reference: (AXUIElement) -> String? = { _ in nil }) -> LiveSavePanel? {
     guard budget.available else { return nil }
     let restore = budget.install()
     defer { restore() }
-    let role = panelRole(root)
-    guard role == kAXSheetRole as String || (role == kAXWindowRole as String &&
-              AXNodeReader.stringAttribute(root, kAXSubroleAttribute).value == kAXDialogSubrole as String),
-          AXNodeReader.stringAttribute(root, kAXIdentifierAttribute).value == "save-panel" else { return nil }
+    guard isStandardSavePanelRoot(root) else { return nil }
     let containers: Set<String> = ["AXGroup", "AXSplitGroup", "AXScrollArea", "AXToolbar", "AXBox"]
     var next = [root], fields: [StandardSavePanelField] = [], browsers: [AXUIElement] = [], commits: [AXUIElement] = []
     var nameFields: [AXUIElement] = []

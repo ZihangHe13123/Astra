@@ -374,6 +374,13 @@ def test_working_prompt_only_injects_conversation_state_not_legacy_execution_sta
 def test_memory_tool_and_slash_commands_share_the_store(tmp_path):
     store = MemoryStore(tmp_path / "memory.db")
     registry = ToolRegistry()
+    cards = []
+
+    async def approve(request):
+        cards.append(request)
+        return "once"
+
+    registry.set_approval_handler(approve)
     register_memory_tools(registry, store, session_id=lambda: "session-a")
 
     async def scenario():
@@ -437,11 +444,19 @@ def test_memory_tool_and_slash_commands_share_the_store(tmp_path):
     )
     assert error == ""
     assert "USER.md" in output
+    assert [(card["kind"], card["human_only"]) for card in cards] == [
+        ("memory_core_remove", True), ("memory_core_remove", True),
+    ]
 
 
 def test_memory_tool_says_which_field_an_action_reads_and_offers_only_fields_shown_again(tmp_path):
     store = MemoryStore(tmp_path / "memory.db")
     registry = ToolRegistry()
+
+    async def approve(_request):
+        return "once"
+
+    registry.set_approval_handler(approve)
     register_memory_tools(registry, store, session_id=lambda: "session-a")
 
     def call(**arguments):
@@ -559,3 +574,23 @@ def test_react_prompt_reinjects_memory_after_compression_without_mutating_contex
     assert "agent-memory" not in agent.context.system_prompt
     assert agent.context.messages[0]["content"] == "hello"
     assert "api_content" not in agent.context.messages[0]
+
+
+_FAKE_DEEPSEEK = "sk-" + "0123456789abcdef" * 2
+
+
+@pytest.mark.parametrize("text", [
+    pytest.param(f"新密钥{_FAKE_DEEPSEEK}", id="key-after-chinese"),
+    pytest.param(f"key {_FAKE_DEEPSEEK}已经换了", id="key-before-chinese"),
+    pytest.param("我的api_key=Zx81Zx81Zx81", id="assignment-after-chinese"),
+    pytest.param("请求头Bearer Zx81Zx81Zx81Zx81Zx81", id="bearer-after-chinese"),
+    pytest.param(f"key {_FAKE_DEEPSEEK} done", id="key-after-space-unchanged"),
+])
+def test_core_memory_rejects_secrets_next_to_chinese_text(tmp_path, text):
+    with pytest.raises(ValueError, match="secret or credential"):
+        MemoryStore(tmp_path / "memory.db").add_core("memory", text)
+
+
+def test_core_memory_keeps_ordinary_hyphenated_words(tmp_path):
+    text = "用户在用sklearn和task-runner-v2，偏好desk-top布局，问过ask-questions-first"
+    assert MemoryStore(tmp_path / "memory.db").add_core("memory", text)["content"] == text

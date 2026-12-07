@@ -12,7 +12,7 @@ import { emptyDraft, appendAppshot, reconcileAppshotInput, mapAppshotOrdinaryTex
 import type { AppshotConsumer, AppshotDraftState } from "../appshot-client.js";
 import type { ProviderInfo } from "../types.js";
 import type { InputSubmission } from "../types.js";
-import type { RuntimeMode } from "../types.js";
+import type { ApprovalTier, RuntimeMode } from "../types.js";
 import type { ThemeName } from "../theme.js";
 import { responsiveMode } from "./app-header.js";
 import {
@@ -56,7 +56,7 @@ interface Props {
   onAppshotRelease?: (requestId:string)=>void;
   onAppshotStateChange?: (state:AppshotDraftState)=>void;
   disabled: boolean;
-  yolo?: boolean;
+  approvalTier?: ApprovalTier;
   /** Shown while replies are read aloud; brighter while one is being spoken. */
   voice?: "on" | "speaking";
   voices?: string[];
@@ -134,7 +134,7 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
   onSubmit,
   appshotManifestReader, onAppshotRelease, onAppshotStateChange,
   disabled,
-  yolo = false,
+  approvalTier = "manual",
   voice,
   voices,
   proposals,
@@ -589,8 +589,10 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
   });
 
   const prompt = isBar ? "say" : isMinimal || isLocal ? "you" : chrome?.promptLabel ?? "you";
+  const tierLabel = isBar || isLocal ? "" : { manual: "MANUAL ", auto: "AUTO (trial) ", yolo: "YOLO " }[approvalTier];
+  const tierBadge = tierLabel && <Text bold={approvalTier !== "manual"} color={approvalTier === "yolo" ? theme.warning : theme.muted}>{tierLabel}</Text>;
   const viewport = inputViewport(input, cursorOffset, Math.max(1,
-    columns - 4 - stringWidth(prompt) - 1 - (yolo && !isBar && !isLocal ? 5 : 0) - (voice ? 6 : 0)));
+    columns - 4 - stringWidth(prompt) - 1 - stringWidth(tierLabel) - (voice ? 6 : 0)));
 
   return (
     <Box flexDirection="column">
@@ -630,8 +632,9 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
         </Box>
       )}
       <Box borderStyle={chrome?.inputFrameStyle ?? chrome?.frameStyle ?? "single"} borderColor={disabled ? theme.subtle : theme.accentAlt} paddingX={1}>
-        {yolo && !isBar && !isLocal && <Text bold color={theme.warning}>YOLO </Text>}
+        {approvalTier !== "manual" && tierBadge}
         {voice && <Text bold={voice === "speaking"} dimColor={voice === "on"} color={theme.accentAlt}>VOICE </Text>}
+        {approvalTier === "manual" && tierBadge}
         <Text bold={theme.prefixBold} color={theme.accent}>
           {prompt}{" "}
         </Text>

@@ -121,6 +121,19 @@ class TestGenerateHandoffBasic:
         assert "hunter2" not in text
         assert "[REDACTED]" in text
 
+    @pytest.mark.parametrize("note,expected", [
+        pytest.param("新密钥sk-" + "0123456789abcdef" * 2 + " 旧的作废", "新密钥[REDACTED] 旧的作废",
+                     id="key-after-chinese"),
+        pytest.param("key sk-" + "0123456789abcdef" * 2 + "已作废", "key [REDACTED]已作废", id="key-before-chinese"),
+        pytest.param("我的api key: Zx81Zx81", "我的[REDACTED]", id="spaced-api-key-after-chinese"),
+        pytest.param("key sk-" + "0123456789abcdef" * 2 + " done", "key [REDACTED] done",
+                     id="key-after-space-unchanged"),
+        pytest.param("用sklearn和task-runner-v2", "用sklearn和task-runner-v2", id="ordinary-words-unchanged"),
+    ])
+    def test_redacts_secrets_next_to_chinese_text(self, note, expected):
+        text = generate_handoff(session_id="s1", task_store=None, extra_notes=note)
+        assert f"## Notes\n\n{expected}\n" in text
+
     def test_generated_timestamp_present(self):
         text = generate_handoff(session_id="s1", task_store=None)
         assert "**Generated**:" in text

@@ -7,6 +7,7 @@ enum InteractionMode: String, Codable, Equatable {
 
 enum DispatchBackend: String, Codable, Equatable {
     case axPress = "ax_press"
+    case axOpen = "ax_open"
     case axIncrement = "ax_increment"
     case axDecrement = "ax_decrement"
     case axSelectedText = "ax_selected_text"
@@ -19,6 +20,7 @@ enum DispatchBackend: String, Codable, Equatable {
 
 enum DispatchActionClass: String, Codable, Equatable {
     case press
+    case open
     case text
     case click
     case doubleClick = "double_click"

@@ -459,7 +459,30 @@ def register_browser_tools(
                     + ("Only whitespace differs; inspect whether that difference matters for this field. " if comparison.get("whitespace_equivalent") else "Inspect the actual value for missing or changed content. ")
                     + "Do not repeat the fill automatically; application saving is a separate check."
                 )
-            if payload.get("status") == "unsupported_operation":
+            editor = payload.get("editor")
+            if isinstance(editor, dict) and editor.get("verification") == "render_mismatch":
+                payload["continuation"] = {"next_step": "read_editor", "repeat_input": False,
+                    "instruction": (
+                        "The editor's own model reported the new text, but the text shown on the page differs. "
+                        "Read this editor ref before doing anything else and report what it shows. "
+                        "Do not write to it again until you have read it."
+                    )}
+            elif (expected_text is not None and isinstance(editor, dict) and isinstance(editor.get("verification"), str)
+                    and payload.get("verified") is not True and payload.get("status") != "verification_failed"):
+                payload["continuation"] = {"next_step": "read_editor", "repeat_input": False,
+                    "instruction": (
+                        "The editor received the text as one paste, but its full content could not be checked "
+                        f"({editor['verification']}). Do not paste again or rewrite it through another channel. "
+                        "Read this editor ref with browser_read once the tab is visible or the editor is scrolled; report any difference."
+                    )}
+                if editor["verification"] == "pending":
+                    payload["continuation"]["instruction"] = (
+                        "The editor has not applied the paste yet and may still apply it later, for example after a browser "
+                        "permission prompt is answered. Do not paste again or write through another channel. "
+                        "If a browser prompt is showing, ask the user to answer it (Block keeps the clipboard private), "
+                        "then read this editor ref."
+                    )
+            elif payload.get("status") == "unsupported_operation":
                 payload["continuation"] = {"next_step": "use_available_channel", "repeat_input": False,
                     "instruction": payload.get("recovery_hint", "This operation is unavailable; do not change CSS/ref syntax or retry it.")}
             elif payload.get("status") == "stale_snapshot":
@@ -476,6 +499,13 @@ def register_browser_tools(
                 payload["continuation"] = {"next_step": "choose_listed_option", "repeat_input": False,
                     "instruction": "Nothing was selected. Call browser_select again with a value or the exact visible label from options"
                         + (" (only the first ones are listed)." if payload.get("optionsTruncated") else ".")}
+            if isinstance(editor, dict) and editor.get("pasteUnconfirmed") is True:
+                blocked = ("Further writes to this editor are refused until it shows this text, "
+                           "or until the user reloads the page or allows the tab again.")
+                if "continuation" in payload:
+                    payload["continuation"]["instruction"] += " " + blocked
+                else:
+                    payload["continuation"] = {"next_step": "read_editor", "repeat_input": False, "instruction": blocked}
             result = json.dumps(payload, ensure_ascii=False,
                 separators=(",", ":") if isinstance(after, dict) and after.get("scope") == "form" else None)
         message = f"[Browser] tab {tab_id} ({updated.url}): {sanitize_snapshot(result)}"
@@ -1238,6 +1268,7 @@ def register_browser_tools(
     register(ToolDef(
         name="browser_fill",
         description=("替换指定输入框/同源 iframe 富文本框的全部文本，并读回该目标验证。"
+            "代码编辑器：Monaco 优先通过页面自身的编辑器接口整体替换并读回核对，不可用时退回一次粘贴；CodeMirror/Ace 以一次粘贴整体替换。粘贴可能在等浏览器权限询问，未核对时按回执去读，不要重写。"
             "先用 scope=editable 快照，根据题目/框架上下文选择最新 ref:<id>；同名框不能用模糊选择器。"
             "后台执行，不激活浏览器或使用系统剪贴板。verified 仅证明字段内容，页面保存状态须另查。"
             "失败或 unknown_outcome 时先读取，禁止盲目重试或系统粘贴。"),

@@ -4,6 +4,8 @@ import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from agent.runtime.hindsight_provider import HindsightMemoryProvider
 from agent.runtime.memory import MemoryStore
 from agent.runtime.memory_provider import BuiltinMemoryProvider
@@ -602,3 +604,20 @@ def test_pytest_process_cannot_sync_to_live_hindsight_without_explicit_opt_in(mo
 
     assert provider is not None
     assert provider.session_sync_enabled is False
+
+
+@pytest.mark.parametrize("content,expected", [
+    pytest.param("新密钥sk-" + "0123456789abcdef" * 2 + " 请求头Bearer Zx81Zx81Zx81 我的api_key=Zx81Zx81",
+                 "新密钥[REDACTED] 请求头[REDACTED] 我的api_key=[REDACTED]", id="after-chinese"),
+    pytest.param("key sk-" + "0123456789abcdef" * 2 + "已作废", "key [REDACTED]已作废", id="key-before-chinese"),
+    pytest.param("key sk-" + "0123456789abcdef" * 2 + " Bearer Zx81Zx81Zx81 api_key=Zx81Zx81",
+                 "key [REDACTED] [REDACTED] api_key=[REDACTED]", id="after-space-unchanged"),
+    pytest.param("用sklearn和task-runner-v2", "用sklearn和task-runner-v2", id="ordinary-words-unchanged"),
+])
+def test_hindsight_retain_redacts_secrets_next_to_chinese_text(content, expected):
+    client = FakeRecallClient()
+    provider = HindsightMemoryProvider(base_url="http://127.0.0.1:8888", bank_id="main-v2", client=client)
+    tools = ToolRegistry()
+    register_hindsight_tools(tools, provider)
+    assert asyncio.run(tools.execute("hindsight_retain", {"content": content}))["error"] == ""
+    assert client.manual_retain_calls[0]["content"] == expected

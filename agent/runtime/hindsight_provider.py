@@ -27,11 +27,13 @@ from .session_store import SessionStore
 _TRUTHY = {"1", "true", "yes", "on"}
 _BUDGETS = {"low", "mid", "high"}
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+# Python's \b counts Chinese characters as word characters, so these start after anything but an ASCII letter,
+# digit or _, the same boundary as the outbound redaction in agent/channels/approvals.py.
 _SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}"),
+    re.compile(r"(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"(?i)(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
     re.compile(
-        r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)"
+        r"(?i)(?<![A-Za-z0-9_])(api[_-]?key|access[_-]?token|auth[_-]?token|password|secret)"
         r"(\s*[:=]\s*)[^\s,;\"']{6,}"
     ),
 )

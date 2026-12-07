@@ -2,7 +2,8 @@ import { memoryNoticeText, memoryRecallText } from "./memory-notices.js";
 import { compactionNotice } from "./context-compaction.js";
 import { reduceAgentTeamEvent, type AgentTeamView } from "./agent-team-state.js";
 import type { ResponseVersions, ResponseOperation, ResponseRegeneration } from "./response-versions.js";
-import type { PyEvent } from "./types.js";
+import type { ApprovalTier, PyEvent } from "./types.js";
+import { approvalTierFromStatus } from "./approval-tier.js";
 import { delegateActive, reduceDelegateEvent, type DelegateView } from "./delegates.js";
 import { reduceToolPreparation, type ToolPreparation } from "./tool-preparation.js";
 import type { TurnChangesEventData } from "./turn-changes.js";
@@ -23,6 +24,7 @@ export type SessionState = {
   messages: Message[]; tools: UIEvent[]; approvals: UIEvent[]; questions: UIEvent[];
   processes: Record<string, UIEvent>; delegates: Record<string, DelegateView>; teams: Record<string, AgentTeamView>; info: Record<string, UIEvent>;
   notices: UIEvent[]; stream: string; serial: number; revision: number;
+  approvalTier: ApprovalTier;
   /** One entry per turn that changed files, oldest first; a restored history has none. */
   turnChanges: TurnChangeNote[];
   preparation?: ToolPreparation;
@@ -38,7 +40,7 @@ const finalTaskStatuses = ["completed", "failed", "cancelled", "interrupted", "d
 export function initialSession(id: string, workspace = ""): SessionState {
   return { id, workspace, session: "", mode: "work", status: "connecting", busy: false, isDraft: false,
     messages: [], tools: [], approvals: [], questions: [], processes: {}, delegates: {}, teams: {},
-    info: {}, notices: [], stream: "", serial: 0, revision: 0, turnChanges: [] };
+    info: {}, notices: [], stream: "", serial: 0, revision: 0, turnChanges: [], approvalTier: "manual" };
 }
 export function textContent(value: unknown): string {
   if (typeof value === "string") return value;
@@ -222,7 +224,10 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       state.approvals = [...state.approvals.filter(a => a.request_id !== event.request_id), owned ? { ...event, owner_task: task.id } : event];
       break;
     }
-    case "approval_resolved": state.approvals = state.approvals.filter(a => a.request_id !== event.request_id); break;
+    case "approval_resolved":
+      state.approvals = state.approvals.filter(a => a.request_id !== event.request_id);
+      if (event.state === "timed_out") append("system", "审批等待回复超时，这一步没有执行。");
+      break;
     case "user_question_request": state.questions = [...state.questions.filter(a => a.request_id !== event.request_id), event]; break;
     case "user_question_pending":
       state.questions = state.questions.map(a => a.request_id === event.request_id ? { ...a, state: "pending" } : a); break;
@@ -258,7 +263,12 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       break;
     }
     case "steering": break; // The submitted user message is already present.
+    case "approval_storage_unavailable":
     case "gui_notice": append("system", event.message); break;
+    case "approval_shadow_status":
+      if (event.error) append("error", event.error);
+      else if (event.message) append("system", event.message);
+      break;
     // While it runs, a client shows it from info; its result stays in the conversation as a notice.
     case "context_compaction": {
       state.info = { ...state.info, context_compaction: event };
@@ -278,6 +288,10 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
     case "usage_notice": append("system", event.message); break;
     // A scheduled job's result joined the personal thread as Astra's own message, worded as the backend keeps it.
     case "job_result": append("assistant", `【${event.title}】\n${event.text}`); break;
+    case "yolo_status":
+      state.approvalTier = approvalTierFromStatus({ tier: event.tier, yolo: event.yolo });
+      state.info = { ...state.info, yolo_status: event };
+      break;
     default: state.info = { ...state.info, [event.type]: event }; break;
   }
   return state;

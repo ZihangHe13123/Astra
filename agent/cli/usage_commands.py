@@ -64,7 +64,7 @@ def summary_text(summary: dict[str, Any], session: dict[str, int] | None = None)
             line += f"，约 {_money(entry['cost'], currency)}"
         lines.append(line)
     if summary["sources"]:
-        names = {"chat": "对话", "channel": "微信/QQ", "job": "定时任务"}
+        names = {"chat": "对话", "channel": "微信/QQ", "job": "定时任务", "memory": "记忆整理"}
         lines.append("来源：" + "，".join(f"{names.get(source, source)} {_tokens(tokens)}"
                                         for source, tokens in sorted(summary["sources"].items(), key=lambda item: -item[1])))
     if session is not None and session["requests"]:

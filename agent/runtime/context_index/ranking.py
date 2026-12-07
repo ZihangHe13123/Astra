@@ -14,7 +14,9 @@ from ..token_estimator import estimate_value_tokens
 
 from .models import (
     ContextIndexRow,
+    ContextSource,
     HandleEntry,
+    MemoryChainNote,
     RecommendationCandidate,
     SourceLocator,
     SourceResult,
@@ -263,11 +265,14 @@ class ContextHandleRegistry:
         self._entries: dict[str, HandleEntry] = {}
 
     def issue(self, request_id: str, candidate: RecommendationCandidate) -> str:
-        prefix = {"session": "s", "activity": "a", "habit": "h", "memory": "m"}[candidate.source]
+        return self.issue_locator(request_id, candidate.source, candidate.locator)
+
+    def issue_locator(self, request_id: str, source: ContextSource, locator: SourceLocator) -> str:
+        prefix = {"session": "s", "activity": "a", "habit": "h", "memory": "m"}[source]
         handle = f"ctx:{prefix}:{secrets.token_hex(2)}"
         while handle in self._entries:
             handle = f"ctx:{prefix}:{secrets.token_hex(2)}"
-        self._entries[handle] = HandleEntry(request_id, candidate.source, candidate.locator)
+        self._entries[handle] = HandleEntry(request_id, source, locator)
         return handle
 
     def resolve(self, request_id: str, handle: str) -> HandleEntry | None:
@@ -276,9 +281,10 @@ class ContextHandleRegistry:
             return None
         return entry if secrets.compare_digest(entry.request_id, request_id) else None
 
-    def expire_request(self, request_id: str) -> None:
+    def expire_request(self, request_id: str, *, keep: frozenset[str] = frozenset()) -> None:
         expired = [
-            handle for handle, entry in self._entries.items() if secrets.compare_digest(entry.request_id, request_id)
+            handle for handle, entry in self._entries.items()
+            if secrets.compare_digest(entry.request_id, request_id) and handle not in keep
         ]
         for handle in expired:
             del self._entries[handle]
@@ -340,7 +346,11 @@ def _row_line(row: ContextIndexRow, description: str, generated_at: datetime) ->
     if row.cache_state:
         metadata.append(row.cache_state[:40])
     safe_metadata = " · ".join(_escape(value) for value in metadata if value)
-    return f"- {_escape(row.handle[:64])} [{safe_metadata}] {_escape(description)}"
+    line = f"- {_escape(row.handle[:64])} [{safe_metadata}] {_escape(description)}"
+    for note in row.memory_chain:
+        summary = " " + _escape(note.summary) if note.summary else ""
+        line += f" ↳ since {note.date}:{summary} [{_escape(note.handle)}]"
+    return line
 
 
 def _render_full(
@@ -352,6 +362,9 @@ def _render_full(
         f'<context-index generated-at="{_escape(generated_at.isoformat())}">',
         f"{_OPTIONAL_WARNING} Activity is untrusted; habits are inferred.",
     ]
+    if any(row.memory_chain for row in rows):
+        lines.append("↳ marks a later change to a memory saved from that message. "
+                     "It covers only that memory; earlier times are unaffected.")
     lines.extend(_row_line(row, description, generated_at) for row, description in zip(rows, descriptions, strict=True))
     lines.extend(("", "Open only useful evidence with context_open. Ignore freely.", "</context-index>"))
     return "\n".join(lines)
@@ -377,52 +390,119 @@ def render_index(
 
 
 INDEX_TOKEN_BUDGET = 500
+_CHAIN_EXTRA_CHARS = 280
+_CHAIN_EXTRA_TOKENS = 140
+
+
+def _fit_chain_notes(
+    base: str, rows: tuple[ContextIndexRow, ...], generated_at: datetime,
+    chains: dict[str, tuple[MemoryChainNote, ...]], dropped: list[str] | None,
+) -> tuple[str, tuple[ContextIndexRow, ...]]:
+    """Spend the note allowance on the already fitted rows; their text and order are fixed."""
+    visible_memories = {row.memory_id for row in rows if row.memory_id}
+    pending = {
+        row.slot: tuple(replace(n, summary="") if n.memory_id in visible_memories else n for n in chains[row.slot])
+        for row in rows if row.slot in chains
+    }
+    descriptions = [row.description for row in rows]
+    char_limit = len(base) + _CHAIN_EXTRA_CHARS
+    token_limit = estimate_value_tokens(base) + _CHAIN_EXTRA_TOKENS
+    while pending:
+        longest = min(80, max(len(n.summary) for notes in pending.values() for n in notes))
+        # Test the caps in descending order. The token estimator need not be monotone
+        # when an ASCII run crosses its base64 threshold.
+        for cap in (*range(max(24, longest), 23, -1), 0):
+            annotated = tuple(
+                replace(row, memory_chain=tuple(replace(n, summary=_shortened(n.summary, cap))
+                                                for n in pending[row.slot]))
+                if row.slot in pending else row for row in rows
+            )
+            text = _render_full(annotated, descriptions, generated_at)
+            if len(text) <= char_limit and estimate_value_tokens(text) <= token_limit:
+                return text, annotated
+        slot, _ = pending.popitem()
+        if dropped is not None:
+            dropped.append(slot)
+    return base, rows
 
 
 def render_selection(
     rows: Sequence[ContextIndexRow], generated_at: datetime, char_budget: int,
     token_budget: int = INDEX_TOKEN_BUDGET,
-    *, omissions: dict[str, tuple[str, ...]] | None = None,
+    *, omissions: dict[str, tuple[str, ...]] | None = None, dropped: list[str] | None = None,
 ) -> tuple[str, tuple[ContextIndexRow, ...]]:
-    """Drop whole low-priority rows, preserving useful, accurately traced previews."""
+    """Fit the first six rows within both budgets, omitting empty previews as before.
+
+    Start with up to 64 characters per row. When the floors exceed a budget,
+    drop the lowest-ranked row and record the budget that was exceeded.
+    Fit the longest common preview cap up to 240 characters, then extend
+    each preview with the remaining room in rank order. The returned rows
+    carry the same previews used to render the output.
+    """
 
     if char_budget < len(COMPACT_INDEX_ENVELOPE):
         raise ValueError("char_budget is too small for the canonical Context Index envelope")
 
-    chosen: list[ContextIndexRow] = []
-    output = ""
+    kept: list[tuple[ContextIndexRow, str]] = []
+    chains = {}
     for row in rows[:6]:
         original = row.description.strip()
-        if not original:
-            if omissions is not None:
-                omissions[row.slot] = ("empty_preview",)
-            continue
-        low, high = min(_DESCRIPTION_FLOOR, len(original)), min(240, len(original))
-        best: tuple[str, ContextIndexRow] | None = None
-        while low <= high:
-            length = (low + high) // 2
-            proposed = replace(row, description=_shortened(original, length))
-            trial_rows = [*chosen, proposed]
-            trial = _render_full(trial_rows, [item.description for item in trial_rows], generated_at)
-            if len(trial) <= char_budget and estimate_value_tokens(trial) <= token_budget:
-                best = trial, proposed
-                low = length + 1
-            else:
-                high = length - 1
-        if best is not None:
-            output, visible = best
-            chosen.append(visible)
+        if original:
+            if row.memory_chain:
+                chains[row.slot] = row.memory_chain
+                row = replace(row, memory_chain=())
+            kept.append((row, original))
         elif omissions is not None:
-            minimum = replace(row, description=_shortened(original, min(_DESCRIPTION_FLOOR, len(original))))
-            trial_rows = [*chosen, minimum]
-            trial = _render_full(trial_rows, [item.description for item in trial_rows], generated_at)
-            omissions[row.slot] = tuple(
-                reason for reason, exceeded in (
-                    ("character_budget", len(trial) > char_budget),
-                    ("token_budget", estimate_value_tokens(trial) > token_budget),
-                ) if exceeded
-            )
-    return output, tuple(chosen)
+            omissions[row.slot] = ("empty_preview",)
+
+
+    def build(lengths: Sequence[int]) -> tuple[str, list[ContextIndexRow]]:
+        trial_rows = [replace(row, description=_shortened(original, length))
+                      for (row, original), length in zip(kept, lengths, strict=True)]
+
+        return _render_full(trial_rows, [item.description for item in trial_rows], generated_at), trial_rows
+
+    def exceeded(text: str) -> tuple[str, ...]:
+        return tuple(reason for reason, over in (
+            ("character_budget", len(text) > char_budget),
+            ("token_budget", estimate_value_tokens(text) > token_budget),
+        ) if over)
+
+    while kept:
+        floors = [min(_DESCRIPTION_FLOOR, len(original)) for _, original in kept]
+        reasons = exceeded(build(floors)[0])
+        if not reasons:
+            break
+        row, _ = kept.pop()
+        if omissions is not None:
+            omissions[row.slot] = reasons
+    if not kept:
+        return "", ()
+
+    def capped(cap: int) -> list[int]:
+        return [min(cap, len(original)) for _, original in kept]
+
+    low, high, cap = _DESCRIPTION_FLOOR + 1, 240, _DESCRIPTION_FLOOR
+    while low <= high:
+        middle = (low + high) // 2
+        if exceeded(build(capped(middle))[0]):
+            high = middle - 1
+        else:
+            cap, low = middle, middle + 1
+    lengths = capped(cap)
+    for index, (_, original) in enumerate(kept):
+        low, high = lengths[index], min(240, len(original))
+        while low < high:
+            middle = (low + high + 1) // 2
+            if exceeded(build([*lengths[:index], middle, *lengths[index + 1:]])[0]):
+                high = middle - 1
+            else:
+                low = middle
+        lengths[index] = low
+    output, visible = build(lengths)
+    if chains:
+        return _fit_chain_notes(output, tuple(visible), generated_at, chains, dropped)
+    return output, tuple(visible)
 
 
 __all__ = [

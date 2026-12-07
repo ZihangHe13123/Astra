@@ -55,6 +55,9 @@ def parser() -> argparse.ArgumentParser:
     local.add_argument("--overwrite-local", action="store_true", help="back up local files, then use the incoming versions")
     activity = commands.add_parser("activity", help="Manage activity recording (legacy command compatibility)")
     activity.add_argument("args", nargs=argparse.REMAINDER)
+    sandbox = commands.add_parser("sandbox", help="Run an isolated Docker coding task", add_help=False)
+    sandbox.add_argument("-h", "--help", action="store_true", dest="sandbox_help")
+    sandbox.add_argument("args", nargs=argparse.REMAINDER)
     jobs = commands.add_parser("jobs", help="Manage persistent reminders and read-only scheduled checks", add_help=False)
     jobs.add_argument("-h", "--help", action="store_true", dest="jobs_help")
     jobs.add_argument("args", nargs=argparse.REMAINDER)
@@ -208,6 +211,24 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
         if command == "auth":
             return subprocess.run([str(install.python), "-m", "agent.cli.codex_auth_cli", options.action],
                 cwd=install.root, env=runtime_environment(install, Path.cwd()), check=False).returncode
+        if command == "sandbox":
+            from .installation import user_home
+            sandbox_args = ["--help"] if options.sandbox_help else options.args
+            workspace = Path.cwd().resolve()
+            env = runtime_environment(install, workspace)
+            env.update(ASTRA_WORKSPACE=str(workspace), PYTHONDONTWRITEBYTECODE="1")
+            if install.data.resolve().is_relative_to(workspace):
+                # A source-installation checkout can itself be the requested project.
+                # Keep host-side session, accounting and diagnostic writes outside it too.
+                private = user_home().resolve()
+                if private.is_relative_to(workspace):
+                    raise LauncherError("Choose an ASTRA_HOME outside the strict source workspace.")
+                env.update(ASTRA_HOME=str(private), AGENT_SESSION_DIR=str(private / "sessions"),
+                           AGENT_LOG_DIR=str(private / "logs"))
+            if Path(env["AGENT_LOG_DIR"]).resolve().is_relative_to(workspace):
+                env["AGENT_LOG_DIR"] = str(Path(env["ASTRA_HOME"]) / "logs")
+            return subprocess.run([str(install.python), "-m", "agent.cli.strict_sandbox", *sandbox_args],
+                                  cwd=install.root, env=env, check=False).returncode
         if command == "jobs":
             job_args = ["--help"] if options.jobs_help else options.args
             return subprocess.run([str(install.python), "-m", "agent.cli.jobs_commands", *job_args],

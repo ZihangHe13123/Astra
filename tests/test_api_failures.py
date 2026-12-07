@@ -61,9 +61,10 @@ def api(tmp_path, monkeypatch):
             monkeypatch.setattr(api_server, "_agent_lock", asyncio.Lock())
             fake = await asyncio.start_server(lambda r, w: upstream(r, w, mode), "127.0.0.1", 0)
             port = fake.sockets[0].getsockname()[1]
+            # The upstream answers at once; these budgets leave room for the one-time work of a cold first request.
             config = LLMConfig(provider="openai-compatible", model="fake-model", api_key="local",
-                               base_url=f"http://127.0.0.1:{port}/v1", timeout=5, connect_timeout=2, idle_timeout=0.5,
-                               overall_timeout=5, stream_overall_timeout=5, max_retries=0, reasoning_effort=None)
+                               base_url=f"http://127.0.0.1:{port}/v1", timeout=15, connect_timeout=10, idle_timeout=0.5,
+                               overall_timeout=15, stream_overall_timeout=15, max_retries=0, reasoning_effort=None)
             monkeypatch.setattr(api_server, "_agent", ReActAgent(
                 "fixture", model or LLMClient(config), ToolRegistry(), system_prompt="sys",
                 skill_store=SkillStore(tmp_path / "skills"), timing_log_enabled=False, max_iterations=2))

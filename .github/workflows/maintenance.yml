@@ -22,7 +22,7 @@ jobs:
     if: github.repository == 'ZihangHe13123/Astra'
     name: Release gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:

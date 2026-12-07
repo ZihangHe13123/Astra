@@ -111,6 +111,42 @@ func sheetOpeningWitness(for target: AXUIElement, pid: pid_t) -> (() -> Bool)? {
         attachedRoot: { attachedSheetRoot($0, pid: pid) }, directParent: observedAXParent)
 }
 
+/// A focus change can acknowledge a key only if the original target survives
+/// and the focused window's CG identity was absent before key down.
+func windowOpeningWitness<Element>(
+    target: Element, pid: pid_t,
+    windowID: @escaping (Element) -> CGWindowID?,
+    applicationWindowIDs: () -> Set<CGWindowID>?,
+    frontmostPID: @escaping () -> pid_t?,
+    focusedWindow: @escaping () -> Element?,
+    isOwnedWindow: @escaping (Element) -> Bool
+) -> (() -> Bool)? {
+    guard let targetID = windowID(target), let previousIDs = applicationWindowIDs() else { return nil }
+    return {
+        guard frontmostPID() == pid, windowID(target) == targetID,
+              let focused = focusedWindow(), isOwnedWindow(focused),
+              let focusedID = windowID(focused), focusedID != targetID,
+              !previousIDs.contains(focusedID)
+        else { return false }
+        return frontmostPID() == pid
+    }
+}
+
+func windowOpeningWitness(for target: AXUIElement, pid: pid_t) -> (() -> Bool)? {
+    windowOpeningWitness(target: target, pid: pid, windowID: observedAXWindowID,
+        applicationWindowIDs: {
+            let app = AXUIElementCreateApplication(pid)
+            guard let windows = completeAXElementArray(app, attribute: kAXWindowsAttribute, maximum: 64)
+            else { return nil }
+            let ids = windows.compactMap(observedAXBackingWindowID)
+            return ids.count == windows.count ? Set(ids) : nil
+        }, frontmostPID: liveFrontmostPID, focusedWindow: { observedEffectiveFocusedWindow(pid: pid) },
+        isOwnedWindow: { window in
+            let role = AXNodeReader.stringAttribute(window, kAXRoleAttribute)
+            return role.status == .complete && role.value == kAXWindowRole
+        })
+}
+
 private func observedEffectiveFocusedWindow(pid: pid_t) -> AXUIElement? {
     let (error, value) = observationAXAttribute(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute)
     guard error == .success, let focused = decodeAXElement(value), observedAXPID(focused) == pid
@@ -165,10 +201,40 @@ func retryingTransientRead<Value>(
 }
 
 func completeObservedAXWindows(_ app: AXUIElement) -> [AXUIElement]? {
-    guard let windows = retryingTransientRead({
+    completeObservedAXWindows(app, nestedOverwrite: { _, _ in })
+}
+
+func completeObservedAXWindows(_ app: AXUIElement, knownSavePanels: [AXUIElement] = [],
+                               nestedOverwrite: (AXUIElement, AXUIElement) -> Void) -> [AXUIElement]? {
+    guard var windows = retryingTransientRead({
         completeAXElementArray(app, attribute: kAXWindowsAttribute, maximum: maximumObservedWindows)
     }) else { return nil }
     guard windows.count < maximumObservedWindows, let owner = observedAXPID(app) else { return windows }
+    let nativeFocus = decodeAXElement(observationAXAttribute(app, kAXFocusedWindowAttribute).1)
+    var candidates = Set([nativeFocus].compactMap { $0 })
+    // Retained panels are lookup hints only. Re-prove process, native parent,
+    // surface identity and the alert content even if keyboard focus moved away.
+    for panel in knownSavePanels where observedAXPID(panel) == owner && isStandardSavePanelRoot(panel) {
+        for child in completeAXElementArray(panel, attribute: kAXChildrenAttribute, maximum: 192) ?? []
+            where AXNodeReader.stringAttribute(child, kAXRoleAttribute).value == kAXSheetRole {
+            candidates.insert(child)
+        }
+    }
+    let confirmed = candidates.compactMap { child in
+        nestedOverwritePanel(for: child, pid: owner, documents: windows).map { (child, $0) }
+    }
+    if confirmed.count == 1, let (child, panel) = confirmed.first, windows.count <= maximumObservedWindows - 2 {
+        nestedOverwrite(child, panel)
+        return windows.filter { !CFEqual($0, child) && !CFEqual($0, panel) } + [panel, child]
+    }
+    // A failed nested overwrite proof cannot fall through to a generic sheet match.
+    func nestedInSaveSheet(_ item: AXUIElement) -> Bool {
+        guard AXNodeReader.stringAttribute(item, kAXRoleAttribute).value == kAXSheetRole,
+              let parent = observedAXParent(item), AXNodeReader.stringAttribute(parent, kAXRoleAttribute).value == kAXSheetRole
+        else { return false }
+        return isStandardSavePanelRoot(parent)
+    }
+    windows.removeAll(where: nestedInSaveSheet)
     let (error, value) = observationAXAttribute(app, kAXFocusedUIElementAttribute)
     guard error == .success, let focused = decodeAXElement(value) else { return windows }
     var result = windows
@@ -178,9 +244,15 @@ func completeObservedAXWindows(_ app: AXUIElement) -> [AXUIElement]? {
         let role = AXNodeReader.stringAttribute($0, kAXRoleAttribute)
         return role.status == .complete && role.value == kAXWindowRole
     }
+    if let focusedWindow = decodeAXElement(observationAXAttribute(app, kAXFocusedWindowAttribute).1),
+       !result.contains(where: { CFEqual($0, focusedWindow) }),
+       let parent = observedAXParent(focusedWindow), parents.contains(where: { CFEqual($0, parent) }),
+       exactSeparateSheetSurface(focusedWindow, parent: parent, pid: owner) {
+        result.append(focusedWindow)
+    }
     let sheets = observedFocusedSheetChain(parents: parents, focused: focused, owner: owner,
                                           maximumSheets: maximumObservedWindows - windows.count)
-    for sheet in sheets {
+    for sheet in sheets where !nestedInSaveSheet(sheet) {
         if !result.contains(where: { CFEqual($0, sheet) }) { result.append(sheet) }
     }
     return result
@@ -202,7 +274,7 @@ func observedFocusedSheetChain(parents: [AXUIElement], focused: AXUIElement, own
             guard let outer = AXNodeReader.frameAttribute(window),
                   let inner = AXNodeReader.frameAttribute(child) else { return false }
             return trustedFocusedWindow(expectedIdentity: 1, targetBounds: outer,
-                focusedIdentity: 2, focusedBounds: inner)
+                focusedIdentity: 2, focusedBounds: inner) || exactSeparateSheetSurface(child, parent: window, pid: owner)
         })
 }
 

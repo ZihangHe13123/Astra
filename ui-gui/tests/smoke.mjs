@@ -705,6 +705,12 @@ try {
  await palette('/permissions');
  const permissionDialog=page.getByRole('dialog',{name:'权限与对话模式'});
  await permissionDialog.waitFor();
+ await permissionDialog.getByRole('button',{name:'自动审批（试用）',exact:false}).click({timeout:2500});
+ await page.waitForFunction(async name=>{const b=await window.astra.bootstrap();const s=b.sessions.find(s=>s.id===b.active);return s?.session===name && s.info.yolo_status?.tier==='auto';},menuName);
+ await page.getByRole('button',{name:'自动审批（试用）',exact:true}).click();
+ await permissionDialog.getByRole('button',{name:'按需审批',exact:false}).click();
+ await page.waitForFunction(async name=>{const b=await window.astra.bootstrap();const s=b.sessions.find(s=>s.id===b.active);return s?.session===name && s.info.yolo_status?.tier==='manual';},menuName);
+ await page.getByRole('button',{name:'按需审批',exact:true}).click();
  await permissionDialog.getByRole('button',{name:'完全访问',exact:false}).click();
  await page.waitForFunction(async name=>{const b=await window.astra.bootstrap();const s=b.sessions.find(s=>s.id===b.active);return s?.session===name && s.info.yolo_status?.yolo===true;},menuName);
  const afterPermissions=await page.evaluate(()=>window.astra.bootstrap());
@@ -774,7 +780,7 @@ try {
  await phonePermissions.getByRole('button',{name:'按需审批',exact:false}).click();
  await page.waitForFunction(async()=>!(await window.astra.bootstrap()).sessions.some(s=>s.info.yolo_status?.yolo===true));
  await phonePage.screenshot({path:join(output,'phone-remote.png')});
- assert.match(readFileSync(join(folder,'gui','phone-audit.jsonl'),'utf8'),/"cmd":"\/yolo/);
+ assert.match(readFileSync(join(folder,'gui','phone-audit.jsonl'),'utf8'),/"cmd":"\/approval (?:manual|yolo)"/);
  // Removing the phone on the Mac ends its access; switching phones off stops the gateway.
  await phoneDialog.getByRole('button',{name:'移除',exact:true}).click();
  await phoneDialog.getByText('iPhone',{exact:true}).waitFor({state:'detached'});
@@ -973,6 +979,42 @@ try {
  await expect.poll(()=>restored.locator('details.reasoning').count()).toBeGreaterThan(0);
  assert.equal(requests.length,beforeRelaunch+2,'showing stored reasoning does not request a model');
  passed('reasoning visibility changes preserve provider conversation prefixes, roles and user cardinality on following model requests');
+ const channelFixtures = [
+   {name:'channel_weixin_private_fixture', channel:'微信'},
+   {name:'channel_qq_private_fixture_chat_v1', channel:'QQ'},
+ ];
+ for (const {name, channel} of channelFixtures) {
+   writeFileSync(join(folder,'sessions',name+'.json'),JSON.stringify({
+     messages:[{role:'user',content:`${channel}隔离会话历史`}],
+   }));
+ }
+ await restored.getByRole('button',{name:'刷新会话',exact:true}).click();
+ const channelChecks=[];
+ for (const {name, channel} of channelFixtures) {
+   await restored.getByTitle(name,{exact:true}).click();
+   await restored.getByText(`${channel}隔离会话历史`,{exact:true}).waitFor();
+   channelChecks.push({
+     channel,
+     notice:(await restored.locator('.history-banner').innerText()).includes(`这是${channel}对话，回复请在${channel}里发`),
+     canContinue:!!(await restored.getByRole('button',{name:/继续此会话|在当前项目继续/}).count()),
+   });
+ }
+ await app.close(); app=undefined;
+ const preferencePath=join(folder,'gui','preferences.json');
+ const preferences=JSON.parse(readFileSync(preferencePath,'utf8'));
+ const weixin=channelFixtures[0].name;
+ preferences.lastSession={session:weixin,mode:'work',workspace};
+ writeFileSync(preferencePath,JSON.stringify(preferences));
+ app=await launchElectron({args:[join(root,'ui-gui')],env,timeout:30000});
+ const reopenedChannel=await app.firstWindow();
+ await reopenedChannel.getByText('微信隔离会话历史',{exact:true}).waitFor();
+ const channelRuntime=(await reopenedChannel.evaluate(()=>window.astra.bootstrap())).sessions.some(s=>s.session.startsWith('channel_'));
+ assert.deepEqual({channelChecks,channelRuntime},{
+   channelChecks:channelFixtures.map(({channel})=>({channel,notice:true,canContinue:false})),
+   channelRuntime:false,
+ });
+ assert.equal(requests.length,beforeRelaunch+2);
+ passed('channel history stays read-only in the sidebar and on restore without a backend');
  assert.deepEqual(errors, []); passed('no renderer exceptions');
  writeFileSync(join(output,'result.json'),JSON.stringify({checks,isolatedData:folder,historyMs:measurements,platform:process.platform},null,2));
  console.log('Artifacts:',output);

@@ -236,7 +236,7 @@ async def run_case(case: TurnCase, root: Path, *, emit: Callable[[dict], None] |
         agent.context.save()
         restored = AgentContext()
         restored.set_session(str(session_path))
-        restored.load()
+        restored.load(readonly=True)
         history = restored.messages
         calls = [c["id"] for m in history for c in m.get("tool_calls", [])]
         results = [m["tool_call_id"] for m in history if m["role"] == "tool"]

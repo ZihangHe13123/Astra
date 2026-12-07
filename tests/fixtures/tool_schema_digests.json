@@ -43,9 +43,9 @@
   },
   "browser_fill": {
     "sha256": [
-      "728b91db112c68d2"
+      "84e2184b6cef1d86"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-02: the description gains one sentence on code editors (Browser Control extension 0.4.2 and 0.4.3): Monaco is replaced through the page's own editor API and read back, with one paste as the fallback; CodeMirror and Ace take one paste. A paste may be waiting on a browser permission prompt, so an unconfirmed write is read back by its receipt, never written again. Parameters are unchanged."
   },
   "browser_handoff": {
     "sha256": [
@@ -145,9 +145,9 @@
   },
   "computer_act": {
     "sha256": [
-      "e08259845c582f85"
+      "b8e5927ae3139ad3"
     ],
-    "reason": "2026-11-21: default foreground borrowing needs human consent; present_result requests a separate one-shot presentation."
+    "reason": "2026-11-23: Save As intent (save_as_intent on the opening batch; one approval covers eligible panel steps and saving to that exact path), save_new_copy_to on the observed Save button, target_text replacement ranges."
   },
   "computer_apps": {
     "sha256": [
@@ -392,9 +392,9 @@
   },
   "jobs": {
     "sha256": [
-      "7f42c39457964271"
+      "9d72b0370a0a159c"
     ],
-    "reason": "2026-10-25: new tool; the model schedules reminders and read-only checks the person asks for, each change approved. targets chooses where results are pushed; quiet sets the quiet hours; mail lets a check read the mailbox; on_new_mail and on_new_file start a job on an event; read_calendar (2026-10-26) lets a check read Calendar and Reminders; max_rounds and time_limit_minutes (2026-10-26) give a check more rounds and time; targets (2026-10-26) default to the desktop, every result also joining the personal thread. catch_up_minutes (2026-11-10) sets how late a missed run may still start, on add and update. series (2026-11-10) lets related checks, such as a morning and an evening digest, see what the others last reported so they do not repeat it. on_new_mail.account (2026-11-16) watches one mailbox of several; without it every configured mailbox is watched."
+    "reason": "jobs: list personal follow-ups and dismiss a follow-up id with pause (brief D)"
   },
   "load_workspace_dependencies": {
     "sha256": [
@@ -410,9 +410,9 @@
   },
   "memory": {
     "sha256": [
-      "4c60b22c31a0ca55"
+      "c2f04b658d7abaef"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "memory: list action and page parameter (brief B)"
   },
   "memory_correct": {
     "sha256": [

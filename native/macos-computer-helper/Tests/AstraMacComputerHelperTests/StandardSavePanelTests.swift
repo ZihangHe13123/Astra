@@ -7,6 +7,24 @@ private func directSaveBrowserItem(_ url: URL) -> SaveBrowserItem {
     SaveBrowserItem(original: url, resolved: url)
 }
 
+@Test func standardSavePanelFirstStartupFolderAndLocalizedBrowserRow() {
+    let users = URL(fileURLWithPath: "/Users", isDirectory: true)
+    let parent = users.appendingPathComponent("fixture", isDirectory: true)
+    let desktop = parent.appendingPathComponent("Desktop", isDirectory: true)
+    func item(_ url: URL, _ label: String) -> SaveBrowserSelection {
+        .directory(SaveBrowserItem(original: url, resolved: url, rowDisplayName: label))
+    }
+    func prove(_ branch: [SaveBrowserSelection], _ popup: String) -> String? {
+        provenSaveBrowserDirectory(branch + [.empty], popupLabel: popup, displayName: { $0.lastPathComponent })
+    }
+    #expect(prove([item(users, "用户")], "Users") == users.path)
+    #expect(prove([item(users, "用户")], "用户") == users.path)
+    #expect(prove([item(parent, "fixture"), item(desktop, "桌面")], "桌面") == desktop.path)
+    #expect(prove([item(parent, "fixture"), item(desktop, "桌面")], "下载") == nil)
+    let other = URL(fileURLWithPath: "/Volumes/Other/First", isDirectory: true)
+    #expect(prove([item(other, "First")], "First") == nil)
+}
+
 @Test func standardSavePanelNamesExactFieldsAndTreatsFolderLabelsAsUnverified() {
     let fname = StandardSavePanelField(identifier: "saveAsNameTextField", role: "AXTextField", reference: "filename",
         value: "local-note.docx", directoryPath: nil)
@@ -253,4 +271,78 @@ func saveBrowserProvesTheObservedPathBeforeReturningTheResolvedDirectory(scenari
     #expect(!focused(document, nil))
     #expect(!focused(document, other))
     #expect(!focused(other, filename))
+}
+@Test func standardSavePanelOverwriteObservationCapabilityIsNegotiated() throws {
+    let tree = AXSerializer.serialize(AXNode(role: "AXSheet", bounds: .zero), snapshotID: "overwrite")
+    guard case let .object(result) = snapshotAXTreeJSON(tree, subtree: false),
+          case let .array(features)? = result["observation_capabilities"] else {
+        Issue.record("Missing AX observation capabilities")
+        return
+    }
+    #expect(features.contains(.string("save_panel_overwrite_v1")))
+    #expect(result["save_panel_overwrite"] == nil)
+}
+
+@Test func standardSavePanelOverwriteBindsOnlyTheUniqueButtonInAnAttachedConfirmation() {
+    let app = AXUIElementCreateApplication(10001), panel = AXUIElementCreateApplication(10002)
+    let alert = AXUIElementCreateApplication(10003), replace = AXUIElementCreateApplication(10004)
+    let cancel = AXUIElementCreateApplication(10005)
+    for windowRole in ["AXWindow", "AXSheet"] {
+        for label in ["替换", "Replace"] {
+            let tree = AXSerializer.serialize(AXNode(role: "AXButton", title: label, bounds: .zero,
+                                                     sourceElement: replace), snapshotID: "overwrite")
+            func observe(attached: Bool = true, duplicate: Bool = false, defaultButton: AXUIElement? = replace) -> JSONValue? {
+                savePanelOverwriteObservation(tree: tree, pid: 10001, budget: AXObservationBudget(duration: 1)) { node, key in
+                    switch key {
+                    case "AXIdentifier": return (.success, (CFEqual(node, panel) ? "save-panel" : "") as CFString)
+                    case "AXRole":
+                        let role = CFEqual(node, app) ? "AXApplication" : CFEqual(node, panel) ? windowRole
+                            : CFEqual(node, alert) ? "AXSheet" : "AXButton"
+                        return (.success, role as CFString)
+                    case "AXSubrole": return (.success, "AXDialog" as CFString)
+                    case "AXParent":
+                        if CFEqual(node, replace) || CFEqual(node, cancel) { return (.success, alert) }
+                        if CFEqual(node, alert) { return (.success, attached ? panel : app) }
+                        return (.noValue, nil)
+                    case "AXChildren":
+                        return (.success, (CFEqual(node, alert) ? [cancel, replace] : []) as CFArray)
+                    case "AXTitle": return (.success, (CFEqual(node, replace) || duplicate ? label : "取消") as CFString)
+                    case "AXDefaultButton": return defaultButton.map { (.success, $0) } ?? (.noValue, nil)
+                    default: return (.attributeUnsupported, nil)
+                    }
+                }
+            }
+            let ref = JSONValue.string(tree.root.elementRef.wireValue)
+            #expect(observe() == .object(["replace_ref": ref, "default_is_replace": .bool(true)]))
+            #expect(observe(defaultButton: cancel) == .object(["replace_ref": ref, "default_is_replace": .bool(false)]))
+            #expect(observe(defaultButton: nil) == .object(["replace_ref": ref, "default_is_replace": .bool(false)]))
+            #expect(observe(attached: false) == nil)
+            #expect(observe(duplicate: true) == nil)
+        }
+    }
+}
+
+@Test(arguments: ["exact", "wrongParent", "differentPID", "ordinarySheet", "ambiguousSurface", "duplicateButton", "unknownDocument"])
+func nestedOverwriteBindingRequiresTheExactCoveredSystemPanel(_ scenario: String) {
+    let doc = AXUIElementCreateApplication(101), panel = AXUIElementCreateApplication(102)
+    let sheet = AXUIElementCreateApplication(103), button = AXUIElementCreateApplication(104), second = AXUIElementCreateApplication(105)
+    let matched = nestedOverwritePanel(for: sheet, pid: 101, documents: scenario == "unknownDocument" ? [] : [doc], read: { n, key in
+        switch key {
+        case "AXRole":
+            let role = n == doc ? "AXWindow" : (n == panel || n == sheet ? "AXSheet" : "AXButton")
+            return (.success, role as CFString)
+        case "AXParent":
+            if n == sheet { return (.success, scenario == "wrongParent" ? doc : panel) }
+            if n == panel { return (.success, doc) }
+            return (.noValue, nil)
+        case "AXIdentifier": return n == panel ? (.success, "save-panel" as CFString) : (.noValue, nil)
+        case "AXChildren":
+            let children = n == sheet ? (scenario == "duplicateButton" ? [button, second] : [button]) : []
+            return (.success, children as CFArray)
+        case "AXTitle": return (.success, (scenario == "ordinarySheet" ? "创建" : "替换") as CFString)
+        default: return (.attributeUnsupported, nil)
+        }
+    }, owner: { $0 == sheet && scenario == "differentPID" ? 201 : 101 },
+       exactSurface: { element, _, _ in scenario != "ambiguousSurface" || element != sheet })
+    #expect(matched == (scenario == "exact" ? panel : nil))
 }

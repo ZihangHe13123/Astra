@@ -35,9 +35,9 @@ export interface DesktopBridge {
   send(id: string, command: UIEvent): Promise<void>;
   query(method: string, params?: Record<string, unknown>, runtime?: string): Promise<any>;
   /** The person's change to a scheduled job (pause, resume, remove, run, read) or to the quiet hours. */
-  jobs(action: "pause" | "resume" | "remove" | "run" | "read" | "quiet" | "model", value?: string, extra?: string): Promise<any>;
+  jobs(action: "followups-mode" | "followups-research" | "followups-model" | "followups-reasoning" | "followups-allow" | "followups-revoke" | "followups-dismiss" | "pause" | "resume" | "remove" | "run" | "read" | "quiet" | "model", value?: string, extra?: string): Promise<any>;
   /** The person's change to their memory: core entries (add, edit, remove), saved memories (forget, correct), proposals. */
-  memory(action: "core-add" | "core-edit" | "core-remove" | "forget" | "correct" | "accept" | "dismiss", ...values: string[]): Promise<string>;
+  memory(action: "core-add" | "core-edit" | "core-remove" | "forget" | "correct" | "standing" | "accept" | "dismiss", ...values: string[]): Promise<string>;
   /** The person's daily model budget ("off", a token count or an amount like ¥5) and per-million prices. */
   usage(action: "budget" | "price", ...values: string[]): Promise<unknown>;
   /** The person's "以后都允许" rules: list them, or remove one by its key. */
@@ -60,3 +60,10 @@ export interface DesktopBridge {
   onEvents(handler: (events: DesktopEvent[]) => void): () => void;
 }
 declare global { interface Window { astra: DesktopBridge; } }
+export function channelSessionLabel(name: string | undefined): string | undefined {
+  const session = typeof name === "string" ? name.toLowerCase() : "";
+  if (session.startsWith("channel_weixin_")) return "微信";
+  if (session.startsWith("channel_qq_")) return "QQ";
+  if (session.startsWith("channel_")) return "渠道";
+  return undefined;
+}

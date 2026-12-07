@@ -120,7 +120,11 @@ def _read_recall_folders(path: Path) -> dict[str, str]:
 
 
 def listing_folder(store: SessionStore) -> _Folder:
-    header_path = store.header_path
+    return listing_folder_at(store.header_path, store.logical_path.stem)
+
+
+def listing_folder_at(header_path: Path, session_key: str) -> _Folder:
+    """`listing_folder` for a conversation given by its header path and recall key (logical stem)."""
     header_key = (str(header_path), *_file_stamp(header_path))
     with _CACHE_LOCK:
         result = _HEADER_CACHE.get(header_key)
@@ -142,7 +146,7 @@ def listing_folder(store: SessionStore) -> _Folder:
         if cached is None or cached[0] != stamp:
             cached = (stamp, _read_recall_folders(path))
             _RECALL_CACHE[path] = cached
-        folder = cached[1].get(store.logical_path.stem, "")
+        folder = cached[1].get(session_key, "")
         return (folder, "recall") if folder else ("", "")
 
 

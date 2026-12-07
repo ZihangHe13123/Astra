@@ -4,7 +4,7 @@ import {createControl} from '../control.mjs';
 function fixture() {
  const tabs = new Map([[1,{id:1,url:'https://example.com/a',title:'A',active:true,windowId:9}],[2,{id:2,url:'https://other.test',title:'B',active:false,windowId:9}]]);
  const removed=[], scripts=[];
- const api={tabs:{get:async id=>({...tabs.get(id)}),create:async ({url})=>{const t={id:3,url,title:'New',windowId:9,status:'complete'};tabs.set(3,t);return t;},remove:async id=>{removed.push(id);tabs.delete(id);},query:async()=>[...tabs.values()].filter(t=>t.active),captureVisibleTab:async()=> 'data:image/png;base64,AA'},windows:{get:async()=>({focused:true})},permissions:{contains:async()=>true},scripting:{executeScript:async o=>{scripts.push(o);return [{result:{status:'observed',url:tabs.get(o.target.tabId).url,elements:[]}}];}}};
+ const api={tabs:{get:async id=>({...tabs.get(id)}),create:async ({url})=>{const t={id:3,url,title:'New',windowId:9,status:'complete'};tabs.set(3,t);return t;},remove:async id=>{removed.push(id);tabs.delete(id);},query:async()=>[...tabs.values()].filter(t=>t.active),captureVisibleTab:async()=> 'data:image/png;base64,AA'},windows:{get:async()=>({focused:true})},permissions:{contains:async()=>true},scripting:{executeScript:async o=>{scripts.push(o);return [{documentId:'doc-1',result:{status:'observed',url:tabs.get(o.target.tabId).url,elements:[]}}];}}};
  const c=createControl(api);let seq=0;
  const req=(operation,tabId,args={})=>c.handle({id:String(++seq),operation,tabId,args:{expectedOrigin:tabs.get(tabId)?.url ? new URL(tabs.get(tabId).url).origin : undefined,...args}});
  return {c,req,tabs,removed,scripts,api};
@@ -188,4 +188,207 @@ test('a user-granted tab that leaves its origin is not described',async()=>{
  const r=await f.c.handle({id:'event',operation:'snapshot',tabId:2,args:{expectedOrigin:'https://other.test'}});
  assert.equal(r.ok,false);assert.doesNotMatch(r.error,/private\.test/);
  assert.deepEqual(f.c.state().grantedTabIds,[]);
+});
+
+const targetToken='0123456789abcdef'.repeat(2);
+const prepareResult={status:'adapter_required',adapter:'monaco',token:targetToken,dispatch_state:'not_dispatched'};
+const postResult={phase:'post',applied:true,matches:true,sameModel:true,value:'a\nb',valueTruncated:false,cursor:{line:2,column:2}};
+async function adapterControl({onPrepare,onMain,onFinish}={}) {
+  const f=fixture();f.c.enable();await f.c.grant(1);
+  const stages=[];
+  f.api.scripting.executeScript=async spec=>{
+    if(spec.files) return [];
+    const stage=spec.world==='MAIN'?'MAIN':spec.args[0];
+    stages.push({stage,spec});
+    if(stage==='editor_adapter_finish') return [{documentId:'doc-1',result:onFinish?await onFinish(f,spec):{status:'verified',verified:true}}];
+    if(stage==='MAIN') return onMain?onMain(f,spec):[{result:postResult}];
+    if(onPrepare) await onPrepare(f,spec);
+    return [{documentId:'doc-1',result:prepareResult}];
+  };
+  return {...f,stages};
+}
+for(const op of ['fill','type']) {
+  test('controller confines '+op+' to one fixed MAIN call between isolated stages',async()=>{
+    const f=await adapterControl();
+    const r=await f.req(op,1,{selector:'#code',text:'a\r\nb'});
+    assert.deepEqual(f.stages.map(s=>s.stage),[op,'MAIN','editor_adapter_finish']);
+    const [start,main,end]=f.stages.map(s=>s.spec);
+    assert.equal(start.world,'ISOLATED');assert.equal(start.args[1].monacoAdapter,true);
+    assert.deepEqual(main.target,{tabId:1,documentIds:['doc-1']});
+    assert.equal(main.func,(await import('../monaco-adapter.mjs')).monacoAdapterWrite);
+    assert.deepEqual(main.args,[targetToken,'a\nb',null,null]);
+    assert.equal(end.world,'ISOLATED');assert.deepEqual(end.args[1],{token:targetToken,result:postResult});
+    assert.equal(r.ok,true);assert.deepEqual(r.result,{status:'verified',verified:true});
+  });
+}
+for(const failure of ['reject','empty','missing-result','null-result']) {
+  test('controller cleans up once after MAIN '+failure+' without fallback',async()=>{
+    const f=await adapterControl({onMain:()=>{
+      if(failure==='reject') throw Error('lost');
+      return failure==='empty'?[]:failure==='missing-result'?[{}]:[{result:null}];
+    }});
+    const r=await f.req('fill',1,{selector:'#code',text:'a\nb'});
+    assert.deepEqual(f.stages.map(s=>s.stage),['fill','MAIN','editor_adapter_finish']);
+    assert.deepEqual(f.stages[2].spec.args[1],{token:targetToken,result:null});
+    assert.equal(r.result.status,'unknown_outcome');assert.equal(r.result.dispatch_state,'unknown');
+    assert.equal(r.result.repeat_input,false);
+  });
+}
+for(const changed of ['grant','origin','paused','stop']) {
+  test('controller rechecks '+changed+' before MAIN',async()=>{
+    const f=await adapterControl({onPrepare:async current=>{
+      if(changed==='grant') await current.c.grant(1);
+      if(changed==='origin') current.tabs.get(1).url='https://other.test/';
+      if(changed==='paused') await current.req('handoff',1);
+      if(changed==='stop') current.c.stop();
+    }});
+    const r=await f.req('fill',1,{selector:'#code',text:'new'});
+    assert.equal(r.ok,false);assert.ok(!f.stages.some(s=>s.stage==='MAIN'));
+    assert.ok(f.stages.filter(s=>s.stage==='editor_adapter_finish').every(s=>s.spec.args[1].result===null));
+  });
+}
+test('controller cannot use a pre result to paste after authorization changed during MAIN',async()=>{
+  const f=await adapterControl({onMain:async current=>{
+    await current.req('handoff',1);
+    return [{result:{phase:'pre',reason:'api_unavailable'}}];
+  }});
+  const r=await f.req('fill',1,{selector:'#code',text:'new'});
+  assert.ok(r.ok===false||r.result.status==='unknown_outcome');
+  assert.equal(f.stages.filter(s=>s.stage==='MAIN').length,1);
+  assert.ok(f.stages.filter(s=>s.stage==='editor_adapter_finish').every(s=>s.spec.args[1].result===null));
+});
+test('ordinary fill remains isolated and adapter finish is not a public operation',async()=>{
+  const f=fixture();f.c.enable();await f.c.grant(1);
+  assert.equal((await f.req('fill',1,{selector:'input',text:'ok'})).result.status,'observed');
+  assert.ok(f.scripts.every(s=>s.world==='ISOLATED'));
+  assert.equal((await f.req('editor_adapter_finish',1,{token:targetToken,result:postResult})).ok,false);
+});
+
+async function observeControl({initial,onObserve,finished}={}) {
+  const f=fixture();f.c.enable();await f.c.grant(1);
+  const calls=[];
+  const pageResult=value=>[{documentId:'doc-1',result:value}];
+  f.api.scripting.executeScript=async spec=>{
+    if(spec.files)return [];
+    calls.push(spec);
+    if(spec.world==='MAIN') {
+      if(spec.func.name==='monacoAdapterObserve')return pageResult(onObserve?await onObserve():{observations:[{token:targetToken,modelId:'model',versionId:7}]});
+      return pageResult(postResult);
+    }
+    if(spec.args[0]==='editor_observe_finish')return pageResult({status:'observed'});
+    if(spec.args[0]==='editor_adapter_finish')return pageResult(finished);
+    return pageResult(typeof initial==='function'?await initial(f):initial);
+  };
+  return {...f,calls};
+}
+for(const scenario of ['snapshot','action after','adapter after']) test('controller model observation strips internal tokens from '+scenario,async()=>{
+  const snap={snapshotId:'s',editorObserve:[targetToken]};
+  const receipt={status:'verified',after:{...snap}};
+  const route=scenario==='snapshot'?'snapshot':scenario==='action after'?'click':'fill';
+  const f=await observeControl({initial:route==='snapshot'?snap:route==='click'?receipt:prepareResult,finished:receipt});
+  const r=await f.req(route,1,route==='fill'?{text:'x',ref:'s:1'}:{});
+  assert.equal(r.ok,true);
+  assert.deepEqual(r.result,route==='snapshot'?{snapshotId:'s'}:{status:'verified',after:{snapshotId:'s'}});
+  const main=f.calls.filter(s=>s.world==='MAIN' && s.func.name==='monacoAdapterObserve');
+  assert.equal(main.length,1);assert.deepEqual(main[0].args,[[targetToken]]);
+  const finish=f.calls.filter(s=>s.args[0]==='editor_observe_finish');
+  assert.equal(finish.length,1);
+  assert.deepEqual(finish[0].args[1].observations,[{token:targetToken,modelId:'model',versionId:7}]);
+});
+test('controller model observation ignores observation failure while cleaning up',async()=>{
+  const f=await observeControl({initial:{status:'observed',editorObserve:[targetToken]},onObserve:()=>{throw Error('no result');}});
+  const r=await f.req('snapshot',1);
+  assert.deepEqual(r.result,{status:'observed'});
+  assert.equal(f.calls.filter(s=>s.world==='MAIN').length,1);
+});
+test('controller model observation skips MAIN after grant changed',async()=>{
+  const f=await observeControl({initial:async current=>{await current.c.grant(1);return {status:'observed',editorObserve:[targetToken]};}});
+  const r=await f.req('snapshot',1);
+  assert.deepEqual(r.result,{status:'observed'});assert.equal(f.calls.some(s=>s.world==='MAIN'),false);
+});
+test('controller model version forwards a validated observation to write',async()=>{
+  const f=await observeControl({initial:{...prepareResult,expected:{modelId:'alpha',versionId:12}},finished:{status:'verified'}});
+  await f.req('fill',1,{text:'x',ref:'s:1'});
+  const [main]=f.calls.filter(s=>s.world==='MAIN');
+  assert.deepEqual(main.args,[targetToken,'x','alpha',12]);
+});
+test('controller model version rejects malformed expected data before MAIN',async()=>{
+  for(const expected of [{modelId:'',versionId:2},{modelId:'x',versionId:0},{modelId:'x',versionId:1,extra:0},'text']) {
+    const f=await observeControl({initial:{...prepareResult,expected},finished:{status:'verified'}});
+    const r=await f.req('fill',1,{text:'x',ref:'s:1'});
+    assert.equal(r.ok,false);assert.match(r.error,/Invalid editor adapter preparation/);
+    assert.equal(f.calls.some(s=>s.world==='MAIN'),false);
+  }
+});
+test('model observation control: plain snapshots make no MAIN calls',async()=>{
+  const f=await observeControl({initial:{status:'observed'}});
+  const r=await f.req('snapshot',1);
+  assert.deepEqual(r.result,{status:'observed'});
+  assert.equal(f.calls.filter(s=>s.world==='MAIN').length,0);
+});
+
+async function documentFixture({prepareId='doc-1', snapshotId='snap-doc', afterId='finish-doc', missId=false, rejectWrite=false}={}) {
+  const f=fixture();
+  f.c.enable();
+  await f.c.grant(1);
+  const calls=[];
+  f.api.scripting.executeScript=async spec=>{
+    if(spec.files) return [];
+    const stage=spec.world==='MAIN'?spec.func.name:spec.args[0];
+    calls.push({stage,target:spec.target,args:spec.args});
+    if(stage==='snapshot') return [{documentId:snapshotId,result:{elements:[],editorObserve:[targetToken]}}];
+    if(stage==='fill') return [{...(missId?{}:{documentId:prepareId}),result:prepareResult}];
+    if(stage==='monacoAdapterWrite') {
+      if(rejectWrite) throw new Error('Document no longer exists');
+      return [{documentId:prepareId,result:postResult}];
+    }
+    if(stage==='editor_adapter_finish') return [{documentId:afterId,result:spec.args[1].result===null?
+      {status:'unknown_outcome'}:{status:'verified',after:{editorObserve:[targetToken]}}}];
+    if(stage==='monacoAdapterObserve') return [{result:{observations:[{token:targetToken,modelId:'sample',versionId:1}]}}];
+    if(stage==='editor_observe_finish') return [{result:{status:'observed'}}];
+    throw new Error('Unexpected stage '+stage);
+  };
+  return {...f,calls};
+}
+
+test('document binding uses the snapshot document for both observation stages',async()=>{
+  const f=await documentFixture();
+  await f.req('snapshot',1);
+  assert.deepEqual(f.calls.map(c=>[c.stage,c.target]),[
+    ['snapshot',{tabId:1}],
+    ['monacoAdapterObserve',{tabId:1,documentIds:['snap-doc']}],
+    ['editor_observe_finish',{tabId:1,documentIds:['snap-doc']}],
+  ]);
+});
+
+test('document binding uses preparation for writing and finish, then the after snapshot document',async()=>{
+  const f=await documentFixture();
+  const r=await f.req('fill',1,{ref:'s:0',text:'new'});
+  assert.equal(r.result.status,'verified');
+  assert.deepEqual(f.calls.map(c=>[c.stage,c.target]),[
+    ['fill',{tabId:1}],
+    ['monacoAdapterWrite',{tabId:1,documentIds:['doc-1']}],
+    ['editor_adapter_finish',{tabId:1,documentIds:['doc-1']}],
+    ['monacoAdapterObserve',{tabId:1,documentIds:['finish-doc']}],
+    ['editor_observe_finish',{tabId:1,documentIds:['finish-doc']}],
+  ]);
+});
+
+for (const options of [{missId:true},{prepareId:3}]) {
+  test('document binding fails closed with a missing or invalid document ID '+JSON.stringify(options),async()=>{
+    const f=await documentFixture(options);
+    const r=await f.req('fill',1,{ref:'s:0',text:'new'});
+    assert.deepEqual(r.result,{status:'error',message:'Browser did not identify the document; reload the extension or update the browser'});
+    assert.deepEqual(f.calls.map(c=>c.stage),['fill','editor_adapter_finish']);
+    assert.equal(f.calls[1].args[1].result,null);
+  });
+}
+
+test('document binding preserves unknown outcome on a submitted write to a vanished document',async()=>{
+  const f=await documentFixture({rejectWrite:true});
+  const r=await f.req('fill',1,{ref:'s:0',text:'new'});
+  assert.deepEqual(r.result,{status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false});
+  assert.deepEqual(f.calls.map(c=>c.stage),['fill','monacoAdapterWrite','editor_adapter_finish']);
+  assert.equal(f.calls[2].args[1].result,null);
+  assert.deepEqual(f.calls.slice(1).map(c=>c.target),Array(2).fill({tabId:1,documentIds:['doc-1']}));
 });
