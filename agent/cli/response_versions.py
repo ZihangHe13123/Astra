@@ -88,6 +88,24 @@ class ResponseVersions:
         self._adopt(candidate)
         await self.changed()
 
+    async def rewind_here(self, command: dict) -> None:
+        identity = self._identity(command)
+        context = self.agent.context
+        branches = self.branches
+        candidate = None
+
+        def commit() -> None:
+            nonlocal candidate
+            candidate = branches.rewind_prompt(context, command["source_ref"], **identity)
+
+        try:
+            await durable_io(commit)
+        finally:
+            # A cancellation can arrive while the off-loop journal write commits.
+            if candidate is not None:
+                self._adopt(candidate)
+        await self.changed()
+
     async def regenerate(self, command: dict) -> None:
         identity = self._identity(command)
         branches = self.branches

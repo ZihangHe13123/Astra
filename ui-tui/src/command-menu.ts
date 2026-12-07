@@ -44,7 +44,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/sip", description: "take one manual sip from the current bar drink", group: "CHAT" },
   { command: "/reset", description: "clear current conversation", group: "CHAT" },
   { command: "/compress", description: "compress context via LLM summary", group: "CHAT" },
-  { command: "/undo", description: "remove the last model reply or the last N exchanges", takesArgs: true, group: "CHAT" },
+  { command: "/undo", description: "undo the last exchange or the last N exchanges", takesArgs: true, group: "CHAT" },
   { command: "/retry", description: "remove the last reply and resend the last request", group: "CHAT" },
   { command: "/changes", description: "review the change ledger of recent turns", takesArgs: true, group: "CHAT" },
   { command: "/think", description: "toggle reasoning display", group: "CHAT" },
@@ -243,7 +243,7 @@ function localSubcommands(mode: LocalModeDefinition): SlashCommandSuggestion[] {
     ["new", "start another saved session"],
     ["leave", "close this mode and restore work context"],
     ["status", "show isolation state"],
-    ["undo", "remove the last model reply · undo N for N exchanges"],
+    ["undo", "undo the last exchange · undo N for N exchanges"],
     ["retry", "remove the last reply and resend the last request"],
     ["sessions", "browse saved sessions  ›"],
   ].map(([command, description]) => ({

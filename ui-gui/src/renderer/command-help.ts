@@ -5,7 +5,7 @@ export type CommandSuggestion = { value: string; label: string; description: str
 
 export const names: Record<string, string> = {
   image:"添加图片", bar:"酒吧", minimal:"极简模式", sip:"小酌", reset:"清空对话", compress:"压缩上下文",
-  undo:"撤销回复", retry:"重试回复", changes:"查看改动", think:"推理显示", model:"选择模型", mode:"推理强度", connect:"连接模型",
+  undo:"撤销对话轮次", retry:"重试回复", changes:"查看改动", think:"推理显示", model:"选择模型", mode:"推理强度", connect:"连接模型",
   persona:"选择人格", search:"搜索来源", tool:"工具结果", gallery:"图片画廊", doc:"文档", memory:"记忆", skills:"技能", learn:"技能学习",
   tools:"可用工具", browser:"浏览器控制", computer:"电脑控制", conclave:"专家研究", appshot:"窗口捕获", tasks:"任务", budget:"时间预算",
   resume:"恢复任务", cancel:"停止任务", goal:"目标", today:"今日任务", session:"会话管理", handoff:"交接", theme:"外观", timeline:"时间线", voice:"语音朗读",
@@ -15,7 +15,7 @@ export const names: Record<string, string> = {
 };
 const descriptions: Record<string, string> = {
   image:"选择图片附件，也可输入路径和说明", sip:"喝一口当前酒吧饮品", reset:"清空当前对话的上下文", compress:"用模型摘要压缩当前上下文",
-  undo:"撤销最后一条回复；加数字可撤销多轮对话", retry:"移除上一轮回复，重新发送上一次请求", changes:"查看最近各轮的文件改动",
+  undo:"撤销最近一轮问答，可指定轮数", retry:"移除上一轮回复，重新发送上一次请求", changes:"查看最近各轮的文件改动",
   think:"显示或隐藏模型返回的推理或摘要", model:"查看可用模型并切换", mode:"调整推理强度：low / high / xhigh / max", connect:"登录 ChatGPT 或配置 API 模型",
   persona:"查看或切换当前人格", search:"选择网页搜索来源", tool:"查看最近或指定编号的工具结果", gallery:"查看最近或指定编号的图片结果", doc:"查看最近或指定编号的文档；/doc open 用系统程序打开",
   memory:"查看、讨论或更新记忆", skills:"浏览、查看或创建本地技能", learn:"讨论技能改进，保存或撤销修改", tools:"列出当前可用工具",
@@ -61,7 +61,7 @@ function modeActionHelp(action: string, mode: CommandMode): [string, string] | u
     sessions: ["历史会话", `浏览并继续已保存的${mode.label}会话`],
     list: ["历史会话", `浏览并继续已保存的${mode.label}会话`],
     sip: ["小酌一口", "喝一口当前饮品，更新酒杯状态"],
-    undo: ["撤销回复", "不加数字撤销最后一条回复；加 1–50 撤销相应轮数"],
+    undo: ["撤销对话轮次", "默认撤销最近一轮问答，可指定 1–50 轮"],
     retry: ["重试回复", "移除上一轮回复，重新发送上一次请求"],
     output: ["回复呈现方式", "选择整段呈现或边生成边显示"],
     "output atomic": ["整段呈现", "回复验证后，文字和酒杯状态一起更新"],

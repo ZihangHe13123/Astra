@@ -2740,7 +2740,7 @@ async def _main(startup_started: float):
             return {}
         return {key: day[key] for key in ("tokens", "cost", "currency", "budget", "over_budget")}
 
-    async def _send_history():
+    async def _send_history(*, replaces_tail: bool = False):
         from agent.runtime.message_source import message_source_ref
         from agent.ui.reasoning import legacy_reasoning_text, reasoning_display_fields
         hist = []
@@ -2790,6 +2790,7 @@ async def _main(startup_started: float):
             delegates = {item["process_id"]: item for item in restored_delegates}
             delegates.update({pid: item for pid, item in delegate_statuses.items() if item.get("session_id") == context.session_scope})
         _send({"type": "history", "session_id": session_id, "mode": history_mode, "messages": hist,
+               **({"replaces_tail": True} if replaces_tail else {}),
                "branch_id": context.branch_id,
                "tool_results": results, "delegates": list(delegates.values())})
         if os.getenv("ASTRA_UI_SURFACE") == "gui":
@@ -3495,7 +3496,7 @@ async def _main(startup_started: float):
                 await _peer_sync_locked()
         except Exception:
             logger.exception("could not refresh conversation branch mailbox")
-        await _send_history()
+        await _send_history(replaces_tail=True)
         await _send_model_info()
         _send_session_info()
         _send_session_list()
@@ -3580,13 +3581,17 @@ async def _main(startup_started: float):
                         if command.get("fork") is True:
                             await response_versions.rewind_select(command, fork=True)
                         else:
-                            await durable_io(branches.rewind_source, ref, **identity)
+                            await response_versions.rewind_here(command)
+                            latest_human_messages.pop((context.session_path, context.branch_id), None)
                         completions.user_turn()
                         note_interaction(state_dir())
                         latest_user_request = text[:8000]
                         msg = Msg(sender="user", role="user", content=[ContentBlock.text(text)], metadata={"request_id": rid})
-                        if not await _launch_message(msg, text, human_text=text, original_input=True):
-                            raise ValueError("The prompt was not admitted. Reopen rewind to check the selected branch.")
+                        # This is a new turn at the selected prompt, even if its text looks like
+                        # a request to resume a budget-limited task from the old continuation.
+                        if not _start_message(msg, text, original_input=True):
+                            raise ValueError("History was rewound, but the prompt could not start. Reopen the conversation before sending.")
+                        remember_human_message(context, text, original_input=True)
                 reply.update(session_id=session, mode=mode, branch_id=agent.context.branch_id)
         except Exception as exc:
             reply["error"] = str(exc)
@@ -4126,18 +4131,11 @@ async def _main(startup_started: float):
                 "",
             )
         elif action == "undo" or action.startswith("undo "):
-            if action == "undo":
-                ok, message = local_mode.undo_last_reply()
+            count = conversation_edits.parse_undo_count(action[len("undo"):])
+            if count is None:
+                ok, message = False, f"Usage: {local_mode.command} undo [count] · count must be an integer between 1 and 50."
             else:
-                count_text = action[5:].strip()
-                try:
-                    count = int(count_text)
-                except ValueError:
-                    count = 0
-                if 1 <= count <= 50:
-                    ok, message = local_mode.undo_last_exchanges(count)
-                else:
-                    ok, message = False, f"Usage: {local_mode.command} undo [count] · count must be an integer between 1 and 50."
+                ok, message = local_mode.undo_last_exchanges(count)
             if ok:
                 refresh_history = True
                 output, error = message, ""
@@ -4184,7 +4182,7 @@ async def _main(startup_started: float):
         _send_mode_info()
         _send_approval_tier()
         if refresh_history:
-            await _send_history()
+            await _send_history(replaces_tail=(action == "retry" or action == "undo" or action.startswith("undo ")))
         _send_local_mode_info()
         _send({"type": "tool_result", "name": local_mode.tool_name, "output": output, "error": error, "code": code})
         if resend_text:
@@ -4198,7 +4196,7 @@ async def _main(startup_started: float):
 
 
     async def _undo_or_retry_command(c: str) -> None:
-        """/undo, /retry: remove the last reply or exchanges, or take back the last request and send it again."""
+        """Undo whole exchanges, or take back the last request and send it again."""
         command_name = "retry" if c == "/retry" else "undo"
         if _reply_done and active_task is not None:
             with suppress(asyncio.CancelledError, Exception):
@@ -4221,20 +4219,9 @@ async def _main(startup_started: float):
                 resend_text = retry_text
             else:
                 output, error = "", message
-        elif c == "/undo":
-            ok, message = conversation_edits.undo_last_reply(context)
-            if ok:
-                refresh_history = True
-                output, error = message, ""
-            else:
-                output, error = "", message
         else:
-            count_text = c[len("/undo "):].strip()
-            try:
-                count = int(count_text)
-            except ValueError:
-                count = 0
-            if 1 <= count <= 50:
+            count = conversation_edits.parse_undo_count(c[len("/undo"):])
+            if count is not None:
                 ok, message = conversation_edits.undo_last_exchanges(context, count)
                 if ok:
                     refresh_history = True
@@ -4244,7 +4231,7 @@ async def _main(startup_started: float):
             else:
                 output, error = "", "Usage: /undo [count] · count must be an integer between 1 and 50."
         if refresh_history:
-            await _send_history()
+            await _send_history(replaces_tail=True)
             if minimal_mode.active:
                 _send_minimal_session_list()
             elif local_mode.active:

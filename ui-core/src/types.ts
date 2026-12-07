@@ -5,7 +5,7 @@ import type { TurnChangesEventData } from "./turn-changes.js";
 
 export type RuntimeMode = "work" | "bar" | "minimal" | "local";
 export type RewindScope = {session_id: string; mode: RuntimeMode; branch_id: string};
-export type RewindSource = import("./response-versions.js").ResponseSource;
+export type RewindSource = import("./response-versions.js").ResponseSource & {history_digest?: string};
 export type RewindPage = {
   revision: number; prompts: {source_ref: RewindSource; preview: string}[];
   before: number | null; branches: {id: string; label: string}[];
@@ -379,7 +379,7 @@ export type PyEvent =
       sessions: { name: string; messages: number; current: boolean; workspace?: string | null; workspace_source?: string }[];
       workspace?: string;
     }
-  | { type: "history"; messages: { role: string; content: string; reasoning_content?: string; timestamp?: number }[]; session_id?: string; mode?: RuntimeMode; branch_id?: string; delegates?: import("./delegates.js").DelegateView[]; tool_results?: { name: string; output: string; error: string; duration_ms?: number; artifact_path?: string; output_truncated?: boolean }[] }
+  | { type: "history"; messages: { role: string; content: string; reasoning_content?: string; timestamp?: number }[]; session_id?: string; mode?: RuntimeMode; branch_id?: string; replaces_tail?: boolean; delegates?: import("./delegates.js").DelegateView[]; tool_results?: { name: string; output: string; error: string; duration_ms?: number; artifact_path?: string; output_truncated?: boolean }[] }
   | { type: "working_memory"; session_id: string; memory: WorkingMemory }
   | ({ type: "generation_stats" } & GenerationStats)
   | ({ type: "generation_progress" } & GenerationProgress)

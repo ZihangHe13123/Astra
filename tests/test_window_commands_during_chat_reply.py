@@ -237,7 +237,7 @@ def test_undo_and_retry_from_the_window_during_a_wechat_reply_edit_the_window(tm
         backend.wechat("微信一")
         answered = backend.hold()
 
-        undone = backend.command("/undo 1")
+        undone = backend.command("/undo")
         assert undone.result["output"] == "Removed 1 exchange (2 messages)."
         shown = undone.of("history")[-1]
         assert shown["session_id"] == WINDOW

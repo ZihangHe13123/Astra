@@ -148,7 +148,7 @@
   },
   {
     "command": "/undo",
-    "description": "remove the last model reply or the last N exchanges",
+    "description": "undo the last exchange or the last N exchanges",
     "group": "CHAT",
     "id": "F08",
     "takes_args": true,

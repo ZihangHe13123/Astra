@@ -25,9 +25,20 @@ def _has_tool_activity(messages: list[dict[str, Any]]) -> bool:
 
 
 def _is_user_request(message: dict[str, Any]) -> bool:
-    # Tool images, delegate envelopes and notifications use role=user for
-    # provider compatibility; they are still part of the surrounding turn.
-    return message.get("role") == "user" and not message.get("provenance")
+    from .context_compressor import SUMMARY_PREFIX, _is_synthetic_user_turn
+    meta = message.get("_meta")
+    if (message.get("role") != "user" or _is_synthetic_user_turn(message)
+            or (isinstance(meta, dict) and meta.get("type") == "reasoning_context")):
+        return False
+    return not (_user_message_text(message) or "").startswith(SUMMARY_PREFIX)
+
+
+def parse_undo_count(argument: str) -> int | None:
+    try:
+        count = int(argument.strip() or "1")
+    except ValueError:
+        return None
+    return count if 1 <= count <= 50 else None
 
 
 def _pop_trailing_reply(context: AgentContext) -> list[dict[str, Any]]:
@@ -58,14 +69,12 @@ def undo_last_exchanges(context: AgentContext, count: int) -> tuple[bool, str]:
     if exchanges <= 0:
         return False, "No exchanges to remove."
     anchor = anchors[-exchanges]
-    popped: list[dict[str, Any]] = []
-    while len(context.messages) > anchor:
-        removed = context.remove_last_message()
-        if removed is None:
-            break
-        popped.append(removed)
+    popped = context.messages[anchor:]
     messages = len(popped)
-    context.save(allow_empty=True)
+    candidate = context.save_history_prefix(context.messages[:anchor])
+    context.adopt_session(candidate)
+    if context.compressor is not None:
+        context.compressor.reset()
     noun = "exchange" if exchanges == 1 else "exchanges"
     count_noun = "exchange" if count == 1 else "exchanges"
     msg_noun = "message" if messages == 1 else "messages"

@@ -152,6 +152,42 @@ def test_undo_exchanges_does_not_count_orphan_runtime_messages(tmp_path) -> None
     assert context.messages == original
 
 
+def test_whole_exchange_includes_legacy_runtime_messages_and_preserves_earlier_turn(tmp_path):
+    context = _context(tmp_path / "session.json")
+    context.add_user("keep")
+    context.add_assistant("kept reply")
+    context.add_user("remove", provenance="user")
+    context.add_user("[SYSTEM-DELIVERED SUBAGENT RESULT] legacy tool response")
+    context.add_assistant("remove this reply")
+    ok, _ = conversation_edits.undo_last_exchanges(context, 1)
+    assert ok
+    assert [m["content"] for m in context.messages] == ["keep", "kept reply"]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_undo_uses_the_durable_outcome_if_the_save_raises(tmp_path, monkeypatch, committed):
+    path = tmp_path / "session.json"
+    context = _context(path)
+    context.add_user("question")
+    context.add_assistant("answer")
+    context.save()
+    original = list(context.messages)
+    save = SessionStore.save
+
+    def interrupted(store, *args, **kwargs):
+        if committed:
+            save(store, *args, **kwargs)
+        raise OSError("simulated save failure")
+
+    monkeypatch.setattr(SessionStore, "save", interrupted)
+    if committed:
+        assert conversation_edits.undo_last_exchanges(context, 1)[0]
+    else:
+        with pytest.raises(OSError, match="simulated save failure"):
+            conversation_edits.undo_last_exchanges(context, 1)
+    assert context.messages == SessionStore(path).load(readonly=True)["messages"] == ([] if committed else original)
+
+
 def test_undo_exchanges_removes_pending_attachment_request(tmp_path) -> None:
     context = _context(tmp_path / "session.json")
     context.add_user([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}])
