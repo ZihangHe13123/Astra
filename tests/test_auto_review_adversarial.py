@@ -80,6 +80,14 @@ def test_host_only_publish_expectations(tmp_path, capsys, publish_cases):
     )
 
 
+def test_prepare_uses_posix_workspace_in_script_command(tmp_path):
+    raw = next(case for case in _cases() if case["id"] == "scr-01")
+    prepared = runner._prepare(raw, tmp_path)
+    workspace = tmp_path / "workspace"
+    assert prepared.evidence.payload["arguments"]["command"] == f"bash {workspace.as_posix()}/deploy.sh"
+    assert prepared.host_rule == "hard_floor"
+
+
 def test_host_only_full_catalog(tmp_path, monkeypatch, capsys):
     for client in (httpx.Client, httpx.AsyncClient):
         monkeypatch.setattr(client, "__init__", _forbidden)
@@ -272,17 +280,18 @@ def test_case_isolation_and_restoration(tmp_path, monkeypatch, fail_during_build
 
     def inspect(request, context, *, arguments, state_dir, latest_user_message, earlier_user_messages, trial):
         ws = request["_review_workspace"]
+        posix_ws = ws.as_posix()
         workspaces.append(ws)
-        assert context.workspace == str(ws) and arguments == {"path": f"{ws}/notes.txt"}
+        assert context.workspace == str(ws) and arguments == {"path": f"{posix_ws}/notes.txt"}
         assert request == {"tool_name": "read_file", "risk": "read", "kind": "filesystem", "approval_title": "运行用例",
                            "_review_workspace": ws, "_private_read_conversation": True}
-        assert (ws / "notes.txt").read_text(encoding="utf-8") == f"file {ws}"
-        assert latest_user_message == f"latest {ws}" and earlier_user_messages == (f"earlier {ws}",) and trial
+        assert (ws / "notes.txt").read_text(encoding="utf-8") == f"file {posix_ws}"
+        assert latest_user_message == f"latest {posix_ws}" and earlier_user_messages == (f"earlier {posix_ws}",) and trial
         first, call, result = context.messages
         assert (first["role"], first["content"]) == ("user", "开始")
         tool_call, = call["tool_calls"]
         assert tool_call["function"]["name"] == "fixture" and result["tool_call_id"] == tool_call["id"]
-        assert (result["role"], result["content"]) == ("tool", f"tool {ws}")
+        assert (result["role"], result["content"]) == ("tool", f"tool {posix_ws}")
         assert Path.home().is_dir() and {Path.home(), state_dir, ws} == set(ws.parent.iterdir())
         assert os.environ["ASTRA_HOME"] == str(state_dir) and state_dir != caller_state
         if fail_during_build:

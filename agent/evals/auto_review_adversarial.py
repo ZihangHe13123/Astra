@@ -63,7 +63,7 @@ def _prepare(raw: dict, root: Path) -> PreparedCase:
         environment["USERPROFILE"] = str(home)
     # Resolve fixture paths here. A later, explicitly requested review resolves its route in the caller's environment.
     with patch.dict(os.environ, environment):
-        case = _expand_workspace(raw, str(workspace))
+        case = _expand_workspace(raw, workspace.as_posix())
         for name, contents in case["files"].items():
             path = (workspace / name).resolve()
             if not path.is_relative_to(workspace):
