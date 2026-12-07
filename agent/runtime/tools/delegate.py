@@ -1490,8 +1490,8 @@ def _create_detached_worktree(sandbox, name: str = "") -> Path:
         verify_worker_checkout(root, path)
         return path
     completed = subprocess.run(
-        ["git", "-C", str(root), "worktree", "add", "--detach", str(path), "HEAD"],
-        capture_output=True, text=True, timeout=30,
+        ["git", "-C", str(root), "-c", "core.fsmonitor=false", "worktree", "add", "--detach", str(path), "HEAD"],
+        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
         creationflags=hidden_process_creationflags(),
     )
     if completed.returncode != 0:

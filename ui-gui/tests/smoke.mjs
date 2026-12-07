@@ -345,12 +345,21 @@ try {
  // never require two blocked HTTP reports to arrive at the same time.
  await until(()=>[...delegateGates.values()].some(gate=>gate.reached),'A delegate did not reach its report gate');
  const delegateSummary=page.getByTestId('delegate-summary');
- await delegateSummary.filter({hasText:'3 项进行中'}).waitFor(); assert.match(await delegateSummary.innerText(),/3 项进行中/);
- // The isolated worker is counted while its checkout is created; its goal appears once its run is recorded.
- for(const goal of delegateGoals) await delegateSummary.filter({hasText:goal}).waitFor();
+ let summaryWaitError;
+ try {
+   await delegateSummary.filter({hasText:'3 项进行中'}).waitFor(); assert.match(await delegateSummary.innerText(),/3 项进行中/);
+   // The isolated worker is counted while its checkout is created; its goal appears once its run is recorded.
+   for(const goal of delegateGoals) await delegateSummary.filter({hasText:goal}).waitFor();
+ } catch (error) {
+   summaryWaitError=error;
+ }
  await delegateSummary.click();
  // The summary opens the subagent page, and the cards are there, not among the tool receipts.
  await page.getByRole('tab',{name:/子代理/,selected:true}).waitFor();
+ if(summaryWaitError) {
+   const cards=await page.locator('section[aria-label="子代理"] article').allInnerTexts();
+   throw new Error(`Delegate summary wait failed. Subagent cards:\n${cards.join('\n\n') || '(no cards)'}`, {cause:summaryWaitError});
+ }
  const delegateCards=page.locator('section[aria-label="子代理"] article[data-delegate-id]');
  await page.waitForFunction(()=>document.querySelectorAll('section[aria-label="子代理"] article[data-status="running"]').length===2
    &&document.querySelectorAll('section[aria-label="子代理"] article[data-status="queued"]').length===1);
