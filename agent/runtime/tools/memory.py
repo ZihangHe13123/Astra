@@ -1,6 +1,7 @@
 """Tool access to bounded core Markdown memory and session working memory."""
 
 import asyncio
+import json
 import re
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ from ..memory import (
 )
 from ..memory_records import MemoryRecord, holds_at, instant
 from ..tool_failure import ToolFailure
+from .disclosure import CALL_TOOL
 from .registry import ToolDef, ToolRegistry
 
 # Still stored for old clients, but no later turn shows them to the model.
@@ -27,7 +29,7 @@ _DEFAULT_SCOPE = "memory"
 _STANDING_FULL_NOTICE = ("Saved, but not kept in view: the standing section is full. "
                          "Remove or merge standing memories first.")
 _DELIVERED = frozenset({"delegate", "peer_message", "background_run", "background_completion"})
-_INGESTING_GROUPS = frozenset({"web", "browser", "mail", "calendar"})
+_INGESTING_GROUPS = frozenset({"web", "browser", "mail", "calendar", "conclave"})
 # A search shows this many memories, and waits this long for Hindsight's.
 _SEARCH_LIMIT = 8
 _SEARCH_EXTERNAL_SECONDS = 5.0
@@ -116,7 +118,18 @@ def outside_content(messages: list[dict], registry: ToolRegistry) -> str:
         if message.get("role") == "user" and message.get("provenance") in _DELIVERED:
             return "content delivered by a subagent, another session or a background run"
         for call in message.get("tool_calls") or []:
-            name = str((call.get("function") or {}).get("name") or call.get("name") or "")
+            function = call.get("function") or {}
+            name = str(function.get("name") or call.get("name") or "")
+            if name == CALL_TOOL:
+                arguments = function.get("arguments", call.get("arguments"))
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except (ValueError, RecursionError):
+                        continue
+                if not isinstance(arguments, dict) or not isinstance(arguments.get("name"), str):
+                    continue
+                name = arguments["name"].strip()
             tool = registry.get(name)
             if name.startswith("mcp__") or (tool is not None and tool.group in _INGESTING_GROUPS):
                 return f"the {name} tool"
@@ -586,27 +599,26 @@ def register_memory_tools(
     registry.register(ToolDef(
         name="memory",
         description=(
-            "Manage persistent memory. Saved memories (remember, revise, read, forget) are the growing layer: each is "
-            "listed by its one-line summary, with its id and date, in the always-visible memory index, and its full "
-            "text is read on demand. Remember what is worth knowing in later conversations and is not evident from "
-            "files, git history or this conversation: the user's preferences, corrections and facts about them; "
-            "decisions and facts about a project or environment; where something lives. Write summary as one "
-            "specific line, the details and the reason in content; scope=project for the current project, "
-            "otherwise global. When something changes, revise the existing memory instead of adding another (the "
-            "old one is kept as superseded). Read a memory before relying on more than its summary. forget only "
-            "when the user asks. search looks records up by their words (and Hindsight, when on) when the index "
-            "does not answer a question about the user or earlier work. Never store secrets, credentials, private reasoning, guesses or transient results. "
-            "After you read web pages, browser pages, MCP results or delivered content in a turn, saving needs the "
-            "user's approval. "
-            "Pinned core entries (core_add, core_remove) are the small block of MEMORY.md and USER.md: reserve "
-            "core_add for stable identity, environment or agent decisions the user explicitly wants pinned (user "
-            "profile in USER.md with scope=user, everything else in MEMORY.md with scope=memory); core_remove only "
-            "when the user asks or a full file holds an obsolete, duplicated or superseded entry, after status. "
-            "Use core_import only to validate external Markdown edits. "
-            "Working memory: use working_update only for temporary_constraints, open_questions, assumptions or "
-            "turn_notes useful during this conversation; it replaces the field's whole text. Goals, plans and "
-            "progress are kept by the TaskRun journal; working_plan_set and working_step_update exist only for "
-            "backward compatibility. Past conversations are found with session_search."
+            "Manage persistent memory. Saved memories (remember, revise, read, forget) are listed by one-line "
+            "summary, id and date in the always-visible memory index; read one for its full text. Remember what later"
+            " conversations need and files, git history or this conversation do not show: the user's preferences, "
+            "corrections and facts; project or environment decisions and facts; where something lives. Steps, "
+            "commands and pitfalls for a kind of task go to a skill (skill_manage); memory keeps only the facts they "
+            "depend on, such as installed versions and paths. Summary: one specific line; details and reason go in "
+            "content; scope=project for the current project, else global. When something changes, revise the existing"
+            " memory instead of adding another (the old one is kept as superseded). Read a memory before relying on "
+            "more than its summary. forget only when the user asks. search finds records by their words (and "
+            "Hindsight, when on) when the index does not answer. Never store secrets, credentials, private reasoning,"
+            " guesses or transient results. After you read web pages, browser pages, MCP results or delivered content"
+            " in a turn, saving needs the user's approval. Pinned core entries (core_add, core_remove) are the small "
+            "MEMORY.md and USER.md blocks: core_add only for stable identity, environment or agent decisions the user"
+            " explicitly wants pinned (user profile: USER.md, scope=user; the rest: MEMORY.md, scope=memory); "
+            "core_remove only when the user asks or a full file holds an obsolete, duplicated or superseded entry, "
+            "after status. Use core_import only to validate external Markdown edits. Working memory: working_update "
+            "only for temporary_constraints, open_questions, assumptions or turn_notes useful in this conversation; "
+            "it replaces the field's whole text. Goals, plans and progress live in the TaskRun journal; "
+            "working_plan_set and working_step_update exist only for backward compatibility. Past conversations are "
+            "found with session_search."
         ),
         parameters={
             "type": "object",

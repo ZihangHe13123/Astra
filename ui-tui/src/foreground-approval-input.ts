@@ -107,7 +107,9 @@ export class ForegroundTerminalInput {
   close() { this.restore(false); this.receiver = { view: "closed", approval: false }; this.armed = undefined; }
 
   get awaitingEscapeTimeout(): boolean {
-    return !!this.literalEscapeOwner || !!this.oscEscapeOwner || (this.sequence === ESC && this.escape === "waiting");
+    return !!this.literalEscapeOwner || !!this.oscEscapeOwner || (this.sequence === ESC && (
+      this.escape === "waiting" || (this.escape === "metaEscape" && this.sequenceOwner === this.receiver
+        && this.receiver.view === "composer" && !this.receiver.approval && !this.id)));
   }
 
   get needsStringBoundary(): boolean { return !!(this.literalString || this.oscLiteral); }
@@ -137,6 +139,9 @@ export class ForegroundTerminalInput {
     // Never dispatch a timeout to a foreground or replacement card. Keep the origin
     // so a late Alt-letter/CSI cannot be reinterpreted as its successor's shortcut.
     if (this.id || this.sequenceOwner !== this.receiver) { this.escape = "expired"; return ""; }
+    // Legacy terminals can put both presses in one read. Wait out any CSI suffix first.
+    // Only an ordinary composer can receive this pair, both keys tied to this same receiver.
+    if (this.escape === "metaEscape") this.followingKey = {receiver: this.receiver, key: ESC};
     this.escape = "delivered";
     return ESC;
   }

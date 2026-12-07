@@ -90,12 +90,17 @@ def persistent_messages(messages: list[dict], registry: ToolRegistry) -> list[di
 
 
 def provider_messages(messages: list[dict], *, include_recovery_metadata: bool = False) -> list[dict]:
-    return [
+    from .compacted_results import project
+    result = [
         {**{key: value for key, value in message.items() if key != "api_content"
             and (include_recovery_metadata or key != "_recovery_tool_risks")},
          "content": message.get("api_content", message.get("content"))}
         for message in messages
     ]
+    for message in result:
+        # Each persistent worker owns a separate journal with its own main head.
+        project(message, "main")
+    return result
 
 
 # The tool ran, and what it left behind was not reported back: it was cut

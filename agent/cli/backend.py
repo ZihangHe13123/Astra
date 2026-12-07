@@ -3,6 +3,7 @@
 import sys
 import os
 import json
+import hashlib
 import time
 
 
@@ -68,7 +69,7 @@ from agent.runtime.provider_errors import (
     summarize_provider_error,
 )
 from agent.logging_config import setup_logging
-from agent.core.msg import Msg
+from agent.core.msg import ContentBlock, Msg
 from agent.core.bus import MessageBus
 from agent.runtime.llm import LLMClient, LLMConfig
 from agent.runtime.react import ReActAgent
@@ -159,6 +160,7 @@ from agent.runtime.goal_verifier import (
     verdict_is_usable,
 )
 from agent.runtime.tools.goals import register_goal_tools
+from agent.runtime.goal_checks import parse_gated_goal, receipt_lines, verify_with_checks, waiting_for_workspace
 from agent.runtime.tools.plans import register_plan_tools
 from agent.runtime.tools.user_questions import register_user_question_tools
 from agent.runtime.memory_consolidation import MemoryConsolidator
@@ -1038,6 +1040,7 @@ async def _main(startup_started: float):
         tools,
         task_store,
         session_id=lambda: agent_holder["agent"].context.session_scope if agent_holder else "default",
+        workspace=lambda: agent_holder["agent"]._source_tracking_workdir(),
         on_goal_event=lambda goal: _send({"type": "goal_status", "goal": goal}),
     )
     register_plan_tools(
@@ -1047,6 +1050,7 @@ async def _main(startup_started: float):
     )
     register_skill_tools(
         tools, skill_store,
+        workspace=lambda: agent_holder["agent"]._source_tracking_workdir() if agent_holder else Path.cwd(),
         learning_getter=lambda: agent_holder["agent"]._learning_store,
         messages=lambda: list(agent_holder["agent"].context.messages) if agent_holder else [],
         session_id=lambda: agent_holder["agent"].context.session_scope if agent_holder else "default",
@@ -2011,11 +2015,12 @@ async def _main(startup_started: float):
     startup_tasks: set[asyncio.Task] = set()
     agent_turn_lock = asyncio.Lock()
     goal_tasks: set[asyncio.Task] = set()
+    goal_ci_timer: asyncio.TimerHandle | None = None
 
     async def _run_skill_command(parts: list[str]) -> None:
         _send({"type": "learning_review_status", "status": "running"})
         try:
-            output, error = await execute_learning_command(learning_store, skill_store, parts)
+            output, error = await execute_learning_command(learning_store, skill_store, parts, agent=agent)
             agent._refresh_skill_catalog(force=True)
             _send_startup_status()
             _send({"type": "tool_result", "name": "learn", "output": output, "error": error, "code": ""})
@@ -2035,6 +2040,10 @@ async def _main(startup_started: float):
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def _cancel_goal_verifications(*, exclude: asyncio.Task | None = None) -> None:
+        nonlocal goal_ci_timer
+        if goal_ci_timer is not None:
+            goal_ci_timer.cancel()
+            goal_ci_timer = None
         pending = [
             task for task in goal_tasks
             if task is not exclude and not task.done()
@@ -2048,6 +2057,8 @@ async def _main(startup_started: float):
         session_id: str,
         messages: list[dict],
         turn_generation: int,
+        expected_goal: str,
+        poll_ci: bool = False,
     ) -> None:
         """Verify the live session goal after a completed turn.
 
@@ -2062,10 +2073,30 @@ async def _main(startup_started: float):
                 goal = await durable_io(task_store.active_goal_for_session, session_id)
             except Exception:
                 return
-            if goal is None or goal.get("status") != "active":
+            if goal is None or goal.get("status") != "active" or goal["id"] != expected_goal:
                 return
             _send({"type": "goal_status", "goal": goal, "stage": "verifying"})
-            verdict = await goal_verifier.verify(goal, messages)
+            token = ""
+            if goal.get("checks"):
+                store = task_store
+                token = await durable_io(store.begin_goal_checks, goal["id"])
+                if not token:
+                    return
+
+                async def execute_check(name: str, args: dict) -> dict:
+                    return await tools.execute(name, args, sandbox=sandbox, execution_origin="goal_check",
+                                               task_id="goal-" + goal["id"])
+
+                async def save_checks(receipts: list[dict]) -> bool:
+                    return await durable_io(store.save_goal_checks, goal["id"], token, receipts)
+
+                verdict = await verify_with_checks(goal, messages, workspace=agent._source_tracking_workdir,
+                                                   execute=execute_check, save=save_checks, judge=goal_verifier.verify,
+                                                   poll_ci=poll_ci)
+                if verdict.get("superseded"):
+                    return
+            else:
+                verdict = await goal_verifier.verify(goal, messages)
             async with agent_turn_lock:
                 # Re-check after the LLM call: the user may have paused or
                 # cleared the goal, or started a new turn that outranks the
@@ -2087,6 +2118,20 @@ async def _main(startup_started: float):
                     return
                 if active_task is not None and not active_task.done():
                     return
+                if token and agent._source_tracking_workdir() != Path(current["workspace"]):
+                    receipts = waiting_for_workspace(current)
+                    if not await durable_io(task_store.save_goal_checks, current["id"], token, receipts):
+                        return
+                    current = {**current, "check_receipts": receipts}
+                    verdict = {"pending_checks": True}
+                if verdict.get("pending_checks"):
+                    _send({"type": "goal_status", "goal": current, "stage": "checks_pending"})
+                    if not poll_ci or current["check_receipts"] != goal["check_receipts"]:
+                        _send({"type": "tool_result", "name": "goal", "output": "等待目标验收 · /goal check 可复查\n"
+                               + receipt_lines(current["check_receipts"]), "error": "", "code": ""})
+                    if verdict.get("poll_ci"):
+                        schedule_ci_recheck(session_id, expected_goal, turn_generation)
+                    return
                 if not verdict_is_usable(verdict):
                     _send({
                         "type": "goal_status",
@@ -2102,9 +2147,15 @@ async def _main(startup_started: float):
                     )
                     return
                 try:
-                    updated = await durable_io(task_store.record_goal_round, goal["id"], verdict)
+                    updated = await durable_io(task_store.record_goal_round, goal["id"], verdict, check_token=token)
                 except (KeyError, ValueError):
                     return
+                if updated["round"] == current["round"]:
+                    return
+                if token:
+                    _send({"type": "tool_result", "name": "goal",
+                           "output": f"目标验收 · {updated['status']}\n" + receipt_lines(updated["check_receipts"]),
+                           "error": "", "code": ""})
                 _send({"type": "goal_status", "goal": updated, "verdict": verdict})
                 continuation = decide_goal_continuation(updated, verdict)
                 if continuation is None:
@@ -2128,8 +2179,23 @@ async def _main(startup_started: float):
         except Exception as exc:
             print(f"[backend] goal verification failed: {exc}", file=sys.stderr, flush=True)
 
-    async def _maybe_start_goal_verification(turn_generation: int) -> None:
-        if restart.draining:
+    def schedule_ci_recheck(session_id: str, goal_id: str, generation: int) -> None:
+        nonlocal goal_ci_timer
+
+        def due() -> None:
+            if (session_id == _current_memory_session() and generation == goal_turn_generation
+                    and (active_task is None or active_task.done())):
+                task = asyncio.create_task(_maybe_start_goal_verification(generation, poll_goal=goal_id))
+                goal_tasks.add(task)
+                task.add_done_callback(goal_tasks.discard)
+
+        if goal_ci_timer is not None:
+            goal_ci_timer.cancel()
+        goal_ci_timer = asyncio.get_running_loop().call_later(60, due)
+
+    async def _maybe_start_goal_verification(turn_generation: int, *, poll_goal: str = "") -> None:
+        nonlocal goal_ci_timer
+        if restart.draining or any(not task.done() and task is not asyncio.current_task() for task in goal_tasks):
             return
         if task_store is None or not goal_mode_enabled() or bar_mode.active or minimal_mode.active or local_mode.active:
             return
@@ -2138,18 +2204,23 @@ async def _main(startup_started: float):
             goal = await durable_io(task_store.active_goal_for_session, session_id)
         except Exception:
             return
-        if goal is None or goal.get("status") != "active":
+        if goal is None or goal.get("status") != "active" or (poll_goal and goal["id"] != poll_goal):
             return
         if (completions.pending(session_id) or delegate_mailbox.undelivered(session_id)
                 or delegate_mailbox.lead_waiting(session_id) or delegate_mailbox.session_working(session_id)):
             # Background work still reports in a turn of its own; the goal is checked after that
             # turn, so a round is not spent, nor a continuation started, while results are on the way.
             return
+        if goal_ci_timer is not None:
+            goal_ci_timer.cancel()
+            goal_ci_timer = None
         verification = asyncio.create_task(
             _run_goal_verification(
                 session_id,
                 list(agent.context.messages),
                 turn_generation,
+                goal["id"],
+                poll_ci=bool(poll_goal),
             ),
             name="goal-verification",
         )
@@ -2710,7 +2781,7 @@ async def _main(startup_started: float):
             restored_delegates = await durable_io(delegate_history, SessionStore(context.session_path))
             delegates = {item["process_id"]: item for item in restored_delegates}
             delegates.update({pid: item for pid, item in delegate_statuses.items() if item.get("session_id") == context.session_scope})
-        _send({"type": "history", "session_id": session_id, "messages": hist,
+        _send({"type": "history", "session_id": session_id, "mode": history_mode, "messages": hist,
                "branch_id": context.branch_id,
                "tool_results": results, "delegates": list(delegates.values())})
         if os.getenv("ASTRA_UI_SURFACE") == "gui":
@@ -2724,7 +2795,7 @@ async def _main(startup_started: float):
             return
         context = _window().context
         current = Path(context.session_path).stem if context.session_path else ""
-        event = {"type": "session_info", "name": current, "messages": len(context.messages),
+        event = {"type": "session_info", "name": current, "branch_id": context.branch_id, "messages": len(context.messages),
                  "workspace": context.workspace or conversation_folder.current_folder()}
         if notice:
             event["folder_notice"] = notice
@@ -3043,10 +3114,12 @@ async def _main(startup_started: float):
                 await active_task
 
     def _response_head_current() -> bool:
-        if os.getenv("ASTRA_UI_SURFACE") != "gui":
-            return True
         try:
             context = _window().context
+            if os.getenv("ASTRA_UI_SURFACE") != "gui":
+                from agent.runtime.conversation_branches import branch_state_absent
+                if not context.session_path or (context.branch_id == "main" and branch_state_absent(context.session_path)):
+                    return True
             selected, _ = ConversationBranches(context.session_path).resolve()
             if selected == context.branch_id:
                 return True
@@ -3422,6 +3495,7 @@ async def _main(startup_started: float):
 
     response_versions = ResponseVersions(agent, _send, _response_changed)
     response_receipts: dict[str, tuple[str, dict | None]] = {}
+    rewind_receipts: dict[str, tuple[str, dict]] = {}
 
     async def _response_guard() -> None:
         if restart.draining or _turn_busy():
@@ -3444,6 +3518,75 @@ async def _main(startup_started: float):
                     raise ValueError("Finish peer tasks and read pending replies before changing reply versions.")
         if _turn_busy():
             raise ValueError("The conversation became busy; try again after it finishes.")
+
+    async def _rewind(command: dict) -> None:
+        nonlocal latest_user_request
+        rid = command.get("request_id")
+        action = command.get("action")
+        if not isinstance(rid, str) or not 0 < len(rid) <= 128 or action not in ("list", "read", "switch", "submit"):
+            _send({"type": "rewind_result", "request_id": "", "error": "Invalid rewind request."})
+            return
+        reply: dict[str, Any] = {"type": "rewind_result", "request_id": rid}
+        mutation = action in ("switch", "submit")
+        digest = hashlib.sha256(json.dumps(command, sort_keys=True).encode()).hexdigest() if mutation else ""
+        if rid in rewind_receipts:
+            old, saved = rewind_receipts[rid]
+            _send(saved if old == digest else {**reply, "error": "Request ID already used."})
+            return
+        try:
+            if _reply_done and active_task is not None and not _response_regenerating:
+                with suppress(asyncio.CancelledError, Exception):
+                    await active_task
+            if mutation:
+                await _response_guard()
+            if _turn_busy() or restart.draining or waiting_inputs:
+                raise ValueError("Finish the current turn before rewinding.")
+            async with agent_turn_lock:
+                context = agent.context
+                mode = "bar" if bar_mode.active else "minimal" if minimal_mode.active else "local" if local_mode.active else "work"
+                session = Path(context.session_path).stem
+                if (session != command.get("session_id") or mode != command.get("mode") or
+                        context.branch_id != command.get("branch_id") or _window().context is not context):
+                    raise ValueError("Conversation changed. Open rewind again.")
+                branches = response_versions.branches
+                if action == "list":
+                    reply["page"] = await durable_io(branches.rewind_page, context.branch_id,
+                                                     before=command.get("before"), revision=command.get("revision"))
+                else:
+                    identity = response_versions._identity(command)
+                    ref = command.get("source_ref")
+                    if action == "switch":
+                        await response_versions.rewind_select(command, fork=False)
+                    elif not isinstance(ref, dict):
+                        raise ValueError("Choose a prompt from the rewind list.")
+                    elif action == "read":
+                        _, _, reply["text"] = await durable_io(branches.rewind_source, ref, **identity)
+                    else:
+                        text = command.get("text")
+                        if not isinstance(text, str) or not text.strip():
+                            raise ValueError("Enter a prompt to send.")
+                        if type(command.get("fork")) is not bool:
+                            raise ValueError("Choose whether to send here or start a fork.")
+                        if agent.llm.config.connection_required:
+                            raise ValueError("Connect a model before sending a prompt.")
+                        if command.get("fork") is True:
+                            await response_versions.rewind_select(command, fork=True)
+                        else:
+                            await durable_io(branches.rewind_source, ref, **identity)
+                        completions.user_turn()
+                        note_interaction(state_dir())
+                        latest_user_request = text[:8000]
+                        msg = Msg(sender="user", role="user", content=[ContentBlock.text(text)], metadata={"request_id": rid})
+                        if not await _launch_message(msg, text, human_text=text, original_input=True):
+                            raise ValueError("The prompt was not admitted. Reopen rewind to check the selected branch.")
+                reply.update(session_id=session, mode=mode, branch_id=agent.context.branch_id)
+        except Exception as exc:
+            reply["error"] = str(exc)
+        if mutation:
+            rewind_receipts[rid] = (digest, reply)
+            if len(rewind_receipts) > 256:
+                rewind_receipts.pop(next(iter(rewind_receipts)))
+        _send(reply)
 
     async def _response_operation(command: dict) -> None:
         nonlocal active_task, active_task_id, active_task_persisted, _reply_done, _response_regenerating
@@ -4126,8 +4269,19 @@ async def _main(startup_started: float):
             try:
                 if not argument:
                     output, error = (await durable_io(task_store.format_goal_status, goal_session)), ""
+                elif lowered == "history":
+                    output, error = await durable_io(task_store.format_goal_history, goal_session), ""
+                elif lowered == "check":
+                    goal = await durable_io(task_store.active_goal_for_session, goal_session)
+                    if not goal or goal["status"] != "active" or not goal.get("checks"):
+                        raise ValueError("No active goal with executable checks.")
+                    if active_task is not None and not active_task.done():
+                        raise ValueError("Checks will run when the current work turn finishes.")
+                    await _maybe_start_goal_verification(goal_turn_generation)
+                    output, error = "Requested a recheck of this goal's acceptance criteria.", ""
                 elif lowered == "pause":
                     goal = await durable_io(task_store.pause_goal, goal_session)
+                    await _cancel_goal_verifications()
                     output, error = (
                         (f"Goal paused at round {goal['round']}/{goal['max_rounds']}. Use /goal resume to continue.", "")
                         if goal else ("", "No active goal to pause.")
@@ -4143,11 +4297,18 @@ async def _main(startup_started: float):
                     else:
                         output, error = "", "No paused or active goal to resume."
                 elif lowered == "clear":
-                    goal = await durable_io(task_store.clear_goal, goal_session)
+                    goal = await durable_io(task_store.clear_goal, goal_session, allow_gated=True)
+                    await _cancel_goal_verifications()
                     output, error = (f"Goal cleared: {goal['objective']}", "") if goal else ("", "No live goal to clear.")
                 else:
-                    objective = argument.split(maxsplit=1)[1].strip() if lowered.startswith("replace ") else argument
-                    goal = await durable_io(task_store.set_goal, goal_session, objective)
+                    replacing = lowered.startswith("replace ")
+                    objective = argument.split(maxsplit=1)[1].strip() if replacing else argument
+                    options = {}
+                    if objective.split(maxsplit=1)[0].lower() == "gated":
+                        options = parse_gated_goal(objective.partition(" ")[2])
+                        objective = options.pop("objective")
+                        options["workspace"] = agent._source_tracking_workdir()
+                    goal = await durable_io(task_store.set_goal, goal_session, objective, replace_gated=replacing, **options)
                     output, error = (
                         f"Goal set (round 0/{goal['max_rounds']}): {goal['objective']}\n"
                         "Every completed turn is now checked by an independent verifier against real "
@@ -4588,6 +4749,9 @@ async def _main(startup_started: float):
 
             elif cmd.get("type") in {"response_regenerate", "response_select"}:
                 await _response_operation(cmd)
+
+            elif cmd.get("type") == "rewind":
+                await _rewind(cmd)
 
             elif _response_regenerating and cmd.get("type") in {"message", "image"}:
                 sid = cmd.get("submission_id")
@@ -5155,7 +5319,10 @@ async def _main(startup_started: float):
                         _send({"type": "done"})
                 elif c.split(maxsplit=1)[0] in {"/guidance", "/skills"}:
                     busy = await guidance_command_busy(active_task, _reply_done, manual_reviews, apply_now="--now" in c.split())
-                    name, output, error = execute_guidance_or_skill_command(agent, skill_store, c, busy=busy)
+                    if c.split()[:2] in (["/skills", "health"], ["/skills", "flag"], ["/skills", "resolve"]):
+                        name, output, error = await durable_io(execute_guidance_or_skill_command, agent, skill_store, c, busy=busy)
+                    else:
+                        name, output, error = execute_guidance_or_skill_command(agent, skill_store, c, busy=busy)
                     _send_startup_status()
                     _send({"type": "tool_result", "name": name, "output": output, "error": error, "code": ""})
                     if not busy or _reply_done:
@@ -5178,7 +5345,7 @@ async def _main(startup_started: float):
                         manual_reviews.add(task)
                         task.add_done_callback(manual_reviews.discard)
                     else:
-                        output, error = await execute_learning_command(learning_store, skill_store, learn_parts)
+                        output, error = await execute_learning_command(learning_store, skill_store, learn_parts, agent=agent)
                         agent._refresh_skill_catalog(force=True)
                         _send_startup_status()
                         _send({"type": "tool_result", "name": "learn", "output": output, "error": error, "code": ""})

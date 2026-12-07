@@ -9,45 +9,11 @@ from typing import Callable
 from agent.runtime.tool_failure import ToolFailure
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
+from .file_paths import sensitive_file
 from .manager import ChannelManager
 from .router import active_channel_message, channel_turn_media
 
 _SPEAK_MAX_CHARS = 600
-
-
-_SENSITIVE_NAMES = {
-    "credentials",
-    "credentials.json",
-    "id_dsa",
-    "id_ecdsa",
-    "id_ed25519",
-    "id_rsa",
-    "cookies",
-    "login data",
-}
-_SENSITIVE_SUFFIXES = {".key", ".pem", ".pfx", ".p12"}
-# Application data on macOS and Windows: tokens and browser stores live there.
-_PRIVATE_DIRS = {"library", "appdata"}
-
-
-def _inside(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
-
-
-def _sensitive(path: Path, root: Path) -> bool:
-    """Below a send root: hidden files and folders (.ssh, .env, .git, Astra's own .astra with the
-    channel logins), application data, and files named or shaped like credentials."""
-    parts = path.relative_to(root).parts
-    return (
-        any(part.startswith(".") for part in parts)
-        or any(part.lower() in _PRIVATE_DIRS for part in parts[:-1])
-        or path.name.lower() in _SENSITIVE_NAMES
-        or path.suffix.lower() in _SENSITIVE_SUFFIXES
-    )
 
 
 def register_channel_tools(
@@ -123,10 +89,10 @@ def register_channel_tools(
         if not source.is_file():
             raise ValueError(f"not a file: {source}")
         roots = [Path(item).expanduser().resolve() for item in policy.roots]
-        root = next((item for item in roots if _inside(source, item)), None)
+        root = next((item for item in roots if source.is_relative_to(item)), None)
         if root is None:
             raise PermissionError("file is outside configured send_file_roots")
-        if _sensitive(source, root):
+        if sensitive_file(source, root):
             raise PermissionError("refusing to send a potentially sensitive credential file")
         size = source.stat().st_size
         if size > policy.max_bytes:

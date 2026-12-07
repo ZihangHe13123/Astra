@@ -107,16 +107,19 @@ def jobs_overview(home: Path, *, inbox_limit: int = 50) -> dict[str, Any]:
                 "model": spec.get("model", ""),
             })
         run_columns = _columns(db, "runs")
-        pushes = "pushes" in {row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        tables = {row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         for row in db.execute("SELECT runs.*, inbox.received_at, inbox.read_at FROM inbox JOIN runs ON runs.id=inbox.run_id "
                               "WHERE json_extract(runs.spec,'$.kind') IS NOT 'followup' ORDER BY inbox.received_at DESC, runs.id DESC LIMIT ?", (max(1, min(200, inbox_limit)),)):
             spec = json.loads(row["spec"])
             sent = [push["target"] for push in db.execute(
-                "SELECT target FROM pushes WHERE run_id=? AND state='sent' ORDER BY target", (row["id"],))] if pushes else []
+                "SELECT target FROM pushes WHERE run_id=? AND state='sent' ORDER BY target", (row["id"],))] if "pushes" in tables else []
             result["inbox"].append({
                 "id": row["id"], "job_id": row["job_id"], "name": spec["name"], "kind": spec["kind"],
                 "state": row["state"], "quiet": bool(row["quiet"]) if "quiet" in run_columns else False,
                 "output": row["output"], "detail": row["detail"], "skipped_count": row["skipped_count"],
+                **({"attachments": [dict(a) for a in db.execute("SELECT path,state,size,detail,confirmed_at "
+                    "FROM job_attachments WHERE run_id=? ORDER BY position", (row["id"],))]}
+                    if spec.get("attachments") and "job_attachments" in tables else {}),
                 "usage": json.loads(row["usage"]) if "usage" in run_columns and row["usage"] else {},
                 "time": row["finished_at"] or row["created_at"], "read": row["read_at"] is not None, "sent": sent,
             })

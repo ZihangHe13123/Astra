@@ -73,30 +73,25 @@ class PersonaAssembler:
         if state.definition_version != definition.version:
             raise ValueError("persona state version does not match definition")
 
-        stable = [
-            self._metadata_line(definition, state),
-            f'<persona-stable id="{definition.persona_id}" version="{definition.version}">',
-        ]
-        if definition.primary_identity.strip():
-            stable.extend([
-                "[Primary identity]",
-                definition.primary_identity.strip(),
-                "",
-            ])
-        if definition.persona_identity.strip():
-            stable.extend([
-                "[Persona identity]",
-                definition.persona_identity.strip(),
-                "",
-            ])
-        stable.extend(["[Identity]", definition.identity.strip()])
-        if definition.style.strip():
-            stable.extend(["", "[Style]", definition.style.strip()])
-        if definition.relationship.strip():
-            stable.extend(["", "[Relationship baseline]", definition.relationship.strip()])
+        core = f"{self._metadata_line(definition, state)}\n[Identity]\n{definition.identity.strip()}"
+        sections = []
+        for heading, text in (
+            ("[Primary identity]", definition.primary_identity),
+            ("[Persona identity]", definition.persona_identity),
+            ("[Style]", definition.style),
+            ("[Relationship baseline]", definition.relationship),
+        ):
+            body = text.strip()
+            if body:
+                sections.append(f"{heading}\n{body}")
         if definition.invariants:
-            stable.extend(["", "[Invariants]"])
-            stable.extend(f"- {item.strip()}" for item in definition.invariants if item.strip())
+            lines = ["[Invariants]"]
+            lines.extend(f"- {item.strip()}" for item in definition.invariants if item.strip())
+            sections.append("\n".join(lines))
+
+        stable = [f'<persona-stable id="{definition.persona_id}" version="{definition.version}">']
+        if sections:
+            stable.append("\n\n".join(sections))
         stable.append("</persona-stable>")
 
         volatile: list[str] = []
@@ -116,7 +111,7 @@ class PersonaAssembler:
                 volatile.extend(["", "[Current affect]", affect])
             volatile.append("</persona-state>")
 
-        return "\n\n".join(("\n".join(stable), "\n".join(volatile))).strip()
+        return "\n\n".join((core, "\n".join(stable), "\n".join(volatile))).strip()
 
     @staticmethod
     def _metadata_line(definition: PersonaDefinition, state: PersonaState) -> str:
@@ -124,6 +119,17 @@ class PersonaAssembler:
             f"<!-- agent-persona:id={definition.persona_id};version={definition.version};"
             f"revision={state.state_revision} -->"
         )
+
+
+def split_persona_prompt(prompt: str) -> tuple[str, str] | None:
+    """Split an assembled prompt before its persona block, preserving any custom tail."""
+    metadata = _PERSONA_METADATA.match(prompt)
+    if metadata is None or not prompt.startswith("\n[Identity]\n", metadata.end()):
+        return None
+    boundary = prompt.find("\n\n<persona-stable ", metadata.end())
+    if boundary == -1:
+        return None
+    return prompt[:boundary], prompt[boundary + 2:]
 
 
 def parse_persona_metadata(prompt: str) -> PersonaMetadata | None:

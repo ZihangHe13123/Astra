@@ -37,7 +37,10 @@ def test_skill_resources_are_delivered_and_disclosed_on_demand(tmp_path):
         catalog = store.catalog_prompt()
         entry = await registry.execute("skill_view", {"name": item["name"]})
         assert not entry["error"]
-        assert entry["output"] == (installed / "SKILL.md").read_text(encoding="utf-8")
+        assert entry["output"] == (
+            "[技能 web-product-debug · 用户维护] 发现错漏就在回复或报告里给出修订建议：哪一段、改成什么、依据和怎么验证。"
+            "不要自己改，也不要另建一个技能代替它。\n" + (installed / "SKILL.md").read_text(encoding="utf-8")
+        )
         assert entry["output"] not in catalog
 
         resources = [p for p in installed.rglob("*") if p.is_file() and p.name != "SKILL.md"]

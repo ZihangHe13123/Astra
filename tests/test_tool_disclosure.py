@@ -10,8 +10,11 @@ import pytest
 
 from agent.core.msg import ContentBlock, Msg
 from agent.runtime.react import ReActAgent
+from agent.runtime.skills import SkillStore
+from agent.runtime.tools import registry as registry_module
 from agent.runtime.tools.disclosure import catalog
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
+from agent.runtime.tools.skills import register_skill_tools
 
 
 class ScriptedLLM:
@@ -234,6 +237,119 @@ def test_a_conversation_kind_can_keep_more_tools_at_hand(deferred):
     llm = ScriptedLLM([])
     reply(agent_with(registry, llm))
     assert names(llm.calls[0][1]) == ["call_tool", "git_push", "read_file", "tool_search"]
+
+
+def test_new_deferred_conversation_applies_skill_manage_as_core(tmp_path, deferred):
+    registry = registry_with([])
+    register_skill_tools(registry, SkillStore(tmp_path / "skills"))
+    llm = ScriptedLLM([])
+    agent = agent_with(registry, llm)
+    reply(agent)
+    applied = agent.context.guidance_snapshot["tools"]
+    assert "skill_manage" in names(llm.calls[0][1])
+    assert applied["schemas"] == llm.calls[0][1] and "skill_manage" in applied["core"]
+
+
+def test_legacy_conversation_still_searches_and_dispatches_skill_manage(tmp_path, monkeypatch, deferred):
+    store = SkillStore(tmp_path / "skills")
+    original = registry_module.CORE_TOOLS
+    monkeypatch.setattr(registry_module, "CORE_TOOLS", original - {"skill_manage"})
+    old = registry_with([])
+    register_skill_tools(old, store)
+    first = agent_with(old, ScriptedLLM([]))
+    path = str(tmp_path / "old.json")
+    first.context.set_session(path)
+    reply(first)
+    applied = first.context.guidance_snapshot["tools"]
+    assert "skill_manage" not in names(applied["schemas"])
+    applied.pop("core", None)
+    first.context.save()
+
+    monkeypatch.setattr(registry_module, "CORE_TOOLS", original | {"skill_manage"})
+    registry = registry_with([])
+    register_skill_tools(registry, store)
+    create = {"action": "create", "name": "local-check", "origin": "auto",
+              "content": "---\nname: local-check\ndescription: Verify an installation.\n---\n\nCheck the versions.\n"}
+    llm = ScriptedLLM([
+        calls(("named", "tool_search", {"names": ["skill_manage"]})),
+        calls(("family", "tool_search", {"family": "skills"})),
+        calls(("direct", "skill_manage", create)),
+        calls(("wrapped", "call_tool", {"name": "skill_manage", "arguments": create})),
+    ])
+    restored = agent_with(registry, llm)
+    restored.context.set_session(path)
+    assert restored.context.load()
+    results = {event["id"]: event for event in reply(restored) if event.get("type") == "tool_result"}
+    assert all(tools == applied["schemas"] for _, tools in llm.calls)
+    definition = '"name":"skill_manage"'
+    for search in ("named", "family"):
+        assert definition in results[search]["output"] and not results[search]["error"]
+    assert results["direct"]["code"] == "tool_not_loaded" and definition in results["direct"]["error"]
+    assert not results["wrapped"]["error"]
+    assert (store.root / "learned" / "local-check" / "SKILL.md").is_file()
+
+
+def test_legacy_conversation_keeps_another_hosts_extra_core_tool_deferred(tmp_path, deferred):
+    path = str(tmp_path / "old.json")
+    first = agent_with(registry_with([]), ScriptedLLM([]))
+    first.context.set_session(path)
+    reply(first)
+    applied = first.context.guidance_snapshot["tools"]
+    assert "browser_open" not in names(applied["schemas"])
+    applied.pop("core", None)
+    first.context.save()
+
+    registry = registry_with([])
+    registry.add_core_tools({"browser_open"})
+    llm = ScriptedLLM([calls(("search", "tool_search", {"names": ["browser_open"]}))])
+    restored = agent_with(registry, llm)
+    restored.context.set_session(path)
+    assert restored.context.load()
+    events = reply(restored)
+    result = next(event for event in events if event.get("type") == "tool_result" and event["id"] == "search")
+    assert llm.calls[0][1] == applied["schemas"]
+    assert '"name":"browser_open"' in result["output"] and not result["error"]
+
+
+def test_applied_conversation_keeps_a_later_process_core_tool_deferred(deferred):
+    registry = registry_with([])
+    llm = ScriptedLLM([])
+    agent = agent_with(registry, llm)
+    reply(agent)
+    registry.add_core_tools({"browser_open"})
+    llm.replies.append(calls(("search", "tool_search", {"names": ["browser_open"]})))
+    events = reply(agent)
+    result = next(event for event in events if event.get("type") == "tool_result" and event["id"] == "search")
+    assert all(tools == llm.calls[0][1] for _, tools in llm.calls)
+    assert '"name":"browser_open"' in result["output"] and not result["error"]
+
+
+def test_full_conversation_rebuilds_after_a_deferred_conversation(tmp_path, monkeypatch, deferred):
+    llm = ScriptedLLM([])
+    agent = agent_with(registry_with([]), llm)
+    agent.code_mode = "native"
+    reply(agent)
+    assert {"tool_search", "call_tool"} <= set(names(llm.calls[0][1]))
+
+    monkeypatch.setenv("ASTRA_TOOL_DISCLOSURE", "full")
+    full_llm = ScriptedLLM([])
+    full = agent_with(registry_with([]), full_llm)
+    full.code_mode = "both"
+    path = str(tmp_path / "full.json")
+    full.context.set_session(path)
+    reply(full)
+    full.context.save()
+    expected = {"browser_open", "computer_act", "git_push", "read_file"}
+    assert set(names(full_llm.calls[0][1])) == expected
+
+    agent.context.set_session(path)
+    assert agent.context.load()
+    reply(agent)
+    sent = llm.calls[-1][1]
+    assert set(names(sent)) == expected
+    applied = agent.context.guidance_snapshot["tools"]
+    assert applied["schemas"] == sent
+    assert frozenset(applied["core"]) == agent.tools.core_names() == agent.tools.conversation_core
 
 
 def test_the_catalog_names_each_family_once_and_mcp_servers_by_name():

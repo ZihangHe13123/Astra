@@ -31,6 +31,20 @@ or `/handoff --raw [notes]` for direct output. `/skills create --template <name>
 <description>` creates an empty template. Status, settings, history, undo and
 cancellation commands still execute directly.
 
+## Edit feedback and skill health
+
+In a trusted workspace, Python and TypeScript edits can return new type errors to the next model
+request. Astra uses an installed Pyright or TypeScript language server, the project's configuration,
+and in-memory before and after versions. A later file change invalidates pending feedback.
+The check accepts files up to 256 KiB and has a 10-second deadline. An unavailable checker or a
+timeout leaves the write receipt valid. Set `ASTRA_EDIT_DIAGNOSTICS=off` to disable it.
+
+- `/skills health [name]` lists usage, open issues, broken local references and explicitly named
+  missing tools. Counts include successful historical reads attributable to the installed skill.
+- `/skills flag NAME NOTE` records a revision issue. `/skills resolve NAME ID` closes it.
+- `/learn review` prioritizes flagged and unhealthy learned skills, then usage within each group.
+  Each batch advances the current review pass. You choose which proposals to apply.
+
 ## Model connections
 
 Run `/connect` to choose a provider, its API route, and an API key or environment
@@ -231,6 +245,21 @@ During non-trivial coding work, Astra may pause to show a question card with
 selectable options and a custom answer. The answer resumes the same agent turn.
 Once the request is clear, Astra can populate the Working Plan panel, establish
 Goal Mode, and begin work when the original request authorized implementation.
+
+A goal can require executable acceptance checks. For example:
+
+~~~text
+/goal gated {"objective":"Produce the test report","checks":[{"type":"command","command":"python -m pytest -q"},{"type":"artifact","path":"out/report.txt"}]}
+~~~
+
+The command runs in the selected workspace through the usual shell permissions. An artifact must be
+a nonempty regular file. Add `sha256` to require an exact digest. A GitHub Actions job check accepts
+`{"type":"github_job","repo":"owner/repo","id":12345,"sha":"<full commit SHA>"}`.
+It queries GitHub through `gh` in the active execution environment. Queued jobs are checked every
+minute while the session stays open, without spending a goal round. Once CI passes, Astra checks
+the command and files again before asking the independent verifier. Use `/goal check` to recheck
+after reopening the session, `/goal history` for receipts, and `/goal replace gated {...}` to change
+binding checks.
 
 A choice is not a security approval. Filesystem, shell, MCP, workflow, and
 host-execution operations still use their existing approval checks. On

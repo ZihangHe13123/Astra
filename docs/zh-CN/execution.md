@@ -18,7 +18,7 @@
 子代理用 `delegate_send(to="parent")` 写给父 agent，消息在父 agent 的两步之间进入它的对话，正在等待的父 agent 也会被唤醒。
 同一 `group` 的子代理可以按名字互发消息；没有 group 的只能写给父 agent。子代理只在工作时读消息。
 `isolation=worktree` 的 worker 在多次任务之间保留自己的 worktree（`.astra/delegate-worktrees/<id>`）：
-没有改动的会在任务结束后移除，下次在同一路径重新建出。
+有本地文件或独有提交时保留目录。工作树干净、提交已在本地分支或标签上时可以回收。桌面子代理卡会记录目录、分支或分离 HEAD、提交，以及可用的恢复引用。要在新目录打开保存的提交，在仓库里运行 `git worktree add --detach <新目录> <恢复引用>`。未提交的文件留在保留的目录里。
 
 子 agent 没有回合上限。模型不再调用工具而直接回答、被停止、或时间用完时，一次运行才结束（`timeout` 默认 1800 秒、最多 14400 秒，每个任务分别计，从拿到执行名额起计）。同时最多运行 16 个（`ASTRA_DELEGATE_CONCURRENCY`）。
 子 agent 的历史和主 agent 一样压缩。在 Work 会话里，父 agent 一轮结束时不再等后台子代理，见[后台工作结束时](session-lifecycle.md#后台工作结束时)。

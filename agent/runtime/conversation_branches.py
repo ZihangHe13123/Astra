@@ -114,6 +114,17 @@ def _messages_digest(messages: list[dict]) -> str:
     return digest.hexdigest()
 
 
+def _prompt_text(message: dict) -> str | None:
+    from .context_compressor import SUMMARY_PREFIX
+    if not _user(message) or message.get("display_command"):
+        return None
+    content = message.get("content")
+    if isinstance(content, list) and not all(isinstance(p, dict) and p.get("type") == "text" for p in content):
+        return None
+    text = _text(message)
+    return text if text.strip() and not text.startswith(SUMMARY_PREFIX) else None
+
+
 def _dated(message: dict) -> bool:
     value = message.get("timestamp")
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
@@ -139,6 +150,11 @@ def _complete_tools(messages: list[dict]) -> bool:
         elif pending:
             return False
     return not pending
+
+
+def _tool_bindings(messages: list[dict]) -> list[tuple[str, str]]:
+    return [("call", call["id"]) for item in messages for call in item.get("tool_calls") or []] + [
+        ("result", item.get("tool_call_id", "")) for item in messages if item.get("role") == "tool"]
 
 
 def _targets(messages: list[dict]) -> list[tuple[int, int]]:
@@ -448,11 +464,7 @@ class ConversationBranches:
                     or _messages_digest([last_request]) != _messages_digest(normalized_request)):
                 raise BranchConflict("The original request cannot be restored completely")
 
-            def tool_bindings(items: list[dict]) -> list[tuple[str, str]]:
-                return [("call", call["id"]) for item in items for call in item.get("tool_calls") or []] + [
-                    ("result", item.get("tool_call_id", "")) for item in items if item.get("role") == "tool"]
-
-            if not _complete_tools(normalized_seed) or tool_bindings(normalized_seed) != tool_bindings(raw_seed):
+            if not _complete_tools(normalized_seed) or _tool_bindings(normalized_seed) != _tool_bindings(raw_seed):
                 raise BranchConflict("Completed tool observations cannot be restored completely")
             choices = manifest["branches"][branch_id]["choices"]
             prefix_digest = _messages_digest(messages[:reply + 1])
@@ -536,6 +548,88 @@ class ConversationBranches:
             self._publish(manifest, candidate_branch_id=candidate_id)
             return {"candidate_branch_id": candidate_id, "group_id": group_id, "version_id": version_id,
                     "seed": seed, "source_ref": source_ref, "revision": manifest["revision"]}
+
+    def rewind_page(self, branch_id: str, *, before: int | None = None, revision: int | None = None) -> dict:
+        manifest = self._read()
+        self._check_current(manifest, branch_id, manifest["revision"] if revision is None else revision)
+        try:
+            messages = self._head(branch_id)["messages"]
+        except FileNotFoundError:
+            if branch_id != "main":
+                raise
+            messages = []
+        if before is not None and (type(before) is not int or not 0 <= before <= len(messages)):
+            raise BranchConflict("History changed. Open rewind again.")
+        rows = []
+        more = None
+        for i in range((len(messages) if before is None else before) - 1, -1, -1):
+            text = _prompt_text(messages[i])
+            if text is None:
+                continue
+            if len(rows) == 12:
+                more = rows[-1]["source_ref"]["index"]
+                break
+            rows.append({"source_ref": message_source_ref(messages[i], i), "preview": text[:160]})
+        heads = [{"id": bid, "label": branch.get("label") or ("Main" if bid == "main" else f"Reply {bid[:8]}")}
+                 for bid, branch in manifest["branches"].items() if branch["status"] == "completed"]
+        return {"revision": manifest["revision"], "prompts": rows, "before": more, "branches": heads}
+
+    def rewind_source(self, source_ref: dict, *, branch_id: str, expected_revision: int) -> tuple[dict, int, str]:
+        self._check_current(self._read(), branch_id, expected_revision)
+        data = self._head(branch_id)
+        index = source_ref.get("index") if isinstance(source_ref, dict) else None
+        if type(index) is not int or not 0 <= index < len(data["messages"]):
+            raise BranchConflict("Prompt changed. Open rewind again.")
+        message = data["messages"][index]
+        text = _prompt_text(message)
+        if text is None or message_source_ref(message, index) != source_ref:
+            raise BranchConflict("Prompt changed. Open rewind again.")
+        return data, index, text
+
+    def create_prompt_fork(self, source_ref: dict, *, branch_id: str, expected_revision: int) -> tuple[str, int]:
+        """Save an independent head before the selected request. Selection follows successful staging."""
+        from .appshot_media import hydrate_content
+        from .context import normalize_replay_messages
+        with self._writer():
+            manifest = self._read()
+            data, index, text = self.rewind_source(source_ref, branch_id=branch_id, expected_revision=expected_revision)
+            if len(manifest["branches"]) >= _MAX_BRANCHES or any(b["status"] == "generating" for b in manifest["branches"].values()):
+                raise BranchConflict("The conversation cannot create another branch right now.")
+            history = data["messages"][:index]
+            normalized, _ = normalize_replay_messages(history, validate=lambda msg: hydrate_content(msg.get("content"), str(self.logical_path)))
+            if not _complete_tools(history) or not _complete_tools(normalized) or _tool_bindings(normalized) != _tool_bindings(history):
+                raise BranchConflict("The prompt's earlier tool history cannot be restored completely.")
+            data.update(messages=normalized, last_prompt_tokens=0, idle_summary=None,
+                        runtime_context_projection={}, standing_memory_projection={}, system_prompt_projection={})
+            identity = uuid.uuid4().hex
+            path = self._head_path(identity)
+            journal = session_journal(path)
+            with journal.lock:
+                self._atomic_json(path, data)
+                journal.seen = journal.state()
+            source_choices = manifest["branches"][branch_id]["choices"]
+            choices = []
+            if source_choices:
+                groups = self.state(branch_id, messages=normalized)["groups"]
+                inherited = {g["id"] for g in groups if "source_ref" in g}
+                choices = [c for c in source_choices if c["group_id"] in inherited]
+            manifest["branches"][identity] = {"id": identity, "parent": branch_id, "choices": choices, "status": "completed",
+                                               "label": text[:100], "created_at": time.time()}
+            self._publish(manifest, candidate_branch_id=identity)
+            return identity, manifest["revision"]
+
+    def select_head(self, target: str, *, branch_id: str, expected_revision: int) -> None:
+        with self._writer():
+            manifest = self._read()
+            self._check_current(manifest, branch_id, expected_revision)
+            if (manifest["branches"].get(checked_branch_id(target), {}).get("status") != "completed"
+                    or any(b["status"] == "generating" for b in manifest["branches"].values())):
+                raise BranchConflict("The selected branch is unavailable.")
+            self._head(target)
+            self._refresh_heads(manifest, branch_id)
+            manifest["active_branch"] = target
+            self._refresh_heads(manifest, target)
+            self._publish(manifest)
 
     def finish_candidate(self, candidate_branch_id: str, *, status: str = "completed",
                          expected_revision: int | None = None, error: str = "") -> dict:

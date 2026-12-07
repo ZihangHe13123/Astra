@@ -69,6 +69,25 @@ class ResponseVersions:
         except Exception as exc:
             raise RuntimeError("The reply version was selected, but the view could not refresh. Reopen this conversation.") from exc
 
+    async def rewind_select(self, command: dict, *, fork: bool) -> None:
+        identity = self._identity(command)
+        branches = self.branches
+        if fork:
+            target, revision = await durable_io(branches.create_prompt_fork, command["source_ref"], **identity)
+            identity["expected_revision"] = revision
+        else:
+            target = command.get("target")
+            if not isinstance(target, str):
+                raise ValueError("Choose a saved branch.")
+        candidate = await durable_io(self.agent.context.stage_session, self.agent.context.session_path, branch_id=target)
+        try:
+            await durable_io(branches.select_head, target, **identity)
+        except (asyncio.CancelledError, Exception):
+            if branches.resolve()[0] != target:
+                raise
+        self._adopt(candidate)
+        await self.changed()
+
     async def regenerate(self, command: dict) -> None:
         identity = self._identity(command)
         branches = self.branches

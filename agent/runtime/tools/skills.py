@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..skills import SkillStore
+from ..skills import BUILTIN_SKILL_NAMES, SkillStore
 from ..skill_learning import LearnedSkills
 from ..learning_evidence import evidence_messages
 from .registry import ToolDef, ToolRegistry, approval_justification_schema
@@ -21,12 +21,31 @@ def register_skill_tools(
     learning_getter: Callable[[], LearningStore] | None = None,
     session_id: Callable[[], str] = lambda: "default",
     messages: Callable[[], list[dict]] = lambda: [],
+    workspace: Callable[[], Path] = Path.cwd,
 ) -> None:
+    from ..skill_health import mark_problem, note_use
+
     def _list() -> str:
-        return json.dumps({"skills": store.list()}, ensure_ascii=False, indent=2)
+        return json.dumps({"skills": store.list(workspace=workspace())}, ensure_ascii=False, indent=2)
 
     def _view(name: str, file_path: str = "SKILL.md") -> str:
-        return store.view(name, file_path)
+        normalized = store._validate_name(name)
+        body = store.view(normalized, file_path)
+        if normalized not in BUILTIN_SKILL_NAMES:
+            note_use(store, normalized, "read", workspace())
+        if file_path != "SKILL.md" or normalized in BUILTIN_SKILL_NAMES:
+            return body
+        try:
+            changeable = LearnedSkills(store, recover=False).changeable(normalized, workspace=workspace())
+        except Exception:  # noqa: BLE001
+            changeable = False
+        if changeable:
+            line = (f"[技能 {normalized} · 模型维护] 发现错漏，在任务收尾前用 skill_manage（origin=auto）修改它；"
+                    "改不了（手上没有这个工具，或写入被拒绝）时，在回复或报告里给出修订建议。")
+        else:
+            line = (f"[技能 {normalized} · 用户维护] 发现错漏就在回复或报告里给出修订建议：哪一段、改成什么、依据和怎么验证。"
+                    "不要自己改，也不要另建一个技能代替它。")
+        return f"{line}\n{body}"
 
     def _manage(
         action: str,
@@ -37,17 +56,21 @@ def register_skill_tools(
         new_string: str = "",
         category: str = "",
         origin: str = "auto",
+        note: str = "",
     ) -> str:
         from ..learning import LearningStore
         from ..skill_provenance import automatic_names, read_learning_state
 
         name = store._validate_name(name)
         file_path = Path(file_path.replace("\\", "/")).as_posix()
+        if action == "flag":
+            issue = mark_problem(store, name, note, file_path=file_path, session=session_id(), workspace=workspace())
+            return json.dumps({"name": name, "issue_id": issue, "status": "flagged"})
         if origin not in {"auto", "user"}:
             raise ValueError("Skill origin must be auto or user")
         # A skill keeps the origin it was created with. A refusal names the
         # origin that works for this skill, so the model does not have to guess.
-        existing = next((item for item in store.list() if item["name"] == name), None)
+        existing = next((item for item in store.list(workspace=workspace()) if item["name"] == name), None)
         learned = (name in automatic_names(read_learning_state(store.root))
                    or bool(existing and existing["origin"] == "auto"))
         if existing and existing["origin"] == "builtin":
@@ -71,6 +94,7 @@ def register_skill_tools(
                 result = store.write_file(name, file_path, content)
             else:
                 raise ValueError("Unknown skill action")
+            note_use(store, name, "write", workspace())
             return json.dumps({**result, "origin": "user", "notice": "User-added skill; excluded from /learn review."}, ensure_ascii=False)
         if action in {"patch", "write_file"} and not learned:
             if existing is not None:
@@ -89,7 +113,8 @@ def register_skill_tools(
                    if isinstance(item.get("content"), str)][-3:]
         result = LearnedSkills(store).manage(action, name, content=content, file_path=file_path,
                                              old_string=old_string, new_string=new_string,
-                                             source={"session_id": session_id(), "excerpts": sources})
+                                             source={"session_id": session_id(), "excerpts": sources}, workspace=workspace())
+        note_use(store, name, "write", workspace())
         return json.dumps(result, ensure_ascii=False)
 
     def _create_project_verifier(name: str = "project-verifier") -> str:
@@ -214,64 +239,67 @@ def register_skill_tools(
         max_calls_per_turn=2,
         group="skills",
     ))
+    def validate_manage(args: dict) -> None:
+        if args.get("action") != "flag" and not args.get("origin"):
+            raise ValueError("origin is required for creating or changing a skill")
+        if args.get("action") == "flag" and not str(args.get("note") or "").strip():
+            raise ValueError("flag needs a concrete problem in note")
+
     registry.register(ToolDef(
         name="skill_manage",
         description=(
-            "Create or conservatively patch a local procedural skill, or write a supporting file. "
-            "Store reusable how-to knowledge, not user facts, secrets, transient errors, or one-off narratives. "
-            "For create, choose origin=auto only for your own reusable summaries; these save to learned/ and may be reviewed. "
-            "When the user supplies a skill or asks you to add/install one, choose origin=user; "
-            "these user-owned skills are excluded from review. Never relabel user content as automatic learning. "
-            "A skill keeps the origin it was created with: for patch and write_file pass the skill's own origin, "
-            "shown as [origin: auto] or [origin: user] in the skill catalog; built-in skills cannot be changed. "
-            "First inspect the catalog and read an existing skill before updating it. Include when to use it, "
-            "steps, source context, and limitations; distinguish observations from verified facts. "
-            "Automatic learning cannot change manual/pinned/user-edited skills. No learning quota or separate trial is required. "
-            "Only the user can request a library-wide review with /learn review."
+            "Save how to do a kind of task as a skill: steps, decision points, pitfalls with their reason, how to verify. "
+            "The user's facts and the machine's current state (installed versions, paths, defaults) go to memory instead. "
+            "Prefer patching a skill you read in this task, then the skill for the same kind of task, then its "
+            "references/<topic>.md; create a skill only when none fits, named for the kind of task. "
+            "origin=auto for your own lessons; origin=user only for a skill the user supplies or asks you to change. "
+            "If the right skill cannot be changed now, give the user a concrete revision instead of creating another skill. "
+            "Pass the origin the catalog shows; built-in skills cannot be changed. "
+            "In your final reply, tell the user which skill you saved or changed and what changed."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "action": {
-                    "type": "string", "enum": ["create", "patch", "write_file"],
+                    "type": "string", "enum": ["create", "patch", "write_file", "flag"],
                     "description": (
-                        "create: add a new skill from a complete SKILL.md. patch: replace one piece of text in a "
-                        "file of an existing skill. write_file: write a whole supporting file (not SKILL.md)."
+                        "create: a new skill from a complete SKILL.md. patch: replace one exact text in a skill file. "
+                        "write_file: write a whole supporting file. flag: record a concrete problem for review."
                     ),
                 },
-                "name": {"type": "string", "description": "Skill name: lowercase letters, digits and hyphens."},
+                "name": {"type": "string", "description": "Lowercase letters, digits and hyphens."},
+                "note": {"type": "string", "description": "For flag, describe the observed problem."},
                 "content": {
                     "type": "string",
                     "description": (
-                        "create: the complete SKILL.md. It must begin with YAML frontmatter between two --- lines "
-                        "holding `name:` (equal to the name argument) and `description:`, followed by the body. "
-                        "write_file: the whole content of the supporting file. Not used by patch."
+                        "create: the complete SKILL.md, starting with YAML frontmatter that holds name "
+                        "(equal to the name argument) and description. write_file: the whole file."
                     ),
                 },
                 "file_path": {
                     "type": "string", "default": "SKILL.md",
                     "description": (
-                        "patch/write_file: the file inside the skill. SKILL.md (patch only) or a supporting file "
-                        "under references/, templates/, scripts/ or assets/."
+                        "patch/write_file: a file in the skill under references/, templates/, scripts/ or assets/; "
+                        "SKILL.md for patch only."
                     ),
                 },
                 "old_string": {
                     "type": "string",
-                    "description": "patch: exact text to replace; it must occur exactly once in the file.",
+                    "description": "patch: text that occurs exactly once in the file.",
                 },
                 "new_string": {"type": "string", "description": "patch: the replacement text."},
                 "category": {
                     "type": "string",
-                    "description": "Legacy hint; auto skills use learned/, user additions use user/.",
+                    "description": "Legacy; not used.",
                 },
                 "origin": {
                     "type": "string", "enum": ["auto", "user"],
-                    "description": "create: auto for your own task summary; user for content supplied or explicitly added/installed by the user, including when you do it for them. patch/write_file: the origin the skill already has.",
+                    "description": "Required for create, patch and write_file. Use the existing origin for edits.",
                 },
             },
-            "required": ["action", "name", "origin"],
+            "required": ["action", "name"],
         },
-        fn=_manage,
+        fn=_manage, argument_validator=validate_manage,
         risk="write",
         approval="on_risk",
         max_calls_per_turn=8,

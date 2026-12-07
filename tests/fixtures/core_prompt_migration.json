@@ -1,14 +1,16 @@
 {
   "source_commit": "ab72bfd4d1df1baabcc70897d11318215d369bd4",
-  "core_sha256": "9b247e6a76d48c070ae66e7fb519c2d3b17e1898fd81ef6edb6cd64eade8edf6",
+  "core_sha256": "388a2230e206ba69d7e0538d9e9cdeddc58f7054541de523a5e93e08f76d716d",
   "profile_sha256": {
-    "lyra": "312dd0fcc5c92198edf36349b6d99ea2b89720f19df20fda45d5a17695199114",
-    "lyra-weixin": "ca8827b822a71233abca1d3d2b7a396fa3463453987ee347139f29dcbf272daa"
+    "lyra": "70e1f6170072e8670283f5fa44f17f093cf01dc7fa9f23afb89a7cab3005c771",
+    "lyra-weixin": "156dbca9caf72af5f8c8a9cd4dccae7c3a82f9f8a9aad332f5c66515f1e6d5f6"
   },
   "learning_contract_update": "2026-09-13: direct skill saving and manual review; persona text unchanged",
   "history_retrieval_update": "2026-09-13: model-initiated local history lookup; persona text unchanged",
   "persona_update": "2026-09-14: public Lyra definition; retired preset bodies are no longer bundled",
   "workflow_guidance_update": "2026-09-18: replace blanket verification mandates with proportionate skill guidance and reusable evidence; retain the public Lyra persona",
   "browser_research_update": "2026-09-19: autonomous browser follow-up, direct task tabs, and focused source reads; keep research skill selection voluntary",
-  "skill_catalog_update": "2026-09-28: check existing skills against <available-skills> instead of skills_list; persona text unchanged"
+  "skill_catalog_update": "2026-09-28: check existing skills against <available-skills> instead of skills_list; persona text unchanged",
+  "skill_memory_update": "2026-12-06: skills and memory section (where lessons go, a check before the final answer, update before create, a revision when a skill cannot be changed, say which skill changed); persona text unchanged",
+  "persona_last_update": "2026-12-07: core [Identity] before <persona-stable>; the guidance suffix goes between them; persona versions +1; persona text unchanged"
 }

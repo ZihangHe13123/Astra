@@ -94,7 +94,7 @@ def test_every_tool_schema_the_model_receives_matches_its_reviewed_digest(tmp_pa
 def test_deferred_disclosure_sends_the_core_set_and_the_dispatch_pair_as_reviewed(tmp_path):
     tools = sent_tools(tmp_path, "deferred")
     names = {tool["function"]["name"] for tool in tools}
-    assert {"tool_search", "call_tool", "read_file", "execute_shell"} <= names
+    assert {"tool_search", "call_tool", "read_file", "execute_shell", "skill_manage"} <= names
     assert not names & {"browser_open", "git_status", "jobs"}, "deferred tools travel only as tool_search results"
     check_pinned(tools)
 

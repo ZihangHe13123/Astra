@@ -2247,7 +2247,11 @@ private func testEveryKeyboardActionFailsSecureBeforeInput() throws {
     )
     let missingProvider = KeyboardActionProvider(stable: stable, focused: missingRole)
     let missing = ActionExecutor(provider: missingProvider).run(expected: expected, actions: [.keypress(key: "a")])
-    try require(missing.error == .secureTarget && missingProvider.performed == 0, "missing focused role did not fail secure")
+    try require(missingProvider.performed == 0, "missing focused role dispatched \(missingProvider.performed) keyboard actions")
+    try require(
+        missing.error == .keyboardFocusUnverified,
+        "expected keyboard_focus_unverified for missing focused role, got \(missing.error?.rawValue ?? "success")"
+    )
 
     let enabledUnsupported = ActionElement(
         element: nil,

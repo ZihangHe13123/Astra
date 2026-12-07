@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from agent.runtime.instance_lock import InstanceLock
 from agent.runtime.jobs.delivery import WeixinPush
 from agent.runtime.jobs.store import JobStore
 
@@ -29,12 +30,24 @@ def weixin_job_push(manager: ChannelManager, router: AgentChannelRouter) -> Weix
                 await asyncio.to_thread(store.bind_weixin_recipient, run_id, to)
             # Tried again later: WeChat may still be logging in or handing over.
             raise ConnectionError("WeChat is not online")
+
+        async def record_summary() -> None:
+            try:
+                await router.record_outbound("weixin", to, text)
+            except Exception:
+                # Sent already; a second send would repeat it. The inbox keeps the result.
+                logger.exception("job result sent to WeChat but not kept in the chat's conversation")
+
         # One message where it fits, not chat bubbles: each message spends what WeChat lets the bot send.
-        await send(to, text, store, run_id)
-        try:
-            await router.record_outbound("weixin", to, text)
-        except Exception:
-            # Sent already; a second send would repeat it. The inbox keeps the result.
-            logger.exception("job result sent to WeChat but not kept in the chat's conversation")
+        if await asyncio.to_thread(store.attachments, run_id):
+            lock = InstanceLock(store.root / "owners" / f"{run_id}.weixin.lock")
+            lock.acquire()
+            try:
+                await send(to, text, store, run_id, file_policy=lambda: manager.file_policy("weixin"), on_summary=record_summary)
+            finally:
+                lock.release()
+        else:
+            await send(to, text, store, run_id)
+            await record_summary()
 
     return push

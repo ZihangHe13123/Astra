@@ -14,7 +14,7 @@ import pytest
 from agent.cli.jobs_commands import execute_jobs_command
 from agent.runtime.jobs.calendar import calendar_schedule, next_slot
 from agent.runtime.jobs.scheduler import tick
-from agent.runtime.jobs.store import INACTIVE_SECONDS, NO_UPDATE, JobStore, note_interaction
+from agent.runtime.jobs.store import INACTIVE_SECONDS, NO_UPDATE, SCHEMA_VERSION, JobStore, note_interaction
 from agent.runtime.tools.jobs import register_jobs_tool
 from agent.runtime.tools.registry import ToolRegistry
 
@@ -98,7 +98,7 @@ def test_version_one_database_gains_columns_and_keeps_its_jobs(tmp_path):
     db.close()
     store = JobStore(home)
     with store.connect() as reopened:
-        assert reopened.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert reopened.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     [job] = store.jobs()
     assert job["active_since"] == 900 and job["paused_reason"] == ""
     run = store.claim_due(now=1000)

@@ -4,7 +4,7 @@ import { expect } from '@playwright/test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -67,9 +67,10 @@ const server = createServer(async (req, res) => {
       sections: [{ heading: '结果', intent: '各朝向的准确率' }, { heading: '方法', intent: '对比的模型' }] } }]
     : docStep === 2 ? ['call_tool', { name: 'doc_edit', arguments: { path: report, action: 'write', section_id: '结果',
       content: '| 朝向 | 规则 F1 |\n| --- | --- |\n| 正对 | 0.95 |\n| 侧对 | 0.71 |\n\n**侧对**时下降明显。' } }]
-    : delegateGoal && !delegateRead ? ['read_file', { path: target }]
+    : delegateGoal && !delegateRead ? ['read_file', { path: delegateGoal === delegateGoals[0] ? 'receipt.txt' : target }]
     : !answered && delegateParent ? ['delegate_task', { tasks: delegateGoals.map(goal => ({
-      goal, mode: 'explorer', fork_turns: 'none', tools: ['read_file'],
+      goal, ...(goal === delegateGoals[0] ? {mode: 'worker', isolation: 'worktree'} : {mode: 'explorer'}),
+      fork_turns: 'none', tools: ['read_file'],
     })) }]
     : !answered && text.includes('第二个测试文件') ? ['write_file', { path: laterTarget, content: 'LATER_TURN_ONLY\n' }]
     : !answered && text.includes('测试文件') ? ['write_file', { path: target, content: 'apple\norange\ngrape\n' }]
@@ -332,6 +333,11 @@ try {
    window.__delegateEvents=[];
    window.astra.onEvents(events=>{for(const entry of events) if(entry.event?.type==='delegate_status') window.__delegateEvents.push(entry.event);});
  });
+ const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=smoke@example.invalid', ...args],
+   {cwd, encoding:'utf8', windowsHide:true}).trim();
+ git(workspace, 'init', '-q', '-b', 'main');
+ git(workspace, 'add', 'receipt.txt');
+ git(workspace, 'commit', '-qm', 'receipt fixture');
  await submit('DELEGATE_GUI_TEST');
  // Pin this fixture to two active children, independently of production defaults:
  // the third must stay queued until one report releases its execution slot.
@@ -339,16 +345,31 @@ try {
  // never require two blocked HTTP reports to arrive at the same time.
  await until(()=>[...delegateGates.values()].some(gate=>gate.reached),'A delegate did not reach its report gate');
  const delegateSummary=page.getByTestId('delegate-summary');
- await delegateSummary.filter({hasText:'3 项进行中'}).waitFor(); assert.match(await delegateSummary.innerText(),/3 项进行中/);
- for(const goal of delegateGoals) assert.match(await delegateSummary.innerText(),new RegExp(goal));
+ let summaryWaitError;
+ try {
+   await delegateSummary.filter({hasText:'3 项进行中'}).waitFor(); assert.match(await delegateSummary.innerText(),/3 项进行中/);
+   // The isolated worker is counted while its checkout is created; its goal appears once its run is recorded.
+   for(const goal of delegateGoals) await delegateSummary.filter({hasText:goal}).waitFor();
+ } catch (error) {
+   summaryWaitError=error;
+ }
  await delegateSummary.click();
  // The summary opens the subagent page, and the cards are there, not among the tool receipts.
  await page.getByRole('tab',{name:/子代理/,selected:true}).waitFor();
+ if(summaryWaitError) {
+   const cards=await page.locator('section[aria-label="子代理"] article').allInnerTexts();
+   throw new Error(`Delegate summary wait failed. Subagent cards:\n${cards.join('\n\n') || '(no cards)'}`, {cause:summaryWaitError});
+ }
  const delegateCards=page.locator('section[aria-label="子代理"] article[data-delegate-id]');
  await page.waitForFunction(()=>document.querySelectorAll('section[aria-label="子代理"] article[data-status="running"]').length===2
    &&document.querySelectorAll('section[aria-label="子代理"] article[data-status="queued"]').length===1);
  const delegateIds=(await delegateCards.evaluateAll(cards=>cards.map(card=>card.dataset.delegateId))).sort();
  assert.equal(new Set(delegateIds).size,3);
+ const checkoutCard = delegateCards.filter({has:page.locator('.delegate-goal',{hasText:delegateGoals[0]})});
+ const checkoutPath = await checkoutCard.locator('.delegate-worktree code').first().innerText();
+ assert.equal(realpathSync(resolve(checkoutPath, '..')), realpathSync(join(workspace,'.astra','delegate-worktrees')));
+ git(checkoutPath, 'commit', '--allow-empty', '-qm', 'isolated result');
+ const checkoutHead = git(checkoutPath, 'rev-parse', 'HEAD');
  const firstFinishedGoal=delegateGoals.find(goal=>delegateGates.get(goal).reached);
  assert.ok(firstFinishedGoal,'one reader has reached its report gate');
  await page.waitForFunction(goal=>window.__delegateEvents.some(event=>event.goal===goal&&event.current_tool==='read_file'),firstFinishedGoal);
@@ -422,6 +443,9 @@ try {
    await card.getByText(delegateReports[i],{exact:true}).waitFor();
  }
  const failedCard=delegateCards.filter({has:page.locator('.delegate-goal',{hasText:delegateGoals[2]})});
+ await expect(checkoutCard).toContainText('已保留工作树');
+ const savedRef = await checkoutCard.locator('.delegate-worktree code').last().innerText();
+ assert.equal(git(workspace, 'rev-parse', savedRef), checkoutHead);
  assert.match(await failedCard.innerText(),/DELEGATE_GUI_EXPECTED_FAILURE/);
  assert.doesNotMatch(await failedCard.innerText(),/等待结果|等待执行名额|正在处理任务/);
  assert.equal(await failedCard.locator('.delegate-activity').count(),0);
@@ -888,6 +912,9 @@ try {
  await restored.waitForFunction(()=>document.querySelectorAll('section[aria-label="子代理"] article[data-delegate-id]').length===3);
  assert.deepEqual((await recoveredCards.evaluateAll(cards=>cards.map(card=>card.dataset.delegateId))).sort(),delegateIds);
  assert.deepEqual((await recoveredCards.evaluateAll(cards=>cards.map(card=>card.dataset.status))).sort(),['completed','completed','failed']);
+ const savedCheckout = recoveredCards.filter({has:restored.locator('.delegate-goal',{hasText:delegateGoals[0]})});
+ for (const text of [checkoutPath, checkoutHead, savedRef]) await expect(savedCheckout).toContainText(text);
+ passed('the retained worktree and its recoverable commit survive a full desktop relaunch');
  for(let i=0;i<2;i++) {
    const card=recoveredCards.filter({has:restored.locator('.delegate-goal',{hasText:delegateGoals[i]})});
    await card.locator('summary').filter({hasText:'查看结果'}).click(); await card.getByText(delegateReports[i],{exact:true}).waitFor();

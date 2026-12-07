@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import pytest
@@ -31,14 +31,14 @@ def _screen_text(output):
     return _TERMINAL_ESCAPE.sub(b"", output).decode("utf-8", errors="replace")
 
 
-def test_tui_shows_other_folders_on_request_and_refuses_cross_folder_open(tmp_path, projects):
+@contextmanager
+def tui_terminal(tmp_path, projects):
     import fcntl
     import pty
     import struct
     import termios
     import tty
 
-    projects.seed("conv-a")
     root = Path(__file__).resolve().parents[1]
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps({"selected_model": "Qwen3.6-35B-A3B"}), encoding="utf-8")
@@ -123,20 +123,7 @@ def test_tui_shows_other_folders_on_request_and_refuses_cross_folder_open(tmp_pa
                 pytest.fail(f"Did not see {description} (TUI exit {proc.poll()}). Last frame:\n{frame}")
 
             wait_for("READY in the status bar", lambda frame: "READY" in frame)
-            os.write(master, b"\x0c")
-            wait_for("session tui-b in STATUS", _ACTIVE_SESSION.search)
-            os.write(master, b"/session ")
-            frame = wait_for("--all in the default menu", lambda frame: "--all" in frame and "/session" in frame, 30)
-            assert "conv-a" not in frame
-            os.write(master, b"--all ")
-            wait_for("conv-a in the all-folders menu", lambda frame: "conv-a" in frame and "/session --all" in frame)
-            os.write(master, b"conv-a")
-            wait_for("conv-a selected", lambda frame: "/session --all conv-a" in frame and frame.count("conv-a") == 2)
-            before_submit = len(output)
-            os.write(master, b"\r")
-            wait_for("the backend's folder refusal", lambda _: "belongs to" in _screen_text(output[before_submit:]))
-            wait_for("session tui-b still in STATUS", _ACTIVE_SESSION.search)
-            assert projects.header("conv-a")["workspace"] == str(projects.a)
+            yield lambda data: os.write(master, data), wait_for, output
 
             # Use the TUI's signal shutdown handler and keep the final paint draining.
             proc.terminate()
@@ -155,3 +142,70 @@ def test_tui_shows_other_folders_on_request_and_refuses_cross_folder_open(tmp_pa
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout=3)
+
+
+def test_tui_shows_other_folders_on_request_and_refuses_cross_folder_open(tmp_path, projects):
+    projects.seed("conv-a")
+    with tui_terminal(tmp_path, projects) as (write, wait_for, output):
+        write(b"\x0c")
+        wait_for("session tui-b in STATUS", _ACTIVE_SESSION.search)
+        write(b"/session ")
+        frame = wait_for("--all in the default menu", lambda frame: "--all" in frame and "/session" in frame, 30)
+        assert "conv-a" not in frame
+        write(b"--all ")
+        wait_for("conv-a in the all-folders menu", lambda frame: "conv-a" in frame and "/session --all" in frame)
+        write(b"conv-a")
+        wait_for("conv-a selected", lambda frame: "/session --all conv-a" in frame and frame.count("conv-a") == 2)
+        before_submit = len(output)
+        write(b"\r")
+        wait_for("the backend's folder refusal", lambda _: "belongs to" in _screen_text(output[before_submit:]))
+        wait_for("session tui-b still in STATUS", _ACTIVE_SESSION.search)
+        assert projects.header("conv-a")["workspace"] == str(projects.a)
+
+
+def test_double_escape_edits_forks_and_returns_to_the_original_in_the_real_terminal(tmp_path, projects):
+    from agent.runtime.conversation_branches import ConversationBranches
+    from agent.runtime.session_store import SessionStore
+
+    path = projects.sessions / "tui-b.json"
+    original = [{"role": "user", "content": "earlier anchor"},
+                {"role": "assistant", "content": "kept earlier reply"},
+                {"role": "user", "content": "choose this prompt"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "write-once", "type": "function", "function": {"name": "write_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "write-once", "content": "future-file-result"},
+                {"role": "assistant", "content": "later reply to preserve"}]
+    SessionStore(path).save({"workspace": str(projects.b), "messages": original})
+    sentinel = projects.b / "already-written"
+    sentinel.write_text("the previous tool's effect", encoding="utf-8")
+    branches = ConversationBranches(path)
+    with tui_terminal(tmp_path, projects) as (write, wait_for, output):
+        def open_picker():
+            write(b"\x1b")
+            time.sleep(.09)
+            write(b"\x1b")
+            wait_for("rewind prompts", lambda s: "› choose this prompt" in s)
+        open_picker()
+        write(b"f")
+        wait_for("fork editor", lambda s: "fork on send" in s and "choose this prompt" in s)
+        assert branches.resolve()[0] == "main" and not projects.model.requests
+        write(b"\x15")
+        write("/reset 是普通文字".encode())
+        wait_for("edited draft", lambda s: "/reset 是普通文字" in s)
+        write(b"\r")
+        wait_for("reply on fork", lambda s: "READY" in s and branches.resolve()[0] != "main" and bool(projects.model.requests))
+        new_head = branches.resolve()[0]
+        fork = SessionStore(path, branch_id=new_head).load(readonly=True)["messages"]
+        assert fork[:2] == original[:2] and "/reset 是普通文字" in str(fork)
+        assert "future-file-result" not in str(fork) and "later reply to preserve" not in str(fork)
+        assert SessionStore(path, branch_id="main").load(readonly=True)["messages"] == original
+        assert len(projects.model.requests) == 1 and sentinel.read_text() == "the previous tool's effect"
+        sent = json.dumps(projects.model.requests[0]["messages"], ensure_ascii=False)
+        assert "earlier anchor" in sent and "/reset 是普通文字" in sent and "future-file-result" not in sent
+        write(b"\x1b\x1b")
+        wait_for("fork prompt list", lambda s: "› /reset 是普通文字" in s)
+        write(b"\t")
+        wait_for("main branch choice", lambda s: "Conversation branches" in s and "Main" in s)
+        write(b"\r")
+        wait_for("original continuation", lambda s: branches.resolve()[0] == "main" and "later reply to preserve" in _screen_text(output))
+        assert len(projects.model.requests) == 1

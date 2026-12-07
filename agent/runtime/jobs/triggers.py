@@ -76,7 +76,7 @@ class TriggerWatcher:
                 self.store.pause_inactive(job["id"], now=now)
             elif job["spec"]["trigger"]["type"] == "mail":
                 mail_jobs.append(job)
-            else:
+            elif job["spec"]["trigger"]["type"] == "file":
                 queued += self._look_at_folder(job, now)
         if mail_jobs:
             queued += self._look_at_mail(mail_jobs, now)

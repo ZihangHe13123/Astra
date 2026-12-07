@@ -134,9 +134,10 @@ def test_direct_lifecycle_start_cannot_overwrite_regeneration_task(tmp_path):
     assert ns["active_task"] is marker and ns["active_task_id"] == "regenerate"
 
 
-def test_gui_admission_fails_closed_when_published_head_is_unreadable_or_different(tmp_path, monkeypatch):
+@pytest.mark.parametrize("surface", ["gui", "tui"])
+def test_admission_fails_closed_when_published_head_is_unreadable_or_different(tmp_path, monkeypatch, surface):
     ns, _, _, context, _, _ = harness(tmp_path)
-    monkeypatch.setenv("ASTRA_UI_SURFACE", "gui")
+    monkeypatch.setenv("ASTRA_UI_SURFACE", surface)
     assert ns["_response_head_current"]()
     context.branch_id = "a" * 32
     assert not ns["_response_head_current"]()

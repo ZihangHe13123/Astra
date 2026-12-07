@@ -54,7 +54,7 @@ from agent.runtime.network import active_proxy_for_url
 from agent.runtime.paths import state_path
 
 from .approvals import ChatApproval, ChatApprovalOutcome, approval_reply
-from .base import ChannelAdapter, ChannelImage, ChannelMessage, MessageHandler
+from .base import ChannelAdapter, ChannelImage, ChannelMessage, FilePolicy, MessageHandler
 from .config import WeixinConfig
 from .keep_awake import KeepAwake
 
@@ -1924,7 +1924,9 @@ class WeixinAdapter(ChannelAdapter):
             receipt = await self._send_piece(client, account, to, piece)
             self._note_conversation_message((account.account_id, to), receipt)
 
-    async def send_job_text(self, to: str, text: str, store: JobStore, run_id: str) -> None:
+    async def send_job_text(self, to: str, text: str, store: JobStore, run_id: str,
+                            file_policy: Callable[[], FilePolicy | None] | None = None,
+                            on_summary: Callable[[], Awaitable[None]] | None = None) -> None:
         account, client = self._account, self._client
         if account is None or client is None:
             raise ConnectionError("WeChat is not online")
@@ -1944,6 +1946,57 @@ class WeixinAdapter(ChannelAdapter):
                 raise
             await asyncio.to_thread(store.settle_piece, run_id, index, True, to)
             sent_this_attempt = True
+        if on_summary and sent_this_attempt:
+            await on_summary()
+        if file_policy is not None:
+            await self._send_job_files(client, account, to, store, run_id, file_policy)
+
+    async def _send_job_files(self, client: IlinkClient, account: WeixinAccount, to: str, store: JobStore,
+                              run_id: str, file_policy: Callable[[], FilePolicy | None]) -> None:
+        from .file_paths import permits_snapshot
+
+        run = await asyncio.to_thread(store.run, run_id)
+        for file in await asyncio.to_thread(store.attachments, run_id):
+            position, state = file["position"], file["state"]
+            if state == "sending":
+                await asyncio.to_thread(store.attachment_state, run_id, position, state, "unknown",
+                                        "WeChat did not confirm this file")
+            if state != "ready":
+                continue
+            if self._account is not account or self.owner() != to:
+                raise LookupError("WeChat account or recipient changed")
+            source = Path(run["spec"]["workdir"]) / file["path"]
+            if not permits_snapshot(file_policy(), to, source, file["size"]):
+                await asyncio.to_thread(store.attachment_state, run_id, position, state, "failed", "WeChat file policy denied delivery")
+                continue
+            data = await asyncio.to_thread(store.attachment_bytes, run_id, position)
+            if data is None:
+                continue
+            if hashlib.sha256(data).hexdigest() != file["sha256"]:
+                await asyncio.to_thread(store.attachment_state, run_id, position, state, "failed", "Attachment snapshot changed")
+                continue
+            try:
+                item = await self._prepare_media_item(client, account, to, data, source.name, _MEDIA_FILE)
+            except (httpx.HTTPError, WeixinError) as exc:
+                # A transport exception may name a signed upload URL. Persist only the phase and type.
+                raise ConnectionError(f"WeChat attachment upload failed ({type(exc).__name__})") from exc
+            if self._account is not account or not permits_snapshot(file_policy(), to, source, file["size"]):
+                await asyncio.to_thread(store.attachment_state, run_id, position, state, "failed", "WeChat file permission changed")
+                continue
+            if not await asyncio.to_thread(store.attachment_state, run_id, position, "ready", "sending"):
+                continue
+            try:
+                await self._send_items(client, account, to, [item])
+            except (WeixinRejected, httpx.PoolTimeout, httpx.ConnectTimeout, httpx.ConnectError):
+                await asyncio.to_thread(store.attachment_state, run_id, position, "sending", "ready")
+                raise
+            except Exception:
+                await asyncio.to_thread(store.attachment_state, run_id, position, "sending", "unknown",
+                                        "WeChat did not confirm this file")
+            else:
+                await asyncio.to_thread(store.attachment_state, run_id, position, "sending", "sent")
+        if any(f["state"] != "sent" for f in await asyncio.to_thread(store.attachments, run_id)):
+            raise LookupError("WeChat attachment delivery incomplete; see the receipt for each file")
 
     async def send_file(self, message: ChannelMessage, path: str, name: str) -> dict[str, Any]:
         """Send a local file to the person in ``message``: an image or a video as one, anything else as a file."""
@@ -1962,6 +2015,16 @@ class WeixinAdapter(ChannelAdapter):
         account, client = self._account, self._client
         if account is None or client is None:
             raise WeixinError("the WeChat channel is not online")
+        item = await self._prepare_media_item(client, account, to, data, name, media)
+        try:
+            await self._send_items(client, account, to, [item])
+        except httpx.TimeoutException as exc:
+            raise TimeoutError("WeChat did not confirm the file message") from exc
+        return {"status": "sent", "kind": {_MEDIA_IMAGE: "image", _MEDIA_VIDEO: "video"}.get(media, "file")}
+
+    @staticmethod
+    async def _prepare_media_item(client: IlinkClient, account: WeixinAccount, to: str, data: bytes,
+                                  name: str, media: int) -> dict:
         key, filekey, md5 = secrets.token_bytes(16), secrets.token_hex(16), hashlib.md5(data).hexdigest()
         encrypted = await asyncio.to_thread(_encrypt, data, key)
         url = await client.upload_url(account, to, media_type=media, filekey=filekey, size=len(data),
@@ -1976,12 +2039,7 @@ class WeixinAdapter(ChannelAdapter):
                                                         "video_md5": md5}}
         else:
             item = {"type": _ITEM_FILE, "file_item": {"media": source, "file_name": name, "len": str(len(data))}}
-        try:
-            await self._send_items(client, account, to, [item])
-        except httpx.TimeoutException as exc:
-            # Uploaded and handed over, but WeChat never confirmed the message.
-            raise TimeoutError("WeChat did not confirm the file message") from exc
-        return {"status": "sent", "kind": {_MEDIA_IMAGE: "image", _MEDIA_VIDEO: "video"}.get(media, "file")}
+        return item
 
     async def _send_piece(self, client: IlinkClient, account: WeixinAccount, to: str, piece: str) -> dict:
         return await self._send_items(client, account, to, [{"type": _ITEM_TEXT, "text_item": {"text": piece}}])

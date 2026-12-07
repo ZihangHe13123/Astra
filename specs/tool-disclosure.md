@@ -65,6 +65,10 @@ tool may run (`expose_by_default`).
 plus `run_code` and `read_image_tiles`, which follow their own rules (Code Mode, the vision-tile
 preference).
 
+From December 2026 `skill_manage` is in the core set too. Applying a tool list records the core set
+of that moment, so a conversation applied earlier keeps `skill_manage` deferred and still reaches it
+through `tool_search` and `call_tool`.
+
 ### 4.3 Catalog
 
 The catalog is part of `tool_search`'s own description, and the family names are the enum of its

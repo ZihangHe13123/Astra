@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import PurePath
 from typing import Any
 
+from ..computer_text import contains_credentials
+
 LABELS = {"pay": "付款", "send": "发送", "delete": "删除", "publish": "发布"}
 
 _LABEL_PATTERNS = (
@@ -148,6 +150,48 @@ def tool_category(name: str) -> str:
     return classify_mcp_operation(name).category
 
 
+def split_shell_operations(command: str, *, split_pipes: bool = True) -> list[str]:
+    """Split common POSIX/PowerShell/cmd separators without misreading quotes.
+
+    This is intentionally a conservative display/approval parser, not an
+    executor. If quoting is malformed we return the original command as one
+    opaque operation and retain the stricter exact-command approval.
+    """
+    pieces: list[str] = []
+    start = 0
+    quote = ""
+    escaped = False
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif char in "'\"":
+            if not quote:
+                quote = char
+            elif quote == char:
+                quote = ""
+        elif not quote:
+            pair = command[index:index + 2]
+            width = 2 if pair in {"&&", "||", "\r\n"} else 1
+            separator = command[index:index + width]
+            if separator in {"&&", "||", "\r\n", "\r", "\n", ";", "&"} or (split_pipes and separator == "|"):
+                part = command[start:index].strip()
+                if part:
+                    pieces.append(part)
+                start = index + width
+                index += width - 1
+        index += 1
+    if quote:
+        return [command.strip()] if command.strip() else []
+    tail = command[start:].strip()
+    if tail:
+        pieces.append(tail)
+    return pieces or ([command.strip()] if command.strip() else [])
+
+
 def _words(part: str) -> list[str]:
     try:
         words = shlex.split(part, posix=True)
@@ -156,6 +200,32 @@ def _words(part: str) -> list[str]:
     while words and (PurePath(words[0]).name.lower() in _WRAPPERS or "=" in words[0] and not words[0].startswith("-")):
         words = words[1:]
     return words
+
+
+_TRANSFER_PROGRAMS = {"curl", "wget", "scp", "sftp", "rsync", "invoke-webrequest", "invoke-restmethod",
+                      "iwr", "irm", "rclone", "sendmail", "msmtp"}
+_CREDENTIAL_OPERAND = re.compile(
+    r"(?i)(?<![a-z0-9_.-])(?:\.env(?:\.[\w.-]+)?|\.netrc|\.npmrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519)"
+    r"|\.git-credentials|(?:auth|credentials|secrets)\.json)(?![\w.-])"
+    r"|(?:\.ssh[/\\]|\.aws[/\\]credentials\b|\.config[/\\]gh[/\\]hosts\.ya?ml\b|\.(?:pem|key)\b)"
+    r"|(?:\$\{?(?:env:)?|%)[\w]*(?:token|password|secret|api_?key|access_?key)(?=[^\w]|$)"
+    r"|\b(?:authorization\s*:|bearer\s+\S|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+)
+
+
+def shell_may_send_credentials(command: str) -> bool:
+    """A presentation hint about common transfer commands, never an authorization decision."""
+    for pipeline in split_shell_operations(command, split_pipes=False):
+        for part in split_shell_operations(pipeline):
+            words = _words(part)
+            if not words:
+                continue
+            program = words[0].replace("\\", "/").rsplit("/", 1)[-1].casefold().removesuffix(".exe")
+            if program in _TRANSFER_PROGRAMS:
+                if _CREDENTIAL_OPERAND.search(pipeline) or contains_credentials(pipeline):
+                    return True
+                break
+    return False
 
 
 def command_category(parts: list[str]) -> str:

@@ -1,11 +1,15 @@
 """Shared parsing for /skills across CLI frontends."""
 
-from agent.runtime.skills import SkillStore
+from pathlib import Path
+
+from agent.runtime.skill_health import format_health, health_report, mark_problem, note_use, resolve_problem
+from agent.runtime.skills import BUILTIN_SKILL_NAMES, SkillStore
 
 
 SKILLS_USAGE = (
     "Usage:\n"
     "  /skills\n"
+    "  /skills health [name]\n  /skills flag <name> <note>\n  /skills resolve <name> <issue-id>\n"
     "  /skills show <name> [file]\n"
     "  /skills create [name] [description]   # draft together before saving\n"
     "  /skills create --template <name> <description>   # create an empty template\n"
@@ -23,6 +27,20 @@ def execute_skill_command(store: SkillStore, args: list[str], *, agent=None, bus
             return "", "Use /guidance refresh --now to apply saved guidance."
         if apply_now and busy:
             return "", "Finish or cancel the active task before saving and applying a skill."
+        workspace = getattr(agent, "_source_tracking_workdir", Path.cwd)()
+        if action == "health" and len(args) <= 2:
+            names = getattr(getattr(agent, "tools", None), "tool_names", None)
+            rows = health_report(store, workspace, names, task_db=getattr(getattr(agent, "task_store", None), "path", None),
+                                 only_name=args[1] if len(args) == 2 else "")
+            if len(args) == 2 and not rows:
+                raise ValueError("No visible installed skill with that name.")
+            return format_health(rows), ""
+        if action == "flag" and len(args) >= 3:
+            issue = mark_problem(store, args[1], " ".join(args[2:]), workspace=workspace)
+            return f"Recorded {args[1]} issue {issue}.", ""
+        if action == "resolve" and len(args) == 3:
+            resolve_problem(store, args[1], args[2], workspace)
+            return f"Resolved {args[1]} issue {args[2]}.", ""
         if agent is not None:
             agent._ensure_session_guidance()
         if action in {"list", "status"}:
@@ -40,7 +58,10 @@ def execute_skill_command(store: SkillStore, args: list[str], *, agent=None, bus
                 lines.append(format_guidance_status(agent.guidance_status()))
             return "\n".join(lines), ""
         if action == "show" and len(args) >= 2:
-            return store.view(args[1], args[2] if len(args) >= 3 else "SKILL.md"), ""
+            body = store.view(args[1], args[2] if len(args) >= 3 else "SKILL.md")
+            if args[1] not in BUILTIN_SKILL_NAMES:
+                note_use(store, args[1], "read", workspace)
+            return body, ""
         if action == "create" and len(args) >= 3:
             name = args[1]
             description = " ".join(args[2:]).strip()

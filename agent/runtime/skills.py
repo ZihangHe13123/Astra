@@ -16,6 +16,7 @@ from .learning_scope import learning_scope, scope_key
 from .skill_provenance import automatic_names, read_learning_state
 
 
+BUILTIN_SKILL_NAMES = frozenset({CORE_SKILL_NAME, CARD_SKILL_NAME})
 _SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _CATEGORY_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _SUPPORT_DIRS = {"references", "templates", "scripts", "assets"}
@@ -123,13 +124,13 @@ class SkillStore:
             raise ValueError("SKILL.md frontmatter requires name and description")
         return values
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self, *, workspace: Path | None = None, safe_paths: bool = False) -> list[dict[str, Any]]:
         items = [core_skill_metadata()]
         if card_skill_listed():
             items.append(card_skill_metadata())
         if not self.read_allowed:
             return items
-        current_scope = scope_key(learning_scope())
+        current_scope = scope_key(learning_scope(workspace))
         try:
             automatic = set(automatic_names(read_learning_state(self.root)))
         except (OSError, ValueError):
@@ -138,6 +139,8 @@ class SkillStore:
         seen_names: set[str] = {CORE_SKILL_NAME, CARD_SKILL_NAME}
         for path in self._iter_skill_paths():
             try:
+                if safe_paths and (path.resolve() != path.absolute() or path.stat().st_size > _MAX_SKILL_FILE * 4):
+                    continue
                 content = path.read_text(encoding="utf-8")
                 meta = self._frontmatter(content)
                 if meta.get("astra_learning_scope") and meta["astra_learning_scope"] != current_scope:

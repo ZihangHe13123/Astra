@@ -12,7 +12,7 @@ from agent.channels.base import ChannelMessage
 from agent.channels.router import active_channel
 from agent.cli import data_commands
 from agent.runtime.auto_authorization import AutoDenials
-from agent.runtime.jobs.store import JobStore
+from agent.runtime.jobs.store import SCHEMA_VERSION, JobStore
 from agent.runtime.jobs.thread import thread_recorder
 from test_backend_memory_consolidation import HeldModel
 from test_backend_peer_branches import backend_functions
@@ -53,7 +53,7 @@ def test_v5_upgrade_preserves_jobs_runs_and_push_receipts(tmp_path):
     for _ in range(2):
         jobs = JobStore(home)
         with jobs.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+            assert db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
             assert set(TABLES) <= {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert before == (jobs.job(job["id"]), jobs.run(run["id"]), jobs.pushes(run["id"]))
 

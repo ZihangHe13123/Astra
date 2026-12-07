@@ -39,6 +39,8 @@ another library. Ownership comes from the writer's provenance record, not a
 claim in the skill text or the directory name. Unknown ownership is protected
 as user content. `/skills` shows ownership and category.
 
+When the model reads the `SKILL.md` of a skill that is not built in, the result starts with one line that says who maintains the skill and whether the model may change it now. The model corrects an automatic skill that the learning journal still recognizes before it finishes the task, and gives you a concrete revision instead when it cannot save (for example, while learning is off); for any other skill it gives you a concrete revision instead of editing it or creating a replacement. When the model saves or changes a skill, its final reply says which skill and what changed; every automatic save is in `/learn history` and can be undone with `/learn undo`.
+
 Skills should explain when to use a method, its steps, limitations and source.
 They are listed in the normal skill catalog and read through `skill_view` when
 relevant. A recorded experience does not establish that its commands still work

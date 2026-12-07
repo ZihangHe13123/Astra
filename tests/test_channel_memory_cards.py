@@ -111,3 +111,71 @@ def test_chat_card_keeps_ordinary_free_text_lines():
                "agent_reason": plain, "target": "example.txt"}
     assert approval_prompt(request, 60).splitlines()[:5] == [
         f"需要你批准：{plain}", f"范围：{plain}", f"将点击：{plain}", "example.txt", f"原因：{plain}"]
+
+
+def test_chat_approval_shows_invisible_characters_and_padding_but_keeps_the_original_request():
+    from copy import deepcopy
+
+    request = {"kind": "host_execution", "approval_title": "测试\u202e标题", "agent_reason": "看\u200b样本",
+               "target": "中文 👩🏽‍💻" + " " * 40 + "尾部", "action_label": "选\t项", "choices": ["once", "deny"]}
+    original = deepcopy(request)
+    prompt = approval_prompt(request, 60, reply_code="AB12")
+    assert r"测试\u{202E}标题" in prompt and r"看\u{200B}样本" in prompt
+    assert r"选\t项" in prompt and "中文 👩🏽‍💻" in prompt
+    assert "40" in prompt and " " * 40 not in prompt and "尾部" in prompt
+    assert prompt.endswith("卡号 #AB12") and request == original
+
+
+def test_chat_approval_keeps_credential_warning_and_footer_when_preview_is_bounded():
+    request = {"kind": "host_execution", "credential_outbound": True, "choices": ["once", "deny"],
+               "target": "合成目标" * 100, "agent_reason": "\u2066" * 2000}
+    prompt = approval_prompt(request, 60, reply_code="AB12")
+    assert "可能向外发送凭证" in prompt
+    assert len(prompt.encode("utf-8")) <= _CHAT_PROMPT_BYTES
+    assert "同意" in prompt and prompt.endswith("卡号 #AB12")
+
+
+def test_shell_card_uses_its_designated_target_or_the_visible_command():
+    request = {"tool_name": "bash", "arguments": {"command": "样本\u2066内容"}, "choices": ["once", "deny"]}
+    assert r"样本\u{2066}内容" in approval_prompt(request, 60)
+    card = approval_prompt({**request, "target": "原审批目标"}, 60)
+    assert "原审批目标" in card and "样本" not in card
+
+
+def test_chat_draft_with_hidden_padding_remains_a_desktop_decision():
+    from agent.channels.approvals import _chat_offer
+
+    source = {"draft": {"to": "收件人", "text": "头部" + " " * 42 + "尾部"}, "choices": ["once", "deny"]}
+    prompt, votable = _chat_offer(source, 60, private=True, limit=1800, reply_code="AB12")
+    assert not votable and "桌面" in prompt and "头部" not in prompt
+    source["draft"]["text"] = "你好 ☀️\n第二行"
+    prompt, votable = _chat_offer(source, 60, private=True, limit=1800, reply_code="AB12")
+    assert votable and source["draft"]["text"] in prompt and prompt.endswith("卡号 #AB12")
+
+
+def test_narrow_card_keeps_its_choices_and_warning_when_full_instructions_will_not_fit():
+    async def scenario():
+        decision = asyncio.get_running_loop().create_future()
+
+        class Chat:
+            approval_prompt_limit = 100
+
+            def allocate_approval_code(self, _message):
+                return "AB12"
+
+            async def ask_approval(self, _message, prompt, answer):
+                assert len(prompt) <= self.approval_prompt_limit
+                assert "可能向外发送凭证" in prompt and prompt.endswith("卡号 #AB12")
+                assert all(label in prompt for label in ("同意", "拒绝", "本任务", "本会话", "以后都允许"))
+                answer("once")
+                return True
+
+            async def end_approval(self, _owner, _notice=""):
+                pass
+
+        message = ChannelMessage("weixin", "person", "person", "fixture")
+        request = {"kind": "computer_foreground_takeover", "credential_outbound": True, "target": "长" * 300,
+                   "choices": ["once", "task", "session", "always", "deny"]}
+        return await await_chat_approval(Chat(), message, request, decision, decision.set_result, timeout=1)
+
+    assert asyncio.run(scenario()) == "once"

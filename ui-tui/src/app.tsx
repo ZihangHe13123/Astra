@@ -46,6 +46,8 @@ import stringWidth from "string-width";
 import { spawn } from "child_process";
 import { createInterface } from "readline";
 import { InputBar, type AppshotInputHandle } from "./components/input-bar.js";
+import { RewindPicker } from "./components/rewind-picker.js";
+import type { RewindAction, RewindScope, RewindResult } from "./types.js";
 import { ActivityDock, filterQueuedApprovalTools, formatToolElapsed, type ActiveTool, type PendingApprovalSummary } from "./components/activity-dock.js";
 import { mergeComputerStateEvent, type ComputerUiState } from "./components/status-bar.js";
 import { AppHeader, responsiveMode } from "./components/app-header.js";
@@ -702,6 +704,10 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
   const historyLines = displayState.historyLines;
   const historyGeneration = displayState.historyGeneration;
   const [busy, setBusy] = useState(false);
+  const [rewindScope, setRewindScope] = useState<RewindScope>();
+  const [rewindOpen, setRewindOpen] = useState<RewindScope>();
+  const rewindCurrent = useRef<RewindScope>();
+  const rewindPending = useRef<{id: string; resolve: (event: RewindResult) => void; text?: string; readOnly: boolean}>();
   const [backendStatus, setBackendStatus] = useState<"connecting" | "ready" | "disconnected">("connecting");
   const [showReasoning, setShowReasoning] = useState(true);
   const [info, setInfo] = useState({
@@ -1164,6 +1170,24 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
           showReasoningRef.current = event.show_reasoning;
         }
         break;
+      case "rewind_result": {
+        const pending = rewindPending.current;
+        if (!pending || pending.id !== event.request_id) break;
+        rewindPending.current = undefined;
+        const current = rewindCurrent.current;
+        if (!event.error && (!current || event.session_id !== current.session_id || event.mode !== current.mode
+            || event.branch_id !== current.branch_id)) {
+          pending.resolve({...event, error:"Conversation changed. Open rewind again."});
+          break;
+        }
+        if (!event.error && pending.text !== undefined) {
+          addMessage("user", pending.text.split("\n").map(escapeApprovalDisplayText).join("\n"));
+          busyRef.current = true;
+          setBusy(true);
+        }
+        pending.resolve(event);
+        break;
+      }
       case "connection_result":
         if (event.request_id !== connectionRequestRef.current) break;
         setConnectionAuth(null);
@@ -1192,6 +1216,8 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         break;
       }
       case "session_info":
+        rewindCurrent.current = {session_id: event.name, branch_id: event.branch_id ?? "main", mode: "work"};
+        setRewindScope(rewindCurrent.current);
         if (generationSessionIdRef.current !== event.name) setGenerationStats(null);
         generationSessionIdRef.current = event.name;
         setSessionName(event.name);
@@ -1241,6 +1267,10 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         setSessionFolder(event.workspace ?? "");
         break;
       case "history": {
+        if (event.session_id) {
+          rewindCurrent.current = {session_id: event.session_id, branch_id: event.branch_id ?? "main", mode: event.mode ?? runtimeMode};
+          setRewindScope(rewindCurrent.current);
+        }
         setPreparation(undefined);
         if (!event.session_id || generationSessionIdRef.current !== event.session_id) setGenerationStats(null);
         generationSessionIdRef.current = event.session_id;
@@ -1402,6 +1432,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       case "yolo_status": {
         const tier = approvalTierFromStatus(event);
         setApprovalTier(tier);
+        // Only command replies carry `error` (empty on success). Passive updates
+        // belong in the prompt, with a separate warning when YOLO is active.
+        if (event.error === undefined && tier !== "yolo") break;
         if (event.error) {
           addMessage("error", event.error);
         } else if (tier === "yolo") {
@@ -1865,6 +1898,13 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         if(pendingAppshot)appshotInputRef.current?.unknownSubmission(pendingAppshot.submissionId);
         clearTimeout(appshotStatusTimerRef.current);
         setBackendStatus("disconnected");
+        const pendingRewind = rewindPending.current;
+        if (pendingRewind) pendingRewind.resolve({type:"rewind_result", request_id:pendingRewind.id,
+          error:"Connection closed. Check conversation history before sending again."});
+        rewindPending.current = undefined;
+        setRewindOpen(undefined);
+        setRewindScope(undefined);
+        rewindCurrent.current = undefined;
         setApprovalTier("manual");
         setVoice({ voices: [] });
         setProposals([]);
@@ -1996,6 +2036,34 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
     [],
   );
   const refreshModels = useCallback((providerId?: string) => send({ type: "refresh_models", provider_id: providerId }), [send]);
+
+  const rewindRequest = useCallback((scope: RewindScope, action: RewindAction): Promise<RewindResult> => {
+    const request_id = randomUUID();
+    return new Promise(resolve => {
+      if (rewindPending.current) {
+        resolve({type:"rewind_result", request_id, error:"Another rewind operation is pending."});
+        return;
+      }
+      rewindPending.current = {id: request_id, resolve, text: action.action === "submit" ? action.text : undefined,
+        readOnly: action.action === "list" || action.action === "read"};
+      if (!send({type:"rewind", request_id, ...scope, ...action})) {
+        rewindPending.current = undefined;
+        resolve({type:"rewind_result", request_id, error:"Backend unavailable."});
+      }
+    });
+  }, [send]);
+  const closeRewind = useCallback(() => {
+    const pending = rewindPending.current;
+    if (pending?.readOnly) {
+      rewindPending.current = undefined;
+      pending.resolve({type:"rewind_result", request_id:pending.id, error:"Rewind closed."});
+    }
+    setRewindOpen(undefined);
+  }, []);
+  useEffect(() => {
+    if (rewindOpen && (rewindOpen.mode !== runtimeMode || rewindOpen.session_id !== rewindScope?.session_id))
+      closeRewind();
+  }, [rewindOpen, rewindScope, runtimeMode, closeRewind]);
 
   const submitQuestionAnswer = useCallback((requestId: string, answers: UserQuestionAnswer[]) => {
     if (!questionRequest || questionRequest.request_id !== requestId) return;
@@ -2264,6 +2332,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         } else if (text === "/help") {
           addMessage("system", [
             "Shortcuts: Ctrl+L activity dock · Ctrl+O tool details · Ctrl+Y YOLO · Ctrl+C cancel/exit",
+            "Esc Esc on an empty composer opens saved prompts and branches.",
             "/approval manual|auto|yolo|status works during replies. Ctrl+Y also works in approval panels.",
             `CHAT     /image  /bar  /minimal${localMode ? `  ${localMode.command}` : ""}  /reset  /compress  /undo  /retry  /changes  /think`,
             "MODEL    /model  /connect  /persona",
@@ -2367,6 +2436,8 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
     connectionOpenRef.current && !approvalQueue.requests.length && !questionRequestRef.current && !lifecycle?.closing;
   const handleInput = (input: string, key: Partial<Key>, chosen?: ForegroundChoice) => {
     if (lifecycle?.closing) return;
+    if (rewindOpen && !pendingApproval && !questionRequest && !connectionOpenRef.current
+        && !(key.ctrl && input === "c")) return;
     if (connectionOpenRef.current && !pendingApproval && !questionRequest) return;
     const plainCtrl = key.ctrl && !key.meta && !key.shift;
     if (plainCtrl && input === "y") {
@@ -2665,13 +2736,21 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
             /></Box>
           )}
         </>}
-        input={<Box flexDirection="column" display={compactQuestion ? "none" : "flex"}><InputBarMemo
+        input={<Box flexDirection="column" display={compactQuestion ? "none" : "flex"}>
+          {rewindOpen && <Box flexDirection="column" display={connectionOpen || openToolResult || approvalRequests.length || questionCapturesInput ? "none" : "flex"}>
+            <RewindPicker scope={rewindOpen} request={rewindRequest} onClose={closeRewind}
+              busy={busy} disabled={inputFenced || connectionOpen || Boolean(openToolResult) || approvalRequests.length > 0 || questionCapturesInput}
+              columns={columns} rows={rows}/></Box>}
+          <Box flexDirection="column" display={rewindOpen ? "none" : "flex"}><InputBarMemo
           ref={appshotInputRef}
           appshotManifestReader={appshotManifestReader}
           onAppshotStateChange={updateAppshotDraft}
           onAppshotRelease={releaseAppshot}
           onSubmit={submit}
-          disabled={connectionOpen || Boolean(openToolResult) || approvalRequests.length > 0 || questionCapturesInput}
+          disabled={Boolean(rewindOpen) || connectionOpen || Boolean(openToolResult) || approvalRequests.length > 0 || questionCapturesInput}
+          rewindIdentity={rewindScope ? [rewindScope.mode, rewindScope.session_id, rewindScope.branch_id].join("/") : ""}
+          onRewind={rewindScope && rewindScope.mode === runtimeMode && !busy && !inputFenced && !questionRequest
+            && !restartPendingRef.current ? () => setRewindOpen(rewindScope) : undefined}
           approvalTier={approvalTier}
           voice={voice.badge}
           voices={voice.voices}
@@ -2696,7 +2775,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
           runtimeMode={runtimeMode}
           columns={columns}
           personas={info.personas}
-        /></Box>}
+        /></Box></Box>}
       />
     </Box>
     {openToolResult && (

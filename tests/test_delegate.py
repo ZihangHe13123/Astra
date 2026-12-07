@@ -219,21 +219,25 @@ def process_manager(monkeypatch, tmp_path):
 
 
 def test_worktree_git_commands_hide_windows_console(monkeypatch, tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "initial"], check=True)
     calls = []
+    real_run = subprocess.run
 
-    def fake_run(args, **kwargs):
-        calls.append((args, kwargs))
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    def record_run(args, **kwargs):
+        calls.append(kwargs)
+        return real_run(args, **kwargs)
 
-    monkeypatch.setattr(delegate.subprocess, "run", fake_run)
+    monkeypatch.setattr(delegate.subprocess, "run", record_run)
     worktree = delegate._create_detached_worktree(
         SimpleNamespace(workdir=str(tmp_path)),
     )
-    assert delegate._finalize_detached_worktree(tmp_path, worktree) is False
+    outcome = delegate._finalize_detached_worktree(tmp_path, worktree)
+    assert outcome["worktree_retained"] is False and not worktree.exists()
 
     expected_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    assert len(calls) == 3
-    assert all(call_kwargs["creationflags"] == expected_flags for _, call_kwargs in calls)
+    assert calls and all(call["creationflags"] == expected_flags for call in calls)
 
 
 def test_worktree_setup_and_cleanup_run_outside_event_loop(
@@ -249,9 +253,9 @@ def test_worktree_setup_and_cleanup_run_outside_event_loop(
         worker_thread_ids.append(threading.get_ident())
         return worktree
 
-    def finalize_worktree(_root, _worktree):
+    def finalize_worktree(_root, _worktree, *, remove_clean):
         worker_thread_ids.append(threading.get_ident())
-        return False
+        return {"worktree_path": "", "worktree_retained": False}
 
     monkeypatch.setattr(delegate, "_create_detached_worktree", create_worktree)
     monkeypatch.setattr(delegate, "_finalize_detached_worktree", finalize_worktree)

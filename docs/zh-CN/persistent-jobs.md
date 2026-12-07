@@ -37,6 +37,9 @@ Astra 桌面端开着（包括只留在托盘）时，它的后台进程负责�
 `astra jobs update ID --targets ...` 修改，
 所有结果都保留在收件箱。安静结果和错过时段的记录不推送。推送失败会在 1、5、15、30 分钟后重试，
 之后放弃；运行开始超过 12 小时的结果不再推送。
+需要推送交付文件时，创建任务可加 `--targets weixin --attach reports/daily.pdf`。每个 `--attach` 选择一个相对于任务工作目录的文件，最多八个。任务成功结束时保存快照，每次合计最多 50 MiB。微信投递时还会核对收件人、允许发送的目录和大小限制。
+`astra jobs update ID --attach 文件` 可以替换附件清单，`--clear-attachments` 可以清空。任务收件箱和 `astra jobs show ID` 可查看逐文件回执。送达情况不明的附件会标成「送达未确认」，之后只继续处理其余待发文件。
+
 微信分段发送时，两段间会稍作停顿。确定收件人后，待发结果不会改投他人。若首段确认未送出，
 同一收件人重新登录机器人后可重试；若已有分段送达或发送结果不明，更换机器人不会重发。
 
@@ -102,3 +105,23 @@ Astra 桌面端开着（包括只留在托盘）时，它的后台进程负责�
 中断执行时，调度器清理该 worker 所属的 POSIX 进程组或 Windows Job，并检查执行者的内核锁是否释放。若无法确认清理完成，本次执行继续保持占用状态，直到恢复流程确认执行者已退出；不会自动重放。POSIX 清理会先留出有限时间，让 worker 关闭其持有的独立 provider 进程。
 
 更多参数和恢复规则见[英文说明](../persistent-jobs.md)。
+
+## Webhook 事件
+
+例如，收到 GitHub Actions 的完成事件时汇总运行结果：
+
+```sh
+astra jobs add ci-review --on-webhook workflow_run.completed \
+  --prompt "汇总工作流名称、分支和结论" --request "GitHub Actions 完成时通知我"
+astra jobs webhook-key JOB_ID
+```
+
+把第二条命令中的 `JOB_ID` 换成创建结果里的任务编号。这条命令在本地终端显示该任务的签名密钥。
+已有任务可用 `astra jobs update JOB_ID --on-webhook workflow_run.completed` 增加触发方式，原日程和通知目标继续生效。
+
+在同一个 `ASTRA_HOME` 下运行 `astra jobs listen`（需要 `server` 依赖组，默认监听 `127.0.0.1:8901`）。
+已有 Astra API 服务也提供同一路径。打开 Astra 桌面或运行
+`astra jobs serve` 消费队列。为外部发送方配置能访问的 HTTPS 地址，将对应路径转发到
+`/v1/jobs/JOB_ID/webhook`。GitHub Webhook 选择 **Workflow runs** 和 **application/json**，
+Secret 填入该任务的密钥。重复投递只排队一次。若需要汇总公开仓库里具体失败的作业，可在建任务时加上
+`--web`，并在提示中指定读取此次工作流的 `jobs_url`。通用 JSON 格式、签名方法和密钥轮换见[接收协议](../persistent-jobs.md#webhook-events)。

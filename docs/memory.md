@@ -101,7 +101,7 @@ shows each change as it happens (“已记住”, “已更新记忆”, “已�
 a turn whose Context Index recall includes saved memories says how many. If a turn has read a web
 page, a browser page, an MCP result, or content delivered by a subagent, another
 session or a background run, saving a memory in it needs your approval: such
-text can carry instructions written to plant themselves in memory. Astra does not turn conversation sentences into facts
+text can carry instructions written to plant themselves in memory. The check also counts tools reached through call_tool and Conclave's web searches. It does not see tools that a Code program calls inside run_code, calls that compaction has already summarized or truncation removed, or pages fetched by shell or Python commands. Astra does not turn conversation sentences into facts
 using patterns such as “I like”, “remember”, or “change to”. Optional tool-authored
 retention is off by default (`MEMORY_AUTO_RETAIN=0`); enabling it admits only tools
 that explicitly provide attributable evidence from successful calls, and no current

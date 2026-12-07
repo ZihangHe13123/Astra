@@ -181,6 +181,8 @@ async def prepare_appshot_message(agent, msg):
         live.report_compaction("started", before)
         try:
             await candidate.compress_if_needed(force=True, preserve_on_failure=True)
+            if live._session_store is not None:
+                candidate._preserve_compacted_results(live.messages)
             staged_agent = copy.copy(agent)
             staged_agent.context = candidate
             await _prepare_appshot_message(staged_agent, msg, cache)
@@ -196,7 +198,7 @@ class _PreparedAppshotCompaction:
 
     _fields = (
         "system_prompt", "messages", "compressor", "last_prompt_tokens",
-        "_message_token_costs", "_system_token_cost", "_saved_message_count",
+        "_message_token_costs", "_system_token_cost", "_saved_message_count", "_pending_tool_archives",
         "runtime_projection", "memory_projection",
     )
 

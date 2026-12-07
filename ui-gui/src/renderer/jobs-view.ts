@@ -8,7 +8,11 @@ export type JobRow = {
 };
 export type InboxRow = {
   id: string; job_id: string; name: string; kind: string; state: string; quiet: boolean; output: string; detail: string;
+  attachments?: {path: string; state: string; size: number; detail: string; confirmed_at: number | null}[];
   skipped_count: number; usage: Record<string, number>; time: number; read: boolean; sent: string[];
+};
+export const attachmentStates: Record<string, string> = {
+  ready: "待发送", sending: "发送中", sent: "微信已确认", failed: "发送失败", unknown: "送达未确认",
 };
 export type FollowupItem = { id: string; what: string; kind: string; state: string; event_at: string;
   plan_at: string; plan_how: string; closed_reason: string; window?: {from: string; to: string};

@@ -4,6 +4,19 @@ import type { ApprovalDraft } from "./approval-choices.js";
 import type { TurnChangesEventData } from "./turn-changes.js";
 
 export type RuntimeMode = "work" | "bar" | "minimal" | "local";
+export type RewindScope = {session_id: string; mode: RuntimeMode; branch_id: string};
+export type RewindSource = import("./response-versions.js").ResponseSource;
+export type RewindPage = {
+  revision: number; prompts: {source_ref: RewindSource; preview: string}[];
+  before: number | null; branches: {id: string; label: string}[];
+};
+export type RewindAction =
+  | {action: "list"; before?: number; revision?: number}
+  | {action: "read"; source_ref: RewindSource; revision: number}
+  | {action: "switch"; target: string; revision: number}
+  | {action: "submit"; source_ref: RewindSource; revision: number; text: string; fork: boolean};
+export type RewindResult = {type: "rewind_result"; request_id: string; error?: string; page?: RewindPage; text?: string}
+  & Partial<RewindScope>;
 export type ApprovalTier = "manual" | "auto" | "yolo";
 
 export type LocalModeDefinition = {
@@ -100,6 +113,7 @@ export type AppshotAdmissionEvent =
   | {type:'message_rejected'; submission_id:string; code:string; retryable:boolean}
   | {type:'submission_status'; submission_id:string; status:'accepted'|'rejected'|'pending'|'unknown'; code?:string; retryable?:boolean};
 export type PyEvent =
+  | RewindResult
   | ({ type: "response_versions" } & import("./response-versions.js").ResponseVersions)
   | { type: "response_regeneration"; request_id: string; source_ref: import("./response-versions.js").ResponseSource; status: "running" | "completed" | "failed" | "cancelled"; delta?: string; content?: string }
   | { type: "response_operation_result"; request_id: string; error?: string }
@@ -343,7 +357,7 @@ export type PyEvent =
   | { type: "model_info"; model: string; model_key?: string;
       usage_today?: { tokens: number; cost: number | null; currency: string;
         budget: { daily_tokens?: number; daily_cost?: number }; over_budget: boolean }; served_model?: string; reasoning_effort?: "low" | "high" | "max" | null; code_mode?: "native" | "code" | "both"; personas?: { name: string; description: string }[]; models?: (string | ModelInfo)[]; providers?: ProviderInfo[]; connection_routes?: ConnectionRoute[]; recent_models?: string[]; provider_errors?: Record<string, string>; total_tokens: number; prompt_tokens: number; completion_tokens: number; cache_hit_tokens?: number; cache_miss_tokens?: number; context_pct: number; context_used?: number; context_limit: number; show_reasoning?: boolean }
-  | { type: "session_info"; name: string; messages: number; workspace?: string; folder_notice?: string }
+  | { type: "session_info"; name: string; messages: number; branch_id?: string; workspace?: string; folder_notice?: string }
     | { type: "cache_status"; cache_hit_tokens: number; cache_miss_tokens: number }
 
   | { type: "mode_info"; mode: RuntimeMode; ephemeral: boolean; bar_session?: string; minimal_session?: string; local_session?: string; memory_enabled: boolean; tools_enabled: boolean; learning_enabled: boolean }
@@ -365,7 +379,7 @@ export type PyEvent =
       sessions: { name: string; messages: number; current: boolean; workspace?: string | null; workspace_source?: string }[];
       workspace?: string;
     }
-  | { type: "history"; messages: { role: string; content: string; reasoning_content?: string; timestamp?: number }[]; session_id?: string; delegates?: import("./delegates.js").DelegateView[]; tool_results?: { name: string; output: string; error: string; duration_ms?: number; artifact_path?: string; output_truncated?: boolean }[] }
+  | { type: "history"; messages: { role: string; content: string; reasoning_content?: string; timestamp?: number }[]; session_id?: string; mode?: RuntimeMode; branch_id?: string; delegates?: import("./delegates.js").DelegateView[]; tool_results?: { name: string; output: string; error: string; duration_ms?: number; artifact_path?: string; output_truncated?: boolean }[] }
   | { type: "working_memory"; session_id: string; memory: WorkingMemory }
   | ({ type: "generation_stats" } & GenerationStats)
   | ({ type: "generation_progress" } & GenerationProgress)
@@ -491,6 +505,7 @@ export interface WorkingMemory {
 
 // Commands from TUI (via stdout)
 export type TuiCommand =
+  | ({type: "rewind"; request_id: string} & RewindScope & RewindAction)
   | { type: "restart_ack"; request_id: string }
   | { type: "message"; text: string; appshots?:never }
   | { type: "message"; text: string; appshots:Array<{label:string;manifest_path:string}>; submission_id:string; appshot_session_id:string; appshot_broker_id:string }

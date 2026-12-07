@@ -606,7 +606,7 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
         if store is None or agent.skill_store is None:
             print("  Skill learning is unavailable.\n")
         else:
-            output, error = await execute_learning_command(store, agent.skill_store, parts[1:])
+            output, error = await execute_learning_command(store, agent.skill_store, parts[1:], agent=agent)
             print(f"  {error or output}\n")
 
     elif command == "/search":
@@ -930,6 +930,7 @@ async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str)
     )
     register_skill_tools(
         tools, skill_store,
+        workspace=lambda: agent_holder["agent"]._source_tracking_workdir() if agent_holder else Path.cwd(),
         learning_getter=lambda: agent_holder["agent"]._learning_store,
         messages=lambda: list(agent_holder["agent"].context.messages) if agent_holder else [],
         session_id=lambda: Path(agent_holder["agent"].context.session_path).stem if agent_holder else "default",

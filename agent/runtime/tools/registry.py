@@ -3,6 +3,7 @@
 import asyncio
 import contextvars
 import copy
+import hashlib
 import inspect
 import json
 import logging
@@ -25,8 +26,8 @@ from ..metrics import runtime_metrics
 from ..tool_failure import ToolFailure
 from ..tool_execution import ExecutionFailure, ExecutionResult, PartialResult, StateChanged
 from ..tracing import trace_span
-from .consequence import draft_approval_choices
-from .disclosure import CORE_TOOLS, DISPATCH_TOOLS, SEARCH_TOOL, DisclosureResult, catalog, disclosure_mode
+from .consequence import draft_approval_choices, shell_may_send_credentials
+from .disclosure import CORE_TOOLS, DISPATCH_TOOLS, LATER_CORE, SEARCH_TOOL, DisclosureResult, catalog, disclosure_mode
 from .grants import DECISIONS, GrantLedger, granted_keys, request_keys, rule_key
 from .policy import VALID_RISKS, ToolPolicy, policy_call_scope
 from .access_scope import tool_access_scope
@@ -417,6 +418,7 @@ class ToolRegistry:
         # conversation kind may keep a few more tools at hand (add_core_tools).
         self.disclosure = disclosure_mode()
         self._extra_core: set[str] = set()
+        self.conversation_core: frozenset[str] | None = None
 
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
         """Attach an interactive approval broker supplied by a frontend."""
@@ -574,6 +576,11 @@ class ToolRegistry:
             **descriptor,
             **(request or {}),
         }
+        # Only the hint leaves this boundary. The channel still receives the usual
+        # bounded, redacted preview, even when the evidence occurs beyond its cut.
+        command = args.get("command")
+        if tool.name in {"execute_shell", "bash"} and isinstance(command, str) and shell_may_send_credentials(command):
+            payload["credential_outbound"] = True
         payload["reason_source"] = "agent" if agent_reason else "backend"
         if choices:
             payload["choices"] = list(choices)
@@ -1115,6 +1122,13 @@ class ToolRegistry:
             self._extra_core |= added
             self._schema_revision += 1
 
+    def core_names(self) -> frozenset[str]:
+        return CORE_TOOLS | self._extra_core
+
+    @staticmethod
+    def core_for_legacy_list(sent: AbstractSet[str]) -> frozenset[str]:
+        return (CORE_TOOLS - LATER_CORE) | (set(sent) - DISPATCH_TOOLS)
+
     def is_deferred(self, name: str) -> bool:
         """A default tool whose schema reaches the model only through tool_search."""
         tool = self._tools.get(name)
@@ -1123,8 +1137,7 @@ class ToolRegistry:
             and tool is not None
             and tool.expose_by_default
             and name not in DISPATCH_TOOLS
-            and name not in CORE_TOOLS
-            and name not in self._extra_core
+            and name not in (self.conversation_core if self.conversation_core is not None else self.core_names())
         )
 
     def deferred_tools(self) -> list[ToolDef]:
@@ -2011,6 +2024,7 @@ class ToolRegistry:
             "output_truncated": True,
             "artifact_path": str(artifact_path),
             "artifact_chars": len(error),
+            "artifact_sha256": hashlib.sha256(error.encode("utf-8")).hexdigest(),
             "artifact_bytes": size_bytes,
         }
 
@@ -2086,6 +2100,7 @@ class ToolRegistry:
             "output_truncated": True,
             "artifact_path": str(artifact_path),
             "artifact_chars": len(output),
+            "artifact_sha256": hashlib.sha256(output.encode("utf-8")).hexdigest(),
             "artifact_bytes": size_bytes,
         }
         # The durable conversation/UI keeps the small preview, while the next

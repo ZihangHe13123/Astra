@@ -380,9 +380,9 @@
   },
   "goal": {
     "sha256": [
-      "41cea48dac7f5181"
+      "0abe971c4d09c236"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "Set accepts executable acceptance checks for commands, artifacts and a commit-pinned GitHub Actions job (2026-12-07)."
   },
   "inspect_image_metadata": {
     "sha256": [
@@ -392,9 +392,9 @@
   },
   "jobs": {
     "sha256": [
-      "9d72b0370a0a159c"
+      "0de5a5779ea760c2"
     ],
-    "reason": "jobs: list personal follow-ups and dismiss a follow-up id with pause (brief D)"
+    "reason": "Describe signed webhook triggers, HTTP change monitoring with an optional JSON Pointer, and selected workspace files delivered to the owner's WeChat (2026-12-07)."
   },
   "load_workspace_dependencies": {
     "sha256": [
@@ -410,9 +410,9 @@
   },
   "memory": {
     "sha256": [
-      "c2f04b658d7abaef"
+      "7b7c80e5d7a83245"
     ],
-    "reason": "memory: list action and page parameter (brief B)"
+    "reason": "2026-12-06 skill/memory P0: steps, commands and pitfalls go to a skill (skill_manage); memory keeps the facts they depend on; wording shortened to stay under the 2,000-character Claude Code cap."
   },
   "memory_correct": {
     "sha256": [
@@ -554,15 +554,15 @@
   },
   "session_search": {
     "sha256": [
-      "88038d5a442d0356"
+      "6b42827474f916b7"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "Record_id can page through a branch's archived tool results after compaction using the returned next_record_id (2026-12-07)."
   },
   "skill_manage": {
     "sha256": [
-      "03daf66a9df0e4ba"
+      "303500cf1d6d77c2"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "Allow flag with a note for a skill revision. Creating or editing a skill still requires its origin (2026-12-07)."
   },
   "skill_review_apply": {
     "sha256": [
@@ -590,10 +590,10 @@
   },
   "tool_search": {
     "sha256": [
-      "cba0eb28c40548fe",
-      "8cf81d3c8bb6dcef"
+      "4e7181c9d3fbd949",
+      "d1a9cd9e736fa2c0"
     ],
-    "reason": " 2026-10-29: the subagents family lost the Agent Team tools."
+    "reason": "2026-12-06 skill/memory P0: skill_manage became a core tool, so the skills family names skill review and workflow approval. macOS lists computer and calendar; other platforms have neither family (d1a9cd9e736fa2c0)."
   },
   "wakeup_status": {
     "sha256": [

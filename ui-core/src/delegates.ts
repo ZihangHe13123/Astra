@@ -6,6 +6,8 @@ export type DelegateView = {
   duration_ms?: number; current_tool?: string; turns_used?: number; max_turns?: number;
   result?: string; error?: string; partial?: boolean; goal_truncated?: boolean; result_truncated?: boolean;
   error_truncated?: boolean; history_truncated?: boolean; artifact_path?: string; team_id?: string; agent_id?: string;
+  worktree_path?: string; worktree_head?: string; worktree_branch?: string; worktree_ref?: string;
+  worktree_retained?: boolean; worktree_cleanup_error?: string;
 };
 export const delegateActive = (d: Pick<DelegateView, "status">): boolean => ["queued", "running", "idle"].includes(d.status);
 export function reduceDelegateEvent(previous: Record<string, DelegateView>, event: Partial<DelegateView>): Record<string, DelegateView> {

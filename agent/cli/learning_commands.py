@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+from pathlib import Path
 
 from agent.runtime.async_io import durable_io
 from agent.runtime.learning import LearningStore
 from agent.runtime.skill_learning import LearnedSkills
 from agent.runtime.skill_provenance import automatic_names
 from agent.runtime.skills import SkillStore
+from agent.runtime.skill_health import health_report
 
 LEARN_USAGE = """Usage:
   /learn                       # direct-learning status
@@ -24,16 +26,20 @@ RETIRED_ACTIONS = {
 }
 
 
-async def execute_learning_command(store: LearningStore, skills: SkillStore, args: list[str]) -> tuple[str, str]:
+async def execute_learning_command(store: LearningStore, skills: SkillStore, args: list[str], *, agent=None) -> tuple[str, str]:
     action = args[0].lower() if args else "status"
     try:
         learned = LearnedSkills(skills)
         if action == "status":
             state = await durable_io(learned._state)
+            rows = await durable_io(health_report, skills, getattr(agent, "_source_tracking_workdir", Path.cwd)(),
+                                    getattr(getattr(agent, "tools", None), "tool_names", None),
+                                    task_db=getattr(getattr(agent, "task_store", None), "path", None))
             migrated = state.get("legacy_migrations", {})
             pending = await durable_io(store.list, "pending", 10_000)
             return (f"Direct skill learning: {store.mode()}\n"
                     f"Learned skills: {len(automatic_names(state))}\n"
+                    f"Skill health: {sum(bool(r['issues']) for r in rows)} of {len(rows)} have findings (/skills health).\n"
                     "Review scope: automatic summaries only; user-added and built-in skills are excluded.\n"
                     "Quality review: conversational and user-triggered (/learn review); proposals first, no background review.\n"
                     f"Last review: {json.dumps(state['last_review'], ensure_ascii=False)}\n"

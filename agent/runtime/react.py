@@ -3,6 +3,7 @@
 from agent.runtime.paths import state_path
 
 from .async_io import durable_io
+from .edit_diagnostics import EditDiagnostics, current_notes, edit_scope
 from .latency import ToolTiming, current_profiler, tool_phase
 
 import asyncio
@@ -70,6 +71,7 @@ from .session_journal import SessionWriteConflict
 from .tool_failure import ToolFailure
 from .tools.disclosure import CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools
 from .tools.registry import ApprovalTier, ToolRegistry, approval_conversation_scope
+from . import compacted_results
 from .tracing import TraceContext, trace_span
 from .vision_policy import VisionPreprocessPolicy
 
@@ -355,6 +357,7 @@ class ReActAgent(AgentBase):
         self.context.tool_request_local_provider = request_local_of
         # Zero means no fixed iteration ceiling. Other guards still stop exact
         # repeated calls, recurring failures, prompt exhaustion and cancellation.
+        self._edit_feedback: EditDiagnostics | None = None
         self.max_iterations = max(0, max_iterations)
         self.tool_concurrency = max(1, tool_concurrency)
         self.turn_timeout_seconds = parse_turn_budget(
@@ -1292,8 +1295,7 @@ class ReActAgent(AgentBase):
                 # charged to its prompt.
                 return 0
             from .token_estimator import estimate_value_tokens
-            self._keep_conversation_disclosure()
-            applied = self._applied_tool_schemas()
+            applied = self._keep_conversation_disclosure()
             if applied is not None:
                 return estimate_value_tokens(applied)
             allowlist = getattr(self, "tool_allowlist", None)
@@ -1481,7 +1483,7 @@ class ReActAgent(AgentBase):
             return None
         return "deferred" if applied["key"].get("disclosure") == "deferred" else "full"
 
-    def _keep_conversation_disclosure(self) -> None:
+    def _keep_conversation_disclosure(self) -> list[dict] | None:
         """A conversation keeps the disclosure its tool list was applied with (agent/runtime/AGENTS.md).
 
         Restoring one applied under another default changes neither the list it is sent nor how its calls
@@ -1491,11 +1493,19 @@ class ReActAgent(AgentBase):
         if applied is None:
             if self._process_disclosure is not None:
                 self.tools.disclosure, self._process_disclosure = self._process_disclosure, None
-            return
-        if self.tools.disclosure != applied:
+        elif self.tools.disclosure != applied:
             if self._process_disclosure is None:
                 self._process_disclosure = self.tools.disclosure
             self.tools.disclosure = applied
+
+        schemas = self._applied_tool_schemas()
+        if schemas is None:
+            self.tools.conversation_core = None
+        else:
+            core = self.context.guidance_snapshot["tools"].get("core")
+            self.tools.conversation_core = (frozenset(core) if core is not None else
+                                           self.tools.core_for_legacy_list({item["function"]["name"] for item in schemas}))
+        return schemas
 
     def _applied_tool_schemas(self) -> list[dict] | None:
         snapshot = getattr(self.context, "guidance_snapshot", {})
@@ -1522,7 +1532,7 @@ class ReActAgent(AgentBase):
     ) -> list[dict]:
         if not self.tools_enabled:
             return []
-        self._keep_conversation_disclosure()
+        applied = self._keep_conversation_disclosure()
         if self.prompt_cache_stable_tools and (
             self.tool_allowlist is None or self.minimal_mode
         ):
@@ -1533,13 +1543,13 @@ class ReActAgent(AgentBase):
             )
             snapshot = getattr(self.context, "guidance_snapshot", {})
             application_key = self._tool_application_key()
-            applied = self._applied_tool_schemas()
             if applied is not None:
                 return copy.deepcopy(applied)
             key = (
                 allowlist,
                 tuple(self.tools.tool_names),
                 self.tools.schema_revision,
+                self.tools.disclosure,
                 self.code_mode,
                 self._vision_tile_tool_enabled(),
             )
@@ -1552,8 +1562,10 @@ class ReActAgent(AgentBase):
                 self._stable_tool_schema_key = key
                 self._stable_tool_schemas = copy.deepcopy(self._apply_code_mode(schemas))
             if snapshot.get("version") == 1:
+                core = self.tools.core_names()
                 snapshot["tools"] = {"key": application_key, "revision": self.tools.schema_revision,
-                                     "schemas": copy.deepcopy(self._stable_tool_schemas)}
+                                     "schemas": copy.deepcopy(self._stable_tool_schemas), "core": sorted(core)}
+                self.tools.conversation_core = core
             # Availability, call budgets and circuit breakers are enforced by
             # the execution layer. Removing schemas mid-loop destroys the
             # provider's cached prefix without adding safety.
@@ -2996,7 +3008,7 @@ class ReActAgent(AgentBase):
             non_system = [
                 dict(message)
                 for message in transient_messages
-                if message.get("role") != "system"
+                if message.get("role") not in {"system", "tool"}
             ]
             prepared = [dict(message) for message in prompt]
             if system_overlays:
@@ -3032,12 +3044,17 @@ class ReActAgent(AgentBase):
             # Old tool results go as the history holds them: clearing one would rewrite an earlier
             # message, and the provider would read everything after it again uncached. The complete
             # texts that only this request carries replace their previews here.
-            if not self._fresh_tool_context:
+            diagnostics = current_notes(transient_messages)
+            if not self._fresh_tool_context and not diagnostics:
                 return prompt
             prepared = []
             for item in prompt:
-                fresh = (self._fresh_tool_context.get(str(item.get("tool_call_id") or ""))
-                         if item.get("role") == "tool" else None)
+                call_id = str(item.get("tool_call_id") or "") if item.get("role") == "tool" else ""
+                fresh = self._fresh_tool_context.get(call_id) if call_id else None
+                if call_id and (note := diagnostics.get(call_id)):
+                    content = fresh if fresh is not None else item.get("content", "")
+                    if isinstance(content, str):
+                        fresh = content + "\n" + note
                 prepared.append(item if fresh is None else {**item, "content": fresh})
             return prepared
 
@@ -3321,7 +3338,10 @@ class ReActAgent(AgentBase):
                 batch_entered()
 
         tool_trace_ctx = trace_ctx.with_tool_call(str(tc.get("id") or "")) if trace_ctx else None
-        with trace_span("agent.react.tool", {"agent.tool.name": name}, ctx=tool_trace_ctx) as tool_span:
+        with (trace_span("agent.react.tool", {"agent.tool.name": name}, ctx=tool_trace_ctx) as tool_span,
+              edit_scope(self._edit_feedback, str(tc.get("id") or "")),
+              compacted_results.result_scope(self.context._session_store, self.context.messages,
+                                             self.context._pending_tool_archives, self.tools.artifact_dir)):
             try:
                 result = await self.tools.execute(
                     name,
@@ -3522,6 +3542,7 @@ class ReActAgent(AgentBase):
             "artifact_path",
             "artifact_chars",
             "artifact_bytes",
+            "artifact_sha256",
             "error_type",
             "recoverable",
             "retryable",
@@ -3976,6 +3997,7 @@ class ReActAgent(AgentBase):
             self._note_failure_streak(tc, event, refusals)
             context_result = self._tool_result_context(event)
         self.context.add_tool(tc["id"], context_result)
+        self.context.messages[-1].update(compacted_results.result_metadata(event, tool_def, self.tools.artifact_dir))
         if event.get("_tool_disclosures"):
             self.context.messages[-1]["_tool_disclosures"] = list(event["_tool_disclosures"])
         fresh_output = event.pop("_fresh_output", None)
@@ -4225,6 +4247,8 @@ class ReActAgent(AgentBase):
         session_id = self._vision_session_id()
         if self._active_vision_request_id is not None:
             raise RuntimeError("A vision request is already active for this agent.")
+        feedback = EditDiagnostics()
+        self._edit_feedback = feedback
         self._active_vision_request_id = vision_request_id
         self._active_vision_prompt_overlays = []
         self._active_vision_attachment_occurrences = set()
@@ -4260,6 +4284,8 @@ class ReActAgent(AgentBase):
                 }
                 yield {"type": "done", "content": "", "request_id": request_id}
         finally:
+            self._edit_feedback = None
+            await feedback.close()
             self.tool_allowlist = previous_allowlist
             context_index_broker = getattr(self, "context_index_broker", None)
             if context_index_broker is not None:
@@ -4427,7 +4453,7 @@ class ReActAgent(AgentBase):
             usage = None
             finish_reason = ""
             estimate_tokens = getattr(self.llm, "estimate_tokens", None)
-            transient_messages: list[dict] = []
+            transient_messages: list[dict] = await self._edit_feedback.feedback() if self._edit_feedback else []
             # Structured late answers are durable user input. Admit them only
             # between complete model/tool steps to preserve tool-call ordering.
             from agent.runtime.session_identity import session_key

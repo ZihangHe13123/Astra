@@ -24,6 +24,8 @@ _TEXT_LIMITS = {
     "process_id": 128, "task_id": 128, "session_id": 256,
     "goal": 400, "worker_type": 64, "current_tool": 128,
     "result": 4096, "error": 1024, "team_id": 128, "agent_id": 128,
+    "worktree_path": 4096, "worktree_head": 64, "worktree_branch": 1024,
+    "worktree_ref": 128, "worktree_cleanup_error": 512,
 }
 _NUMBER_FIELDS = {"started_at", "updated_at", "completed_at", "duration_ms", "turns_used", "max_turns"}
 _MAX_HISTORY_BYTES = 2 * 1024 * 1024
@@ -69,7 +71,7 @@ def sanitize_delegate_event(event: dict[str, Any]) -> dict[str, Any]:
         value = event.get(key)
         if _number(value) and (key not in {"turns_used", "max_turns"} or int(value) == value):
             result[key] = value
-    for key in ("partial", "history_truncated"):
+    for key in ("partial", "history_truncated", "worktree_retained"):
         if isinstance(event.get(key), bool):
             result[key] = event[key]
     if status_value == "partial":

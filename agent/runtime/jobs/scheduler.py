@@ -173,6 +173,8 @@ def event_line(event: dict | None) -> str:
     if event.get("type") == "mail":
         where = f"（{event['account']}）" if event.get("account") else ""
         return f"新邮件{where}：{event.get('from', '')} — {event.get('subject', '')}"
+    if event.get("type") == "webhook":
+        return f"Webhook · {event['event']}" + (f".{event['action']}" if event.get("action") else "")
     return f"新文件：{event.get('name') or event.get('path', '')}"
 
 

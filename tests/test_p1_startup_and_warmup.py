@@ -66,6 +66,22 @@ def test_backend_import_defers_optional_startup_modules() -> None:
     assert json.loads(proc.stdout) == []
 
 
+def test_job_store_import_defers_channels_and_session_modules() -> None:
+    expected_unloaded = [
+        "agent.channels",
+        "agent.channels.manager",
+        "agent.runtime.approval_inbox",
+        "agent.runtime.session_store",
+    ]
+    proc = _run_clean_python(
+        "import json, sys, agent.runtime.jobs.store\n"
+        f"watch = {expected_unloaded!r}\n"
+        "print(json.dumps([name for name in watch if name in sys.modules]))\n"
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == []
+
+
 def test_openai_warmup_in_background_loads_once_on_daemon_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(llm_module, "_OPENAI_MODULE", llm_module._OPENAI_UNSET)
     monkeypatch.setattr(llm_module, "AsyncOpenAI", llm_module._OPENAI_UNSET)

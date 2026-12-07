@@ -1,5 +1,5 @@
 import React from "react";
-import { jobModelOptions, jobState, resultLabel, resultText, targetsLabel, timeLabel, type JobsOverview, type FollowupsView, type FollowupItem, type ModelEntry } from "./jobs-view.js";
+import { attachmentStates, jobModelOptions, jobState, resultLabel, resultText, targetsLabel, timeLabel, type JobsOverview, type FollowupsView, type FollowupItem, type ModelEntry } from "./jobs-view.js";
 
 type JobsAction = Parameters<typeof window.astra.jobs>[0];
 type Act = (action: JobsAction, value?: string, extra?: string) => Promise<void>;
@@ -125,6 +125,9 @@ export function JobsPanel({ fail, models }: { fail: (error: unknown) => void; mo
           if (!expanded && !row.read) void act("read", row.id);
         }}><span>{row.name}</span><span className="muted small">{resultLabel(row)} · {timeLabel(row.time)}{row.sent.length ? ` · 已${targetsLabel(row.sent)}` : ""}</span></button>
         <p className={`inbox-text small ${expanded ? "" : "clamped"}`}>{resultText(row)}</p>
+        {!!row.attachments?.length && <ul aria-label="微信附件">{row.attachments.map(file =>
+          <li key={file.path}>{file.path} · {attachmentStates[file.state] ?? file.state}
+            {expanded && file.detail && <span> · {file.detail}</span>}</li>)}</ul>}
         {expanded && !!row.usage.prompt_tokens && <p className="muted small">用量：输入 {row.usage.prompt_tokens} · 输出 {row.usage.completion_tokens ?? 0} tokens</p>}
       </li>;
     })}</ul>

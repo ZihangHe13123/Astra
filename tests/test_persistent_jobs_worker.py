@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -24,6 +25,13 @@ ROOT = Path(__file__).resolve().parents[1]
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def do_GET(self):
+        self.server.source_requests.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(self.server.source_body).encode())
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -125,6 +133,77 @@ def command(env, *args):
                              env=env, text=True, capture_output=True, timeout=40)
     assert process.returncode == 0, process.stderr
     return json.loads(process.stdout)
+
+
+def test_monitored_source_calls_the_provider_only_on_new_successful_observations(tmp_path, provider, monkeypatch):
+    asyncio.run(monitored_source_changes(tmp_path, provider, monkeypatch))
+
+
+async def monitored_source_changes(tmp_path, provider, monkeypatch):
+    from agent.cli.jobs_worker import run_check
+    from agent.runtime import public_fetch
+    from agent.runtime.usage import install_usage_ledger
+
+    home = tmp_path / "monitor"
+    env = environment(home, provider)
+    for key, value in env.items():
+        if os.environ.get(key) != value:
+            monkeypatch.setenv(key, value)
+    monkeypatch.chdir(tmp_path)
+    url = f"http://monitor.example:{provider.server_port}/releases"
+
+    async def fixture_destination(actual):
+        assert actual == url
+        return "127.0.0.1", f"monitor.example:{provider.server_port}"
+
+    monkeypatch.setattr(public_fetch, "resolve_page_target", fixture_destination)
+    monkeypatch.setenv("NO_PROXY", "*")
+    provider.source_requests = []
+    job = command(env, "add", "release", "--every", "3600", "--model", "fixture", "--workdir", str(tmp_path),
+                  "--prompt", "Report the release tag", "--request", "Watch the release", "--monitor-url", url,
+                  "--monitor-pointer", "/tag_name")
+    jid = job["id"]
+
+    async def observe(body):
+        provider.source_body = body
+        store = JobStore(home)
+        run = store.claim_due(manual_job=jid)
+        assert run and store.start(run["id"])
+        await run_check(store, run)
+        store.deliver_pending()
+        return store.run(run["id"])
+
+    try:
+        first = await observe({"tag_name": "v1", "downloads": 1})
+        assert first["state"] == "completed" and first["usage"]["completion_tokens"] > 0
+        assert len(provider.requests) == 1
+        with monkeypatch.context() as unchanged:
+            def no_model_catalog():
+                pytest.fail("An unchanged source resolved a model.")
+            unchanged.setattr("agent.cli.model_catalog.configured_model_catalog", no_model_catalog)
+            same = await observe({"downloads": 99, "tag_name": "v1"})
+        assert same["quiet"] and same["detail"] == "source_unchanged"
+        assert same["usage"]["prompt_tokens"] == same["usage"]["completion_tokens"] == 0
+        assert not JobStore(home).pushes(same["id"]) and len(provider.requests) == 1
+        assert not (JobStore(home).run_dir(same["id"]) / "session.jsonl").exists()
+        missing = await observe({"downloads": 100})
+        assert missing["state"] == "failed" and missing["detail"].startswith("source_check_failed")
+        assert len(provider.requests) == 1
+        provider.cut_off = True
+        assert (await observe({"tag_name": "v2"}))["state"] == "failed"
+        provider.cut_off = False
+        before_retry = len(provider.requests)
+        assert (await observe({"tag_name": "v2"}))["state"] == "completed"
+        assert len(provider.requests) == before_retry + 1
+        request = provider.requests[-1]["body"]
+        assert "v1" in str(request["messages"]) and "v2" in str(request["messages"])
+        assert "fetch_url" not in {t["function"]["name"] for t in request["tools"]}
+        assert (await observe({"tag_name": "v2"}))["detail"] == "source_unchanged"
+        assert len(provider.requests) == before_retry + 1 and provider.source_requests == ["/releases"] * 6
+        removed = command(env, "update", jid, "--monitor-url", "")
+        assert "monitor" not in removed["spec"]
+    finally:
+        install_usage_ledger(None)
 
 
 def test_real_worker_fresh_context_read_only_tools_result_and_receipt(tmp_path, provider):

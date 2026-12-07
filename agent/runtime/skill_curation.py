@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
+from pathlib import Path
 from typing import Any
 
 from .async_io import durable_io
 from .provider_errors import format_provider_error
 from .skill_learning import LearnedSkills, _digest, _now
+from .learning_scope import learning_scope, scope_key
+from .skill_health import health_report
 from .skill_provenance import automatic_names
 
 
@@ -67,12 +70,38 @@ class SkillCurator:
         self.llm = llm
         self.learned = learned
 
-    def prepare(self) -> dict:
+    def prepare(self, *, name: str = "", workspace: Path | None = None, tools: Collection[str] | None = None,
+                task_db: Path | None = None) -> dict:
         state = self.learned._state()
-        names = automatic_names(state)
-        remaining = [name for name in names if name > state.get("cursor", "")]
-        if not remaining:
-            remaining = names
+        workspace = Path(workspace or Path.cwd()).resolve()
+        scope = scope_key(learning_scope(workspace))
+        health = health_report(self.learned.skills, workspace, tools, automatic_only=True, task_db=task_db, only_name=name)
+        names = [r["name"] for r in health if state["skills"][r["name"]].get("scope") == scope]
+        by_name = {r["name"]: r for r in health}
+
+        def inspect(selected_name: str) -> tuple[dict, int]:
+            files = self.learned.owned(selected_name, state, workspace=workspace)
+            item = {"files": files, "sources": state["skills"][selected_name]["sources"]}
+            signals = by_name[selected_name]
+            if signals["reads"] or signals["issues"] or signals["writes"]:
+                item["health"] = {"reads": signals["reads"], "writes": signals["writes"], "issues": signals["issues"][:6]}
+            return item, len(json.dumps({selected_name: item}, ensure_ascii=False))
+
+        if name:
+            item, size = inspect(name)
+            if size > MAX_INPUT_CHARS:
+                raise ValueError("Skill is too large for this review; no changes made")
+            return {"state": state, "items": {name: item}, "skipped": [], "cursor": state.get("cursor", ""),
+                    "remaining": 0, "workspace": str(workspace)}
+        progress = state.get("review_coverage", {}).get(scope, {})
+        covered = set(progress.get("seen", []))
+        if (not state.get("review_coverage") and state.get("cursor")
+                and state["skills"].get(state["cursor"], {}).get("scope") == scope):
+            covered = {name for name in names if name <= state["cursor"]}
+        if covered.issuperset(names):
+            covered = set()
+        remaining = [name for name in names if name not in covered]
+        visited = []
         selected: dict[str, dict] = {}
         skipped = []
         size = 0
@@ -81,9 +110,7 @@ class SkillCurator:
             if len(selected) >= MAX_ITEMS:
                 break
             try:
-                files = self.learned.owned(name, state)
-                item = {"files": files, "sources": state["skills"][name]["sources"]}
-                length = len(json.dumps({name: item}, ensure_ascii=False))
+                item, length = inspect(name)
                 if length > MAX_INPUT_CHARS:
                     raise ValueError("Too large for this review; not checked")
                 if size + length > MAX_INPUT_CHARS:
@@ -91,16 +118,19 @@ class SkillCurator:
                 selected[name] = item
                 size += length
             except (ValueError, OSError, UnicodeError) as exc:
-                skipped.append({"name": name, "reason": str(exc)})
+                skipped.append({"name": name, "reason": str(exc), "issues": by_name[name]["issues"][:6]})
+            visited.append(name)
             cursor = name
         return {"state": state, "items": selected, "skipped": skipped, "cursor": cursor,
-                "remaining": len([name for name in remaining if name > cursor])}
+                "remaining": len(remaining) - len(visited), "scope": scope, "workspace": str(workspace),
+                "generation": progress.get("generation", 0), "covered": sorted(covered), "visited": visited}
 
     def apply(self, batch: dict, parsed: dict) -> dict:
         actions = parsed.get("actions")
         if not isinstance(actions, list):
             raise ValueError("Review result must contain an actions list; no changes applied")
         state = self.learned._state()
+        workspace = Path(batch["workspace"]) if batch.get("workspace") else None
         after: dict[str, dict[str, str]] = {}
         seen: set[str] = set()
         for item in actions:
@@ -118,7 +148,7 @@ class SkillCurator:
             for name in names:
                 if name not in batch["items"] or name in seen:
                     raise ValueError("Review referenced an unread or repeated skill")
-                if self.learned.owned(name, state) != batch["items"][name]["files"]:
+                if self.learned.owned(name, state, workspace=workspace) != batch["items"][name]["files"]:
                     raise ValueError(f"{name} changed during review; no changes applied")
                 seen.add(name)
             if action == "keep":
@@ -156,20 +186,32 @@ class SkillCurator:
                 sources.extend(state["skills"][name]["sources"])
                 state["skills"].pop(name)
                 after[name] = {}
-            files["SKILL.md"] = self.learned.validate(target, content)
+            files["SKILL.md"] = self.learned.validate(target, content, workspace=workspace)
             after[target] = files
             state["skills"][target] = {**state["skills"][target], "digest": _digest(files), "sources": sources}
         if seen != set(batch["items"]):
             raise ValueError("Review omitted skills; no changes applied")
         remaining = batch["remaining"]
-        if state.get("cursor", "") == batch["state"].get("cursor", ""):
-            state["cursor"] = batch["cursor"]
-        else:
-            # A conversation can wait while another session finishes a batch.
-            # Its later apply must not rewind that session's coverage.
-            remaining = len([name for name in automatic_names(state) if name > state.get("cursor", "")])
+        if scope := batch.get("scope"):
+            passes = state.setdefault("review_coverage", {})
+            progress = passes.get(scope, {"generation": 0, "seen": batch["covered"]})
+            live = {n for n in automatic_names(state) if state["skills"][n].get("scope") == scope}
+            legacy_advanced = (not passes and state.get("cursor", "") != batch["state"].get("cursor", "")
+                               and state["skills"].get(state.get("cursor", ""), {}).get("scope") == scope)
+            if legacy_advanced:
+                remaining = sum(n > state["cursor"] for n in live)
+            elif progress["generation"] == batch["generation"]:
+                covered = live.intersection((*progress["seen"], *batch["visited"]))
+                remaining = len(live - covered)
+                passes[scope] = {"generation": progress["generation"] + int(not remaining),
+                                 "seen": sorted(covered) if remaining else []}
+                if state.get("cursor", "") == batch["state"].get("cursor", ""):
+                    state["cursor"] = batch["cursor"]
+            else:
+                remaining = len(live - set(progress["seen"]))
         state["last_review"] = {"time": _now(), "checked": len(seen), "remaining": remaining,
-                                "counts": dict(Counter(item["action"] for item in actions)), "skipped": batch["skipped"]}
+                                "counts": dict(Counter(item["action"] for item in actions)),
+                                "skipped": [{"name": r["name"], "reason": r["reason"]} for r in batch["skipped"]]}
         return self.learned.commit(kind="review", state=state, after=after,
                                    actions=actions, source={"review": state["last_review"]},
                                    expected={name: batch["items"][name]["files"] for name in after})

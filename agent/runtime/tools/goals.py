@@ -7,8 +7,11 @@ automatically. Modeled after ZCode's Goal Mode.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any, Callable
 
+from ..goal_checks import normalize_checks
 from ..tool_failure import ToolFailure
 from .registry import ToolDef, ToolRegistry
 
@@ -28,6 +31,7 @@ def register_goal_tools(
     task_store: Any,
     session_id: Callable[[], str],
     on_goal_event: Callable[[dict[str, Any]], None] | None = None,
+    workspace: Callable[[], Path] | None = None,
 ) -> None:
     def _notify(goal: dict[str, Any] | None) -> None:
         if goal is not None and on_goal_event is not None:
@@ -42,6 +46,7 @@ def register_goal_tools(
         criteria: str = "",
         max_rounds: int = 0,
         evidence: str = "",
+        checks: list[dict] | None = None,
     ) -> str | ToolFailure:
         if task_store is None:
             return _refused(
@@ -55,7 +60,8 @@ def register_goal_tools(
         if act == "set":
             previous = task_store.active_goal_for_session(sid)
             try:
-                goal = task_store.set_goal(sid, objective, criteria=criteria, max_rounds=max_rounds)
+                goal = task_store.set_goal(sid, objective, criteria=criteria, max_rounds=max_rounds,
+                                           checks=checks, workspace=workspace() if checks and workspace else None)
             except ValueError as exc:
                 return _refused(
                     "invalid_arguments",
@@ -91,35 +97,7 @@ def register_goal_tools(
             return task_store.format_goal_status(sid)
 
         if act == "history":
-            pair = task_store.get_goal_history(sid)
-            if pair is None:
-                return "No live goal. Set one with the goal tool (action=set)."
-            goal, history = pair
-            if not history:
-                return (
-                    f"Goal [{goal['status']}] round {goal['round']}/{goal['max_rounds']} has "
-                    f"no verification rounds yet: {goal['objective']}"
-                )
-            total = int(goal.get("round") or 0)
-            lines = [
-                f"Goal [{goal['status']}] history — "
-                + (
-                    # Only the newest rounds are stored; say so instead of presenting them as all.
-                    f"the last {len(history)} of {total} verification rounds (earlier ones are not kept): "
-                    if total > len(history) else f"{len(history)} verification round(s): "
-                )
-                + f"{goal['objective']}"
-            ]
-            for entry in history:
-                round_no = entry.get("round", "?")
-                mark = "MET" if entry.get("met") else "not met"
-                evidence = str(entry.get("evidence") or "(none)").strip()
-                line = f"round {round_no}: {mark} — evidence: {evidence}"
-                next_step = str(entry.get("next_step") or "").strip()
-                if next_step:
-                    line += f" | next: {next_step}"
-                lines.append(line)
-            return "\n".join(lines)
+            return task_store.format_goal_history(sid)
 
         if act == "complete":
             goal = task_store.active_goal_for_session(sid)
@@ -159,7 +137,10 @@ def register_goal_tools(
             return f"Goal resumed at round {goal['round']}/{goal['max_rounds']}: {goal['objective']}"
 
         if act == "clear":
-            goal = task_store.clear_goal(sid)
+            try:
+                goal = task_store.clear_goal(sid)
+            except ValueError as exc:
+                return _refused("goal_checks_bound", str(exc), "The person can use /goal clear.")
             if goal is None:
                 return _refused("goal_not_found", "No live goal to clear.",
                                 "Nothing needs clearing; continue.")
@@ -171,6 +152,17 @@ def register_goal_tools(
             f"Unknown goal action: {act!r}.",
             "Use set, show, history, complete, pause, resume, or clear.",
         )
+
+    def permission(args: dict) -> dict | None:
+        if args.get("checks") is None:
+            return None
+        if args.get("action") != "set" or workspace is None:
+            raise ValueError("Executable checks need action=set and an active workspace.")
+        criteria = normalize_checks(args["checks"])
+        target = f"{workspace()}\n" + "\n".join(json.dumps(c, ensure_ascii=False) for c in criteria)
+        return {"reason": "设置长期目标的可执行验收", "approval_title": "设置长期目标的可执行验收",
+                "target": target, "approval_summary": target, "approval_effect": "每次验收会按这些条件检查目标。",
+                "choices": ["once", "deny"]}
 
     registry.register(ToolDef(
         name="goal",
@@ -211,6 +203,9 @@ def register_goal_tools(
                     ),
                     "default": "",
                 },
+                "checks": {"type": "array", "items": {"type": "object"},
+                           "description": "Binding acceptance for action=set. Use {type:command,command}, "
+                           "{type:artifact,path,sha256?} or {type:github_job,repo,id,sha}. Paths are workspace-relative."},
                 "max_rounds": {
                     "type": "integer",
                     "description": (
@@ -230,6 +225,6 @@ def register_goal_tools(
             },
             "required": ["action"],
         },
-        fn=_goal,
+        fn=_goal, permission_check=permission, permission_grant=lambda _args, _request, _decision: None,
         risk="write",
     ))

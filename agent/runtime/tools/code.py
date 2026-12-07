@@ -18,7 +18,7 @@ from ..execution_limits import COMMAND_FOREGROUND_MAX_MS, POLL_MAX_MS, validate_
 
 from .approval import ScopedApprovalStore
 from .consequence import LABELS as CONSEQUENCE_LABELS
-from .consequence import command_category
+from .consequence import command_category, split_shell_operations as _compound_commands
 from .processes import ProcessManager
 from .registry import ToolRegistry, ToolDef, approval_justification_schema
 from .script_ui import inline_python_action, inline_shell_action
@@ -79,48 +79,6 @@ def _hit_sandbox_time_limit(result: dict) -> bool:
 
 class _StoppedExecutionResult(ExecutionResult, PartialResult):
     """Result of a run stopped at the time limit: only what it wrote until then."""
-
-
-def _compound_commands(command: str) -> list[str]:
-    """Split common POSIX/PowerShell/cmd separators without misreading quotes.
-
-    This is intentionally a conservative display/approval parser, not an
-    executor. If quoting is malformed we return the original command as one
-    opaque operation and retain the stricter exact-command approval.
-    """
-    pieces: list[str] = []
-    start = 0
-    quote = ""
-    escaped = False
-    index = 0
-    while index < len(command):
-        char = command[index]
-        if escaped:
-            escaped = False
-        elif char == "\\" and quote != "'":
-            escaped = True
-        elif char in "'\"":
-            if not quote:
-                quote = char
-            elif quote == char:
-                quote = ""
-        elif not quote:
-            pair = command[index:index + 2]
-            width = 2 if pair in {"&&", "||", "\r\n"} else 1
-            separator = command[index:index + width]
-            if separator in {"&&", "||", "\r\n", "\r", "\n", ";", "|", "&"}:
-                part = command[start:index].strip()
-                if part:
-                    pieces.append(part)
-                start = index + width
-                index += width - 1
-        index += 1
-    if quote:
-        return [command.strip()] if command.strip() else []
-    tail = command[start:].strip()
-    if tail:
-        pieces.append(tail)
-    return pieces or ([command.strip()] if command.strip() else [])
 
 
 _INSPECTION_OPERATION_LABELS = {

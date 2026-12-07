@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import sqlite3
 import time
 import uuid
@@ -17,15 +18,18 @@ from typing import Iterator
 from agent.runtime.instance_lock import InstanceLock
 from agent.runtime.jobs.calendar import calendar_schedule, next_slot
 from agent.runtime.jobs.followup_work import create_work, remove_work
+from agent.runtime.jobs.monitor import source_settings, updated_source
+from agent.runtime.jobs import attachments as files
+from agent.runtime.jobs import webhooks
 from agent.runtime.sqlite_wal import enable_wal
 
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT = 64_000
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 10
 # A job started by events (new mail, a new file) has no time of its own.
 NEVER = 253402300799.0
-TRIGGER_TYPES = frozenset({"mail", "file"})
+TRIGGER_TYPES = frozenset({"mail", "file", "webhook"})
 NOTIFY_POLICIES = frozenset({"always", "on_change"})
 # Where results are pushed besides the local inbox, which always receives them.
 PUSH_TARGETS = ("desktop", "weixin")
@@ -100,7 +104,9 @@ def normalize_trigger(value: dict) -> dict:
     or a new file matching a pattern."""
     kind = str(value.get("type") or "")
     if kind not in TRIGGER_TYPES:
-        raise ValueError("A trigger is new mail or a new file.")
+        raise ValueError("Choose a mail, file or webhook trigger.")
+    if kind == "webhook":
+        return {"type": kind, "event": webhooks.event_filter(value.get("event"))}
     if kind == "mail":
         folder = str(value.get("folder") or "").strip()
         fields = {"from": str(value.get("from") or "").strip(), "subject": str(value.get("subject") or "").strip(),
@@ -139,7 +145,7 @@ class JobStore:
         self.path = self.root / "jobs.sqlite3"
         with self.connect() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version not in {0, 1, 2, 3, 4, 5, 6, SCHEMA_VERSION}:
+            if not 0 <= version <= SCHEMA_VERSION:
                 raise ValueError("Unsupported jobs database version; preserve it for inspection.")
             if version == SCHEMA_VERSION:
                 return
@@ -247,6 +253,20 @@ class JobStore:
                     db.execute("ALTER TABLE runs ADD COLUMN meta TEXT NOT NULL DEFAULT ''")
                     db.execute("ALTER TABLE followup_passes ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0")
                     db.execute("ALTER TABLE followup_passes ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0")
+                if current < 8:
+                    db.execute("""CREATE TABLE IF NOT EXISTS monitor_baselines (
+                        job_id TEXT PRIMARY KEY REFERENCES jobs(id), revision TEXT NOT NULL, content TEXT NOT NULL)""")
+                if current < 9:
+                    db.execute("""CREATE TABLE IF NOT EXISTS webhook_keys (
+                        job_id TEXT PRIMARY KEY REFERENCES jobs(id), secret TEXT NOT NULL)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS webhook_deliveries (
+                        job_id TEXT NOT NULL REFERENCES jobs(id), delivery_id TEXT NOT NULL, digest TEXT NOT NULL,
+                        PRIMARY KEY(job_id,delivery_id), UNIQUE(job_id,digest))""")
+                if current < 10:
+                    db.execute("""CREATE TABLE IF NOT EXISTS job_attachments (
+                        run_id TEXT NOT NULL REFERENCES runs(id), position INTEGER NOT NULL, path TEXT NOT NULL,
+                        size INTEGER NOT NULL, sha256 TEXT NOT NULL, data BLOB, state TEXT NOT NULL,
+                        detail TEXT NOT NULL, confirmed_at REAL, PRIMARY KEY(run_id,position))""")
                 if current < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             except BaseException:
@@ -317,13 +337,14 @@ class JobStore:
     def add(self, *, name: str, prompt: str, original_request: str,
             workdir: Path, next_at: float | None = None, interval_seconds: float = 0,
             calendar: dict | None = None, trigger: dict | None = None, notify: str = "always",
-            targets: list[str] | tuple[str, ...] = DEFAULT_TARGETS,
+            targets: list[str] | tuple[str, ...] = DEFAULT_TARGETS, attachments: list[str] | None = None,
             grace_seconds: float = 300, kind: str = "check", model: str = "",
             web: bool = False, mail: bool = False, read_calendar: bool = False, idle_seconds: float = 120,
             timeout_seconds: float | None = None, max_iterations: int | None = None, series: str = "",
-            now: float | None = None) -> dict:
+            monitor_url: str = "", monitor_pointer: str = "", now: float | None = None) -> dict:
         now = time.time() if now is None else now
         series = _series(series)
+        monitor = source_settings(monitor_url, monitor_pointer, kind=kind, event=bool(trigger))
         if max_iterations is None:
             max_iterations = WEB_CHECK_ROUNDS if web else CHECK_ROUNDS
         if timeout_seconds is None:
@@ -361,6 +382,11 @@ class JobStore:
                 "idle_seconds": idle_seconds, "timeout_seconds": timeout_seconds,
                 "max_iterations": max_iterations, "notify": notify, "targets": targets, "mail": mail,
                 "read_calendar": read_calendar}
+        if selected := files.selected_files(attachments, targets):
+            spec["attachments"] = selected
+        if monitor:
+            spec["monitor"] = monitor
+            spec["monitor_revision"] = uuid.uuid4().hex
         if calendar:
             spec["calendar"] = calendar
         if trigger:
@@ -369,6 +395,8 @@ class JobStore:
             spec["series"] = series
         with self.transaction() as db:
             identity = self._insert_job(db, spec, next_at, interval_seconds, grace_seconds, now)
+            if trigger and trigger["type"] == "webhook":
+                db.execute("INSERT INTO webhook_keys VALUES (?,?)", (identity, secrets.token_hex(32)))
         self._sync_active()
         return self.job(identity)
 
@@ -466,15 +494,23 @@ class JobStore:
                 next_at = self._slots(next_at, row["interval_seconds"], calendar, now)[2]
             db.execute("UPDATE jobs SET state=?,paused_reason='',next_at=?,active_since=? WHERE id=?",
                        (state, next_at, now if state == "enabled" else row["active_since"], identity))
+            if state == "removed":
+                db.execute("""UPDATE job_attachments SET state='failed',detail='Job removed',data=NULL WHERE state='ready'
+                    AND run_id IN (SELECT id FROM runs WHERE job_id=?)""", (identity,))
+                db.execute("DELETE FROM webhook_keys WHERE job_id=?", (identity,))
+                db.execute("DELETE FROM trigger_events WHERE job_id=? AND run_id IS NULL "
+                           "AND json_extract(payload,'$.type')='webhook'", (identity,))
         self._sync_active()
         return self.job(identity)
 
     def update(self, identity: str, *, request: str, name: str | None = None, prompt: str | None = None,
                interval_seconds: float | None = None, calendar: dict | None = None, at: float | None = None,
                notify: str | None = None, web: bool | None = None, targets: list[str] | None = None,
+               attachments: list[str] | None = None,
                mail: bool | None = None, read_calendar: bool | None = None, max_iterations: int | None = None,
                timeout_seconds: float | None = None, model: str | None = None, grace_seconds: float | None = None,
-               series: str | None = None, now: float | None = None) -> dict:
+               series: str | None = None, monitor_url: str | None = None,
+               monitor_pointer: str | None = None, on_webhook: str | None = None, now: float | None = None) -> dict:
         """Change a job's future runs; ``request`` is the person's words asking for the change."""
         self.user_job(identity)
         now = time.time() if now is None else now
@@ -487,6 +523,27 @@ class JobStore:
             if row["state"] in {"removed", "completed"}:
                 raise ValueError("A removed or completed job cannot be changed; create a new job.")
             spec = json.loads(row["spec"])
+            if on_webhook is not None:
+                if on_webhook == "" and webhooks.configured_event(spec):
+                    db.execute("DELETE FROM trigger_events WHERE job_id=? AND run_id IS NULL "
+                               "AND json_extract(payload,'$.type')='webhook'", (identity,))
+                if (trigger := spec.get("trigger") or {}).get("type") == "webhook":
+                    trigger["event"] = webhooks.event_filter(on_webhook)
+                elif on_webhook:
+                    spec["webhook_event"] = webhooks.event_filter(on_webhook)
+                    db.execute("INSERT OR IGNORE INTO webhook_keys VALUES (?,?)", (identity, secrets.token_hex(32)))
+                else:
+                    spec.pop("webhook_event", None)
+                    db.execute("DELETE FROM webhook_keys WHERE job_id=?", (identity,))
+            previous = spec.get("monitor", {})
+            monitor = updated_source(spec, monitor_url, monitor_pointer)
+            if monitor != previous or (monitor and isinstance(prompt, str) and prompt.strip() != spec["prompt"]):
+                db.execute("DELETE FROM monitor_baselines WHERE job_id=?", (identity,))
+                if monitor:
+                    spec["monitor"], spec["monitor_revision"] = monitor, uuid.uuid4().hex
+                else:
+                    spec.pop("monitor", None)
+                    spec.pop("monitor_revision", None)
             for key, value, limit in (("name", name, 120), ("prompt", prompt, 4000)):
                 if value is not None:
                     if not isinstance(value, str) or not value.strip() or len(value) > limit:
@@ -502,6 +559,16 @@ class JobStore:
                 spec["web"] = web
             if targets is not None:
                 spec["targets"] = _targets(targets)
+            if attachments is not None or targets is not None:
+                previous_files = spec.pop("attachments", [])
+                current_targets = spec.get("targets", [])
+                selected = files.selected_files(attachments if attachments is not None else
+                                                previous_files if "weixin" in current_targets else [], current_targets)
+                if selected:
+                    spec["attachments"] = selected
+                for revoked in set(previous_files) - set(selected):
+                    db.execute("""UPDATE job_attachments SET state='failed', detail='Attachment selection revoked', data=NULL
+                        WHERE run_id IN (SELECT id FROM runs WHERE job_id=?) AND path=? AND state='ready'""", (identity, revoked))
             if mail is not None:
                 if type(mail) is not bool or (mail and spec["kind"] == "reminder"):
                     raise ValueError("A reminder does not read mail.")
@@ -671,6 +738,47 @@ class JobStore:
             row = db.execute("SELECT cursor FROM trigger_cursors WHERE job_id=?", (job_id,)).fetchone()
         return None if row is None else str(row["cursor"])
 
+    def webhook_key(self, job_id: str, *, rotate: bool = False) -> str:
+        with self.transaction() as db:
+            row = db.execute("SELECT secret FROM webhook_keys JOIN jobs ON jobs.id=job_id "
+                             "WHERE job_id=? AND jobs.state!='removed'", (job_id,)).fetchone()
+            if row is None:
+                raise ValueError("No webhook configured for this job.")
+            if not rotate:
+                return row["secret"]
+            secret = secrets.token_hex(32)
+            db.execute("UPDATE webhook_keys SET secret=? WHERE job_id=?", (secret, job_id))
+            return secret
+
+    def receive_webhook(self, job_id: str, signature: str, body: bytes, *,
+                        github_event: str | None = None, github_id: str | None = None) -> str:
+        if len(body) > webhooks.MAX_BODY_BYTES:
+            raise webhooks.WebhookError(413, "Webhook payload is too large.")
+        with self.transaction() as db:
+            job = db.execute("SELECT jobs.state,jobs.spec,secret FROM webhook_keys JOIN jobs ON jobs.id=job_id "
+                             "WHERE job_id=? AND jobs.state!='removed'", (job_id,)).fetchone()
+            if job is None:
+                raise webhooks.WebhookError(404, "Unknown webhook.")
+            webhooks.verify(job["secret"], signature, body)
+            identity, name, payload = webhooks.delivery(body, github_event, github_id)
+            selected = webhooks.configured_event(json.loads(job["spec"]))
+            if github_event == "ping" or selected not in {"*", name, f"{name}.{payload['action']}"}:
+                return "ignored"
+            digest = hashlib.sha256(body).hexdigest()
+            old = db.execute("SELECT digest FROM webhook_deliveries WHERE job_id=? AND delivery_id=?",
+                             (job_id, identity)).fetchone()
+            if old and old["digest"] != digest:
+                raise webhooks.WebhookError(409, "Delivery ID already belongs to a different payload.")
+            if old or db.execute("SELECT 1 FROM webhook_deliveries WHERE job_id=? AND digest=?", (job_id, digest)).fetchone():
+                return "duplicate"
+            if job["state"] != "enabled":
+                raise webhooks.WebhookError(409, "This webhook job is inactive.")
+            db.execute("INSERT INTO webhook_deliveries VALUES (?,?,?)", (job_id, identity, digest))
+            db.execute("INSERT INTO trigger_events(job_id,payload,created_at) VALUES (?,?,?)",
+                       (job_id, json.dumps(payload), time.time()))
+        self._sync_active()
+        return "queued"
+
     def fire(self, job_id: str, events: list[dict], cursor: str, *, now: float | None = None) -> int:
         """Queue one run per event and move the trigger's cursor past them, in one transaction."""
         now = time.time() if now is None else now
@@ -759,7 +867,13 @@ class JobStore:
             rows = db.execute(sql + " ORDER BY created_at DESC,id DESC" if active else
                               sql + " ORDER BY created_at DESC,id DESC LIMIT ?",
                               (job_id, job_id) if active else (job_id, job_id, limit))
-            return [self.record(row) for row in rows]
+            return [self._run_receipts(db, row) for row in rows]
+
+    def _run_receipts(self, db: sqlite3.Connection, row: sqlite3.Row) -> dict:
+        run = self.record(row)
+        if run["spec"].get("attachments"):
+            run["attachments"] = self._attachments(db, run["id"])
+        return run
 
     def run_lock(self, identity: str) -> InstanceLock:
         # IDs originate in this database, never arbitrary paths from a worker.
@@ -778,10 +892,24 @@ class JobStore:
         with self.transaction() as db:
             return db.execute("UPDATE runs SET state='running' WHERE id=? AND state='claimed'", (identity,)).rowcount == 1
 
+    def monitor_baseline(self, job_id: str, revision: str) -> str | None:
+        with self.connect() as db:
+            row = db.execute("SELECT content FROM monitor_baselines WHERE job_id=? AND revision=?",
+                             (job_id, revision)).fetchone()
+            return row["content"] if row else None
+
     def finish(self, identity: str, state: str, *, output: str = "", detail: str = "",
-               quiet: bool = False, usage: dict | None = None, meta: str = "", now: float | None = None) -> bool:
+               quiet: bool = False, usage: dict | None = None, meta: str = "", now: float | None = None,
+               monitor_content: str | None = None) -> bool:
         if state not in {"completed", "failed", "unknown"}:
             raise ValueError("Invalid occurrence outcome.")
+        records = []
+        if state == "completed" and not quiet:
+            with self.connect() as db:
+                row = db.execute("SELECT spec FROM runs WHERE id=? AND state IN ('claimed','running') "
+                                 "AND json_array_length(spec,'$.attachments')>0", (identity,)).fetchone()
+            if row:
+                records = files.snapshots(json.loads(row["spec"]))
         with self.transaction() as db:
             changed = db.execute("UPDATE runs SET state=?,finished_at=?,output=?,detail=?,quiet=?,usage=?,meta=? "
                                  "WHERE id=? AND state IN ('claimed','running')",
@@ -789,6 +917,18 @@ class JobStore:
                                   int(quiet and state == "completed"), json.dumps(usage) if usage else "", meta,
                                   identity)).rowcount
             if changed:
+                if records:
+                    db.executemany("""INSERT INTO job_attachments(run_id,position,path,size,sha256,data,state,detail)
+                        VALUES (?,?,?,?,?,?,?,?)""", [(identity, *record) for record in records])
+                    db.execute("""UPDATE job_attachments SET state='failed',detail='Attachment selection revoked',data=NULL
+                        WHERE run_id=? AND state='ready' AND path NOT IN (SELECT a.value FROM runs r JOIN jobs j
+                        ON j.id=r.job_id JOIN json_each(j.spec,'$.attachments') a
+                        WHERE r.id=? AND j.state!='removed')""", (identity, identity))
+                if state == "completed" and monitor_content is not None:
+                    db.execute("""INSERT OR REPLACE INTO monitor_baselines(job_id,revision,content)
+                        SELECT j.id,json_extract(j.spec,'$.monitor_revision'),? FROM runs r JOIN jobs j ON j.id=r.job_id
+                        WHERE r.id=? AND json_extract(j.spec,'$.monitor_revision')=json_extract(r.spec,'$.monitor_revision')""",
+                               (monitor_content, identity))
                 if state != "completed":
                     self._pause_after_failures(db, identity)
                 db.execute("INSERT INTO deliveries (run_id,state) VALUES (?,'pending')", (identity,))
@@ -880,6 +1020,28 @@ class JobStore:
                        "WHERE run_id=? AND target='weixin' AND next_piece=? AND sending_piece=1",
                        (index + int(accepted), rebind, run_id, index))
 
+    @staticmethod
+    def _attachments(db: sqlite3.Connection, run_id: str) -> list[dict]:
+        return [dict(row) for row in db.execute(
+            f"SELECT {files.RECEIPT_FIELDS} FROM job_attachments WHERE run_id=? ORDER BY position", (run_id,))]
+
+    def attachments(self, run_id: str) -> list[dict]:
+        with self.connect() as db:
+            return self._attachments(db, run_id)
+
+    def attachment_bytes(self, run_id: str, position: int) -> bytes | None:
+        with self.connect() as db:
+            row = db.execute("SELECT data FROM job_attachments WHERE run_id=? AND position=? AND state='ready'",
+                             (run_id, position)).fetchone()
+            return row["data"] if row else None
+
+    def attachment_state(self, run_id: str, position: int, previous: str, state: str, detail: str = "") -> bool:
+        with self.transaction() as db:
+            return db.execute("""UPDATE job_attachments SET state=?,detail=?,confirmed_at=?,
+                data=CASE WHEN ? IN ('sent','failed','unknown') THEN NULL ELSE data END
+                WHERE run_id=? AND position=? AND state=?""",
+                (state, detail[:300], time.time() if state == "sent" else None, state, run_id, position, previous)).rowcount == 1
+
     def mark_push(self, run_id: str, target: str, state: str, *, detail: str = "",
                   next_try: float | None = None, attempted: bool = True, now: float | None = None) -> None:
         """Record a push's outcome: sent, failed for good, or pending again until ``next_try``."""
@@ -890,6 +1052,9 @@ class JobStore:
             db.execute("UPDATE pushes SET state=?,attempts=attempts+?,next_try=COALESCE(?,next_try),updated_at=?,"
                        "detail=? WHERE run_id=? AND target=? AND state='pending'",
                        (state, int(attempted), next_try, now, detail[:500], run_id, target))
+            if state == "failed" and target == "weixin":
+                db.execute("""UPDATE job_attachments SET state=CASE state WHEN 'sending' THEN 'unknown' ELSE 'failed' END,
+                    detail=?, data=NULL WHERE run_id=? AND state IN ('ready','sending')""", (detail[:300], run_id))
         if state != "pending":
             self._sync_active()
 
@@ -917,7 +1082,7 @@ class JobStore:
 
     def inbox(self, *, limit: int = 50, include_internal: bool = True) -> list[dict]:
         with self.connect() as db:
-            return [self.record(row) for row in db.execute(
+            return [self._run_receipts(db, row) for row in db.execute(
                 "SELECT runs.*,inbox.received_at,inbox.read_at,deliveries.state AS delivery_state,deliveries.delivered_at "
                 "FROM inbox JOIN runs ON runs.id=inbox.run_id JOIN deliveries ON deliveries.run_id=runs.id "
                 "WHERE (? OR json_extract(runs.spec,'$.kind') IS NOT 'followup') "

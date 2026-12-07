@@ -70,7 +70,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/usage", description: "model tokens and cost today and in this session; set a daily budget or model prices", takesArgs: true, group: "SESSION" },
   { command: "/resume", description: "resume an interrupted task", takesArgs: true, argsRequired: true, usage: "Usage: /resume <task-id>", group: "SESSION" },
   { command: "/cancel", description: "cancel the active or selected task", takesArgs: true, group: "SESSION" },
-  { command: "/goal", description: "set/show/pause/resume the session goal (long-horizon verification mode)", takesArgs: true, group: "SESSION" },
+  { command: "/goal", description: "manage a goal or verify its acceptance checks (/goal gated, /goal check)", takesArgs: true, group: "SESSION" },
   { command: "/today", description: "list today's task runs", group: "SESSION" },
   { command: "/onboard", description: "let Astra get to know you: name, routine, preferences; saves what you confirm", group: "CHAT" },
   { command: "/session", description: "list or switch sessions", takesArgs: true, group: "SESSION" },
@@ -353,6 +353,9 @@ const SKILL_SUBCOMMANDS: SlashCommandSuggestion[] = [
   { command: "list", description: "list local skills", completion: "/skills list", submitValue: "/skills list", kind: "command" },
   { command: "show", description: "show a skill or supporting file", completion: "/skills show ", kind: "command" },
   { command: "create", description: "draft a skill together before saving", completion: "/skills create ", submitValue: "/skills create", kind: "command" },
+  { command: "health", description: "inspect usage and skill issues", completion: "/skills health", submitValue: "/skills health", kind: "command" },
+  { command: "flag", description: "record a problem with a skill", completion: "/skills flag ", kind: "command" },
+  { command: "resolve", description: "resolve a recorded problem", completion: "/skills resolve ", kind: "command" },
 ];
 
 const LEARN_SUBCOMMANDS: SlashCommandSuggestion[] = [

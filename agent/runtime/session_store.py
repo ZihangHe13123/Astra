@@ -8,6 +8,7 @@ import sys
 import time
 import uuid
 from collections.abc import Iterable, Iterator
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -101,6 +102,7 @@ class SessionStore:
             tuple[int, int, int] | None,
         ] | None = None
         self._cached_message_count: int | None = None
+        self._tool_archive_offsets: dict[str, int] = {}
         self._recovered_jsonl_signature: tuple[int, int, int] | None = None
         self._last_start_bytes: int | None = None
         if self.branch_id != "main":
@@ -368,6 +370,11 @@ class SessionStore:
             self.write_conflicted = False
 
     def _save(self, data: dict[str, Any], append_from: int, snapshot: bool) -> None:
+        archives = data.get("_pending_tool_archives", {})
+        if archives:
+            data = dict(data)
+            del data["_pending_tool_archives"]
+            append_from = 0
         self.legacy_path.parent.mkdir(parents=True, exist_ok=True)
         pre_start_sig = self._storage_signature()
         self.ensure_started()
@@ -403,12 +410,16 @@ class SessionStore:
 
         self._write_header(self._state_without_messages(data))
         if replace:
-            written = self._append_jsonl([json.dumps({"type": "replace", "messages": messages}, ensure_ascii=False)])
+            records = iter([json.dumps({"type": "replace", "messages": messages}, ensure_ascii=False)])
         else:
-            written = self._append_jsonl(
+            records = (
                 json.dumps({"type": "message", "index": idx, "message": msg}, ensure_ascii=False)
                 for idx, msg in enumerate(messages[append_from:], start=append_from)
             )
+        if archives:
+            from .compacted_results import journal_groups
+            records = chain(journal_groups(self, list(archives.values())), records)
+        written = self._append_jsonl(records)
 
         wrote_snapshot = snapshot or not self.snapshot_path.exists()
         if wrote_snapshot:
@@ -517,19 +528,49 @@ class SessionStore:
                 bytes_written += len(encoded)
         return bytes_written
 
-    def _jsonl_events(self) -> Iterator[dict[str, Any]]:
-        """Read complete records without changing a damaged journal."""
+    def history_records(self, *, archives_only: bool = False) -> Iterator[tuple[int, dict[str, Any]]]:
+        """Read complete branch records and their exact byte positions without repairing the journal."""
         try:
             with open(self.jsonl_path, "rb") as handle:
-                for line in handle:
+                while True:
+                    offset = handle.tell()
+                    line = handle.readline()
+                    if not line:
+                        break
+                    if archives_only and not line.startswith(b'{"type": "tool_archive",'):
+                        continue
                     try:
                         event = json.loads(line)
                     except (json.JSONDecodeError, UnicodeDecodeError):
                         continue
                     if isinstance(event, dict):
-                        yield event
+                        yield offset, event
         except OSError:
             return
+
+    def history_record_at(self, offset: int) -> dict:
+        try:
+            with self.jsonl_path.open("rb") as handle:
+                handle.seek(offset)
+                event = json.loads(handle.readline())
+                return event if isinstance(event, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def tool_archive_group(self, identity: str) -> dict | None:
+        """Resolve internal index IDs. Following a page or an older index seeks directly in the same file."""
+        with self._journal.lock:
+            offset = self._tool_archive_offsets.get(identity)
+            if offset is not None:
+                event = self.history_record_at(offset)
+                if event.get("type") == "tool_archive" and event.get("id") == identity:
+                    return event
+            for at, group in self.history_records(archives_only=True):
+                if isinstance(key := group.get("id"), str):
+                    self._tool_archive_offsets[key] = at
+                    if key == identity:
+                        return group
+        return None
 
     def _read_lifecycle_events_checked(self) -> tuple[list[dict[str, Any]], bool]:
         events: list[dict[str, Any]] = []
