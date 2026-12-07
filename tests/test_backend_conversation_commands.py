@@ -97,6 +97,23 @@ def _completed_turn(protocol):
     return start["task"]["id"]
 
 
+@pytest.mark.parametrize(("mode", "undo"), [("/minimal", "/undo"), ("/fixture", "/fixture undo")])
+def test_undo_defaults_to_a_whole_exchange_in_the_active_mode(protocol, mode, undo):
+    _command(protocol, mode + " new")
+    for text in ("retained question", "latest question"):
+        protocol.send({"type": "message", "text": text})
+        _completed_turn(protocol)
+    boundary = len(protocol.seen)
+    _command(protocol, undo)
+    events = protocol.seen[boundary:]
+    history = next(e for e in events if e["type"] == "history")
+    assert history["replaces_tail"]
+    assert [m["content"] for m in history["messages"] if m["role"] == "user"] == ["retained question"]
+    assert not any(e["type"] == "task_started" for e in events)
+    _command(protocol, undo + " 2")
+    assert next(e for e in reversed(protocol.seen) if e["type"] == "history")["messages"] == []
+
+
 def test_fixture_turns_and_retry_stay_out_of_shared_tasks(protocol, tmp_path):
     _command(protocol, "/fixture private_test")
     protocol.send({"type": "message", "text": "PRIVATE_LOCAL_SENTINEL"})

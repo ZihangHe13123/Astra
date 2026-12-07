@@ -17,10 +17,13 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .message_source import message_source_ref
 from .session_journal import session_journal
+
+if TYPE_CHECKING:
+    from .context import AgentContext
 
 _GUARD = threading.RLock()
 _ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -562,6 +565,7 @@ class ConversationBranches:
             raise BranchConflict("History changed. Open rewind again.")
         rows = []
         more = None
+        history_digest = _messages_digest(messages)
         for i in range((len(messages) if before is None else before) - 1, -1, -1):
             text = _prompt_text(messages[i])
             if text is None:
@@ -569,7 +573,8 @@ class ConversationBranches:
             if len(rows) == 12:
                 more = rows[-1]["source_ref"]["index"]
                 break
-            rows.append({"source_ref": message_source_ref(messages[i], i), "preview": text[:160]})
+            source = {**message_source_ref(messages[i], i), "history_digest": history_digest}
+            rows.append({"source_ref": source, "preview": text[:160]})
         heads = [{"id": bid, "label": branch.get("label") or ("Main" if bid == "main" else f"Reply {bid[:8]}")}
                  for bid, branch in manifest["branches"].items() if branch["status"] == "completed"]
         return {"revision": manifest["revision"], "prompts": rows, "before": more, "branches": heads}
@@ -582,23 +587,40 @@ class ConversationBranches:
             raise BranchConflict("Prompt changed. Open rewind again.")
         message = data["messages"][index]
         text = _prompt_text(message)
-        if text is None or message_source_ref(message, index) != source_ref:
+        expected = message_source_ref(message, index)
+        if "history_digest" in source_ref:
+            expected["history_digest"] = _messages_digest(data["messages"])
+        if text is None or expected != source_ref:
             raise BranchConflict("Prompt changed. Open rewind again.")
         return data, index, text
 
-    def create_prompt_fork(self, source_ref: dict, *, branch_id: str, expected_revision: int) -> tuple[str, int]:
-        """Save an independent head before the selected request. Selection follows successful staging."""
+    def _prompt_prefix(self, data: dict, index: int) -> list[dict]:
         from .appshot_media import hydrate_content
         from .context import normalize_replay_messages
+        history = data["messages"][:index]
+        normalized, _ = normalize_replay_messages(
+            history, validate=lambda msg: hydrate_content(msg.get("content"), str(self.logical_path)))
+        if not _complete_tools(history) or not _complete_tools(normalized) or _tool_bindings(normalized) != _tool_bindings(history):
+            raise BranchConflict("The prompt's earlier tool history cannot be restored completely.")
+        return normalized
+
+    def rewind_prompt(self, context: AgentContext, source_ref: dict, *, branch_id: str, expected_revision: int) -> AgentContext:
+        """Commit the verified prefix to the same writable head before resending."""
+        with self._writer():
+            if (context.branch_id != branch_id or _logical(context.session_path) != self.logical_path
+                    or not source_ref.get("history_digest")):
+                raise BranchConflict("Conversation changed. Open rewind again.")
+            data, index, _ = self.rewind_source(source_ref, branch_id=branch_id, expected_revision=expected_revision)
+            return context.save_history_prefix(self._prompt_prefix(data, index))
+
+    def create_prompt_fork(self, source_ref: dict, *, branch_id: str, expected_revision: int) -> tuple[str, int]:
+        """Save an independent head before the selected request. Selection follows successful staging."""
         with self._writer():
             manifest = self._read()
             data, index, text = self.rewind_source(source_ref, branch_id=branch_id, expected_revision=expected_revision)
             if len(manifest["branches"]) >= _MAX_BRANCHES or any(b["status"] == "generating" for b in manifest["branches"].values()):
                 raise BranchConflict("The conversation cannot create another branch right now.")
-            history = data["messages"][:index]
-            normalized, _ = normalize_replay_messages(history, validate=lambda msg: hydrate_content(msg.get("content"), str(self.logical_path)))
-            if not _complete_tools(history) or not _complete_tools(normalized) or _tool_bindings(normalized) != _tool_bindings(history):
-                raise BranchConflict("The prompt's earlier tool history cannot be restored completely.")
+            normalized = self._prompt_prefix(data, index)
             data.update(messages=normalized, last_prompt_tokens=0, idle_summary=None,
                         runtime_context_projection={}, standing_memory_projection={}, system_prompt_projection={})
             identity = uuid.uuid4().hex

@@ -104,6 +104,21 @@ async function real(columns = 100, rows = 30) {
 }
 const stripColour = (data: string) => data.replace(/\x1b\[[0-9;]*m/gu, "");
 
+test("editing history repaints the active terminal viewport from the retained turns", async () => {
+  const h = await real();
+  const first = {role: "user", content: "retained prompt"};
+  const history = {type: "history", session_id: "edit-demo", mode: "work", branch_id: "main"};
+  try {
+    await h.events({...history, messages: [first, {role: "assistant", content: "discarded continuation"}]});
+    assert.match(h.terminal.text, /discarded continuation/);
+    await h.events({...history, replaces_tail: true, messages: [first]});
+    assert.match(h.terminal.text, /retained prompt/);
+    assert.doesNotMatch(h.terminal.text, /discarded continuation/);
+    await h.events({...history, replaces_tail: true, messages: []});
+    assert.doesNotMatch(h.terminal.text, /retained prompt|discarded continuation/);
+  } finally { await h.close(); }
+});
+
 const results = [
   { type: "tool_calls", calls: [
     { id: "a", name: "read_file", arguments: JSON.stringify({ path: "notes/first.md" }) },

@@ -1267,6 +1267,12 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         setSessionFolder(event.workspace ?? "");
         break;
       case "history": {
+        if (event.replaces_tail && stdout.isTTY) {
+          // Ink has already printed these turns above its live frame. Repaint the viewport
+          // before restoring the new transcript, keeping the terminal's scrollback intact.
+          clearLiveOutput?.();
+          stdout.write("\x1b[2J\x1b[H");
+        }
         if (event.session_id) {
           rewindCurrent.current = {session_id: event.session_id, branch_id: event.branch_id ?? "main", mode: event.mode ?? runtimeMode};
           setRewindScope(rewindCurrent.current);

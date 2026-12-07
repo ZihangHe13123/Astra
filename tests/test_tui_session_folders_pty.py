@@ -209,3 +209,58 @@ def test_double_escape_edits_forks_and_returns_to_the_original_in_the_real_termi
         write(b"\r")
         wait_for("original continuation", lambda s: branches.resolve()[0] == "main" and "later reply to preserve" in _screen_text(output))
         assert len(projects.model.requests) == 1
+
+
+def test_double_escape_resends_from_the_selected_turn_then_undo_removes_that_exchange(tmp_path, projects):
+    from agent.runtime.session_store import SessionStore
+
+    path = projects.sessions / "tui-b.json"
+    prefix = [{"role": "user", "content": "keep opening question"},
+              {"role": "assistant", "content": "keep opening answer"}]
+    old = [{"role": "user", "content": "edit middle question"},
+           {"role": "assistant", "content": "", "tool_calls": [
+               {"id": "old-call", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+           {"role": "tool", "tool_call_id": "old-call", "content": "old middle tool result"},
+           {"role": "assistant", "content": "old middle answer"},
+           {"role": "user", "content": "old last question"},
+           {"role": "assistant", "content": "old last answer"}]
+    SessionStore(path).save({"workspace": str(projects.b), "messages": prefix + old})
+
+    def saved():
+        return SessionStore(path, branch_id="main").load(readonly=True)["messages"]
+
+    with tui_terminal(tmp_path, projects) as (write, wait_for, _):
+        def edit_middle():
+            write(b"\x1b\x1b")
+            wait_for("newest prompt selected", lambda s: "› old last question" in s)
+            write(b"\x1b[B")
+            wait_for("middle prompt selected", lambda s: "› edit middle question" in s)
+            write(b"\r")
+            wait_for("prefilled editor", lambda s: "rewind on send" in s and "edit middle question" in s)
+
+        edit_middle()
+        write(b"\x1b")
+        wait_for("back at the prompt list", lambda s: "› edit middle question" in s)
+        write(b"\x1b")
+        wait_for("picker closed", lambda s: "Rewind ·" not in s)
+        assert saved() == prefix + old and not projects.model.requests
+
+        edit_middle()
+        write(b"\x15")
+        write("改过的中间问题".encode())
+        wait_for("edited text", lambda s: "改过的中间问题" in s)
+        write(b"\r")
+        wait_for("reply to edited turn", lambda s: "READY" in s and bool(projects.model.requests) and saved()[-1]["content"] == "done")
+        updated = saved()
+        assert updated[:2] == prefix and [m["role"] for m in updated[2:]] == ["user", "assistant"]
+        assert updated[2]["content"] == "改过的中间问题"
+        sent = json.dumps(projects.model.requests[0]["messages"], ensure_ascii=False)
+        assert "keep opening question" in sent and "改过的中间问题" in sent
+        for marker in ("edit middle question", "old middle tool result", "old middle answer", "old last question", "old last answer"):
+            assert marker not in sent
+
+        write(b"/undo")
+        time.sleep(.1)
+        write(b"\r")
+        wait_for("whole exchange undone", lambda s: "READY" in s and saved() == prefix)
+        assert len(projects.model.requests) == 1

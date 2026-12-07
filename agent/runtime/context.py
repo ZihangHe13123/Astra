@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _NO_OVERRIDE = object()
+_IDLE_HISTORY_CHANGED = "the history it was written on has changed"
 
 
 def _valid_message_timestamp(value: Any) -> float | None:
@@ -637,6 +638,34 @@ class AgentContext:
             data["_pending_tool_archives"] = self._pending_tool_archives.copy()
         return data
 
+    def save_history_prefix(self, messages: list[dict]) -> "AgentContext":
+        """Save an edited prefix on this head and return its context for adoption."""
+        candidate = copy.copy(self)
+        candidate.messages = copy.deepcopy(messages)
+        candidate._saved_message_count = 0
+        candidate._pending_tool_archives = self._pending_tool_archives.copy()
+        candidate.system_projection = SystemPromptProjection()
+        candidate.runtime_projection = RuntimeContextProjection()
+        candidate.memory_projection = StandingMemoryProjection()
+        candidate._sent_request = None
+        candidate._forget_idle_summary()
+        candidate.kept_idle_summary_id = None
+        candidate._last_compaction_report = None
+        candidate.last_prompt_tokens = 0
+        candidate._rebuild_token_cache()
+        try:
+            candidate.save(allow_empty=True)
+        except OSError:
+            # A late snapshot error can follow a committed journal replacement.
+            store = candidate._session_store
+            if store is None or store.write_conflicted or store.load(readonly=True).get("messages") != candidate.messages:
+                raise
+            store.observe_staged_load()
+            candidate._saved_message_count = len(candidate.messages)
+        if self._idle_summary is not None:
+            logger.info("idle compaction: summary %s dropped: %s", self._idle_summary["id"], _IDLE_HISTORY_CHANGED)
+        return candidate
+
     def stage_session(self, path: str, *, branch_id: str | None = None):
         """Load a candidate without resetting the active session on bad media."""
         candidate = copy.copy(self)
@@ -1175,7 +1204,7 @@ class AgentContext:
         count = pending["count"]
         if (pending["session"] != (self._session_path, self.branch_id) or not 0 < count <= len(self.messages)
                 or _history_digest(self.messages[:count]) != pending["digest"]):
-            return "the history it was written on has changed"
+            return _IDLE_HISTORY_CHANGED
         read = self._last_cache_read()
         if read is None:
             return "when the cache was last read is not known"

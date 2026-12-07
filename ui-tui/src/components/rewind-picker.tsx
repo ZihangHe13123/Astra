@@ -95,10 +95,10 @@ export function RewindPicker({scope, request, onClose, disabled, busy, columns, 
   const visible = Math.max(1, Math.min(8, rows - 6));
   const start = Math.max(0, selection - visible + 1);
   return <Box flexDirection="column" paddingX={1}>
-    <Text bold color={theme.accent}>{draft ? (draft.fork ? "Edit prompt · fork on send" : "Edit prompt · send here")
+    <Text bold color={theme.accent}>{draft ? (draft.fork ? "Edit prompt · fork on send" : "Edit prompt · rewind on send")
       : branches ? "Conversation branches" : "Rewind · text prompts"}</Text>
     {draft && page ? <>
-      <Text color={theme.muted}>Enter send · Ctrl+U clear · Esc back</Text>
+      <Text color={theme.muted}>{draft.fork ? "Enter send on new branch" : "Enter replace this turn and later turns"} · Ctrl+U clear · Esc back</Text>
       <InputBar literalDraft={draft.text} disabled={waiting || disabled || busy} columns={columns}
         sessionList={[]} modelList={[]} onSubmit={({text}) => {
           void perform({action: "submit", revision: page.revision, source_ref: draft.source, text, fork: draft.fork}, onClose);
@@ -110,7 +110,7 @@ export function RewindPicker({scope, request, onClose, disabled, busy, columns, 
         </Text>)}
       {page && !entries?.length && <Text color={theme.muted}>No saved text prompts.</Text>}
       <Text color={theme.muted} wrap="wrap">{branches ? "↑↓ choose · Enter switch · Tab prompts · Esc close"
-        : "↑↓ choose · Enter edit here · F fork · Tab branches · Esc close"}</Text>
+        : "↑↓ choose · Enter edit and rewind · F fork · Tab branches · Esc close"}</Text>
       {!branches && page && (page.before !== null || cursors.current.length > 1) &&
         <Text color={theme.muted}>← newer · → older</Text>}
     </>}
