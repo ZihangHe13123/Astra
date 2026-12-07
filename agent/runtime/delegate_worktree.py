@@ -12,14 +12,18 @@ from .process_env import hidden_process_creationflags
 
 
 def _git(directory: Path, *args: str, stdin: str | None = None) -> str:
+    # Binary pipes: on Windows a text-mode stdin writes "\r\n", which `git update-ref --stdin` rejects.
     proc = subprocess.run(
         ["git", "-C", str(directory), "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args],
-        input=stdin, capture_output=True,
-        encoding="utf-8", errors="replace", timeout=30, creationflags=hidden_process_creationflags(),
+        input=None if stdin is None else stdin.encode("utf-8"),
+        stdin=subprocess.DEVNULL if stdin is None else None,
+        capture_output=True, timeout=30, creationflags=hidden_process_creationflags(),
     )
+    out = proc.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
     if proc.returncode:
-        raise RuntimeError(proc.stderr.strip()[:500] or f"git {args[0]} exited {proc.returncode}")
-    return proc.stdout
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(err[:500] or f"git {args[0]} exited {proc.returncode}")
+    return out
 
 
 def verify_worker_checkout(root: Path, worktree: Path) -> None:

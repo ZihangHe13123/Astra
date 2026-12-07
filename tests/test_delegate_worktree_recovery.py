@@ -23,6 +23,19 @@ def checkout(tmp_path):
     return tmp_path, _create_detached_worktree(SimpleNamespace(workdir=tmp_path), "worker")
 
 
+@pytest.fixture
+def windows_text_pipes(monkeypatch):
+    run = subprocess.run
+
+    def run_with_crlf(*args, **kwargs):
+        stdin = kwargs.get("input")
+        if isinstance(stdin, str):
+            kwargs["input"] = stdin.replace("\n", "\r\n")
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr("agent.runtime.delegate_worktree.subprocess.run", run_with_crlf)
+
+
 @pytest.mark.parametrize("reference", ["branch", "tag"])
 def test_clean_commit_protected_by_a_local_reference_can_be_reclaimed(checkout, reference):
     root, tree = checkout
@@ -63,6 +76,28 @@ def test_reflog_only_commit_is_still_recoverable_after_removal(checkout):
     outcome = finalize_worktree(root, tree)
     assert not tree.exists()
     assert git(root, "rev-parse", outcome["worktree_ref"]) == old
+
+
+def test_windows_text_pipes_preserve_reflog_commit_after_removal(checkout, windows_text_pipes):
+    root, tree = checkout
+    git(tree, "commit", "--allow-empty", "-qm", "earlier work")
+    commit = git(tree, "rev-parse", "HEAD")
+    git(tree, "reset", "--hard", "main")
+    outcome = finalize_worktree(root, tree)
+    assert "worktree_cleanup_error" not in outcome, outcome.get("worktree_cleanup_error")
+    assert outcome["worktree_retained"] is False and not tree.exists()
+    assert git(root, "rev-parse", outcome["worktree_ref"]) == commit
+
+
+def test_windows_text_pipes_pin_and_retain_detached_head(checkout, windows_text_pipes):
+    root, tree = checkout
+    git(tree, "commit", "--allow-empty", "-qm", "detached work")
+    commit = git(tree, "rev-parse", "HEAD")
+    outcome = finalize_worktree(root, tree)
+    assert "worktree_ref" in outcome, outcome.get("worktree_cleanup_error")
+    assert git(root, "rev-parse", outcome["worktree_ref"]) == commit
+    assert "worktree_cleanup_error" not in outcome
+    assert outcome["worktree_retained"] is True and tree.is_dir()
 
 
 def test_a_worktree_private_ref_survives_repeated_finalization(checkout):
