@@ -501,15 +501,18 @@ def test_no_card_weixin_floor_and_explicit_message(tmp_path):
 def test_approval_commands_and_restart(tmp_path):
     with _trial(tmp_path / "first", tier="manual") as run:
         assert (run.startup["tier"], run.startup["yolo"]) == ("manual", False)
+        assert "error" not in run.startup
         for command, tier in [("/approval auto", "auto"), ("/approval status", "auto"),
                               ("/yolo on", "yolo"), ("/yolo off", "manual"), ("/approval manual", "manual"),
                               ("/approval auto", "auto"), ("/approval yolo", "yolo")]:
             state = run.command(command)
             assert (state["tier"], state["yolo"]) == (tier, tier == "yolo")
+            assert state["error"] == ""
         settings = run.settings
         assert json.loads(settings.read_text())["approval_tier"] == "auto"
     with _trial(tmp_path / "next", settings_path=settings) as run:
         assert (run.startup["tier"], run.startup["yolo"]) == ("auto", False)
+        assert "error" not in run.startup
 
 
 def test_minimal_tier_is_temporary_and_local_restrictions_match_yolo(tmp_path, monkeypatch):

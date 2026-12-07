@@ -510,6 +510,31 @@ test("backpressure still sends and subsequent text uses steering", async () => {
   } finally { h.app.unmount(); }
 });
 
+for (const [tier, badge, notice] of [
+  ["auto", /^[^\w\n]*AUTO \(trial\) /m, "Auto approvals (trial)"],
+  ["manual", /^[^\w\n]*MANUAL /m, "YOLO mode OFF"],
+] as const) {
+  test(`a restored ${tier} approval tier leaves the welcome screen visible until a command is submitted`, async () => {
+    const h = await setup();
+    const status = { type: "yolo_status", tier, yolo: false };
+    try {
+      h.child.event({ type: "model_info", model: "welcome-model", total_tokens: 0, context_pct: 0 });
+      h.child.event(status);
+      await settle();
+      assert.match(h.frame(), /MODEL\s+\/\/ welcome-model/);
+      assert.match(h.frame(), badge);
+      assert.ok(!h.stdout.chunks.map(stripAnsi).join("").includes(notice));
+
+      await h.submit("/approval status");
+      assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/approval status" });
+      h.child.event({ ...status, error: "" });
+      await settle();
+      assert.ok(h.frame().includes(notice));
+      assert.doesNotMatch(h.frame(), /MODEL\s+\/\/ welcome-model/);
+    } finally { h.app.unmount(); }
+  });
+}
+
 test("yolo commands preserve a live reply and its busy state", async () => {
   const h = await setup();
   try {

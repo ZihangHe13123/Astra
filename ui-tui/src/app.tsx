@@ -1432,6 +1432,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       case "yolo_status": {
         const tier = approvalTierFromStatus(event);
         setApprovalTier(tier);
+        // Only command replies carry `error` (empty on success). Passive updates
+        // belong in the prompt, with a separate warning when YOLO is active.
+        if (event.error === undefined && tier !== "yolo") break;
         if (event.error) {
           addMessage("error", event.error);
         } else if (tier === "yolo") {
