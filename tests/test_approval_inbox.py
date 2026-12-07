@@ -271,6 +271,49 @@ def test_owner_and_source_never_enter_replay_or_user_options(tmp_path):
     inbox.close()
 
 
+def test_migration_adds_unseen_shadow_columns(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from agent.cli.auto_review_report import make_report
+
+    path = tmp_path / "legacy.db"
+    with closing(ApprovalInbox(path)) as inbox:
+        old = inbox.create({"tool_name": "execute_shell"})
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            DROP TABLE auto_review_shadow;
+            CREATE TABLE auto_review_shadow (
+                request_id TEXT PRIMARY KEY REFERENCES approval_requests(request_id),
+                created_at TEXT NOT NULL, tool TEXT NOT NULL, rule_verdict TEXT NOT NULL,
+                hard_floor_kind TEXT, model_id TEXT, prompt_version TEXT, model_decision TEXT,
+                reason TEXT, quote TEXT, quote_verified INTEGER NOT NULL DEFAULT 0,
+                risk_tags TEXT NOT NULL DEFAULT '[]', final_verdict TEXT, skip_reason TEXT, error TEXT,
+                snippet_metadata TEXT NOT NULL DEFAULT '[]', redaction_counts TEXT NOT NULL DEFAULT '{}',
+                input_chars INTEGER NOT NULL DEFAULT 0, latency_ms REAL, input_tokens INTEGER,
+                output_tokens INTEGER, cost_usd REAL, retry_count INTEGER NOT NULL DEFAULT 0,
+                sent_at TEXT, completed_at TEXT, mode TEXT NOT NULL DEFAULT 'shadow', applied TEXT,
+                card_reason TEXT, sampled INTEGER NOT NULL DEFAULT 0
+            );
+        """)
+        db.execute("INSERT INTO auto_review_shadow(request_id,created_at,tool,rule_verdict,mode) VALUES (?,?,?,?,?)",
+                   (old.request_id, old.created_at, "execute_shell", "none", "auto"))
+        assert make_report(db)["auto"]["unseen"] == {
+            "count": 0, "named": {"latest": 0, "earlier": 0, "none": 0}, "shadow_reviews": 0,
+            "shadow_allows": 0, "card_human_results": {"approved": 0, "denied": 0}, "shadow_allow_human_denied": 0,
+        }
+    with closing(ApprovalInbox(path)) as inbox, sqlite3.connect(path) as db:
+        columns = {column[1] for column in db.execute("PRAGMA table_info(auto_review_shadow)")}
+        assert {"unseen_code", "unseen_named", "unseen_terms"} <= columns
+        query = "SELECT unseen_code, unseen_named, unseen_terms FROM auto_review_shadow WHERE request_id=?"
+        assert db.execute(query, (old.request_id,)).fetchone() == (0, "", "[]")
+        new = inbox.create({"tool_name": "execute_shell"})
+        assert inbox.start_shadow_review(new.request_id, new.created_at, "execute_shell", rule_verdict="none",
+                                         hard_floor_kind=None, prompt_version="v5", snippet_metadata="[]",
+                                         redaction_counts="{}", input_chars=0, unseen_code=True,
+                                         unseen_named="latest", unseen_terms='["strata"]')
+        assert db.execute(query, (new.request_id,)).fetchone() == (1, "latest", '["strata"]')
+
+
 def test_migration_preserves_legacy_columns_values_and_terminal_states(tmp_path):
     import sqlite3
 

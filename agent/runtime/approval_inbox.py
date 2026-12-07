@@ -321,7 +321,9 @@ class ApprovalInbox:
             additions = {"owner_instance_id": "TEXT", "owner_file_id": "TEXT", "decision_source": "TEXT",
                          "timeout_seconds": "REAL", "audit_session": "TEXT", "audit_branch": "TEXT"}
             review_additions = {"mode": "TEXT NOT NULL DEFAULT 'shadow'", "applied": "TEXT",
-                                "card_reason": "TEXT", "sampled": "INTEGER NOT NULL DEFAULT 0"}
+                                "card_reason": "TEXT", "sampled": "INTEGER NOT NULL DEFAULT 0",
+                                "unseen_code": "INTEGER NOT NULL DEFAULT 0", "unseen_named": "TEXT NOT NULL DEFAULT ''",
+                                "unseen_terms": "TEXT NOT NULL DEFAULT '[]'"}
             shadow_exists = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_review_shadow'"
             ).fetchone()
@@ -372,15 +374,16 @@ class ApprovalInbox:
     def start_shadow_review(self, request_id: str, created_at: str, tool: str, *,
                             rule_verdict: str, hard_floor_kind: str | None, prompt_version: str,
                             snippet_metadata: str, redaction_counts: str, input_chars: int,
-                            mode: str = "shadow") -> bool:
+                            mode: str = "shadow", unseen_code: bool = False, unseen_named: str = "",
+                            unseen_terms: str = "[]") -> bool:
         """Reserve a review once, without rewriting the human approval row."""
         with self._connection() as db:
             cursor = db.execute(
                 "INSERT OR IGNORE INTO auto_review_shadow (request_id, created_at, tool, rule_verdict, "
-                "hard_floor_kind, prompt_version, snippet_metadata, redaction_counts, input_chars, mode) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "hard_floor_kind, prompt_version, snippet_metadata, redaction_counts, input_chars, mode, "
+                "unseen_code, unseen_named, unseen_terms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (request_id, created_at, tool, rule_verdict, hard_floor_kind, prompt_version,
-                 snippet_metadata, redaction_counts, input_chars, mode),
+                 snippet_metadata, redaction_counts, input_chars, mode, int(unseen_code), unseen_named, unseen_terms),
             )
             return cursor.rowcount == 1
 

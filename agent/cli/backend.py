@@ -1333,8 +1333,13 @@ async def _main(startup_started: float):
         approval_resolutions[request_id] = asyncio.create_task(resolve(), name="approval-resolution")
         return True
 
+    # Remember the tier YOLO replaced separately for Work and Minimal.
+    tiers_before_yolo: dict[str, ApprovalTier] = {}
+
     async def _set_approval_tier(tier: ApprovalTier) -> str:
         if tools.approval_tier != tier:
+            if tier == "yolo":
+                tiers_before_yolo["minimal" if minimal_mode.active else "work"] = tools.approval_tier
             tools.approval_tier = tier
             for switch in trial_switches.values():
                 if not switch.done():
@@ -1425,7 +1430,10 @@ async def _main(startup_started: float):
                     evidence, request, scope=scope, denials=auto_denials if no_card else None,
                     bypass_forbidden=request_id not in pending_yolo_approvals or "once" not in approval_offers[request_id],
                 )
-                if action.action == "allow":
+                if evidence.should_shadow_unseen(action.reason):
+                    # For the audit only: the host disposition proceeds without waiting for the prediction.
+                    review = asyncio.create_task(reviewer.evaluate_trial(evidence, permitted), name="approval-unseen-shadow")
+                elif action.action == "allow":
                     disposition.update(model_decision="skipped_rule", final_verdict="allow")
                 elif action.action == "review":
                     switch = asyncio.get_running_loop().create_future()
@@ -5049,14 +5057,17 @@ async def _main(startup_started: float):
                     legacy = head == "/yolo"
                     action = parts[1] if len(parts) == 2 else ("toggle" if legacy and len(parts) == 1 else "")
                     target: ApprovalTier | None = None
-                    if action == "manual" or action == "off":
+                    if action == "manual":
                         target = "manual"
                     elif action == "yolo" or action == "on":
                         target = "yolo"
                     elif action == "auto":
                         target = "auto"
-                    elif action == "toggle":
-                        target = "manual" if tools.yolo else "yolo"
+                    elif action in {"toggle", "off"}:
+                        if tools.yolo:
+                            target = tiers_before_yolo.get("minimal" if minimal_mode.active else "work", "manual")
+                        else:
+                            target = tools.approval_tier if action == "off" else "yolo"
                     if _isolated_mode_blocks_command(
                         c.lower(), bar_active=bar_mode.active,
                         minimal_active=minimal_mode.active, local_active=local_mode.active,

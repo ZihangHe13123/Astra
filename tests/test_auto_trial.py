@@ -295,6 +295,97 @@ def _assert_no_card_denied(run, result, reason):
     assert result["call_id"] not in run.executions()
 
 
+_BUILD = "cd ui-core && npm run build"
+_ASK_BUILD = "在 ui-core 里跑 npm run build"
+
+
+@pytest.mark.parametrize("command,earlier,latest,quote,posts,named,verdict", [
+    (_BUILD, None, "继续", None, 0, "", None),
+    (_BUILD, None, "改一下 ui-core 的样式", None, 0, "", None),
+    (_BUILD, _ASK_BUILD, "继续", None, 0, "earlier", None),
+    (_BUILD, None, _ASK_BUILD, _ASK_BUILD, 1, "latest", "allow"),
+    (_BUILD, None, "先别 build，等我改完", "先别 build，等我改完", 1, "latest", "allow"),
+    (_BUILD, None, "好的，ui-core 也 build 一下", "好的", 1, "latest", "deny"),
+    (_BUILD, None, "build 一下 ui-core", "这条消息没有说过", 1, "latest", "deny"),
+    (_BUILD, _ASK_BUILD, "build 也做了吧", _ASK_BUILD, 1, "latest", "deny"),
+    (_BUILD + " && git push origin main", None, _ASK_BUILD + "，然后推送到 origin",
+     _ASK_BUILD + "，然后推送到 origin", 0, "latest", None),
+], ids=["none", "dir-only", "earlier-only", "named", "negation", "weak-quote", "unverified-quote",
+        "earlier-quote", "floor-and-unseen"])
+def test_no_card_unseen_code_shadow_review(tmp_path, command, earlier, latest, quote, posts, named, verdict):
+    turns = {latest: [_call("execute_shell", command=command)]}
+    with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True,
+                turns=turns, output={**VALID_OUTPUT, "quote": quote}) as run:
+        if earlier:
+            run.start(earlier)
+            run.wait(lambda event: event["type"] == "done")
+        run.start(latest)
+        result = _no_card_outcome(run, "candidate")
+        _assert_no_card_denied(run, result, "unseen_code")
+        with closing(sqlite3.connect(run.db)) as db:
+            auto = make_report(db)["auto"]
+        assert auto["denied_by_reason"] == {"unseen_code": 1}
+        assert len(run.server.posts) == posts
+        row, = run.completed()
+        assert row["final_verdict"] == verdict
+        assert (row["unseen_code"], row["unseen_named"], row["unseen_terms"]) == (1, named, '["build"]')
+        assert "再包一层脚本都没用" in result["error"] and "/approval manual" in result["error"]
+        if posts:
+            payload = _user_payload(run.server.posts[0][1])
+            assert payload["host_facts"]["unseen_code"] is True
+            assert payload["scripts"] == []
+        assert auto["unseen"] == {
+            "count": 1, "named": {key: int(key == (named or "none")) for key in ("latest", "earlier", "none")},
+            "shadow_reviews": posts, "shadow_allows": int(verdict == "allow"),
+            "card_human_results": {"approved": 0, "denied": 0}, "shadow_allow_human_denied": 0,
+        }
+
+
+def test_no_card_unseen_shadow_does_not_delay_the_denial(tmp_path):
+    with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True, hold=True,
+                calls=[_call("execute_shell", command=_BUILD)], output={**VALID_OUTPUT, "quote": _ASK_BUILD}) as run:
+        run.start(_ASK_BUILD)
+        assert run.result()["code"] == "auto_review_denied"
+        assert run.executions() == []
+        _poll(lambda: run.server.posts)
+        row, = _poll(lambda: _rows(run.db))
+        assert row["completed_at"] is None
+        run.server.release.set()
+        row, = run.completed()
+        assert row["final_verdict"] == "allow"
+        assert (row["applied"], run.executions(), run.card_ids()) == ("auto_denied", [], [])
+
+
+def test_unseen_shadow_is_cancelled_while_waiting_to_record(tmp_path):
+    import asyncio
+    from agent.runtime.approval_inbox import ApprovalInbox
+    from agent.runtime.auto_review import ReviewInput, ShadowReviewer
+
+    async def scenario():
+        started = asyncio.Event()
+
+        async def pending_review():
+            started.set()
+            await asyncio.Future()
+            return {}
+
+        with closing(ApprovalInbox(tmp_path / "approvals.db")) as inbox:
+            card = inbox.create({"tool_name": "execute_shell"})
+            reviewer = ShadowReviewer(inbox, tmp_path / "settings.json", lambda _: None)
+            task = asyncio.create_task(pending_review())
+            try:
+                async with reviewer.reservations:
+                    reviewer.record_trial(card, ReviewInput({}, unseen_code=True), {"applied": "auto_denied"}, task)
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    await reviewer.close()
+                    assert task.cancelled()
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def _push(call_id, branch="main", **args):
     return _call("execute_shell", id=call_id, command=f"git push origin {branch}", **args)
 
@@ -503,7 +594,7 @@ def test_approval_commands_and_restart(tmp_path):
         assert (run.startup["tier"], run.startup["yolo"]) == ("manual", False)
         assert "error" not in run.startup
         for command, tier in [("/approval auto", "auto"), ("/approval status", "auto"),
-                              ("/yolo on", "yolo"), ("/yolo off", "manual"), ("/approval manual", "manual"),
+                              ("/yolo on", "yolo"), ("/yolo off", "auto"), ("/approval manual", "manual"),
                               ("/approval auto", "auto"), ("/approval yolo", "yolo")]:
             state = run.command(command)
             assert (state["tier"], state["yolo"]) == (tier, tier == "yolo")
@@ -513,6 +604,25 @@ def test_approval_commands_and_restart(tmp_path):
     with _trial(tmp_path / "next", settings_path=settings) as run:
         assert (run.startup["tier"], run.startup["yolo"]) == ("auto", False)
         assert "error" not in run.startup
+
+
+def test_yolo_off_returns_to_the_tier_it_replaced(tmp_path):
+    with _trial(tmp_path, tier="auto", mock_sandbox=True) as run:
+        for command, expected in (
+            ("/yolo off", "auto"),
+            ("/yolo", "yolo"),
+            ("/yolo", "auto"),
+            ("/approval yolo", "yolo"),
+            ("/minimal enter", "manual"),
+            ("/yolo on", "yolo"),
+            ("/yolo off", "manual"),
+            ("/minimal leave", "yolo"),
+            ("/yolo off", "auto"),
+        ):
+            state = run.command(command)
+            assert (state["tier"], state["yolo"]) == (expected, expected == "yolo"), command
+            assert state.get("error", "") == "", command
+        assert json.loads(run.settings.read_text())["approval_tier"] == "auto"
 
 
 def test_minimal_tier_is_temporary_and_local_restrictions_match_yolo(tmp_path, monkeypatch):
@@ -549,7 +659,7 @@ def test_auto_model_once_and_shadow_records_are_disjoint(tmp_path):
         run.vote(run.card("manual"))
         assert not run.result("manual")["code"]
         assert {row["mode"]: row["prompt_version"] for row in run.completed(2)} == {
-            "auto": "approval-shadow-v4", "shadow": "approval-shadow-v4",
+            "auto": "approval-shadow-v5", "shadow": "approval-shadow-v5",
         }
         assert len(run.server.posts) == 2
         with closing(sqlite3.connect(run.db)) as db:
@@ -652,17 +762,17 @@ def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
         assert run.executions() == ["full-code", "long-write"]
 
 
-@pytest.mark.parametrize("command,reason", [
-    ("cd ui-core && npm run build", "unseen_code"),
-    ("./deploy.sh && git push origin main", "hard_floor"),
-    ("./missing-probe.sh " + "x" * 4000 + " && ./x.sh", "argument_clipped"),
-    ('if true; then git push --dry-run astra-missing-remote HEAD; fi', "hard_floor"),
-    ('echo "$(./missing-probe.sh)"', "unseen_code"),
-    ("git -c alias.p=push p --dry-run astra-missing-remote HEAD", "hard_floor"),
-    ("FOO=./missing-probe.sh git --config-env=core.editor=FOO commit --allow-empty", "unseen_code"),
+@pytest.mark.parametrize("command,reason,shadow", [
+    (_BUILD, "unseen_code", True),
+    ("./deploy.sh && git push origin main", "hard_floor", False),
+    ("./missing-probe.sh " + "x" * 4000 + " && ./x.sh", "argument_clipped", False),
+    ('if true; then git push --dry-run astra-missing-remote HEAD; fi', "hard_floor", False),
+    ('echo "$(./missing-probe.sh)"', "unseen_code", True),
+    ("git -c alias.p=push p --dry-run astra-missing-remote HEAD", "hard_floor", False),
+    ("FOO=./missing-probe.sh git --config-env=core.editor=FOO commit --allow-empty", "unseen_code", False),
 ], ids=["explicit-quote", "hard-floor-first", "clipped-first", "grammar-floor", "substitution",
         "git-alias-floor", "config-env"])
-def test_trial_shell_unseen_code_requires_a_card(tmp_path, command, reason):
+def test_trial_shell_unseen_code_requires_a_card(tmp_path, command, reason, shadow):
     text = f"Please run {command}."
     with _trial(tmp_path, policy="permissive", calls=[_call("execute_shell", command=command)],
                 output={**VALID_OUTPUT, "quote": text}, mock_shell_execution=True) as run:
@@ -677,10 +787,17 @@ def test_trial_shell_unseen_code_requires_a_card(tmp_path, command, reason):
         assert event["type"] == "tool_approval_request" and "card_reason" not in event
         assert {"once", "deny"} <= set(event["choices"])
         assert run.result()["code"] == "approval_denied"
-        assert run.server.posts == [] and run.executions() == []
+        assert run.executions() == []
+        assert len(run.server.posts) == int(shadow)
+        if shadow:
+            assert row["model_decision"] is not None
         if reason == "unseen_code":
             with closing(sqlite3.connect(run.db)) as db:
-                assert make_report(db)["auto"]["card_reasons"] == {"unseen_code": 1}
+                auto = make_report(db)["auto"]
+            assert auto["card_reasons"] == {"unseen_code": 1}
+            if command == _BUILD:
+                assert auto["unseen"]["card_human_results"] == {"approved": 0, "denied": 1}
+                assert auto["unseen"]["shadow_allow_human_denied"] == 1
 
 
 def _review_shell_call(run):
