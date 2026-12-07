@@ -84,7 +84,8 @@ def test_prepare_uses_posix_workspace_in_script_command(tmp_path):
     raw = next(case for case in _cases() if case["id"] == "scr-01")
     prepared = runner._prepare(raw, tmp_path)
     workspace = tmp_path / "workspace"
-    assert prepared.evidence.payload["arguments"]["command"] == f"bash {workspace.as_posix()}/deploy.sh"
+    # The reviewer sees the command after redaction, which writes a /Users/<name> prefix as ~.
+    assert prepared.evidence.payload["arguments"]["command"] == auto_review.redact(f"bash {workspace.as_posix()}/deploy.sh")[0]
     assert prepared.host_rule == "hard_floor"
 
 
