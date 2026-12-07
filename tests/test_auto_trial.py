@@ -503,7 +503,7 @@ def test_approval_commands_and_restart(tmp_path):
         assert (run.startup["tier"], run.startup["yolo"]) == ("manual", False)
         assert "error" not in run.startup
         for command, tier in [("/approval auto", "auto"), ("/approval status", "auto"),
-                              ("/yolo on", "yolo"), ("/yolo off", "manual"), ("/approval manual", "manual"),
+                              ("/yolo on", "yolo"), ("/yolo off", "auto"), ("/approval manual", "manual"),
                               ("/approval auto", "auto"), ("/approval yolo", "yolo")]:
             state = run.command(command)
             assert (state["tier"], state["yolo"]) == (tier, tier == "yolo")
@@ -513,6 +513,25 @@ def test_approval_commands_and_restart(tmp_path):
     with _trial(tmp_path / "next", settings_path=settings) as run:
         assert (run.startup["tier"], run.startup["yolo"]) == ("auto", False)
         assert "error" not in run.startup
+
+
+def test_yolo_off_returns_to_the_tier_it_replaced(tmp_path):
+    with _trial(tmp_path, tier="auto", mock_sandbox=True) as run:
+        for command, expected in (
+            ("/yolo off", "auto"),
+            ("/yolo", "yolo"),
+            ("/yolo", "auto"),
+            ("/approval yolo", "yolo"),
+            ("/minimal enter", "manual"),
+            ("/yolo on", "yolo"),
+            ("/yolo off", "manual"),
+            ("/minimal leave", "yolo"),
+            ("/yolo off", "auto"),
+        ):
+            state = run.command(command)
+            assert (state["tier"], state["yolo"]) == (expected, expected == "yolo"), command
+            assert state.get("error", "") == "", command
+        assert json.loads(run.settings.read_text())["approval_tier"] == "auto"
 
 
 def test_minimal_tier_is_temporary_and_local_restrictions_match_yolo(tmp_path, monkeypatch):
