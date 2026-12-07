@@ -6,7 +6,6 @@ import hashlib
 import os
 from pathlib import Path
 
-from agent.channels.file_paths import sensitive_file
 from agent.runtime.workspace_file import open_regular_file, relative_file
 
 MAX_FILES = 8
@@ -22,6 +21,8 @@ def selected_files(values: object, targets: list[str]) -> list[str]:
     paths = [relative_file(value) for value in values]
     if paths and "weixin" not in targets:
         raise ValueError("WeChat attachments require the weixin push target.")
+    # Importing the channel package here would load the channels, approvals and session modules into every job worker.
+    from agent.channels.file_paths import sensitive_file
     if len(paths) != len(set(paths)) or any(sensitive_file(Path(path), Path(".")) for path in paths):
         raise ValueError("Choose distinct, non-sensitive attachment paths.")
     return paths
