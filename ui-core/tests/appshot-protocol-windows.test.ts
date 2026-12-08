@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { parseAppshotManifest, parseAppshotMessage } from "./appshot-protocol.js";
+import { parseAppshotManifest, parseAppshotMessage } from "../src/appshot/protocol.js";
 import { parseWindowsAppshotManifest, parseWindowsAppshotMessage, WindowsAppshotFrameDecoder,
-  parseWindowsAppshotBrokerMessage, encodeWindowsAppshotMessage } from "./appshot-protocol-windows.js";
+  parseWindowsAppshotBrokerMessage, encodeWindowsAppshotMessage } from "../src/appshot/protocol-windows.js";
 
 const cases = JSON.parse(readFileSync(new URL(
   "../../native/appshot-core/Tests/Fixtures/appshot_protocol_cases_v2.json", import.meta.url

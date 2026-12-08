@@ -33,19 +33,21 @@ if (existsSync("../hold-builds")) {
   writeFileSync("../build-held", "");
   while (existsSync("../hold-builds")) await new Promise(resolve => setTimeout(resolve, 50));
 }
-mkdirSync("dist", { recursive: true });
+mkdirSync("dist/node/appshot", { recursive: true });
 writeFileSync("dist/protocol.js", source);
+writeFileSync("dist/node/appshot/client.js", readFileSync("node/appshot/client.ts", "utf8"));
 if (source.includes("does not compile")) { console.error("src/protocol.ts: does not compile"); process.exit(2); }
 """
-# The desktop's build: one bundle of its own source, the shared core's build and the terminal client's module.
+# The desktop bundles its own source, shared protocol and the compiled Node adapter.
 # Like the real script, it builds the shared core again first.
 GUI_BUILD = """
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 appendFileSync("../builds.log", "ui-gui\\n");
-mkdirSync("../ui-core/dist", { recursive: true });
+mkdirSync("../ui-core/dist/node/appshot", { recursive: true });
 writeFileSync("../ui-core/dist/protocol.js", readFileSync("../ui-core/src/protocol.ts", "utf8"));
+writeFileSync("../ui-core/dist/node/appshot/client.js", readFileSync("../ui-core/node/appshot/client.ts", "utf8"));
 const bundle = ["src/main.ts", "index.html", "phone-public/sw.js", "../ui-core/dist/protocol.js",
-  "../ui-tui/src/appshot-client.ts"].map(name => readFileSync(name, "utf8")).join("");
+  "../ui-core/dist/node/appshot/client.js"].map(name => readFileSync(name, "utf8")).join("");
 for (const folder of ["dist/renderer", "dist/phone"]) mkdirSync(folder, { recursive: true });
 for (const name of ["dist/main.cjs", "dist/preload.cjs", "dist/renderer/index.html", "dist/phone/bridge.js"])
   writeFileSync(name, bundle);
@@ -79,7 +81,7 @@ dependencies.python_health = lambda install: None
 raise SystemExit(cli.main(sys.argv[2:], root=Path(sys.argv[1])))
 """
 DESKTOP_SOURCES = ("ui-gui/src/main.ts", "ui-gui/index.html", "ui-gui/phone-public/sw.js",
-                   "ui-core/src/protocol.ts", "ui-tui/src/appshot-client.ts")
+                   "ui-core/src/protocol.ts", "ui-core/node/appshot/client.ts")
 
 
 def write(path: Path, text: str) -> None:
@@ -105,7 +107,7 @@ def checkout(tmp_path, monkeypatch):
     write(root / "ui-core/src/protocol.ts", "core 1\n")
     package(root / "ui-tui", "node -e 0")
     write(root / "ui-tui/src/index.tsx", "// the terminal interface\n")
-    write(root / "ui-tui/src/appshot-client.ts", "appshot 1\n")
+    write(root / "ui-core/node/appshot/client.ts", "appshot 1\n")
     write(root / "ui-tui/node_modules/tsx/dist/cli.mjs", INTERFACE)
     package(root / "ui-gui", "node build.mjs")
     write(root / "ui-gui/build.mjs", GUI_BUILD)
@@ -407,14 +409,14 @@ def test_the_desktop_is_rebuilt_from_changed_sources_before_its_window_opens(des
     capfd.readouterr()
     assert cli.main(["--gui"], root=desktop.root) == 0
     # The shared core comes first: the desktop's bundle takes it from that build.
-    assert builds(desktop) == (["ui-core", "ui-gui"] if name == "core" else ["ui-gui"])
+    assert builds(desktop) == (["ui-core", "ui-gui"] if name in {"core", "appshot"} else ["ui-gui"])
     assert started(desktop, "desktop") == desktop_bundle(**{name: 2})
     captured = capfd.readouterr()
     assert "the build of ui-gui does not match its source" in captured.err
     assert "Astra desktop opened" in captured.out
     assert active_instances(desktop) == []
     assert cli.main(["--gui"], root=desktop.root) == 0
-    assert builds(desktop) == (["ui-core", "ui-gui"] if name == "core" else ["ui-gui"])
+    assert builds(desktop) == (["ui-core", "ui-gui"] if name in {"core", "appshot"} else ["ui-gui"])
 
 
 def test_an_open_desktop_keeps_the_build_it_loads_from(desktop, capfd):
@@ -538,5 +540,10 @@ def test_every_tracked_interface_source_is_one_the_launcher_follows():
     not_read = [name for name in tracked if name and name not in followed
                 and "/tests/" not in name and not name.endswith(".md")]
     assert not_read == []
-    # The desktop bundles modules of the terminal client, and whatever they import.
-    assert "ui-tui/src/appshot-client.ts" in followed
+
+
+def test_terminal_source_edit_leaves_desktop_build_current(desktop):
+    write(desktop.root / "ui-tui/src/index.tsx", "// terminal-only change\n")
+    assert cli.main(["--gui"], root=desktop.root) == 0
+    assert started(desktop, "desktop") == desktop_bundle()
+    assert builds(desktop) == []

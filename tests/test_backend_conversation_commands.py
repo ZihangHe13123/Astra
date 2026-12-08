@@ -251,9 +251,35 @@ def test_fixture_context_is_not_exported_to_work_handoff(monkeypatch):
     assert saved == []
 
 
+def test_reset_opens_a_fresh_local_session_and_restores_the_parked_work_history(protocol):
+    protocol.send({"type": "message", "text": "keep this work turn"})
+    _completed_turn(protocol)
+    _command(protocol, "/fixture original")
+    protocol.send({"type": "message", "text": "local turn"})
+    _completed_turn(protocol)
+
+    start = len(protocol.seen)
+    _command(protocol, "/reset")
+    events = protocol.seen[start:]
+    assert next(e for e in events if e["type"] == "history")["messages"] == []
+    mode = next(e for e in events if e["type"] == "mode_info")
+    assert mode["mode"] == "local" and mode["local_session"] and mode["local_session"] != "original"
+    sessions = next(e for e in events if e["type"] == "local_mode_info")["sessions"]
+    assert any(s["name"] == "original" and not s["current"] for s in sessions)
+
+    start = len(protocol.seen)
+    _command(protocol, "/fixture leave")
+    history = next(e for e in protocol.seen[start:] if e["type"] == "history")
+    assert [m["content"] for m in history["messages"] if m["role"] == "user"] == ["keep this work turn"]
+
+
 @pytest.mark.parametrize("protocol", ["public"], indirect=True)
 def test_public_backend_has_no_local_mode_command(protocol):
     info = protocol.wait(lambda e: e.get("type") == "local_mode_info")
     assert info["definition"] is None and info["sessions"] == []
+    start = len(protocol.seen)
     _command(protocol, "/fixture")
+    replies = [e for e in protocol.seen[start:] if e["type"] in {"tool_result", "done"}]
+    assert [e["type"] for e in replies] == ["tool_result", "done"]
+    assert replies[0]["name"] == "command" and "Unknown command" in replies[0]["error"]
     assert not any(e.get("type") == "mode_info" and e.get("mode") == "local" for e in protocol.seen)

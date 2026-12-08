@@ -13,7 +13,11 @@ on:
       - 'agent/runtime/session_recall.py'
       - 'agent/runtime/context_index/embedding_worker.py'
       - 'agent/cli/environment.py'
-      - 'agent/cli/backend.py'
+      - 'agent/cli/backend*.py'
+      - 'tests/test_backend_protocol_dispatch.py'
+      - 'agent/sandbox/router.py'
+      - 'tests/test_backend_deferred_sandbox.py'
+      - 'tests/test_sandbox_switching.py'
       - 'agent/cli/models.py'
       - 'agent/cli/model_catalog.py'
       - 'agent/cli/connections.py'
@@ -21,12 +25,21 @@ on:
       - 'tests/test_backend_provider_connections.py'
       - 'agent/runtime/subagent_*.py'
       - 'agent/runtime/session_store.py'
+      - 'agent/runtime/history_receipts.py'
       - 'agent/runtime/file_change_time.py'
       - 'agent/runtime/instance_lock.py'
       - 'tests/test_instance_lock.py'
       - 'agent/ui/history_index.py'
       - 'tests/test_file_change_time.py'
       - 'tests/test_gui_history_index.py'
+      - 'tests/test_history_append_index.py'
+      - 'agent/runtime/task_store.py'
+      - 'tests/test_task_store_lifetime.py'
+      - 'agent/runtime/conversation_branches.py'
+      - 'tests/test_conversation_branches.py'
+      - 'agent/runtime/token_estimator.py'
+      - 'tests/test_token_estimator_strings.py'
+      - 'tests/test_channel_single_writer.py'
       - 'agent/runtime/agent_team.py'
       - 'agent/runtime/worker.py'
       - 'agent/runtime/tools/delegate.py'
@@ -102,7 +115,11 @@ on:
       - 'agent/runtime/session_recall.py'
       - 'agent/runtime/context_index/embedding_worker.py'
       - 'agent/cli/environment.py'
-      - 'agent/cli/backend.py'
+      - 'agent/cli/backend*.py'
+      - 'tests/test_backend_protocol_dispatch.py'
+      - 'agent/sandbox/router.py'
+      - 'tests/test_backend_deferred_sandbox.py'
+      - 'tests/test_sandbox_switching.py'
       - 'agent/cli/models.py'
       - 'agent/cli/model_catalog.py'
       - 'agent/cli/connections.py'
@@ -110,12 +127,21 @@ on:
       - 'tests/test_backend_provider_connections.py'
       - 'agent/runtime/subagent_*.py'
       - 'agent/runtime/session_store.py'
+      - 'agent/runtime/history_receipts.py'
       - 'agent/runtime/file_change_time.py'
       - 'agent/runtime/instance_lock.py'
       - 'tests/test_instance_lock.py'
       - 'agent/ui/history_index.py'
       - 'tests/test_file_change_time.py'
       - 'tests/test_gui_history_index.py'
+      - 'tests/test_history_append_index.py'
+      - 'agent/runtime/task_store.py'
+      - 'tests/test_task_store_lifetime.py'
+      - 'agent/runtime/conversation_branches.py'
+      - 'tests/test_conversation_branches.py'
+      - 'agent/runtime/token_estimator.py'
+      - 'tests/test_token_estimator_strings.py'
+      - 'tests/test_channel_single_writer.py'
       - 'agent/runtime/agent_team.py'
       - 'agent/runtime/worker.py'
       - 'agent/runtime/tools/delegate.py'
@@ -242,6 +268,7 @@ jobs:
           tests/test_session_recall.py tests/test_session_recall_selftest.py tests/test_instance_lock.py
           tests/test_backend_handshake.py tests/test_cross_platform_examples.py tests/test_production_foundations.py
           tests/test_public_image_boundary.py
+          tests/test_sandbox_switching.py tests/test_backend_deferred_sandbox.py tests/test_backend_protocol_dispatch.py
           tests/test_self_protection.py tests/test_graceful_restart.py tests/test_session_wakeup.py
           tests/test_runtime_maintenance.py
           tests/test_browser_upload.py tests/test_backend_conversation_commands.py
@@ -249,7 +276,9 @@ jobs:
           tests/test_tool_preparation.py tests/test_stream_inspection.py tests/test_gui_session_log.py
           tests/test_codex_provider.py tests/test_codex_stream_recovery.py tests/test_provider_errors.py
           tests/test_model_context_budget.py tests/test_backend_provider_connections.py
-          tests/test_file_change_time.py tests/test_gui_history_index.py
+          tests/test_file_change_time.py tests/test_gui_history_index.py tests/test_history_append_index.py
+          tests/test_task_store_lifetime.py tests/test_conversation_branches.py tests/test_token_estimator_strings.py
+          tests/test_channel_single_writer.py::test_minimal_reset_waits_for_the_save_of_a_finished_reply
           tests/test_backend_task_protocol.py::test_backend_exposes_tasks_command_without_blocking_protocol
           tests/test_backend_task_protocol.py::test_protocol_fixture_drains_stderr_during_startup
           tests/test_backend_task_protocol.py::test_protocol_fixture_keeps_startup_failure_diagnostics

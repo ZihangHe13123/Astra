@@ -91,7 +91,7 @@ if ($fileTestRoot) {
 }
 if ($Consumer) {
     $repository = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-    Push-Location (Join-Path $repository 'ui-tui')
+    Push-Location (Join-Path $repository 'ui-core')
     try {
         & node --import tsx (Join-Path $repository 'tests\fixtures\appshot_windows_consumer.mts') $helperPath $repository
         if ($LASTEXITCODE -ne 0) { throw 'Windows native/Node consumer test failed.' }
@@ -99,7 +99,7 @@ if ($Consumer) {
 }
 if ($Daemon) {
     $repository = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-    Push-Location (Join-Path $repository 'ui-tui')
+    Push-Location (Join-Path $repository 'ui-core')
     try {
         & node --import tsx (Join-Path $repository 'tests\fixtures\appshot_windows_daemon.mts') $helperPath $repository
         if ($LASTEXITCODE -ne 0) { throw 'Windows production daemon test failed.' }

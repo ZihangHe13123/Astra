@@ -133,26 +133,45 @@ def _dated(message: dict) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
-def _complete_tools(messages: list[dict]) -> bool:
-    pending: set[str] = set()
-    for message in messages:
+class _ToolPrefixScan:
+    """Check increasing prefix lengths, retaining unresolved call IDs between queries."""
+
+    def __init__(self, messages: list[dict]):
+        self._messages = messages
+        self.position = 0
+        self._pending: set[str] = set()
+        self._valid = True
+
+    def complete_before(self, stop: int) -> bool:
+        # A pending batch can still finish. A protocol violation invalidates every longer prefix.
+        while self.position < stop and self._valid:
+            message = self._messages[self.position]
+            self.position += 1
+            self._valid = self._consume(message)
+        return self._valid and not self._pending
+
+    def _consume(self, message: dict) -> bool:
         calls = message.get("tool_calls")
         if calls:
-            if pending or not isinstance(calls, list):
+            if self._pending or not isinstance(calls, list):
                 return False
             for call in calls:
                 key = call.get("id") if isinstance(call, dict) else None
-                if not isinstance(key, str) or not key or key in pending:
+                if not isinstance(key, str) or not key or key in self._pending:
                     return False
-                pending.add(key)
+                self._pending.add(key)
         elif message.get("role") == "tool":
             key = message.get("tool_call_id")
-            if key not in pending:
+            if key not in self._pending:
                 return False
-            pending.remove(key)
-        elif pending:
+            self._pending.remove(key)
+        elif self._pending:
             return False
-    return not pending
+        return True
+
+
+def _complete_tools(messages: list[dict]) -> bool:
+    return _ToolPrefixScan(messages).complete_before(len(messages))
 
 
 def _tool_bindings(messages: list[dict]) -> list[tuple[str, str]]:
@@ -179,6 +198,7 @@ def _targets(messages: list[dict]) -> list[tuple[int, int]]:
             return False
         return True
 
+    tools = _ToolPrefixScan(messages)
     anchors = [index for index, message in enumerate(messages) if boundary(message)]
     for ordinal, start in enumerate(anchors):
         if not _user(messages[start]):
@@ -189,7 +209,7 @@ def _targets(messages: list[dict]) -> list[tuple[int, int]]:
                    and (messages[index].get("_meta") or {}).get("type") != "reasoning_context"]
         if replies:
             reply = replies[-1]
-            if not messages[reply].get("tool_calls") and _text(messages[reply]).strip() and _complete_tools(messages[:reply]):
+            if not messages[reply].get("tool_calls") and _text(messages[reply]).strip() and tools.complete_before(reply):
                 result.append((start, reply))
     return result
 
@@ -455,7 +475,8 @@ class ConversationBranches:
             reply = source_ref["index"]
             if reply >= len(messages) or message_source_ref(messages[reply], reply) != source_ref:
                 raise BranchConflict("Reply changed or was compacted; refresh before regenerating")
-            anchor = next((user for user, final in _targets(messages) if final == reply), None)
+            targets = _targets(messages)
+            anchor = next((user for user, final in targets if final == reply), None)
             if anchor is None:
                 raise BranchConflict("Only a complete final reply can be regenerated")
             from .context import normalize_replay_messages
@@ -476,7 +497,7 @@ class ConversationBranches:
             same_anchor_count = sum(
                 message_source_ref(messages[user], user)["digest"] == user_digest
                 and message_source_ref(messages[final], final)["digest"] == source_ref["digest"]
-                for user, final in _targets(messages)
+                for user, final in targets
             )
             position = None
             for index, choice in enumerate(choices):

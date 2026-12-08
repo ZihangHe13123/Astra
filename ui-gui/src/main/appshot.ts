@@ -1,12 +1,12 @@
 /** Desktop adapter over the existing, verified native broker transport.
  * No Ink components are imported. Offers are pinned to a runtime before ACK.
  */
-import { AppshotClient, type AppshotConsumer } from "../../../ui-tui/src/appshot-client.js";
-import { productionWindowsAppshotDependencies } from "../../../ui-tui/src/appshot-windows.js";
-import { runAppshotCommand } from "../../../ui-tui/src/appshot-commands.js";
-import { appendAppshot, appshotCount, appshotSubmission, emptyDraft, freezeAppshotSubmission,
-  revokeAppshots, settleAppshotSubmission, validateAppshotOffer,
-  type AppshotInputOffer, type AppshotInputState } from "../../../ui-tui/src/appshot-input.js";
+import { AppshotClient, productionWindowsAppshotDependencies, validateAppshotOffer } from "@astra/ui-core/node/appshot";
+import {
+  appendAppshot, appshotCount, appshotSubmission, emptyDraft, freezeAppshotSubmission,
+  revokeAppshots, runAppshotCommand, settleAppshotSubmission,
+  type AppshotConsumer, type AppshotInputOffer, type AppshotInputState,
+} from "@astra/ui-core/appshot";
 import type { UIEvent } from "@astra/ui-core/session-state";
 
 export class DesktopAppshot {

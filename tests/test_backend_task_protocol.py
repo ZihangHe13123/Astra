@@ -1141,7 +1141,7 @@ def test_protocol_fixture_does_not_schedule_a_traceback_watchdog(tmp_path: Path)
 class _OneToolCallHandler(_SlowOpenAIHandler):
     """A model that makes the server's ``call`` (a tool name and its arguments) once, then answers.
 
-    The server keeps the names of the tools the conversation offered in ``offered``.
+    Set ``call`` to None for a text-only reply. The server records offered tool names in ``offered``.
     """
 
     def do_POST(self):
@@ -1153,7 +1153,7 @@ class _OneToolCallHandler(_SlowOpenAIHandler):
                                      "message": {"role": "assistant", "content": "ok"}}]})
             return
         self.server.offered = [tool["function"]["name"] for tool in payload["tools"]]
-        if any(message.get("role") == "tool" for message in payload.get("messages") or []):
+        if self.server.call is None or any(message.get("role") == "tool" for message in payload.get("messages") or []):
             delta, finish = {"content": "checked"}, "stop"
         else:
             name, arguments = self.server.call

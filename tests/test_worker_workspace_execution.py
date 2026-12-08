@@ -214,7 +214,8 @@ def test_rebinding_docker_keeps_isolation_and_maps_selected_host_tree(tmp_path):
     assert child.container_name != base.container_name
 
 
-def test_capability_preflight_and_static_evidence_do_not_claim_execution(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pending", [False, True])
+def test_capability_preflight_and_static_evidence_do_not_claim_execution(tmp_path, monkeypatch, pending):
     class StaticReview:
         calls = 0
 
@@ -231,6 +232,13 @@ def test_capability_preflight_and_static_evidence_do_not_claim_execution(tmp_pat
         (tmp_path / "previous-test.txt").write_text('Tests passed. {"exit_code": 0}\n')
         registry = ToolRegistry()
         sandbox = LocalSandbox(workdir=str(tmp_path))
+        if pending:
+            from agent.sandbox.router import SandboxRouter
+            sandbox = SandboxRouter(None, workdir=str(tmp_path), local_factory=lambda: LocalSandbox(workdir=str(tmp_path)),
+                                    docker_factory=lambda: pytest.fail("read-only delegate constructed Docker"))
+            async def unexpected_probe():
+                pytest.fail("read-only delegate probed Docker")
+            monkeypatch.setattr("agent.sandbox.router._docker_available", unexpected_probe)
         register_file_tools(registry, workdir=str(tmp_path), sandbox=sandbox)
         register_code_tools(registry, sandbox)
         manager = ProcessManager(artifact_dir=tmp_path / "processes")
@@ -252,6 +260,9 @@ def test_capability_preflight_and_static_evidence_do_not_claim_execution(tmp_pat
         assert not started["error"]
         process_id = json.loads(started["output"])["process_id"]
         process = manager.get(process_id)
+        if pending:
+            assert process.metadata["execution_binding"]["environment"] == "auto"
+            assert process.metadata["execution_binding"]["shell_cwd"] is None
         await manager.wait(process, 3000)
         await asyncio.sleep(0)
         expected = {

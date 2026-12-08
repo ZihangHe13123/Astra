@@ -12,6 +12,7 @@ from pathlib import Path
 
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.local import LocalSandbox
+from agent.sandbox.router import SandboxRouter
 from ..hook_config import install_project_hooks
 from ..tool_execution import ExecutionFailure, ExecutionResult, PartialResult
 from ..execution_limits import COMMAND_FOREGROUND_MAX_MS, POLL_MAX_MS, validate_wait_ms
@@ -132,6 +133,7 @@ def register_code_tools(
     task_store=None,
     on_process_event=None,
 ):
+    bind_execution = sandbox.bind_execution if isinstance(sandbox, SandboxRouter) else None
     # Declarative project hooks are installed once with the core coding tools.
     # They cannot run arbitrary shell; see runtime.hook_config.
     if not getattr(registry, "_project_hooks_loaded", False):
@@ -781,7 +783,7 @@ def register_code_tools(
             },
             **approval_justification_schema(),
         }, "required": ["code"]},
-        fn=_execute_python, sandboxed=True, risk="execute", approval="on_risk", group="code",
+        fn=_execute_python, sandboxed=True, risk="execute", approval="on_risk", group="code", bind_execution=bind_execution,
         # The selected sandbox already owns timeout/cancellation. A second
         # registry-level 30s deadline used to cut off a configured 60s run.
         timeout=None,
@@ -792,7 +794,8 @@ def register_code_tools(
         approval_justification=True,
     ))
     from .notebook import register_notebook_tools
-    register_notebook_tools(registry, _execute_python, _python_permission_check, _host_permission_grant)
+    register_notebook_tools(registry, _execute_python, _python_permission_check, _host_permission_grant,
+                            bind_execution=bind_execution)
 
     shell_description = (
         "Run a shell command and return stdout/stderr. Long runs return a process_id "
@@ -853,7 +856,7 @@ def register_code_tools(
             },
             **approval_justification_schema(),
         }, "required": ["command"]},
-        fn=_execute_shell, sandboxed=True, risk="execute", approval="on_risk", group="code",
+        fn=_execute_shell, sandboxed=True, risk="execute", approval="on_risk", group="code", bind_execution=bind_execution,
         timeout=None,
         manual_approval_check=lambda args: _ui_script_request(args, _shell_permission_check),
         permission_check=_shell_permission_check,

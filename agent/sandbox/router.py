@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import sys
 from collections.abc import Callable
+from contextlib import suppress
+from contextvars import ContextVar
 
+from ..runtime.process_env import hidden_process_creationflags
 from .base import OutputCallback, Sandbox
 from .docker import DockerSandbox
 from .local import LocalSandbox
@@ -16,20 +19,46 @@ class SandboxRouter(Sandbox):
 
     def __init__(
         self,
-        initial: Sandbox,
+        initial: Sandbox | None,
         *,
         local_factory: Callable[[], LocalSandbox],
         docker_factory: Callable[[], DockerSandbox],
+        timeout: int = 30,
+        workdir: str = ".",
+        warn: Callable[[str], None] | None = None,
     ):
         self._local_factory = local_factory
         self._docker_factory = docker_factory
         self._sandboxes: dict[str, Sandbox] = {}
         self._sidecar_lock = asyncio.Lock()
-        mode = self._mode_for(initial)
-        self._sandboxes[mode] = initial
-        self._mode = mode
-        self.timeout = getattr(initial, "timeout", 30)
-        self.workdir = getattr(initial, "workdir", ".")
+        self._mode = "auto" if initial is None else self._mode_for(initial)
+        if initial is not None:
+            self._sandboxes[self._mode] = initial
+        self.timeout = getattr(initial, "timeout", timeout)
+        self.workdir = getattr(initial, "workdir", workdir)
+        self._warn = warn
+        self._automatic = initial is None
+        self._auto_mode: str | None = None
+        self._probe: asyncio.Task[None] | None = None
+        self._bound: ContextVar[Sandbox | None] = ContextVar("sandbox_for_tool_call", default=None)
+        self._closed = False
+
+    @classmethod
+    async def from_startup_mode(
+        cls, mode: str, *, timeout: int, workdir: str, local_factory: Callable[[], LocalSandbox],
+        docker_factory: Callable[[], DockerSandbox], warn: Callable[[str], None],
+    ) -> SandboxRouter:
+        initial: Sandbox | None = None
+        if mode == "true":
+            if await _docker_available():
+                initial = docker_factory()
+            else:
+                warn("Docker requested but not available. Using local sandbox.")
+                initial = local_factory()
+        elif mode == "false" or sys.platform == "win32":
+            initial = local_factory()
+        return cls(initial, local_factory=local_factory, docker_factory=docker_factory,
+                   timeout=timeout, workdir=workdir, warn=warn)
 
     @staticmethod
     def _mode_for(sandbox: Sandbox) -> str:
@@ -37,24 +66,80 @@ class SandboxRouter(Sandbox):
 
     @property
     def mode(self) -> str:
-        return self._mode
+        return (self._auto_mode or "auto") if self._mode == "auto" else self._mode
 
     @property
     def enabled(self) -> bool:
-        return self._mode == "docker"
+        return self.mode == "docker"
 
     @property
     def current(self) -> Sandbox:
-        return self._sandboxes[self._mode]
+        bound = self._bound.get()
+        if bound is not None:
+            return bound
+        # Metadata-only consumers can read the router's workdir and timeout
+        # before selection. All execution goes through resolve().
+        return self if self.mode == "auto" else self._sandboxes[self.mode]
 
     @property
     def description(self) -> str:
+        if self.mode == "auto":
+            return "Automatic sandbox (selection pending first use)"
         if self.enabled:
             return "DockerSandbox (ON; isolated container)"
         return "LocalSandbox (OFF; guarded host execution)"
 
+    def _backend(self, mode: str) -> Sandbox:
+        if mode not in self._sandboxes:
+            self._sandboxes[mode] = self._docker_factory() if mode == "docker" else self._local_factory()
+        return self._sandboxes[mode]
+
+    async def _select_auto(self) -> None:
+        mode = "local"
+        if await _docker_available():
+            try:
+                result = await self._backend("docker").execute_python("print('ok')")
+                if result.get("exit_code") == 0:
+                    mode = "docker"
+                elif self._warn:
+                    self._warn(f"Docker Python test failed: {str(result.get('error') or 'unknown')[:60]}")
+            except Exception as exc:
+                if self._warn:
+                    self._warn(f"Docker init error: {exc}")
+        elif self._warn:
+            self._warn("Docker not available, using local sandbox.")
+        self._backend(mode)
+        # A concurrent explicit switch owns _mode. Cache only the auto decision.
+        self._auto_mode = mode
+
+    async def resolve(self) -> Sandbox:
+        if self._closed:
+            raise RuntimeError("Sandbox router is closed")
+        if self.current is self:
+            if self._probe is None or self._probe.cancelled():
+                self._probe = asyncio.create_task(self._select_auto())
+            probe = self._probe
+            try:
+                await asyncio.shield(probe)
+            except Exception:
+                if self._probe is probe:
+                    self._probe = None
+                raise
+            if self._closed:
+                raise RuntimeError("Sandbox router is closed")
+        return self.current
+
+    async def bind_execution(self) -> Callable[[], None]:
+        """Keep resource approval, process supervision and execution on the same backend."""
+        token = self._bound.set(await self.resolve())
+        return lambda: self._bound.reset(token)
+
     def switch(self, mode: str) -> str:
         normalized = mode.strip().lower()
+        if normalized == "auto" and self._automatic:
+            # An isolated conversation mode may restore a still-pending choice.
+            self._mode = "auto"
+            return self.mode
         aliases = {
             "on": "docker",
             "true": "docker",
@@ -67,28 +152,27 @@ class SandboxRouter(Sandbox):
         selected = aliases.get(normalized)
         if selected is None:
             raise ValueError("Sandbox mode must be on/off (aliases: docker/local/host)")
-        if selected not in self._sandboxes:
-            self._sandboxes[selected] = (
-                self._docker_factory() if selected == "docker" else self._local_factory()
-            )
+        active = self._backend(selected)
         self._mode = selected
-        active = self.current
         self.timeout = getattr(active, "timeout", self.timeout)
         self.workdir = getattr(active, "workdir", self.workdir)
         return self._mode
 
     async def execute_python(self, code: str) -> dict:
-        return await self.current.execute_python(code)
+        active = await self.resolve()
+        return await active.execute_python(code)
 
     async def execute_shell(self, command: str, environment: str = "auto") -> dict:
-        return await self.current.execute_shell(command, environment=environment)
+        active = await self.resolve()
+        return await active.execute_shell(command, environment=environment)
 
     async def execute_python_stream(
         self,
         code: str,
         on_output: OutputCallback | None = None,
     ) -> dict:
-        return await self.current.execute_python_stream(code, on_output=on_output)
+        active = await self.resolve()
+        return await active.execute_python_stream(code, on_output=on_output)
 
     async def execute_shell_stream(
         self,
@@ -96,7 +180,8 @@ class SandboxRouter(Sandbox):
         environment: str = "auto",
         on_output: OutputCallback | None = None,
     ) -> dict:
-        return await self.current.execute_shell_stream(
+        active = await self.resolve()
+        return await active.execute_shell_stream(
             command,
             environment=environment,
             on_output=on_output,
@@ -172,6 +257,17 @@ class SandboxRouter(Sandbox):
         self.close_persistent_bash()
 
     async def close(self) -> None:
+        self._closed = True
+        probe = self._probe
+        if probe is not None:
+            if not probe.done():
+                probe.cancel()
+                await asyncio.gather(probe, return_exceptions=True)
+            elif not probe.cancelled():
+                # A cancelled waiter can leave an unobserved exception. A
+                # completed task may also belong to an already-closed loop.
+                probe.exception()
+            self._probe = None
         seen: set[int] = set()
         for sandbox in self._sandboxes.values():
             if id(sandbox) in seen:
@@ -182,3 +278,22 @@ class SandboxRouter(Sandbox):
                 result = close()
                 if hasattr(result, "__await__"):
                     await result
+
+
+async def _docker_available() -> bool:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "ps", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            creationflags=hidden_process_creationflags(),
+        )
+    except OSError:
+        return False
+    try:
+        return await asyncio.wait_for(proc.wait(), timeout=10) == 0
+    except (OSError, asyncio.TimeoutError):
+        return False
+    finally:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()

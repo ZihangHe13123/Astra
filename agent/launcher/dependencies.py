@@ -21,11 +21,10 @@ PYTHON_PROBE = "import openai, yaml, httpx, mcp, opentelemetry, websockets, PIL"
 LOCK_FILES = ("pyproject.toml", "uv.lock", "ui-tui/package.json", "ui-tui/package-lock.json")
 TUI_NODE_MIN_VERSION = (18, 0, 0)
 GUI_NODE_MIN_VERSION = (22, 19, 0)
-# An interface build and the packages whose sources go into it. The desktop bundles the shared core and
-# modules of the terminal client. The terminal interface runs from source: it has no build of its own to
-# follow, but it loads the shared core from that package's build.
-BUILD_SOURCES = {"ui-core": ("ui-core",), "ui-gui": ("ui-gui", "ui-core", "ui-tui")}
-BUILD_TREES = ("src", "phone-public")
+# The core package builds the browser modules and the shared Node adapter. The
+# desktop bundles them; the terminal loads them alongside its own sources.
+BUILD_SOURCES = {"ui-core": ("ui-core",), "ui-gui": ("ui-gui", "ui-core")}
+BUILD_TREES = ("src", "node", "phone-public")
 BUILD_RECORD = "dist/.astra-build.json"
 TUI_BUILDS = ("ui-core",)
 GUI_BUILDS = ("ui-core", "ui-gui")

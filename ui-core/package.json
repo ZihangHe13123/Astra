@@ -4,15 +4,28 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./appshot": {
+      "types": "./dist/appshot/index.d.ts",
+      "default": "./dist/appshot/index.js"
+    },
+    "./node/appshot": {
+      "types": "./dist/node/appshot/index.d.ts",
+      "node": "./dist/node/appshot/index.js"
+    },
+    "./node/*": null,
     "./*": {
       "types": "./dist/*.d.ts",
       "default": "./dist/*.js"
     }
   },
   "scripts": {
-    "build": "tsc",
-    "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts"
+    "build": "tsc && tsc -p tsconfig.node.json",
+    "typecheck": "tsc -p tsconfig.check.json",
+    "test": "tsx --tsconfig tsconfig.check.json --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "string-width": "7.2.0",
+    "strip-ansi": "7.2.0"
   },
   "devDependencies": {
     "typescript": "5.9.3",

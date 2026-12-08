@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Duplex } from "node:stream";
-import { AppshotClient, type AppshotConsumer } from "./appshot-client.js";
-import { WindowsAppshotFrameDecoder, encodeWindowsAppshotMessage, type WindowsAppshotMessage } from "./appshot-protocol-windows.js";
-import type { WindowsAppshotDependencies, WindowsAppshotOffer } from "./appshot-windows.js";
-import type { AppshotInputOffer } from "./appshot-input.js";
+import { AppshotClient } from "../node/appshot/client.js";
+import type { AppshotConsumer } from "../src/appshot/offers.js";
+import { WindowsAppshotFrameDecoder, encodeWindowsAppshotMessage, type WindowsAppshotMessage } from "../src/appshot/protocol-windows.js";
+import type { WindowsAppshotDependencies } from "../node/appshot/windows.js";
+import type { WindowsAppshotOffer } from "../src/appshot/protocol-windows.js";
+import type { AppshotInputOffer } from "../src/appshot/draft.js";
 
 const tick = () => new Promise<void>(r => setImmediate(r));
 class Pipe extends Duplex {
@@ -105,7 +107,7 @@ test("Windows installation without the optional helper stays idle under input an
   const { mkdtempSync, realpathSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { productionWindowsAppshotDependencies } = await import("./appshot-windows.js");
+  const { productionWindowsAppshotDependencies } = await import("../node/appshot/windows.js");
   // A source installation: the root and LOCALAPPDATA exist, the helper bundle was never built.
   const root = mkdtempSync(join(realpathSync(tmpdir()), "appshot-no-helper-"));
   const client = new AppshotClient({ platform: "win32", retryMS: 1,

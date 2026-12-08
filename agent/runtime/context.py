@@ -562,7 +562,7 @@ class AgentContext:
         data = self._prepare_save(allow_empty=allow_empty)
         if data is None or self._session_store is None:
             return
-        self._session_store.save(data, append_from=self._saved_message_count)
+        self._session_store.save(data, append_from=self._saved_message_count, lease=self._session_lease)
         self._forget_saved_archives(data)
         self._saved_message_count = len(data["messages"])
 
@@ -575,11 +575,12 @@ class AgentContext:
                 return
             snapshot = copy.deepcopy(data)
             append_from = self._saved_message_count
+            lease = self._session_lease
             saved = False
 
             def write() -> None:
                 nonlocal saved
-                store.save(snapshot, append_from=append_from)
+                store.save(snapshot, append_from=append_from, lease=lease)
                 saved = True
 
             try:

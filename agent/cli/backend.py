@@ -52,17 +52,15 @@ from collections.abc import Callable
 from dataclasses import replace
 import inspect
 import logging
-import platform
 import re
 import shlex
 import uuid
 import urllib.error
 import urllib.request
-from contextlib import nullcontext, suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 
-from agent.runtime.process_env import hidden_process_creationflags
 from agent.runtime.provider_errors import (
     format_provider_error,
     is_system_message_order_error,
@@ -85,6 +83,7 @@ from agent.cli.mode_preferences import (
 from agent.cli.jobs_commands import job_model_key
 from agent.cli.turn_budget import execute_budget_command
 from agent.cli.turn_changes_command import execute_changes_command
+from agent.cli import backend_commands, backend_protocol
 from agent.cli.stream_events import tool_progress_event, tool_result_event
 from agent.runtime.bar_mode import BAR_SCENE_TOOL_NAMES, BarModeController
 from agent.runtime import approval_time, conversation_edits, conversation_folder
@@ -97,9 +96,6 @@ from agent.runtime.startup_profiler import StartupProfiler
 from agent.runtime.maintenance import RuntimeMaintenance, format_maintenance_report
 from agent.runtime.task_store import (
     TaskStore,
-    format_task_detail,
-    format_task_list,
-    format_today,
 )
 from agent.runtime.approval_inbox import APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, ApprovalError, ApprovalInbox, ApprovalRecord
 from agent.runtime.context import AgentContext, _valid_message_timestamp
@@ -201,14 +197,12 @@ from agent.cli.connections import (
     sync_context_budget,
 )
 from agent.cli.environment import enter_workspace, load_project_env
-from agent.cli.persona_preferences import save_selected_persona, startup_persona
+from agent.cli.persona_preferences import startup_persona
 from agent.cli.voice_preferences import VoicePreferences, execute_voice_command
 from agent.speech.player import PhonePlayer
 from agent.speech.service import SpeechService
 from agent.cli.search_preferences import (
-    SEARCH_PROVIDERS,
     resolve_startup_search_provider,
-    save_selected_search_provider,
 )
 from agent.cli.sandbox_preferences import execute_sandbox_command, resolve_startup_sandbox_mode
 from agent.cli.vision_tile_preferences import (
@@ -238,7 +232,7 @@ from agent.channels.approvals import ChatApprovalOutcome, await_chat_approval
 from agent.cli.channel_models import ChannelModels
 from agent.cli.weixin_commands import WeixinCommands, is_weixin_command
 from agent.channels.tools import register_channel_tools
-from agent.runtime.prompts import get_prompt_profile, selectable_prompt_profiles
+from agent.runtime.prompts import selectable_prompt_profiles
 from agent.cli.sessions import (
     ChannelSessionReadOnly,
     SessionNameError,
@@ -398,7 +392,6 @@ def _apply_reloaded_model_profile(agent, entry, api_key: str) -> None:
 setup_logging("backend")
 logger = logging.getLogger(__name__)
 
-_IS_WINDOWS = platform.system() == "Windows"
 _SESSION_CONFLICT_RELOAD_HINT = "用 /session <会话名> 重新载入当前会话，或切换到其他会话。"
 
 
@@ -700,59 +693,6 @@ def _local_sandbox(timeout: int, workdir: str) -> LocalSandbox:
     )
 
 
-async def _docker_available() -> bool:
-    """异步检查 Docker 是否可用"""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "ps",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            creationflags=hidden_process_creationflags(),
-        )
-        code = await asyncio.wait_for(proc.wait(), timeout=10)
-        return code == 0
-    except (FileNotFoundError, asyncio.TimeoutError, OSError):
-        return False
-
-
-async def _init_sandbox(mode: str, timeout: int, workdir: str):
-    # Windows 上除非强制 Docker，否则默认用本地沙箱
-    if _IS_WINDOWS and mode != "true":
-        return _local_sandbox(timeout, workdir)
-
-    if mode == "false":
-        return _local_sandbox(timeout, workdir)
-
-    # 异步检测 Docker
-    docker_ok = await _docker_available()
-    if not docker_ok:
-        if mode == "true":
-            print("[backend] Docker requested but not available. Using local sandbox.", file=sys.stderr, flush=True)
-        return _local_sandbox(timeout, workdir)
-
-    # Docker 可用
-    sb = DockerSandbox(
-        timeout=timeout,
-        workdir=workdir,
-        network=_truthy_env("DOCKER_NETWORK"),
-        reuse_container=_truthy_env("DOCKER_REUSE_CONTAINER"),
-    )
-    if mode == "true":
-        return sb
-
-    # auto 模式：测试 Docker 能否跑 Python
-    try:
-        test = await sb.execute_python("print('ok')")
-        if test.get("exit_code") == 0:
-            return sb
-        else:
-            print(f"[backend] Docker Python test failed: {test.get('error', 'unknown')[:60]}", file=sys.stderr, flush=True)
-    except Exception as e:
-        print(f"[backend] Docker init error: {e}", file=sys.stderr, flush=True)
-
-    return _local_sandbox(timeout, workdir)
-
-
 def _run_memory_consolidation(memory_store: MemoryStore) -> dict[str, int]:
     """Run deterministic maintenance without letting bookkeeping break chat."""
     try:
@@ -800,9 +740,11 @@ async def main():
     # The terminal interface starts this backend in the installation, not in the workspace.
     enter_workspace()
     profile = RuntimeProfiler.from_env(PROJECT_ROOT)
-    with profile.activate() if profile is not None else nullcontext():
+    with ExitStack() as lifetime:
+        if profile is not None:
+            lifetime.enter_context(profile.activate())
         try:
-            return await _main(startup_started)
+            return await _main(startup_started, lifetime)
         finally:
             try:
                 if _event_writer is not None:
@@ -813,7 +755,7 @@ async def main():
                     await profile.close()
 
 
-async def _main(startup_started: float):
+async def _main(startup_started: float, lifetime: ExitStack):
     global _runtime_event_stream, _event_writer
     try:
         initial_session_path = startup_session_path()
@@ -862,6 +804,7 @@ async def _main(startup_started: float):
     task_store: TaskStore | None = None
     try:
         task_store = TaskStore()
+        lifetime.enter_context(task_store.keep_open())
         await durable_io(task_store.recover_interrupted, session_id=SessionStore(initial_session_path).session_scope)
     except Exception as exc:
         print(f"[backend] task persistence disabled: {exc}", file=sys.stderr, flush=True)
@@ -920,13 +863,10 @@ async def _main(startup_started: float):
     bus = MessageBus()
     sandbox_timeout = int(os.getenv("SANDBOX_TIMEOUT", "30"))
     sandbox_workdir = os.getenv("SANDBOX_WORKDIR", os.getcwd())
-    initial_sandbox = await _init_sandbox(
+    sandbox = await SandboxRouter.from_startup_mode(
         resolve_startup_sandbox_mode(os.getenv("SANDBOX_DOCKER", "auto").lower()),
-        sandbox_timeout,
-        sandbox_workdir,
-    )
-    sandbox = SandboxRouter(
-        initial_sandbox,
+        timeout=sandbox_timeout, workdir=sandbox_workdir,
+        warn=lambda message: print(f"[backend] {message}", file=sys.stderr, flush=True),
         local_factory=lambda: _local_sandbox(sandbox_timeout, sandbox_workdir),
         docker_factory=lambda: DockerSandbox(
             timeout=sandbox_timeout,
@@ -4714,890 +4654,643 @@ async def _main(startup_started: float):
                        "output": "", "error": str(e), "code": ""})
             _send({"type": "done"})
 
-    lifecycle_task = asyncio.create_task(_lifecycle_tick(), name="session-lifecycle")
+    def _finish_command(name: str, output: str, error: str = "") -> None:
+        _send({"type": "tool_result", "name": name, "output": output, "error": error, "code": ""})
+        _send({"type": "done"})
 
-    try:
-        # 主循环
-        while True:
-            line = await asyncio.to_thread(sys.stdin.readline)
-            if not line:
-                break
-            line = line.strip()
-            if not line:
-                continue
+    async def _wakeup_command(c: str) -> None:
+        nonlocal latest_user_request
+        try:
+            _require_local_work_session()
+            if c == "/wakeup cancel":
+                await _cancel_wakeup()
+            elif c == "/wakeup":
+                _wakeup_event(wakeups.status(), await _wakeup_status())
+            else:
+                parts = c.split(maxsplit=3)
+                if len(parts) != 4 or parts[1] not in {"after", "every"}:
+                    raise ValueError("Usage: /wakeup [cancel | after SECONDS PROMPT | every SECONDS PROMPT]")
+                latest_user_request = c[:8000]
+                seconds = float(parts[2])
+                await _schedule_wakeup(parts[3], delay_seconds=seconds,
+                                       interval_seconds=seconds if parts[1] == "every" else 0)
+        except ValueError as exc:
+            _wakeup_event(wakeups.status(), str(exc))
+
+    def _restart_command(c: str) -> None:
+        try:
+            _require_local_work_session()
+            if c == "/restart cancel":
+                _send(restart.cancel())
+            elif c == "/restart":
+                _send(restart.request())
+            else:
+                raise ValueError("Usage: /restart [cancel]")
+        except ValueError as exc:
+            _send({"type": "restart_status", "state": restart.state,
+                   "request_id": restart.request_id, "message": str(exc)})
+
+    async def _approval_command(c: str, head: str) -> None:
+        # Tier commands remain available while a reply waits for an approval.
+        error = ""
+        parts = c.lower().split()
+        legacy = head == "/yolo"
+        action = parts[1] if len(parts) == 2 else ("toggle" if legacy and len(parts) == 1 else "")
+        target: ApprovalTier | None = None
+        if action == "manual":
+            target = "manual"
+        elif action == "yolo" or action == "on":
+            target = "yolo"
+        elif action == "auto":
+            target = "auto"
+        elif action in {"toggle", "off"}:
+            if tools.yolo:
+                target = tiers_before_yolo.get("minimal" if minimal_mode.active else "work", "manual")
+            else:
+                target = tools.approval_tier if action == "off" else "yolo"
+        if _isolated_mode_blocks_command(
+            c.lower(), bar_active=bar_mode.active,
+            minimal_active=minimal_mode.active, local_active=local_mode.active,
+        ):
+            error = ("YOLO is available in Work and Minimal modes." if legacy
+                     else "Approval tiers are available in Work and Minimal modes.")
+        elif legacy and action not in {"toggle", "on", "off", "status"}:
+            error = "Usage: /yolo [on|off|status]"
+        elif not legacy and action not in {"manual", "auto", "yolo", "status"}:
+            error = "Usage: /approval manual|auto|yolo|status"
+        elif target is not None and (note := _chat_reply_note(head)):
+            error = note
+        elif target is not None:
+            error = await _set_approval_tier(target)
+        _send_approval_tier(error)
+
+    def _voice_command(c: str) -> None:
+        # Like /yolo, a control acknowledgement: it works in every mode and
+        # during a turn, and is neither a task nor part of the conversation.
+        try:
+            message, error = execute_voice_command(voice, voice_preferences, shlex.split(c)[1:])
+        except ValueError as exc:
+            message, error = "", f"Invalid voice command: {exc}"
+        voice.report(force=True, message=message, error=error)
+
+    async def _shadow_approval_command(c: str) -> None:
+        parts = c.lower().split()
+        action = parts[2] if len(parts) == 3 else ""
+        error = ""
+        path = model_settings_path()
+        if action in {"on", "off"}:
             try:
-                cmd = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+                await durable_io(set_shadow_enabled, path, action == "on")
+            except OSError:
+                error = "Could not update approval shadow review settings."
+        elif action != "status":
+            error = "Usage: /approval shadow on|off|status"
+        enabled, model, _ = shadow_settings(path)
+        _send({"type": "approval_shadow_status", "enabled": enabled, "model": model, "error": error,
+               "message": "" if error else f"Approval shadow review: {'on' if enabled else 'off'}."})
 
-            if not isinstance(cmd, dict):
-                _send({
-                    "type": "error",
-                    "message": "Invalid backend event: expected a JSON object.",
-                })
+    def _sip_command() -> None:
+        if active_task is not None and not active_task.done():
+            _send({"type": "tool_result", "name": "sip", "output": "", "error": "Finish or cancel the current reply before drinking.", "code": ""})
+        elif not bar_mode.active:
+            _send({"type": "tool_result", "name": "sip", "output": "", "error": "Night bar is not open. Use /bar to enter.", "code": ""})
+        else:
+            _, output = bar_mode.sip()
+            _send_bar_state(output)
+        _send({"type": "done"})
+
+    async def _changes_command(c: str) -> None:
+        if _reply_done and active_task is not None:
+            with suppress(asyncio.CancelledError, Exception):
+                await active_task
+        if active_task is not None and not active_task.done():
+            _send({"type": "tool_result", "name": "changes", "output": "", "error": "Finish or cancel the current reply before viewing changes.", "code": ""})
+            if _reply_done:
                 _send({"type": "done"})
-                continue
+            return
+        _finish_command("changes", *execute_changes_command(agent, c[len("/changes"):].strip()))
 
-            if cmd.get("type") == "exit":
-                terminal_output_failed = cmd.get("reason") == "terminal_output_failure"
-                break
+    async def _reset_command() -> None:
+        nonlocal latest_user_request
+        if minimal_mode.active:
+            try:
+                minimal_mode.reset()
+            except SessionWriteConflict as exc:
+                _send({"type": "error", "code": exc.code, "message": str(exc)})
+                _send({"type": "done"})
+                return
+            await _send_history()
+            await _send_model_info(refresh=True)
+            _send_mode_info()
+            _send_approval_tier()
+            _send_minimal_session_list()
+            _send_working_memory()
+            _finish_command("minimal", "Minimal session reset. Work context remains parked.")
+            return
+        if bar_mode.active:
+            name = create_bar_session_name()
+            bar_mode.switch(bar_session_path(name))
+            await _send_history()
+            await _send_model_info()
+            _send_mode_info()
+            _send_bar_session_list()
+            _send_bar_state()
+            _finish_command("bar", f"Started a new saved bar session: {name}.")
+            return
+        if local_mode.active:
+            name = local_mode.new_session_name()
+            local_mode.switch(local_mode.session_path(name))
+            await _send_history()
+            await _send_model_info()
+            _send_mode_info()
+            _send_local_mode_info()
+            _finish_command(local_mode.tool_name, f"Started a new saved {local_mode.label.lower()} session: {name}.")
+            return
 
-            elif cmd.get("type") in {"response_regenerate", "response_select"}:
-                await _response_operation(cmd)
+        try:
+            await agent.context.save_async()
+        except SessionWriteConflict as exc:
+            await _send_history()
+            _send({"type": "error", "code": exc.code,
+                   "message": f"{exc}\n{_SESSION_CONFLICT_RELOAD_HINT}"})
+            _send({"type": "done"})
+            return
+        await _cancel_manual_reviews()
+        question_broker.supersede("Question expired because the conversation was reset.")
+        question_followups.clear()
+        if wakeups.status()["state"] in {"scheduled", "running"}:
+            _wakeup_event(wakeups.cancel("session_reset"), "Session wakeup stopped because the conversation was reset.")
+            await _stop_wakeup_turn()
+        latest_user_request = ""
+        completions.forget(agent.context.session_scope)
+        current_memory_session = agent.context.session_scope
+        memory_store.clear_working(current_memory_session)
+        agent.end_session("reset")
+        agent.reset_conversation()
+        agent.context.set_session(str(startup_session_path()))
+        agent.begin_session()
+        await _send_history()
+        await _send_model_info(refresh=True)
+        _send_session_info()
+        _send_session_list()
+        _send_working_memory()
+        _send_startup_status()
 
-            elif cmd.get("type") == "rewind":
-                await _rewind(cmd)
+    async def _compress_command() -> None:
+        before = len(agent.context.messages)
+        try:
+            await agent.context.compress_if_needed(force=True)
+        except SessionWriteConflict as exc:
+            _send({"type": "error", "code": exc.code, "message": str(exc)})
+            _send({"type": "done"})
+            return
+        after = len(agent.context.messages)
+        maintenance = _run_memory_consolidation(memory_store)
+        await _send_history()
+        await _send_model_info()
+        summary = (f"Compressed: {before} -> {after} messages ({before - after} removed)"
+                   if before > after else "Nothing to compress")
+        _finish_command("compress", f"{summary}\nMemory maintenance: {maintenance['expired']} expired, "
+                        f"{maintenance['merged_observations']} merged, {maintenance['extracted_observations']} extracted.")
 
-            elif _response_regenerating and cmd.get("type") in {"message", "image"}:
-                sid = cmd.get("submission_id")
-                if sid:
-                    existing = gui_submissions.begin(cmd)
-                    _send(existing if existing is not None else gui_submissions.finish(sid, False))
+    async def _think_command(c: str) -> None:
+        parts = c.split(maxsplit=1)
+        window_context = _window().context
+        if len(parts) == 1:
+            window_context.show_reasoning = not window_context.show_reasoning
+        else:
+            value = parts[1].strip().lower()
+            if value not in {"on", "off"}:
+                _finish_command("think", "", "Usage: /think [on|off]")
+                return
+            window_context.show_reasoning = value == "on"
+        await window_context.save_async()
+        await _send_model_info()
+        _finish_command("think", f"Thinking display: {'ON' if window_context.show_reasoning else 'OFF'}")
+
+    def _memory_command(c: str) -> None:
+        try:
+            memory_parts = shlex.split(c)[1:]
+        except ValueError as exc:
+            memory_parts = []
+            output, error = "", f"Invalid memory command: {exc}"
+        else:
+            output, error = execute_memory_command(
+                memory_store,
+                memory_parts,
+                session_id=_current_memory_session(),
+                retainer=agent.memory_retainer,
+                consolidation=consolidation,
+            )
+        _send({"type": "tool_result", "name": "memory", "output": output, "error": error, "code": ""})
+        if memory_parts[:1] in (["accept"], ["dismiss"]):
+            _send(consolidation.status_event())
+        if not error:
+            _send_working_memory()
+        _send({"type": "done"})
+
+    def _jobs_command(c: str) -> None:
+        from agent.cli.jobs_commands import execute_jobs_command
+
+        try:
+            job_parts = shlex.split(c)[1:]
+            output, error = execute_jobs_command(
+                job_parts, workdir=agent._source_tracking_workdir(),
+                request_followups=followup_planner.request_now if followup_planner else None)
+        except ValueError as exc:
+            output, error = "", f"Invalid jobs command: {exc}"
+        _send({"type": "tool_result", "name": "jobs", "output": output, "error": error, "code": ""})
+        if active_task is None or active_task.done() or _reply_done:
+            _send({"type": "done"})
+
+    async def _guidance_command(c: str) -> None:
+        busy = await guidance_command_busy(active_task, _reply_done, manual_reviews, apply_now="--now" in c.split())
+        if c.split()[:2] in (["/skills", "health"], ["/skills", "flag"], ["/skills", "resolve"]):
+            name, output, error = await durable_io(execute_guidance_or_skill_command, agent, skill_store, c, busy=busy)
+        else:
+            name, output, error = execute_guidance_or_skill_command(agent, skill_store, c, busy=busy)
+        _send_startup_status()
+        _send({"type": "tool_result", "name": name, "output": output, "error": error, "code": ""})
+        if not busy or _reply_done:
+            _send({"type": "done"})
+
+    async def _learn_command(c: str) -> None:
+        try:
+            learn_parts = shlex.split(c)[1:]
+        except ValueError as exc:
+            _finish_command("learn", "", f"Invalid learn command: {exc}")
+            return
+        if learn_parts and learn_parts[0].lower() in {"review", "migrate"}:
+            if active_task is not None and not active_task.done():
+                _send({"type": "tool_result", "name": "learn", "output": "", "error": "Finish or cancel the active task before skill maintenance.", "code": ""})
+                return
+            if any(not task.done() for task in manual_reviews):
+                _send({"type": "learning_review", "message": "A skill review is already running. Use Ctrl+C to cancel it.", "proposal_ids": []})
+                return
+            task = asyncio.create_task(_run_skill_command(learn_parts), name="manual-skill-review")
+            manual_reviews.add(task)
+            task.add_done_callback(manual_reviews.discard)
+        else:
+            output, error = await execute_learning_command(learning_store, skill_store, learn_parts, agent=agent)
+            agent._refresh_skill_catalog(force=True)
+            _send_startup_status()
+            _send({"type": "tool_result", "name": "learn", "output": output, "error": error, "code": ""})
+            if not any(not task.done() for task in manual_reviews):
+                _send({"type": "done"})
+
+    async def _computer_command(c: str) -> None:
+        try:
+            computer_args = shlex.split(c)[1:]
+        except ValueError as exc:
+            output, error = "", f"Invalid computer command: {exc}"
+        else:
+            output, error = await execute_computer_command(
+                computer_args,
+                computer_runtime,
+                emit_state=computer_state_emitter.emit,
+            )
+        _finish_command("computer", output, error)
+
+    async def _connect_command(c: str) -> None:
+        nonlocal catalog, current_model_key
+        parts = c.split()
+        if len(parts) < 3:
+            output, error = "", "Usage: /connect <model-name> <base-url> [api-key-env]"
+        else:
+            api_key_env = parts[3] if len(parts) > 3 else "LLM_API_KEY"
+            probe, settings_path = await create_probe_and_switch(
+                _window(), parts[1], parts[2], api_key_env
+            )
+            if probe.ok:
+                _schedule_openai_warmup(delay=0.0)
+                catalog = configured_model_catalog()
+                connected_entry = next((e for e in catalog.entries if e.model_id == parts[1]
+                                        and e.base_url.rstrip("/") == parts[2].rstrip("/")), None)
+                if connected_entry:
+                    current_model_key = connected_entry.key
+                output = f"{probe.message}\nSaved profile and startup selection in {settings_path}."
+                error = ""
+            else:
+                output, error = "", f"Connection failed; current model unchanged: {probe.message}"
+        _finish_command("connect", output, error)
+        await _send_model_info()
+
+    async def _mode_command(c: str) -> None:
+        argument = c[len("/mode"):].strip().lower()
+        # The window's own client, also while a chat's turn has borrowed agent.llm.
+        window_llm = _window().llm
+        if not argument:
+            output = f"{reasoning_effort_status(window_llm.config)}\n{MODE_USAGE}"
+            error = ""
+        elif argument in REASONING_EFFORTS:
+            set_reasoning_effort(window_llm, argument)
+            output = f"{reasoning_effort_status(window_llm.config)}\nSaved as startup default."
+            error = ""
+            await _send_model_info()
+        else:
+            output = ""
+            error = f"Unknown reasoning effort: {argument}. {MODE_USAGE}"
+        _finish_command("mode", output, error)
+
+    argument_commands = {
+        "/sandbox": functools.partial(execute_sandbox_command, sandbox),
+        "/vision-tiles": functools.partial(execute_vision_tiles_command, agent),
+        "/context-index": functools.partial(execute_context_index_command, agent),
+    }
+
+    async def _run_slash_command(c: str, cmd: dict) -> None:
+        # These names accept a literal space before arguments. Keep the older
+        # raw-prefix routes below separate so their accepted spellings stay intact.
+        name = c.partition(" ")[0]
+        if name == "/changes":
+            await _changes_command(c)
+        elif name == "/undo" or c == "/retry":
+            try:
+                await _undo_or_retry_command(c)
+            except SessionWriteConflict as exc:
+                _send({"type": "error", "code": exc.code, "message": str(exc)})
+                _send({"type": "done"})
+        elif c == "/reset":
+            await _reset_command()
+        elif name == "/tasks" or c == "/today":
+            _finish_command(name[1:], *await backend_commands.task_list(c, task_store))
+        elif name == "/goal":
+            await _goal_command(c)
+        elif name == "/cancel":
+            await _cancel_command(c)
+        elif c.startswith("/resume"):
+            await _resume_command(c)
+        elif c == "/compress":
+            await _compress_command()
+        elif name == "/handoff":
+            path = _save_handoff(agent, task_store, notes=c[len("/handoff"):].strip(), window=_window())
+            _finish_command("handoff", f"Saved redacted session handoff to {path}" if path else "",
+                            "" if path else "Failed to save session handoff; see backend log.")
+        elif name == "/think":
+            await _think_command(c)
+        elif c == "/tools":
+            details = sorted(agent.tools.describe(), key=lambda item: item["name"])
+            _finish_command("tools", "\n".join(f"{item['name']} [{item['risk']}]" for item in details))
+        elif c.startswith("/memory"):
+            _memory_command(c)
+        elif c.split(maxsplit=1)[0] == "/jobs":
+            _jobs_command(c)
+        elif c.split(maxsplit=1)[0] in {"/guidance", "/skills"}:
+            await _guidance_command(c)
+        elif name == "/learn":
+            await _learn_command(c)
+        elif name == "/browser":
+            _finish_command("browser", *await execute_browser_command(c.split()[1:], tools))
+        elif name == "/computer":
+            await _computer_command(c)
+        elif c == "/health":
+            _finish_command("health", build_health_report(_window().llm.config, agent.tools, _window().context.max_prompt_tokens, sandbox))
+        elif name == "/doctor":
+            from agent.cli.diagnostics import build_doctor_report
+
+            section = c.split(maxsplit=1)[1] if " " in c else ""
+            _finish_command("doctor", await build_doctor_report(agent, sandbox, mcp_manager, section))
+        elif name == "/diagnostics":
+            from agent.cli.diagnostics import build_runtime_diagnostics
+
+            section = c.split(maxsplit=1)[1] if " " in c else ""
+            _finish_command("diagnostics", build_runtime_diagnostics(
+                agent, startup_profile=startup_profile_report, mcp_manager=mcp_manager,
+                task_store=task_store, process_manager=process_manager, section=section,
+            ))
+        elif name == "/maintenance":
+            await _maintenance_command(c)
+        elif name in argument_commands:
+            _finish_command(name[1:], *backend_commands.argument_command(c, argument_commands[name]))
+        elif name == "/usage":
+            context_path = _window().context.session_path
+            _finish_command("usage", *execute_usage_command(c[len("/usage"):].strip(),
+                                                            session=Path(context_path).stem if context_path else ""))
+        elif name == "/budget":
+            _finish_command("budget", *execute_budget_command(agent, c[len("/budget"):].strip()))
+        elif c == "/mcp":
+            _finish_command("mcp", mcp_manager.report())
+        elif c.startswith("/permissions"):
+            _finish_command("permissions", *backend_commands.permissions(c, agent.tools.policy))
+        elif c.startswith("/connect"):
+            await _connect_command(c)
+        elif c.startswith("/model"):
+            await _model_command(c, cmd)
+        elif name == "/mode":
+            await _mode_command(c)
+        elif c.startswith("/search"):
+            _finish_command("search", *backend_commands.search(c, search_provider_state))
+        elif c.startswith("/persona"):
+            _finish_command("persona", *backend_commands.persona(c, _window().context))
+            await _send_model_info()
+        elif name == "/reload":
+            try:
+                await _reload_command(c)
+            except SessionWriteConflict as exc:
+                _send({"type": "error", "code": exc.code, "message": str(exc)})
+                _send({"type": "done"})
+        elif c.startswith("/session"):
+            await _session_command(c)
+        elif c.startswith("/conclave"):
+            await _handle_conclave(c, _send, agent)
+            _send({"type": "done"})
+        else:
+            _send({"type": "tool_result", "name": "command", "output": "",
+                   "error": "Unknown command. Use /help to see available commands.", "code": ""})
+            if active_task is None or active_task.done():
+                _send({"type": "done"})
+
+    async def _handle_command_frame(cmd: dict) -> None:
+        raw_command = cmd.get("cmd")
+        if not isinstance(raw_command, str):
+            _send({
+                "type": "error",
+                "message": "Invalid command event: expected a string field 'cmd'.",
+            })
+            _send({"type": "done"})
+            return
+        c = raw_command.strip()
+        if c == "/retry" and os.getenv("ASTRA_UI_SURFACE") == "gui":
+            state = response_versions.state()
+            if state["targets"]:
+                await _response_operation({"type": "response_regenerate", "request_id": uuid.uuid4().hex,
+                                           "branch_id": state["branch_id"], "revision": state["revision"],
+                                           "source_ref": state["targets"][-1]["source_ref"]})
+            else:
+                _finish_command("retry", "", "No complete reply is available to regenerate.")
+            return
+        try:
+            workflow = workflow_message(c)
+            if workflow is not None:
+                _require_local_work_session()
+                if active_task is not None and not active_task.done() and not _reply_done:
+                    _send({"type": "error", "message": "Finish or cancel the active task before starting a command workflow."})
                 else:
-                    _send({"type": "tool_result", "name": "retry", "output": "", "code": "", "error": "Wait for regeneration or stop it before sending a message."})
+                    await _launch_message(workflow, c)
+                return
+            c = normalize_direct_command(c)
+        except (ValueError, RuntimeError) as exc:
+            _send({"type": "error", "message": str(exc)})
+            _send({"type": "done"})
+            return
+        if c == "/wakeup" or c.startswith("/wakeup "):
+            await _wakeup_command(c)
+            return
+        if c == "/peers" or c.startswith("/peers "):
+            await _peers_command(c[len("/peers"):].strip())
+            return
+        if c == "/restart" or c.startswith("/restart "):
+            _restart_command(c)
+            return
+        if (restart.draining and c.split(maxsplit=1)[:1] not in (["/cancel"], ["/yolo"], ["/approval"], ["/voice"])
+                and not _is_setting_command(c)):
+            _send({"type": "restart_status", "state": restart.state,
+                   "request_id": restart.request_id,
+                   "message": "Restart is pending; use /restart cancel before changing the session."})
+            return
+        head = c.split(maxsplit=1)[0].lower() if c else ""
+        if c == "/reset":
+            # A reply can still be saving its old message count after
+            # the UI receives done. Finish it before checking who owns the agent.
+            await _await_finished_reply()
+        if (head in AGENT_COMMANDS or local_mode.matches(head)) and (note := _chat_reply_note(head)):
+            if head == "/reset":
+                await _send_history()  # the terminal clears its transcript as it sends /reset
+            _send({"type": "tool_result", "name": head[1:], "output": "", "error": note, "code": "busy"})
+            _send({"type": "done"})
+            return
+        work_reset = c == "/reset" and not (bar_mode.active or minimal_mode.active or local_mode.active)
+        if (c.lower().split(maxsplit=1)[:1] not in (["/learn"], ["/yolo"], ["/approval"], ["/cancel"], ["/voice"])
+                and not _is_setting_command(c) and not work_reset):
+            await _cancel_manual_reviews()
+        if head in {"/yolo", "/approval"} and not _is_shadow_approval_command(c):
+            await _approval_command(c, head)
+        elif head == "/voice":
+            _voice_command(c)
+        elif _is_consolidation_command(c):
+            _consolidation_command(c)
+        elif _is_shadow_approval_command(c):
+            await _shadow_approval_command(c)
+        elif is_weixin_command(c):
+            await weixin_commands.handle(c)
+        elif c == "/bar" or c.startswith("/bar "):
+            await _bar_command(c)
+        elif c == "/minimal" or c.startswith("/minimal "):
+            await _minimal_command(c)
+        elif local_mode.matches(c):
+            await _local_command(c)
+        elif c == "/sip":
+            _sip_command()
+        elif _isolated_mode_blocks_command(
+            c, bar_active=bar_mode.active, minimal_active=minimal_mode.active, local_active=local_mode.active,
+        ):
+            mode_name = "bar" if bar_mode.active else ("minimal" if minimal_mode.active else local_mode.tool_name)
+            _finish_command(mode_name, "", f"This command belongs to the work context. Use /{mode_name} leave first.")
+        else:
+            await _run_slash_command(c, cmd)
 
-            elif _response_regenerating and cmd.get("type") == "command" and str(cmd.get("cmd", "")).strip().split(maxsplit=1)[:1] != ["/cancel"]:
-                _send({"type": "tool_result", "name": "retry", "output": "", "code": "", "error": "Wait for regeneration or stop it before changing the conversation."})
+    async def _handle_message_frame(cmd: dict) -> None:
+        nonlocal latest_user_request
+        completions.user_turn()
+        note_interaction(state_dir())
+        if isinstance(cmd.get("text"), str):
+            latest_user_request = cmd["text"][:8000]
+        if cmd.get("appshots") or ("submission_id" in cmd and os.getenv("ASTRA_UI_SURFACE") != "gui"):
+            if active_wakeup and active_task is not None and not active_task.done():
+                _wakeup_event(wakeups.cancel("user_interrupted"), "Wakeup stopped for your new request.")
+                await _stop_wakeup_turn()
+            await appshot_admission.submit(cmd)
+            return
+        text = cmd.get("text")
+        if not isinstance(text, str):
+            _send({
+                "type": "error",
+                "message": "Invalid message event: expected a string field 'text'.",
+            })
+            _send({"type": "done"})
+            return
+        sid = cmd.get("submission_id") if os.getenv("ASTRA_UI_SURFACE") == "gui" else None
+        if sid:
+            receipt = gui_submissions.begin(cmd)
+            if receipt is not None:
+                _send(receipt)
+                return
+        try:
+            max_bytes = int(os.getenv("MAX_IMAGE_UPLOAD_BYTES", str(10 * 1024 * 1024)))
+            msg = Msg(sender="user", role="user", content=build_user_message_content(text, max_bytes=max_bytes))
+            if sid:
+                msg.metadata["submission_id"] = sid
+            accepted = await _launch_message(msg, text, human_text=text, original_input=True)
+        except Exception as exc:
+            accepted = False
+            _send({"type": "error", "message": str(exc)})
+        if sid:
+            _send(gui_submissions.finish(sid, accepted))
 
-            elif cmd.get("type") == "ui_query":
-                from agent.ui.queries import query
-                request_id = str(cmd.get("request_id", ""))[:128]
-                try:
-                    result = await asyncio.to_thread(query, cmd, agent=agent)
-                    _send({"type": "ui_query_result", "request_id": request_id, "result": result, "error": ""})
-                except Exception as exc:
-                    _send({"type": "ui_query_result", "request_id": request_id, "result": None, "error": str(exc)})
+    async def _handle_image_frame(cmd: dict) -> None:
+        nonlocal latest_user_request
+        sid = cmd.get("submission_id") if os.getenv("ASTRA_UI_SURFACE") == "gui" else None
+        if sid:
+            receipt = gui_submissions.begin(cmd)
+            if receipt is not None:
+                _send(receipt)
+                return
+        completions.user_turn()
+        try:
+            latest_user_request = str(cmd.get("prompt", ""))[:8000]
+            max_bytes = int(os.getenv("MAX_IMAGE_UPLOAD_BYTES", str(10 * 1024 * 1024)))
+            blocks = build_image_message_content(
+                cmd.get("path", ""),
+                cmd.get("prompt", ""),
+                max_bytes=max_bytes,
+            )
+            msg = Msg(sender="user", role="user", content=blocks)
+            if sid:
+                msg.metadata["submission_id"] = sid
+            accepted = await _launch_message(msg, f"/image {cmd.get('path', '')} {cmd.get('prompt', '')}".strip(),
+                                             human_text=str(cmd.get("prompt") or ""), original_input=True)
+        except Exception as e:
+            accepted = False
+            _send({"type": "error", "message": str(e)})
+        if sid:
+            _send(gui_submissions.finish(sid, accepted))
 
-            elif cmd.get("type") == "restart_ack":
-                if restart.acknowledge(str(cmd.get("request_id") or "")):
-                    try:
-                        await agent.context.save_async(allow_empty=True)
-                    except Exception:
-                        _send(restart.cancel("Restart cancelled because the session could not be saved."))
-                        continue
-                    exit_code = RESTART_EXIT_CODE
-                    _wakeup_event(wakeups.cancel("backend_restarted"), "Session wakeups stop on backend restart.")
-                    break
+    async def _handle_provider_frame(cmd: dict) -> None:
+        if cmd["type"] == "refresh_models":
+            provider_id = str(cmd.get("provider_id", ""))
+            if not provider_id:
+                await _send_model_info()  # Opening the provider list performs no network I/O.
+            elif provider_id not in catalog_tasks or catalog_tasks[provider_id].done():
+                catalog_tasks[provider_id] = asyncio.create_task(_refresh_provider(provider_id, bool(cmd.get("force"))))
+        elif cmd["type"] == "connect_provider":
+            if restart.draining:
+                _send({"type": "connection_result", "request_id": str(cmd.get("request_id") or ""),
+                       "error": "Restart is pending. Cancel it before changing connections."})
+                return
+            if "connect" not in catalog_tasks or catalog_tasks["connect"].done():
+                catalog_tasks["connect"] = asyncio.create_task(_connect_provider(dict(cmd)),
+                    name="connection:" + str(cmd.get("request_id", "")))
+            else:
+                _send({"type": "connection_result", "request_id": str(cmd.get("request_id", "")),
+                       "error": "A connection request is still running."})
+            cmd.pop("api_key", None)
+        else:
+            connection_task = catalog_tasks.get("connect")
+            if connection_task and connection_task.get_name() == "connection:" + str(cmd.get("request_id", "")):
+                connection_task.cancel()
 
-            elif cmd.get("type") == "performance_ack":
-                profile = current_profiler()
-                if profile is not None:
-                    profile.acknowledge(cmd.get("samples"))
+    async def _restart_acknowledged(cmd: dict) -> bool:
+        if not restart.acknowledge(str(cmd.get("request_id") or "")):
+            return False
+        try:
+            await agent.context.save_async(allow_empty=True)
+        except Exception:
+            _send(restart.cancel("Restart cancelled because the session could not be saved."))
+            return False
+        return True
 
-            elif cmd.get("type") == "tool_approval_response":
-                request_id = str(cmd.get("request_id") or "")
-                decision = str(cmd.get("decision") or "deny").lower()
-                delivery_id = cmd.get("delivery_id")
-                resolve_tool_approval(request_id, decision,
-                                      delivery_id=delivery_id if isinstance(delivery_id, str) else "")
-
-            elif cmd.get("type") == "event_replay":
-                after_cursor = _positive_int(cmd.get("after_cursor")) or 0
-                limit = min(_positive_int(cmd.get("limit")) or 500, 2_000)
-                if _event_writer is not None:
-                    _event_writer.replay(after_cursor, limit=limit)
-                    continue
-                replayed = (
-                    _runtime_event_stream.replay(after_cursor, limit=limit)
-                    if _runtime_event_stream is not None
-                    else []
-                )
-                for event in replayed:
-                    _write_event(event)
-                _send({
-                    "type": "event_replay_complete",
-                    "after_cursor": after_cursor,
-                    "next_cursor": (
-                        int(replayed[-1]["cursor"])
-                        if replayed
-                        else after_cursor
-                    ),
-                    "cursor": (
-                        _runtime_event_stream.cursor
-                        if _runtime_event_stream is not None
-                        else after_cursor
-                    ),
-                    "count": len(replayed),
-                    "has_more": len(replayed) >= limit,
-                })
-
-            elif cmd.get("type") == "user_question_response":
-                request_id = str(cmd.get("request_id") or "")
-                accepted, reason, retryable = question_broker.resolve(
-                    request_id,
-                    {"answers": cmd.get("answers")},
-                )
-                if not accepted:
-                    _send({
-                        "type": "user_question_response_rejected",
-                        "request_id": request_id,
-                        "reason": reason,
-                        "retryable": retryable,
-                    })
-
-            elif cmd.get("type") in desktop_answers:
-                desktop_answers[cmd["type"]](cmd)
-
-            elif cmd.get("type") == "user_question_editing":
-                editing = cmd.get("editing")
-                if isinstance(editing, bool):
-                    question_broker.set_editing(str(cmd.get("request_id") or ""), editing)
-
-            elif cmd.get("type") == "user_question_cancel":
-                request_id = str(cmd.get("request_id") or "")
-                accepted, reason = question_broker.cancel(
-                    request_id,
-                    "The user dismissed the question request.",
-                )
-                if not accepted:
-                    _send({
-                        "type": "user_question_response_rejected",
-                        "request_id": request_id,
-                        "reason": reason,
-                        "retryable": False,
-                    })
-
-            elif cmd.get("type") == "submission_status":
-                submission_id = cmd.get("submission_id")
-                if isinstance(submission_id, str) and len(submission_id) <= 128:
-                    _send(gui_submissions.status(submission_id) if submission_id in gui_submissions.records
-                          else appshot_admission.status(submission_id))
-
-            elif cmd.get("type") == "message":
-                completions.user_turn()
-                note_interaction(state_dir())
-                if isinstance(cmd.get("text"), str):
-                    latest_user_request = cmd["text"][:8000]
-                if cmd.get("appshots") or ("submission_id" in cmd and os.getenv("ASTRA_UI_SURFACE") != "gui"):
-                    if active_wakeup and active_task is not None and not active_task.done():
-                        _wakeup_event(wakeups.cancel("user_interrupted"), "Wakeup stopped for your new request.")
-                        await _stop_wakeup_turn()
-                    await appshot_admission.submit(cmd)
-                    continue
-                text = cmd.get("text")
-                if not isinstance(text, str):
-                    _send({
-                        "type": "error",
-                        "message": "Invalid message event: expected a string field 'text'.",
-                    })
-                    _send({"type": "done"})
-                    continue
-                sid = cmd.get("submission_id") if os.getenv("ASTRA_UI_SURFACE") == "gui" else None
-                if sid:
-                    receipt = gui_submissions.begin(cmd)
-                    if receipt is not None:
-                        _send(receipt)
-                        continue
-                try:
-                    max_bytes = int(os.getenv("MAX_IMAGE_UPLOAD_BYTES", str(10 * 1024 * 1024)))
-                    msg = Msg(sender="user", role="user", content=build_user_message_content(text, max_bytes=max_bytes))
-                    if sid:
-                        msg.metadata["submission_id"] = sid
-                    accepted = await _launch_message(msg, text, human_text=text, original_input=True)
-                except Exception as exc:
-                    accepted = False
-                    _send({"type": "error", "message": str(exc)})
-                if sid:
-                    _send(gui_submissions.finish(sid, accepted))
-
-            elif cmd.get("type") == "image":
-                sid = cmd.get("submission_id") if os.getenv("ASTRA_UI_SURFACE") == "gui" else None
-                if sid:
-                    receipt = gui_submissions.begin(cmd)
-                    if receipt is not None:
-                        _send(receipt)
-                        continue
-                completions.user_turn()
-                try:
-                    latest_user_request = str(cmd.get("prompt", ""))[:8000]
-                    max_bytes = int(os.getenv("MAX_IMAGE_UPLOAD_BYTES", str(10 * 1024 * 1024)))
-                    blocks = build_image_message_content(
-                        cmd.get("path", ""),
-                        cmd.get("prompt", ""),
-                        max_bytes=max_bytes,
-                    )
-                    msg = Msg(sender="user", role="user", content=blocks)
-                    if sid:
-                        msg.metadata["submission_id"] = sid
-                    accepted = await _launch_message(msg, f"/image {cmd.get('path', '')} {cmd.get('prompt', '')}".strip(),
-                                                     human_text=str(cmd.get("prompt") or ""), original_input=True)
-                except Exception as e:
-                    accepted = False
-                    _send({"type": "error", "message": str(e)})
-                if sid:
-                    _send(gui_submissions.finish(sid, accepted))
-
-            elif cmd.get("type") == "refresh_models":
-                provider_id = str(cmd.get("provider_id", ""))
-                if not provider_id:
-                    await _send_model_info()  # Opening the provider list performs no network I/O.
-                elif provider_id not in catalog_tasks or catalog_tasks[provider_id].done():
-                    catalog_tasks[provider_id] = asyncio.create_task(_refresh_provider(provider_id, bool(cmd.get("force"))))
-
-            elif cmd.get("type") == "connect_provider":
-                if restart.draining:
-                    _send({"type": "connection_result", "request_id": str(cmd.get("request_id") or ""),
-                           "error": "Restart is pending. Cancel it before changing connections."})
-                    continue
-                if "connect" not in catalog_tasks or catalog_tasks["connect"].done():
-                    catalog_tasks["connect"] = asyncio.create_task(_connect_provider(dict(cmd)),
-                        name="connection:" + str(cmd.get("request_id", "")))
-                else:
-                    _send({"type": "connection_result", "request_id": str(cmd.get("request_id", "")),
-                           "error": "A connection request is still running."})
-                cmd.pop("api_key", None)
-
-            elif cmd.get("type") == "cancel_connection":
-                connection_task = catalog_tasks.get("connect")
-                if connection_task and connection_task.get_name() == "connection:" + str(cmd.get("request_id", "")):
-                    connection_task.cancel()
-
-            elif cmd.get("type") == "command":
-                raw_command = cmd.get("cmd")
-                if not isinstance(raw_command, str):
-                    _send({
-                        "type": "error",
-                        "message": "Invalid command event: expected a string field 'cmd'.",
-                    })
-                    _send({"type": "done"})
-                    continue
-                c = raw_command.strip()
-                if c == "/retry" and os.getenv("ASTRA_UI_SURFACE") == "gui":
-                    state = response_versions.state()
-                    if state["targets"]:
-                        await _response_operation({"type": "response_regenerate", "request_id": uuid.uuid4().hex,
-                                                   "branch_id": state["branch_id"], "revision": state["revision"],
-                                                   "source_ref": state["targets"][-1]["source_ref"]})
-                    else:
-                        _send({"type": "tool_result", "name": "retry", "output": "", "code": "", "error": "No complete reply is available to regenerate."})
-                        _send({"type": "done"})
-                    continue
-                try:
-                    workflow = workflow_message(c)
-                    if workflow is not None:
-                        _require_local_work_session()
-                        if active_task is not None and not active_task.done() and not _reply_done:
-                            _send({"type": "error", "message": "Finish or cancel the active task before starting a command workflow."})
-                        else:
-                            await _launch_message(workflow, c)
-                        continue
-                    c = normalize_direct_command(c)
-                except (ValueError, RuntimeError) as exc:
-                    _send({"type": "error", "message": str(exc)})
-                    _send({"type": "done"})
-                    continue
-                if c == "/wakeup" or c.startswith("/wakeup "):
-                    try:
-                        _require_local_work_session()
-                        if c == "/wakeup cancel":
-                            await _cancel_wakeup()
-                        elif c == "/wakeup":
-                            _wakeup_event(wakeups.status(), await _wakeup_status())
-                        else:
-                            parts = c.split(maxsplit=3)
-                            if len(parts) != 4 or parts[1] not in {"after", "every"}:
-                                raise ValueError("Usage: /wakeup [cancel | after SECONDS PROMPT | every SECONDS PROMPT]")
-                            latest_user_request = c[:8000]
-                            seconds = float(parts[2])
-                            await _schedule_wakeup(parts[3], delay_seconds=seconds,
-                                                   interval_seconds=seconds if parts[1] == "every" else 0)
-                    except ValueError as exc:
-                        _wakeup_event(wakeups.status(), str(exc))
-                    continue
-                if c == "/peers" or c.startswith("/peers "):
-                    await _peers_command(c[len("/peers"):].strip())
-                    continue
-                if c == "/restart" or c.startswith("/restart "):
-                    try:
-                        _require_local_work_session()
-                        if c == "/restart cancel":
-                            _send(restart.cancel())
-                        elif c == "/restart":
-                            _send(restart.request())
-                        else:
-                            raise ValueError("Usage: /restart [cancel]")
-                    except ValueError as exc:
-                        _send({"type": "restart_status", "state": restart.state,
-                               "request_id": restart.request_id, "message": str(exc)})
-                    continue
-                if (restart.draining and c.split(maxsplit=1)[:1] not in (["/cancel"], ["/yolo"], ["/approval"], ["/voice"])
-                        and not _is_setting_command(c)):
-                    _send({"type": "restart_status", "state": restart.state,
-                           "request_id": restart.request_id,
-                           "message": "Restart is pending; use /restart cancel before changing the session."})
-                    continue
-                head = c.split(maxsplit=1)[0].lower() if c else ""
-                if (head in AGENT_COMMANDS or local_mode.matches(head)) and (note := _chat_reply_note(head)):
-                    if head == "/reset":
-                        await _send_history()  # the terminal clears its transcript as it sends /reset
-                    _send({"type": "tool_result", "name": head[1:], "output": "", "error": note, "code": "busy"})
-                    _send({"type": "done"})
-                    continue
-                work_reset = c == "/reset" and not (bar_mode.active or minimal_mode.active or local_mode.active)
-                if (c.lower().split(maxsplit=1)[:1] not in (["/learn"], ["/yolo"], ["/approval"], ["/cancel"], ["/voice"])
-                        and not _is_setting_command(c) and not work_reset):
-                    await _cancel_manual_reviews()
-                if head in {"/yolo", "/approval"} and not _is_shadow_approval_command(c):
-                    # Tier commands remain available while a reply waits for an approval.
-                    error = ""
-                    parts = c.lower().split()
-                    legacy = head == "/yolo"
-                    action = parts[1] if len(parts) == 2 else ("toggle" if legacy and len(parts) == 1 else "")
-                    target: ApprovalTier | None = None
-                    if action == "manual":
-                        target = "manual"
-                    elif action == "yolo" or action == "on":
-                        target = "yolo"
-                    elif action == "auto":
-                        target = "auto"
-                    elif action in {"toggle", "off"}:
-                        if tools.yolo:
-                            target = tiers_before_yolo.get("minimal" if minimal_mode.active else "work", "manual")
-                        else:
-                            target = tools.approval_tier if action == "off" else "yolo"
-                    if _isolated_mode_blocks_command(
-                        c.lower(), bar_active=bar_mode.active,
-                        minimal_active=minimal_mode.active, local_active=local_mode.active,
-                    ):
-                        error = ("YOLO is available in Work and Minimal modes." if legacy
-                                 else "Approval tiers are available in Work and Minimal modes.")
-                    elif legacy and action not in {"toggle", "on", "off", "status"}:
-                        error = "Usage: /yolo [on|off|status]"
-                    elif not legacy and action not in {"manual", "auto", "yolo", "status"}:
-                        error = "Usage: /approval manual|auto|yolo|status"
-                    elif target is not None and (note := _chat_reply_note(head)):
-                        error = note
-                    elif target is not None:
-                        error = await _set_approval_tier(target)
-                    _send_approval_tier(error)
-                elif c.lower().split(maxsplit=1)[:1] == ["/voice"]:
-                    # Like /yolo, a control acknowledgement: it works in every mode and
-                    # during a turn, and is neither a task nor part of the conversation.
-                    try:
-                        message, error = execute_voice_command(voice, voice_preferences, shlex.split(c)[1:])
-                    except ValueError as exc:
-                        message, error = "", f"Invalid voice command: {exc}"
-                    voice.report(force=True, message=message, error=error)
-                elif _is_consolidation_command(c):
-                    _consolidation_command(c)
-                elif _is_shadow_approval_command(c):
-                    parts = c.lower().split()
-                    action = parts[2] if len(parts) == 3 else ""
-                    error = ""
-                    path = model_settings_path()
-                    if action in {"on", "off"}:
-                        try:
-                            await durable_io(set_shadow_enabled, path, action == "on")
-                        except OSError:
-                            error = "Could not update approval shadow review settings."
-                    elif action != "status":
-                        error = "Usage: /approval shadow on|off|status"
-                    enabled, model, _ = shadow_settings(path)
-                    _send({"type": "approval_shadow_status", "enabled": enabled, "model": model, "error": error,
-                           "message": "" if error else f"Approval shadow review: {'on' if enabled else 'off'}."})
-                elif is_weixin_command(c):
-                    await weixin_commands.handle(c)
-                elif c == "/bar" or c.startswith("/bar "):
-                    await _bar_command(c)
-                elif c == "/minimal" or c.startswith("/minimal "):
-                    await _minimal_command(c)
-                elif local_mode.matches(c):
-                    await _local_command(c)
-                elif c == "/sip":
-                    if active_task is not None and not active_task.done():
-                        _send({"type": "tool_result", "name": "sip", "output": "", "error": "Finish or cancel the current reply before drinking.", "code": ""})
-                    elif not bar_mode.active:
-                        _send({"type": "tool_result", "name": "sip", "output": "", "error": "Night bar is not open. Use /bar to enter.", "code": ""})
-                    else:
-                        _, output = bar_mode.sip()
-                        _send_bar_state(output)
-                    _send({"type": "done"})
-                elif _isolated_mode_blocks_command(
-                    c,
-                    bar_active=bar_mode.active,
-                    minimal_active=minimal_mode.active,
-                    local_active=local_mode.active,
-                ):
-                    mode_name = "bar" if bar_mode.active else ("minimal" if minimal_mode.active else local_mode.tool_name)
-                    _send({"type": "tool_result", "name": mode_name, "output": "", "error": f"This command belongs to the work context. Use /{mode_name} leave first.", "code": ""})
-                    _send({"type": "done"})
-                elif c == "/changes" or c.startswith("/changes "):
-                    if _reply_done and active_task is not None:
-                        with suppress(asyncio.CancelledError, Exception):
-                            await active_task
-                    if active_task is not None and not active_task.done():
-                        _send({"type": "tool_result", "name": "changes", "output": "", "error": "Finish or cancel the current reply before viewing changes.", "code": ""})
-                        if _reply_done:
-                            _send({"type": "done"})
-                        continue
-                    output, error = execute_changes_command(agent, c[len("/changes"):].strip())
-                    _send({"type": "tool_result", "name": "changes", "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c == "/undo" or c.startswith("/undo ") or c == "/retry":
-                    try:
-                        await _undo_or_retry_command(c)
-                    except SessionWriteConflict as exc:
-                        _send({"type": "error", "code": exc.code, "message": str(exc)})
-                        _send({"type": "done"})
-                elif c == "/reset" and minimal_mode.active:
-                    try:
-                        minimal_mode.reset()
-                    except SessionWriteConflict as exc:
-                        _send({"type": "error", "code": exc.code, "message": str(exc)})
-                        _send({"type": "done"})
-                        continue
-                    await _send_history()
-                    await _send_model_info(refresh=True)
-                    _send_mode_info()
-                    _send_approval_tier()
-                    _send_minimal_session_list()
-                    _send_working_memory()
-                    _send({"type": "tool_result", "name": "minimal", "output": "Minimal session reset. Work context remains parked.", "error": "", "code": ""})
-                    _send({"type": "done"})
-                elif c == "/reset" and bar_mode.active:
-                    name = create_bar_session_name()
-                    bar_mode.switch(bar_session_path(name))
-                    await _send_history()
-                    await _send_model_info()
-                    _send_mode_info()
-                    _send_bar_session_list()
-                    _send_bar_state()
-                    _send({"type": "tool_result", "name": "bar", "output": f"Started a new saved bar session: {name}.", "error": "", "code": ""})
-                    _send({"type": "done"})
-                elif c == "/reset" and local_mode.active:
-                    name = local_mode.new_session_name()
-                    local_mode.switch(local_mode.session_path(name))
-                    await _send_history()
-                    await _send_model_info()
-                    _send_mode_info()
-                    _send_local_mode_info()
-                    _send({"type": "tool_result", "name": local_mode.tool_name, "output": f"Started a new saved {local_mode.label.lower()} session: {name}.", "error": "", "code": ""})
-                    _send({"type": "done"})
-                elif c == "/tasks" or c.startswith("/tasks "):
-                    if task_store is None:
-                        output, error = "", "Task persistence is disabled; see backend logs."
-                    else:
-                        parts = c.split(maxsplit=1)
-                        if len(parts) == 1:
-                            output, error = format_task_list((await durable_io(task_store.list_tasks))), ""
-                        else:
-                            task = await durable_io(task_store.get_task, parts[1].strip())
-                            output, error = (format_task_detail(task), "") if task else ("", f"Unknown task: {parts[1].strip()}")
-                    _send({"type": "tool_result", "name": "tasks", "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c == "/goal" or c.startswith("/goal "):
-                    await _goal_command(c)
-                elif c == "/today":
-                    if task_store is None:
-                        output, error = "", "Task persistence is disabled; see backend logs."
-                    else:
-                        output, error = format_today(task_store), ""
-                    _send({"type": "tool_result", "name": "today", "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c == "/cancel" or c.startswith("/cancel "):
-                    await _cancel_command(c)
-                elif c.startswith("/resume"):
-                    await _resume_command(c)
-                elif c == "/reset":
-                    try:
-                        await agent.context.save_async()
-                    except SessionWriteConflict as exc:
-                        await _send_history()
-                        _send({"type": "error", "code": exc.code,
-                               "message": f"{exc}\n{_SESSION_CONFLICT_RELOAD_HINT}"})
-                        _send({"type": "done"})
-                        continue
-                    await _cancel_manual_reviews()
-                    question_broker.supersede("Question expired because the conversation was reset.")
-                    question_followups.clear()
-                    if wakeups.status()["state"] in {"scheduled", "running"}:
-                        _wakeup_event(wakeups.cancel("session_reset"), "Session wakeup stopped because the conversation was reset.")
-                        await _stop_wakeup_turn()
-                    latest_user_request = ""
-                    completions.forget(agent.context.session_scope)
-                    current_memory_session = agent.context.session_scope
-                    memory_store.clear_working(current_memory_session)
-                    agent.end_session("reset")
-                    agent.reset_conversation()
-                    agent.context.set_session(str(startup_session_path()))
-                    agent.begin_session()
-                    await _send_history()
-                    await _send_model_info(refresh=True)
-                    _send_session_info()
-                    _send_session_list()
-                    _send_working_memory()
-                    _send_startup_status()
-                elif c == "/compress":
-                    before = len(agent.context.messages)
-                    try:
-                        await agent.context.compress_if_needed(force=True)
-                    except SessionWriteConflict as exc:
-                        _send({"type": "error", "code": exc.code, "message": str(exc)})
-                        _send({"type": "done"})
-                        continue
-                    after = len(agent.context.messages)
-                    maintenance = _run_memory_consolidation(memory_store)
-                    await _send_history()
-                    await _send_model_info()
-                    _send({"type": "tool_result", "name": "compress",
-                           "output": (
-                               f"Compressed: {before} -> {after} messages ({before - after} removed)"
-                               if before > after else "Nothing to compress"
-                           ) + (
-                               f"\nMemory maintenance: {maintenance['expired']} expired, "
-                               f"{maintenance['merged_observations']} merged, "
-                               f"{maintenance['extracted_observations']} extracted."
-                           ),
-                           "error": "", "code": ""})
-                    _send({"type": "done"})
-                elif c == "/handoff" or c.startswith("/handoff "):
-                    notes = c[len("/handoff"):].strip()
-                    path = _save_handoff(agent, task_store, notes=notes, window=_window())
-                    _send({
-                        "type": "tool_result",
-                        "name": "handoff",
-                        "output": f"Saved redacted session handoff to {path}" if path else "",
-                        "error": "" if path else "Failed to save session handoff; see backend log.",
-                        "code": "",
-                    })
-                    _send({"type": "done"})
-                elif c == "/think" or c.startswith("/think "):
-                    parts = c.split(maxsplit=1)
-                    window_context = _window().context
-                    if len(parts) == 1:
-                        window_context.show_reasoning = not window_context.show_reasoning
-                    else:
-                        value = parts[1].strip().lower()
-                        if value not in {"on", "off"}:
-                            _send({"type": "tool_result", "name": "think", "output": "", "error": "Usage: /think [on|off]", "code": ""})
-                            _send({"type": "done"})
-                            continue
-                        window_context.show_reasoning = value == "on"
-                    await window_context.save_async()
-                    await _send_model_info()
-                    _send({"type": "tool_result", "name": "think", "output": f"Thinking display: {'ON' if window_context.show_reasoning else 'OFF'}", "error": "", "code": ""})
-                    _send({"type": "done"})
-                elif c == "/tools":
-                    details = sorted(agent.tools.describe(), key=lambda item: item["name"])
-                    _send({"type": "tool_result", "name": "tools",
-                           "output": "\n".join(f"{item['name']} [{item['risk']}]" for item in details), "error": "", "code": ""})
-                    _send({"type": "done"})
-                elif c.startswith("/memory"):
-                    try:
-                        memory_parts = shlex.split(c)[1:]
-                    except ValueError as exc:
-                        memory_parts = []
-                        output, error = "", f"Invalid memory command: {exc}"
-                    else:
-                        output, error = execute_memory_command(
-                            memory_store,
-                            memory_parts,
-                            session_id=_current_memory_session(),
-                            retainer=agent.memory_retainer,
-                            consolidation=consolidation,
-                        )
-                    _send({"type": "tool_result", "name": "memory", "output": output, "error": error, "code": ""})
-                    if memory_parts[:1] in (["accept"], ["dismiss"]):
-                        _send(consolidation.status_event())
-                    if not error:
-                        _send_working_memory()
-                    _send({"type": "done"})
-                elif c.split(maxsplit=1)[0] == "/jobs":
-                    from agent.cli.jobs_commands import execute_jobs_command
-
-                    try:
-                        job_parts = shlex.split(c)[1:]
-                        output, error = execute_jobs_command(
-                            job_parts, workdir=agent._source_tracking_workdir(),
-                            request_followups=followup_planner.request_now if followup_planner else None)
-                    except ValueError as exc:
-                        output, error = "", f"Invalid jobs command: {exc}"
-                    _send({"type": "tool_result", "name": "jobs", "output": output, "error": error, "code": ""})
-                    if active_task is None or active_task.done() or _reply_done:
-                        _send({"type": "done"})
-                elif c.split(maxsplit=1)[0] in {"/guidance", "/skills"}:
-                    busy = await guidance_command_busy(active_task, _reply_done, manual_reviews, apply_now="--now" in c.split())
-                    if c.split()[:2] in (["/skills", "health"], ["/skills", "flag"], ["/skills", "resolve"]):
-                        name, output, error = await durable_io(execute_guidance_or_skill_command, agent, skill_store, c, busy=busy)
-                    else:
-                        name, output, error = execute_guidance_or_skill_command(agent, skill_store, c, busy=busy)
-                    _send_startup_status()
-                    _send({"type": "tool_result", "name": name, "output": output, "error": error, "code": ""})
-                    if not busy or _reply_done:
-                        _send({"type": "done"})
-                elif c == "/learn" or c.startswith("/learn "):
-                    try:
-                        learn_parts = shlex.split(c)[1:]
-                    except ValueError as exc:
-                        _send({"type": "tool_result", "name": "learn", "output": "", "error": f"Invalid learn command: {exc}", "code": ""})
-                        _send({"type": "done"})
-                        continue
-                    if learn_parts and learn_parts[0].lower() in {"review", "migrate"}:
-                        if active_task is not None and not active_task.done():
-                            _send({"type": "tool_result", "name": "learn", "output": "", "error": "Finish or cancel the active task before skill maintenance.", "code": ""})
-                            continue
-                        if any(not task.done() for task in manual_reviews):
-                            _send({"type": "learning_review", "message": "A skill review is already running. Use Ctrl+C to cancel it.", "proposal_ids": []})
-                            continue
-                        task = asyncio.create_task(_run_skill_command(learn_parts), name="manual-skill-review")
-                        manual_reviews.add(task)
-                        task.add_done_callback(manual_reviews.discard)
-                    else:
-                        output, error = await execute_learning_command(learning_store, skill_store, learn_parts, agent=agent)
-                        agent._refresh_skill_catalog(force=True)
-                        _send_startup_status()
-                        _send({"type": "tool_result", "name": "learn", "output": output, "error": error, "code": ""})
-                        if not any(not task.done() for task in manual_reviews):
-                            _send({"type": "done"})
-                elif c == "/browser" or c.startswith("/browser "):
-                    output, error = await execute_browser_command(c.split()[1:], tools)
-                    _send({"type": "tool_result", "name": "browser", "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c == "/computer" or c.startswith("/computer "):
-                    try:
-                        computer_args = shlex.split(c)[1:]
-                    except ValueError as exc:
-                        output, error = "", f"Invalid computer command: {exc}"
-                    else:
-                        output, error = await execute_computer_command(
-                            computer_args,
-                            computer_runtime,
-                            emit_state=computer_state_emitter.emit,
-                        )
-                    _send({"type": "tool_result", "name": "computer", "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c == "/health":
-                    _send({"type": "tool_result", "name": "health",
-                           "output": build_health_report(_window().llm.config, agent.tools, _window().context.max_prompt_tokens, sandbox),
-                           "error": "", "code": ""})
-                    _send({"type": "done"})
-                elif c == "/doctor" or c.startswith("/doctor "):
-                    from agent.cli.diagnostics import build_doctor_report
-
-                    doctor_section = c.split(maxsplit=1)[1] if " " in c else ""
-                    _send({"type": "tool_result", "name": "doctor",
-                           "output": await build_doctor_report(agent, sandbox, mcp_manager, doctor_section),
-                           "error": "", "code": ""})
-                    _send({"type": "done"})
-                elif c == "/diagnostics" or c.startswith("/diagnostics "):
-                    from agent.cli.diagnostics import build_runtime_diagnostics
-
-                    diagnostics_section = c.split(maxsplit=1)[1] if " " in c else ""
-                    _send({
-                        "type": "tool_result",
-                        "name": "diagnostics",
-                        "output": build_runtime_diagnostics(
-                            agent,
-                            startup_profile=startup_profile_report,
-                            mcp_manager=mcp_manager,
-                            task_store=task_store,
-                            process_manager=process_manager,
-                            section=diagnostics_section,
-                        ),
-                        "error": "",
-                        "code": "",
-                    })
-                    _send({"type": "done"})
-                elif c == "/maintenance" or c.startswith("/maintenance "):
-                    await _maintenance_command(c)
-                elif c == "/sandbox" or c.startswith("/sandbox "):
-                    try:
-                        sandbox_parts = shlex.split(c)[1:]
-                    except ValueError as exc:
-                        output, error = "", f"Invalid sandbox command: {exc}"
-                    else:
-                        output, error = execute_sandbox_command(sandbox, sandbox_parts)
-                    _send({"type": "tool_result", "name": "sandbox",
-                           "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c == "/vision-tiles" or c.startswith("/vision-tiles "):
-                    try:
-                        vision_tile_parts = shlex.split(c)[1:]
-                    except ValueError as exc:
-                        output, error = "", f"Invalid vision-tiles command: {exc}"
-                    else:
-                        output, error = execute_vision_tiles_command(
-                            agent,
-                            vision_tile_parts,
-                        )
-                    _send({
-                        "type": "tool_result",
-                        "name": "vision-tiles",
-                        "output": output,
-                        "error": error,
-                        "code": "",
-                    })
-                    _send({"type": "done"})
-                elif c == "/context-index" or c.startswith("/context-index "):
-                    try:
-                        context_index_parts = shlex.split(c)[1:]
-                    except ValueError as exc:
-                        output, error = "", f"Invalid context-index command: {exc}"
-                    else:
-                        output, error = execute_context_index_command(
-                            agent,
-                            context_index_parts,
-                        )
-                    _send({
-                        "type": "tool_result",
-                        "name": "context-index",
-                        "output": output,
-                        "error": error,
-                        "code": "",
-                    })
-                    _send({"type": "done"})
-                elif c == "/usage" or c.startswith("/usage "):
-                    context_path = _window().context.session_path
-                    output, error = execute_usage_command(c[len("/usage"):].strip(),
-                                                          session=Path(context_path).stem if context_path else "")
-                    _send({"type": "tool_result", "name": "usage", "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c == "/budget" or c.startswith("/budget "):
-                    output, error = execute_budget_command(agent, c[len("/budget"):].strip())
-                    _send({"type": "tool_result", "name": "budget", "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c == "/mcp":
-                    _send({"type": "tool_result", "name": "mcp",
-                           "output": mcp_manager.report(), "error": "", "code": ""})
-                    _send({"type": "done"})
-                elif c.startswith("/permissions"):
-                    parts = c.split()
-                    action = parts[1].lower() if len(parts) > 1 else ""
-                    value = parts[2] if len(parts) > 2 else ""
-                    try:
-                        if action == "allow" and value:
-                            agent.tools.policy.allow(value)
-                            output = f"Approved for this process: {value}"
-                        elif action == "deny" and value:
-                            agent.tools.policy.deny(value)
-                            output = f"Denied for this process: {value}"
-                        elif action == "mode" and value:
-                            agent.tools.policy.set_mode(value)
-                            output = f"Tool policy mode: {agent.tools.policy.mode}"
-                        else:
-                            output = (f"Tool policy: {agent.tools.policy.mode}\n"
-                                      "Usage: /permissions mode <permissive|safe|locked>\n"
-                                      "       /permissions allow|deny <tool>")
-                        error = ""
-                    except ValueError as exc:
-                        output, error = "", str(exc)
-                    _send({"type": "tool_result", "name": "permissions",
-                           "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c.startswith("/connect"):
-                    parts = c.split()
-                    if len(parts) < 3:
-                        output, error = "", "Usage: /connect <model-name> <base-url> [api-key-env]"
-                    else:
-                        api_key_env = parts[3] if len(parts) > 3 else "LLM_API_KEY"
-                        probe, settings_path = await create_probe_and_switch(
-                            _window(), parts[1], parts[2], api_key_env
-                        )
-                        if probe.ok:
-                            _schedule_openai_warmup(delay=0.0)
-                            catalog = configured_model_catalog()
-                            connected_entry = next((e for e in catalog.entries if e.model_id == parts[1]
-                                                    and e.base_url.rstrip("/") == parts[2].rstrip("/")), None)
-                            if connected_entry:
-                                current_model_key = connected_entry.key
-                            output = f"{probe.message}\nSaved profile and startup selection in {settings_path}."
-                            error = ""
-                        else:
-                            output, error = "", f"Connection failed; current model unchanged: {probe.message}"
-                    _send({"type": "tool_result", "name": "connect",
-                           "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                    await _send_model_info()
-                elif c.startswith("/model"):
-                    await _model_command(c, cmd)
-                elif c == "/mode" or c.startswith("/mode "):
-                    argument = c[len("/mode"):].strip().lower()
-                    # The window's own client, also while a chat's turn has borrowed agent.llm.
-                    window_llm = _window().llm
-                    if not argument:
-                        output = f"{reasoning_effort_status(window_llm.config)}\n{MODE_USAGE}"
-                        error = ""
-                    elif argument in REASONING_EFFORTS:
-                        set_reasoning_effort(window_llm, argument)
-                        output = f"{reasoning_effort_status(window_llm.config)}\nSaved as startup default."
-                        error = ""
-                        await _send_model_info()
-                    else:
-                        output = ""
-                        error = f"Unknown reasoning effort: {argument}. {MODE_USAGE}"
-                    _send({"type": "tool_result", "name": "mode", "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c.startswith("/search"):
-                    parts = c.split(maxsplit=2)
-                    arg = parts[1].lower() if len(parts) > 1 else ""
-                    if arg:
-                        if arg in SEARCH_PROVIDERS:
-                            search_provider_state.set(arg)
-                            settings_path = save_selected_search_provider(arg)
-                            output = (
-                                f"Search provider switched to: {arg}\n"
-                                f"Saved as startup default in {settings_path}."
-                            )
-                            error = ""
-                        else:
-                            output = ""
-                            error = f"Unknown search provider: {arg}. Available: {', '.join(SEARCH_PROVIDERS)}"
-                    else:
-                        lines = [f"Current search provider: {search_provider_state.provider}", "Available:"]
-                        for name in SEARCH_PROVIDERS:
-                            marker = " *" if name == search_provider_state.provider else "  "
-                            lines.append(f"  {marker} {name}")
-                        output, error = "\n".join(lines), ""
-                    _send({"type": "tool_result", "name": "search", "output": output, "error": error, "code": ""})
-                    _send({"type": "done"})
-                elif c.startswith("/persona"):
-                    profiles = selectable_prompt_profiles()
-                    parts = c.split(maxsplit=2)
-                    arg = parts[1] if len(parts) > 1 else ""
-                    if arg:
-                        if arg in profiles:
-                            profile = get_prompt_profile(arg)
-                            state = profile.default_state()
-                            # The window's conversation, also while a chat's reply has borrowed agent.context.
-                            _window().context.set_persona(state, profile.system_prompt(state))
-                            settings_path = save_selected_persona(arg)
-                            _send({"type": "tool_result", "name": "persona",
-                                   "output": f"Persona switched to: {arg}\n"
-                                             f"Saved as startup default in {settings_path}.",
-                                   "error": "", "code": ""})
-                        else:
-                            lines = [f"Unknown persona: {arg}. Available:"]
-                            for name, profile in profiles.items():
-                                lines.append(f"  {name} — {profile.description}")
-                            _send({"type": "tool_result", "name": "persona",
-                                   "output": "\n".join(lines), "error": "", "code": ""})
-                    else:
-                        lines = ["Available personas:"]
-                        for name, profile in profiles.items():
-                            marker = " *" if name == _window().context.persona_id else "  "
-                            lines.append(f"  {marker} {name} — {profile.description}")
-                        _send({"type": "tool_result", "name": "persona",
-                               "output": "\n".join(lines), "error": "", "code": ""})
-                    _send({"type": "done"})
-                    await _send_model_info()
-                elif c == "/reload" or c.startswith("/reload "):
-                    try:
-                        await _reload_command(c)
-                    except SessionWriteConflict as exc:
-                        _send({"type": "error", "code": exc.code, "message": str(exc)})
-                        _send({"type": "done"})
-                elif c.startswith("/session"):
-                    await _session_command(c)
-
-                elif c.startswith("/conclave"):
-                    await _handle_conclave(c, _send, agent)
-                    _send({"type": "done"})
-                else:
-                    _send({"type": "tool_result", "name": "command", "output": "",
-                           "error": "Unknown command. Use /help to see available commands.", "code": ""})
-                    if active_task is None or active_task.done():
-                        _send({"type": "done"})
-    finally:
+    async def _shutdown() -> None:
+        global _runtime_event_stream
         wakeups.cancel("backend_closed")
         if peer_link is not None:
             with suppress(Exception):
@@ -5671,7 +5364,83 @@ async def _main(startup_started: float):
                 await close()
             _runtime_event_stream = None
 
+    lifecycle_task = asyncio.create_task(_lifecycle_tick(), name="session-lifecycle")
+    try:
+        async for cmd in backend_protocol.read_frames(sys.stdin.readline, _send):
+            kind = cmd.get("type")
+            if kind == "exit":
+                terminal_output_failed = cmd.get("reason") == "terminal_output_failure"
+                break
+            if kind in {"response_regenerate", "response_select"}:
+                await _response_operation(cmd)
+            elif kind == "rewind":
+                await _rewind(cmd)
+            elif _response_regenerating and backend_protocol.reject_regenerating_input(cmd, gui_submissions, _send):
+                continue
+            elif kind == "ui_query":
+                await backend_protocol.answer_ui_query(cmd, agent, _send)
+            elif kind == "restart_ack":
+                if await _restart_acknowledged(cmd):
+                    exit_code = RESTART_EXIT_CODE
+                    _wakeup_event(wakeups.cancel("backend_restarted"), "Session wakeups stop on backend restart.")
+                    break
+            elif kind == "performance_ack":
+                profile = current_profiler()
+                if profile is not None:
+                    profile.acknowledge(cmd.get("samples"))
+            elif kind == "tool_approval_response":
+                backend_protocol.handle_approval_reply(cmd, resolve_tool_approval)
+            elif kind == "event_replay":
+                _replay_events(cmd)
+            elif kind in desktop_answers:
+                desktop_answers[kind](cmd)
+            elif kind in {"user_question_response", "user_question_editing", "user_question_cancel"}:
+                backend_protocol.handle_question_reply(cmd, question_broker, _send)
+            elif kind == "submission_status":
+                backend_protocol.send_submission_status(cmd, gui_submissions, appshot_admission, _send)
+            elif kind == "message":
+                await _handle_message_frame(cmd)
+            elif kind == "image":
+                await _handle_image_frame(cmd)
+            elif kind in {"refresh_models", "connect_provider", "cancel_connection"}:
+                await _handle_provider_frame(cmd)
+            elif kind == "command":
+                await _handle_command_frame(cmd)
+    finally:
+        await _shutdown()
+
     return exit_code
+
+
+def _replay_events(cmd: dict) -> None:
+    after_cursor = _positive_int(cmd.get("after_cursor")) or 0
+    limit = min(_positive_int(cmd.get("limit")) or 500, 2_000)
+    if _event_writer is not None:
+        _event_writer.replay(after_cursor, limit=limit)
+        return
+    replayed = (
+        _runtime_event_stream.replay(after_cursor, limit=limit)
+        if _runtime_event_stream is not None
+        else []
+    )
+    for event in replayed:
+        _write_event(event)
+    _send({
+        "type": "event_replay_complete",
+        "after_cursor": after_cursor,
+        "next_cursor": (
+            int(replayed[-1]["cursor"])
+            if replayed
+            else after_cursor
+        ),
+        "cursor": (
+            _runtime_event_stream.cursor
+            if _runtime_event_stream is not None
+            else after_cursor
+        ),
+        "count": len(replayed),
+        "has_more": len(replayed) >= limit,
+    })
 
 
 async def _start_channel_manager(channel_manager: ChannelManager) -> OSError | None:

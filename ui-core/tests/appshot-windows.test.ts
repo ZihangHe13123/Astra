@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { validateWindowsArtifactRead, validateWindowsAppshotIdentity, validateWindowsDescriptor, type WindowsAppshotOffer } from "./appshot-windows.js";
-import type { WindowsAppshotManifest } from "./appshot-protocol-windows.js";
+import { validateWindowsArtifactRead } from "../node/appshot/windows.js";
+import { validateWindowsAppshotIdentity, validateWindowsDescriptor, type WindowsAppshotOffer } from "../src/appshot/protocol-windows.js";
+import type { WindowsAppshotManifest } from "../src/appshot/protocol-windows.js";
 
 function fixture() {
   const manifest = JSON.parse(readFileSync(new URL("../../native/appshot-core/Tests/Fixtures/appshot_manifest_v2.json", import.meta.url), "utf8")) as WindowsAppshotManifest;

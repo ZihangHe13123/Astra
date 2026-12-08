@@ -404,6 +404,60 @@ def test_same_process_session_reopen_and_minimal_reset_still_save(channels, mode
     assert _saved_users(saved) == (["first turn", "next turn"] if mode == "work" else ["next turn"])
 
 
+def test_minimal_reset_waits_for_the_save_of_a_finished_reply(channels):
+    start, _, path = channels
+    # Hold completion of the real disk write until the event loop receives
+    # /reset. The previous turn still owns its saved-message cursor.
+    hold_save = """
+import asyncio
+from agent.cli import backend
+from agent.runtime import context
+
+emit = backend._send
+write = context.durable_io
+normalize = backend.normalize_direct_command
+release = asyncio.Event()
+reply_done = held = False
+
+def observe(event):
+    global reply_done
+    if event["type"] == "done" and "request_id" in event:
+        reply_done = True
+    emit(event)
+
+async def finish_write(*args, **kwargs):
+    global held
+    result = await write(*args, **kwargs)
+    if reply_done and not held:
+        held = True
+        emit({"type": "fixture_save_held"})
+        await asyncio.wait_for(release.wait(), 10)
+    return result
+
+def received(command):
+    if command == "/reset":
+        asyncio.get_running_loop().call_soon(release.set)
+    return normalize(command)
+
+backend._send = observe
+context.durable_io = finish_write
+backend.normalize_direct_command = received
+"""
+    proc, _, _, wait = start("window", weixin=False, bootstrap=hold_save + SANDBOX_SWITCH_BOOTSTRAP)
+    wait(lambda e: e.get("type") == "session_info")
+    send(proc, {"type": "command", "cmd": "/minimal scratch"})
+    wait(lambda e: e.get("type") == "done")
+    send(proc, {"type": "message", "text": "first turn"})
+    wait(lambda e: e.get("type") == "fixture_save_held")
+    send(proc, {"type": "command", "cmd": "/reset"})
+    wait(lambda e: e.get("type") == "tool_result" and e.get("name") == "minimal")
+    wait(lambda e: e.get("type") == "done")
+    send(proc, {"type": "message", "text": "next turn"})
+    wait(lambda e: e.get("type") == "done")
+    _stop_protocol_backend(proc)
+    assert _saved_users(path.parent / "minimal" / "scratch.json") == ["next turn"]
+
+
 def _mode_command_result(proc, seen, wait, command, name):
     sequence = len(seen)
     send(proc, {"type": "command", "cmd": command})

@@ -6,9 +6,9 @@ import { once } from "node:events";
 import { mkdtempSync, readdirSync, rmdirSync, lstatSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { AppshotClient } from "../../ui-tui/src/appshot-client.js";
-import { windowsAppshotDependencies } from "../../ui-tui/src/appshot-windows.js";
-import { appendAppshot, emptyDraft, type AppshotInputOffer } from "../../ui-tui/src/appshot-input.js";
+import { AppshotClient } from "../../ui-core/node/appshot/client.js";
+import { windowsAppshotDependencies } from "../../ui-core/node/appshot/windows.js";
+import { appendAppshot, emptyDraft, type AppshotInputOffer } from "../../ui-core/src/appshot/draft.js";
 
 const [helper, repo] = process.argv.slice(2);
 assert.equal(process.platform, "win32"); assert.ok(helper && repo);

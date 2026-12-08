@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { AppshotClient } from "./appshot-client.js";
+import { AppshotClient } from "../node/appshot/client.js";
 import {
   AppshotFrameDecoder,
   encodeAppshotMessage,
-} from "./appshot-protocol.js";
+} from "../src/appshot/protocol.js";
 class FakeSocket extends EventEmitter {
   sent: any[] = [];
   nonce = "nonce";
@@ -272,7 +272,7 @@ test(
     const { join } = await import("node:path");
     const { createServer, createConnection } = await import("node:net");
     const { randomUUID } = await import("node:crypto");
-    const { readAppshotDescriptor } = await import("./appshot-client.js");
+    const { readAppshotDescriptor } = await import("../node/appshot/client.js");
     const root = mkdtempSync(join(realpathSync(tmpdir()), "appshot-ts-"));
     chmodSync(root, 0o700);
     const path = join(root, "broker.sock");
@@ -648,7 +648,7 @@ test("a helper that disappears after the client used it is still retried by keys
 });
 
 test("production Darwin dependencies without an installed helper stay idle under input", async () => {
-  const { productionAppshotDependencies } = await import("./appshot-client.js");
+  const { productionAppshotDependencies } = await import("../node/appshot/client.js");
   const fs = await import("node:fs");
   const os = await import("node:os");
   const path = await import("node:path");
@@ -797,7 +797,7 @@ test(
   "helper resolution uses configured absolute project root and rejects symlink overrides",
   { skip: process.platform === "win32" },
   async () => {
-    const { resolveAppshotHelper } = await import("./appshot-client.js");
+    const { resolveAppshotHelper } = await import("../node/appshot/client.js");
     const fs = await import("node:fs");
     const os = await import("node:os");
     const path = await import("node:path");

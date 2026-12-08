@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { runAppshotCommand } from "./appshot-commands.js";
+import { runAppshotCommand } from "../src/appshot/commands.js";
 import { readFileSync } from "node:fs";
-import { APPSHOT_ERROR_CODES } from "./appshot-client.js";
+import { APPSHOT_ERROR_CODES } from "../src/appshot/offers.js";
 test("canonical native error vocabulary parity", () =>
   assert.deepEqual(
     [...APPSHOT_ERROR_CODES],

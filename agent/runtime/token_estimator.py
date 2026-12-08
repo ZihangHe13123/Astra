@@ -5,6 +5,10 @@ import math
 import re
 
 
+_LONG_BASE64_RUN = re.compile(r"[A-Za-z0-9+/=]{80,}")
+_STRUCTURAL_CHARS = '{}[],:"'
+_STRUCTURAL_RE = re.compile("[" + re.escape(_STRUCTURAL_CHARS) + "]")
+
 _IMAGE_TOKEN_BUDGETS = {
     "low": 512,
     "auto": 2_048,
@@ -41,9 +45,20 @@ def estimate_value_tokens(value) -> int:
     if isinstance(value, str):
         if not value:
             return 1
-        base64_chars = sum(len(match.group(0)) for match in re.finditer(r"[A-Za-z0-9+/=]{80,}", value))
-        cjk_chars = sum(1 for ch in value if "\u4e00" <= ch <= "\u9fff")
-        structural_chars = sum(1 for ch in value if ch in "{}[],:\"")
+        plain = type(value) is str
+        base64_chars = 0
+        if not plain or len(value) >= 80:
+            base64_chars = sum(match.end() - match.start() for match in _LONG_BASE64_RUN.finditer(value))
+        cjk_chars = 0
+        if not plain or not value.isascii():
+            cjk_chars = sum(1 for ch in value if "\u4e00" <= ch <= "\u9fff")
+        if plain:
+            structural_chars = 0
+            if _STRUCTURAL_RE.search(value):
+                structural_chars = sum(value.count(ch) for ch in _STRUCTURAL_CHARS)
+        else:
+            # A str subclass can supply a different character iterator.
+            structural_chars = sum(1 for ch in value if ch in _STRUCTURAL_CHARS)
         other_chars = max(0, len(value) - base64_chars - cjk_chars)
         estimate = (
             cjk_chars

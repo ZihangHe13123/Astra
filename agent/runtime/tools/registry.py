@@ -269,6 +269,9 @@ class ToolDef:
     # Opt in to enforcement of enum/const/range/collection-size keywords.
     # Existing tools retain their historical structural-schema behavior.
     strict_schema: bool = False
+    # Resolve and bind an execution target before its permission checks.
+    # The returned cleanup releases only this invocation's binding.
+    bind_execution: Callable[[], Awaitable[Callable[[], None]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -1435,6 +1438,7 @@ class ToolRegistry:
 
         policy_reason = ""
         permission_cleanup: PermissionCleanup | None = None
+        release_execution: Callable[[], None] | None = None
         permission_args: dict[str, Any] | None = None
         permission_call_id = call_id or uuid.uuid4().hex
         # Preflight/permission checks can themselves raise TimeoutError before
@@ -1708,6 +1712,8 @@ class ToolRegistry:
                     report("approved", message="once approval")
                 return None
 
+            if tool.bind_execution is not None:
+                release_execution = await tool.bind_execution()
             if (rejected := await authorize_validated_call()) is not None:
                 return rejected
 
@@ -1982,18 +1988,22 @@ class ToolRegistry:
                 **self._shape_error(name, error_msg, tool),
             })
         finally:
-            if permission_cleanup is not None:
-                try:
-                    permission_cleanup()
-                except Exception:
-                    logger.exception("permission cleanup failed name=%s", name)
-            if tool.permission_finalizer is not None and permission_args is not None:
-                try:
-                    cleanup = tool.permission_finalizer(permission_args)
-                    if inspect.isawaitable(cleanup):
-                        await cleanup
-                except Exception:
-                    logger.exception("permission finalizer failed name=%s", name)
+            try:
+                if permission_cleanup is not None:
+                    try:
+                        permission_cleanup()
+                    except Exception:
+                        logger.exception("permission cleanup failed name=%s", name)
+                if tool.permission_finalizer is not None and permission_args is not None:
+                    try:
+                        cleanup = tool.permission_finalizer(permission_args)
+                        if inspect.isawaitable(cleanup):
+                            await cleanup
+                    except Exception:
+                        logger.exception("permission finalizer failed name=%s", name)
+            finally:
+                if release_execution is not None:
+                    release_execution()
 
     def _shape_error(self, tool_name: str, error: str, tool: ToolDef) -> dict:
         """Bound a long error text like a long output, keeping the full text on disk.

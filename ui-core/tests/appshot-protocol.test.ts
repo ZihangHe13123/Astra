@@ -4,7 +4,7 @@ import { test } from "node:test";
 import {
   parseAppshotManifest,
   parseAppshotMessage,
-} from "./appshot-protocol.js";
+} from "../src/appshot/protocol.js";
 const base = new URL(
   "../../native/macos-computer-helper/Tests/Fixtures/",
   import.meta.url,
@@ -64,7 +64,7 @@ import {
   encodeAppshotMessage,
   parseAppshotClientMessage,
   parseAppshotBrokerMessage,
-} from "./appshot-protocol.js";
+} from "../src/appshot/protocol.js";
 test("framing, directions, UTF8 and escaped duplicate keys", () => {
   for (const row of JSON.parse(
     readFileSync(new URL("appshot_messages_v1.json", base), "utf8"),

@@ -3,21 +3,13 @@ import { createHash } from "node:crypto";
 import { Duplex } from "node:stream";
 import { isAbsolute, join } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
-import type { AppshotInputOffer } from "./appshot-input.js";
-import { appshotObject, appshotRule, decodeAppshotJSON } from "./appshot-protocol.js";
 import {
-  parseWindowsAppshotManifest, parseWindowsAppshotProcess, parseWindowsAppshotBrokerMessage,
-  type WindowsAppshotBinding, type WindowsAppshotBrokerMessage, type WindowsAppshotProcess,
-} from "./appshot-protocol-windows.js";
+  appshotObject, decodeAppshotJSON, parseWindowsAppshotManifest, parseWindowsAppshotProcess,
+  parseWindowsAppshotBrokerMessage, validateWindowsAppshotIdentity, validateWindowsDescriptor,
+  type AppshotInputOffer, type WindowsAppshotBinding, type WindowsAppshotDescriptor, type WindowsAppshotIdentity,
+  type WindowsAppshotOffer, type WindowsAppshotProcess,
+} from "@astra/ui-core/appshot";
 
-export type WindowsAppshotIdentity = WindowsAppshotProcess & {
-  version: 2; platform: "windows"; monotonic_ns: string;
-};
-export type WindowsAppshotDescriptor = {
-  version: 2; platform: "windows"; scope: string; instance_id: string; broker_nonce: string;
-  process: WindowsAppshotProcess;
-};
-export type WindowsAppshotOffer = Extract<WindowsAppshotBrokerMessage, { type: "attach_offer" }>;
 /** Native discovery/transport, not Node's unauthenticated named-pipe connection. */
 export interface WindowsAppshotDependencies {
   /** False when the optional native helper cannot be resolved; absent means it can. */
@@ -30,13 +22,6 @@ export interface WindowsAppshotDependencies {
   verifyOffer(offer: WindowsAppshotOffer, recipient: WindowsAppshotBinding, signal: AbortSignal): Promise<AppshotInputOffer>;
 }
 const rejected = () => new Error("attachment_rejected");
-export function validateWindowsAppshotIdentity(value: unknown, expectedPID: number): WindowsAppshotIdentity {
-  const v = appshotObject(value, ["version", "platform", "pid", "process_start", "user_sid", "monotonic_ns"]);
-  const p = parseWindowsAppshotProcess({ pid: v.pid, process_start: v.process_start, user_sid: v.user_sid });
-  if (v.version !== 2 || v.platform !== "windows" || p.pid !== expectedPID) throw rejected();
-  appshotRule(v.monotonic_ns, ["uint"]);
-  return { version: 2, platform: "windows", ...p, monotonic_ns: v.monotonic_ns as string };
-}
 const sameProcess = (a: WindowsAppshotProcess, b: WindowsAppshotProcess) =>
   a.pid === b.pid && a.process_start === b.process_start && a.user_sid === b.user_sid;
 
@@ -88,15 +73,8 @@ export function windowsArtifactReader(executable: string): WindowsAppshotDepende
   };
 }
 
-export function validateWindowsDescriptor(value: unknown, scope: string): WindowsAppshotDescriptor {
-  const v = appshotObject(value, ["version", "platform", "scope", "instance_id", "broker_nonce", "process"]);
-  if (v.version !== 2 || v.platform !== "windows" || v.scope !== scope || !/^[a-z0-9-]{1,64}$/.test(scope)) throw rejected();
-  appshotRule(v.instance_id, ["id"]); appshotRule(v.broker_nonce, ["id"]);
-  return { version: 2, platform: "windows", scope, instance_id: v.instance_id as string,
-    broker_nonce: v.broker_nonce as string, process: parseWindowsAppshotProcess(v.process) };
-}
-
-/** Discovery and artifact I/O is delegated to the native verified reader. */
+/** The native helper handles discovery, verifies artifact reads and opens the named pipe.
+ * Node communicates with that helper over its standard streams. */
 export function windowsAppshotDependencies(executable: string, runtime: string, scope: string): WindowsAppshotDependencies {
   const query = (args: string[], signal: AbortSignal) => new Promise<unknown>((resolve, reject) => {
     if (signal.aborted || process.platform !== "win32") return reject(rejected());

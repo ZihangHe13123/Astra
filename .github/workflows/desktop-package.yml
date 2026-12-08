@@ -43,14 +43,15 @@ jobs:
         run: |
           uv sync --locked --extra dev
           npm --prefix ui-core ci
-          npm --prefix ui-tui ci
           npm --prefix ui-gui ci
           node ui-gui/node_modules/electron/install.js
           npm --prefix ui-gui run build
       - name: Distribution regression contracts
         run: |
           uv run --no-sync python -m pytest -q tests/test_desktop_distribution.py tests/test_desktop_packaged_backend.py tests/test_desktop_update_cleanup.py tests/test_launcher_prerequisites.py
+          npm --prefix ui-core test
           npm --prefix ui-gui test
+          npm --prefix ui-gui run test:e2e
       - name: Build native macOS helper
         if: runner.os == 'macOS'
         run: bash scripts/build_macos_computer_helper.sh --output-root "$RUNNER_TEMP/astra-native"

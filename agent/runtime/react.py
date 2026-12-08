@@ -480,7 +480,7 @@ class ReActAgent(AgentBase):
 
     @property
     def sandbox_mode(self) -> str | None:
-        """Where tools run when the sandbox can switch ("docker" or "local"); None when it cannot."""
+        """The selected backend, "auto" while selection is pending, or None for a fixed sandbox."""
         sandbox = self._sandbox
         mode = getattr(sandbox, "mode", None)
         return str(mode) if mode and callable(getattr(sandbox, "switch", None)) else None

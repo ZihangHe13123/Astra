@@ -428,3 +428,57 @@ def test_normalized_image_request_keeps_its_version_group_after_compaction(tmp_p
     branches.finish_candidate(next_version["candidate_branch_id"], status="cancelled")
     selected = select(branches, group_id, state["groups"][0]["versions"][0]["id"])
     assert selected["state"]["groups"][0]["source_ref"] == message_source_ref(original, 3)
+
+
+@pytest.mark.parametrize(("sequence", "available"), [
+    (["call:ab", "result:b", "result:a"], True),
+    (["call:a", "result:a", "call:a", "result:a"], True),
+    (["call:ab", "result:b"], False),
+    (["call:ab", "result:a", "result:a", "result:b"], False),
+    (["call:aa", "result:a"], False),
+    (["result:a"], False),
+    (["call:a", "interruption", "result:a"], False),
+    (["call:a", "call:b", "result:b", "result:a"], False),
+])
+def test_tool_prefix_preserves_old_replies_and_requires_a_complete_chain(tmp_path, sequence, available):
+    messages = [user("first"), answer("saved"), user("second")]
+    for item in sequence:
+        kind, _, value = item.partition(":")
+        if kind == "call":
+            messages.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": key, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                for key in value]})
+        elif kind == "result":
+            messages.append({"role": "tool", "tool_call_id": value, "content": "observation"})
+        else:
+            messages.append({"role": "system", "content": "interrupted"})
+    middle = len(messages)
+    messages.extend([answer("second reply"), user("third"), answer("third reply")])
+    path, branches = initial(tmp_path, messages)
+    indices = [1, middle, middle + 2] if available else [1]
+    assert branches.state()["targets"] == [{"source_ref": message_source_ref(messages[i], i)} for i in indices]
+    if available:
+        candidate = prepare(branches, middle)
+        assert candidate["seed"]["messages"] == messages[:middle]
+    else:
+        with pytest.raises(BranchConflict, match="complete final reply"):
+            prepare(branches, middle + 2)
+        assert not branches.manifest_path.exists()
+    assert SessionStore(path).load(readonly=True)["messages"] == messages
+
+
+def test_reply_targets_inspect_tool_links_in_linear_work(tmp_path):
+    reads = 0
+
+    class ObservedMessage(dict):
+        def get(self, key, default=None):
+            nonlocal reads
+            if key == "tool_calls":
+                reads += 1
+            return super().get(key, default)
+
+    messages = [ObservedMessage(message) for i in range(200)
+                for message in (user(str(i)), answer(str(i)))]
+    targets = ConversationBranches(tmp_path / "bounds.json").state(messages=messages)["targets"]
+    assert [target["source_ref"]["index"] for target in targets] == list(range(1, len(messages), 2))
+    assert reads <= 3 * len(messages)

@@ -1,6 +1,8 @@
 // Explicit Windows v2 contract. Validation alone never grants artifact authority.
-import { AppshotValidationError, decodeAppshotJSON, appshotObject, appshotRule } from "./appshot-protocol.js";
-import type { AppshotMessage, AppshotClientMessage, AppshotBrokerMessage } from "./appshot-protocol.js";
+import { AppshotValidationError, decodeAppshotJSON, appshotObject, appshotRule } from "./protocol.js";
+import type { AppshotMessage, AppshotClientMessage, AppshotBrokerMessage } from "./protocol.js";
+
+import { AppshotFrames, encodeFrame, utf8 } from "./framing.js";
 
 type Rule = readonly (string | number)[] | string;
 type Fields = Record<string, Rule>;
@@ -237,7 +239,7 @@ function windowsRule(value: unknown, rule: Rule): unknown {
     return value;
   }
   if (rule[0] === "windowsPath") {
-    if (typeof value !== "string" || Buffer.byteLength(value) > 4096 || !/^[A-Z]:\//.test(value)) fail();
+    if (typeof value !== "string" || utf8.encode(value).byteLength > 4096 || !/^[A-Z]:\//.test(value)) fail();
     for (const part of value.slice(3).split("/")) {
       if (!part || part === "." || part === ".." || /[. ]$/.test(part)
         || /[\x00-\x1f<>:"\\|?*]/.test(part)
@@ -284,28 +286,36 @@ export function parseWindowsAppshotBrokerMessage(raw: string | Uint8Array): Wind
     default: throw new AppshotValidationError("wrong_direction");
   }
 }
-export function encodeWindowsAppshotMessage(message: WindowsAppshotMessage): Buffer {
+export function encodeWindowsAppshotMessage(message: WindowsAppshotMessage): Uint8Array {
   const raw = JSON.stringify(message);
   parseWindowsAppshotMessage(raw);
-  if (Buffer.byteLength(raw) + 1 > 65536) throw new AppshotValidationError("frame_size");
-  return Buffer.from(raw + "\n");
+  return encodeFrame(raw);
 }
-export class WindowsAppshotFrameDecoder {
-  private bytes: number[] = [];
-  feed(chunk: Uint8Array): WindowsAppshotMessage[] {
-    const result: WindowsAppshotMessage[] = [];
-    for (const byte of chunk) {
-      if (this.bytes.length + 1 > 65536) {
-        this.bytes = []; throw new AppshotValidationError("frame_size");
-      }
-      if (byte === 10) {
-        const raw = Buffer.from(this.bytes); this.bytes = [];
-        result.push(parseWindowsAppshotMessage(raw));
-      } else this.bytes.push(byte);
-    }
-    return result;
-  }
-  finish() {
-    if (this.bytes.length) { this.bytes = []; throw new AppshotValidationError("incomplete_frame"); }
-  }
+export class WindowsAppshotFrameDecoder extends AppshotFrames<WindowsAppshotMessage> {
+  constructor() { super(parseWindowsAppshotMessage); }
+}
+
+export type WindowsAppshotIdentity = WindowsAppshotProcess & {
+  version: 2; platform: "windows"; monotonic_ns: string;
+};
+export type WindowsAppshotDescriptor = {
+  version: 2; platform: "windows"; scope: string; instance_id: string; broker_nonce: string;
+  process: WindowsAppshotProcess;
+};
+export type WindowsAppshotOffer = Extract<WindowsAppshotBrokerMessage, { type: "attach_offer" }>;
+
+export function validateWindowsAppshotIdentity(value: unknown, expectedPID: number): WindowsAppshotIdentity {
+  const v = appshotObject(value, ["version", "platform", "pid", "process_start", "user_sid", "monotonic_ns"]);
+  const p = parseWindowsAppshotProcess({ pid: v.pid, process_start: v.process_start, user_sid: v.user_sid });
+  if (v.version !== 2 || v.platform !== "windows" || p.pid !== expectedPID) throw new Error("attachment_rejected");
+  appshotRule(v.monotonic_ns, ["uint"]);
+  return { version: 2, platform: "windows", ...p, monotonic_ns: v.monotonic_ns as string };
+}
+
+export function validateWindowsDescriptor(value: unknown, scope: string): WindowsAppshotDescriptor {
+  const v = appshotObject(value, ["version", "platform", "scope", "instance_id", "broker_nonce", "process"]);
+  if (v.version !== 2 || v.platform !== "windows" || v.scope !== scope || !/^[a-z0-9-]{1,64}$/.test(scope)) throw new Error("attachment_rejected");
+  appshotRule(v.instance_id, ["id"]); appshotRule(v.broker_nonce, ["id"]);
+  return { version: 2, platform: "windows", scope, instance_id: v.instance_id as string,
+    broker_nonce: v.broker_nonce as string, process: parseWindowsAppshotProcess(v.process) };
 }
