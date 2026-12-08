@@ -2,7 +2,7 @@
 
 [首页](../../README.zh-CN.md) · [文档导航](README.md) · [English](../runtime-responsiveness.md)
 
-[分析文件](#profile-files) · [如何读结果](#reading-the-results) · [运行时如何处理慢存储](#runtime-behavior) · [终端输出失效时](#terminal-output-failures) · [可复现的测量](#repeatable-measurements)
+[分析文件](#profile-files) · [如何读结果](#reading-the-results) · [运行时如何处理慢存储](#runtime-behavior) · [长历史、启动与桌面构建](#history-and-startup) · [终端输出失效时](#terminal-output-failures) · [可复现的测量](#repeatable-measurements)
 
 Astra 可选记录阶段耗时，帮助区分模型等待、工具执行、存储和界面更新。设置 `ASTRA_PROFILE_QUERY=1` 后重启 Astra，复现问题，再正常退出，让已接收的记录写完。
 
@@ -46,6 +46,29 @@ python scripts/benchmark_runtime_responsiveness.py --samples 50 --lock-ms 0
 任务和审批写入、会话保存、Session Recall 持久化都在事件循环之外运行。有界、有序的事件写入器保持交付顺序并施加背压。工具仍须在派发前取得持久化执行声明。取消时会排空已接收的写入，并保留未知结果，避免因记录不完整而自动重放动作。
 
 这样可以让慢存储不阻塞其他控制操作，但不会让被锁住的数据库更快写完，也不会减少模型的推理预算。正常退出会等待已接收写入及 worker 清理完成。
+
+<a id="history-and-startup"></a>
+
+## 长历史、启动与桌面构建
+
+| 操作 | 运行行为 |
+| --- | --- |
+| 预览刚追加消息的会话 | 持有租约的会话保存消息后，历史索引会核验已索引的旧字节和每段新增字节，再更新预览。外部写入、会话生命周期记录或不连续的写入收据会触发全量重放。会话日志仍是真实数据源。 |
+| 以自动沙箱模式启动 | 在 macOS 和 Linux 上，普通对话和 `/sandbox status` 可以在探测 Docker 之前完成。首次需要沙箱的执行才确定后端，回落到宿主执行时仍会走原有审批流程。 |
+| 从桌面端或终端发送命令 | 后端按行读取 JSON，按顺序把命令和应答交给各自的处理函数。命令结束、取消和关闭沿用既有协议。 |
+| 构建带 Appshot 的桌面端 | 桌面端和终端共用 `@astra/ui-core/appshot` 的协议和草稿状态，Node 入口负责连接原生助手。构建桌面端只需安装共享核心和 GUI 两个包。 |
+| 连续执行多个工具 | 长连接让任务日志在两次写入之间保持打开。每个操作拥有自己的事务，提交工具执行声明的连接使用 SQLite `FULL` 或更高同步级别。 |
+| 切换或重新生成回复 | 一次顺序扫描在各候选回复之间跟踪待完成的工具调用。工具调用与结果尚未配齐的回复仍不能作为重生成起点。 |
+| 估算下次请求的词元预算 | 回退估算器减少了对普通字符串的扫描。用于预算与压缩判定的中文、结构化内容、长编码片段和图片估值保持一致。 |
+
+用合成数据复验历史、路由、持久性和词元估算行为，可以运行以下命令。
+
+```sh
+python -m pytest -q tests/test_history_append_index.py tests/test_conversation_branches.py tests/test_backend_protocol_dispatch.py
+python -m pytest -q tests/test_backend_deferred_sandbox.py tests/test_task_store_lifetime.py tests/test_token_estimator_strings.py
+```
+
+测启动时，从父进程开始计时，直到它收到 `gui_ready`，再单独记录首次执行耗时。测历史预览时，对同样大小的历史分别做持有租约的保存和直接追加日志，记录保存耗时以及随后首次查询的耗时。桌面构建和打包命令见[分发指南](../desktop-distribution.md)。
 
 <a id="terminal-output-failures"></a>
 

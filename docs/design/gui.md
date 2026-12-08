@@ -21,7 +21,7 @@
 它不发送真实付费模型请求，不能代替 OAuth、原生捕获或跨平台人工验收。单次结果留在被忽略的 `output/playwright/gui/`。
 
 工程约定：命令目录为 `agent/ui/commands.json`，根命令与 TUI 菜单保持可执行覆盖检查；人格/模型以运行时数据为准。
-平台无关投影位于 `ui-core`；Appshot 桌面适配器暂时组合现有 `ui-tui/src/appshot-*` 平台模块，未引入 Ink 组件或复制协议实现。
+平台无关投影位于 `ui-core`。桌面和终端通过 `@astra/ui-core/appshot` 共用协议与草稿状态，宿主进程通过 `@astra/ui-core/node/appshot` 连接原生 broker。
 主进程拥有每会话的 Python 子进程和投递回执；renderer 重载向主进程取快照。
 普通消息的去重收据属于该后端进程，崩溃后返回 unknown，不据此自动重发。
 共享会话锁保护升级后的 TUI/GUI 后端；老版本进程须先退出，独立 HTTP/legacy CLI 入口还不属于该所有权集成范围。
@@ -67,7 +67,7 @@ Markdown 导出读取完整存储，不依赖前端当前加载的历史分页�
 | `ui-tui/src/app.tsx` | 渲染、Python 进程启动、事件归约混合 | 只抽两种界面都需要的状态与控制，不搬运 Ink 组件 |
 | `agent/runtime/event_stream.py`、`session_store.py` | 事件记录与会话存储 | 作为恢复事实来源，GUI 缓存不独立决定任务结果 |
 | `agent/cli/turn_changes_command.py`、`agent/runtime/turn_change_store.py` | 只读回合变更账本 | 增加结构化查询，保留快照、缺失及粗略比较语义 |
-| `ui-tui/src/appshot-*.ts`、`native/` | 捕获 broker、收件人、草稿与接收协议 | 新增 GUI 收件人适配，保持平台差异和单次接收约束 |
+| `ui-core/src/appshot/`、`ui-core/node/appshot/`、`native/` | 协议、草稿、宿主传输与原生捕获 | GUI 将每次接收绑定到对应的运行时 |
 
 盘点发现 51 个顶层菜单命令，见附录 A。菜单不是唯一真相：后端参数、动态子菜单、本地快捷键与未列入菜单的兼容操作也属于验收范围。
 

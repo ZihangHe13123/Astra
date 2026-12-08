@@ -59,6 +59,27 @@ This keeps slow storage from blocking unrelated controls. It does not make a
 locked database finish its write sooner or reduce a model's reasoning budget.
 Normal shutdown waits for accepted writes and worker cleanup.
 
+## Long histories, startup and desktop builds
+
+| Operation | Behavior |
+| --- | --- |
+| Preview an appended conversation | When a session owner appends messages, the history index verifies the previously indexed bytes and each new segment before extending the preview. External writes, lifecycle records and broken receipt chains trigger a full replay. The session journal remains authoritative. |
+| Start a conversation with automatic sandbox selection | On macOS and Linux, ordinary chat and `/sandbox status` can complete before Astra probes Docker. The first sandbox-backed execution resolves the route. Host execution still passes through its approval checks. |
+| Send a desktop or terminal command | The backend reads newline-delimited JSON in order and dispatches commands and replies to separate handlers. Command completion, cancellation and shutdown still use the same protocol. |
+| Build the desktop with Appshot | Desktop and terminal clients share Appshot's protocol and draft state in `@astra/ui-core/appshot`. The Node entry owns the native helper connection. A desktop build requires the core and GUI packages. |
+| Run a tool-intensive session | A long-lived connection keeps the task journal open between writes. Each operation owns its transaction, and the connection that commits a tool claim uses SQLite synchronous level `FULL` or higher. |
+| Switch or regenerate a reply | One forward scan tracks pending tool calls across candidate replies. A reply with an incomplete tool exchange remains ineligible. |
+| Estimate the next request's token budget | The fallback estimator counts ordinary strings with fewer scans. It preserves the estimates for CJK text, structured content, long encoded runs and images used in budgeting and compression decisions. |
+
+To check the history, routing, durability and estimator contracts with synthetic fixtures, run:
+
+```sh
+python -m pytest -q tests/test_history_append_index.py tests/test_conversation_branches.py tests/test_backend_protocol_dispatch.py
+python -m pytest -q tests/test_backend_deferred_sandbox.py tests/test_task_store_lifetime.py tests/test_token_estimator_strings.py
+```
+
+For startup measurements, time the parent process until it receives `gui_ready`, then time the first execution separately. For history previews, compare the first query after an owner save with a direct journal append of the same size. Record the save time as well as the query time. Desktop build and packaging commands are in the [distribution guide](desktop-distribution.md).
+
 ## Terminal output failures
 
 The live preview shares a bounded viewport with menus and input. Long drafts use
