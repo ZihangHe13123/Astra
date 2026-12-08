@@ -214,7 +214,7 @@ class DockerSandbox(Sandbox):
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
             creationflags=hidden_process_creationflags(),
         )
-        await proc.communicate()
+        await self._communicate_startup_process(proc)
         if proc.returncode == 0:
             return
 

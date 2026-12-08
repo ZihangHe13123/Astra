@@ -1,7 +1,13 @@
-import type { AppshotClient } from "./appshot-client.js";
+import type { AppshotClientSnapshot } from "./offers.js";
+import type { AppshotCommand } from "./protocol.js";
+
+interface AppshotCommandClient {
+  state: AppshotClientSnapshot;
+  command(name: AppshotCommand["name"], argument: string): Promise<{ ok: boolean; code: string }>;
+}
 export async function runAppshotCommand(
   text: string,
-  client?: Pick<AppshotClient, "command" | "state">,
+  client?: AppshotCommandClient,
 ): Promise<string | null> {
   if (!/^\/appshot(?:\s|$)/i.test(text.trim())) return null;
   const match = text

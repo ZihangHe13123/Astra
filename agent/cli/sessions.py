@@ -2,6 +2,7 @@
 
 from agent.runtime.paths import sessions_dir
 
+import logging
 import os
 import re
 import time
@@ -444,6 +445,14 @@ def _rename_session(old_name: str, new_name: str) -> None:
                 move_journal_file(old_path, new_path)
             else:
                 old_path.rename(new_path)
+
+    # Both name leases are still held. Cache disposal can fail after the
+    # canonical rename committed; callers must still switch to the new path.
+    try:
+        from agent.ui.history_index import discard_history_index
+        discard_history_index(old_store, related_paths=old_paths)
+    except Exception:
+        logging.getLogger(__name__).warning("Session renamed; old display cache cleanup failed", exc_info=True)
 
 
 def delete_session(name: str) -> None:

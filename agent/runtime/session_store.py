@@ -1,6 +1,7 @@
 """Append-only session storage with legacy JSON compatibility."""
 
 import json
+import logging
 import mmap
 import os
 import re
@@ -12,7 +13,11 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
+from agent.ui.session_ownership import SessionLease
+from .history_receipts import AppendCapture
 from .session_journal import JournalState, SessionWriteConflict, session_journal
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_SESSION_DATA = {
@@ -360,16 +365,32 @@ class SessionStore:
 
         return data
 
-    def save(self, data: dict[str, Any], append_from: int = 0, snapshot: bool = False) -> None:
+    def save(self, data: dict[str, Any], append_from: int = 0, snapshot: bool = False,
+             *, lease: SessionLease | None = None) -> None:
         with self._journal.lock:
             if self._journal.changed(self._journal.state()):
                 self.write_conflicted = True
                 raise SessionWriteConflict(self.logical_path, data)
-            self._save(data, append_from, snapshot)
+            capture = None
+            # An opened or recovered run first writes lifecycle bytes. Only a
+            # steady writer may vouch for the entire interval around _save.
+            if isinstance(lease, SessionLease) and self._run_id and not self._closed and not snapshot:
+                try:
+                    if lease.owns(self.logical_path):
+                        capture = AppendCapture.begin(self)
+                except Exception:
+                    logger.debug("History index receipt sampling unavailable", exc_info=True)
+            self._save(data, append_from, snapshot, capture)
             self._journal.seen = self._journal.state()
             self.write_conflicted = False
+            if capture is not None and capture.end is not None:
+                try:
+                    capture.publish(self)
+                except Exception:
+                    # The journal is committed. A missing link just costs a rebuild.
+                    logger.debug("History index receipt publication unavailable", exc_info=True)
 
-    def _save(self, data: dict[str, Any], append_from: int, snapshot: bool) -> None:
+    def _save(self, data: dict[str, Any], append_from: int, snapshot: bool, capture: AppendCapture | None) -> None:
         archives = data.get("_pending_tool_archives", {})
         if archives:
             data = dict(data)
@@ -419,10 +440,12 @@ class SessionStore:
         if archives:
             from .compacted_results import journal_groups
             records = chain(journal_groups(self, list(archives.values())), records)
-        written = self._append_jsonl(records)
+        written = self._append_jsonl(records, capture=capture if not replace and not archives else None)
 
         wrote_snapshot = snapshot or not self.snapshot_path.exists()
         if wrote_snapshot:
+            if capture is not None:
+                capture.end = None
             self.save_snapshot(data)
             return
 
@@ -512,20 +535,29 @@ class SessionStore:
         )
         return written, verified_jsonl_sig
 
-    def _append_jsonl(self, records: Iterable[str]) -> int:
+    def _append_jsonl(self, records: Iterable[str], *, capture: AppendCapture | None = None) -> int:
         """Keep every new record separate, preserving any torn tail as evidence."""
         self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         bytes_written = 0
         with open(self.jsonl_path, "a+b") as handle:
-            if handle.tell():
+            start = handle.tell()
+            if capture is not None:
+                capture.start = start
+            if start:
                 handle.seek(-1, os.SEEK_END)
                 if handle.read(1) != b"\n":
                     handle.write(b"\n")
+                    if capture is not None:
+                        capture.observe(b"\n")
                     bytes_written += 1
             for record in records:
                 encoded = record.encode("utf-8") + b"\n"
                 handle.write(encoded)
+                if capture is not None:
+                    capture.observe(encoded)
                 bytes_written += len(encoded)
+        if capture is not None:
+            capture.end = start + bytes_written
         return bytes_written
 
     def history_records(self, *, archives_only: bool = False) -> Iterator[tuple[int, dict[str, Any]]]:

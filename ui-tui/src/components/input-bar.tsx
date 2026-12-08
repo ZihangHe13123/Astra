@@ -9,8 +9,12 @@ import { useLiveRows } from "./streaming-control-layout.js";
 import { useTheme } from "../theme-context.js";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { emptyDraft, appendAppshot, reconcileAppshotInput, mapAppshotOrdinaryText, projectAppshotText, appshotSubmission, freezeAppshotSubmission, settleAppshotSubmission, revokeAppshots, appshotCount, validateAppshotOffer, type AppshotInputState, type AppshotInputOffer, type AppshotManifestReader } from "../appshot-input.js";
-import type { AppshotConsumer, AppshotDraftState } from "../appshot-client.js";
+import {
+  emptyDraft, appendAppshot, reconcileAppshotInput, mapAppshotOrdinaryText, projectAppshotText, appshotSubmission,
+  freezeAppshotSubmission, settleAppshotSubmission, revokeAppshots, appshotCount,
+  type AppshotInputState, type AppshotInputOffer, type AppshotConsumer, type AppshotDraftState,
+} from "@astra/ui-core/appshot";
+import { validateAppshotOffer, type AppshotManifestReader } from "@astra/ui-core/node/appshot";
 import type { ProviderInfo } from "../types.js";
 import type { InputSubmission } from "../types.js";
 import type { ApprovalTier, RuntimeMode } from "../types.js";

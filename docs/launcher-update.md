@@ -138,9 +138,9 @@ The rebuild is the package's own `npm run build` with the packages already
 installed. It needs no network and takes a few seconds. `astra --cli` and the
 management commands build nothing.
 
-- **What is compared.** A hash of what the build reads: each package's `src`
-  tree, the desktop's `phone-public`, and the files beside `package.json`. The
-  desktop's build also follows `ui-core` and `ui-tui/src`, which it bundles.
+- **Build inputs.** The launcher hashes each package's `src` tree, the shared
+  core's `node` tree, the desktop's `phone-public` tree and the files beside
+  `package.json`. The desktop build follows both `ui-gui` and `ui-core`.
   Setup, update and startup record that hash in `dist/.astra-build.json` when
   they have built a package, with a hash of the files that were built. A build
   is current while its source and its files both have the recorded hashes.

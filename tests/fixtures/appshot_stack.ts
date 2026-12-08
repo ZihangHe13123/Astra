@@ -15,23 +15,23 @@ import { fileURLToPath } from "node:url";
 import {
   AppshotFrameDecoder,
   encodeAppshotMessage,
-} from "../../ui-tui/src/appshot-protocol.js";
+} from "../../ui-core/src/appshot/protocol.js";
 import {
   AppshotClient,
   readAppshotDescriptor,
-} from "../../ui-tui/src/appshot-client.js";
+} from "../../ui-core/node/appshot/client.js";
 import {
   emptyDraft,
   appshotCount,
   appendAppshot,
-  validateAppshotOffer,
-  readAppshotManifestInRuntime,
   appshotSubmission,
   freezeAppshotSubmission,
   settleAppshotSubmission,
   revokeAppshots,
   reconcileAppshotInput,
-} from "../../ui-tui/src/appshot-input.js";
+} from "../../ui-core/src/appshot/draft.js";
+
+import { validateAppshotOffer, readAppshotManifestInRuntime } from "../../ui-core/node/appshot/manifest.js";
 
 const root = process.argv[2];
 const sessionRoot = mkdtempSync("/private/tmp/as-python-");

@@ -15,7 +15,7 @@ def notebook_code(args):
     return worker.read_text(encoding="utf-8") + "\nrun_notebook(" + repr(config) + ")\n"
 
 
-def register_notebook_tools(registry, execute_python, permission_check, permission_grant):
+def register_notebook_tools(registry, execute_python, permission_check, permission_grant, *, bind_execution=None):
     async def execute(path, output_path="", start_cell=1, end_cell=0, skip_cells=None,
                       cell_timeout=600, kernel_name="", foreground_yield_ms=10000,
                       background=False, _task_id=""):
@@ -68,7 +68,7 @@ def register_notebook_tools(registry, execute_python, permission_check, permissi
             **approval_justification_schema(),
         }, "required": ["path"]},
         fn=execute, sandboxed=True, risk="execute", approval="on_risk", group="code",
-        timeout=None, permission_check=permission, permission_grant=permission_grant,
+        timeout=None, permission_check=permission, permission_grant=permission_grant, bind_execution=bind_execution,
         approval_justification=True,
         # Opt-in with AGENT_TOOL_EXPOSE=notebook_execute; notebooks otherwise run
         # through execute_shell with the kernel's own environment.

@@ -1,4 +1,7 @@
 // Strict Appshot v1 wire contract. Parsed values are not artifact authority.
+import { AppshotFrames, AppshotValidationError, encodeFrame, utf8 } from "./framing.js";
+
+export { AppshotValidationError };
 export const AppshotLimits = {
   protocolVersion: 1,
   maximumFrameBytes: 65536,
@@ -6,7 +9,6 @@ export const AppshotLimits = {
   maximumPNGBytes: 10485760,
   maximumAXBytes: 262144,
 } as const;
-export class AppshotValidationError extends Error {}
 export interface AppshotBounds {
   x: number;
   y: number;
@@ -198,7 +200,7 @@ function fail(code: string): never {
   throw new AppshotValidationError(code);
 }
 function decode(raw: string | Uint8Array): unknown {
-  const bytes = typeof raw === "string" ? Buffer.from(raw, "utf8") : raw;
+  const bytes = typeof raw === "string" ? utf8.encode(raw) : raw;
   if (!bytes.length || bytes.length > 65536) fail("frame_size");
   let text: string;
   try {
@@ -322,7 +324,7 @@ function rule(v: unknown, r: readonly (string | number)[]): any {
     return v.map((x) => rule(x, ["str", 128]));
   } else if (typeof v === "string") {
     if (k === "str")
-      valid = Buffer.byteLength(v) <= Number(r[1]) && !v.includes("\0");
+      valid = utf8.encode(v).byteLength <= Number(r[1]) && !v.includes("\0");
     else if (k === "enum") valid = r.slice(1).includes(v);
     else if (k === "uint")
       valid =
@@ -333,7 +335,7 @@ function rule(v: unknown, r: readonly (string | number)[]): any {
     else if (k === "path")
       valid =
         v.startsWith("/") &&
-        Buffer.byteLength(v) <= 4096 &&
+        utf8.encode(v).byteLength <= 4096 &&
         !v.includes("\0") &&
         !v.split("/").some((x) => x === "." || x === "..");
     else if (k === "date")
@@ -824,35 +826,13 @@ export function parseAppshotBrokerMessage(
       return fail("wrong_direction");
   }
 }
-export function encodeAppshotMessage(message: AppshotMessage): Buffer {
+export function encodeAppshotMessage(message: AppshotMessage): Uint8Array {
   const raw = JSON.stringify(message);
   parseAppshotMessage(raw);
-  if (Buffer.byteLength(raw) + 1 > 65536) fail("frame_size");
-  return Buffer.from(raw + "\n");
+  return encodeFrame(raw);
 }
-export class AppshotFrameDecoder {
-  private buffer: number[] = [];
-  feed(chunk: Uint8Array): AppshotMessage[] {
-    const result: AppshotMessage[] = [];
-    for (const byte of chunk) {
-      if (this.buffer.length + 1 > 65536) {
-        this.buffer = [];
-        fail("frame_size");
-      }
-      if (byte === 10) {
-        const raw = Buffer.from(this.buffer);
-        this.buffer = [];
-        result.push(parseAppshotMessage(raw));
-      } else this.buffer.push(byte);
-    }
-    return result;
-  }
-  finish(): void {
-    if (this.buffer.length) {
-      this.buffer = [];
-      fail("incomplete_frame");
-    }
-  }
+export class AppshotFrameDecoder extends AppshotFrames<AppshotMessage> {
+  constructor() { super(parseAppshotMessage); }
 }
 // Shared strict JSON and primitive checks; v1 entry points remain v1-only.
 export { decode as decodeAppshotJSON, object as appshotObject, rule as appshotRule };

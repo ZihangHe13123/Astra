@@ -1380,8 +1380,7 @@ test("typing without the optional Appshot helper installed prints nothing about 
   const { mkdtempSync, realpathSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { AppshotClient } = await import("./appshot-client.js");
-  const { productionWindowsAppshotDependencies } = await import("./appshot-windows.js");
+  const { AppshotClient, productionWindowsAppshotDependencies } = await import("@astra/ui-core/node/appshot");
   // A source installation whose helper bundle was never built; the real Windows resolution runs.
   const root = mkdtempSync(join(realpathSync(tmpdir()), "appshot-no-helper-"));
   const h = await setup(90, 30, (consumer) => new AppshotClient({ platform: "win32", consumer,
@@ -1394,7 +1393,7 @@ test("typing without the optional Appshot helper installed prints nothing about 
 });
 
 test("typing retries an unreachable Appshot broker without repeating its retry notice", async () => {
-  const { AppshotClient } = await import("./appshot-client.js");
+  const { AppshotClient } = await import("@astra/ui-core/node/appshot");
   let launches = 0;
   const deps: any = { currentUID: () => 501, now: () => process.hrtime.bigint(),
     identity: async () => ({ pid: process.pid, uid: 501, process_start: "1", monotonic_ns: "100" }),

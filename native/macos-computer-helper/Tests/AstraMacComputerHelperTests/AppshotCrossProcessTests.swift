@@ -88,7 +88,7 @@ import Testing
     let output = Pipe()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
     process.arguments = ["node", "--import", "tsx", "../tests/fixtures/appshot_stack.ts", path]
-    process.currentDirectoryURL = project.appendingPathComponent("ui-tui")
+    process.currentDirectoryURL = project.appendingPathComponent("ui-core")
     process.environment = ProcessInfo.processInfo.environment.merging(
       ["ASTRA_APPSHOT_E2E_SCREENSHOT_ONLY": screenshotOnly ? "1" : "0"],
       uniquingKeysWith: { _, new in new })

@@ -1,4 +1,4 @@
-"""Installed Windows Appshot layout. Kept in sync with appshot-windows.ts."""
+"""Installed Windows Appshot layout shared with ui-core/node/appshot/windows.ts."""
 from pathlib import Path
 import os
 import stat

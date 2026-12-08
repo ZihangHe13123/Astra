@@ -28,6 +28,13 @@ class SessionLease:
         # Context copies share this object. A staged candidate cannot release
         # the live context's lease; the kernel releases it on process death.
         self._finalizer = weakref.finalize(self, lock.release)
+        self._pid = os.getpid()
+
+    def owns(self, path: str | Path) -> bool:
+        """Check a logical session without acquiring or releasing its kernel lease."""
+        _, key = session_path_identity(path)
+        with _guard:
+            return self._pid == os.getpid() and _leases.get(key) is self and self._finalizer.alive
 
 
 class SessionLeaseUnavailable(OSError):

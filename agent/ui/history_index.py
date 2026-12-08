@@ -2,29 +2,28 @@
 
 Sources stay untouched. An unchanged page reads only stat metadata and SQLite
 rows; rebuilding streams one message at a time, including giant replace records.
-Any source change rebuilds the projection, rather than guessing that growth means
-append-only (a writer may have rewritten an earlier record).
+Owned appends can extend a verified byte prefix. Other changes replay the sources.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterator, TextIO
+from typing import BinaryIO, Callable, Iterator, NamedTuple, TextIO
 
 from agent.cli.images import message_display_text
-from agent.runtime.file_change_time import change_time_token
+from agent.runtime import history_receipts as receipts
 from agent.runtime.conversation_branches import BranchConflict, ConversationBranches, checked_branch_id
-from agent.runtime.paths import state_path
 from agent.runtime.session_store import SessionStore
 from agent.ui.reasoning import legacy_reasoning_text, reasoning_display_fields
 
-_VERSION = 3
+_VERSION = receipts.VERSION
 _CHUNK = 64 * 1024
 
 
@@ -222,14 +221,42 @@ class _Projection:
 
 
 def _signature(store: SessionStore) -> str:
-    values = []
-    for path in (store.legacy_path, store.snapshot_path, store.jsonl_path, store.header_path):
-        try:
-            stat = path.stat()
-            values.append((stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, change_time_token(path, stat)))
-        except FileNotFoundError:
-            values.append(None)
-    return json.dumps([_VERSION, *values], separators=(",", ":"))
+    return receipts.sources(store).signature()
+
+
+class _IndexState(NamedTuple):
+    total: int
+    raw_count: int
+    hidden: bool
+    indexed_offset: int | None
+    prefix_sha256: str | None
+    header_has_messages: bool | None
+
+
+class _JournalChanged(Exception):
+    """The opened file and the journal currently named by the store differ."""
+
+
+class _HashedJournal(io.RawIOBase):
+    """Hash exactly the bytes supplied to the ordinary streaming text decoder."""
+
+    def __init__(self, source: io.FileIO):
+        self.source = source
+        self.sha256 = hashlib.sha256()
+        self.size = 0
+        self.terminated = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer):
+        count = self.source.readinto(buffer)
+        if count:
+            chunk = memoryview(buffer)[:count]
+            self.sha256.update(chunk)
+            self.size += count
+            self.terminated = chunk[-1] == 10
+        return count
 
 
 def _read_document(path: Path, db: sqlite3.Connection, staged: _Projection) -> dict | None:
@@ -246,16 +273,20 @@ def _read_document(path: Path, db: sqlite3.Connection, staged: _Projection) -> d
     return value
 
 
-def _rebuild(store: SessionStore, db: sqlite3.Connection) -> int:
+def _rebuild(store: SessionStore, db: sqlite3.Connection) -> _IndexState:
     current, staged = _Projection(db, "messages"), _Projection(db, "staged")
     current.reset()
     baseline = store.snapshot_path if store.snapshot_path.exists() else store.legacy_path
     document = _read_document(baseline, db, staged)
     if document and document.get("messages") is True:
         current.adopt(staged)
+    offset: int | None = None
+    digest: str | None = None
     if store.jsonl_path.exists():
-        with store.jsonl_path.open(encoding="utf-8") as handle:
+        with io.FileIO(store.jsonl_path, "r") as source, io.TextIOWrapper(
+                io.BufferedReader(journal := _HashedJournal(source)), encoding="utf-8") as handle:
             reader = _JSONStream(handle, lines=True)
+            complete = False
             while reader.peek():
                 db.execute("SAVEPOINT record")
                 staged.reset()
@@ -263,7 +294,9 @@ def _rebuild(store: SessionStore, db: sqlite3.Connection) -> int:
                     event = reader.object(staged.reset, staged.add)
                 except ValueError:
                     db.execute("ROLLBACK TO record")
+                    complete = False
                 else:
+                    complete = True
                     if event.get("type") == "replace":
                         # A missing messages field means an empty replacement.
                         current.adopt(staged)
@@ -276,13 +309,18 @@ def _rebuild(store: SessionStore, db: sqlite3.Connection) -> int:
                     db.execute("RELEASE record")
                 if not reader.next_line():
                     break
+            if not os.path.samestat(os.fstat(source.fileno()), store.jsonl_path.stat()):
+                raise _JournalChanged
+            if complete and journal.terminated:
+                offset, digest = journal.size, journal.sha256.hexdigest()
     # SessionStore applies the header last. Normal headers have no messages,
     # but honoring a legacy one keeps projection semantics compatible.
     header = _read_document(store.header_path, db, staged)
     if header and header.get("messages") is True:
         current.adopt(staged)
     staged.reset()
-    return current.total
+    header_has_messages = None if header is None and store.header_path.exists() else "messages" in (header or {})
+    return _IndexState(current.total, current.raw_count, current.hidden, offset, digest, header_has_messages)
 
 
 def _cache_path(store: SessionStore, *, version: int = _VERSION) -> Path:
@@ -290,9 +328,7 @@ def _cache_path(store: SessionStore, *, version: int = _VERSION) -> Path:
 
 
 def _source_cache_path(source: Path, *, version: int = _VERSION) -> Path:
-    cache = Path(os.environ.get("ASTRA_GUI_HISTORY_CACHE", "").strip() or state_path("gui", "history-index"))
-    identity = hashlib.sha256(str(source.resolve()).encode()).hexdigest()
-    return cache / f"v{version}-{identity}.sqlite3"
+    return receipts.cache_file(source, version, "sqlite3")
 
 
 def _create_private(path: Path) -> None:
@@ -320,7 +356,9 @@ def _database(path: Path) -> Iterator[sqlite3.Connection]:
         db.execute("PRAGMA cache_size=-2048")
         db.execute("PRAGMA temp_store=FILE")
         db.execute("PRAGMA secure_delete=ON")
-        db.execute("CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY, signature TEXT, total INTEGER)")
+        db.execute("""CREATE TABLE IF NOT EXISTS metadata (
+            id INTEGER PRIMARY KEY, signature TEXT, total INTEGER, raw_count INTEGER, hidden INTEGER,
+            indexed_offset INTEGER, prefix_sha256 TEXT, header_has_messages INTEGER)""")
         db.execute("CREATE TABLE IF NOT EXISTS messages (position INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS staged (position INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
         for table in ("messages", "staged"):
@@ -349,6 +387,7 @@ def discard_history_index(store: SessionStore, *, related_paths: list[Path] | No
         if path.parent == heads and (match := re.fullmatch(r"([0-9a-f]{32})(?:\.snapshot|\.header)?\.(?:json|jsonl)", path.name)):
             sources.add(heads / f"{match[1]}.json")
     for source in sources:
+        receipts.discard(source)
         for version in range(1, _VERSION + 1):
             _discard_index(_source_cache_path(source, version=version))
 
@@ -411,17 +450,102 @@ def history_page(store: SessionStore, *, before: int | None = None, limit: int =
     raise AssertionError("Unreachable history cache retry")
 
 
+def _hash_prefix(stream: BinaryIO, size: int):
+    digest = hashlib.sha256()
+    while size:
+        block = stream.read(min(size, 1024 * 1024))
+        if not block:
+            return None
+        digest.update(block)
+        size -= len(block)
+    return digest
+
+
+def _advance(store: SessionStore, db: sqlite3.Connection, previous: str, state: _IndexState,
+             sources: receipts.Sources) -> _IndexState | None:
+    offset = state.indexed_offset
+    journal = sources.journal
+    if type(offset) is not int or offset < 0 or state.header_has_messages != 0 or journal is None:
+        return None
+    signature = sources.signature()
+    chain = receipts.matching_chain(store, previous, signature)
+    if not chain or chain[0].start != offset or chain[-1].end != journal[2]:
+        return None
+    old = json.loads(previous)
+    if (not isinstance(old, list) or len(old) != 5 or old[:3] != json.loads(signature)[:3]
+            or not isinstance(old[3], list) or len(old[3]) != 5 or old[3][:2] != list(journal[:2])
+            or old[3][2] != offset or not receipts.plain_header(store.header_path)):
+        return None
+    current = _Projection(db, "messages")
+    current.total, current.raw_count, current.hidden = state.total, state.raw_count, state.hidden
+    with store.jsonl_path.open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (info.st_dev, info.st_ino, info.st_size) != journal[:3]:
+            return None
+        digest = _hash_prefix(stream, offset)
+        if digest is None or digest.hexdigest() != state.prefix_sha256:
+            return None
+        for segment in chain:
+            remaining = segment.end - segment.start
+            tail = hashlib.sha256()
+            while remaining:
+                # An unexpected giant record (including a replacement) must
+                # go through the full streaming parser, not a huge readline.
+                line = stream.readline(min(remaining, 1024 * 1024))
+                if not line.endswith(b"\n"):
+                    return None
+                event = json.loads(line.decode("utf-8"))
+                if not isinstance(event, dict) or set(event) != {"type", "index", "message"}:
+                    return None
+                index = event["index"]
+                if (event["type"] != "message" or type(index) is not int or index != current.raw_count
+                        or not isinstance(event["message"], dict)):
+                    return None
+                tail.update(line)
+                digest.update(line)
+                remaining -= len(line)
+                current.add(event["message"])
+            if tail.hexdigest() != segment.digest:
+                return None
+    return _IndexState(current.total, current.raw_count, current.hidden, journal[2], digest.hexdigest(), False)
+
+
+def _refresh(store: SessionStore, db: sqlite3.Connection, row: tuple | None,
+             sources: receipts.Sources) -> _IndexState:
+    if row:
+        db.execute("SAVEPOINT history_append")
+        try:
+            state = _advance(store, db, row[0], _IndexState(*row[1:]), sources)
+        except (OSError, ValueError, RecursionError):
+            state = None
+        if state is None:
+            db.execute("ROLLBACK TO history_append")
+        db.execute("RELEASE history_append")
+        if state is not None:
+            return state
+    return _rebuild(store, db)
+
+
 def _read_page(store: SessionStore, path: Path, *, before: int | None, limit: int, source_ref: dict | None = None) -> dict:
     with _database(path) as db:
         for _attempt in range(3):
-            signature = _signature(store)
+            sources = receipts.sources(store)
+            signature = sources.signature()
             if not store.exists:
                 raise FileNotFoundError("Session does not exist")
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT signature,total FROM metadata WHERE id=1").fetchone()
+            row = db.execute("SELECT signature,total,raw_count,hidden,indexed_offset,prefix_sha256,header_has_messages "
+                             "FROM metadata WHERE id=1").fetchone()
             if not row or row[0] != signature:
-                total = _rebuild(store, db)
-                db.execute("INSERT OR REPLACE INTO metadata VALUES (1,?,?)", (signature, total))
+                try:
+                    state = _refresh(store, db, row, sources)
+                except (FileNotFoundError, _JournalChanged):
+                    # A snapshot/legacy baseline may remain after the journal
+                    # disappeared. Recompute the entire source generation.
+                    db.rollback()
+                    continue
+                total = state.total
+                db.execute("INSERT OR REPLACE INTO metadata VALUES (1,?,?,?,?,?,?,?)", (signature, *state))
             else:
                 total = row[1]
             target = {}

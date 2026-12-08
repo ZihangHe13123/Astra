@@ -4,7 +4,7 @@ import { expect } from '@playwright/test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -367,7 +367,10 @@ try {
  assert.equal(new Set(delegateIds).size,3);
  const checkoutCard = delegateCards.filter({has:page.locator('.delegate-goal',{hasText:delegateGoals[0]})});
  const checkoutPath = await checkoutCard.locator('.delegate-worktree code').first().innerText();
- assert.equal(realpathSync(resolve(checkoutPath, '..')), realpathSync(join(workspace,'.astra','delegate-worktrees')));
+ // Git can expand a Windows 8.3 temp path. Both paths must identify the same directory.
+ const checkoutParent = statSync(resolve(checkoutPath, '..'), { bigint: true });
+ const delegateRoot = statSync(join(workspace, '.astra', 'delegate-worktrees'), { bigint: true });
+ assert.deepEqual([checkoutParent.dev, checkoutParent.ino], [delegateRoot.dev, delegateRoot.ino]);
  git(checkoutPath, 'commit', '--allow-empty', '-qm', 'isolated result');
  const checkoutHead = git(checkoutPath, 'rev-parse', 'HEAD');
  const firstFinishedGoal=delegateGoals.find(goal=>delegateGates.get(goal).reached);
@@ -815,6 +818,9 @@ try {
  await page.getByRole('button',{name:'关闭',exact:true}).click();
  passed('a paired phone runs the desktop interface remotely, switches YOLO in the Mac backend, and is cut off when removed');
  // Rename is a display label, preserving backend identity and on-disk history.
+ // The phone can select another session. Bring the rename target into view on the desktop.
+ await page.locator('.session-row').getByTitle(menuName, {exact:true}).first().click();
+ await page.waitForFunction(name => document.querySelector('.topbar .title')?.textContent === name, menuName);
  const menu=async title=>{await page.getByRole('button',{name:`会话操作：${title}`,exact:true}).first().click();await page.getByRole('menu',{name:'会话操作'}).waitFor();};
  await menu(menuName); await page.getByRole('menuitem',{name:'重命名',exact:true}).click();
  await page.getByLabel('会话名称',{exact:true}).fill('改名后的会话');

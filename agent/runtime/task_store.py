@@ -12,11 +12,12 @@ from agent.runtime.sqlite_wal import enable_wal
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,12 +80,30 @@ class TaskStore:
         self._initialize()
 
     @contextmanager
+    def keep_open(self) -> Iterator[None]:
+        """Keep the WAL open for an interactive session. Business transactions own their connections."""
+        with ExitStack() as lifetime:
+            try:
+                uri = self.path.absolute().as_uri() + "?mode=rw"
+                db = lifetime.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=0)))
+                # Reading the schema attaches the WAL. Finishing the statement releases its read snapshot.
+                db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").close()
+            except sqlite3.Error as exc:
+                lifetime.close()
+                logging.getLogger(__name__).warning("Could not keep task journal open: %s", exc)
+            yield
+
+    @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         connection = sqlite3.connect(self.path, timeout=self._busy_timeout_ms / 1000)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
         try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms}")
+            # A tool may act as soon as its claim commits, while another process still holds the WAL open.
+            # Pin at least FULL on this connection, including across initialization's switch to WAL.
+            synchronous = connection.execute("PRAGMA main.synchronous").fetchone()[0]
+            connection.execute(f"PRAGMA main.synchronous = {max(2, synchronous)}")
             yield connection
             connection.commit()
         except Exception:

@@ -11,10 +11,9 @@ import asyncio
 import inspect
 import signal
 import shlex
-import platform
+from contextlib import nullcontext
 from pathlib import Path
 
-from ..runtime.process_env import hidden_process_creationflags
 from ..runtime.appshot_media import AppshotMediaError
 from ..logging_config import setup_logging
 from ..core.msg import Msg
@@ -136,8 +135,6 @@ def _optional_int_env(name: str) -> int | None:
         return None
 
 
-_IS_WINDOWS = platform.system() == "Windows"
-
 
 def _local_sandbox(timeout: int, workdir: str) -> LocalSandbox:
     return LocalSandbox(
@@ -147,21 +144,6 @@ def _local_sandbox(timeout: int, workdir: str) -> LocalSandbox:
         max_memory_mb=_optional_int_env("LOCAL_SANDBOX_MAX_MEMORY_MB"),
         max_cpu_seconds=_optional_int_env("LOCAL_SANDBOX_MAX_CPU_SECONDS"),
     )
-
-
-async def _docker_available() -> bool:
-    """异步检查 Docker 是否可用"""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "docker", "ps",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            creationflags=hidden_process_creationflags(),
-        )
-        code = await asyncio.wait_for(proc.wait(), timeout=10)
-        return code == 0
-    except (FileNotFoundError, asyncio.TimeoutError, OSError):
-        return False
 
 
 # ── CLI ────────────────────────────────────────────────────────────
@@ -855,54 +837,13 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
 
 # ── Init ───────────────────────────────────────────────────────────
 
-async def _init_sandbox(mode: str, timeout: int, workdir: str):
-    """初始化沙箱
-
-    mode 取值:
-      "auto"  — 优先 Docker，不可用则 fallback 到本地
-      "true"  — 强制 Docker，不可用则报错
-      "false" — 强制本地
-    """
-    # Windows 上除非强制 Docker，否则默认用本地沙箱
-    if _IS_WINDOWS and mode != "true":
-        return _local_sandbox(timeout, workdir)
-
-    if mode == "false":
-        return _local_sandbox(timeout, workdir)
-
-    docker_ok = await _docker_available()
-    if not docker_ok:
-        if mode == "true":
-            print("  \033[31m[Docker not available (SANDBOX_DOCKER=true)]\033[0m")
-        else:
-            # mode == "auto"
-            print("  \033[33m[Docker not available, using local sandbox]\033[0m")
-        return _local_sandbox(timeout, workdir)
-
-    docker_sb = DockerSandbox(timeout=timeout, workdir=workdir,
-                               network=_truthy_env("DOCKER_NETWORK"),
-                               reuse_container=_truthy_env("DOCKER_REUSE_CONTAINER"))
-    if mode == "true":
-        return docker_sb
-
-    try:
-        test = await docker_sb.execute_python("print('docker ok')")
-        if test["exit_code"] == 0:
-            return docker_sb
-        else:
-            print(f"  \033[33m[Docker available but Python test failed: {test['error'][:50]}]\033[0m")
-    except Exception as e:
-        print(f"  \033[33m[Docker Python test failed: {e}]\033[0m")
-
-    return _local_sandbox(timeout, workdir)
-
-
 async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str):
     bus = MessageBus()
     use_docker = resolve_startup_sandbox_mode(os.getenv("SANDBOX_DOCKER", "auto").lower())
-    initial_sandbox = await _init_sandbox(use_docker, sandbox_timeout, workdir)
-    sandbox = SandboxRouter(
-        initial_sandbox,
+    sandbox = await SandboxRouter.from_startup_mode(
+        use_docker,
+        timeout=sandbox_timeout, workdir=workdir,
+        warn=lambda message: print(f"  \033[33m[{message}]\033[0m"),
         local_factory=lambda: _local_sandbox(sandbox_timeout, workdir),
         docker_factory=lambda: DockerSandbox(
             timeout=sandbox_timeout,
@@ -911,6 +852,13 @@ async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str)
             reuse_container=_truthy_env("DOCKER_REUSE_CONTAINER"),
         ),
     )
+    # Classic uses process-local tool policy and presents an already selected
+    # sandbox at its first prompt. Only the brokered protocol backend defers it.
+    try:
+        await sandbox.resolve()
+    except BaseException:
+        await sandbox.close()
+        raise
 
     tools = ToolRegistry()
     memory_store = MemoryStore()
@@ -1044,29 +992,30 @@ async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str)
     def _save(): agent.context.save()
     signal.signal(signal.SIGINT, lambda s, f: (_save(), sys.exit(0)))
 
-    try:
-        await cli_loop(bus, agent)
-    finally:
-        agent.end_session("shutdown")
+    with task_store.keep_open() if task_store is not None else nullcontext():
         try:
-            if computer_runtime is not None:
-                await computer_runtime.shutdown()
-        except Exception as exc:  # noqa: BLE001 - remaining shutdown cleanup must continue
-            print(
-                "  \033[33m[Computer Use shutdown failed: "
-                f"{type(exc).__name__}]\033[0m"
-            )
+            await cli_loop(bus, agent)
         finally:
-            agent.context.save()
-            if browser_backend is not None:
-                stop_browser = tools.get("browser_stop")
-                if stop_browser is not None:
-                    await stop_browser.fn()
-            await agent.close_external_memory()
-            await mcp_manager.close()
-            close = getattr(sandbox, "close", None)
-            if close:
-                await close()
+            agent.end_session("shutdown")
+            try:
+                if computer_runtime is not None:
+                    await computer_runtime.shutdown()
+            except Exception as exc:  # noqa: BLE001 - remaining shutdown cleanup must continue
+                print(
+                    "  \033[33m[Computer Use shutdown failed: "
+                    f"{type(exc).__name__}]\033[0m"
+                )
+            finally:
+                agent.context.save()
+                if browser_backend is not None:
+                    stop_browser = tools.get("browser_stop")
+                    if stop_browser is not None:
+                        await stop_browser.fn()
+                await agent.close_external_memory()
+                await mcp_manager.close()
+                close = getattr(sandbox, "close", None)
+                if close:
+                    await close()
 
 
 def main():

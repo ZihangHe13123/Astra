@@ -13,84 +13,16 @@ import { isAbsolute, join, dirname, parse } from "node:path";
 import { createConnection, type Socket } from "node:net";
 import { randomUUID } from "node:crypto";
 import type { Duplex } from "node:stream";
-import type { AppshotInputOffer } from "./appshot-input.js";
 import {
-  WindowsAppshotFrameDecoder, parseWindowsAppshotBrokerMessage, encodeWindowsAppshotMessage,
+  APPSHOT_ERROR_CODES, AppshotOffers, AppshotFrameDecoder, WindowsAppshotFrameDecoder,
+  encodeAppshotMessage, encodeWindowsAppshotMessage, parseAppshotBrokerMessage, parseWindowsAppshotBrokerMessage,
+  validateWindowsAppshotIdentity, type AppshotBrokerBinding, type AppshotClientMessage, type AppshotClientSnapshot,
+  type AppshotCommandResult, type AppshotConsumer, type AppshotDraftState, type AppshotNotice,
   type WindowsAppshotBinding, type WindowsAppshotBrokerMessage, type WindowsAppshotClientMessage,
-} from "./appshot-protocol-windows.js";
-import {
-  type WindowsAppshotDependencies, type WindowsAppshotIdentity, type WindowsAppshotDescriptor,
-  validateWindowsAppshotIdentity,
-} from "./appshot-windows.js";
-import {
-  AppshotFrameDecoder,
-  encodeAppshotMessage,
-  parseAppshotBrokerMessage,
-  type AppshotAttachOffer,
-  type AppshotAttachCommit,
-  type AppshotClientMessage,
-  type AppshotCommandResult,
-  type AppshotBrokerBinding,
-} from "./appshot-protocol.js";
-export const APPSHOT_ERROR_CODES = [
-  "shortcut_conflict",
-  "no_receiving_session",
-  "receiving_session_ambiguous",
-  "attachment_limit_reached",
-  "capture_in_progress",
-  "permission_unavailable",
-  "protected_ui",
-  "source_window_unavailable",
-  "source_window_changed",
-  "capture_failed",
-  "capture_timeout",
-  "capture_cancelled",
-  "ax_observation_failed",
-  "artifact_unsafe",
-  "recipient_disconnected",
-  "attachment_rejected",
-  "backend_busy",
-  "context_budget_exceeded",
-  "submission_unknown",
-  "submission_conflict",
-  "media_unavailable",
-  "resource_limit_reached",
-  "settings_invalid",
-  "settings_write_failed",
-  "protocol_invalid",
-  "broker_unavailable",
-] as const;
-/** `notice` event codes. `helper_unavailable` is client-only: a helper that is not installed cannot report it. */
-export type AppshotNotice =
-  | "recipient_disconnected"
-  | "broker_unavailable"
-  | "helper_unavailable";
-export type AppshotClientSnapshot = {
-  connection: "disconnected" | "connecting" | "connected";
-  enabled: boolean;
-  chord: string;
-  registration: "registered" | "conflict" | "unavailable";
-  connectedTuis: number;
-  permission: "ready" | "unavailable" | "unknown";
-};
-export type AppshotDraftState = {
-  appshotCount: number;
-  canAccept: boolean;
-};
-/** Synchronous transactional consumer: stage reserves locally, commit installs before returning current totals. */
-export interface AppshotConsumer {
-  stage(offer: AppshotAttachOffer, recipient: AppshotBrokerBinding): boolean;
-  /** Only called after the native Windows read bridge verifies files and recipient. */
-  stageWindows?(offer: AppshotInputOffer): boolean;
-  commit(commit: AppshotAttachCommit | Extract<WindowsAppshotBrokerMessage, { type: "attach_commit" }>): AppshotDraftState;
-  revoke(event: { requestID: string; reason: string }): void;
-  /** Invalidate staged/editable sendability, retain frozen backend submissions for explicit reconciliation. */
-  disconnect(event: {
-    reason: "recipient_disconnected";
-    unsent: "revoked";
-    pending: "unknown";
-  }): AppshotDraftState | void;
-}
+  type WindowsAppshotDescriptor, type WindowsAppshotIdentity,
+} from "@astra/ui-core/appshot";
+import type { WindowsAppshotDependencies } from "./windows.js";
+
 type Identity = {
   pid: number;
   uid: number;
@@ -386,9 +318,8 @@ export class AppshotClient extends EventEmitter {
   private calibrated = false;
   private lastInput?: bigint;
   private draft: AppshotDraftState = { appshotCount: 0, canAccept: false };
-  private staged = new Map<string, AppshotAttachOffer | Extract<WindowsAppshotBrokerMessage, { type: "attach_offer" }>>();
+  private offers = new AppshotOffers();
   private verifying = new Map<string, AbortController>();
-  private committed = new Set<string>();
   private heartbeat?: ReturnType<typeof setInterval>;
   private stableTimer?: ReturnType<typeof setTimeout>;
   private reconnectAttempts = 0;
@@ -588,10 +519,9 @@ export class AppshotClient extends EventEmitter {
         this.socket = undefined;
         clearInterval(this.heartbeat);
         clearTimeout(this.stableTimer);
-        this.staged.clear();
+        this.offers.clear();
         for (const controller of this.verifying.values()) controller.abort();
         this.verifying.clear();
-        this.committed.clear();
         for (const p of this.pending.values()) {
           clearTimeout(p.timer);
           p.resolve(this.failure());
@@ -653,9 +583,10 @@ export class AppshotClient extends EventEmitter {
   private write(message: Record<string, unknown>) {
     if (this.socket) {
       if (this.socket.writableLength > 262144) throw unavailable();
-      this.socket.write(this.options.windowsDeps
+      const frame = this.options.windowsDeps
         ? encodeWindowsAppshotMessage(message as WindowsAppshotClientMessage)
-        : encodeAppshotMessage(message as unknown as AppshotClientMessage));
+        : encodeAppshotMessage(message as unknown as AppshotClientMessage);
+      this.socket.write(Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength));
     }
   }
   private sendState(requestID: string = randomUUID()) {
@@ -732,17 +663,9 @@ export class AppshotClient extends EventEmitter {
           this.verifyWindowsOffer(m as Extract<WindowsAppshotBrokerMessage, { type: "attach_offer" }>);
           break;
         }
-        if (this.staged.has(m.request_id) || this.committed.has(m.request_id) || this.verifying.has(m.request_id))
-          throw unavailable();
-        let accepted = false;
-        if (
-          this.options.consumer &&
-          this.draft.canAccept &&
-          this.draft.appshotCount + this.staged.size < 4
-        ) {
-          accepted = this.options.consumer.stage(m, this.recipientBinding! as AppshotBrokerBinding);
-          if (accepted) this.staged.set(m.request_id, m);
-        }
+        if (this.verifying.has(m.request_id)) throw unavailable();
+        const accepted = this.offers.stage(m, this.draft, () =>
+          this.options.consumer?.stage(m, this.recipientBinding! as AppshotBrokerBinding) ?? false);
         this.write({
           type: "attach_ack",
           ...this.binding(m.request_id),
@@ -752,31 +675,14 @@ export class AppshotClient extends EventEmitter {
         break;
       }
       case "attach_commit": {
-        const offer = this.staged.get(m.request_id);
-        if (
-          !offer ||
-          offer.manifest_path !== m.manifest_path ||
-          !this.options.consumer
-        )
-          throw unavailable();
-        const next = this.options.consumer.commit(m);
-        this.staged.delete(m.request_id);
-        this.committed.add(m.request_id);
-        if (
-          !Number.isInteger(next.appshotCount) ||
-          next.appshotCount < 0 ||
-          next.appshotCount > 4
-        )
-          throw unavailable();
-        this.draft = next;
+        this.draft = this.offers.commit(m, this.options.consumer);
         this.sendState(m.request_id);
         break;
       }
       case "attach_revoke":
         this.verifying.get(m.request_id)?.abort();
         this.verifying.delete(m.request_id);
-        this.staged.delete(m.request_id);
-        this.committed.delete(m.request_id);
+        this.offers.revoke(m.request_id);
         this.options.consumer?.revoke({
           requestID: m.request_id,
           reason: APPSHOT_ERROR_CODES.includes(m.reason as any)
@@ -827,7 +733,7 @@ export class AppshotClient extends EventEmitter {
         break;
       }
       case "release_ack":
-        this.committed.delete(m.request_id);
+        this.offers.acknowledgeRelease(m.request_id);
         break;
       case "client_state_ack":
         break;
@@ -836,7 +742,7 @@ export class AppshotClient extends EventEmitter {
     }
   }
   release(requestID: string) {
-    if (!this.committed.has(requestID)) return;
+    if (!this.offers.canRelease(requestID)) return;
     try {
       this.write({ type: "release", ...this.binding(requestID) });
     } catch {
@@ -895,13 +801,12 @@ export class AppshotClient extends EventEmitter {
 
   private verifyWindowsOffer(offer: Extract<WindowsAppshotBrokerMessage, { type: "attach_offer" }>) {
     const dependencies = this.options.windowsDeps, socket = this.socket, recipient = this.recipientBinding;
-    if (!dependencies || !socket || !recipient || !("recipient" in recipient)
-      || this.staged.has(offer.request_id) || this.committed.has(offer.request_id) || this.verifying.has(offer.request_id))
+    if (!dependencies || !socket || !recipient || !("recipient" in recipient) || this.verifying.has(offer.request_id))
       throw unavailable();
+    this.offers.assertNew(offer.request_id);
     const acknowledge = (accepted: boolean) => this.write({ type: "attach_ack", ...this.binding(offer.request_id),
       accepted, reason: accepted ? "" : "attachment_rejected" });
-    if (!this.options.consumer?.stageWindows || !this.draft.canAccept
-      || this.draft.appshotCount + this.staged.size + this.verifying.size >= 4) { acknowledge(false); return; }
+    if (!this.options.consumer?.stageWindows || !this.offers.canStage(this.draft, this.verifying.size)) { acknowledge(false); return; }
     const controller = new AbortController();
     this.verifying.set(offer.request_id, controller);
     const timer = setTimeout(() => controller.abort(), 1500);
@@ -928,10 +833,7 @@ export class AppshotClient extends EventEmitter {
           || verified.binding.recipient.pid !== recipient.recipient.pid
           || verified.binding.recipient.process_start !== recipient.recipient.process_start
           || verified.binding.recipient.user_sid !== recipient.recipient.user_sid) throw unavailable();
-        if (this.draft.canAccept && this.draft.appshotCount + this.staged.size < 4) {
-          accepted = this.options.consumer?.stageWindows?.(verified) ?? false;
-          if (accepted) this.staged.set(offer.request_id, offer);
-        }
+        accepted = this.offers.stage(offer, this.draft, () => this.options.consumer?.stageWindows?.(verified) ?? false);
       } catch { /* A failed/aborted native read never authorizes a draft. */ }
       finally {
         clearTimeout(timer);

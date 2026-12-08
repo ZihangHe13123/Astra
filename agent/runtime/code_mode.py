@@ -34,6 +34,7 @@ from agent.runtime.process_env import hidden_process_creationflags
 from agent.runtime.tool_failure import ToolFailure
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 from agent.sandbox.docker import DockerSandbox
+from agent.sandbox.router import SandboxRouter
 
 
 class ToolCallError(Exception):
@@ -312,7 +313,7 @@ async def _stop_program(proc: asyncio.subprocess.Process) -> None:
 async def _spawn_program(agent: Any) -> asyncio.subprocess.Process:
     """Start the run_code wrapper in Docker or an explicitly trusted host mode."""
     sandbox = getattr(agent, "_sandbox", None)
-    active = getattr(sandbox, "current", sandbox)
+    active = await sandbox.resolve() if isinstance(sandbox, SandboxRouter) else getattr(sandbox, "current", sandbox)
     container_name = ""
     docker_command = ""
     if isinstance(active, DockerSandbox):

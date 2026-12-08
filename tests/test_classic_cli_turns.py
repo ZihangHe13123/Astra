@@ -64,3 +64,30 @@ def test_a_turn_fails_on_the_error_that_ends_it_and_not_on_being_asked_again(
     asked = [request for request in provider.requests if request["body"].get("stream")]
     assert len(asked) == 2
     assert ("Nothing new today." in capsys.readouterr().out) is (recorded == "completed")
+
+
+def test_classic_auto_is_settled_before_the_prompt(tmp_path, monkeypatch, provider):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import sys
+
+    monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path / "sessions")
+    for name, filename in {
+        "AGENT_SESSION_DIR": "sessions", "AGENT_SETTINGS_PATH": "settings.json",
+        "AGENT_TASK_DB": "tasks.db", "AGENT_MEMORY_PATH": "memory.db", "AGENT_SKILLS_PATH": "skills",
+    }.items():
+        monkeypatch.setenv(name, str(tmp_path / filename))
+    monkeypatch.setenv("SANDBOX_DOCKER", "auto")
+    probe = AsyncMock(return_value=False)
+    monkeypatch.setattr("agent.sandbox.router._docker_available", probe)
+    monkeypatch.setattr(cli, "find_chrome", lambda: None)
+    monkeypatch.setattr(cli.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(cli, "initialize_mcp_tools", AsyncMock(return_value=SimpleNamespace(close=AsyncMock())))
+
+    async def prompt(bus, agent):
+        assert agent._sandbox.mode == "local"
+        assert probe.await_count == (0 if sys.platform == "win32" else 1)
+
+    monkeypatch.setattr(cli, "cli_loop", prompt)
+    config = LLMConfig(model="cli-fixture", api_key="local", base_url=f"http://127.0.0.1:{provider.server_port}/v1")
+    asyncio.run(cli._async_init(config, 1, str(tmp_path)))

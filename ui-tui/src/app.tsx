@@ -8,8 +8,8 @@ import { ConnectionPanel } from "./components/connection-panel.js";
 import { appshotRejectionNotice } from "./appshot-rejection.js";
 import { imageSearchSummary, openImageGallery } from "./image-gallery.js";
 import { documentDetail, documentSummary, findDocumentResult, followDocumentView, openDocument, type DocumentLineStyle } from "./document-view.js";
-import type { AppshotConsumer, AppshotDraftState } from "./appshot-client.js";
-import type { AppshotManifestReader } from "./appshot-input.js";
+import type { AppshotConsumer, AppshotDraftState } from "@astra/ui-core/appshot";
+import type { AppshotManifestReader } from "@astra/ui-core/node/appshot";
 import type { GenerationProgress, GenerationStats, InputSubmission, LocalModeDefinition } from "./types.js";
 import { generationProgressLabel } from "./generation-progress.js";
 import { preparationLabel, reduceToolPreparation, type ToolPreparation } from "@astra/ui-core/tool-preparation";
@@ -31,10 +31,9 @@ import { createTextEventBatcher } from "./text-event-batcher.js";
 import { useTerminalSize } from "./terminal-size.js";
 import type { TuiLifecycle } from "./tui-lifecycle.js";
 import { createBackendHandshake } from "./backend-handshake.js";
-import { AppshotClient } from "./appshot-client.js";
-import { productionWindowsAppshotDependencies } from "./appshot-windows.js";
+import { AppshotClient, productionWindowsAppshotDependencies } from "@astra/ui-core/node/appshot";
 import { startAppshotFocusMonitor } from "./appshot-focus.js";
-import { runAppshotCommand } from "./appshot-commands.js";
+import { runAppshotCommand } from "@astra/ui-core/appshot";
 // App — scrollback-first Ink UI.
 // Windows Terminal reliably supports mouse-wheel scrolling in the native
 // terminal scrollback. We therefore append to terminal scrollback with <Static>

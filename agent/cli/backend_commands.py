@@ -1,0 +1,98 @@
+"""Slash-command results for the desktop and terminal protocol."""
+
+from __future__ import annotations
+
+import shlex
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from agent.cli.persona_preferences import save_selected_persona
+from agent.cli.search_preferences import SEARCH_PROVIDERS, save_selected_search_provider
+from agent.runtime.async_io import durable_io
+from agent.runtime.prompts import get_prompt_profile, selectable_prompt_profiles
+from agent.runtime.task_store import TaskStore, format_task_detail, format_task_list, format_today
+
+if TYPE_CHECKING:
+    from agent.runtime.context import AgentContext
+    from agent.runtime.tools.policy import ToolPolicy
+    from agent.runtime.tools.web import SearchProviderState
+
+
+def argument_command(command: str, execute: Callable[[list[str]], tuple[str, str]]) -> tuple[str, str]:
+    try:
+        args = shlex.split(command)[1:]
+    except ValueError as exc:
+        name = command.partition(" ")[0].removeprefix("/")
+        return "", f"Invalid {name} command: {exc}"
+    return execute(args)
+
+
+async def task_list(command: str, store: TaskStore | None) -> tuple[str, str]:
+    if store is None:
+        return "", "Task persistence is disabled; see backend logs."
+    if command == "/today":
+        return format_today(store), ""
+    parts = command.split(maxsplit=1)
+    if len(parts) == 1:
+        return format_task_list(await durable_io(store.list_tasks)), ""
+    task_id = parts[1].strip()
+    task = await durable_io(store.get_task, task_id)
+    return (format_task_detail(task), "") if task else ("", f"Unknown task: {task_id}")
+
+
+def permissions(command: str, policy: ToolPolicy) -> tuple[str, str]:
+    parts = command.split()
+    action = parts[1].lower() if len(parts) > 1 else ""
+    value = parts[2] if len(parts) > 2 else ""
+    try:
+        if action == "allow" and value:
+            policy.allow(value)
+            return f"Approved for this process: {value}", ""
+        if action == "deny" and value:
+            policy.deny(value)
+            return f"Denied for this process: {value}", ""
+        if action == "mode" and value:
+            policy.set_mode(value)
+            return f"Tool policy mode: {policy.mode}", ""
+    except ValueError as exc:
+        return "", str(exc)
+    return (f"Tool policy: {policy.mode}\n"
+            "Usage: /permissions mode <permissive|safe|locked>\n"
+            "       /permissions allow|deny <tool>", "")
+
+
+def search(command: str, state: SearchProviderState) -> tuple[str, str]:
+    parts = command.split(maxsplit=2)
+    arg = parts[1].lower() if len(parts) > 1 else ""
+    if arg:
+        if arg not in SEARCH_PROVIDERS:
+            return "", f"Unknown search provider: {arg}. Available: {', '.join(SEARCH_PROVIDERS)}"
+        state.set(arg)
+        settings_path = save_selected_search_provider(arg)
+        return f"Search provider switched to: {arg}\nSaved as startup default in {settings_path}.", ""
+    lines = [f"Current search provider: {state.provider}", "Available:"]
+    for name in SEARCH_PROVIDERS:
+        marker = " *" if name == state.provider else "  "
+        lines.append(f"  {marker} {name}")
+    return "\n".join(lines), ""
+
+
+def persona(command: str, context: AgentContext) -> tuple[str, str]:
+    profiles = selectable_prompt_profiles()
+    parts = command.split(maxsplit=2)
+    arg = parts[1] if len(parts) > 1 else ""
+    if arg:
+        if arg not in profiles:
+            lines = [f"Unknown persona: {arg}. Available:"]
+            lines.extend(f"  {name} — {profile.description}" for name, profile in profiles.items())
+            return "\n".join(lines), ""
+        profile = get_prompt_profile(arg)
+        state = profile.default_state()
+        context.set_persona(state, profile.system_prompt(state))
+        settings_path = save_selected_persona(arg)
+        return f"Persona switched to: {arg}\nSaved as startup default in {settings_path}.", ""
+    lines = ["Available personas:"]
+    for name, profile in profiles.items():
+        marker = " *" if name == context.persona_id else "  "
+        lines.append(f"  {marker} {name} — {profile.description}")
+    return "\n".join(lines), ""

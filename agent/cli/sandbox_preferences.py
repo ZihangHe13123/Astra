@@ -47,20 +47,23 @@ def save_selected_sandbox_mode(mode: str) -> Path:
 
 
 def execute_sandbox_command(router: SandboxRouter, args: list[str]) -> tuple[str, str]:
-    action = args[0].lower() if args else "status"
+    action = args[0].strip().lower() if args else "status"
     if action == "strict":
         help_text = ("Strict tasks run in a dedicated CLI workspace. From your project directory run "
                 "'astra sandbox start FILE ...', then use the ID with ask, call, review or discard. Add --allow-writeback at start to request a later operator-approved writeback. "
                 f"This chat uses {router.description}.")
         return ("", help_text) if len(args) > 1 else (help_text, "")
     if action in {"status", "show"}:
+        state = "AUTO" if router.mode == "auto" else ("ON" if router.enabled else "OFF")
         return (
-            f"Sandbox: {'ON' if router.enabled else 'OFF'}\n"
+            f"Sandbox: {state}\n"
             f"Execution backend: {router.description}\n"
             "Use /sandbox on for Docker isolation or /sandbox off for guarded host execution. "
             "Use /sandbox strict for the isolated task CLI.",
             "",
         )
+    if action == "auto":
+        return "", f"Unknown sandbox mode: {action}"
     try:
         mode = router.switch(action)
         path = save_selected_sandbox_mode(mode)

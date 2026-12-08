@@ -76,6 +76,7 @@ from .code import register_code_tools
 from .git import register_git_tools
 from agent.sandbox.local import LocalSandbox
 from agent.sandbox.docker import DockerSandbox
+from agent.sandbox.router import SandboxRouter
 
 if TYPE_CHECKING:
     from ..task_store import TaskStore
@@ -3017,6 +3018,7 @@ def register_delegate_tools(
 
         worktree: Path | None = None
         base_sandbox = getattr(sandbox, "current", sandbox)
+        granted_tools = spec.requested_tools if spec.requested_tools is not None else sub_registry.tool_names
         worker_registry: ToolRegistry | None = None
 
         def create_checkout() -> Path:
@@ -3025,14 +3027,18 @@ def register_delegate_tools(
             return worktree
 
         try:
+            # Bind an execution-capable worker's shell location before publishing it.
+            # A delegate with only read tools needs just the workspace.
+            if isinstance(base_sandbox, SandboxRouter) and {"execute_python", "execute_shell"}.intersection(granted_tools):
+                base_sandbox = await base_sandbox.resolve()
             if isolation == "worktree":
                 worktree = await durable_io(create_checkout)
                 display["worktree_path"] = str(worktree)
-                worker_registry = _create_worker_worktree_registry(registry, sandbox, worktree)
+                worker_registry = _create_worker_worktree_registry(registry, base_sandbox, worktree)
             elif spec.workspace_root:
                 worker_registry = _create_workspace_registry(
                     registry,
-                    sandbox,
+                    base_sandbox,
                     Path(spec.workspace_root),
                     mode=spec.worker_type,
                 )
@@ -3065,10 +3071,16 @@ def register_delegate_tools(
             conversation = SubagentConversation(conv_store_for(
                 run_session_id, spec.team_agent_id or str(display["process_id"]),
             ))
+        if isinstance(base_sandbox, DockerSandbox):
+            environment, shell_cwd = "docker", "/workspace"
+        elif isinstance(base_sandbox, SandboxRouter):
+            environment, shell_cwd = "auto", None
+        else:
+            environment, shell_cwd = "local", effective_root
         execution_binding = {
             "workspace_root": effective_root,
-            "shell_cwd": "/workspace" if isinstance(base_sandbox, DockerSandbox) else effective_root,
-            "environment": "docker" if isinstance(base_sandbox, DockerSandbox) else "local",
+            "shell_cwd": shell_cwd,
+            "environment": environment,
             "tools": sorted(spec.requested_tools if spec.requested_tools is not None else execution_registry.tool_names),
         }
         delegate_step_id = ""

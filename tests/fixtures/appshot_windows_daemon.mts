@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readdirSync, rmdirSync, lstatSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { AppshotClient } from "../../ui-tui/src/appshot-client.js";
-import { windowsAppshotDependencies } from "../../ui-tui/src/appshot-windows.js";
+import { AppshotClient } from "../../ui-core/node/appshot/client.js";
+import { windowsAppshotDependencies } from "../../ui-core/node/appshot/windows.js";
 
 const [helper, repo] = process.argv.slice(2);
 const root = mkdtempSync(join(resolve(repo), ".test-appshot-daemon-")), runtime = join(root, "private");
