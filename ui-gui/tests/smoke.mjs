@@ -818,6 +818,9 @@ try {
  await page.getByRole('button',{name:'关闭',exact:true}).click();
  passed('a paired phone runs the desktop interface remotely, switches YOLO in the Mac backend, and is cut off when removed');
  // Rename is a display label, preserving backend identity and on-disk history.
+ // The phone can select another session. Bring the rename target into view on the desktop.
+ await page.locator('.session-row').getByTitle(menuName, {exact:true}).first().click();
+ await page.waitForFunction(name => document.querySelector('.topbar .title')?.textContent === name, menuName);
  const menu=async title=>{await page.getByRole('button',{name:`会话操作：${title}`,exact:true}).first().click();await page.getByRole('menu',{name:'会话操作'}).waitFor();};
  await menu(menuName); await page.getByRole('menuitem',{name:'重命名',exact:true}).click();
  await page.getByLabel('会话名称',{exact:true}).fill('改名后的会话');
