@@ -4,7 +4,7 @@ import { expect } from '@playwright/test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -367,7 +367,10 @@ try {
  assert.equal(new Set(delegateIds).size,3);
  const checkoutCard = delegateCards.filter({has:page.locator('.delegate-goal',{hasText:delegateGoals[0]})});
  const checkoutPath = await checkoutCard.locator('.delegate-worktree code').first().innerText();
- assert.equal(realpathSync(resolve(checkoutPath, '..')), realpathSync(join(workspace,'.astra','delegate-worktrees')));
+ // Git can expand a Windows 8.3 temp path. Both paths must identify the same directory.
+ const checkoutParent = statSync(resolve(checkoutPath, '..'), { bigint: true });
+ const delegateRoot = statSync(join(workspace, '.astra', 'delegate-worktrees'), { bigint: true });
+ assert.deepEqual([checkoutParent.dev, checkoutParent.ino], [delegateRoot.dev, delegateRoot.ino]);
  git(checkoutPath, 'commit', '--allow-empty', '-qm', 'isolated result');
  const checkoutHead = git(checkoutPath, 'rev-parse', 'HEAD');
  const firstFinishedGoal=delegateGoals.find(goal=>delegateGates.get(goal).reached);
