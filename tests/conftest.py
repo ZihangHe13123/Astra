@@ -119,6 +119,26 @@ def _isolate_runtime_state(request, tmp_path, tmp_path_factory, monkeypatch, _is
     monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
 
 
+@pytest.fixture(autouse=True)
+def _release_computer_session_descriptors(monkeypatch):
+    # Failure-path tests can leave managers deliberately open. Their raw file
+    # descriptors must belong to that test alone, including poisoned sessions.
+    from agent.runtime.computer_backend import ComputerSessionManager
+
+    created = []
+    initialize = ComputerSessionManager.__init__
+
+    def track(manager, *args, **kwargs):
+        initialize(manager, *args, **kwargs)
+        created.append(manager)
+
+    monkeypatch.setattr(ComputerSessionManager, "__init__", track)
+    yield
+    for manager in created:
+        manager._close_session_fd()
+        manager._close_cache_fd()
+
+
 @pytest.fixture
 def without_astra_home(monkeypatch):
     """For tests of a checkout's own layout, <root>/.astra, which ASTRA_HOME replaces."""

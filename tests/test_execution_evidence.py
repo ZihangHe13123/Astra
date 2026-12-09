@@ -495,7 +495,7 @@ def test_sandbox_failure_after_output_keeps_what_the_run_had_written(foreground_
         workdir = str(tmp_path)
 
         async def execute_python_stream(self, code, on_output):
-            if code == "fails at once":
+            if code == "pass":
                 raise RuntimeError("did not start")
             on_output("stdout", "partial-out\n")
             on_output("stderr", "partial-err\n")
@@ -505,7 +505,7 @@ def test_sandbox_failure_after_output_keeps_what_the_run_had_written(foreground_
         registry = ToolRegistry()
         register_code_tools(registry, FailingSandbox())
         result = await registry.execute(
-            "execute_python", {"code": "fails late", "foreground_yield_ms": foreground_yield_ms}
+            "execute_python", {"code": "print(1)", "foreground_yield_ms": foreground_yield_ms}
         )
         text = result["output"] + result["error"]
         for expected in ("partial-out", "partial-err", "[ExecutionFailed] RuntimeError: sandbox broke"):
@@ -518,7 +518,7 @@ def test_sandbox_failure_after_output_keeps_what_the_run_had_written(foreground_
         assert "status: success" not in context
         # A failure before anything was written is reported as it was.
         at_once = await registry.execute(
-            "execute_python", {"code": "fails at once", "foreground_yield_ms": foreground_yield_ms}
+            "execute_python", {"code": "pass", "foreground_yield_ms": foreground_yield_ms}
         )
         assert at_once["error"] == "[ToolError] RuntimeError: did not start"
         assert json.loads((await registry.execute("process_list", {}))["output"]) == []
@@ -550,16 +550,18 @@ def test_long_output_before_a_sandbox_failure_is_bounded_and_stays_readable(tmp_
     asyncio.run(run())
 
 
-def test_supervisor_keeps_what_the_run_had_written_before_the_sandbox_failed(tmp_path, monkeypatch):
-    from agent.runtime import process_supervisor
+def test_supervisor_keeps_what_the_run_had_written_before_the_sandbox_failed(tmp_path):
+    from pathlib import Path
+    from textwrap import dedent
 
-    class FailingSandbox:
-        async def execute_shell_stream(self, command, environment="auto", on_output=None):
-            on_output("stdout", "partial-out\n")
-            on_output("stderr", "partial-err\n")
-            raise RuntimeError("sandbox broke")
+    from agent.runtime import host_execution
+    from agent.runtime.supervisor_launch import launch_input
 
-    monkeypatch.setattr(process_supervisor, "_sandbox_from_spec", lambda _spec: FailingSandbox())
+    host = LocalSandbox(workdir=str(tmp_path))
+    command = "echo ready"
+    environment = "windows" if os.name == "nt" else "posix"
+    context = host_execution.context_for(host, command, environment)
+    inspection = host_execution.inspect_host("shell", command, context, host.process_guard)
     paths = {
         name: str(tmp_path / f"run.{suffix}")
         for name, suffix in (
@@ -568,9 +570,37 @@ def test_supervisor_keeps_what_the_run_had_written_before_the_sandbox_failed(tmp
         )
     }
     spec_path = tmp_path / "run.spec.json"
-    spec_path.write_text(json.dumps({"kind": "shell", "command": "x", **paths}), encoding="utf-8")
+    spec = {
+        "kind": "shell", "command": command, "environment": environment, **paths,
+        "sandbox": {"type": "local", "workdir": str(tmp_path)},
+        "parent_pid": os.getpid(), "host_handoff": host_execution.transfer(inspection, None),
+    }
+    worker = dedent(r"""
+        import asyncio
+        import sys
+        from pathlib import Path
+        from agent.runtime.process_supervisor import _run
+        from agent.sandbox.local import LocalSandbox
 
-    assert asyncio.run(process_supervisor._run(spec_path)) == 1
+        async def broken_stream(self, command, environment, on_output):
+            on_output("stdout", "partial-out\n")
+            on_output("stderr", "partial-err\n")
+            raise RuntimeError("sandbox broke")
+
+        LocalSandbox.execute_shell_stream = broken_stream
+        raise SystemExit(asyncio.run(_run(Path(sys.argv[1]))))
+    """)
+    with launch_input(spec) as (stream, sign), subprocess.Popen(
+        [sys.executable, "-c", worker, str(spec_path)], stdin=stream,
+        cwd=Path(host_execution.__file__).resolve().parents[2], stderr=subprocess.PIPE, text=True,
+    ) as child:
+        spec_path.write_text(json.dumps({"tag": sign(child.pid)}), encoding="utf-8")
+        try:
+            _, errors = child.communicate(timeout=15)
+        finally:
+            if child.poll() is None:
+                child.kill()
+        assert child.returncode == 1, errors
     with open(paths["manifest_path"], encoding="utf-8") as handle:
         manifest = json.load(handle)
     assert manifest["status"] == "failed"

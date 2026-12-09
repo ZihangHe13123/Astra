@@ -274,11 +274,11 @@ def test_guidance_commands_cannot_inject_isolated_modes(tmp_path, monkeypatch, m
 def test_shared_commands_reject_busy_application_before_saving(tmp_path, monkeypatch):
     root = project(tmp_path)
     agent, _llm, store = agent_for(root, monkeypatch)
-    before = copy.deepcopy(agent.context.__dict__)
+    before = copy.deepcopy(agent.context.messages)
     output, error = execute_skill_command(store, ["create", "blocked", "description", "--now"], agent=agent, busy=True)
     assert error and not output
     assert not (store.root / "user" / "blocked").exists()
-    assert agent.context.messages == before["messages"]
+    assert agent.context.messages == before
     output, error = execute_guidance_command(agent, ["refresh", "--now"], busy=True)
     assert error and not output
     output, error = execute_skill_command(store, ["create", "saved", "description"], agent=agent)
