@@ -57,15 +57,15 @@ def _read_manifest(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _sandbox_from_spec(spec: dict[str, Any]):
+def _sandbox_from_spec(spec: dict[str, Any], *, inherited=False):
     config = dict(spec.get("sandbox") or {})
     sandbox_type = config.pop("type", None)
     if sandbox_type == "native_host_once":
         from agent.runtime.native_elevation import HostOnce
-        return HostOnce.from_spec(config)
+        return HostOnce.from_spec(config, inherited=inherited)
     if sandbox_type == "native":
         from agent.sandbox.native import NativeSandbox
-        return NativeSandbox.from_spec(config)
+        return NativeSandbox.from_spec(config, inherited=inherited)
     if sandbox_type == "docker":
         # A detached supervisor owns a uniquely named reusable container.
         # Backend shutdown cannot touch it, while cancellation can still
@@ -170,13 +170,15 @@ async def _run(spec_path: Path) -> int:
     async def dispatch():
         nonlocal sandbox
         from agent.runtime import host_execution
-        sandbox = _sandbox_from_spec(spec)
+        from agent.sandbox.native import native_invocation
+
         if kind not in {"python", "shell"}:
             raise ValueError("Unexpected supervised execution kind")
         source = str(spec.get("code" if kind == "python" else "command") or "")
         environment = str(spec.get("environment") or "auto")
         from agent.runtime.approval_policy import supervised
-        with supervised(spec.get("host_handoff")):
+        with native_invocation(new=True), supervised(spec.get("host_handoff")):
+            sandbox = _sandbox_from_spec(spec, inherited=True)
             receipt = None
             if isinstance(sandbox, (LocalSandbox, DockerSandbox)):
                 handoff = spec.get("host_handoff")

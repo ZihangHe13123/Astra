@@ -156,8 +156,18 @@ class SandboxRouter(Sandbox):
 
     async def bind_execution(self) -> Callable[[], None]:
         """Keep resource approval, process supervision and execution on the same backend."""
-        token = self._bound.set(await self.resolve())
-        return lambda: self._bound.reset(token)
+        active = await self.resolve()
+        release_native = await active.bind_execution() if isinstance(active, NativeSandbox) else None
+        token = self._bound.set(active)
+
+        def release():
+            try:
+                if release_native is not None:
+                    release_native()
+            finally:
+                self._bound.reset(token)
+
+        return release
 
     def switch(self, mode: str) -> str:
         normalized = mode.strip().lower()

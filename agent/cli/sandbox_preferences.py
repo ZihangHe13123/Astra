@@ -8,7 +8,6 @@ from typing import TypeVar
 from agent.runtime.json_preferences import update_preferences
 from agent.runtime.paths import state_path
 from agent.sandbox.local import LocalSandbox
-from agent.sandbox.native import NativeSandbox
 from agent.sandbox.router import SandboxRouter
 
 
@@ -73,12 +72,6 @@ def execute_sandbox_command(router: SandboxRouter, args: list[str]) -> tuple[str
                 f"This chat uses {router.description}.")
         return ("", help_text) if len(args) > 1 else (help_text, "")
     if action in {"status", "show"}:
-        active = router.current
-        if isinstance(active, NativeSandbox):
-            try:
-                active.ensure_available()
-            except ValueError:
-                pass  # description includes the failed probe and remedy
         state = "NATIVE" if router.mode == "native" else "AUTO" if router.mode == "auto" else ("ON" if router.enabled else "OFF")
         return (
             f"Sandbox: {state}\n"

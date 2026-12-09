@@ -144,7 +144,7 @@ class LinuxBash(PersistentWslShell):
 
     async def _start_process(self):
         epoch = self.resets
-        policy = await asyncio.to_thread(self.owner.ensure_available)
+        policy = await asyncio.to_thread(self.owner.execution_policy)
         argv, prefix, env = native_linux._transport(policy.distro)
         process = await asyncio.create_subprocess_exec(
             *argv,
@@ -186,8 +186,10 @@ class LinuxBash(PersistentWslShell):
         if not isinstance(terminal, Terminal) or self._shell_pid != 1:
             raise ValueError("Cannot verify the Native PTY namespace owner")
         try:
-            if terminal.policy != await asyncio.to_thread(self.owner.ensure_available):
+            policy = await asyncio.to_thread(self.owner.execution_policy)
+            if terminal.policy != policy:
                 raise ValueError("Native PTY policy changed")
+            await asyncio.to_thread(policy.verify_launch_inputs)
             cwd = await terminal.cwd()
             if not isinstance(cwd, str) or not cwd.startswith("/"):
                 raise ValueError("Missing verified Native PTY working directory")

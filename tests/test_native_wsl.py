@@ -434,7 +434,7 @@ def test_registered_python_selects_distro_or_human_only_host_without_shell_guess
         private=(),
         readonly=(),
     )
-    monkeypatch.setattr(native, "ensure_available", lambda: policy)
+    monkeypatch.setattr(native, "execution_policy", lambda: policy)
     monkeypatch.setattr(native, "process_directory", lambda: tmp_path / "jobs")
 
     def dialect(command, requested):

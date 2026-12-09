@@ -88,7 +88,7 @@ class _Terminal:
                     memory_mb=owner.max_memory_mb,
                     stop=self.stdin.stopped,
                     terminal=self.channel,
-                    authorize=self.policy.verify_hidden_directories,
+                    authorize=self.policy.verify_launch_inputs,
                 )
                 self.returncode = code
         except Exception as exc:
@@ -126,17 +126,21 @@ class NativeBash(PersistentWslShell):
 
     async def _start_process(self):
         epoch = self.resets
-        policy = await asyncio.to_thread(self.owner.ensure_available)
+        policy = await asyncio.to_thread(self.owner.execution_policy)
         if epoch != self.resets:
             raise ValueError("Native PTY was reset before it started")
         return _Terminal(self.owner, policy)
 
     async def _context_locked(self):
-        if isinstance(self._process, _Terminal) and self._process.policy != await asyncio.to_thread(
-            self.owner.ensure_available
-        ):
-            await self._terminate_locked()
-            raise ValueError("Native PTY policy changed; request a new call")
+        if isinstance(self._process, _Terminal):
+            policy = await asyncio.to_thread(self.owner.execution_policy)
+            try:
+                if self._process.policy != policy:
+                    raise ValueError("Native PTY policy changed; request a new call")
+                await asyncio.to_thread(policy.verify_launch_inputs)
+            except (OSError, ValueError):
+                await self._terminate_locked()
+                raise
         generation, cwd = await super()._context_locked()
         process = self._process
         if (

@@ -214,6 +214,7 @@ def inspect_policy(policy, *, probe=False):
 async def run(
     executor, policy, kind, source, on_output=None, *, notebook=False, authorize=None, host_scratch=None, guard=None
 ):
+    await asyncio.to_thread(policy.verify_launch_inputs)
     argv, prefix, env = _transport(policy.distro)
     request = {
         **request_for(policy),

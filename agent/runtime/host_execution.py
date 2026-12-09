@@ -102,8 +102,10 @@ def context_for(
     workspace=None,
     safety_paths=(),
     pty: tuple[str, str | None] | None = None,
+    native_snapshot=None,
 ) -> HostContext:
     from agent.sandbox.local import LocalSandbox
+    from agent.sandbox.native import NativeSandbox
     from .native_elevation import HostOnce
 
     initial = Path(getattr(active, "workdir", ".")).resolve()
@@ -133,7 +135,9 @@ def context_for(
             network=True,
         )
     if caps.direct_workspace is not None:
-        policy = active.ensure_available()
+        policy = native_snapshot
+        if policy is None:
+            policy = active.execution_policy() if isinstance(active, NativeSandbox) else active.ensure_available()
         if policy.backend == "wsl2-bwrap":
             from agent.sandbox.capabilities import NativeWorkspaceMount
 
@@ -679,10 +683,13 @@ def current_receipt() -> Receipt | None:
 
 
 def recheck(active, kind, source, environment="auto", *, pty=None, consume=True):
+    from agent.sandbox.native import NativeSandbox
+
     receipt = current_receipt()
     prior = receipt.inspection if receipt else None
     if prior and prior.owner is not None and active is not prior.owner:
         raise HardlineDenied("The authorized host execution owner changed")
+    policy = active.verify_execution_policy() if isinstance(active, NativeSandbox) else None
     ctx = context_for(
         active,
         source if kind == "shell" else "",
@@ -690,6 +697,7 @@ def recheck(active, kind, source, environment="auto", *, pty=None, consume=True)
         workspace=prior.context.workspace if prior else None,
         safety_paths=prior.context.safety_paths if prior else (),
         pty=pty,
+        native_snapshot=policy,
     )
     if prior is not None and prior.kind == "notebook" and kind == "python":
         from .tools.notebook import notebook_code

@@ -130,6 +130,8 @@ macOS 示例：
 
 Native 盘点可见目录里的嵌套 Git 元数据、受保护路径和硬链接。超过 50 万条目时，错误会列出截至中止时计数最多的目录。遇到无效的嵌套 Git 元数据时，会显示对应路径。
 
+Native 在同一次调用的预检、审批和派发间复用盘点结果。派发前复核目录身份与安装级设置，准备或审批期间目录条目变化时重新盘点。`/sandbox status` 显示上次验证的时间和结果。需要立即验证时运行 `/sandbox native`。
+
 ## 自动审查与 shadow 观测
 
 用 `/approval manual`、`/approval auto` 或 `/approval yolo` 选择审批档位。在本机客户端用 `/approval review model <提供商::模型>` 选择已配置的 Anthropic、Gemini 或 DeepSeek 等 OpenAI 兼容路线。用 `/approval review returns none` 省略工具返回，或选择 `tiered`，仅附带有限的宿主核验操作、退出码等事实。

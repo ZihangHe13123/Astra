@@ -42,6 +42,43 @@ PRIVATE_HOME = (
     ".claude/.credentials.json",
 )
 
+_PRIVATE_ENV = (
+    "AGENT_MCP_CONFIG", "ASTRA_ENV_FILE", "AGENT_SETTINGS_PATH", "ASTRA_APPROVAL_DB",
+    "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GNUPGHOME", "DOCKER_CONFIG",
+    "GOOGLE_APPLICATION_CREDENTIALS", "NPM_CONFIG_USERCONFIG", "GIT_CONFIG_GLOBAL", "GH_CONFIG_DIR",
+)
+
+
+def _settings():
+    from agent.cli.model_preferences import model_settings_path
+
+    path = model_settings_path()
+    values = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    return path.resolve(), values.get("native_sandbox", {})
+
+
+def _private_inputs(root: Path, control: Path) -> set[Path]:
+    from agent.runtime.tools.files import FilesystemPolicy
+
+    fs_config = FilesystemPolicy.load(str(root)).config_path
+    private = {
+        control, state_dir(), sessions_dir(), *(Path.home() / p for p in PRIVATE_HOME),
+        *installation_paths(fs_config),
+        root / ".astra" / "processes", root / ".astra" / "process-output", root / ".astra" / "mcp.json",
+    }
+    for name in _PRIVATE_ENV:
+        if value := os.getenv(name):
+            private.add(root / Path(value).expanduser())
+    private.update(root / Path(p).expanduser() for p in os.getenv("KUBECONFIG", "").split(os.pathsep) if p)
+    for path in tuple(private):
+        if path.suffix == ".db":
+            private.update(Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))
+    return private
+
+
+def _input_digest(settings: Path, preferences: dict, private: tuple[str, ...]) -> str:
+    return hashlib.sha256(json.dumps([str(settings), preferences, private], sort_keys=True).encode()).hexdigest()
+
 
 def _paths(names):
     return tuple(sorted({str(p) for name in names for p in (Path(name).absolute(), Path(name).resolve())}))
@@ -157,7 +194,28 @@ def _registered_hidden(checkouts, roots: set[Path], workspace: Path, archives: s
     return hidden
 
 
-def _project_boundaries(roots: set[Path], omitted: set[Path], git_paths, workspace: Path):
+def path_stamp(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _watch_git(paths, watched):
+    if watched is None or not paths:
+        return
+    dotgit, gitdir, common, *_ = paths
+    for path in (
+        *(p / name for p in {gitdir, common} for name in ("config", "config.worktree", "commondir", "gitdir")),
+        common / "worktrees",
+    ):
+        watched[path] = path_stamp(path)
+    if dotgit.is_file() or dotgit.is_symlink():
+        watched[dotgit] = path_stamp(dotgit)
+
+
+def _project_boundaries(roots: set[Path], omitted: set[Path], git_paths, workspace: Path, watched=None):
     """Account for links, protected parents and nested repositories in every writable root."""
     protected, private_aliases = set(), set()
     config_paths = PROJECT_CONFIG_FILES | PROJECT_RULE_DIRS
@@ -170,6 +228,8 @@ def _project_boundaries(roots: set[Path], omitted: set[Path], git_paths, workspa
         if folder in visited or folder in omitted:
             continue
         visited.add(folder)
+        if watched is not None:
+            watched[folder] = path_stamp(folder)
         with os.scandir(folder) as entries:
             for entry in entries:
                 path = Path(entry.path)
@@ -189,6 +249,7 @@ def _project_boundaries(roots: set[Path], omitted: set[Path], git_paths, workspa
                 name = entry.name.casefold()
                 if name == ".git":
                     _, metadata = _git_boundary(folder, workspace, git_paths, marker=path)
+                    _watch_git(metadata, watched)
                     protected.update((path, *metadata))
                     continue
                 if entry.is_symlink():
@@ -228,6 +289,7 @@ class NativeSandboxPolicy:
     guest_roots: tuple[tuple[str, str], ...] = ()
     launch_identity: str = ""
     hidden_directories: tuple[tuple[str, int, int], ...] = ()
+    input_digest: str = ""
 
     @property
     def digest(self):
@@ -244,11 +306,44 @@ class NativeSandboxPolicy:
                 pass
             raise ValueError(f"Native hidden directory {_display(path, Path(self.workspace))} changed before launch")
 
-    @classmethod
-    def build(cls, workdir, control: Path, *, workspace_only=False, backend="seatbelt", distro=""):
-        from agent.cli.model_preferences import model_settings_path
-        from agent.runtime.tools.files import FilesystemPolicy
+    def verify_directory_identities(self) -> None:
+        self.verify_hidden_directories()
+        owned_directories = {*self.writable, self.control}
+        for name, dev, ino in self.root_identities:
+            path = Path(name)
+            try:
+                if name in owned_directories:
+                    if directory_identity(path) == (path, dev, ino):
+                        continue
+                else:
+                    info = path.stat()
+                    if (info.st_dev, info.st_ino) == (dev, ino):
+                        continue
+            except (OSError, ValueError, RuntimeError):
+                pass
+            raise ValueError(f"Native directory or metadata {_display(path, Path(self.workspace))} changed before launch")
 
+    def verify_launch_inputs(self) -> None:
+        self.verify_directory_identities()
+        settings, preferences = _settings()
+        private = _paths(_private_inputs(Path(self.workspace), Path(self.control)))
+        if (
+            _input_digest(settings, preferences, private) != self.input_digest
+            or self.backend == "seatbelt" and configured_ports() != self.ports
+        ):
+            raise ValueError("Native policy inputs changed before launch")
+
+    @classmethod
+    def from_launch_record(cls, record: dict) -> NativeSandboxPolicy:
+        """Restore the parent policy from the supervisor's authenticated launch input."""
+        return cls(**{
+            **record,
+            **{key: tuple(record[key]) for key in ("writable", "readable", "private", "readonly", "fixed_entries", "ports")},
+            **{key: tuple(map(tuple, record[key])) for key in ("root_identities", "guest_roots", "hidden_directories")},
+        })
+
+    @classmethod
+    def build(cls, workdir, control: Path, *, workspace_only=False, backend="seatbelt", distro="", watched=None):
         if backend == "seatbelt":
             from .native_seatbelt import LAUNCHER, SYSTEM_READ
 
@@ -265,9 +360,7 @@ class NativeSandboxPolicy:
         else:
             raise ValueError("Unsupported Native execution platform")
         root = Path(workdir).resolve(strict=True)
-        settings = model_settings_path()
-        config = json.loads(settings.read_text(encoding="utf-8-sig")) if settings.exists() else {}
-        native_settings = config.get("native_sandbox", {})
+        settings, native_settings = _settings()
         extras = native_settings.get("extra_writable_paths", [])
         if not isinstance(extras, list) or any(
             not isinstance(p, str) or not Path(p).expanduser().is_absolute() for p in extras
@@ -290,36 +383,8 @@ class NativeSandboxPolicy:
                 Path(s).is_relative_to(path) or path.is_relative_to(s) for s in system_dirs
             ):
                 raise ValueError(f"Native {label} {ascii(str(path))} overlaps a host system or control directory")
-        fs = FilesystemPolicy.load(str(root))
-        private = {
-            control,
-            state_dir(),
-            sessions_dir(),
-            *(Path.home() / p for p in PRIVATE_HOME),
-            *installation_paths(fs.config_path),
-            root / ".astra" / "processes",
-            root / ".astra" / "process-output",
-            root / ".astra" / "mcp.json",
-        }
-        for name in ("AGENT_MCP_CONFIG", "ASTRA_ENV_FILE", "AGENT_SETTINGS_PATH", "ASTRA_APPROVAL_DB"):
-            if value := os.getenv(name):
-                private.add(root / Path(value).expanduser())
-        for name in (
-            "AWS_SHARED_CREDENTIALS_FILE",
-            "AWS_CONFIG_FILE",
-            "GNUPGHOME",
-            "DOCKER_CONFIG",
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "NPM_CONFIG_USERCONFIG",
-            "GIT_CONFIG_GLOBAL",
-            "GH_CONFIG_DIR",
-        ):
-            if value := os.getenv(name):
-                private.add(root / Path(value).expanduser())
-        private.update(root / Path(p).expanduser() for p in os.getenv("KUBECONFIG", "").split(os.pathsep) if p)
-        for p in tuple(private):
-            if p.suffix == ".db":
-                private.update(Path(str(p) + s) for s in ("-wal", "-shm", "-journal"))
+        private = _private_inputs(root, control)
+        inputs = _input_digest(settings, native_settings, _paths(private))
         runtime = {Path(sys.prefix), Path(sys.base_prefix), Path(__file__).resolve().parents[1]}
         if backend == "wsl2-bwrap":
             from .native_linux import wsl_git_paths, wsl_git_worktrees
@@ -338,6 +403,7 @@ class NativeSandboxPolicy:
         for r in sorted(roots):
             marker = r / ".git"
             reads, exclusions = _git_boundary(r, workspace, read_git, marker=marker if os.path.lexists(marker) else None)
+            _watch_git(exclusions, watched)
             git_reads.update(reads)
             git.update(exclusions)
             if exclusions:
@@ -357,7 +423,7 @@ class NativeSandboxPolicy:
         if any(r.is_relative_to(Path(p)) for r in roots for p in private_names):
             raise ValueError("A Native workspace is inside a private credential or control directory")
         protected, aliases = _project_boundaries(
-            roots, {Path(p).resolve() for p in (*runtime, *git, *private)}, read_git, workspace
+            roots, {Path(p).resolve() for p in (*runtime, *git, *private)}, read_git, workspace, watched
         )
         private_names = _paths((*private, *aliases))
         fixed = set()
@@ -365,7 +431,7 @@ class NativeSandboxPolicy:
         for p in (*map(Path, readonly), *map(Path, private_names), *roots):
             fixed.update(a for a in (p, *p.parents) if any(a.is_relative_to(r) for r in roots))
         identities = []
-        for path in sorted({*roots, control, *runtime, *git}):
+        for path in sorted({*roots, control, *runtime, *git, *map(Path, readonly)}):
             try:
                 info = path.stat()
             except FileNotFoundError:
@@ -386,6 +452,7 @@ class NativeSandboxPolicy:
             backend=backend,
             distro=distro,
             hidden_directories=tuple((str(p), *hidden[p]) for p in sorted(hidden)),
+            input_digest=inputs,
         )
         policy.verify_hidden_directories()
         return policy

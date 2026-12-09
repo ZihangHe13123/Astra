@@ -10,16 +10,48 @@ import subprocess
 import sys
 import tempfile
 import threading
-from dataclasses import asdict, replace
+from contextlib import contextmanager
+from contextvars import ContextVar
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from .capabilities import SandboxCapabilities
 from .local import LocalSandbox, _TimeLimitExceeded
 from . import native_linux
 from .native_ports import control_directory
-from .native_policy import directory_identity
+from .native_policy import NativeSandboxPolicy, directory_identity, path_stamp
 from .native_probe import probe, scratch_directory
-from .native_seatbelt import LAUNCHER, NativeSandboxPolicy, child_environment, profile
+from .native_seatbelt import LAUNCHER, child_environment, profile
+
+
+@dataclass
+class _InvocationPolicy:
+    policy: NativeSandboxPolicy
+    watched: dict[Path, tuple[int, int, int, int] | None] | None
+
+
+_INVOCATION: ContextVar[dict[object, _InvocationPolicy] | None] = ContextVar("native_invocation", default=None)
+
+
+@contextmanager
+def native_invocation(*, new=False):
+    """Share a policy only between the stages of one dispatch."""
+    if _INVOCATION.get() is not None and not new:
+        yield
+        return
+    token = _INVOCATION.set({})
+    try:
+        yield
+    finally:
+        _INVOCATION.reset(token)
+
+
+async def bind_native_inventory(sandbox) -> Callable[[], None]:
+    """Bind Native preparation without switching the selected sandbox or sidecar."""
+    active = getattr(sandbox, "current", sandbox)
+    return await active.bind_execution() if isinstance(active, NativeSandbox) else lambda: None
 
 
 async def run_owned_job(executor, policy, argv, scratch, stdin, on_output, *, authorize=None) -> tuple[int, bytes, bytes, bool]:
@@ -35,7 +67,7 @@ async def run_owned_job(executor, policy, argv, scratch, stdin, on_output, *, au
             loop.call_soon_threadsafe(on_output, channel, value)
 
     def authorize_job():
-        policy.verify_hidden_directories()
+        policy.verify_launch_inputs()
         if authorize is not None:
             authorize()
 
@@ -72,8 +104,9 @@ class NativeSandbox(LocalSandbox):
         self._control = Path(control) if control is not None else None
         self._verified: NativeSandboxPolicy | None = None
         self._inputs: NativeSandboxPolicy | None = None
-        self._probe_lock = threading.Lock()
+        self._probe_lock = threading.RLock()
         self.unavailable_reason = ""
+        self._last_verification: tuple[datetime, NativeSandboxPolicy | None, str] | None = None
 
     @property
     def verified(self) -> bool:
@@ -81,6 +114,9 @@ class NativeSandbox(LocalSandbox):
         return self._verified is not None
 
     def ensure_available(self) -> NativeSandboxPolicy:
+        return self._build_policy()
+
+    def _build_policy(self, watched=None) -> NativeSandboxPolicy:
         with self._probe_lock:
             try:
                 backend = {"darwin": "seatbelt", "linux": "bwrap", "win32": "wsl2-bwrap"}.get(sys.platform)
@@ -92,6 +128,7 @@ class NativeSandbox(LocalSandbox):
                     workspace_only=self.workspace_only,
                     backend=backend,
                     distro=native_linux.selected_distro() if backend == "wsl2-bwrap" else "",
+                    watched=watched,
                 )
                 if backend != "seatbelt":
                     evidence = native_linux.inspect_policy(policy)
@@ -107,21 +144,77 @@ class NativeSandbox(LocalSandbox):
                 if self._worker_origin and self._worker_origin != (policy.backend, policy.distro):
                     raise ValueError("The delegating Native platform or WSL distribution changed")
                 if self._inputs != policy or self._verified is None:
+                    workspace = directory_identity(Path(policy.workspace))[0] if watched is not None else None
+                    before_probe = path_stamp(workspace) if workspace is not None else None
                     if backend == "seatbelt":
                         verified = probe(policy)
                     else:
                         if native_linux.inspect_policy(policy, probe=True)["identity"] != policy.launch_identity:
                             raise ValueError("Native guest changed during its isolation probe")
                         verified = policy
+                    # The trusted platform probe creates and removes its test directory here.
+                    if watched is not None and workspace is not None and watched.get(workspace) == before_probe:
+                        watched[workspace] = path_stamp(workspace)
                     self._verified, self._inputs = verified, policy
                 self.unavailable_reason = ""
+                self._last_verification = (datetime.now(timezone.utc), self._verified, "")
                 return self._verified
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TypeError, AttributeError) as exc:
                 self._verified = None
                 self.unavailable_reason = str(exc)
+                self._last_verification = (datetime.now(timezone.utc), None, self.unavailable_reason)
                 raise ValueError(
                     f"Native unavailable: {exc}. Check /sandbox status or select /sandbox on or off."
                 ) from exc
+
+    async def bind_execution(self) -> Callable[[], None]:
+        scope = native_invocation(new=True)
+        scope.__enter__()
+
+        def release():
+            scope.__exit__(None, None, None)
+
+        return release
+
+    def execution_policy(self) -> NativeSandboxPolicy:
+        span = _INVOCATION.get()
+        if span is None:
+            return self.ensure_available()
+        cached = span.get(self)
+        if cached is not None:
+            return cached.policy
+        with self._probe_lock:
+            if self not in span:
+                watched = {}
+                span[self] = _InvocationPolicy(self._build_policy(watched), watched)
+            return span[self].policy
+
+    def _verify_launch(self, policy: NativeSandboxPolicy) -> None:
+        if Path(self.workdir).resolve(strict=True) != Path(policy.workspace):
+            raise ValueError("Native execution workspace changed before launch")
+        if policy.backend == "wsl2-bwrap" and native_linux.selected_distro() != policy.distro:
+            raise ValueError("The selected WSL2 distribution changed before launch")
+        policy.verify_launch_inputs()
+
+    def verify_execution_policy(self) -> NativeSandboxPolicy:
+        policy = self.execution_policy()
+        try:
+            self._verify_launch(policy)
+            span = _INVOCATION.get()
+            witness = span[self] if span is not None else None
+            if witness is not None and witness.watched is not None:
+                watched = witness.watched
+                if any(path_stamp(path) != stamp for path, stamp in watched.items()):
+                    if self._build_policy() != policy:
+                        raise ValueError("Native protected paths changed before launch")
+                witness.watched = None
+            return policy
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as exc:
+            with self._probe_lock:
+                self._verified = None
+                self.unavailable_reason = str(exc)
+                self._last_verification = (datetime.now(timezone.utc), None, self.unavailable_reason)
+            raise
 
     @property
     def capabilities(self):
@@ -129,9 +222,13 @@ class NativeSandbox(LocalSandbox):
 
     @property
     def description(self):
-        if not self._verified:
-            return "NativeSandbox unavailable: " + (self.unavailable_reason or "platform isolation probe required")
-        policy = self._verified
+        last = self._last_verification
+        if last is None:
+            return "NativeSandbox (last verification: not yet run)"
+        verified_at, policy, failure = last
+        if policy is None:
+            return f"NativeSandbox unavailable\nLast verification (failed) at {verified_at.astimezone().isoformat(timespec='seconds')}: {failure}"
+        verification = f"Last verification (passed) at {verified_at.astimezone().isoformat(timespec='seconds')}\n"
         from agent.runtime.unicode_guard import guarded_excerpt
 
         def show(value, *, guest=False):
@@ -144,7 +241,7 @@ class NativeSandbox(LocalSandbox):
         if policy.backend != "seatbelt":
             name = f"WSL2 {policy.distro}" if policy.distro else "Linux"
             return (
-                f"NativeSandbox ({name} bubblewrap, kernel {policy.system}, {policy.digest[:12]})\n"
+                f"NativeSandbox ({name} bubblewrap, kernel {policy.system}, {policy.digest[:12]})\n{verification}"
                 f"Workspace: {show(policy.workspace)} → {show(policy.guest_workspace, guest=True)}; writable roots: "
                 f"{', '.join(map(show, policy.writable))}; private per-call /tmp\n{hidden}"
                 "Existing instructions, Git, and runtime: read-only mounts. New instruction names: tool guards. "
@@ -152,7 +249,7 @@ class NativeSandbox(LocalSandbox):
                 "Host UNIX sockets and VSOCK: blocked."
             )
         return (
-            f"NativeSandbox (macOS Seatbelt v{policy.version}, {policy.digest[:12]})\n"
+            f"NativeSandbox (macOS Seatbelt v{policy.version}, {policy.digest[:12]})\n{verification}"
             f"Writable: {', '.join(map(show, policy.writable))} and per-run scratch\n{hidden}"
             "Read-only: project instructions, Git metadata, active runtime and toolchain; private state and credentials hidden\n"
             f"External network: blocked. Host localhost: blocked ({policy.network_reason}). All management ports blocked, including {', '.join(map(str, policy.ports))}."
@@ -168,7 +265,7 @@ class NativeSandbox(LocalSandbox):
         return control / "jobs" / key
 
     def delegate_workspace(self, root, *, isolated, selection_parent=None):
-        policy = self.ensure_available()
+        policy = self.verify_execution_policy()
         root = Path(root).resolve(strict=True)
         if not isolated:
             root = directory_identity(root)[0]
@@ -187,11 +284,11 @@ class NativeSandbox(LocalSandbox):
         )
         child.selection_parent = selection_parent or self.selection_parent
         child._worker_origin = (policy.backend, policy.distro)
-        child.ensure_available()
+        child.execution_policy()
         return child
 
     def delegate_checkout_parent(self):
-        policy = self.ensure_available()
+        policy = self.verify_execution_policy()
         # Put worker checkouts alongside the OS-owned control directory, outside the parent's writable roots.
         parent = Path(policy.control).parent / "org.astra.worktrees" / self.process_directory().name
         if parent.resolve() != parent or any(
@@ -204,9 +301,7 @@ class NativeSandbox(LocalSandbox):
         return self.process_directory() / "output"
 
     def supervisor_spec(self):
-        policy = self._verified
-        if policy is None:
-            raise ValueError("Supervised Native requires successful parent preflight")
+        policy = self.execution_policy()
         return {
             "type": "native",
             "workspace_only": self.workspace_only,
@@ -219,11 +314,18 @@ class NativeSandbox(LocalSandbox):
         }
 
     @classmethod
-    def from_spec(cls, config):
+    def from_spec(cls, config, *, inherited=False):
         config = dict(config)
         expected = config.pop("policy")
         sandbox = cls(control=expected["control"], **config)
-        if json.dumps(asdict(sandbox.ensure_available()), sort_keys=True) != json.dumps(expected, sort_keys=True):
+        if inherited:
+            span = _INVOCATION.get()
+            if span is None:
+                raise ValueError("The Native supervisor has no invocation scope")
+            policy = NativeSandboxPolicy.from_launch_record(expected)
+            sandbox._verify_launch(policy)
+            span[sandbox] = _InvocationPolicy(policy, None)
+        elif json.dumps(asdict(sandbox.ensure_available()), sort_keys=True) != json.dumps(expected, sort_keys=True):
             raise ValueError("The supervised Native policy changed before launch")
         return sandbox
 
@@ -247,8 +349,12 @@ class NativeSandbox(LocalSandbox):
         return await self._execute_native("shell", command, environment, on_output)
 
     async def _execute_native(self, kind, source, environment, on_output):
+        with native_invocation():
+            return await self._run_native(kind, source, environment, on_output)
+
+    async def _run_native(self, kind, source, environment, on_output):
         checked = await asyncio.to_thread(self._checked_host, kind, source, environment)
-        policy = await asyncio.to_thread(self.ensure_available)
+        policy = self.execution_policy()
         if policy.digest != checked.context.native_policy:
             raise ValueError("Native policy changed after preflight")
         source = checked.executable or source
@@ -314,7 +420,7 @@ class NativeSandbox(LocalSandbox):
         import inspect
         from agent.runtime.notebook_worker import kernel_identity, native_kernel_manager
 
-        policy = await asyncio.to_thread(self.ensure_available)
+        policy = await asyncio.to_thread(self.execution_policy)
         if policy.backend != "wsl2-bwrap":
             raise ValueError("Guest kernel mapping requires WSL2")
         program = (
@@ -333,6 +439,14 @@ class NativeSandbox(LocalSandbox):
             )
         language, digest = json.loads(out)
         return language, digest
+
+    async def persistent_context(self):
+        with native_invocation():
+            return await super().persistent_context()
+
+    async def execute_persistent_bash_stream(self, command, on_output=None):
+        with native_invocation():
+            return await super().execute_persistent_bash_stream(command, on_output)
 
     def _persistent_shell(self):
         if sys.platform != "darwin":

@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 from .. import review_sources
 from ..runtime_context_projection import RuntimeContextProjection
@@ -76,7 +77,7 @@ from .files import FilesystemPolicy, register_file_tools
 from .code import register_code_tools
 from .git import register_git_tools
 from agent.sandbox.local import LocalSandbox
-from agent.sandbox.native import NativeSandbox
+from agent.sandbox.native import NativeSandbox, bind_native_inventory
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.router import SandboxRouter
 
@@ -1544,7 +1545,7 @@ def _create_detached_worktree(sandbox, name: str = "") -> Path:
     parent = base.delegate_checkout_parent() if native else root / ".astra" / "delegate-worktrees"
     from agent.sandbox.native_linux import wsl_delegate_git
 
-    distro = base.ensure_available().distro if native and os.name == "nt" else ""
+    distro = base.execution_policy().distro if native and os.name == "nt" else ""
     command, env = ["git", "-C", str(root)], None
     if distro:
         wsl_delegate_git(root, distro, ())  # Verify configured filters before creating the checkout parent.
@@ -4868,6 +4869,7 @@ def register_delegate_tools(
             "required": [],
         },
         fn=_delegate_task,
+        bind_execution=partial(bind_native_inventory, sandbox),
         timeout=None,
         risk="read",
         group="core",

@@ -55,12 +55,12 @@ class HostOnce(LocalSandbox):
         }
 
     @classmethod
-    def from_spec(cls, config):
+    def from_spec(cls, config, *, inherited=False):
         origin = dict(config["origin"])
         if origin.pop("type") != "native":
             raise HardlineDenied("One-time host execution requires a verified Native origin")
-        native = NativeSandbox.from_spec(origin)
-        host = cls(native, native.ensure_available(), timeout=config["timeout"])
+        native = NativeSandbox.from_spec(origin, inherited=inherited)
+        host = cls(native, native.execution_policy(), timeout=config["timeout"])
         host.binding = config["binding"]
         return host
 
@@ -167,7 +167,7 @@ class HostPermit:
         self.deadline = 0.0
         self.tier_generation = registry.approval_generation
         self.selection = getattr(router, "selection_generation", 0)
-        self.policy = native.ensure_available()
+        self.policy = native.execution_policy()
         foreground = args.get("foreground_yield_ms", 10000)
         background = args.get("background", False)
         self.lifetime = (
@@ -296,7 +296,7 @@ class HostPermit:
 
     def check_inputs(self):
         self.verify_live()
-        if self.native.ensure_available() != self.policy or self.plan is None:
+        if self.native.verify_execution_policy() != self.policy or self.plan is None:
             raise HardlineDenied("Native policy or workspace changed before the one-time host launch")
         self.plan.verify_targets()
         with host_execution.use_receipt(host_execution.Receipt(self.plan, True)):

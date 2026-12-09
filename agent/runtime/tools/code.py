@@ -11,11 +11,12 @@ import subprocess
 import threading
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.capabilities import capabilities_of
-from agent.sandbox.native import NativeSandbox
+from agent.sandbox.native import NativeSandbox, bind_native_inventory
 from .. import review_sources
 from ..native_elevation import HostPermit
 from ..mounted_execution import network_permission
@@ -148,7 +149,7 @@ def register_code_tools(
     task_store=None,
     on_process_event=None,
 ):
-    bind_execution = sandbox.bind_execution if isinstance(sandbox, SandboxRouter) else None
+    bind_execution = sandbox.bind_execution if isinstance(sandbox, (SandboxRouter, NativeSandbox)) else None
     # Declarative project hooks are installed once with the core coding tools.
     # They cannot run arbitrary shell; see runtime.hook_config.
     if not getattr(registry, "_project_hooks_loaded", False):
@@ -1209,6 +1210,7 @@ def register_code_tools(
             },
         }, "required": ["command"], "additionalProperties": False},
         fn=_execute_persistent_bash,
+        bind_execution=partial(bind_native_inventory, sandbox),
         sandboxed=True,
         risk="execute",
         approval="on_risk",

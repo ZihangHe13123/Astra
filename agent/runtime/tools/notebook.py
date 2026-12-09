@@ -374,7 +374,7 @@ def register_notebook_tools(
                             config["kernel_name"]
                         )
             else:
-                policy = await asyncio.to_thread(active.ensure_available) if ctx.native_policy else None
+                policy = await asyncio.to_thread(active.execution_policy) if ctx.native_policy else None
                 config = await asyncio.to_thread(_config, args, ctx.directory, native=policy)
             plan = await asyncio.to_thread(inspect, config)
         except (ValueError, OSError, ImportError) as exc:

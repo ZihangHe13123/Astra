@@ -127,6 +127,12 @@ The inventory checks visible entries for nested Git metadata, protected paths
 and hard links. It stops after 500,000 entries and reports the largest groups
 visited so far. An invalid nested Git entry is reported with its path.
 
+Native shares the inventory across approval and launch for the same invocation.
+It checks directory identities and installation settings before dispatch, and
+rebuilds the inventory if directory entries changed during preparation or
+approval. `/sandbox status` shows the last verification and its time. To
+request a fresh platform check immediately, run `/sandbox native`.
+
 ### Isolated coding tasks
 
 From the project directory, `astra sandbox start` starts a separate strict task. Pass the current working files you authorize it to read. Copy the returned transaction ID into the following commands in place of `ID`. The source launcher also accepts these commands as `python /path/to/astra.py sandbox ...`.
