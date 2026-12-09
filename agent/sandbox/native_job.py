@@ -24,6 +24,9 @@ import time
 import uuid
 from pathlib import Path
 
+if sys.platform != "darwin":
+    raise ImportError("The launchd job controller requires macOS")
+
 
 class DarwinProcesses:
     def __init__(self):

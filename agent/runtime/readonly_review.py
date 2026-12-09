@@ -22,17 +22,6 @@ def _version(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def _open(stack, root, root_id, path, limit):
-    approval_policy.path_boundary(path)
-    directory = pin_directory(stack, root, root_id, path.parent, create=False)
-    fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    stack.callback(os.close, fd)
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
-        raise ValueError("Read is not bounded.")
-    return fd, _version(st)
-
-
 def _git(root, metadata, *args):
     # Git gets a private metadata directory containing just the verified inputs.
     # It cannot load project includes, aliases, filters, hooks or an alternate object store.
@@ -144,21 +133,34 @@ class ReadIntent:
             return None
 
     def _inputs(self, stack) -> tuple[tuple, int | None, dict[str, Any]]:
+        if os.name != "posix":
+            raise ValueError("Direct host reads require POSIX")
         if self.operation == "pwd":
             approval_policy.path_boundary(self.root)
             st = self.root.stat()
             if (st.st_dev, st.st_ino) != self.root_id or self.root.resolve() != self.root:
                 raise ValueError("Workspace changed.")
             return (), None, {}
-        head, head_id = _open(stack, self.root, self.root_id, self.root / ".git/HEAD", 512)
+
+        def open_file(path: Path, limit: int):
+            approval_policy.path_boundary(path)
+            directory = pin_directory(stack, self.root, self.root_id, path.parent, create=False)
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            stack.callback(os.close, fd)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > limit:
+                raise ValueError("Read is not bounded.")
+            return fd, _version(st)
+
+        head, head_id = open_file(self.root / ".git/HEAD", 512)
         head_bytes = os.read(head, 513)
         if not re.fullmatch(rb"ref: refs/heads/[A-Za-z0-9_./-]+\n?|[a-f0-9]{40}\n?", head_bytes):
             raise ValueError("Unsupported Git HEAD.")
         metadata = {"HEAD": head_bytes}
         if self.operation != "cat":
             return (head_id,), None, metadata
-        fd, file_id = _open(stack, self.root, self.root_id, self.root / self.operand, 64 * 1024)
-        index, index_id = _open(stack, self.root, self.root_id, self.root / ".git/index", 4 * 1024 * 1024)
+        fd, file_id = open_file(self.root / self.operand, 64 * 1024)
+        index, index_id = open_file(self.root / ".git/index", 4 * 1024 * 1024)
         metadata["index"] = os.read(index, index_id[2] + 1)
         record = _git(self.root, metadata, "ls-files", "--stage", "-z", "--", self.operand)
         if not re.fullmatch(

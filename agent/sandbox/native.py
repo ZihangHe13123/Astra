@@ -15,13 +15,17 @@ from pathlib import Path, PurePosixPath
 
 from .capabilities import SandboxCapabilities
 from .local import LocalSandbox, _TimeLimitExceeded
-from . import native_job, native_linux
+from . import native_linux
 from .native_ports import control_directory
 from .native_probe import probe, scratch_directory
 from .native_seatbelt import LAUNCHER, NativeSandboxPolicy, child_environment, profile
 
 
-async def run_owned_job(executor, policy, argv, scratch, stdin, on_output, *, authorize=None):
+async def run_owned_job(executor, policy, argv, scratch, stdin, on_output, *, authorize=None) -> tuple[int, bytes, bytes, bool]:
+    if sys.platform != "darwin":
+        raise ValueError("Seatbelt jobs require macOS")
+    from . import native_job
+
     stop = threading.Event()
     loop = asyncio.get_running_loop()
 

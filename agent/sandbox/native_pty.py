@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import queue
+import sys
 import tempfile
 import threading
 from pathlib import Path
+
+if sys.platform != "darwin":
+    raise ImportError("The Seatbelt PTY requires macOS")
 
 from . import native_job
 from .native_probe import scratch_directory

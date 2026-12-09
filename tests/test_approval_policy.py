@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import closing
 import json
+import os
 import subprocess
 
 import pytest
@@ -484,6 +485,7 @@ def test_edited_preferences_invalidate_queued_and_late_verdict(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Direct host reads use POSIX file descriptors")
 @pytest.mark.parametrize(
     "command,expected_direct",
     [
@@ -523,6 +525,25 @@ def test_readonly_eligibility_through_formal_approval(tmp_path, command, expecte
             assert run.executions() == ["candidate"] and not run.server.posts
         else:
             assert run.server.posts or run.card_ids()
+
+
+def test_non_posix_host_cannot_prepare_or_dispatch_a_posix_read(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent.runtime import readonly_review
+    from agent.runtime.host_execution import HostContext, inspect_host
+
+    root = tmp_path.resolve()
+    source = "pwd -P"
+    plan = inspect_host("shell", source, HostContext(str(root), str(root), "bash"), None)
+    info = root.stat()
+    intent = readonly_review.ReadIntent(root, (info.st_dev, info.st_ino), "pwd", "", ())
+    if os.name == "posix":
+        assert readonly_review.ReadIntent.prepare(plan, source, {}) == intent
+    monkeypatch.setattr(readonly_review, "os", SimpleNamespace(name="nt"))
+    assert readonly_review.ReadIntent.prepare(plan, source, {}) is None
+    with pytest.raises(ValueError, match="require POSIX"):
+        intent.run(LocalSandbox(workdir=str(root)))
 
 
 def test_rule_added_in_model_queue_prevents_the_first_post(tmp_path):

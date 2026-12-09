@@ -15,7 +15,6 @@ from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
-from . import native_job
 from .native_seatbelt import LAUNCHER, child_environment, profile
 
 
@@ -61,6 +60,10 @@ print(json.dumps(results))
 
 
 def probe(policy):
+    if sys.platform != "darwin":
+        raise ValueError("Seatbelt probes require macOS")
+    from . import native_job
+
     workspace = Path(policy.workspace)
     with contextlib.ExitStack() as stack:
         scratch = stack.enter_context(scratch_directory(policy))
