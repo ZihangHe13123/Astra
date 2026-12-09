@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import json
 import os
 import shlex
@@ -205,12 +206,16 @@ def test_external_workspace_grant_revocation_stops_later_tool_calls(tmp_path, mo
 
 def test_rebinding_docker_keeps_isolation_and_maps_selected_host_tree(tmp_path):
     base = DockerSandbox(workdir=str(tmp_path), memory_limit="1g", network=False, image="local-astra:test")
-    child = delegate._workspace_sandbox(base, tmp_path / "child")
+    workspace = tmp_path / "child, workspace"
+    workspace.mkdir()
+    child = delegate._workspace_sandbox(base, workspace)
     assert isinstance(child, DockerSandbox)
     assert child.image == base.image
     assert child.memory_limit == base.memory_limit
     assert child.network is False
-    assert f"{tmp_path / 'child'}:/workspace" in child._build_args("pwd")
+    args = child._build_args("pwd")
+    mounts = [next(csv.reader([value])) for flag, value in zip(args, args[1:]) if flag == "--mount"]
+    assert mounts == [["type=bind", f"source={workspace.resolve()}", "target=/workspace"]]
     assert child.container_name != base.container_name
 
 

@@ -69,7 +69,9 @@ def test_docker_allows_auto_and_posix(monkeypatch):
     async def fake_ensure_image():
         pass
 
-    async def fake_exec(command, on_output=None):
+    async def fake_exec(command, on_output=None, *, approved):
+        assert approved.dialect == "sh"
+        assert approved.mount == sandbox.capabilities.mount
         return {"output": command, "error": "", "exit_code": 0}
 
     monkeypatch.setattr(sandbox, "_ensure_image", fake_ensure_image)
