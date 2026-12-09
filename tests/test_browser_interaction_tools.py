@@ -70,6 +70,69 @@ def test_write_checks_live_origin_before_dispatch(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("destination,requires_grant,next_step", [
+    ("https://example.com/new", False, "fresh_snapshot"),
+    ("https://iana.org/", True, "renew_tab_grant"),
+    (None, True, "renew_tab_grant"),
+])
+def test_click_navigation_updates_observation_without_refreshing_or_replaying(tmp_path, destination, requires_grant, next_step):
+    async def scenario():
+        reg, backend, manager = setup(tmp_path)
+        start = "https://example.com/form"
+        await reg.execute("browser_open", {"url": start, "extract": False})
+        await reg.execute("browser_snapshot", {"refresh": True})
+        tab_id = manager.list_sessions()[0].current_tab_id
+        reads = backend.reads
+
+        async def click(*args, **kwargs):
+            backend.writes += 1
+            return json.dumps({"status": "navigated", "dispatch_state": "dispatched",
+                               "navigation": {"url": destination, "requiresGrant": requires_grant,
+                                              "target": destination or "https://iana.org/"}})
+
+        backend.interactive_click = click
+        result = await reg.execute("browser_click", {"selector": "a", "tab_id": tab_id})
+        assert not result.get("error")
+        receipt = json.loads(result["output"].split(": ", 1)[1])
+        assert receipt["status"] == "navigated"
+        assert receipt["continuation"]["next_step"] == next_step
+        assert receipt["continuation"]["repeat_input"] is False
+        assert backend.writes == 1 and backend.reads == reads
+        tab = manager.get_tab(tab_id)
+        assert tab.url == (destination or start) and not tab.last_snapshot
+
+    asyncio.run(scenario())
+
+
+def test_browser_origin_grant_does_not_cover_a_native_submit_click(tmp_path):
+    async def scenario():
+        reg, backend, _ = setup(tmp_path)
+        url = "https://example.com/form"
+        asking = []
+
+        async def observe(**kwargs):
+            return url, "Form", json.dumps({"url": url, "elements": [
+                {"ref": "next", "name": "Next", "clickIntent": "submit"},
+            ]})
+
+        async def approve(request):
+            asking.append(request)
+            return "deny"
+
+        backend.interactive_state = observe
+        reg.set_approval_handler(approve)
+        reg.approved_permission_scopes.add("browser-write:https://example.com")
+        await reg.execute("browser_open", {"url": url, "extract": False})
+        await reg.execute("browser_snapshot", {"refresh": True})
+        result = await reg.execute("browser_click", {"selector": "ref:next"})
+        assert result["code"] == "approval_denied"
+        offered, = asking
+        assert offered["consequential"] == "send" and offered["choices"] == ["once", "deny"]
+        assert backend.writes == 0
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("operation", ["click", "type", "fill", "check"])
 @pytest.mark.parametrize("stage", ["origin", "guard", "backend", "observation"])
 def test_mutation_exception_receipt_tracks_dispatch_without_replay(tmp_path, operation, stage):

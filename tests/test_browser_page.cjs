@@ -824,7 +824,7 @@ test('pointer receipt describes the hit while dispatch stays on the requested el
   let calls=0;go.getClientRects=()=>{calls++;return calls===1?[bounds]:[];};
   go.getBoundingClientRect=()=>bounds;
   const r=await f.call('click',{ref});
-  assert.deepEqual({...r.pointer},{x:-35,y:-15,inViewport:false,hit:'none',pointerEvents:true});
+  assert.deepEqual({...r.pointer},{x:-35,y:-15,inViewport:false,hit:'offscreen',pointerEvents:true});
   assert.equal(clicks,4);
 });
 test('pointer click without PointerEvent emits the mouse sequence with a MouseEvent click',async t=>{
@@ -872,10 +872,11 @@ for(const operation of ['check','click']) {
   });
 }
 
-test('snapshot advertises code editor and pointer click support on page version 15',async t=>{
+test('snapshot advertises code editor and pointer click support',async t=>{
   const w=fixture('');t.after(()=>w.close());
   const {capabilities}=await w.__astraBrowserPage('snapshot');
-  assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick,capabilities.pageVersion],[true,true,15]);
+  assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick],[true,true]);
+  assert.ok(capabilities.pageVersion>=16);
 });
 
 test('pointer hit uses the target shadow root and follows hosts for inside hits',async t=>{

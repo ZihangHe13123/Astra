@@ -95,21 +95,20 @@ def _page_text_note(observation: object) -> str:
     return ""
 
 
-def _find_ref(data: Any, ref: str) -> str:
+def _find_ref(data: Any, ref: str) -> dict[str, Any] | None:
     if isinstance(data, dict):
         if str(data.get("ref") or "") in {ref, f"ref:{ref}"}:
-            return " ".join(str(data[key]) for key in ("name", "text", "label", "value", "role")
-                            if isinstance(data.get(key), str) and data[key].strip())
+            return data
         values = data.values()
     elif isinstance(data, list):
         values = data
     else:
-        return ""
+        return None
     for value in values:
         found = _find_ref(value, ref)
         if found:
             return found
-    return ""
+    return None
 
 
 def register_browser_tools(
@@ -171,6 +170,9 @@ def register_browser_tools(
         enabled=lambda: registry.approval_handler is not None,
         approved_scopes=registry.approved_permission_scopes,
     )
+    # A standing origin grant or a concurrent one-shot action cannot cover a
+    # click with a known external consequence.
+    consequential_clicks = ScopedApprovalStore(enabled=browser_approvals.enabled)
     from .files import FilesystemPolicy
     from ..browser_upload import inspect_files
     file_access = filesystem_policy or FilesystemPolicy.load(workdir)
@@ -285,18 +287,28 @@ def register_browser_tools(
                     if value_key == "text"
                     else value[:240]
                 )
-            request = browser_approvals.request(
-                scope=f"browser-write:{origin}",
+            category = name = intent = ""
+            observed = False
+            if operation == "Click page element":
+                name, intent, observed = _click_evidence(tab, selector)
+                category = label_category(name or selector) or ("send" if intent == "submit" else "")
+            approvals = consequential_clicks if category else browser_approvals
+            scope = f"browser-consequence:{origin}" if category else f"browser-write:{origin}"
+            request = approvals.request(
+                scope=scope,
                 kind="browser_write",
                 operation=operation,
                 target=f"{origin} · {selector or '(current page)'}",
-                reason=f"{operation} may change page or external account state",
+                reason=(f"{operation} ({intent}) with possible site side effects" if intent and not category else
+                        f"{operation} may change page or external account state"),
                 detail="Session approval is limited to browser write actions on this origin.",
                 arguments=preview,
             )
-            if request is not None and operation == "Click page element":
-                name = _element_name(tab, selector)
-                category = label_category(name or selector)
+            if request is not None:
+                if observed:
+                    request["browser_click_observed"] = True
+                if intent:
+                    request["browser_click_intent"] = intent
                 if category:
                     # Submitting, paying, sending, deleting: asked per click, whatever this site was allowed.
                     request["consequential"] = category
@@ -305,19 +317,22 @@ def register_browser_tools(
 
         return check
 
-    def _element_name(tab, selector: str) -> str:
-        """The visible name of the element a ref points at, from the tab's latest snapshot."""
+    def _click_evidence(tab, selector: str) -> tuple[str, str, bool]:
+        """Use observed control semantics as evidence for review, and for stricter write floors."""
         if not selector.startswith("ref:"):
-            return ""
+            return "", "", False
         ref = selector[4:]
         snapshot = str(getattr(tab, "last_snapshot", "") or "")
         try:
             found = _find_ref(json.loads(snapshot), ref)
         except ValueError:
-            found = ""
+            found = None
         if found:
-            return found
-        return next((line.strip()[:300] for line in snapshot.splitlines() if ref and ref in line), "")
+            name = " ".join(found[key] for key in ("name", "text", "label", "value", "role")
+                            if isinstance(found.get(key), str) and found[key].strip())
+            intent = found.get("clickIntent")
+            return name, str(intent) if intent in ("link", "disclosure", "tab", "submit") else "", True
+        return next((line.strip()[:300] for line in snapshot.splitlines() if ref and ref in line), ""), "", False
 
     def _profile_dir(tab_id: str) -> str:
         """Resolve an opaque profile reference to a project-owned directory."""
@@ -423,7 +438,15 @@ def register_browser_tools(
                 payload["verified"] = False
                 payload["status"] = "verification_failed"
         after = payload.get("after") if isinstance(payload, dict) else None
-        if isinstance(after, dict) and isinstance(after.get("url"), str):
+        navigation = payload.get("navigation") if isinstance(payload, dict) and payload.get("status") == "navigated" else None
+        if isinstance(navigation, dict):
+            observed_url = navigation.get("url")
+            if isinstance(observed_url, str) and normalized_origin(observed_url):
+                updated = manager.update_page_state(tab_id, url=observed_url, snapshot="")
+            else:
+                manager.record_snapshot(tab_id, "")
+                updated = manager.get_tab(tab_id)
+        elif isinstance(after, dict) and isinstance(after.get("url"), str):
             updated = manager.update_page_state(tab_id, url=after["url"],
                 title=str(after.get("title", "")),
                 snapshot=json.dumps(after, ensure_ascii=False)[:65536])
@@ -452,6 +475,18 @@ def register_browser_tools(
                     "Changing the ref, selector, parent/child target, or channel is still a retry of the same intended action while its outcome is unconfirmed."
                 ),
             }
+            if isinstance(navigation, dict):
+                requires_grant = navigation.get("requiresGrant") is True
+                payload["continuation"] = {
+                    "next_step": "renew_tab_grant" if requires_grant else "fresh_snapshot",
+                    "repeat_input": False,
+                    "instruction": (
+                        "Navigation was observed. The original tab grant ended. Ask the user to allow the destination tab "
+                        "in the extension popup and attach it before interacting. Do not replay the click."
+                        if requires_grant else
+                        "Navigation was observed. Take a fresh browser_snapshot if more work is needed. Do not replay the click."
+                    ),
+                }
             comparison = payload.get("value_comparison", {})
             if comparison.get("exact_match") is False:
                 payload["continuation"]["instruction"] = (
@@ -508,7 +543,8 @@ def register_browser_tools(
                     payload["continuation"] = {"next_step": "read_editor", "repeat_input": False, "instruction": blocked}
             result = json.dumps(payload, ensure_ascii=False,
                 separators=(",", ":") if isinstance(after, dict) and after.get("scope") == "form" else None)
-        message = f"[Browser] tab {tab_id} ({updated.url}): {sanitize_snapshot(result)}"
+        address = "" if isinstance(navigation, dict) and not navigation.get("url") else f" ({updated.url})"
+        message = f"[Browser] tab {tab_id}{address}: {sanitize_snapshot(result)}"
         if isinstance(payload, dict) and payload.get("status") in _failed_statuses:
             return _failure(message, "browser_" + payload["status"],
                 partial=payload.get("dispatch_state") in {"dispatched", "partial", "unknown"}
@@ -1223,9 +1259,9 @@ def register_browser_tools(
     register(ToolDef(
         name="browser_click",
         description=(
-            "点击最新快照的 ref:<id> 或唯一 CSS 元素；返回观测结果和新快照，不能把派发成功当作任务成功。"
+            "点击最新快照的 ref:<id> 或唯一 CSS 元素；返回页面观测或导航回执。"
             "no_observed_change 时先只读核对；结果仍不明时，换 ref/CSS 或内外层元素点击仍是同一目标的重试。"
-            "点击后页面有变化（status=observed）时可以再发同一个点击，例如连续点“加载更多”或翻页；没有观察到变化的相同点击仍计入重复调用限制。"
+            "status=navigated 时查看目标地址和授权状态。完成本步后，按新页面快照决定下一步。"
             "标签在 read_only 档时会先自动升到可交互档再点击；没有可交互后端或处于 human takeover 时报错。"
         ),
         parameters={

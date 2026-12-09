@@ -105,9 +105,11 @@ export function installWorker(api,{retryDelays=[1000,3000,10000],handshakeTimeou
   });
   api.runtime.onStartup.addListener(()=>{initialized.then(()=>{if(autoConnect)connect();}).catch(()=>{});});
   api.alarms.onAlarm.addListener(alarm=>{if(alarm.name===RETRY_ALARM)initialized.then(()=>{if(autoConnect)connect();});});
-  api.tabs.onUpdated.addListener((id,change)=>{
-    if(!change.url)return;
-    control.navigation(id,change.url);
+  api.tabs.onUpdated.addListener((id,change,tab)=>{
+    const unreadable=control.observeTabUpdate(id,change,tab);
+    if(!change.url && (!unreadable || !control.hasGrant(id) && !saved.some(g=>g.tabId===id)))return;
+    if(change.url) control.navigation(id,change.url);
+    else control.revoke(id);
     serial(async()=>{saved=saved.filter(g=>{try{return g.tabId!==id || new URL(change.url).origin===g.origin;}catch{return g.tabId!==id;}});await persist();}).catch(()=>{});
   });
   api.tabs.onRemoved.addListener(id=>{control.revoke(id);serial(async()=>{saved=saved.filter(g=>g.tabId!==id);await persist();}).catch(()=>{});});

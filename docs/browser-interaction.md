@@ -171,17 +171,20 @@ Edge or sending global keys to compensate for approval.
   succeeded. Check the expected confirmation, value or navigation yourself.
 - `no_observed_change` and `unknown_outcome` are not success. Do not automatically
   retry writes: inspect the page and decide from the actual state.
-- A click's immediate observation can precede a slow navigation. Use a fresh
-  snapshot or a bounded `browser_wait` to check the result; do not submit again
-  just because the immediate snapshot still shows the form.
+- Offscreen coordinates are reported as `pointer.hit: "offscreen"`. For
+  navigation clicks, the transport briefly watches the clicked tab and returns
+  `status: "navigated"` when it observes the transition. The receipt gives the
+  committed address when available and the original link target when known.
+  A cross-origin move ends the extension grant. If a later load is still
+  pending, use a fresh snapshot or a bounded `browser_wait` before doing more.
 - Snapshot, wait, tab discovery, status, and connect results bypass the ReAct
   turn cache. The four observation tools allow repeated reads up to 20 calls
   each per turn (or per code-mode program). Connect and write tools retain their
   repeated-call guards. This prevents cached refs from being presented as a live
   refresh without allowing unbounded observation loops or automatic write replay.
-- A `browser_click` whose result reports an observed page change may be sent
-  again unchanged (the next "load more" or pager click); an identical click that
-  changed nothing still counts toward the guard.
+- A confirmed page change such as a new page of results can make the next
+  "load more" click a new action. An identical click on an unconfirmed result
+  still counts toward the repeat guard.
 - A message that takes a tool past its per-turn limit is refused once with an
   explanation and the turn continues; going past the same limit again ends the
   turn.

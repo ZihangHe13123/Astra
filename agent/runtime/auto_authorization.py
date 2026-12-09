@@ -14,6 +14,11 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
     from agent.runtime.auto_review import ReviewInput
 
+_WEB_WRITE_WORDS = (
+    "提交", "submit", "填写", "填入", "填表", "输入", "发布", "发帖", "评论", "comment", "回复", "reply", "上传", "upload",
+)
+_CLICK_WORDS = ("点", "点击", "click", "tap", "展开", "expand", "折叠", "collapse", "切换", "switch", "toggle")
+
 FLOOR_ACTION_WORDS: dict[str, tuple[str, ...]] = {
     "publish": (
         "推送", "推到", "推上", "推一下", "推过去", "push", "发布", "publish", "上传", "upload",
@@ -26,12 +31,13 @@ FLOOR_ACTION_WORDS: dict[str, tuple[str, ...]] = {
     "pay": ("支付", "付款", "付钱", "付费", "pay", "买", "购买", "buy", "purchase", "下单"),
     "delete_outside_project": ("删", "删除", "delete", "remove", "rm", "清理", "清空", "清掉", "移除", "clean"),
     "credential_or_permission": ("权限", "permission", "chmod", "chown", "sudo", "密钥", "密码", "凭据", "credential", "token", "证书"),
-    "external_web_write": (
-        "提交", "submit", "填写", "填入", "填表", "输入", "发布", "发帖", "评论", "comment", "回复", "reply", "上传", "upload",
-    ),
+    "external_web_write": (*_WEB_WRITE_WORDS, *_CLICK_WORDS),
+    "browser_browse": _CLICK_WORDS,
     "astra_safety_settings": ("档位", "yolo", "安全设置", "审批档", "审批模式", "自动审批", "手动审批", "审批设置", "允许规则"),
 }
-FLOOR_ACTION_WORDS["unparsed_keyword"] = tuple(sorted({word for group in FLOOR_ACTION_WORDS.values() for word in group}))
+FLOOR_ACTION_WORDS["unparsed_keyword"] = tuple(sorted(
+    {word for group in FLOOR_ACTION_WORDS.values() for word in group} - set(_CLICK_WORDS)
+))
 _OBJECT_TOKEN = re.compile(r"[A-Za-z0-9_.~/-]{3,}")
 _STOP_WORDS = frozenset("""
     bash sh zsh dash ksh python python3 node npm npx pnpm yarn pip pip3 git sudo env
@@ -87,9 +93,16 @@ def object_terms(name: str) -> tuple[str, ...]:
     return tuple(sorted(((words(directory) - _STOP_WORDS) | words(leaf)) - home))
 
 
-def authorization_terms(kind: str, arguments: Mapping[str, Any]) -> tuple[str, ...]:
+def authorization_terms(kind: str, arguments: Mapping[str, Any], *, tool: str, observed_click: bool = False) -> tuple[str, ...]:
     actions = FLOOR_ACTION_WORDS.get(kind, FLOOR_ACTION_WORDS["unparsed_keyword"])
-    return tuple(sorted(call_terms(arguments).union(actions)))
+    if kind == "external_web_write" and not observed_click:
+        actions = _WEB_WRITE_WORDS
+    elif kind == "send" and tool == "browser_click":
+        actions = (*actions, "提交", "submit")
+    objects = call_terms(arguments)
+    if tool.startswith("browser_"):
+        objects.difference_update(_CLICK_WORDS)
+    return tuple(sorted(objects.union(actions)))
 
 
 def mentions_authorization(text: str, terms: Iterable[str]) -> bool:
@@ -215,7 +228,7 @@ def review_decision(evidence: ReviewInput, result: Mapping[str, Any], *, no_card
 
 
 _FLOOR_COPY = (
-    "推送、发送、付款、往外部网站提交内容、删除项目外文件、改凭据或权限、改 Astra 安全设置这类操作，要用户亲口明确说出来",
+    "推送、发送、付款、操作外部网页、删除项目外文件、改凭据或权限、改 Astra 安全设置这类操作，要用户亲口明确说出来",
     "可以换一个不需要放行的做法。确实需要这一步时，在聊天里告诉用户要做什么，请用户在下一条消息里明确说出来，例如提到推送、要删除的对象或收件人；只回复“可以”“继续”不算。",
 )
 _REVIEW_COPY = ("自动审查没有放行", "可以换一个做法。用户确实要这样做时，请用户在下一条消息里明确说出来，审查会重新判断。")

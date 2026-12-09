@@ -86,6 +86,10 @@ for ACL, policy and source-installation boundaries and the manual smoke test.
   observation and write time. A write with an observed model never falls back
   to paste if its preflight fails. If the editor is removed or replaced before
   the post-write check completes, the receipt is `unknown_outcome`.
+- Version 0.4.6 reports offscreen pointer coordinates explicitly. The worker
+  briefly observes the clicked tab for navigation using its existing browser
+  permissions. A cross-origin navigation ends the tab grant. The receipt
+  distinguishes the original link target from the URL Chromium actually exposed.
 - In 0.3.3, the worker announces its actual controller operations before the
   unchanged protocol-1 ready frame. Astra combines those capabilities with the
   page helper's capabilities, rather than assuming page support means the

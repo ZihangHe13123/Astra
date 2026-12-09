@@ -939,11 +939,9 @@ class CdpConnection:
             await self._ws.send(json.dumps(message))
             return await asyncio.wait_for(future, timeout=self._timeout)
         except asyncio.TimeoutError as exc:
-            self._pending.pop(msg_id, None)
             raise RuntimeError(f"CDP command {method} timed out after {self._timeout}s") from exc
-        except Exception:
+        finally:
             self._pending.pop(msg_id, None)
-            raise
 
     # ── Page operations ────────────────────────────────────────────
 
@@ -986,10 +984,13 @@ class CdpConnection:
         """Run our bounded helper in one named isolated world, never retry writes."""
         params = dict(args)  # Capture request-local approval before the first await.
         writing = operation in {"click", "type", "fill", "check", "select"}
+        before_url = ""
         dispatched = False
         try:
             tree = await self.send("Page.getFrameTree")
-            frame_id = tree["frameTree"]["frame"]["id"]
+            frame = tree["frameTree"]["frame"]
+            frame_id = frame["id"]
+            before_url = frame.get("url", "")
             world = await self.send("Page.createIsolatedWorld", {
                 "frameId": frame_id, "worldName": "astra-browser-control",
             })
@@ -1012,12 +1013,41 @@ class CdpConnection:
             value = result.get("result", {}).get("value")
             if not isinstance(value, dict):
                 raise RuntimeError("Page helper returned no structured result")
-            return value
         except Exception as exc:
-            if writing:
-                return {"status": "unknown_outcome" if dispatched else "error",
-                        "message": "Action may have executed; do not replay automatically" if dispatched else str(exc)}
-            raise
+            if not writing:
+                raise
+            value = {"status": "unknown_outcome" if dispatched else "error",
+                     "message": "Action may have executed; do not replay automatically" if dispatched else str(exc)}
+        if operation == "click":
+            return await self._observe_click_navigation(before_url, value)
+        return value
+
+    async def _observe_click_navigation(self, before_url: str, receipt: dict[str, Any]) -> dict[str, Any]:
+        from .tools.approval import normalized_origin
+
+        may_navigate = receipt.pop("mayNavigate", False)
+        target = receipt.pop("navigationTarget", None)
+        if not before_url or receipt.get("dispatch_state") == "not_dispatched":
+            return receipt
+        after = receipt.get("after")
+        url = after.get("url") if isinstance(after, dict) else None
+        if (may_navigate or receipt.get("status") == "unknown_outcome") and (not url or url == before_url):
+            try:
+                async with asyncio.timeout(0.9):
+                    while True:
+                        tree = await self.send("Page.getFrameTree")
+                        url = tree["frameTree"]["frame"].get("url")
+                        if url and url != before_url:
+                            break
+                        await asyncio.sleep(0.05)
+            except Exception:
+                pass  # Keep the existing action receipt if readback fails.
+        if isinstance(url, str) and url != before_url and (origin := normalized_origin(url)):
+            return {"status": "navigated", "message": "Tab navigation observed during the click",
+                    "dispatch_state": receipt.get("dispatch_state", "unknown"), "repeat_input": False,
+                    "navigation": {"url": url, "target": target, "crossOrigin": origin != normalized_origin(before_url)},
+                    **({"pointer": receipt["pointer"]} if "pointer" in receipt else {})}
+        return receipt
 
     async def click(self, selector: str, *, expected_origin: str = "") -> str:
         return json.dumps(await self.page_operation("click", {"selector": selector, "expectedOrigin": expected_origin}), ensure_ascii=False)
