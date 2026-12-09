@@ -17,6 +17,7 @@ from .capabilities import SandboxCapabilities
 from .local import LocalSandbox, _TimeLimitExceeded
 from . import native_linux
 from .native_ports import control_directory
+from .native_policy import directory_identity
 from .native_probe import probe, scratch_directory
 from .native_seatbelt import LAUNCHER, NativeSandboxPolicy, child_environment, profile
 
@@ -33,6 +34,11 @@ async def run_owned_job(executor, policy, argv, scratch, stdin, on_output, *, au
         if on_output is not None:
             loop.call_soon_threadsafe(on_output, channel, value)
 
+    def authorize_job():
+        policy.verify_hidden_directories()
+        if authorize is not None:
+            authorize()
+
     execution = asyncio.create_task(
         asyncio.to_thread(
             native_job.run,
@@ -46,7 +52,7 @@ async def run_owned_job(executor, policy, argv, scratch, stdin, on_output, *, au
             memory_mb=executor.max_memory_mb,
             stop=stop,
             on_output=stream,
-            authorize=authorize,
+            authorize=authorize_job,
         )
     )
     try:
@@ -134,19 +140,20 @@ class NativeSandbox(LocalSandbox):
                 path = Path("~") / path.relative_to(Path.home())
             return str(type(path)(*(guarded_excerpt(part, limit=100) for part in path.parts)))
 
+        hidden = f"Hidden workspace directories: {len(policy.hidden_directories)}\n" if policy.hidden_directories else ""
         if policy.backend != "seatbelt":
             name = f"WSL2 {policy.distro}" if policy.distro else "Linux"
             return (
                 f"NativeSandbox ({name} bubblewrap, kernel {policy.system}, {policy.digest[:12]})\n"
                 f"Workspace: {show(policy.workspace)} → {show(policy.guest_workspace, guest=True)}; writable roots: "
-                f"{', '.join(map(show, policy.writable))}; private per-call /tmp\n"
+                f"{', '.join(map(show, policy.writable))}; private per-call /tmp\n{hidden}"
                 "Existing instructions, Git, and runtime: read-only mounts. New instruction names: tool guards. "
                 "Private files masked. Direct network and host management ports: blocked. Loopback: this invocation only. "
                 "Host UNIX sockets and VSOCK: blocked."
             )
         return (
             f"NativeSandbox (macOS Seatbelt v{policy.version}, {policy.digest[:12]})\n"
-            f"Writable: {', '.join(map(show, policy.writable))} and per-run scratch\n"
+            f"Writable: {', '.join(map(show, policy.writable))} and per-run scratch\n{hidden}"
             "Read-only: project instructions, Git metadata, active runtime and toolchain; private state and credentials hidden\n"
             f"External network: blocked. Host localhost: blocked ({policy.network_reason}). All management ports blocked, including {', '.join(map(str, policy.ports))}."
         )
@@ -163,8 +170,12 @@ class NativeSandbox(LocalSandbox):
     def delegate_workspace(self, root, *, isolated, selection_parent=None):
         policy = self.ensure_available()
         root = Path(root).resolve(strict=True)
-        if not isolated and not any(root.is_relative_to(p) for p in policy.writable):
-            raise ValueError("Native shared Delegate must stay in an approved Native writable workspace")
+        if not isolated:
+            root = directory_identity(root)[0]
+            if not any(root.is_relative_to(p) for p in policy.writable) or any(
+                root.is_relative_to(path) for path, _, _ in policy.hidden_directories
+            ):
+                raise ValueError("Native shared Delegate must stay in an approved, visible writable workspace")
         child = NativeSandbox(
             workdir=root,
             timeout=self.timeout,

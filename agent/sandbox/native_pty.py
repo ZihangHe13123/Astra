@@ -88,6 +88,7 @@ class _Terminal:
                     memory_mb=owner.max_memory_mb,
                     stop=self.stdin.stopped,
                     terminal=self.channel,
+                    authorize=self.policy.verify_hidden_directories,
                 )
                 self.returncode = code
         except Exception as exc:

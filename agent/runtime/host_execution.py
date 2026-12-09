@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from agent.sandbox.capabilities import WorkspaceMount, capabilities_of
+from .protected_files import resolved_safety_keys
 from .self_protection import HostProcessGuard
 from .shell_hardline import (
     Findings,
@@ -457,13 +458,17 @@ def inspect_host(
         allowed = frozenset(readable) if readable is not None else None
         permission = ns.may_read
         private = frozenset(map(Path, context.private_reads))
+        folded_private = (
+            resolved_safety_keys(private) if context.native_platform in {"seatbelt", "wsl2-bwrap"} else frozenset()
+        )
 
         def record(path):
             from .approval_policy import path_boundary
             path_boundary(path)
             if private:
                 for name in (path.absolute(), path.resolve()):
-                    if name in private or any(parent in private for parent in name.parents):
+                    ancestors = frozenset((name, *name.parents))
+                    if private & ancestors or (folded_private and folded_private & resolved_safety_keys(ancestors)):
                         return False
             key = str(path.absolute())
             if (allowed is None or key in allowed) and (permission is None or permission(path)):

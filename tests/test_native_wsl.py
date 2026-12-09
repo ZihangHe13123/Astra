@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -511,6 +513,24 @@ def test_guest_git_uses_the_same_worktree_in_both_path_namespaces(tmp_path, monk
     with pytest.raises(ValueError, match="filter"):
         run(root, "worktree", "add", "--detach", windows, "HEAD")
     assert not work.exists()
+
+
+def test_wsl_worktree_inventory_translates_only_reachable_registrations(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "repository"
+    child = root / "linked checkout"
+    child.mkdir(parents=True)
+    outside = tmp_path / "unmounted"
+    outside.mkdir()
+    windows_root = r"D:\repository"
+    windows_child = r"D:\repository\linked checkout"
+    request = {"op": "git-worktrees", "workspace": windows_root, "distro": "Fixture", "roots": [windows_root]}
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO(json.dumps(request).encode() + b"\n")))
+    monkeypatch.setattr(native_bwrap, "_wsl_evidence", lambda expected: (expected, "fixture"))
+    monkeypatch.setattr(native_bwrap, "wsl_path", lambda name, _: {windows_root: str(root)}[name])
+    monkeypatch.setattr(native_bwrap, "guest_worktrees", lambda _: (root, child, root / "missing", outside), raising=False)
+    monkeypatch.setattr(native_bwrap, "windows_git_path", lambda name, _: {root: windows_root, child: windows_child}[name])
+    assert native_bwrap.main() == 0
+    assert json.loads(capsys.readouterr().out) == [windows_root, windows_child]
 
 
 def test_real_wsl_delegate_creates_distro_readable_worktree(windows_native):

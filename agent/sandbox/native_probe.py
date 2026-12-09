@@ -108,7 +108,8 @@ def probe(policy):
             rule_file.write_text(profile(candidate if localhost else policy, scratch, probe_localhost=localhost))
             argv = [LAUNCHER, "-f", str(rule_file), sys.executable, "-I", "-S", "-c", _PROBE, json.dumps(args)]
             code, out, err, expired = native_job.run(
-                policy.control, argv, scratch, child_environment(scratch, workspace), timeout=10
+                policy.control, argv, scratch, child_environment(scratch, workspace), timeout=10,
+                authorize=policy.verify_hidden_directories,
             )
             if code or expired:
                 raise ValueError(

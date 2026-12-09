@@ -110,6 +110,26 @@ macOS 示例：
 
 <a id="tool-policy-and-tracing"></a>
 
+### Native 工作区边界
+
+`/sandbox native` 在 macOS 使用 Seatbelt，在 Linux 和 WSL2 使用 bubblewrap。Native 会隐藏落在可写根里的同仓库其他已登记工作树。直接打开某个工作树时，该工作树可写，共用 Git 元数据只读。
+
+要隐藏历史产物，在安装级 `settings.json` 中配置 `native_sandbox.hidden_paths_by_workspace`。键是工作区的真实绝对路径，值是其下已存在目录的相对路径。
+
+```json
+{
+  "native_sandbox": {
+    "hidden_paths_by_workspace": {
+      "/path/to/project": ["output/archive", "output/old-fixtures"]
+    }
+  }
+}
+```
+
+子目录会话也会应用其可见范围内的归档设置。归档路径的各层必须是真实目录。额外可写根落在隐藏目录内时，Native 会拒绝启用。归档旁的输出目录仍可用于构建和测试报告。
+
+Native 盘点可见目录里的嵌套 Git 元数据、受保护路径和硬链接。超过 50 万条目时，错误会列出截至中止时计数最多的目录。遇到无效的嵌套 Git 元数据时，会显示对应路径。
+
 ## 自动审查与 shadow 观测
 
 用 `/approval manual`、`/approval auto` 或 `/approval yolo` 选择审批档位。在本机客户端用 `/approval review model <提供商::模型>` 选择已配置的 Anthropic、Gemini 或 DeepSeek 等 OpenAI 兼容路线。用 `/approval review returns none` 省略工具返回，或选择 `tiered`，仅附带有限的宿主核验操作、退出码等事实。

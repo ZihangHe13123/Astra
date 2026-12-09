@@ -255,13 +255,16 @@ def layout(req) -> tuple[Path, list, str, Path | None, dict]:
     distro, release = _wsl_evidence(req.get("distro", ""))
     cache = {}
 
-    def mapped(path):
+    def translated(path):
         if path not in cache:
             value = wsl_path(path, distro) if req.get("windows") else path
             if not os.path.isabs(value):
                 raise ValueError("Native requires an absolute mounted path")
-            cache[path] = Path(value).resolve()
+            cache[path] = Path(value)
         return cache[path]
+
+    def mapped(path):
+        return translated(path).resolve()
 
     work = mapped(req["workspace"])
     writable = {mapped(p) for p in req["writable"]}
@@ -271,6 +274,23 @@ def layout(req) -> tuple[Path, list, str, Path | None, dict]:
         private.add(Path(req["probe_private"]))
     private.update((Path.home() / n).resolve() for n in PRIVATE_HOME)
     private.update(Path(p) for p in ("/run/WSL", "/run/user", "/mnt/wslg", "/init"))
+    hidden_identities = []
+    for raw, dev, ino in req.get("hidden_directories", ()):
+        directory = translated(raw)
+        message = f"Native hidden directory changed before launch at {raw!r}"
+        try:
+            found = directory.lstat()
+            resolved = directory.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(message) from exc
+        if (
+            resolved != directory
+            or not stat.S_ISDIR(found.st_mode)
+            or not req.get("windows") and (found.st_dev, found.st_ino) != (dev, ino)
+        ):
+            raise ValueError(message)
+        private.add(directory)
+        hidden_identities.append((directory, found.st_dev, found.st_ino))
     system = {Path(p).resolve() for p in SYSTEM if os.path.exists(p)}
     shared = {mapped(p) for p in req["readable"]}
     host_mounts = _mount_tree_paths()
@@ -299,6 +319,16 @@ def layout(req) -> tuple[Path, list, str, Path | None, dict]:
     for p in private:
         if p.exists() and _inside(p, mounts):
             mounts[p] = "hide"
+    # A mount at each writable ancestor keeps its directory entry in place
+    # while allowing ordinary writes alongside the hidden subtree.
+    fixed_parents = {
+        parent
+        for directory, _, _ in hidden_identities
+        for parent in directory.parents
+        if _inside(parent, writable)
+    }
+    for p in fixed_parents:
+        mounts.setdefault(p, "pin")
     if Path("/") in mounts or any(
         p.is_relative_to(Path("/proc")) or p.is_relative_to(Path("/dev")) or p.is_relative_to(Path("/sys"))
         for p in mounts
@@ -307,7 +337,11 @@ def layout(req) -> tuple[Path, list, str, Path | None, dict]:
     ordered = []
     for path, mode in sorted(mounts.items(), key=lambda item: (len(item[0].parts), str(item[0]))):
         parent = next((kind for ancestor, kind, *_ in reversed(ordered) if path.is_relative_to(ancestor)), None)
-        if parent == "hide" or (mode == parent and path not in writable):
+        if mode == "pin":
+            if parent != "rw":
+                continue
+            mode = "rw"
+        elif parent == "hide" or (mode == parent and path not in writable):
             continue
         st = path.stat()
         ordered.append((path, mode, st.st_dev, st.st_ino, st.st_mode))
@@ -332,6 +366,7 @@ def layout(req) -> tuple[Path, list, str, Path | None, dict]:
         interpreter,
         str(work),
         [(str(p), mode, dev, ino, stmode) for p, mode, dev, ino, stmode in ordered],
+        [(str(p), dev, ino) for p, dev, ino in hidden_identities],
     ]
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return (
@@ -829,13 +864,20 @@ def main():
     if len(header) > MAX_HEADER or not header.endswith(b"\n"):
         raise ValueError("Invalid Native launch frame")
     req = json.loads(header)
-    if req["op"] in {"git", "delegate-git"}:
+    if req["op"] in {"git", "git-worktrees", "delegate-git"}:
         distro, _ = _wsl_evidence(req["distro"])
         work = Path(wsl_path(req["workspace"], distro))
         if req["op"] == "delegate-git":
             sys.stdout.buffer.write(
                 delegate_git(work, distro, req["args"], req["stdin"], globals()["guest_delegate_command"])
             )
+        elif req["op"] == "git-worktrees":
+            roots = {Path(wsl_path(p, distro)).resolve() for p in req["roots"]}
+            registered = globals()["guest_worktrees"](work)
+            print(json.dumps([
+                windows_git_path(path, distro) for path in registered
+                if path.exists() and _inside(path.resolve(), roots)
+            ]))
         else:
             reads, protect = globals()["guest_git"](work)
             print(

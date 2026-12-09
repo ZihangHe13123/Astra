@@ -95,7 +95,8 @@ def _transport(distro):
     git_source = Path(native_git.__file__).read_bytes()
     loader = (
         "import sys; s=sys.stdin.buffer; g={}; exec(compile(s.read(int(s.readline())), '<astra-native-git>', 'exec'),g); "
-        "guest_git=g['git_paths']; guest_delegate_command=g['delegate_command']; exec(compile(s.read(int(s.readline())), '<astra-native-bwrap>', 'exec'))"
+        "guest_git=g['git_paths']; guest_worktrees=g['git_worktrees']; guest_delegate_command=g['delegate_command']; "
+        "exec(compile(s.read(int(s.readline())), '<astra-native-bwrap>', 'exec'))"
     )
     env = {
         k: os.environ[k]
@@ -111,11 +112,14 @@ def _transport(distro):
 
 def request_for(policy):
     windows = sys.platform == "win32"
+    if windows:
+        policy.verify_hidden_directories()
     query = {
         "workspace": policy.workspace,
         "writable": policy.writable,
         "readonly": policy.readonly,
         "private": policy.private,
+        "hidden_directories": policy.hidden_directories,
         "readable": policy.readable,
         "distro": policy.distro,
         "windows": windows,
@@ -158,22 +162,31 @@ def wsl_delegate_git(directory, distro, args, stdin=None):
     return result.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
 
 
-def wsl_git_paths(path, distro):
-    if not any((p / ".git").exists() for p in (path, *path.parents)):
-        return (), ()
+def _wsl_git_query(path, distro, operation, **options):
     argv, prefix, env = _transport(distro)
     result = subprocess.run(
         argv,
-        input=_frame(prefix, {"op": "git", "workspace": str(path), "distro": distro}),
+        input=_frame(prefix, {"op": operation, "workspace": str(path), "distro": distro, **options}),
         capture_output=True,
         env=env,
         timeout=12,
         creationflags=hidden_process_creationflags(),
     )
     if result.returncode:
-        raise ValueError("Cannot identify the selected distro's Git metadata and hooks")
-    reads, protect = json.loads(result.stdout)
+        raise ValueError("Cannot verify the selected distro's Native Git metadata")
+    return json.loads(result.stdout)
+
+
+def wsl_git_paths(path, distro):
+    if not any((p / ".git").exists() for p in (path, *path.parents)):
+        return (), ()
+    reads, protect = _wsl_git_query(path, distro, "git")
     return set(reads), tuple(Path(p) for p in protect)
+
+
+def wsl_git_worktrees(path, distro, roots: set[Path]) -> tuple[Path, ...]:
+    discovered = _wsl_git_query(path, distro, "git-worktrees", roots=sorted(map(str, roots)))
+    return tuple(Path(p) for p in discovered)
 
 
 def inspect_policy(policy, *, probe=False):

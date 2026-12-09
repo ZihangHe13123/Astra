@@ -97,6 +97,36 @@ compatibility on both WSL and native hosts.
 
 ## Host filesystem access
 
+### Native workspace boundaries
+
+`/sandbox native` uses Seatbelt on macOS and bubblewrap on Linux or WSL2. Within
+the Native sandbox, other Git-registered checkouts of the selected repository
+are hidden when they fall inside a writable root. A linked checkout opened as
+its own workspace stays writable and its shared Git metadata stays read-only.
+
+To hide historical artifacts, add `native_sandbox.hidden_paths_by_workspace`
+to the installation's `settings.json`. Use the workspace's absolute physical
+path as the key and relative paths to existing directories within it.
+
+```json
+{
+  "native_sandbox": {
+    "hidden_paths_by_workspace": {
+      "/path/to/project": ["output/archive", "output/old-fixtures"]
+    }
+  }
+}
+```
+
+The mask also applies in a subdirectory whenever it exposes that part of the
+workspace. Every configured archive must be reachable through real directories.
+Native rejects writable roots inside a hidden directory. Sibling output
+directories stay available for normal builds and test reports.
+
+The inventory checks visible entries for nested Git metadata, protected paths
+and hard links. It stops after 500,000 entries and reports the largest groups
+visited so far. An invalid nested Git entry is reported with its path.
+
 ### Isolated coding tasks
 
 From the project directory, `astra sandbox start` starts a separate strict task. Pass the current working files you authorize it to read. Copy the returned transaction ID into the following commands in place of `ID`. The source launcher also accepts these commands as `python /path/to/astra.py sandbox ...`.

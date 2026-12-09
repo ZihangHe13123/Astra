@@ -6,6 +6,14 @@ import subprocess
 import sys
 
 
+_ISOLATED_GIT_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": "/var/empty",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+}
+
+
 def git_executable():
     if os.name == "nt":
         for variable in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
@@ -34,10 +42,7 @@ def delegate_command(directory: Path):
         "submodule.recurse=false",
     ]
     env = {
-        "PATH": "/usr/bin:/bin",
-        "HOME": "/var/empty",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
+        **_ISOLATED_GIT_ENV,
         "GIT_NO_LAZY_FETCH": "1",
         "GIT_ALLOW_PROTOCOL": "",
         "GIT_TERMINAL_PROMPT": "0",
@@ -74,12 +79,7 @@ def git_paths(work: Path):
         ],
         capture_output=True,
         text=True,
-        env={
-            "PATH": "/usr/bin:/bin",
-            "HOME": "/var/empty",
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-        },
+        env=_ISOLATED_GIT_ENV,
         timeout=5,
         check=True,
     )
@@ -129,3 +129,26 @@ def git_paths(work: Path):
     )
     reads = {str(folder / member) for folder in (common, gitdir) for member in members}
     return reads, (dotgit, gitdir, common, hooks, Path(extra))
+
+
+def git_worktrees(work: Path) -> tuple[Path, ...]:
+    """Read registered checkout paths from the repository's Git registry."""
+    result = subprocess.run(
+        [git_executable(), "-C", str(work), "worktree", "list", "--porcelain", "-z"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=_ISOLATED_GIT_ENV,
+        timeout=5,
+        check=True,
+    )
+    paths = []
+    for record in result.stdout.rstrip(b"\0").split(b"\0\0"):
+        first, *fields = record.split(b"\0")
+        if not first.startswith(b"worktree "):
+            raise ValueError("Cannot read the Native Git worktree registry")
+        if b"bare" not in fields:
+            path = Path(os.fsdecode(first.removeprefix(b"worktree ")))
+            if not path.is_absolute():
+                raise ValueError("Native Git worktree registry contains a relative directory")
+            paths.append(path)
+    return tuple(paths)
