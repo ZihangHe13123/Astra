@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { win32 } from "node:path";
+import commandCatalog from "../../agent/ui/commands.json";
 import type { ProviderInfo } from "./types.js";
 import type { LocalModeDefinition } from "./types.js";
 import { THEMES, THEME_NAMES, type ThemeName } from "./theme.js";
@@ -36,6 +37,8 @@ export type CommandMenuContext = {
   voices?: string[];
   proposals?: { id: number; action: string; summary: string }[];
 };
+
+const sandboxCommand = commandCatalog.find(entry => entry.command === "/sandbox")!;
 
 const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/image", description: "attach image path with optional prompt", takesArgs: true, group: "CHAT" },
@@ -82,7 +85,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/doctor", description: "discuss diagnosis and repairs; --raw for report", takesArgs: true, group: "SYSTEM" },
   { command: "/diagnostics", description: "explain runtime state; --raw for snapshot", takesArgs: true, group: "SYSTEM" },
   { command: "/maintenance", description: "preview or apply bounded runtime cleanup", takesArgs: true, group: "SYSTEM" },
-  { command: "/sandbox", description: "show or toggle Docker isolation", takesArgs: true, group: "SYSTEM" },
+  { command: sandboxCommand.command, description: sandboxCommand.description, takesArgs: true, group: "SYSTEM" },
   { command: "/vision-tiles", description: "show or toggle DeepSeek original-pixel image tiling", takesArgs: true, group: "SYSTEM" },
   { command: "/context-index", description: "show or set proactive historical context suggestions", takesArgs: true, group: "SYSTEM" },
   { command: "/mcp", description: "show MCP server and tool status", group: "SYSTEM" },
@@ -260,17 +263,24 @@ const BAR_OUTPUT_OPTIONS: SlashCommandSuggestion[] = [
   { command: "status", description: "show the saved output mode", completion: "/bar output status", submitValue: "/bar output status", kind: "command" },
 ];
 
-const SANDBOX_MODES: SlashCommandSuggestion[] = [
-  { command: "on", description: "run Shell/Python in isolated Docker", completion: "/sandbox on", submitValue: "/sandbox on", kind: "command" },
-  { command: "off", description: "run on host with timeout and dangerous-command checks", completion: "/sandbox off", submitValue: "/sandbox off", kind: "command" },
-  { command: "status", description: "show the active execution backend", completion: "/sandbox status", submitValue: "/sandbox status", kind: "command" },
-];
+const SANDBOX_MODES: SlashCommandSuggestion[] = sandboxCommand.options.map(option => ({ ...option, kind: "command" }));
 
 const APPROVAL_OPTIONS: SlashCommandSuggestion[] = [
   ["manual", "ask for approval as needed"],
   ["auto", "enable automatic approvals in trial mode"],
   ["yolo", "bypass eligible approval prompts"],
   ["status", "show the active approval tier"],
+  ["review rules", "show installation deny rules"],
+  ["review policy auto on", "request consent for formal review preferences"],
+  ["review policy auto off", "withhold preferences from formal review"],
+  ["review policy shadow on", "request consent for shadow review preferences"],
+  ["review policy shadow off", "withhold preferences from shadow review"],
+  ["review returns none", "omit all tool returns from approval reviews"],
+  ["review returns tiered", "select verified local facts for separately consented reviews"],
+  ["review status shadow", "inspect the shadow recipient and data before granting consent"],
+  ["review status auto", "inspect the formal review recipient and data before granting consent"],
+  ["review revoke shadow", "withdraw shadow review consent"],
+  ["review revoke auto", "withdraw formal review consent"],
   ["shadow on", "enable shadow approval review"],
   ["shadow off", "disable shadow approval review"],
   ["shadow status", "show shadow approval review settings"],
@@ -278,6 +288,8 @@ const APPROVAL_OPTIONS: SlashCommandSuggestion[] = [
   command, description, completion: "/approval " + command, submitValue: "/approval " + command,
   group: "SYSTEM", kind: "command",
 }));
+APPROVAL_OPTIONS.push({ command: "review model", description: "select the review provider and model",
+  completion: "/approval review model ", argsRequired: true, usage: "/approval review model <provider::model>", kind: "command" });
 
 const VISION_TILE_OPTIONS: SlashCommandSuggestion[] = [
   { command: "on", description: "preserve large-image detail with automatic tiles", completion: "/vision-tiles on", submitValue: "/vision-tiles on", kind: "command" },

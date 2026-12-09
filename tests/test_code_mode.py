@@ -19,6 +19,11 @@ from agent.sandbox.docker import DockerSandbox
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
 
+@pytest.fixture(autouse=True)
+def enable_fixture_host_programs(monkeypatch):
+    monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
+
+
 class FakeAgent:
     """Minimal stand-in for the ReActAgent interface run_code uses."""
 

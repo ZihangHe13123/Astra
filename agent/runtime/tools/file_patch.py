@@ -208,13 +208,7 @@ def _apply_hunks(path: Path, content: str, hunks: tuple[PatchHunk, ...]) -> str:
     return updated
 
 
-def apply_patch(
-    patch: str,
-    resolve: Callable[[str], Path],
-    *,
-    dry_run: bool = False,
-) -> str:
-    operations = parse_patch(patch)
+def plan_patch(operations: list[PatchOperation], resolve: Callable[[str], Path]) -> list[dict]:
     planned: list[dict] = []
     for operation in operations:
         target = resolve(operation.path)
@@ -257,10 +251,42 @@ def apply_patch(
             "before_mode": before_mode,
         })
 
+    return planned
+
+
+def apply_patch(
+    patch: str,
+    resolve: Callable[[str], Path],
+    *,
+    dry_run: bool = False,
+    publish_checked: Callable[[list[dict]], None] | None = None,
+) -> str:
+    operations = parse_patch(patch)
+    planned = plan_patch(operations, resolve)
     summary = patch_summary(operations)
     if dry_run:
         return json.dumps({**summary, "status": "dry_run"}, ensure_ascii=False)
 
+    if publish_checked is None:
+        _publish_patch(planned)
+    else:
+        publish_checked(planned)
+
+    results = []
+    for item in planned:
+        target = item["target"]
+        payload = item["payload"]
+        results.append({
+            "path": str(target),
+            "operation": item["operation"].kind,
+            "before_sha256": item["before_sha256"],
+            "after_sha256": hashlib.sha256(payload).hexdigest() if payload is not None else "",
+            "bytes": len(payload) if payload is not None else 0,
+        })
+    return json.dumps({**summary, "status": "applied", "results": results}, ensure_ascii=False)
+
+
+def _publish_patch(planned: list[dict]) -> None:
     for item in planned:
         target = item["target"]
         operation = item["operation"]
@@ -331,16 +357,3 @@ def apply_patch(
 
     for _, backup in backups:
         backup.unlink(missing_ok=True)
-
-    results = []
-    for item in planned:
-        target = item["target"]
-        payload = item["payload"]
-        results.append({
-            "path": str(target),
-            "operation": item["operation"].kind,
-            "before_sha256": item["before_sha256"],
-            "after_sha256": hashlib.sha256(payload).hexdigest() if payload is not None else "",
-            "bytes": len(payload) if payload is not None else 0,
-        })
-    return json.dumps({**summary, "status": "applied", "results": results}, ensure_ascii=False)

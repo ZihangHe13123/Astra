@@ -185,9 +185,13 @@ assert.equal(submitSlashCommand("/search ex", 0), "/search exa");
 assert.deepEqual(slashCommandSuggestions("/search de").map((item) => item.command), ["deepseek"]);
 assert.equal(submitSlashCommand("/search de", 0), "/search deepseek");
 
-assert.deepEqual(slashCommandSuggestions("/sandbox ").map((item) => item.command), ["on", "off", "status"]);
-assert.equal(completeSlashCommand("/sandbox of", 0), "/sandbox off");
-assert.equal(submitSlashCommand("/sandbox of", 0), "/sandbox off");
+for (const [prefix, action] of [["nat", "native"], ["on", "on"], ["of", "off"], ["sta", "status"], ["str", "strict"]]) {
+  assert.equal(completeSlashCommand(`/sandbox ${prefix}`, 0), `/sandbox ${action}`);
+  assert.equal(submitSlashCommand(`/sandbox ${prefix}`, 0), `/sandbox ${action}`);
+}
+assert.match(slashCommandSuggestions("/sandbox nat")[0].description, /WSL2/);
+assert.match(slashCommandSuggestions("/sandbox str")[0].description, /CLI/);
+assert.deepEqual(slashCommandSuggestions("/sandbox auto"), []);
 assert.ok(slashCommandSuggestions("/").some((item) => item.command === "/vision-tiles"));
 assert.deepEqual(
   slashCommandSuggestions("/vision-tiles ").map((item) => item.command),

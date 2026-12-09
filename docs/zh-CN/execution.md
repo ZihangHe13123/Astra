@@ -53,7 +53,11 @@ Minimal Mode 的 `bash` 工具保留一个持久交互式 Shell，工作目录�
 
 ## 主机文件访问
 
-Python 和 Shell 默认使用 Docker 隔离。`/sandbox` 查看当前后端，`/sandbox off` 切到受保护的主机执行（如运行 `wsl.exe`），`/sandbox on` 切回 Docker。设置立即生效并保存到 `.astra/settings.json`。主机执行仍有超时、输出限额和危险命令检查。
+用 `/sandbox status` 查看当前实际执行后端和已保存的启动选项。用 `/sandbox native` 选择系统原生隔离，`/sandbox on` 选择 Docker，`/sandbox off` 选择受守卫的宿主执行。切换对当前运行时的新调用生效，并保存启动偏好。Native 探测失败时会显示原因，可以手动选择其他后端。
+
+macOS 使用 Seatbelt，Linux 使用系统安装的 bubblewrap。Windows 需要受支持且关闭 Windows 互操作的 WSL2 发行版。Native 状态会列出已验证的工作区与可写根目录。Native 阻断直接外网和宿主 localhost，Linux 与 WSL2 同次调用内的程序可以使用沙箱回环。Native 的 Shell 或 Python 调用可用 `unsandboxed=true` 申请单次宿主执行。按需、自动和完全访问三档都需要人工批准这一次派发。普通 Docker 容器可以挂载宿主工作区，挂载内的破坏性操作和受保护指令写入仍须经过工作区守卫。
+
+涉及受保护指令或安全配置的写入，以及命中不可见 Unicode 检查的可执行输入，会在可交互时显示仅限人工确认的预览。宿主执行保留超时、输出限额和危险命令检查。
 
 `read_file`、`search_files`、`write_file`、`edit_file` 使用单独的主机文件策略，可访问明确允许的 Windows 盘符和 WSL UNC 路径，无需将这些路径暴露给任意沙箱命令。
 
@@ -105,6 +109,12 @@ macOS 示例：
 配置范围之外的路径会被拒绝，文件工具不会写入或编辑只读根目录。
 
 <a id="tool-policy-and-tracing"></a>
+
+## 自动审查与 shadow 观测
+
+用 `/approval manual`、`/approval auto` 或 `/approval yolo` 选择审批档位。在本机客户端用 `/approval review model <提供商::模型>` 选择已配置的 Anthropic、Gemini 或 DeepSeek 等 OpenAI 兼容路线。用 `/approval review returns none` 省略工具返回，或选择 `tiered`，仅附带有限的宿主核验操作、退出码等事实。
+
+用 `/approval review status auto` 或 `/approval review status shadow` 分别查看实际接收端点和发送字段。预览给出与该用途、该数据范围绑定的确认命令。shadow 观测还需开启 `/approval shadow on`。用 `/approval review revoke <用途>` 撤回同意，新请求及排队中的请求都会在外发前核对当前许可。桌面权限编辑器还可设置全局硬拒绝规则和各用途的审查偏好外发范围。[桌面权限](gui.md)
 
 ## 工具策略与追踪
 

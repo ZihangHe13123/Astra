@@ -46,6 +46,7 @@ from ..runtime.context_index import create_context_index_broker
 from ..runtime.tools.context_index import register_context_index_tools
 from ..runtime.learning import LearningStore
 from ..sandbox.local import LocalSandbox
+from ..sandbox.native import NativeSandbox
 from ..sandbox.docker import DockerSandbox
 from ..sandbox.router import SandboxRouter
 from .images import build_image_message_content, build_user_message_content
@@ -64,7 +65,7 @@ from .connections import create_probe_and_switch, is_local_url, switch_to_profil
 from .diagnostics import build_doctor_report
 from .environment import enter_workspace, load_project_env
 from .persona_preferences import save_selected_persona, startup_persona
-from .sandbox_preferences import execute_sandbox_command, resolve_startup_sandbox_mode
+from .sandbox_preferences import configured_host_backend, execute_sandbox_command, resolve_startup_sandbox_mode
 from .vision_tile_preferences import (
     execute_vision_tiles_command,
     load_vision_tiles_enabled,
@@ -124,26 +125,6 @@ def _float_env(name: str, default: float) -> float:
     except ValueError:
         return default
 
-
-def _optional_int_env(name: str) -> int | None:
-    value = os.getenv(name, "").strip()
-    if not value:
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return None
-
-
-
-def _local_sandbox(timeout: int, workdir: str) -> LocalSandbox:
-    return LocalSandbox(
-        timeout=timeout,
-        workdir=workdir,
-        max_output_bytes=_int_env("LOCAL_SANDBOX_MAX_OUTPUT_BYTES", 200_000),
-        max_memory_mb=_optional_int_env("LOCAL_SANDBOX_MAX_MEMORY_MB"),
-        max_cpu_seconds=_optional_int_env("LOCAL_SANDBOX_MAX_CPU_SECONDS"),
-    )
 
 
 # ── CLI ────────────────────────────────────────────────────────────
@@ -817,7 +798,7 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
     /diagnostics        — Explain a runtime snapshot; --raw or json for direct output
     /memory review      — Discuss memory evidence and proposed corrections
     /conclave <question> — Research and continue discussing the findings
-    /sandbox [on|off]   — Show or switch Docker isolation at runtime
+    /sandbox [native|on|off] — Show or switch the execution sandbox
     /vision-tiles [on|off]  Show or switch DeepSeek original-pixel tiling
     /context-index [on|off|session|all|status|why]  Configure proactive local context suggestions
     /mcp                — Show MCP server status
@@ -837,6 +818,62 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
 
 # ── Init ───────────────────────────────────────────────────────────
 
+async def _read_approval_line() -> str:
+    """Read the active terminal without leaving a reader behind on cancellation."""
+    if os.name == "nt":
+        import msvcrt
+        chars = []
+        while True:
+            if not msvcrt.kbhit():
+                await asyncio.sleep(0.04)
+                continue
+            char = msvcrt.getwch()
+            if char in {"\\r", "\\n"}:
+                print()
+                return "".join(chars)
+            if char in {"\\x03", "\\x1a"}:
+                return ""
+            if char == "\\b" and chars:
+                chars.pop()
+                print("\\b \\b", end="", flush=True)
+            elif char.isascii() and char.isalpha() and len(chars) < 8:
+                chars.append(char)
+                print(char, end="", flush=True)
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    fd = sys.stdin.fileno()
+    def on_line() -> None:
+        if not ready.done():
+            try:
+                ready.set_result(sys.stdin.readline())
+            except (OSError, ValueError):
+                ready.set_result("")
+    loop.add_reader(fd, on_line)
+    try:
+        return await ready
+    finally:
+        loop.remove_reader(fd)
+
+
+def _classic_guard_handler():
+    from agent.channels.approval_display import visible_approval_text
+    lock = asyncio.Lock()
+
+    async def answer(request: dict) -> str:
+        async with lock:
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                return "deny"
+            summary = request.get("guard_summary") or request.get("approval_summary")
+            if not summary or "once" not in request.get("choices", ()):
+                return "deny"
+            print(visible_approval_text(str(request.get("approval_title") or request["tool_name"])))
+            for line in str(summary).split("\\n"):
+                print(visible_approval_text(line))
+            print("输入 once 允许本次操作，输入 deny 或回车拒绝。", flush=True)
+            return "once" if (await _read_approval_line()).strip().lower() == "once" else "deny"
+    return answer
+
+
 async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str):
     bus = MessageBus()
     use_docker = resolve_startup_sandbox_mode(os.getenv("SANDBOX_DOCKER", "auto").lower())
@@ -844,7 +881,8 @@ async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str)
         use_docker,
         timeout=sandbox_timeout, workdir=workdir,
         warn=lambda message: print(f"  \033[33m[{message}]\033[0m"),
-        local_factory=lambda: _local_sandbox(sandbox_timeout, workdir),
+        local_factory=lambda: configured_host_backend(LocalSandbox, sandbox_timeout, workdir),
+        native_factory=lambda: configured_host_backend(NativeSandbox, sandbox_timeout, workdir),
         docker_factory=lambda: DockerSandbox(
             timeout=sandbox_timeout,
             workdir=workdir,
@@ -861,6 +899,8 @@ async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str)
         raise
 
     tools = ToolRegistry()
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        tools.interactive_guard_handler = _classic_guard_handler()
     memory_store = MemoryStore()
     skill_store = SkillStore()
     context_index_broker = create_context_index_broker(

@@ -162,6 +162,12 @@ class Decision:
 
 def host_decision(evidence: ReviewInput, request: Mapping[str, Any], *, bypass_forbidden: bool,
                   denials: AutoDenials | None, scope: Scope | None) -> Decision:
+    if evidence.denied_rule():
+        return Decision("deny", "policy_denied")
+    if evidence.skip_reason == "shell_hardline_incomplete":
+        return Decision("deny", "shell_hardline_incomplete")
+    if evidence.skip_reason == "human_only" or request.get("human_only") is True:
+        return Decision("card", "bypass_forbidden")
     fallback = "deny" if denials is not None else "card"
     if (evidence.skip_reason == "computer_use" or str(request.get("tool_name") or "").startswith("computer_")
             or request.get("kind") == "computer_foreground_takeover"):
@@ -171,7 +177,7 @@ def host_decision(evidence: ReviewInput, request: Mapping[str, Any], *, bypass_f
             return Decision("card", "bypass_forbidden")
         if gate := denials.gate(scope, evidence.call_fingerprint):
             return Decision("deny", gate)
-    if evidence.private_egress:
+    if evidence.contains_private_egress():
         return Decision(fallback, "private_egress")
     if bypass_forbidden:
         return Decision("card", "bypass_forbidden")
@@ -193,6 +199,12 @@ REVIEWER_REFUSAL_ERROR = "invalid_output:stop_reason:refusal"
 
 def review_decision(evidence: ReviewInput, result: Mapping[str, Any], *, no_card: bool,
                     sample: Callable[[], bool]) -> Decision:
+    if evidence.denied_rule() or result.get("skip_reason") == "policy_denied":
+        return Decision("deny", "policy_denied")
+    if result.get("policy_tightened") or result.get("skip_reason") in {"policy_scope_unavailable", "policy_consent_required"}:
+        return Decision("deny" if no_card else "card", "user_policy")
+    if evidence.contains_private_egress() or result.get("skip_reason") == "private_egress":
+        return Decision("deny" if no_card else "card", "private_egress")
     if result.get("model_decision") == "deny":
         return Decision("deny" if no_card else "card", "reviewer_deny")
     if not no_card:
@@ -220,6 +232,9 @@ _FLOOR_COPY = (
 )
 _REVIEW_COPY = ("自动审查没有放行", "可以换一个做法。用户确实要这样做时，请用户在下一条消息里明确说出来，审查会重新判断。")
 _DENIAL_COPY = {
+    "user_policy": ("此操作需按本机审查偏好进一步确认", "需要继续时，请在本机审批。"),
+    "policy_denied": ("此操作命中安装级硬拒绝规则", "请在本机查看 /approval review rules。"),
+    "shell_hardline_incomplete": ("Shell 输入未能完成硬底线检查", "请拆小命令并使用可辨识的执行环境。"),
     "hard_floor": _FLOOR_COPY,
     "floor_quote": _FLOOR_COPY,
     "private_egress": ("参数里含有本对话自动读到的内容，不能自动发到网络上", "不要再试同样的外发。需要的话，请用户自己操作，或者临时切到手动审批。"),

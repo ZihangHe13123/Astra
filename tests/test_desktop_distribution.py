@@ -157,7 +157,8 @@ def test_packager_allowlist_excludes_checkout_state_and_untracked_secrets(tmp_pa
                      'browser-control-extension/page.js', 'browser-control-extension/worker.mjs',
                      'agent/nu', 'agent/api_key.json', 'agent/secret.env', '.env', '.astra/settings.json',
                      '.sessions/private.json', 'config/models.yaml', 'config/macos_computer_compatibility.json',
-                     'session_recall.py', 'LICENSE']:
+                     'ui-core/src/data/approval-emoji-16.json', 'ui-core/src/data/UNICODE-LICENSE.txt',
+                     'ui-core/src/data/private.json', 'session_recall.py', 'LICENSE']:
         path = source / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('placeholder')
@@ -166,6 +167,7 @@ def test_packager_allowlist_excludes_checkout_state_and_untracked_secrets(tmp_pa
     paths = {p.relative_to(target).as_posix() for p in target.rglob('*') if p.is_file()}
     assert paths == {'browser-control-extension/page.js', 'agent/__init__.py', 'agent/runtime/session_recall.py',
                      'agent/runtime/astra.md', 'agent/ui/commands.json',
+                     'agent/_data/approval-emoji-16.json', 'agent/_data/UNICODE-LICENSE.txt',
                      'config/models.yaml', 'config/macos_computer_compatibility.json', 'LICENSE'}
 
 

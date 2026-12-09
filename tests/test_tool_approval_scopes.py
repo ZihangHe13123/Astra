@@ -814,7 +814,7 @@ def test_host_shell_escaped_quote_does_not_hide_mixed_operation(tmp_path):
     ]
 
 
-def test_host_shell_malformed_quote_retains_control_syntax_as_generic(tmp_path):
+def test_host_shell_malformed_quote_stops_before_an_approval_card(tmp_path):
     class HostSandbox:
         workdir = str(tmp_path)
 
@@ -836,12 +836,8 @@ def test_host_shell_malformed_quote_retains_control_syntax_as_generic(tmp_path):
         "execute_shell", {"command": command, "environment": "posix"}
     ))
 
-    assert result["error_type"] == "approval_denied"
-    assert len(requests) == 1
-    assert requests[0]["approval_title"] == "在受保护主机上运行 shell 命令"
-    assert requests[0]["approval_summary"] == "检查 Git 工作区状态"
-    assert "可能读取或修改主机状态" in requests[0]["approval_effect"]
-    assert "compound_commands" not in requests[0]
+    assert result["code"] == "shell_hardline_incomplete"
+    assert result["not_executed"] and not requests
 
 
 def test_host_shell_session_approval_covers_workspace_test_scripts_only(tmp_path):

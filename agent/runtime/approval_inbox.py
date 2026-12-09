@@ -64,6 +64,7 @@ _REQUEST_TEXT_FIELDS = (
     "access",
     "approval_title",
     "approval_summary",
+    "guard_summary",
     "approval_effect",
     "approval_boundary",
     "approval_question",
@@ -77,7 +78,7 @@ _REQUEST_TEXT_FIELDS = (
     "grant_label",
     "consequential",
 )
-_REQUEST_BOOL_FIELDS = ("outside_workspace", "credential_outbound")
+_REQUEST_BOOL_FIELDS = ("outside_workspace", "credential_outbound", "human_only")
 _REQUEST_INT_FIELDS = ("compound_command_count",)
 _TAKEOVER_TEXT_FIELDS = frozenset({
     "call_id",
@@ -90,6 +91,7 @@ _TAKEOVER_ARGUMENT_FIELDS = frozenset({
 })
 _TAKEOVER_ACTION_CLASSES = frozenset({"press", "text", "click", "double_click", "scroll", "drag"})
 _TEXT_LIMITS = {
+    "guard_summary": 24_000,
     "reason": 4_000,
     "agent_reason": 2_000,
     "approval_question": 2_000,
@@ -320,10 +322,23 @@ class ApprovalInbox:
             # A legacy writer uses an explicit column list. Leave each existing row untouched.
             additions = {"owner_instance_id": "TEXT", "owner_file_id": "TEXT", "decision_source": "TEXT",
                          "timeout_seconds": "REAL", "audit_session": "TEXT", "audit_branch": "TEXT"}
-            review_additions = {"mode": "TEXT NOT NULL DEFAULT 'shadow'", "applied": "TEXT",
-                                "card_reason": "TEXT", "sampled": "INTEGER NOT NULL DEFAULT 0",
-                                "unseen_code": "INTEGER NOT NULL DEFAULT 0", "unseen_named": "TEXT NOT NULL DEFAULT ''",
-                                "unseen_terms": "TEXT NOT NULL DEFAULT '[]'"}
+            review_additions = {
+                "review_provider": "TEXT",
+                "review_protocol": "TEXT",
+                "review_purpose": "TEXT",
+                "consent_generation": "TEXT",
+                "review_destination_id": "TEXT",
+                "matched_policy": "TEXT NOT NULL DEFAULT '[]'",
+                "policy_version": "TEXT",
+                "deny_rule_id": "TEXT",
+                "mode": "TEXT NOT NULL DEFAULT 'shadow'",
+                "applied": "TEXT",
+                "card_reason": "TEXT",
+                "sampled": "INTEGER NOT NULL DEFAULT 0",
+                "unseen_code": "INTEGER NOT NULL DEFAULT 0",
+                "unseen_named": "TEXT NOT NULL DEFAULT ''",
+                "unseen_terms": "TEXT NOT NULL DEFAULT '[]'",
+            }
             shadow_exists = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_review_shadow'"
             ).fetchone()
@@ -388,15 +403,17 @@ class ApprovalInbox:
             return cursor.rowcount == 1
 
     def finish_shadow_review(self, request_id: str, outcome: Mapping[str, Any]) -> None:
-        fields = ("model_id", "model_decision", "reason", "quote", "quote_verified", "risk_tags", "final_verdict",
+        if outcome.get("policy_version"):
+            outcome = {**outcome, "quote": None}
+        fields = ("matched_policy", "policy_version", "deny_rule_id", "review_provider", "review_protocol", "review_purpose", "consent_generation", "review_destination_id", "model_id", "model_decision", "reason", "quote", "quote_verified", "risk_tags", "final_verdict",
                   "skip_reason", "error", "latency_ms", "input_tokens", "output_tokens", "cost_usd",
                   "retry_count", "sent_at", "applied", "card_reason", "sampled")
-        defaults: dict[str, Any] = {"quote_verified": False, "risk_tags": "[]", "retry_count": 0, "sampled": 0}
+        defaults: dict[str, Any] = {"matched_policy": "[]", "quote_verified": False, "risk_tags": "[]", "retry_count": 0, "sampled": 0}
         with self._connection() as db:
             db.execute(
-                f"UPDATE auto_review_shadow SET {', '.join(field + '=?' for field in fields)}, completed_at=? "
+                f"UPDATE auto_review_shadow SET {', '.join(field + '=?' for field in fields)}, prompt_version=COALESCE(?,prompt_version), completed_at=? "
                 "WHERE request_id=? AND completed_at IS NULL",
-                (*[outcome.get(field, defaults.get(field)) for field in fields], _now(), request_id),
+                (*[outcome.get(field, defaults.get(field)) for field in fields], outcome.get("prompt_version"), _now(), request_id),
             )
 
     def _lease(self) -> InstanceLock:

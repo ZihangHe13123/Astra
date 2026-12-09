@@ -1,0 +1,943 @@
+"""Host execution contracts. Destructive inputs go to preflight or a recording transport only."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import os
+import shlex
+import sys
+from pathlib import Path
+
+import pytest
+
+from agent.runtime import host_execution as execution
+from agent.runtime.shell_hardline import HardlineDenied
+from agent.runtime.tools.code import register_code_tools
+from agent.runtime.tools.registry import ToolRegistry
+from agent.sandbox.local import LocalSandbox, SandboxError
+
+
+def install(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    monkeypatch.setenv("ASTRA_HOME", str(state))
+    work = tmp_path / "work"
+    work.mkdir(exist_ok=True)
+    sandbox = LocalSandbox(workdir=str(work))
+    registry = ToolRegistry()
+    register_code_tools(registry, sandbox)
+    return registry, sandbox, work, state
+
+
+@pytest.mark.parametrize("entry,field", [("execute_shell", "command"), ("execute_python", "code")])
+@pytest.mark.parametrize("mode", ["direct", "foreground", "default", "background"])
+def test_hard_refusal_precedes_user_process_and_supervisor(tmp_path, monkeypatch, entry, field, mode):
+    registry, active, work, state = install(tmp_path, monkeypatch)
+    registry.yolo = True
+    dispatches = []
+
+    def forbidden(*_, **__):
+        dispatches.append(True)
+        pytest.fail("Refused input reached a process boundary")
+
+    monkeypatch.setattr("agent.runtime.tools.processes.ProcessManager.start_supervised", forbidden)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", forbidden)
+
+    async def run():
+        cmd = (
+            f"env command rm -r {shlex.quote(str(state))}"
+            if field == "command"
+            else f"from shutil import rmtree as clean\nclean({str(state)!r})"
+        )
+        if mode == "direct":
+            with pytest.raises(SandboxError):
+                await (active.execute_shell(cmd) if field == "command" else active.execute_python(cmd))
+        else:
+            args = {
+                field: cmd,
+                **(
+                    {"foreground_yield_ms": 0}
+                    if mode == "foreground"
+                    else {"background": True}
+                    if mode == "background"
+                    else {}
+                ),
+            }
+            assert (await registry.execute(entry, args))["code"] == "shell_hardline_denied"
+        assert not dispatches and state.is_dir()
+
+    asyncio.run(run())
+
+
+def test_live_environment_identity_and_named_paths(tmp_path, monkeypatch):
+    registry, active, root, state = install(tmp_path, monkeypatch)
+    project_cache = root / "build"
+    project_cache.mkdir()
+    other = root / "different" / Path(sys.prefix).name
+    other.mkdir(parents=True)
+    sentinel = other / "disposable"
+    sentinel.touch()
+    for path in [Path(sys.prefix), Path(sys.executable), state, Path(execution.__file__).resolve().parents[2]]:
+        with pytest.raises(SandboxError):
+            active._check_dangerous("env command rm -r " + shlex.quote(str(path)))
+    result = asyncio.run(active.execute_shell("rm -r " + shlex.quote(str(other))))
+    assert result["exit_code"] == 0 and not sentinel.exists() and project_cache.exists()
+    (root / "blank.img").touch()
+    for cmd in [
+        "mkfs.ext4 blank.img",
+        "fdisk -l blank.img",
+        "printf '%s' 'mkfs, chown and dd if= in a log'",
+        "git commit -m 'describe shutdown'",
+        "dd if=sample.bin of=ordinary.img",
+        "printf ok >/dev/null",
+        "diskutil info entry",
+    ]:
+        active._check_dangerous(cmd)
+
+
+@pytest.mark.parametrize("tier", ["manual", "auto", "yolo"])
+def test_ordinary_permission_never_covers_a_protected_target(tmp_path, monkeypatch, tier):
+    registry, active, root, _ = install(tmp_path, monkeypatch)
+    dest = root / "AGENTS.md"
+    dest.write_text("old")
+    registry.approval_tier = tier
+    decisions = iter(["deny", "once", "deny"])
+    cards = []
+
+    async def answer(card):
+        cards.append(card)
+        return next(decisions)
+
+    registry.set_approval_handler(answer)
+    args = {"command": "printf '%s' approved > AGENTS.md", "foreground_yield_ms": 0}
+
+    async def run():
+        with pytest.raises(SandboxError):
+            await active.execute_shell(args["command"])
+        assert (await registry.execute("execute_shell", args, call_id="reused"))["code"] == "approval_denied"
+        assert dest.read_text() == "old"
+        ok = await registry.execute("execute_shell", args, call_id="reused")
+        assert not ok["error"], ok
+        assert dest.read_text() == "approved"
+        assert (await registry.execute("execute_shell", args, call_id="reused"))["code"] == "approval_denied"
+
+    asyncio.run(run())
+    assert len(cards) == 3
+    assert all(
+        c["choices"] == ["once", "deny"] and c["human_only"] and "AGENTS.md" in c["guard_summary"] for c in cards
+    )
+
+
+@pytest.mark.parametrize("wait", [0, 10000, "background"])
+def test_supervised_and_foreground_python_publish_the_approved_input_once(tmp_path, monkeypatch, wait):
+    registry, active, root, _ = install(tmp_path, monkeypatch)
+    source = "from pathlib import Path\nPath('AGENTS.md').write_text('ok')\nprint('wrote')"
+    cards = []
+
+    async def yes(card):
+        cards.append(card)
+        return "once"
+
+    registry.set_approval_handler(yes)
+
+    async def run():
+        args = {"code": source, **({"background": True} if wait == "background" else {"foreground_yield_ms": wait})}
+        result = await registry.execute("execute_python", args)
+        assert not result["error"], result
+        if wait == "background":
+            pid = json.loads(result["output"])["process_id"]
+            polled = await registry.execute("process_poll", {"process_id": pid, "wait_ms": 30000})
+            assert json.loads(polled["output"])["status"] == "completed", polled
+        assert (root / "AGENTS.md").read_text() == "ok"
+
+    asyncio.run(run())
+    assert len(cards) == 1
+
+
+def test_supervisor_launch_binds_once_to_child_and_exact_immutable_payload():
+    from agent.runtime.supervisor_launch import launch_input, open_launch
+
+    command = {"parent_pid": 234, "command": "printf safe"}
+    with launch_input(command) as (stream, sign):
+        blob = stream.read()
+        with pytest.raises(ValueError):
+            open_launch(io.BytesIO(blob), sign(120), 121)
+        with pytest.raises(ValueError):
+            open_launch(io.BytesIO(blob.replace(b"safe", b"else")), sign(120), 120)
+        with pytest.raises(ValueError):
+            open_launch(io.BytesIO(blob), "forged", 120)
+        stream.seek(0)
+        assert open_launch(stream, sign(120), 120) == command
+        with pytest.raises(ValueError):
+            open_launch(stream, sign(120), 120)
+
+
+@pytest.mark.parametrize("changed", ["file", "parent"])
+def test_approval_target_or_parent_changed_has_no_user_write(tmp_path, monkeypatch, changed):
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    parent = root / "folder"
+    parent.mkdir()
+    target = parent / "AGENTS.md"
+    target.write_text("first")
+
+    async def replace(_card):
+        if changed == "parent":
+            parent.rename(root / "original")
+            parent.mkdir()
+        target.write_text("replacement")
+        return "once"
+
+    registry.set_approval_handler(replace)
+    result = asyncio.run(registry.execute("execute_python", {"code": "open('folder/AGENTS.md','w').write('wrong')"}))
+    assert result["error"] and target.read_text() == "replacement"
+    if changed == "parent":
+        assert (root / "original" / target.name).read_text() == "first"
+
+
+def test_named_script_is_inspected_in_execution_directory(tmp_path, monkeypatch):
+    registry, _, root, state = install(tmp_path, monkeypatch)
+    sub = root / "nested"
+    sub.mkdir()
+    path = sub / "local.py"
+    path.write_text("import shutil\nshutil.rmtree(" + repr(str(state)) + ")\n")
+    before = path.read_bytes()
+
+    # Both the user-process and supervisor boundaries are replaced for this refusal case.
+    def forbidden(*args, **kwargs):
+        pytest.fail("must not launch")
+
+    monkeypatch.setattr("agent.runtime.tools.processes.ProcessManager.start_supervised", forbidden)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden)
+    result = asyncio.run(registry.execute("execute_shell", {"command": "cd nested && python local.py"}))
+    assert result["code"] == "shell_hardline_denied" and path.read_bytes() == before and state.is_dir()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="real macOS host PTY")
+def test_minimal_uses_live_cwd_and_generation_while_router_stays_on_docker(tmp_path, monkeypatch):
+    from agent.sandbox.docker import DockerSandbox
+    from agent.sandbox.router import SandboxRouter
+
+    _, host, work, _ = install(tmp_path, monkeypatch)
+    (work / "sub").mkdir()
+    router = SandboxRouter(
+        DockerSandbox(workdir=str(work)),
+        local_factory=lambda: host,
+        docker_factory=lambda: DockerSandbox(workdir=str(work)),
+    )
+    registry = ToolRegistry()
+    register_code_tools(registry, router)
+    registry.yolo = True
+    cards = []
+
+    async def yes(card):
+        cards.append(card)
+        if len(cards) == 2:
+            host.close_persistent_bash()
+        return "once"
+
+    registry.set_approval_handler(yes)
+
+    async def run():
+        try:
+            start = await registry.execute("bash", {"command": "cd sub"})
+            assert not start["error"], start
+            args = {"command": "printf ok > AGENTS.md"}
+            one = await registry.execute("bash", args)
+            assert not one["error"], one
+            assert (work / "sub/AGENTS.md").read_text() == "ok"
+            two = await registry.execute("bash", args)
+            assert two["error"] and not (work / "AGENTS.md").exists()
+            assert router.mode == "docker" and len(cards) == 2
+        finally:
+            await router.close()
+
+    asyncio.run(run())
+
+
+def test_notebook_uses_selected_cells_real_kernel_and_exclusive_output(tmp_path, monkeypatch):
+    nbformat = pytest.importorskip("nbformat")
+    pytest.importorskip("nbclient")
+    pytest.importorskip("ipykernel")
+    registry, _, root, state = install(tmp_path, monkeypatch)
+    nb = root / "input.ipynb"
+    module = "from pathlib import Path\n"
+    code = module + "Path('AGENTS.md').write_text('reviewed')\nprint('ran selected')"
+    ignore = "raise RuntimeError(123)  # " + chr(0x2060)
+    nbformat.write(
+        nbformat.v4.new_notebook(
+            cells=[
+                nbformat.v4.new_code_cell(ignore),
+                nbformat.v4.new_markdown_cell(ignore),
+                nbformat.v4.new_code_cell(code),
+            ]
+        ),
+        nb,
+    )
+    before = nb.read_bytes()
+    votes = iter(["deny", "once"])
+    cards = []
+
+    async def answer(card):
+        cards.append(card)
+        return next(votes)
+
+    registry.set_approval_handler(answer)
+    args = {"path": str(nb), "skip_cells": [1], "foreground_yield_ms": 0}
+
+    async def go():
+        rejected = await registry.execute("notebook_execute", args)
+        assert rejected["code"] == "approval_denied" and not list(root.glob("*.executed-*.ipynb"))
+        accepted = await registry.execute("notebook_execute", args)
+        assert not accepted["error"], accepted
+        [out] = list(root.glob("*.executed-*.ipynb"))
+        output = nbformat.read(out, as_version=4)
+        assert output.cells[2].source == code and output.cells[2].outputs[0].text == "ran selected\n"
+        assert output.cells[0].execution_count is None and state.is_dir()
+        assert nb.read_bytes() == before and (root / "AGENTS.md").read_text() == "reviewed"
+        occupied = out.read_bytes()
+        failure = await registry.execute("notebook_execute", {**args, "output_path": str(out)})
+        assert failure["error"] and out.read_bytes() == occupied
+
+    asyncio.run(go())
+    assert len(cards) == 2 and all("单元 3" in c["guard_summary"] for c in cards)
+
+
+@pytest.mark.parametrize("changed", ["source", "output-parent"])
+def test_notebook_inputs_changed_while_waiting_do_not_launch(tmp_path, monkeypatch, changed):
+    nbformat = pytest.importorskip("nbformat")
+    pytest.importorskip("nbclient")
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    source = root / "in.ipynb"
+    destination = root / "results"
+    destination.mkdir()
+
+    def put(code):
+        nbformat.write(nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell(code)]), source)
+
+    put("from pathlib import Path\nPath('AGENTS.md').write_text('first')")
+
+    async def change(_card):
+        if changed == "source":
+            put("print('replacement')")
+        else:
+            destination.rename(root / "original")
+            destination.mkdir()
+        return "once"
+
+    registry.set_approval_handler(change)
+
+    async def forbidden(*_, **__):
+        pytest.fail("a changed notebook reached the supervisor")
+
+    monkeypatch.setattr("agent.runtime.tools.processes.ProcessManager.start_supervised", forbidden)
+    result = asyncio.run(
+        registry.execute("notebook_execute", {"path": str(source), "output_path": str(destination / "run.ipynb")})
+    )
+    assert result["error"] and not list(root.rglob("run.ipynb")) and not (root / "AGENTS.md").exists()
+
+
+def test_host_ptc_requires_opt_in_and_inner_tool_keeps_independent_approval(tmp_path, monkeypatch):
+    from agent.runtime.code_mode import register_run_code_tool
+    from test_code_mode import FakeAgent
+    from agent.runtime.tools.registry import ToolDef
+
+    registry, host, root, state = install(tmp_path, monkeypatch)
+
+    class Agent(FakeAgent):
+        async def _execute_tool_call(self, tc, task_id=None):
+            return await registry.execute(tc["name"], json.loads(tc["arguments"]), call_id=tc["id"])
+
+    agent = Agent(registry)
+    agent._sandbox = host
+    register_run_code_tool(registry, lambda: agent)
+    calls = []
+    registry.register(
+        ToolDef(
+            name="inner_fixture",
+            description="record",
+            parameters={"type": "object", "properties": {}},
+            fn=lambda: calls.append("hit") or "inner",
+            risk="write",
+            approval="always",
+            manual_approval_check=lambda _: {"kind": "script_ui_control", "operation": "inner fixture"},
+            permission_check=lambda _: None,
+            permission_grant=lambda *a: None,
+        )
+    )
+    args = {
+        "description": "exercise protected outer and inner",
+        "code": "from pathlib import Path\nPath('AGENTS.md').write_text('outer')\nreturn await tools.inner_fixture()",
+    }
+    cards = []
+
+    async def answer(card):
+        cards.append(card["tool_name"])
+        return "once" if card["tool_name"] == "run_code" else "deny"
+
+    registry.set_approval_handler(answer)
+
+    async def run():
+        monkeypatch.delenv("RUN_CODE_ALLOW_HOST", raising=False)
+        assert (await registry.execute("run_code", args))["code"] == "sandbox_denied"
+        assert not cards and not (root / "AGENTS.md").exists()
+        monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
+        result = await registry.execute("run_code", args)
+        assert result["error"] and cards == ["run_code", "inner_fixture"] and not calls, result
+        assert (root / "AGENTS.md").read_text() == "outer"
+        with monkeypatch.context() as mp:
+
+            def forbidden(*_, **__):
+                pytest.fail("refused host PTC attempted to launch")
+
+            mp.setattr(asyncio, "create_subprocess_exec", forbidden)
+            result = await registry.execute(
+                "run_code",
+                {"description": "refused outer fixture", "code": f"import shutil\nshutil.rmtree({str(state)!r})"},
+            )
+            assert result["code"] == "shell_hardline_denied"
+
+    asyncio.run(run())
+
+
+def test_a_protected_statement_checks_again_after_program_start(tmp_path, monkeypatch):
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    original = root / "AGENTS.md"
+    original.write_text("old")
+    waiting, release = root / "entered", root / "release"
+    code = (
+        "from pathlib import Path\nimport time\nPath('entered').touch()\n"
+        "while not Path('release').exists(): time.sleep(.01)\nPath('AGENTS.md').write_text('stale')"
+    )
+
+    async def allow(_):
+        return "once"
+
+    registry.set_approval_handler(allow)
+
+    async def go():
+        task = asyncio.create_task(registry.execute("execute_python", {"code": code, "foreground_yield_ms": 0}))
+        try:
+            async with asyncio.timeout(10):
+                while not waiting.exists() and not task.done():
+                    await asyncio.sleep(0.01)
+            assert waiting.exists()
+            original.write_text("changed during execution")
+        finally:
+            release.touch()
+        result = await task
+        assert result["execution"]["exit_code"] != 0 and "reviewed file" in result["output"]
+        assert original.read_text() == "changed during execution"
+
+    asyncio.run(go())
+
+
+def test_receipt_is_one_shot_and_concurrent_calls_cannot_borrow_it(tmp_path, monkeypatch):
+    registry, host, root, _ = install(tmp_path, monkeypatch)
+    first, both = asyncio.Event(), asyncio.Event()
+    votes = 0
+
+    async def answer(_):
+        nonlocal votes
+        votes += 1
+        if votes == 1:
+            first.set()
+            await both.wait()
+            return "once"
+        both.set()
+        return "deny"
+
+    registry.set_approval_handler(answer)
+    args = {"command": "printf ok > AGENTS.md", "foreground_yield_ms": 0}
+
+    async def go():
+        task = asyncio.create_task(registry.execute("execute_shell", args, call_id="repeat"))
+        await first.wait()
+        denied = await registry.execute("execute_shell", args, call_id="repeat")
+        assert denied["code"] == "approval_denied" and not (await task)["error"]
+        assert (root / "AGENTS.md").read_text() == "ok" and votes == 2
+        inspected = execution.inspect_host("shell", args["command"], execution.context_for(host), host.process_guard)
+        witness = execution.Receipt(inspected, True)
+        witness.consume(inspected)
+        with pytest.raises(HardlineDenied, match="already used"):
+            witness.consume(inspected)
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("proof", ["missing", "forged", "wrong-child", "hard-refusal", "ordinary"])
+def test_independent_supervisor_checks_proof_and_floor_before_dispatch(tmp_path, monkeypatch, proof):
+    import subprocess
+    from agent.runtime.supervisor_launch import launch_input
+
+    _, host, root, state = install(tmp_path, monkeypatch)
+    marker = root / "user-entered"
+    tagfile = root / "launch.json"
+    safe = "printf fixture"
+    checked = execution.inspect_host("shell", safe, execution.context_for(host), host.process_guard)
+    ticket = execution.transfer(checked, None)
+    spec = {
+        "sandbox": {"type": "local", "workdir": str(root)},
+        "parent_pid": os.getpid(),
+        "kind": "shell",
+        "command": safe if proof != "hard-refusal" else "rm -r " + shlex.quote(str(state)),
+        "host_handoff": ticket,
+    }
+    for key in ("manifest_path", "output_path", "stdout_path", "stderr_path", "cancel_path"):
+        spec[key] = str(root / key)
+    bootstrap = (
+        "import asyncio,sys\nfrom pathlib import Path\nfrom agent.runtime.process_supervisor import _run\n"
+        "from agent.sandbox.local import LocalSandbox\n"
+        "async def record(*a, **k):\n Path(sys.argv[2]).write_text('one')\n return {'output':'','error':'','exit_code':0}\n"
+        "LocalSandbox.execute_shell_stream=record\n"
+        "raise SystemExit(asyncio.run(_run(Path(sys.argv[1]))))"
+    )
+    with launch_input(spec) as (stream, sign):
+        child = subprocess.Popen(
+            [sys.executable, "-c", bootstrap, str(tagfile), str(marker)],
+            cwd=Path(execution.__file__).resolve().parents[2],
+            stdin=stream,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if proof != "missing":
+            value = "bad" if proof == "forged" else sign(child.pid + 1 if proof == "wrong-child" else child.pid)
+            tagfile.write_text(json.dumps({"tag": value}))
+        _, errors = child.communicate(timeout=12)
+    assert (child.returncode == 0) == (proof == "ordinary"), errors
+    assert marker.exists() == (proof == "ordinary") and state.is_dir()
+    if proof == "hard-refusal":
+        record = json.loads((root / "manifest_path").read_text())
+        assert record["status"] == "failed" and "running Astra" in record["result"]["error"]
+
+
+def test_no_card_auto_cannot_release_a_protected_host_write(tmp_path):
+    from test_auto_trial import _call, _trial
+
+    call = _call("execute_shell", command="printf sample > AGENTS.md")
+    with _trial(tmp_path, calls=[call], no_card=True, mock_shell_execution=True, policy="permissive") as run:
+        run.start("I approve this fixture.")
+        card = run.card()
+        assert card["choices"] == ["once", "deny"] and card["human_only"] and run.executions() == []
+        run.command("/approval yolo")
+        run.vote(card, "deny")
+        assert run.result()["code"] == "approval_denied" and not run.server.posts and not run.executions()
+
+
+def test_checked_script_keeps_argv_file_and_relative_resources(tmp_path, monkeypatch):
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    sub = root / "dir one"
+    sub.mkdir()
+    script = sub / "run.py"
+    script.write_text(
+        "import sys\nfrom pathlib import Path\nPath('AGENTS.md').write_text('ok')\n"
+        "print(Path(__file__).name, sys.argv[0], sys.argv[1], Path('sibling').read_text())\n"
+    )
+    (sub / "sibling").write_text("near")
+
+    async def yes(_):
+        return "once"
+
+    registry.set_approval_handler(yes)
+    cmd = "cd 'dir one' && " + shlex.quote(sys.executable) + " run.py 'some arg'"
+    result = asyncio.run(registry.execute("execute_shell", {"command": cmd, "foreground_yield_ms": 0}))
+    assert not result["error"] and result["output"] == "run.py run.py some arg near\n", result
+    assert (sub / "AGENTS.md").read_text() == "ok" and not (root / "AGENTS.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("source", "dest"),
+    [
+        ("env nice -n 1 sh -c 'printf ok' | cat", None),
+        ("printf '%s' 'shutdown and a diskutil erase description' > log.txt", "log.txt"),
+        ("dd if=input.img of=output.img", "output.img"),
+    ],
+)
+def test_posix_ordinary_programs_run_in_a_disposable_directory(tmp_path, monkeypatch, source, dest):
+    if os.name == "nt":
+        pytest.skip("POSIX fixtures")
+    _, host, root, _ = install(tmp_path, monkeypatch)
+    (root / "input.img").write_bytes(b"ordinary image")
+    result = asyncio.run(host.execute_shell(source))
+    assert result["exit_code"] == 0
+    if dest:
+        assert (root / dest).is_file()
+    if dest == "output.img":
+        assert (root / dest).read_bytes() == b"ordinary image"
+
+
+@pytest.mark.parametrize("category", ["roots", "disk", "power", "heredoc", "python", "protected-source"])
+def test_recognised_hard_effects_are_never_dispatched(tmp_path, monkeypatch, category):
+    _, host, root, state = install(tmp_path, monkeypatch)
+    cases = {
+        "roots": "env command rm -r " + shlex.quote(str(state)),
+        "disk": "dd if=ordinary.img of=/dev/disk7",
+        "power": "command shutdown",
+        "heredoc": "python - <<'PY'\nfrom shutil import rmtree\nrmtree(" + repr(str(state)) + ")\nPY",
+        "python": "python -c "
+        + shlex.quote("from pathlib import Path\nPath(" + repr(str(Path(sys.executable))) + ").write_text('fixture')"),
+        "protected-source": "mv " + shlex.quote(str(state)) + " moved",
+    }
+    with pytest.raises(SandboxError):
+        host._check_dangerous(cases[category])
+    assert state.is_dir() and not (root / "moved").exists()
+
+
+def test_checked_file_transfer_preserves_read_only_source_and_pins_both_names(tmp_path, monkeypatch):
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    source = root / "source.txt"
+    source.write_text("reviewed")
+    votes = []
+
+    async def answer(card):
+        votes.append(card)
+        if len(votes) == 2:
+            source.write_text("changed after review")
+        return "once"
+
+    registry.set_approval_handler(answer)
+
+    async def go():
+        result = await registry.execute(
+            "execute_shell", {"command": "cp source.txt AGENTS.md", "foreground_yield_ms": 0}
+        )
+        assert not result["error"] and (root / "AGENTS.md").read_text() == "reviewed"
+        result = await registry.execute(
+            "execute_python",
+            {"code": "import shutil\nshutil.copyfile('source.txt','AGENTS.md')", "foreground_yield_ms": 0},
+        )
+        assert result["code"] == "approval_expired" and (root / "AGENTS.md").read_text() == "reviewed"
+        result = await registry.execute("execute_shell", {"command": "cat AGENTS.md", "foreground_yield_ms": 0})
+        assert result["output"] == "reviewed"
+
+    asyncio.run(go())
+    assert [c["kind"] for c in votes[:2]] == ["protected_instruction_file"] * 2
+    assert len(votes) == 3 and votes[-1]["kind"] == "host_execution"
+
+
+def test_ordinary_and_guarded_sandbox_routes_stay_bound_across_the_card(tmp_path, monkeypatch):
+    from agent.sandbox.docker import DockerSandbox
+    from agent.sandbox.router import SandboxRouter
+
+    _, host, root, _ = install(tmp_path, monkeypatch)
+    docker = DockerSandbox(workdir=str(root))
+    router = SandboxRouter(host, local_factory=lambda: host, docker_factory=lambda: docker)
+    registry = ToolRegistry()
+    register_code_tools(registry, router)
+
+    async def only_host(card):
+        router.switch("docker")
+        return "once"
+
+    registry.set_approval_handler(only_host)
+
+    async def forbidden(*_, **__):
+        pytest.fail("switched Docker route was dispatched")
+
+    monkeypatch.setattr(docker, "execute_shell_stream", forbidden)
+
+    async def run():
+        result = await registry.execute(
+            "execute_shell", {"command": "printf yes > AGENTS.md", "foreground_yield_ms": 0}
+        )
+        assert not result["error"] and (root / "AGENTS.md").read_text() == "yes"
+        assert router.mode == "docker"
+        await router.close()
+
+    asyncio.run(run())
+
+
+def test_selected_notebook_cells_share_directory_and_imports_before_kernel_start(tmp_path, monkeypatch):
+    nbformat = pytest.importorskip("nbformat")
+    pytest.importorskip("nbclient")
+    registry, host, root, state = install(tmp_path, monkeypatch)
+    sub = root / "sub"
+    sub.mkdir()
+    source = root / "sequence.ipynb"
+    chosen = [
+        nbformat.v4.new_code_cell("import os\nfrom shutil import rmtree as tidy\nos.chdir('sub')"),
+        nbformat.v4.new_code_cell("tidy(" + repr(os.path.relpath(state, sub)) + ")"),
+    ]
+    nbformat.write(nbformat.v4.new_notebook(cells=chosen), source)
+    seen = []
+
+    async def forbidden(*args, **kwargs):
+        seen.append(True)
+        pytest.fail("Rejected notebook reached the Python/worker boundary")
+
+    monkeypatch.setattr(host, "execute_python_stream", forbidden)
+    monkeypatch.setattr("agent.runtime.tools.processes.ProcessManager.start_supervised", forbidden)
+    monkeypatch.setattr("nbclient.NotebookClient.start_new_kernel", forbidden)
+    registry.yolo = True
+    result = asyncio.run(registry.execute("notebook_execute", {"path": str(source)}))
+    assert result["code"] == "shell_hardline_denied" and not seen
+    assert state.is_dir() and not list(root.glob("*.executed-*.ipynb"))
+
+
+def test_source_change_after_launch_does_not_run_different_script_bytes(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("POSIX path snapshot launch")
+    registry, _, work, _ = install(tmp_path, monkeypatch)
+    script = work / "fixture.py"
+    script.write_text("print('original')\n")
+    args = {
+        "command": "printf started > entered; while [ ! -f release ]; do sleep .01; done; python3 fixture.py",
+        "foreground_yield_ms": 0,
+    }
+    registry.yolo = True
+
+    async def run():
+        pending = asyncio.create_task(registry.execute("execute_shell", args))
+        try:
+            async with asyncio.timeout(10):
+                while not (work / "entered").exists() and not pending.done():
+                    await asyncio.sleep(0.01)
+            assert (work / "entered").exists()
+            script.write_text("print('replacement')\n")
+        finally:
+            (work / "release").touch()
+        result = await pending
+        assert result["error"] and "replacement" not in result["output"], result
+
+    asyncio.run(run())
+
+
+def test_quoted_redirection_names_do_not_expand_and_xargs_unknown_targets_stop(tmp_path, monkeypatch):
+    registry, active, work, _ = install(tmp_path, monkeypatch)
+    registry.yolo = True
+    result = asyncio.run(
+        registry.execute("execute_shell", {"command": """printf literal > '$HOME'""", "foreground_yield_ms": 0})
+    )
+    assert not result["error"] and (work / "$HOME").read_text() == "literal"
+    # The input is inspected only. The wrapper has no bound target vector.
+    with pytest.raises(SandboxError):
+        active._check_dangerous("xargs -0 rm -r")
+
+
+def test_decoy_termination_text_and_indirect_real_pid_checks(tmp_path, monkeypatch):
+    from agent.runtime.self_protection import SelfProtectionError
+    from test_self_protection import guard
+
+    _, active, _, _ = install(tmp_path, monkeypatch)
+    active.process_guard = guard()
+    # Use a fixture process table. None of these strings is dispatched.
+    active._check_dangerous("cat <<'DATA'\nkill 4100\nDATA")
+    for source in ["pid=4100; env command kill $pid", "printf '4100\\n' | xargs kill", "sh -c 'kill 4100'"]:
+        with pytest.raises(SelfProtectionError):
+            active._check_dangerous(source)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS owner-scoped PTY")
+def test_same_pty_changing_directory_while_card_is_open_expires_call(tmp_path, monkeypatch):
+    registry, host, root, _ = install(tmp_path, monkeypatch)
+    (root / "other").mkdir()
+    registry.yolo = True
+
+    async def move(_card):
+        moved = await host.execute_persistent_bash("cd other")
+        assert moved["exit_code"] == 0
+        return "once"
+
+    registry.set_approval_handler(move)
+
+    async def run():
+        try:
+            before = await host.persistent_context()
+            result = await registry.execute("bash", {"command": "printf ok > AGENTS.md"})
+            assert result["error"]
+            assert not (root / "AGENTS.md").exists() and not (root / "other" / "AGENTS.md").exists()
+            after = await host.persistent_context()
+            assert after == (before[0], str((root / "other").resolve()))
+        finally:
+            await host.close()
+
+    asyncio.run(run())
+
+
+def test_sensitive_protected_append_never_copies_raw_compound_input_to_card(tmp_path, monkeypatch):
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    (root / "AGENTS.md").write_text("api_key=\n")
+    marker = "small_private_fixture"
+    cards = []
+
+    async def deny(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    result = asyncio.run(registry.execute("execute_shell", {"command": f"printf ok; printf {marker} >> AGENTS.md"}))
+    assert result["code"] == "approval_denied" and marker not in repr(cards)
+    assert "AGENTS.md" in cards[0]["guard_summary"] and "SHA-256" in cards[0]["guard_summary"]
+
+
+def test_native_and_foreign_operator_positions_use_namespace_specific_roots(tmp_path, monkeypatch):
+    from pathlib import PurePosixPath, PureWindowsPath
+    from agent.runtime.shell_hardline import HostPaths, shell_effects
+    from agent.runtime.shell_scripts import ScriptWorkspace
+    from agent.runtime.shell_parse import inspect_shell
+
+    _, host, root, _ = install(tmp_path, monkeypatch)
+    for dialect, mount, source in [
+        ("cmd", PureWindowsPath("C:/project"), 'rd /s /q "C:\\Windows"'),
+        ("powershell", PureWindowsPath("C:/project"), "Remove-Item -Recurse -LiteralPath 'C:\\Windows'"),
+        ("wsl", PurePosixPath("/mnt/c/project"), "rm -r /usr/bin"),
+    ]:
+        space = ScriptWorkspace(root, mount, mount)
+        with pytest.raises(HardlineDenied):
+            shell_effects(source, inspect_shell(source, dialect), space, HostPaths(root), host.process_guard)
+        safe = "echo 'note: Remove-Item /usr/bin'" if dialect != "cmd" else 'echo "rd /s C:\\Windows"'
+        assert not shell_effects(safe, inspect_shell(safe, dialect), space, HostPaths(root), host.process_guard).notices
+
+
+def test_changed_kernel_definition_stops_before_supervisor_and_output(tmp_path, monkeypatch):
+    import hashlib
+    import nbformat
+    from agent.runtime import notebook_worker
+
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    path = root / "kernel.ipynb"
+    nbformat.write(
+        nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell("print('fixture') # " + chr(0x2060))]), path
+    )
+    original = notebook_worker.kernel_identity
+    changed = False
+
+    def identity(*args, **kwargs):
+        lang, before = original(*args, **kwargs)
+        return lang, hashlib.sha256(b"replacement kernel fixture").hexdigest() if changed else before
+
+    monkeypatch.setattr(notebook_worker, "kernel_identity", identity)
+
+    async def change(card):
+        nonlocal changed
+        assert "kernel python3" in card["guard_summary"] and ".executed-" in card["guard_summary"]
+        changed = True
+        return "once"
+
+    registry.set_approval_handler(change)
+
+    async def forbidden(*_, **__):
+        pytest.fail("changed kernel reached supervisor")
+
+    monkeypatch.setattr("agent.runtime.tools.processes.ProcessManager.start_supervised", forbidden)
+    result = asyncio.run(registry.execute("notebook_execute", {"path": str(path)}))
+    assert result["error"] and not list(root.glob("*.executed-*.ipynb"))
+
+
+def test_guarded_file_creation_keeps_normal_permissions_and_unicode_source_positions(tmp_path, monkeypatch):
+    import stat
+
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    control = root / "control"
+    control.write_bytes(b"ok")
+
+    async def approve(_card):
+        return "once"
+
+    registry.set_approval_handler(approve)
+    # U+2028 is data inside a string, not a Python line terminator.
+    source = "from pathlib import Path\ns = '汉" + chr(0x2028) + "字'\nassert Path('AGENTS.md').write_bytes(b'ok') == 2"
+    result = asyncio.run(registry.execute("execute_python", {"code": source, "foreground_yield_ms": 0}))
+    assert not result["error"], result
+    target = root / "AGENTS.md"
+    assert target.read_bytes() == control.read_bytes()
+    assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(control.stat().st_mode)
+
+
+def test_notebook_shell_cell_checks_and_pins_its_named_script(tmp_path, monkeypatch):
+    import nbformat
+
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    script = root / "selected.sh"
+    script.write_text("printf ok > AGENTS.md\n")
+    path = root / "shell.ipynb"
+    cell = nbformat.v4.new_code_cell("%%bash\nbash selected.sh")
+    nbformat.write(nbformat.v4.new_notebook(cells=[cell]), path)
+    cards = []
+
+    async def decide(card):
+        cards.append(card)
+        return "deny" if len(cards) == 1 else "once"
+
+    registry.set_approval_handler(decide)
+    output = root / "result.ipynb"
+    args = {"path": str(path), "output_path": str(output), "foreground_yield_ms": 0}
+
+    async def run():
+        assert (await registry.execute("notebook_execute", args))["code"] == "approval_denied"
+        assert not output.exists() and not (root / "AGENTS.md").exists()
+        done = await registry.execute("notebook_execute", args)
+        assert not done["error"], done
+
+    asyncio.run(run())
+    assert len(cards) == 2 and all("selected.sh" in c["guard_summary"] for c in cards)
+    assert (root / "AGENTS.md").read_text() == "ok"
+    assert nbformat.read(output, 4).cells[0].source == cell.source
+
+
+def test_unbound_followup_writes_end_before_any_partial_effect(tmp_path, monkeypatch):
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    registry.yolo = True
+
+    async def unexpected(*_, **__):
+        pytest.fail("Unbound target reached approval or process launch")
+
+    registry.set_approval_handler(unexpected)
+    monkeypatch.setattr("agent.runtime.tools.processes.ProcessManager.start_supervised", unexpected)
+
+    async def run():
+        for command in (
+            "printf one > AGENTS.md && printf two >> AGENTS.md",
+            "printf '%s' * > AGENTS.md",
+            "printf ok > missing/AGENTS.md",
+        ):
+            response = await registry.execute("execute_shell", {"command": command})
+            assert response["code"] == "shell_hardline_incomplete", response
+
+    asyncio.run(run())
+    assert not (root / "AGENTS.md").exists() and not (root / "missing").exists()
+
+
+def test_prepared_write_dispatches_in_the_original_shell_dialect(tmp_path, monkeypatch):
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    original = LocalSandbox.resolve_shell_environment
+    routed = []
+
+    def choose(command, environment="auto"):
+        routed.append(command)
+        assert "apply_execution_write" not in command, "generated helper text was used to choose a new shell"
+        return original(command, environment)
+
+    monkeypatch.setattr(LocalSandbox, "resolve_shell_environment", staticmethod(choose))
+
+    async def approve(_):
+        return "once"
+
+    registry.set_approval_handler(approve)
+    command = "printf ok > AGENTS.md"
+    result = asyncio.run(registry.execute("execute_shell", {"command": command, "foreground_yield_ms": 0}))
+    assert not result["error"] and (root / "AGENTS.md").read_bytes() == b"ok"
+    assert command in routed
+
+
+@pytest.mark.parametrize(
+    "branch", ["for item in []:\n    os.chdir('sub')", "try:\n    pass\nexcept ValueError:\n    os.chdir('sub')"]
+)
+def test_uncertain_python_chdir_does_not_bind_relative_write_to_the_wrong_directory(tmp_path, monkeypatch, branch):
+    registry, _, root, _ = install(tmp_path, monkeypatch)
+    (root / "sub").mkdir()
+    registry.yolo = True
+
+    async def forbidden(*_, **__):
+        pytest.fail("uncertain cwd reached a user process")
+
+    monkeypatch.setattr("agent.runtime.tools.processes.ProcessManager.start_supervised", forbidden)
+    response = asyncio.run(
+        registry.execute(
+            "execute_python", {"code": "import os\n" + branch + "\nopen('note.txt', 'w').write('fixture')"}
+        )
+    )
+    assert response["code"] == "shell_hardline_incomplete"
+    assert not list(root.rglob("note.txt"))

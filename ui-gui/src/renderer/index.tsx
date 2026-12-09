@@ -33,7 +33,7 @@ import { EFFORTS } from "./efforts.js";
 import { JobsPanel } from "./jobs-page.js";
 import { ActivityPanel } from "./activity-page.js";
 import { MemoryPanel } from "./memory-page.js";
-import { ApprovalRules } from "./approval-rules.js";
+import { PermissionsDialog } from "./permissions-dialog.js";
 import { approvalTierChoices } from "./approval-tier.js";
 import { usageStatus } from "./usage-view.js";
 import { voiceAnswer, voiceButton, voiceNotice, withVoiceOptions } from "./voice-state.js";
@@ -318,6 +318,8 @@ function App() {
     return state || create();
   };
   const openSessionSettings = async (next: "models" | "model-picker" | "permissions" | "persona") => {
+    // Viewing permissions should not start a dormant runtime or its startup probes.
+    if (next === "permissions" && !window.astra.remote) { setModal(next); return; }
     try { if (await ensureSession()) setModal(next); } catch (e) { fail(e); }
   };
   // Asking for the status makes the backend read the settings file again, so the panel shows what is saved now.
@@ -606,13 +608,21 @@ function App() {
       workspaces: { ...old.workspaces, [`${state.mode}:${state.session}`]: state.workspace } }));
   }, [state?.session, state?.mode, state?.workspace, state?.status, state?.isDraft, preview?.session_id]);
   useEffect(() => { if (state?.info.task_status?.task?.finished_at) refresh(); }, [state?.info.task_status?.task?.finished_at]);
+  const permissionMode = preview?.mode || state?.mode || "work";
+  // Installation metadata is available from the personal runtime even on a blank page.
+  const permissionDefinition = (state?.info.local_mode_info ?? personal?.info.local_mode_info)?.definition;
   const changeMode = async (mode: string) => {
-    setModal(undefined);
-    if (state?.mode !== "work" && mode !== "work") return;
-    const selected = modeCommand(mode === "work" ? state?.mode || "work" : mode, localDefinition);
-    if (!selected) { fail("当前安装未提供这个模式。"); return; }
-    if (mode === "work" && state && state.mode !== "work") await command(`${selected} leave`);
-    else if (mode !== "work") await command(mode === "bar" ? selected : `${selected} new`);
+    if (mode === permissionMode || (permissionMode !== "work" && mode !== "work")) return;
+    try {
+      const rt = await ensureSession();
+      if (!rt) return;
+      setModal(undefined);
+      const definition = rt.info.local_mode_info ? rt.info.local_mode_info.definition : permissionDefinition;
+      const selected = modeCommand(mode === "work" ? permissionMode : mode, definition);
+      if (!selected) { fail("当前安装未提供这个模式。"); return; }
+      const value = mode === "work" ? `${selected} leave` : mode === "bar" ? selected : `${selected} new`;
+      await command(value, rt);
+    } catch (error) { fail(error); }
   };
   const sessionAction = async (entry: SessionEntry, action: SessionAction) => {
     const sessionKey = `${entry.mode}:${entry.name}`;
@@ -797,17 +807,12 @@ function App() {
       setModal(undefined); browse(entry);
     }}/></Modal>}
     {modal === "voice" && <VoiceSettings status={voiceStatus} ready={state?.status === "ready"} run={cmd => { void send({ type: "command", cmd }); }} close={() => setModal(undefined)}/>}
-    {modal === "permissions" && <Modal title="权限与对话模式" close={() => setModal(undefined)}><div className="form"><h3>工具审批</h3><p className="muted small">控制工具操作是否需要你确认。</p>
-      <div className="choice-grid">{approvalTierChoices.map(option => <button key={option.tier} disabled={state?.status !== "ready"}
-        aria-pressed={approvalTier === option.tier} className={approvalTier === option.tier ? "selected" : ""}
-        onClick={() => { setModal(undefined); void command(option.command); }}>
-        <strong>{option.label}</strong><small>{option.description}</small>
-      </button>)}</div>
-      {!window.astra.remote && <ApprovalRules fail={fail}/>}
-      <h3>对话模式</h3><div className="choice-grid">{modeChoices(localDefinition).map(option => <button key={option.mode} disabled={state?.status !== "ready" || !!state?.busy || option.mode === state?.mode || state?.mode !== "work" && option.mode !== "work"} aria-pressed={option.mode === (state?.mode || "work")} onClick={() => { void changeMode(option.mode); }}><strong>{option.label}</strong><small>{option.description}</small></button>)}</div>
-      {state?.mode && state.mode !== "work" && <p className="muted small">先返回通用模式，再选择其他模式。</p>}
-      <button className="text-button" onClick={() => showCommands(commandModes.find(mode => mode.mode === state?.mode)?.command || "")}>查看{commandModes.find(mode => mode.mode === state?.mode)?.label || "全部"}模式指令 <ChevronRight size={14}/></button>
-    </div></Modal>}
+    {modal === "permissions" && <PermissionsDialog key={JSON.stringify([active, preview?.session_id, state?.session, state?.mode, responseVersions?.branch_id])} state={preview ? undefined : state}
+      contextLabel={preview?.session_id || workspace} connect={() => { void ensureSession().catch(fail); }} close={() => setModal(undefined)} command={value => { void command(value); }} fail={fail}>{leave => <>
+      <h3>对话模式</h3><div className="choice-grid">{modeChoices(permissionDefinition).map(option => <button key={option.mode} disabled={(!preview && !!state?.busy) || option.mode === permissionMode || (permissionMode !== "work" && option.mode !== "work")} aria-pressed={option.mode === permissionMode} onClick={() => leave(() => { void changeMode(option.mode); })}><strong>{option.label}</strong><small>{option.description}</small></button>)}</div>
+      {permissionMode !== "work" && <p className="muted small">先返回通用模式，再选择其他模式。</p>}
+      <button className="text-button" onClick={() => leave(() => showCommands(commandModes.find(mode => mode.mode === permissionMode)?.command || ""))}>查看{commandModes.find(mode => mode.mode === permissionMode)?.label || "全部"}模式指令 <ChevronRight size={14}/></button>
+    </>}</PermissionsDialog>}
     {modal === "settings" && <Modal title="设置" close={() => setModal(undefined)}><div className="form"><h3>外观</h3><div className="theme-choices">{[{ name: "system", label: "跟随系统", icon: Monitor }, { name: "light", label: "浅色", icon: Sun }, { name: "dark", label: "深色", icon: Moon }].map(t => <button key={t.name} className={prefs.theme === t.name ? "selected" : ""} onClick={() => savePrefs({ theme: t.name })}><t.icon size={18}/>{t.label}</button>)}</div><div className="theme-grid">{DESKTOP_THEME_NAMES.filter(name => !(PLAIN_THEMES as readonly string[]).includes(name)).map(name => { const theme = desktopTheme(name); return <button key={name} aria-pressed={prefs.theme === name} className={prefs.theme === name ? "selected" : ""} onClick={() => savePrefs({ theme: name })}><span className="theme-swatch" aria-hidden="true" style={{ background: theme.colors["--bg"], borderColor: theme.colors["--frame"] }}>{["--accent", "--accent-2", "--value"].map(key => <i key={key} style={{ background: theme.colors[key] }}/>)}</span><span>{theme.label}</span></button>; })}</div>
       <label className="option"><input type="checkbox" checked={prefs.timeline} onChange={e => savePrefs({ timeline: e.target.checked })}/>显示消息时间</label>
       <MemoryReviewSettings status={reviewStatus} ready={sessionReady} models={state?.info.model_info?.models} run={cmd => { void send({ type: "command", cmd }); }} review={() => { setModal(undefined); void command("/memory proposals"); }}/>

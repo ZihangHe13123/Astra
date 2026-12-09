@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
+from pathlib import Path
 import re
 import sys
 import uuid
 from collections.abc import Callable
 
 from ..runtime.process_env import hidden_process_creationflags
+from .pty_process import read_shell_process
 
 
 OutputCallback = Callable[[str, str], None]
@@ -24,6 +27,26 @@ _CANCEL_RESET_MESSAGE = (
     "directory and environment.]"
 )
 _STARTUP_TIMEOUT_SECONDS = 10
+
+
+from typing import Protocol
+
+
+class ShellInput(Protocol):
+    def write(self, data: bytes, /) -> None: ...
+    async def drain(self) -> None: ...
+    def close(self) -> None: ...
+
+
+class ShellProcess(Protocol):
+    @property
+    def stdin(self) -> ShellInput | None: ...
+    @property
+    def stdout(self) -> asyncio.StreamReader | None: ...
+    @property
+    def returncode(self) -> int | None: ...
+    def kill(self) -> None: ...
+    async def wait(self) -> int: ...
 
 
 class PersistentWslShell:
@@ -49,10 +72,13 @@ class PersistentWslShell:
         self._timeout = timeout
         self._max_output_bytes = max(1, max_output_bytes)
         self._environment = environment
-        self._process: asyncio.subprocess.Process | None = None
+        self._process: ShellProcess | None = None
         self._pending = b""
         self._lock = asyncio.Lock()
         self._closed = False
+        self._generation = ""
+        self._shell_pid = 0
+        self._shell_started = ""
         self._output_truncated = False
         # A cancelled call returns nothing, so the next result reports its reset.
         self._cancel_reset_unreported = False
@@ -62,10 +88,8 @@ class PersistentWslShell:
             return {"creationflags": hidden_process_creationflags()}
         return {}
 
-    async def _spawn(self) -> None:
-        if self._closed:
-            raise RuntimeError("persistent bash shell is closed")
-        process = await asyncio.create_subprocess_exec(
+    async def _start_process(self) -> ShellProcess:
+        return await asyncio.create_subprocess_exec(
             *self._command,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -73,6 +97,11 @@ class PersistentWslShell:
             cwd=self._workdir,
             **self._creation_kwargs(),
         )
+
+    async def _spawn(self) -> None:
+        if self._closed:
+            raise RuntimeError("persistent bash shell is closed")
+        process = await self._start_process()
         self._process = process
         self._pending = b""
         marker = self._marker()
@@ -98,6 +127,41 @@ class PersistentWslShell:
         if status != 0:
             await self._terminate_locked()
             raise RuntimeError(f"persistent bash shell initialization failed (exit code {status})")
+
+        identity_marker = self._marker()
+        await self._write(f"builtin printf '\\n{identity_marker}%s\\n' \"$$\"\n")
+        _, self._shell_pid = await asyncio.wait_for(self._read_until_marker(identity_marker), _STARTUP_TIMEOUT_SECONDS)
+        self._generation = uuid.uuid4().hex
+        self._shell_started = ""
+
+    async def _context_locked(self) -> tuple[str, str | None]:
+        if self._process is None or self._process.returncode is not None:
+            await self._spawn()
+        if self._environment == "wsl" and sys.platform == "win32":
+            # Query the kernel in the selected distro, outside the user-controlled interactive shell.
+            prefix = self._command[:self._command.index("--")]
+            proc = await asyncio.create_subprocess_exec(*prefix, "--exec", "/usr/bin/readlink", "-z",
+                f"/proc/{self._shell_pid}/cwd", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                **self._creation_kwargs())
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), 3)
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            cwd = os.fsdecode(out[:-1]) if proc.returncode == 0 and out.endswith(b"\0") else None
+        else:
+            identity = await asyncio.to_thread(read_shell_process, self._shell_pid)
+            cwd = identity.cwd if identity else None
+            if identity is not None:
+                if Path(identity.executable).name != "bash" or (self._shell_started and identity.start_token != self._shell_started):
+                    raise ValueError("Persistent Bash owner changed before dispatch")
+                self._shell_started = identity.start_token
+        return self._generation, cwd
+
+    async def execution_context(self):
+        async with self._lock:
+            return await self._context_locked()
 
     @staticmethod
     def _marker() -> str:
@@ -201,7 +265,7 @@ class PersistentWslShell:
             pass
 
     @staticmethod
-    async def _reap(process: asyncio.subprocess.Process) -> None:
+    async def _reap(process: ShellProcess) -> None:
         """Reap a process killed by the synchronous lifecycle bridge."""
         try:
             await asyncio.wait_for(process.wait(), timeout=2)
@@ -242,10 +306,17 @@ class PersistentWslShell:
         self,
         command: str,
         on_output: OutputCallback | None = None,
+        *, preflight=None,
     ) -> dict:
         if not command.strip():
             raise ValueError("command must be a non-empty string")
         async with self._lock:
+            if preflight is not None:
+                context = await self._context_locked()
+                command = await preflight(context)
+                if (self._process is None or self._process.returncode is not None
+                        or await self._context_locked() != context):
+                    raise ValueError("Persistent Bash changed before dispatch")
             unfinished: list[bytearray] = []
             marker = self._marker()
             try:

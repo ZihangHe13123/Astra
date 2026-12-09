@@ -333,6 +333,7 @@ class MCPManager:
         return ""
 
     async def load(self, registry: ToolRegistry) -> None:
+        registry.safety_config_paths.add(self.config_path.absolute())
         self._registry = registry
         self.config_warnings = []
         if not self._project_config_allowed:
@@ -545,6 +546,7 @@ class MCPManager:
         if self._background_task is not None and not self._background_task.done():
             return self._background_task
         self._closed = False
+        registry.safety_config_paths.add(self.config_path.absolute())
         self._registry = registry
         self._replace_statuses([MCPServerStatus("startup", "connecting")])
         self._background_task = asyncio.create_task(

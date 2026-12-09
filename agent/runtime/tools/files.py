@@ -20,24 +20,35 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from itertools import zip_longest
 from pathlib import Path, PurePath
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
+from ..approved_file_write import BoundFile, Change, publish
+from ..protected_files import installation_paths, protected_kind, safety_keys
+from ..unicode_guard import guarded_excerpt, render_hidden_unicode_preview, sensitive_approval_text
 from ..paths import state_path
 from ..tool_execution import PartialResult
 from ..tool_failure import ToolFailure
-from ..file_checkpoints import FileCheckpointStore
+from ..file_checkpoints import FileCheckpointStore, RestorePlan
+from agent.sandbox.capabilities import capabilities_of
+from .. import approval_policy, review_sources
 from ..turn_change_store import current_turn_change_store
+from .file_staging import FileStaging
 from .file_patch import (
     PatchError,
     PatchFormatError,
     apply_patch as apply_file_patch,
     parse_patch,
+    plan_patch,
     patch_summary,
 )
 from .registry import (
     ToolRegistry,
+    PermissionArguments,
+    ToolPreparationError,
     ToolDef,
     _set_tool_timeout_failure,
     approval_justification_schema,
@@ -64,6 +75,15 @@ DEFAULT_SEARCH_SKIP_DIRS = frozenset({
     "dist",
     "node_modules",
 })
+
+
+def _check_read_handle(full: Path, handle) -> None:
+    approval_policy.path_boundary(full)
+    scope = approval_policy.current()
+    if scope and scope.approved_file:
+        st = os.fstat(handle.fileno())
+        if (full, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns) != scope.approved_file:
+            raise ToolPreparationError(ToolFailure("approval_expired", "The approved file was replaced.", False))
 
 
 def _is_search_noise(part: str) -> bool:
@@ -476,6 +496,31 @@ class FileWriteTransaction:
     running_sha256: str = hashlib.sha256(b"").hexdigest()
 
 
+class PlannedEdit(NamedTuple):
+    source: bytes
+    mode: int
+    before_sha256: str
+    matched: str
+    replacement: str
+    encoded: bytes
+    has_bom: bool
+    original_text: str
+
+
+@dataclass
+class PreparedWrite:
+    paths: dict[str, Path]
+    changes: tuple[Change, ...] = ()
+    kinds: dict[str, str | None] = field(default_factory=dict)
+    private_preview: bool = False
+    prepare_only: bool = False
+    manifest_version: str = ""
+    transaction_version: tuple | None = None
+    approved: bool = False
+    consumed: bool = False
+
+
+
 def _is_unc_path(path: Path) -> bool:
     """Return whether *path* is a Windows UNC / WSL network path."""
     if os.name != "nt":
@@ -516,6 +561,7 @@ class FilesystemPolicy:
 
     def __init__(self, workspace: Path, roots: list[FilesystemRoot] | None = None):
         self.workspace = workspace.resolve()
+        self.config_path = state_path("filesystem.json")
         # Configured host roots are visibility hints, not standing permission.
         # Grants are represented as roots with ``requires_approval=False`` and
         # are revoked after once/session scope.
@@ -552,6 +598,7 @@ class FilesystemPolicy:
         policy whose user approved them.
         """
         rebound = FilesystemPolicy(Path(workdir))
+        rebound.config_path = self.config_path
         rebound.configured_roots = self.configured_roots
         rebound._resolved_unc_paths = dict(self._resolved_unc_paths)
         rebound.roots = rebound._with_workspace(self.configured_roots)
@@ -583,7 +630,9 @@ class FilesystemPolicy:
                 if not root_path.is_absolute():
                     root_path = workspace / root_path
                 roots.append(FilesystemRoot(root_path, str(item.get("mode", "ro"))))
-        return cls(workspace, roots)
+        policy = cls(workspace, roots)
+        policy.config_path = path
+        return policy
 
     @staticmethod
     def _contains(root: Path, candidate: Path) -> bool:
@@ -605,12 +654,15 @@ class FilesystemPolicy:
         self._resolved_unc_paths[key] = resolved
         return resolved
 
-    def _requested_candidate(self, path: str) -> Path:
+    def _raw_candidate(self, path: str) -> Path:
         cleaned = _clean_path(path)
         candidate = Path(cleaned).expanduser()
         if not candidate.is_absolute():
             candidate = self.workspace / candidate
-        return Path(os.path.normpath(str(candidate)))
+        return candidate
+
+    def _requested_candidate(self, path: str) -> Path:
+        return Path(os.path.normpath(self._raw_candidate(path)))
 
     def _matching_root(
         self,
@@ -660,15 +712,13 @@ class FilesystemPolicy:
         return best_item
 
     def _candidate(self, path: str) -> Path:
-        cleaned = _clean_path(path)
-        candidate = Path(cleaned).expanduser()
-        if not candidate.is_absolute():
-            candidate = self.workspace / candidate
-        return candidate.resolve()
+        return self._raw_candidate(path).resolve()
 
     def resolve(self, path: str, *, write: bool = False) -> Path:
         requested = self._requested_candidate(path)
         resolved = self._candidate(path)
+        approval_policy.path_boundary(self._raw_candidate(path))
+        approval_policy.path_boundary(resolved)
         item = self._matching_root(resolved, requested=requested)
         if item is not None:
             if write and item.mode != "rw":
@@ -825,14 +875,18 @@ def register_file_tools(
 ):
     """Register host file tools.
 
-    ``sandbox`` is retained for API compatibility but intentionally unused:
-    execution isolation belongs to Python/shell tools, while this module uses
-    the explicit filesystem policy.
+    The filesystem policy owns access. The selected backend identifies Native
+    reads whose returned data must be registered for subsequent network approval.
     """
     access = policy or FilesystemPolicy.load(workdir, config_path)
+    def native_read(_args):
+        return capabilities_of(getattr(sandbox, "current", sandbox)).direct_workspace is not None
+
     # M2 review P2: expose the resolved policy so runtime path bookkeeping can
     # unify tool-reported paths with the capture-chain identity.
+    active_write: ContextVar[PreparedWrite | None] = ContextVar("prepared_file_write", default=None)
     registry.filesystem_policy = access
+    registry.safety_config_paths.add(access.config_path)
     checkpoints = FileCheckpointStore(access.workspace)
 
     def _capture_checkpoint(paths, *, operation: str, task_id: str = ""):
@@ -842,6 +896,12 @@ def register_file_tools(
         except Exception:
             logger.exception("Failed to capture file checkpoint for %s", operation)
             return None
+        prepared = active_write.get()
+        if pending and prepared and prepared.approved:
+            logical = {change.target.path: change.target.raw_path for change in prepared.changes}
+            for captured in pending.files:
+                if (raw := logical.get(captured.path)) is not None and raw != captured.path:
+                    captured.requested = str(raw.relative_to(access.workspace) if raw.is_relative_to(access.workspace) else raw)
         if pending is not None and pending.skipped_paths:
             logger.warning(
                 "File checkpoint skipped approved paths outside workspace for %s: %s",
@@ -881,7 +941,8 @@ def register_file_tools(
                     logger.debug("Could not schedule edit diagnostics", exc_info=True)
         return checkpoint_id
     transactions: dict[str, FileWriteTransaction] = {}
-    transaction_dir = access.workspace / ".astra" / "file-transactions"
+    staging = FileStaging(access.workspace)
+    transaction_dir = staging.directory
 
     def positive_env(name: str, default: int) -> int:
         try:
@@ -915,7 +976,6 @@ def register_file_tools(
             return str(target)
 
     def audit_transaction(event: str, transaction: FileWriteTransaction, **details) -> None:
-        transaction_dir.mkdir(parents=True, exist_ok=True)
         record = {
             "timestamp": time.time(),
             "event": event,
@@ -927,8 +987,7 @@ def register_file_tools(
             "running_sha256": transaction.running_sha256,
             **details,
         }
-        with open(transaction_dir / "audit.jsonl", "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        staging.write(transaction_dir / "audit.jsonl", (json.dumps(record, ensure_ascii=False) + "\n").encode(), "audit")
 
     def persist_transaction(transaction: FileWriteTransaction) -> None:
         payload = {
@@ -944,18 +1003,16 @@ def register_file_tools(
             "bytes_written": transaction.bytes_written,
             "running_sha256": transaction.running_sha256,
         }
-        temporary = transaction.manifest_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(temporary, transaction.manifest_path)
+        staging.manifest(transaction.manifest_path, json.dumps(payload, ensure_ascii=False, indent=2).encode())
 
     def discard_transaction(transaction: FileWriteTransaction, reason: str) -> None:
-        transaction.temp_path.unlink(missing_ok=True)
-        transaction.manifest_path.unlink(missing_ok=True)
+        staging.remove(transaction.temp_path)
+        staging.remove(transaction.manifest_path)
         audit_transaction("discarded", transaction, reason=reason)
         transactions.pop(transaction.write_id, None)
 
     def cleanup_abandoned_transactions() -> None:
-        if not transaction_dir.exists():
+        if not transaction_dir.is_dir() or transaction_dir.resolve() != transaction_dir:
             return
         for manifest_path in transaction_dir.glob("*.manifest.json"):
             write_id = manifest_path.name.removesuffix(".manifest.json")
@@ -971,7 +1028,7 @@ def register_file_tools(
                 created_at=0,
             )
             try:
-                payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+                payload = json.loads(staging.read(manifest_path))
                 transaction.requested_path = str(payload.get("requested_path") or "")
                 transaction.target = Path(str(payload.get("target") or "<unknown>"))
                 transaction.next_sequence = int(payload.get("next_sequence") or 0)
@@ -984,9 +1041,9 @@ def register_file_tools(
                 pass
             discard_transaction(transaction, "process_restart")
         for orphan in transaction_dir.glob("*.part"):
-            orphan.unlink(missing_ok=True)
+            staging.remove(orphan)
         for orphan in transaction_dir.glob("*.tmp"):
-            orphan.unlink(missing_ok=True)
+            staging.remove(orphan)
 
     cleanup_abandoned_transactions()
     session_grants: list[FilesystemGrant] = []
@@ -1063,7 +1120,27 @@ def register_file_tools(
             return request
         return check
 
+    def resolve_write(path: str) -> Path:
+        prepared = active_write.get()
+        if prepared and prepared.approved:
+            target = access._candidate(path)
+            if prepared.paths.get(path) == target:
+                return target
+            raise ValueError("Path is outside this invocation's approved targets")
+        return access.resolve(path, write=True)
+
+    def guarded_grant() -> None:
+        prepared = active_write.get()
+        if prepared is None or not (prepared.changes or prepared.prepare_only) or prepared.approved:
+            raise ValueError("Missing or already consumed file approval")
+        for change in prepared.changes:
+            change.target.verify(access._candidate)
+        prepared.approved = True
+
     def permission_grant(args: dict, request: dict, decision: str):
+        if request.get("kind") == "protected_instruction_file":
+            guarded_grant()
+            return None
         mode = "rw" if request.get("access") == "write" else "ro"
         grant = access.grant(str(request["target"]), mode)
         if decision == "once":
@@ -1140,6 +1217,9 @@ def register_file_tools(
         }
 
     def patch_permission_grant(args: dict, request: dict, decision: str):
+        if request.get("kind") == "protected_instruction_file":
+            guarded_grant()
+            return None
         grants = [
             access.grant(str(target), "rw")
             for target in request.get("targets", [])
@@ -1216,6 +1296,8 @@ def register_file_tools(
         scanned_lines = 0
         try:
             with full.open("rb") as handle:
+                _check_read_handle(full, handle)
+                review_sources.file_operation("read_file", "workspace file read", access.workspace, full, handle)
                 probe = handle.read(min(8192, file_stat.st_size))
                 if b"\x00" in probe:
                     raise UnicodeDecodeError("utf-8", probe, probe.index(b"\x00"), probe.index(b"\x00") + 1, "NUL byte")
@@ -1336,6 +1418,7 @@ def register_file_tools(
             final_byte = b""
             try:
                 with full.open("rb") as handle:
+                    _check_read_handle(full, handle)
                     for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                         control.check()
                         if include_metadata:
@@ -1430,6 +1513,8 @@ def register_file_tools(
             import codecs
             decoder = codecs.getincrementaldecoder("utf-8-sig")("strict")
             with full.open("rb") as handle:
+                _check_read_handle(full, handle)
+                review_sources.file_operation("stat_file", "workspace file inspected", access.workspace, full, handle)
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                     control.check()
                     hasher.update(chunk)
@@ -1497,16 +1582,7 @@ def register_file_tools(
         # The whole file is hashed, whatever its size.
         return await _run_off_loop("stat_file", _stat_file_blocking, path, preview_lines)
 
-    async def _write_file(
-        path: str,
-        content: str,
-        overwrite: bool = False,
-        expected_sha256: str = "",
-        _task_id: str = "",
-    ) -> str | ToolFailure:
-        full = access.resolve(path, write=True)
-        existed = full.exists()
-        existing_mode = stat.S_IMODE(full.stat().st_mode) if existed else None
+    def write_precondition(full: Path, overwrite: bool, expected_sha256: str, existed: bool) -> ToolFailure | None:
         normalized_expected = expected_sha256.strip().lower()
         if existed and not overwrite:
             return ToolFailure(
@@ -1547,39 +1623,59 @@ def register_file_tools(
                         "actual_sha256": current_sha256,
                     },
                 )
-        full.parent.mkdir(parents=True, exist_ok=True)
+        return None
+
+    async def _write_file(
+        path: str,
+        content: str,
+        overwrite: bool = False,
+        expected_sha256: str = "",
+        _task_id: str = "",
+    ) -> str | ToolFailure:
+        full = resolve_write(path)
+        existed = full.exists()
+        existing_mode = stat.S_IMODE(full.stat().st_mode) if existed else None
+        if failure := write_precondition(full, overwrite, expected_sha256, existed):
+            return failure
+        normalized_expected = expected_sha256.strip().lower()
+        prepared = check_dispatch([path])
+        if not prepared:
+            full.parent.mkdir(parents=True, exist_ok=True)
         checkpoint = _capture_checkpoint(
             [full], operation="write_file", task_id=_task_id
         )
         temporary: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                newline="",
-                dir=full.parent,
-                prefix=f".{full.name}.agent-",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            if existing_mode is not None:
-                temporary.chmod(existing_mode)
-            if (full.exists() != existed or (existed and (
-                    hashlib.sha256(full.read_bytes()).hexdigest() != normalized_expected
-                    or stat.S_IMODE(full.stat().st_mode) != existing_mode))):
-                return ToolFailure(
-                    code="file_changed",
-                    message=f"File changed while preparing the write: {full}",
-                    retryable=True,
-                    recovery_hint="Read the current file before attempting another write.",
-                    details={"path": str(full)},
-                )
-            os.replace(temporary, full)
-            temporary = None
+            if prepared:
+                checked_publish(prepared, [(full, content.encode("utf-8"), existing_mode)])
+            else:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    newline="",
+                    dir=full.parent,
+                    prefix=f".{full.name}.agent-",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    temporary = Path(handle.name)
+                    handle.write(content)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if existing_mode is not None:
+                    temporary.chmod(existing_mode)
+                if (full.exists() != existed or (existed and (
+                        hashlib.sha256(full.read_bytes()).hexdigest() != normalized_expected
+                        or stat.S_IMODE(full.stat().st_mode) != existing_mode))):
+                    return ToolFailure(
+                        code="file_changed",
+                        message=f"File changed while preparing the write: {full}",
+                        retryable=True,
+                        recovery_hint="Read the current file before attempting another write.",
+                        details={"path": str(full)},
+                    )
+                os.replace(temporary, full)
+                temporary = None
             contents = content.encode("utf-8")
             written_sha = hashlib.sha256(contents).hexdigest()
             checkpoint_id = _finalize_checkpoint(checkpoint, {full: written_sha})
@@ -1613,7 +1709,7 @@ def register_file_tools(
         if output.startswith("Error"):
             return False, output
         try:
-            full = access.resolve(str(args.get("path") or ""), write=True)
+            full = resolve_write(str(args.get("path") or ""))
             expected = str(args.get("content") or "")
             if not full.is_file():
                 return False, f"written file does not exist: {full}"
@@ -1658,6 +1754,7 @@ def register_file_tools(
                 matches.append(match)
         except _WorkerOutOfTime:
             stopped = True
+        review_sources.file_operation("search_files", "workspace directory searched", access.workspace, search)
         matches.sort()
         incomplete = (
             f"Results are incomplete: {control.stopped_note()}. "
@@ -1749,6 +1846,7 @@ def register_file_tools(
                 "Correct the regex; escape characters such as ( [ . * with a backslash to match them literally.",
             )
 
+        review_sources.file_operation("search_text", "workspace directory searched", access.workspace, search)
         max_results = max(1, max_results)
         results: list[str] = []
         capped = False
@@ -1889,14 +1987,7 @@ def register_file_tools(
             time_budget=_search_time_budget(tool.timeout if tool is not None else None),
         )
 
-    async def _edit_file(
-        path: str,
-        old: str,
-        new: str,
-        expected_sha256: str = "",
-        _task_id: str = "",
-    ) -> str | ToolFailure:
-        full = access.resolve(path, write=True)
+    def _plan_edit(full: Path, old: str, new: str, expected_sha256: str):
         if not full.exists():
             return ToolFailure("file_not_found", f"File not found: {full}", False,
                                "List the parent directory and read the intended file before editing it.", details={"path": str(full)})
@@ -2037,34 +2128,52 @@ def register_file_tools(
         encoded = updated.encode("utf-8")
         if has_bom:
             encoded = b"\xef\xbb\xbf" + encoded
+        return PlannedEdit(raw, existing_mode, before_sha256, match_old, replacement, encoded, has_bom, content)
+
+    async def _edit_file(
+        path: str,
+        old: str,
+        new: str,
+        expected_sha256: str = "",
+        _task_id: str = "",
+    ) -> str | ToolFailure:
+        full = resolve_write(path)
+        prepared = check_dispatch([path])
+        planned = _plan_edit(full, old, new, expected_sha256)
+        if isinstance(planned, ToolFailure):
+            return planned
+        raw, existing_mode, before_sha256, match_old, replacement, encoded, has_bom, content = planned
         temporary: Path | None = None
         checkpoint = _capture_checkpoint(
             [full], operation="edit_file", task_id=_task_id
         )
         checkpoint_id = ""
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=full.parent,
-                prefix=f".{full.name}.agent-edit-",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                temporary = Path(handle.name)
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
-            temporary.chmod(existing_mode)
-            if full.read_bytes() != raw or stat.S_IMODE(full.stat().st_mode) != existing_mode:
-                return ToolFailure(
-                    code="file_changed",
-                    message=f"File changed while preparing the edit: {full}",
-                    retryable=True,
-                    recovery_hint="Read the current file and regenerate the edit against its latest version.",
-                    details={"path": str(full)},
-                )
-            os.replace(temporary, full)
-            temporary = None
+            if prepared:
+                checked_publish(prepared, [(full, encoded, existing_mode)])
+            else:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=full.parent,
+                    prefix=f".{full.name}.agent-edit-",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    temporary = Path(handle.name)
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                temporary.chmod(existing_mode)
+                if full.read_bytes() != raw or stat.S_IMODE(full.stat().st_mode) != existing_mode:
+                    return ToolFailure(
+                        code="file_changed",
+                        message=f"File changed while preparing the edit: {full}",
+                        retryable=True,
+                        recovery_hint="Read the current file and regenerate the edit against its latest version.",
+                        details={"path": str(full)},
+                    )
+                os.replace(temporary, full)
+                temporary = None
             after_sha = hashlib.sha256(encoded).hexdigest()
             checkpoint_id = _finalize_checkpoint(checkpoint, {full: after_sha})
             # Verify the edit actually landed on disk: the returned sha must
@@ -2128,7 +2237,9 @@ def register_file_tools(
 
     def _minimal_editor_file_view(full: Path, view_range: list[int] | None) -> str | ToolFailure:
         try:
-            content = full.read_text(encoding="utf-8-sig")
+            with full.open(encoding="utf-8-sig") as handle:
+                review_sources.file_operation("str_replace_editor", "workspace file viewed", access.workspace, full, handle)
+                content = handle.read()
         except UnicodeDecodeError as exc:
             return ToolFailure(
                 code="file_not_utf8",
@@ -2222,6 +2333,21 @@ def register_file_tools(
             return permission_check("Insert into file", write=True)(args)
         return None
 
+    def _insert_text(content: str, insert_line: int, new_str: str) -> str:
+        if not isinstance(insert_line, int) or isinstance(insert_line, bool):
+            raise ValueError("insert_line must be an integer")
+        newline = "\r\n" if "\r\n" in content else "\n"
+        logical_lines = content.replace("\r\n", "\n").split("\n")
+        if insert_line < 0 or insert_line > len(logical_lines):
+            raise ValueError(
+                f"Invalid insert_line: {insert_line}. "
+                f"It must be within [0, {len(logical_lines)}]."
+            )
+        inserted_lines = new_str.replace("\r\n", "\n").split("\n")
+        return newline.join(
+            logical_lines[:insert_line] + inserted_lines + logical_lines[insert_line:]
+        )
+
     async def _str_replace_editor(
         command: str,
         path: str,
@@ -2245,6 +2371,7 @@ def register_file_tools(
             if full.is_dir():
                 if view_range is not None:
                     raise ValueError("view_range is not allowed when path points to a directory.")
+                review_sources.file_operation("str_replace_editor", "workspace directory viewed", access.workspace, full)
                 return _minimal_editor_directory_view(full)
             if not full.is_file():
                 return ToolFailure(
@@ -2259,7 +2386,7 @@ def register_file_tools(
         if command == "create":
             if file_text is None:
                 raise ValueError("Parameter file_text is required for command: create")
-            existing = access.resolve(path, write=True)
+            existing = resolve_write(path)
             if existing.exists():
                 # write_file's own refusal points at tools this editor's caller may not have.
                 return ToolFailure(
@@ -2275,7 +2402,7 @@ def register_file_tools(
             result = await _write_file(path, file_text, False, "", _task_id)
             if isinstance(result, ToolFailure):
                 return result
-            return f"New file created successfully at: {access.resolve(path)}"
+            return f"New file created successfully at: {resolve_write(path)}"
 
         if command == "str_replace":
             if old_str is None:
@@ -2285,14 +2412,14 @@ def register_file_tools(
             result = await _edit_file(path, old_str, new_str or "", "", _task_id)
             if isinstance(result, ToolFailure):
                 return result
-            return f"The file {access.resolve(path)} has been edited successfully."
+            return f"The file {resolve_write(path)} has been edited successfully."
 
         if command == "insert":
             if insert_line is None:
                 raise ValueError("Parameter insert_line is required for command: insert")
             if new_str is None:
                 raise ValueError("Parameter new_str is required for command: insert")
-            full = access.resolve(path, write=True)
+            full = resolve_write(path)
             if not full.exists() or not full.is_file():
                 return ToolFailure(
                     code="file_not_found",
@@ -2313,19 +2440,7 @@ def register_file_tools(
                     recovery_hint="Convert the file to UTF-8 before editing it.",
                     details={"path": str(full), "error": str(exc)},
                 )
-            if not isinstance(insert_line, int) or isinstance(insert_line, bool):
-                raise ValueError("insert_line must be an integer")
-            newline = "\r\n" if "\r\n" in content else "\n"
-            logical_lines = content.replace("\r\n", "\n").split("\n")
-            if insert_line < 0 or insert_line > len(logical_lines):
-                raise ValueError(
-                    f"Invalid insert_line: {insert_line}. "
-                    f"It must be within [0, {len(logical_lines)}]."
-                )
-            inserted_lines = new_str.replace("\r\n", "\n").split("\n")
-            updated = newline.join(
-                logical_lines[:insert_line] + inserted_lines + logical_lines[insert_line:]
-            )
+            updated = _insert_text(content, insert_line, new_str)
             if content:
                 result = await _edit_file(path, content, updated, before_sha256, _task_id)
             else:
@@ -2343,7 +2458,10 @@ def register_file_tools(
         overwrite: bool = False,
         expected_size: int | None = None,
     ) -> str | ToolFailure:
-        target = access.resolve(path, write=True)
+        prepared = active_write.get()
+        if prepared and prepared.paths.get(path) != access._candidate(path):
+            raise ValueError("Transaction preparation target changed")
+        target = resolve_write(path)
         if expected_size is not None and expected_size < 0:
             return ToolFailure(
                 code="invalid_arguments",
@@ -2359,11 +2477,10 @@ def register_file_tools(
                 recovery_hint="Pass overwrite=true to replace the whole file, or choose another path.",
                 details={"path": str(target)},
             )
-        transaction_dir.mkdir(parents=True, exist_ok=True)
         write_id = uuid.uuid4().hex
         temp_path = transaction_dir / f"{write_id}.part"
         manifest_path = transaction_dir / f"{write_id}.manifest.json"
-        temp_path.write_bytes(b"")
+        staging.write(temp_path, b"", "xb")
         transaction = FileWriteTransaction(
             write_id=write_id,
             requested_path=path,
@@ -2374,9 +2491,14 @@ def register_file_tools(
             manifest_path=manifest_path,
             created_at=time.time(),
         )
+        try:
+            persist_transaction(transaction)
+            audit_transaction("begun", transaction)
+        except (OSError, ValueError):
+            staging.remove(transaction.temp_path)
+            staging.remove(transaction.manifest_path)
+            raise
         transactions[write_id] = transaction
-        persist_transaction(transaction)
-        audit_transaction("begun", transaction)
         return json.dumps({
             "write_id": write_id,
             "path": str(target),
@@ -2442,11 +2564,8 @@ def register_file_tools(
             )
         encoded = content.encode("utf-8")
         expected_bytes = transaction.bytes_written + len(encoded)
-        with open(transaction.temp_path, "ab") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        payload = transaction.temp_path.read_bytes()
+        staging.write(transaction.temp_path, encoded, "ab")
+        payload = staging.read(transaction.temp_path)
         if len(payload) != expected_bytes:
             actual_bytes = len(payload)
             discard_transaction(transaction, "chunk_integrity_failed")
@@ -2489,14 +2608,8 @@ def register_file_tools(
             "status": "open",
         }, ensure_ascii=False)
 
-    async def _commit_file_write(
-        write_id: str,
-        expected_sha256: str = "",
-        _task_id: str = "",
-    ) -> str | ToolFailure:
-        transaction = transactions.get(write_id)
-        if transaction is None:
-            return unknown_write_id(write_id)
+    def _validated_transaction(transaction: FileWriteTransaction, expected_sha256: str) -> tuple[bytes, str, str] | ToolFailure:
+        write_id = transaction.write_id
         try:
             current_target = access._candidate(transaction.requested_path)
         except (OSError, ValueError) as exc:
@@ -2529,7 +2642,7 @@ def register_file_tools(
                 },
             )
 
-        payload = transaction.temp_path.read_bytes()
+        payload = staging.read(transaction.temp_path)
         actual_bytes = len(payload)
         if actual_bytes != transaction.bytes_written:
             return ToolFailure(
@@ -2624,6 +2737,24 @@ def register_file_tools(
                 ),
                 details={"write_id": write_id, "path": str(target)},
             )
+        return payload, digest, text
+
+    async def _commit_file_write(
+        write_id: str,
+        expected_sha256: str = "",
+        _task_id: str = "",
+    ) -> str | ToolFailure:
+        transaction = transactions.get(write_id)
+        if transaction is None:
+            return unknown_write_id(write_id)
+        validated = _validated_transaction(transaction, expected_sha256)
+        if isinstance(validated, ToolFailure):
+            return validated
+        payload, digest, text = validated
+        target = transaction.target
+        prepared = check_dispatch([transaction.requested_path])
+        if prepared and transaction_version(transaction) != prepared.transaction_version:
+            raise ValueError("Approved transaction version changed")
         previous_text = ""
         previous_bytes = b""
         target_existed = target.exists()
@@ -2632,38 +2763,42 @@ def register_file_tools(
             previous_bytes = target.read_bytes()
             previous_text = previous_bytes.decode("utf-8", errors="replace")
 
-        target.parent.mkdir(parents=True, exist_ok=True)
+        if not prepared:
+            target.parent.mkdir(parents=True, exist_ok=True)
         checkpoint = _capture_checkpoint(
             [target], operation="commit_file_write", task_id=_task_id
         )
         checkpoint_id = ""
         sibling_temp: Path | None = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=target.parent,
-                prefix=f".{target.name}.agent-commit-",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                sibling_temp = Path(handle.name)
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            if existing_mode is not None:
-                sibling_temp.chmod(existing_mode)
-            if (target.exists() != target_existed or (target_existed and (
-                    target.read_bytes() != previous_bytes
-                    or stat.S_IMODE(target.stat().st_mode) != existing_mode))):
-                return ToolFailure(
-                    code="file_changed",
-                    message=f"File changed while preparing the commit: {target}",
-                    retryable=True,
-                    recovery_hint="Read the current file before committing this transaction again.",
-                    details={"write_id": write_id, "path": str(target)},
-                )
-            os.replace(sibling_temp, target)
-            sibling_temp = None
+            if prepared:
+                checked_publish(prepared, [(target, payload, existing_mode)])
+            else:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=target.parent,
+                    prefix=f".{target.name}.agent-commit-",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    sibling_temp = Path(handle.name)
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if existing_mode is not None:
+                    sibling_temp.chmod(existing_mode)
+                if (target.exists() != target_existed or (target_existed and (
+                        target.read_bytes() != previous_bytes
+                        or stat.S_IMODE(target.stat().st_mode) != existing_mode))):
+                    return ToolFailure(
+                        code="file_changed",
+                        message=f"File changed while preparing the commit: {target}",
+                        retryable=True,
+                        recovery_hint="Read the current file before committing this transaction again.",
+                        details={"write_id": write_id, "path": str(target)},
+                    )
+                os.replace(sibling_temp, target)
+                sibling_temp = None
             checkpoint_id = _finalize_checkpoint(checkpoint, {target: digest})
         except Exception as exc:
             return ToolFailure(
@@ -2683,10 +2818,14 @@ def register_file_tools(
                 except OSError:
                     pass
 
-        transaction.temp_path.unlink(missing_ok=True)
-        transaction.manifest_path.unlink(missing_ok=True)
-        audit_transaction("committed", transaction, sha256=digest)
+        # Publication is final even if the staging directory disappears during cleanup.
         transactions.pop(write_id, None)
+        try:
+            staging.remove(transaction.temp_path)
+            staging.remove(transaction.manifest_path)
+            audit_transaction("committed", transaction, sha256=digest)
+        except (OSError, ValueError):
+            logger.warning("Committed file transaction %s; staging cleanup is pending", write_id)
         previous_lines = previous_text.splitlines()
         current_lines = text.splitlines()
         additions = 0
@@ -2719,8 +2858,8 @@ def register_file_tools(
         transaction = transactions.pop(write_id, None)
         if transaction is None:
             return unknown_write_id(write_id)
-        transaction.temp_path.unlink(missing_ok=True)
-        transaction.manifest_path.unlink(missing_ok=True)
+        staging.remove(transaction.temp_path)
+        staging.remove(transaction.manifest_path)
         audit_transaction("aborted", transaction, reason="tool_call")
         return json.dumps({
             "write_id": write_id,
@@ -2741,15 +2880,19 @@ def register_file_tools(
     ) -> str | ToolFailure:
         try:
             operations = parse_patch(patch)
+            prepared = None if dry_run else check_dispatch([operation.path for operation in operations])
+            def publish_patch(items):
+                assert prepared is not None
+                checked_publish(prepared, [(i["target"], i["payload"], i["before_mode"]) for i in items])
             checkpoint = None if dry_run else _capture_checkpoint(
-                [access.resolve(operation.path, write=True) for operation in operations],
+                [resolve_write(operation.path) for operation in operations],
                 operation="apply_patch",
                 task_id=_task_id,
             )
             result = apply_file_patch(
                 patch,
-                lambda path: access.resolve(path, write=True),
-                dry_run=dry_run,
+                resolve_write,
+                dry_run=dry_run, publish_checked=publish_patch if prepared else None,
             )
             if checkpoint is not None:
                 payload = json.loads(result)
@@ -2759,42 +2902,289 @@ def register_file_tools(
                     result = json.dumps(payload, ensure_ascii=False)
             return result
         except PatchError as exc:
-            if isinstance(exc, PatchFormatError):
-                recovery_hint = (
-                    "Correct the patch text and resend it; no file was changed. The first "
-                    "line is *** Begin Patch and the last is *** End Patch, with no "
-                    "indentation or code fence. Each file has one *** Update File:, "
-                    "*** Add File: or *** Delete File: section. In an Update File section "
-                    "every hunk starts with an @@ line and needs at least one context or "
-                    "removed line; each hunk line starts with +, - or one space, and a "
-                    "blank context line is a single space. Add File lines start with +."
-                )
-            else:
-                recovery_hint = (
-                    f"Use paths relative to workspace root {access.workspace}; then read the "
-                    "current target region and retry one smaller, complete patch with enough "
-                    "unique context."
-                )
-            return ToolFailure(
-                code="patch_precondition_failed",
-                message=(
-                    f"Patch was not applied: {exc}. "
-                    f"Workspace root: {access.workspace}"
-                ),
-                retryable=True,
-                recovery_hint=recovery_hint,
-                details={
-                    "dry_run": dry_run,
-                    "workspace_root": str(access.workspace),
-                    "paths": "workspace-relative",
-                },
+            return patch_failure(exc, dry_run)
+
+    def patch_failure(exc: PatchError, dry_run: bool) -> ToolFailure:
+        if isinstance(exc, PatchFormatError):
+            recovery_hint = (
+                "Correct the patch text and resend it; no file was changed. The first "
+                "line is *** Begin Patch and the last is *** End Patch, with no "
+                "indentation or code fence. Each file has one *** Update File:, "
+                "*** Add File: or *** Delete File: section. In an Update File section "
+                "every hunk starts with an @@ line and needs at least one context or "
+                "removed line; each hunk line starts with +, - or one space, and a "
+                "blank context line is a single space. Add File lines start with +."
             )
+        else:
+            recovery_hint = (
+                f"Use paths relative to workspace root {access.workspace}; then read the "
+                "current target region and retry one smaller, complete patch with enough "
+                "unique context."
+            )
+        return ToolFailure(
+            code="patch_precondition_failed",
+            message=(
+                f"Patch was not applied: {exc}. "
+                f"Workspace root: {access.workspace}"
+            ),
+            retryable=True,
+            recovery_hint=recovery_hint,
+            details={
+                "dry_run": dry_run,
+                "workspace_root": str(access.workspace),
+                "paths": "workspace-relative",
+            },
+        )
+
+    def display_target(requested: str, path: Path) -> str:
+        from agent.channels.approval_display import visible_approval_text
+        physical = visible_approval_text(str(path))
+        return physical if requested == str(path) else f"{visible_approval_text(requested)} → {physical}"
+
+    def current_settings():
+        return safety_keys(installation_paths(*registry.safety_config_paths))
+
+    def classify(path: str, target: Path, settings) -> str | None:
+        return protected_kind(access._requested_candidate(path), target, settings)
+
+    def transaction_version(transaction: FileWriteTransaction) -> tuple:
+        return (transaction.write_id, transaction.next_sequence, transaction.bytes_written,
+                transaction.running_sha256, transaction.expected_size, transaction.overwrite)
+
+    def patch_targets(args):
+        try:
+            return [(op.path, False) for op in parse_patch(args.get("patch", ""))]
+        except PatchError:
+            return []  # Malformed patches cannot dispatch.
+
+    def transaction_targets(args):
+        tx = transactions.get(args.get("write_id", ""))
+        return [(tx.requested_path, False), (str(tx.target), False)] if tx is not None else []
+
+    def restore_targets(args):
+        restore = checkpoints.prepare_restore(args.get("checkpoint_id", ""))
+        return [(str(entry.get("requested") or target), False) for target, entry, _ in restore.files]
+
+    def check_dispatch(paths: list[str]) -> PreparedWrite | None:
+        for requested in paths:
+            approval_policy.path_boundary(access._raw_candidate(requested))
+        prepared = active_write.get()
+        current = {path: access._candidate(path) for path in paths}
+        if prepared and prepared.paths != current:
+            raise ValueError("Approval target changed while waiting")
+        settings = current_settings()
+        kinds = {path: classify(path, target, settings) for path, target in current.items()}
+        if prepared and prepared.approved:
+            if prepared.consumed or kinds != prepared.kinds:
+                raise ValueError("File approval expired or the protected configuration changed")
+            return prepared
+        if any(kinds.values()):
+            raise ValueError("This protected write requires fresh approval")
+        return None
+
+    def checked_publish(prepared: PreparedWrite, updates: list[tuple[Path, bytes | None, int | None]]) -> None:
+        if (not prepared.approved or prepared.consumed or
+                updates != [(c.target.path, c.content, c.mode) for c in prepared.changes]):
+            raise ValueError("Approved targets, bytes or mode changed; request a fresh approval")
+        prepared.consumed = True
+        publish(prepared.changes, access._candidate)
+
+    def describe_change(change: Change, kind: str | None) -> str:
+        file = change.target
+        file.verify(access._candidate)
+        line = f"{change.operation} {display_target(file.requested, file.path)}"
+        if not file.path.is_relative_to(access.workspace):
+            line += "（工作区外）"
+        if change.content is None:
+            return line
+        digest = hashlib.sha256(change.content).hexdigest()
+        line += f" · {len(change.content)} B · SHA-256 {digest}"
+        if not kind:
+            return line
+        try:
+            text = change.content.decode("utf-8")
+        except UnicodeDecodeError:
+            return line + " · 二进制内容"
+        sensitive = kind == "astra_safety_settings" or any(
+            p.suffix.casefold() == ".json" for p in (file.raw_path, file.path)
+        )
+        warning = render_hidden_unicode_preview(text, file_bom=True, sensitive=sensitive)
+        if warning:
+            line += f" · {warning}"
+        if not sensitive:
+            # Report where the edit lands, including a change late in a large
+            # file. Free-form instructions may contain credentials of any shape.
+            original = file.path.read_bytes() if file.before else b""
+            if file.before and hashlib.sha256(original).hexdigest() != file.before.digest:
+                raise ValueError(f"Approved source changed: {file.path}")
+            old = original.splitlines()
+            new = change.content.splitlines()
+            first = next((i for i, (a, b) in enumerate(zip_longest(old, new), 1) if a != b), None)
+            if first is not None:
+                line += f" · 第 {first} 行起有变更（{len(old)} → {len(new)} 行）"
+                # A key or private-block header can live on a different line from its value.
+                if sensitive_approval_text(original.decode("utf-8", errors="replace")) or sensitive_approval_text(text):
+                    return line + " · 〔敏感内容已隐去〕"
+                for sign, lines in (("−", old), ("+", new)):
+                    if first <= len(lines):
+                        line += f" · {sign} {guarded_excerpt(lines[first - 1].decode('utf-8', errors='replace'))}"
+        return line
+
+    def plan_write(tool: str, args: dict) -> tuple[PreparedWrite, dict | None]:
+        command = str(args.get("command") or "")
+        patch = []
+        restore: RestorePlan | None = None
+        tx = None
+        if tool == "apply_patch":
+            try:
+                patch = parse_patch(args["patch"])
+            except PatchError:
+                return PreparedWrite({}), None  # Normal entry point owns patch errors.
+            operands = [(op.path, op.kind) for op in patch]
+        elif tool == "checkpoint_restore":
+            restore = checkpoints.prepare_restore(args["checkpoint_id"])
+            operands = [(str(entry.get("requested") or entry["path"]), "restore" if data is not None else "delete")
+                        for _, entry, data in restore.files]
+        elif tool == "commit_file_write":
+            tx = transactions.get(args["write_id"])
+            if tx is None:
+                return PreparedWrite({}), None
+            operands = [(tx.requested_path, "commit")]
+        elif tool == "str_replace_editor" and command == "view":
+            return PreparedWrite({}), None
+        else:
+            operands = [(args["path"], command or tool)]
+        paths = {path: access._candidate(path) for path, _ in operands}
+        settings = current_settings()
+        kinds = {path: classify(path, target, settings) for path, target in paths.items()}
+        prepared = PreparedWrite(paths, kinds=kinds, manifest_version=restore.manifest_sha256 if restore else "")
+        if not any(kinds.values()):
+            return prepared, None
+        if tool == "apply_patch" and args.get("dry_run"):
+            prepared.private_preview = True
+            return prepared, None
+        if tool == "begin_file_write":
+            path, _ = operands[0]
+            resource = access.permission_request(path, write=True, operation="begin_file_write")
+            if resource is None:
+                return prepared, None
+            prepared.prepare_only = True
+            summary = f"准备分块写入 · {display_target(path, paths[path])} · 仅建立暂存，提交时另行确认完整内容"
+            return prepared, {**resource, "kind": "protected_instruction_file", "guard_summary": summary,
+                              "approval_summary": summary, "arguments": {}}
+        if len(set(paths.values())) != len(operands):
+            raise ValueError("Batch contains overlapping approval targets")
+        bound = {path: BoundFile.capture(path, access._raw_candidate(path), target) for path, target in paths.items()}
+        changes = []
+        if patch:
+            try:
+                by_path = plan_patch(patch, paths.__getitem__)
+            except PatchError as exc:
+                raise ToolPreparationError(patch_failure(exc, False)) from exc
+            for item in by_path:
+                op = item["operation"]
+                changes.append(Change(bound[op.path], op.kind, item["payload"], item["before_mode"]))
+        elif restore:
+            for target, entry, data in restore.files:
+                file = bound[str(entry.get("requested") or entry["path"])]
+                if file.path != target:
+                    raise ValueError("Checkpoint target changed")
+                mode = entry.get("before_mode")
+                if data is not None and mode is None:
+                    mode = file.before.mode if file.before else 0o600
+                changes.append(Change(file, "restore" if data is not None else "delete", data, mode))
+        else:
+            path, operation = operands[0]
+            file = bound[path]
+            mode = file.before.mode if file.before else None
+            data = None
+            if tx is not None:
+                validated = _validated_transaction(tx, args.get("expected_sha256", ""))
+                if isinstance(validated, ToolFailure):
+                    raise ToolPreparationError(validated)
+                data, _, _ = validated
+                prepared.transaction_version = transaction_version(tx)
+            elif tool == "write_file" or command == "create":
+                if failure := write_precondition(file.path, args.get("overwrite", False),
+                                                 args.get("expected_sha256", ""), file.before is not None):
+                    raise ToolPreparationError(failure)
+                data = args["content" if tool == "write_file" else "file_text"].encode("utf-8")
+            elif tool == "edit_file" or command == "str_replace":
+                old = args["old" if tool == "edit_file" else "old_str"]
+                new = args.get("new" if tool == "edit_file" else "new_str") or ""
+                result = _plan_edit(file.path, old, new, args.get("expected_sha256", ""))
+                if isinstance(result, ToolFailure):
+                    # Preflight can read sensitive files. Keep nearby source text local.
+                    raise ToolPreparationError(ToolFailure(
+                        result.code, f"Cannot prepare edit for {file.path}: {result.code}", result.retryable,
+                        result.recovery_hint, details={"path": str(file.path)},
+                    ))
+                data = result.encoded
+            elif command == "insert":
+                raw = file.path.read_bytes()
+                content = raw.decode("utf-8-sig")
+                updated = _insert_text(content, args["insert_line"], args["new_str"])
+                data = updated.encode("utf-8")
+                if content and raw.startswith(b"\xef\xbb\xbf"):
+                    data = b"\xef\xbb\xbf" + data
+            else:
+                raise ValueError("Unknown protected file operation")
+            changes.append(Change(file, operation, data, mode))
+        prepared.changes = tuple(changes)
+        lines = [describe_change(change, kinds[change.target.requested]) for change in changes]
+        if tx is not None:
+            lines.append(f"write_id {tx.write_id} · {tx.next_sequence} 块")
+        summary = "\n".join(lines)
+        if len(summary) > 24000:
+            raise ValueError("Approval details exceed the display limit; split the batch")
+        return prepared, {
+            "kind": "protected_instruction_file", "approval_title": "确认受保护文件操作",
+            "guard_summary": summary, "approval_summary": summary, "reason": "本次操作涉及持久指令或安全配置",
+            "_review_floor": "astra_safety_settings" if "astra_safety_settings" in kinds.values() else "protected_instruction_file",
+            "target": str(changes[0].target.path), "targets": [str(c.target.path) for c in changes],
+            "outside_workspace": any(not target.is_relative_to(access.workspace) for target in paths.values()),
+            "operation": tool, "access": "write", "arguments": {},
+        }
+
+    def manual_write_check(tool: str):
+        async def check(args: dict):
+            async with asyncio.timeout(30):
+                prepared, request = await asyncio.to_thread(plan_write, tool, args)
+            if prepared.private_preview and isinstance(args, PermissionArguments):
+                args.display_arguments = {"dry_run": True, "paths": [
+                    display_target(path, target) for path, target in prepared.paths.items()]}
+            args["__file_plan_token"] = active_write.set(prepared)
+            return request
+        return check
+
+    def finish_write(args: dict) -> None:
+        if (token := args.pop("__file_plan_token", None)) is not None:
+            prepared = active_write.get()
+            if prepared:
+                prepared.approved = False
+            active_write.reset(token)
 
     async def _checkpoint_list(limit: int = 20) -> str:
         return json.dumps(checkpoints.list(limit), ensure_ascii=False)
 
     async def _checkpoint_restore(checkpoint_id: str) -> str:
-        return json.dumps(checkpoints.restore(checkpoint_id), ensure_ascii=False)
+        def check_manifest(plan: RestorePlan) -> bool:
+            checked = active_write.get()
+            if checked and checked.manifest_version != plan.manifest_sha256:
+                raise ValueError("Checkpoint manifest changed after preflight")
+            items = plan.files
+            prepared = check_dispatch([str(entry.get("requested") or entry["path"]) for _, entry, _ in items])
+            if not prepared:
+                return False
+            changes = []
+            for target, entry, data in items:
+                mode = entry.get("before_mode")
+                if data is not None and mode is None:
+                    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o600
+                changes.append((target, data, mode))
+            checked_publish(prepared, changes)
+            return True
+        return json.dumps(checkpoints.restore(checkpoint_id, publish_checked=check_manifest), ensure_ascii=False)
 
     registry.register(ToolDef(
         name="read_file",
@@ -2851,6 +3241,7 @@ def register_file_tools(
             "required": ["path"],
             "additionalProperties": False,
         },
+        private_read_check=native_read,
         fn=_read_file, risk="read", group="files", sandboxed=False,
         permission_check=permission_check("Read file", write=False),
         permission_grant=permission_grant,
@@ -2878,6 +3269,7 @@ def register_file_tools(
             "required": ["path"],
             "additionalProperties": False,
         },
+        private_read_check=native_read,
         fn=_stat_file,
         risk="read",
         group="files",
@@ -2917,6 +3309,8 @@ def register_file_tools(
             "additionalProperties": False,
         },
         fn=_write_file, risk="write", group="files", sandboxed=False,
+        manual_approval_check=manual_write_check("write_file"),
+        permission_finalizer=finish_write,
         postcondition=_verify_write_file,
         permission_check=permission_check("Write file", write=True),
         permission_grant=permission_grant,
@@ -2942,6 +3336,8 @@ def register_file_tools(
             "required": ["path"],
         },
         fn=_begin_file_write,
+        manual_approval_check=manual_write_check("begin_file_write"),
+        permission_finalizer=finish_write,
         risk="write",
         group="files",
         sandboxed=False,
@@ -2965,6 +3361,7 @@ def register_file_tools(
             },
             "required": ["write_id", "sequence", "content"],
         },
+        policy_targets=transaction_targets,
         fn=_write_file_chunk,
         risk="write",
         group="files",
@@ -2986,7 +3383,12 @@ def register_file_tools(
             },
             "required": ["write_id"],
         },
+        policy_targets=transaction_targets,
         fn=_commit_file_write,
+        permission_check=lambda args: None,
+        permission_grant=permission_grant,
+        manual_approval_check=manual_write_check("commit_file_write"),
+        permission_finalizer=finish_write,
         risk="write",
         group="files",
         sandboxed=False,
@@ -3001,6 +3403,7 @@ def register_file_tools(
             "properties": {"write_id": {"type": "string"}},
             "required": ["write_id"],
         },
+        policy_targets=transaction_targets,
         fn=_abort_file_write,
         risk="write",
         group="files",
@@ -3031,6 +3434,7 @@ def register_file_tools(
             },
             "required": ["pattern"],
         },
+        private_read_check=native_read,
         fn=_search_files, risk="read", group="files", sandboxed=False,
         permission_check=permission_check("Search directory", write=False),
         permission_grant=permission_grant,
@@ -3068,6 +3472,7 @@ def register_file_tools(
             },
             "required": ["pattern"],
         },
+        private_read_check=native_read,
         fn=_search_text, risk="read", group="files", sandboxed=False,
         permission_check=permission_check("Search file contents", write=False),
         permission_grant=permission_grant,
@@ -3094,6 +3499,8 @@ def register_file_tools(
             "required": ["path", "old", "new"],
         },
         fn=_edit_file, risk="write", group="files", sandboxed=False,
+        manual_approval_check=manual_write_check("edit_file"),
+        permission_finalizer=finish_write,
         permission_check=permission_check("Edit file", write=True),
         permission_grant=permission_grant,
         postcondition=_verify_no_error,
@@ -3155,7 +3562,10 @@ def register_file_tools(
             "required": ["command", "path"],
             "additionalProperties": False,
         },
+        private_read_check=lambda args: args.get("command") == "view" and native_read(args),
         fn=_str_replace_editor,
+        manual_approval_check=manual_write_check("str_replace_editor"),
+        permission_finalizer=finish_write,
         risk="write",
         group="minimal",
         sandboxed=False,
@@ -3222,7 +3632,10 @@ def register_file_tools(
             },
             "required": ["patch"],
         },
+        policy_targets=patch_targets,
         fn=_apply_patch,
+        manual_approval_check=manual_write_check("apply_patch"),
+        permission_finalizer=finish_write,
         risk="write",
         group="files",
         sandboxed=False,
@@ -3261,7 +3674,12 @@ def register_file_tools(
             "required": ["checkpoint_id"],
             "additionalProperties": False,
         },
+        policy_targets=restore_targets,
         fn=_checkpoint_restore,
+        permission_check=lambda args: None,
+        permission_grant=permission_grant,
+        manual_approval_check=manual_write_check("checkpoint_restore"),
+        permission_finalizer=finish_write,
         risk="write",
         approval="always",
         group="files",

@@ -118,7 +118,8 @@ export function ToolApprovalPanel({
   const note = consequenceNote(request);
   const hasDraft = "draft" in request;
   const saveAs = saveAsIntentFacts(request) !== undefined;
-  const requiresDisclosure = hasDraft || saveAs;
+  const guarded = "guard_summary" in request;
+  const requiresDisclosure = hasDraft || saveAs || guarded;
   const draftRows = useMemo(() => request.risk === "secret" ? undefined :
     wrapDisclosure(approvalDisclosureLines(request), contentWidth), [request, contentWidth]);
   const heightLimit = maxHeight ?? (requiresDisclosure ? Math.max(1, stdout.rows - 2) : undefined);
@@ -128,7 +129,7 @@ export function ToolApprovalPanel({
     Math.max(1, heightLimit - 3 - footerRows - (expanded ? 1 : 0));
   const draftBudget = bodyBudget(wrapToolResult(fullShortcuts, contentWidth).length) ?? 0;
   const fitsDraft = !!draftRows && draftRows.length + Number(!!note) + Number(!!request.action_label) + 1 <= draftBudget;
-  const denyOnly = saveAs ? "[N] 拒绝" : expanded ? "[N] 丢弃" : "[N/Esc] 丢弃";
+  const denyOnly = saveAs || guarded ? "[N] 拒绝" : expanded ? "[N] 丢弃" : "[N/Esc] 丢弃";
   const shortcuts = requiresDisclosure && !fitsDraft ? `${denyOnly} ·` : fullShortcuts;
   const shortcutRows = wrapToolResult(shortcuts, contentWidth).length;
   const bodyHeight = bodyBudget(shortcutRows);
@@ -145,6 +146,7 @@ export function ToolApprovalPanel({
       </Text>
       <Box flexDirection="column" height={bodyHeight} overflowY="hidden">
         <Box flexDirection="column" flexShrink={0}>
+          {guarded && !fitsDraft && <Text color={theme.warning}>请放大终端核对完整安全摘要，或按 N 拒绝。</Text>}
           {saveAs && !fitsDraft && <Text color={theme.warning}>另存为路径未完整显示，请放大终端核对或按 N 拒绝。</Text>}
           {hasDraft && !fitsDraft && <Text color={theme.warning}>{draftRows
             ? "草稿未完整显示，不能发送。请放大终端核对，或按 N 丢弃。"
@@ -154,7 +156,7 @@ export function ToolApprovalPanel({
             <Text color={theme.text} wrap="truncate-end">{truncateDisplay(`将点击：${escapeApprovalDisplayText(request.action_label)}`, contentWidth)}</Text>
           )}
           {fitsDraft && draftRows && <>
-            <Text color={theme.muted} wrap="truncate-end">{saveAs ? "请核对另存为路径，↳ 为续行。" : "仅完整显示可发送；↳ 为续行。必要时请放大终端。"}</Text>
+            <Text color={theme.muted} wrap="truncate-end">{guarded ? "请核对本次操作，↳ 为续行。" : saveAs ? "请核对另存为路径，↳ 为续行。" : "仅完整显示可发送；↳ 为续行。必要时请放大终端。"}</Text>
             {draftRows.map((row, i) => <Box key={i} height={1} flexShrink={0}>
               <Text color={theme.text} wrap="truncate-end">{approvalDraftRow(paintEpoch, i, row)}</Text>
             </Box>)}

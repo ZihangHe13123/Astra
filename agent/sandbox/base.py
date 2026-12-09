@@ -4,12 +4,31 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 
 
+from .capabilities import LOCAL, SandboxCapabilities
+
+
 OutputCallback = Callable[[str, str], None]
 
 
 class Sandbox(ABC):
     timeout: int
     workdir: str
+
+    @property
+    def capabilities(self) -> SandboxCapabilities:
+        return LOCAL
+
+    @property
+    def isolates_host_os(self) -> bool:
+        return self.capabilities.isolates_host_os
+
+    @property
+    def mounts_host_workspace(self) -> bool:
+        return self.capabilities.mounts_host_workspace
+
+    @property
+    def allows_network(self) -> bool:
+        return self.capabilities.allows_network
 
     @abstractmethod
     async def execute_python(self, code: str) -> dict:

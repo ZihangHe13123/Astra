@@ -28,12 +28,19 @@ import signal
 import sys
 import traceback
 from typing import Any, Callable
+from pathlib import Path
 import uuid
 
+from agent.runtime import host_execution
+from agent.runtime.shell_hardline import HardlineDenied
+from agent.runtime.self_protection import HostProcessGuard
 from agent.runtime.process_env import hidden_process_creationflags
 from agent.runtime.tool_failure import ToolFailure
-from agent.runtime.tools.registry import ToolDef, ToolRegistry
+from agent.runtime.tools.registry import PermissionArguments, ToolDef, ToolPreparationError, ToolRegistry
 from agent.sandbox.docker import DockerSandbox
+from agent.sandbox.docker_endpoint import bind_endpoint, docker_env
+from agent.sandbox.capabilities import capabilities_of
+from .mounted_execution import guest_request, network_permission
 from agent.sandbox.router import SandboxRouter
 
 
@@ -206,9 +213,17 @@ class _Tools:
 def _main():
     logs = io.StringIO()
     loop = None
+    mount_pins = None
     try:
         spec = json.loads(sys.stdin.readline())
         code = spec["code"]
+        if mount := spec.get("mount_input"):
+            import tempfile
+            guard_dir = tempfile.TemporaryDirectory(prefix="astra-ptc-", dir="/tmp")
+            worker = {}
+            exec(mount["worker"], worker)
+            mount_pins = contextlib.ExitStack()
+            worker["prepare_mount"](mount["checks"], guard_dir.name, mount_pins)
         import threading
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -247,6 +262,8 @@ def _main():
     finally:
         if loop is not None:
             loop.close()
+        if mount_pins is not None:
+            mount_pins.close()
 
 _main()
 '''
@@ -282,7 +299,7 @@ async def _stop_program(proc: asyncio.subprocess.Process) -> None:
         cleanup = await asyncio.create_subprocess_exec(
             str(getattr(proc, "_astra_docker_cmd", "docker")),
             "rm", "-f", container_name,
-            stdout=asyncio.subprocess.DEVNULL,
+            env=getattr(proc, "_astra_docker_env", None), stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
             creationflags=hidden_process_creationflags(),
         )
@@ -310,38 +327,66 @@ async def _stop_program(proc: asyncio.subprocess.Process) -> None:
         await asyncio.wait_for(proc.wait(), timeout=5)
 
 
-async def _spawn_program(agent: Any) -> asyncio.subprocess.Process:
+def _inspect_host_program(active, source, workspace=None, safety_paths=()):
+    ctx = host_execution.context_for(active, workspace=workspace, safety_paths=safety_paths)
+    return host_execution.inspect_host("ptc", source, ctx, getattr(active, "process_guard", None) or HostProcessGuard())
+
+
+def _host_opted_in(active):
+    return os.getenv("RUN_CODE_ALLOW_HOST", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+async def _spawn_program(agent: Any, source: str = "pass", receipt=None) -> asyncio.subprocess.Process:
     """Start the run_code wrapper in Docker or an explicitly trusted host mode."""
     sandbox = getattr(agent, "_sandbox", None)
     active = await sandbox.resolve() if isinstance(sandbox, SandboxRouter) else getattr(sandbox, "current", sandbox)
+    if capabilities_of(active).direct_workspace is not None:
+        raise CodeRunFailed("sandbox", "Native run_code requires Docker; select /sandbox on")
+    if receipt is not None and receipt.inspection.owner is not active:
+        raise CodeRunFailed("sandbox", "The selected host execution backend changed")
     container_name = ""
     docker_command = ""
-    if isinstance(active, DockerSandbox):
-        await active._ensure_image()
+    now = None
+    if capabilities_of(active).mount is not None:
+        if not isinstance(active, DockerSandbox):
+            raise CodeRunFailed("sandbox", "No PTC transport for the selected mounted backend")
+        with host_execution.use_receipt(receipt):
+            try:
+                now = await asyncio.to_thread(host_execution.recheck, active, "ptc", source)
+            except HardlineDenied as exc:
+                raise CodeRunFailed(exc.code, str(exc)) from exc
+        with bind_endpoint(now.context.endpoint):
+            await active._ensure_image()
+        host_execution.verify_mounted_backend(active, now.context)
         docker_command = active.docker_cmd
         container_name = f"astra-run-code-{uuid.uuid4().hex[:16]}"
         args = [
             active.docker_cmd, "run", "--rm", "-i", "--name", container_name,
-            "--workdir", "/workspace",
-            "-v", f"{active.workdir}:/workspace",
-            "--memory", active.memory_limit,
-            "--network", "none" if not active.network else "bridge",
-            "--security-opt", "no-new-privileges:true",
-            "--cap-drop", "ALL",
-            "--pids-limit", "100",
+            *active._container_options(),
             active.image,
             "python", "-c", _PTC_WRAPPER,
         ]
     else:
-        host_opt_in = os.getenv("RUN_CODE_ALLOW_HOST", "").strip().lower() in {
-            "1", "true", "yes", "on",
-        }
-        if active is not None and not host_opt_in:
+        if capabilities_of(active).isolates_host_os:
+            raise CodeRunFailed("sandbox", "The selected private backend has no general PTC transport")
+        if not _host_opted_in(active):
             raise CodeRunFailed(
                 "sandbox",
                 "PTC requires DockerSandbox; set RUN_CODE_ALLOW_HOST=1 only for "
                 "explicitly trusted host execution",
             )
+        prior = receipt.inspection.context if receipt else None
+        try:
+            now = await asyncio.to_thread(_inspect_host_program, active, source, prior.workspace if prior else None,
+                                          prior.safety_paths if prior else ())
+            if receipt is not None:
+                receipt.consume(now)
+            elif now.findings.notices:
+                raise HardlineDenied("Host PTC requires one-time human approval")
+        except HardlineDenied as exc:
+            if isinstance(exc.__cause__, SyntaxError):
+                raise CodeRunFailed("exception", "SyntaxError: " + exc.__cause__.msg) from exc
+            raise CodeRunFailed(exc.code, str(exc)) from exc
         args = [sys.executable, "-c", _PTC_WRAPPER]
     kwargs: dict[str, Any] = {
         "stdin": asyncio.subprocess.PIPE,
@@ -351,14 +396,24 @@ async def _spawn_program(agent: Any) -> asyncio.subprocess.Process:
         "stdout": asyncio.subprocess.DEVNULL,
         "stderr": asyncio.subprocess.PIPE,
     }
+    if now is not None and now.context.mount:
+        kwargs["env"] = docker_env(now.context.endpoint)
+    if now is not None and now.context.mount is None:
+        kwargs["cwd"] = now.context.directory
     if os.name == "nt":
         kwargs["creationflags"] = hidden_process_creationflags(new_process_group=True)
     else:
         kwargs["start_new_session"] = True
     proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+    if now is not None:
+        setattr(proc, "_astra_checked_source", now.executable or source)
+        if now.context.mount:
+            from . import mount_guest
+            setattr(proc, "_astra_mount_input", {"checks": guest_request(now), "worker": Path(mount_guest.__file__).read_text(encoding="utf-8")})
     if container_name:
         setattr(proc, "_astra_container_name", container_name)
         setattr(proc, "_astra_docker_cmd", docker_command)
+        setattr(proc, "_astra_docker_env", kwargs.get("env"))
     return proc
 
 
@@ -457,6 +512,7 @@ async def execute_run_code(
     *,
     task_id: str = "",
     timeout: float | None = None,
+    _host_receipt=None,
 ) -> str:
     """Execute a model-written program in a subprocess against the tool registry."""
     if not description.strip():
@@ -481,8 +537,8 @@ async def execute_run_code(
         read_tasks.clear()
 
     try:
-        proc = await _spawn_program(agent)
-        await _write_stdin(proc, {"code": code})
+        proc = await _spawn_program(agent, code, _host_receipt)
+        await _write_stdin(proc, {"code": getattr(proc, "_astra_checked_source", code), "mount_input": getattr(proc, "_astra_mount_input", None)})
         state: dict[str, Any] = {
             "calls": 0,
             "limit": _max_tool_calls(),
@@ -594,14 +650,43 @@ async def execute_run_code(
 def register_run_code_tool(registry: ToolRegistry, agent_getter: Callable[[], Any]) -> None:
     """Register the run_code transport bound to a lazily-resolved agent."""
 
-    async def _run_code(code: str, description: str, _task_id: str = "") -> str | ToolFailure:
+    async def _run_code(code: str, description: str, _task_id: str = "", _host_receipt=None) -> str | ToolFailure:
         agent = agent_getter()
         if agent is None:
             return _run_tool_failure(RunFailure("unavailable", "[run_code] agent is not available"))
-        text = await execute_run_code(agent, code, description, task_id=_task_id)
+        text = await execute_run_code(agent, code, description, task_id=_task_id, _host_receipt=_host_receipt)
         if isinstance(text, RunFailure):
             return _run_tool_failure(text)
         return text
+
+    async def bind():
+        sandbox = getattr(agent_getter(), "_sandbox", None)
+        return await sandbox.bind_execution() if isinstance(sandbox, SandboxRouter) else lambda: None
+
+    async def manual(args):
+        sandbox = getattr(agent_getter(), "_sandbox", None)
+        active = getattr(sandbox, "current", sandbox)
+        caps = capabilities_of(active)
+        if caps.direct_workspace is not None:
+            raise ToolPreparationError(ToolFailure("sandbox_denied", "Native run_code requires Docker; select /sandbox on", False))
+        mounted = caps.mount is not None
+        if caps.isolates_host_os and not mounted:
+            raise ToolPreparationError(ToolFailure("sandbox_denied", "Use the private transaction tools", False))
+        if not mounted and not _host_opted_in(active):
+            raise ToolPreparationError(ToolFailure("sandbox_denied", "Host PTC requires RUN_CODE_ALLOW_HOST", False))
+        root = registry.filesystem_policy.workspace if registry.filesystem_policy else None
+        try:
+            if mounted:
+                ctx = host_execution.context_for(active, safety_paths=registry.safety_config_paths)
+                plan = await asyncio.to_thread(host_execution.inspect_host, "ptc", args["code"], ctx, None)
+            else:
+                plan = await asyncio.to_thread(_inspect_host_program, active, args["code"], root, tuple(registry.safety_config_paths))
+        except HardlineDenied as exc:
+            raise ToolPreparationError(ToolFailure(exc.code, str(exc), False)) from exc
+        if isinstance(args, PermissionArguments):
+            plan.owner = active
+            args.host_execution = plan
+        return plan.card()
 
     program_seconds = min(120, _positive_env("RUN_CODE_TIMEOUT_SECONDS", 120))
 
@@ -648,7 +733,8 @@ def register_run_code_tool(registry: ToolRegistry, agent_getter: Callable[[], An
             },
             "required": ["code", "description"],
         },
-        fn=_run_code,
+        fn=_run_code, bind_execution=bind, manual_approval_check=manual,
+        permission_check=network_permission, permission_grant=lambda args, request, decision: None,
         sandboxed=True,
         risk="execute",
         approval="on_risk",

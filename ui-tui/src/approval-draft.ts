@@ -27,6 +27,10 @@ export function draftLogicalLines(draft: unknown): string[] | undefined {
 
 /** Both disclosures use the same checked screen rows before a positive answer. */
 export function approvalDisclosureLines(card: object): string[] | undefined {
+  if ("guard_summary" in card) {
+    if (typeof card.guard_summary !== "string" || !card.guard_summary.trim()) return;
+    return card.guard_summary.split("\n").map(inert);
+  }
   const facts = saveAsIntentFacts(card);
   if (facts) {
     if (!facts.length) return;

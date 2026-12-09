@@ -156,15 +156,11 @@ Reconciliation observes each path and its recovery slots. An unresolved or mixed
 
 ### Ordinary chat execution
 
-Python and shell execution use Docker isolation by default. Use `/sandbox` to
-inspect the active backend, `/sandbox off` for guarded host execution (needed
-for commands such as `wsl.exe`), and `/sandbox on` to return to Docker. The
-choice is applied immediately and saved in `.astra/settings.json`.
-Host execution still keeps the local timeout, output limit, and dangerous-command
-checks; it is not equivalent to unrestricted shell access. The
-`read_file`, `search_files`, `write_file`, and `edit_file` tools instead use an
-explicit host-filesystem policy, so approved Windows drives and WSL UNC paths
-can be accessed without exposing them to arbitrary sandboxed commands.
+Use `/sandbox status` to see the current execution backend and the saved startup preference. Choose `/sandbox native` for OS isolation, `/sandbox on` for Docker, or `/sandbox off` for guarded host execution. A change applies to new tool calls in the current runtime and saves the startup preference. A Native probe failure reports the reason and lets you choose another backend.
+
+Native uses Seatbelt on macOS or a system installation of bubblewrap on Linux. On Windows it requires a supported WSL2 distribution with Windows interoperability disabled. The Native status shows the verified workspace and writable roots. Direct external network access and host localhost are blocked. Linux and WSL2 programs can use loopback within the same invocation. On Native, a Shell or Python tool call may request `unsandboxed=true`. A person must approve that exact host dispatch once in manual, auto and YOLO. An ordinary Docker container can mount the host workspace, so destructive operations and writes to protected instructions in that mount still pass through the workspace guards.
+
+Protected instruction and settings writes, and guarded invisible Unicode in executable input, produce a human-only preview when confirmation is available. Host execution retains timeouts, output limits and destructive-command checks. File tools such as `read_file` and `edit_file` use the host filesystem policy, including approved Windows drives and WSL UNC paths.
 
 The current workspace is always read-write. Copy
 `config/filesystem.example.json` to `.astra/filesystem.json` and replace its
@@ -232,6 +228,12 @@ portable repository-relative `outputs` placeholder.
 
 Paths outside the configured roots are rejected. A read-only root can never be
 written or edited through the file tools.
+
+## Automatic review and shadow predictions
+
+Use `/approval manual`, `/approval auto` or `/approval yolo` to choose a tier. To configure a reviewer in a local client, run `/approval review model <provider::model>` with a configured Anthropic, Gemini or OpenAI-compatible route such as DeepSeek. Choose `/approval review returns none` to omit tool returns or `tiered` to include a bounded set of host-verified operation and exit facts.
+
+Use `/approval review status auto` or `/approval review status shadow` to inspect the actual endpoint and fields. The status gives a confirmation command bound to that purpose and disclosure. Shadow observation also needs `/approval shadow on`. Use `/approval review revoke <purpose>` to withdraw consent. Each new or queued review checks the current permission before sending. The desktop permission editor also manages hard deny rules and per-purpose sharing of review guidance. [Desktop permissions](gui.md#permissions-and-persona)
 
 ## Tool policy and tracing
 

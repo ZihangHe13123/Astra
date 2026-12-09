@@ -23,6 +23,7 @@ import { commentOnDocument, isCanvasManifest, listVersions, restoreVersion } fro
 import { configurePackagedRuntime, acquirePackagedLease } from "./packaged-runtime.js";
 import { ClipboardFiles } from "./clipboard-files.js";
 import { DesktopAppshot } from "./appshot.js";
+import { checkedPermissionRequest } from "../permissions-protocol.js";
 import { checkedCommand, checkedPreferences, checkedString, externalURL, inside } from "./validation.js";
 import { captureHostResponse, cardFrameResponse, guardCardFrames } from "./card-frame.js";
 import { PageSnapshots } from "./page-snapshot.js";
@@ -137,8 +138,14 @@ function notify(notice: AttentionNotice | undefined) {
   shown.on("close", () => notices.delete(shown));
   shown.show();
 }
+function phoneState(state: SessionState): SessionState {
+  return { ...state, messages: state.messages.filter(message => !message.localOnly) };
+}
 function broadcast(event: DesktopEvent) {
-  phone.publish(event);
+  if ("opened" in event) phone.publish({ opened: phoneState(event.opened) });
+  else if ("event" in event && event.event.type === "approval_shadow_status")
+    phone.publish({ ...event, event: { type: "approval_shadow_status", message: "", error: "" } });
+  else phone.publish(event);
   queued.push(event);
   if (!flushTimer) flushTimer = setTimeout(() => {
     const events = queued; queued = []; flushTimer = undefined;
@@ -286,6 +293,14 @@ register("appshot", async (id, action, value = "") => {
     else rt.accept({ type: "gui_notice", message: "没有待确认的 Appshot 请求。" });
   } else rt.accept({ type: "gui_notice", message: await appshot.command(rt.id, value) });
 });
+register("permissions", async (id, value) => {
+  const rt = runtime(id);
+  if (active !== rt.id) throw new Error("当前会话已变化。");
+  const result = await rt.permissions(checkedPermissionRequest(value));
+  if (active !== rt.id || runtimes.get(rt.id) !== rt) throw new Error("当前会话已变化。");
+  return result;
+});
+
 function runQuery(method: any, params: any = {}, id?: unknown) {
   if (!["sessions", "history", "commands", "changes", "request_timeline", "session_log", "jobs", "activity", "memory"].includes(method)) throw new Error("Unsupported query");
   if (!params || typeof params !== "object" || Array.isArray(params) || JSON.stringify(params).length > 32768) throw new Error("Invalid query");
@@ -463,10 +478,13 @@ function phoneAudit(device: string, entry: Record<string, unknown>) {
 async function phoneInvoke(device: string, method: PhoneInvokeMethod, args: any[]) {
   if (quitting || leaseLost) throw new Error("应用正在退出，请稍候。");
   // A phone opens on the personal thread.
-  if (method === "bootstrap") return { sessions: [...runtimes.values()].map(r => r.state), active: personal?.id ?? "", workspace,
+  if (method === "bootstrap") return { sessions: [...runtimes.values()].map(r => phoneState(r.state)), active: personal?.id ?? "", workspace,
     preferences: Object.fromEntries(SHARED_PREFERENCE_KEYS.map(key => [key, preferences[key]])),
     appshot: { connection: "disconnected", enabled: false } };
-  if (method === "create") return openSession(args[0] ?? {}, false);
+  if (method === "create") {
+    const opened = await openSession(args[0] ?? {}, false);
+    return "missingWorkspace" in opened ? opened : phoneState(opened);
+  }
   if (method === "query") return runQuery(args[0], args[1], args[2]);
   if (method === "jobs") { phoneAudit(device, { method, action: String(args[0]).slice(0, 20) }); return runJobs(args[0], args[1], args[2]); }
   if (method === "memory") { phoneAudit(device, { method, action: String(args[0]).slice(0, 20) }); return runMemory(args[0], ...args.slice(1)); }
@@ -477,6 +495,12 @@ async function phoneInvoke(device: string, method: PhoneInvokeMethod, args: any[
   if (method === "close") { phoneAudit(device, { method, runtime: String(args[0]) }); return closeSession(args[0]); }
   if (method === "deleteSession") { phoneAudit(device, { method, session: args[0]?.name, mode: args[0]?.mode }); return runSessionAction("delete", args[0]); }
   const rt = runtime(args[0]); const command = checkedCommand(args[1]);
+  if (command.type === "command") {
+    const text = command.cmd.trim().toLowerCase();
+    const ordinaryTier = /^\/approval(?:\s+(?:manual|auto|yolo|status))?$/.test(text);
+    if (text.startsWith("/sandbox") || (text.startsWith("/approval") && !ordinaryTier))
+      throw new Error("沙箱和审查设置只能在本机管理。");
+  }
   phoneAudit(device, { method, runtime: rt.id, type: command.type,
     ...(command.type === "message" ? { chars: String(command.text).length } : {}),
     ...(command.type === "command" ? { cmd: String(command.cmd).slice(0, 200) } : {}),

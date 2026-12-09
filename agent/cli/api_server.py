@@ -156,6 +156,17 @@ def _api_session_recall():
 # ---------------------------------------------------------------------------
 # Bootstrap — mirrors backend.py initialization
 # ---------------------------------------------------------------------------
+def _execution_sandbox(workdir):
+    from agent.cli.sandbox_preferences import configured_host_backend, resolve_startup_sandbox_mode
+    from agent.sandbox.local import LocalSandbox
+    from agent.sandbox.native import NativeSandbox
+
+    mode = resolve_startup_sandbox_mode(os.getenv("SANDBOX_DOCKER", "auto"))
+    if mode == "native":
+        return configured_host_backend(NativeSandbox, 30, workdir)
+    return LocalSandbox(timeout=30, workdir=workdir)
+
+
 async def _bootstrap_agent():
     """Initialize the ReAct agent with full tool stack."""
     from agent.cli.backend import (
@@ -218,9 +229,7 @@ async def _bootstrap_agent():
     from agent.runtime.tools.skills import register_skill_tools
     from agent.runtime.tools.web import register_web_tools
     from agent.runtime.tools.workspace import register_workspace_tools
-    from agent.sandbox.local import LocalSandbox
-
-    sandbox = LocalSandbox(timeout=30, workdir=os.getcwd())
+    sandbox = _execution_sandbox(os.getcwd())
     agent_holder = {}
     register_workspace_tools(tools, sandbox, workdir=os.getcwd())
     register_memory_tools(tools, memory_store, session_id=_current_memory_session,
@@ -253,6 +262,8 @@ async def _bootstrap_agent():
         skill_store=skill_store,
         context_index_broker=context_index_broker,
     )
+    if sandbox.capabilities.direct_workspace is not None:
+        agent._sandbox = sandbox
     agent.set_vision_tiles_enabled(load_vision_tiles_enabled())
     agent_holder["agent"] = agent
 

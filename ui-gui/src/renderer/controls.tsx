@@ -228,7 +228,7 @@ export function Approval({ event, send, windowKeys = false }: { event: UIEvent; 
   const preview = approvalPreview(event);
   const note = consequenceNote(event);
   // A send, payment or deletion is answered on the card itself, never by a key pressed elsewhere.
-  const globalKeys = windowKeys && !note && !hasDraft;
+  const globalKeys = windowKeys && !note && !hasDraft && !event.guard_summary;
   const decide = (decision: string) => {
     if (sending.current || !choices.includes(decision)) return;
     sending.current = true; setPending(true);
@@ -256,7 +256,7 @@ export function Approval({ event, send, windowKeys = false }: { event: UIEvent; 
       <pre className="draft-text">{draft.text.split("\n").map(fieldText).join("\n")}</pre>
     </div>}
     <p>{preview.explanationLabel}：{preview.explanation}</p>
-    {preview.summary && <p>{preview.summary}</p>}
+    {event.guard_summary ? <pre role="note">{event.guard_summary.split("\n").map(fieldText).join("\n")}</pre> : preview.summary && <p>{preview.summary}</p>}
     <p className="small muted">{preview.targetLabel}</p><pre>{preview.target}</pre>
     <dl className="approval-facts">{preview.facts.map(fact => <React.Fragment key={fact.label}><dt>{fact.label}</dt><dd>{fact.value}</dd></React.Fragment>)}</dl>
     <details><summary>查看后端提供的审批详情</summary><pre>{preview.details}</pre></details>

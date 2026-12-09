@@ -247,6 +247,16 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
     ending = f"\n回复{'，'.join(replies)}；{minutes} 分钟内没回复就不执行。" + footer
     if warning:
         ending = "\n" + warning + ending
+    if "guard_summary" in request:
+        guard = request["guard_summary"]
+        if isinstance(guard, str) and guard.strip():
+            facts = "\n".join(_display(line) for line in guard.split("\n"))
+            prompt = f"需要你批准：{title}\n{facts}" + ending
+            compact = facts + ("\n" + warning if warning else "") + f"\n{minutes} 分钟内回复“同意”或“拒绝”。" + footer
+            for offer in (prompt, compact):
+                if len(offer) <= limit and len(offer.encode("utf-8")) <= _CHAT_PROMPT_BYTES:
+                    return offer, True
+        return "当前聊天无法完整显示安全摘要。请到桌面核对，或回复“拒绝”。" + footer, False
     body = "\n".join(lines)
     prompt = body + ending
     if len(prompt) > limit or len(prompt.encode("utf-8")) > _CHAT_PROMPT_BYTES:
@@ -307,11 +317,11 @@ async def await_chat_approval(
     presentation = None
     owner = None
     if approver is not None and message is not None and not decision.done():
-        has_draft = "draft" in request
+        requires_disclosure = "draft" in request or "guard_summary" in request
         can_send = False
 
         def answer(choice: str, delivery_id: str = "") -> object:
-            if decision.done() or (has_draft and choice != "deny"
+            if decision.done() or (requires_disclosure and choice != "deny"
                                    and not (choice == "once" and registration.delivered and can_send)):
                 return False
             if resolve_delivery is not None and delivery_id:

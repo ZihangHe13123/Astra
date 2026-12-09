@@ -720,6 +720,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         except Exception as e:
             return None, _transport_error(e)
 
+    from ..approval_policy import PolicyDenied, current as active_policy
+
     async def _page_get(url: str, timeout: int = 20, *, require_same_origin: bool = False) -> tuple[str | None, str | None]:
         if httpx is None:
             return None, "Safe page fetching requires httpx; install Astra's HTTP dependencies"
@@ -736,6 +738,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 return shared_clients[key]
             return await fetch_page_text(client_for, url, timeout=timeout,
                                          same_origin=require_same_origin), None
+        except PolicyDenied:
+            raise
         except Exception as exc:
             return None, _transport_error(exc)
 
@@ -918,7 +922,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         # An unguarded cache entry has no final-origin evidence. Keep it
         # separate from entries fetched while interactive approval is active.
         cache_key = f"{'guarded' if require_same_origin else 'raw'}:{url}"
-        private = bool(private_url_origins.get())
+        policy = active_policy()
+        private = bool(private_url_origins.get()) or bool(policy and any(r.kind == "domain" for r in policy.rules()))
         cached = None if private else _cache_get(url_cache, cache_key, url_cache_ttl)
         if cached is not None:
             return cached, None
@@ -1855,6 +1860,11 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             if not pending:
                 break
             indexes = list(pending)
+            policy = active_policy()
+            if backend != "http" and policy:
+                domain_rule = next((r for r in policy.rules() if r.kind == "domain"), None)
+                if domain_rule:
+                    raise PolicyDenied(domain_rule.id, "uncontrolled_transport")
             batch_results = await extractors[backend](
                 [pending[index] for index in indexes],
                 max_chars,
@@ -2037,7 +2047,9 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 "error": error,
             }
 
-        chain = _extract_provider_chain(provider)
+        policy = active_policy()
+        guarded = policy and any(r.kind == "domain" for r in policy.rules())
+        chain = ["http"] if guarded else _extract_provider_chain(provider)
         completed, pending, fallback_errors, extract_notes = await _attempt_extract_candidates(
             initial_candidates,
             chain,
@@ -2515,6 +2527,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             },
             "required": ["urls"],
         },
+        checks_network_hops=lambda args: args.get("provider", "auto") in {"auto", "http"},
         fn=_web_extract, risk="network", approval="never", idempotent=True, parallel_safe=True,
         sandboxed=True,
         timeout=None,
@@ -2539,6 +2552,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             },
             "required": ["url"],
         },
+        checks_network_hops=True,
         fn=_fetch_url, risk="network", approval="never", idempotent=True,
         permission_check=_page_permission, permission_grant=_grant_page, permission_authoritative=True,
         sandboxed=True, group="web",

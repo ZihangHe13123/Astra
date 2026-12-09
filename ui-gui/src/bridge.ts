@@ -33,6 +33,7 @@ export interface DesktopBridge {
   select(id: string): Promise<void>;
   close(id: string): Promise<void>;
   send(id: string, command: UIEvent): Promise<void>;
+  permissions?(runtime: string, request: import("./permissions-protocol.js").PermissionRequest): Promise<import("./permissions-protocol.js").PermissionReply>;
   query(method: string, params?: Record<string, unknown>, runtime?: string): Promise<any>;
   /** The person's change to a scheduled job (pause, resume, remove, run, read) or to the quiet hours. */
   jobs(action: "followups-mode" | "followups-research" | "followups-model" | "followups-reasoning" | "followups-allow" | "followups-revoke" | "followups-dismiss" | "pause" | "resume" | "remove" | "run" | "read" | "quiet" | "model", value?: string, extra?: string): Promise<any>;

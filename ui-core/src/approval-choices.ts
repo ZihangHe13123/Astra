@@ -66,11 +66,15 @@ export function saveAsIntentFacts(card: object): { label: string; value: string 
 }
 
 export function needsApprovalDisclosure(card: object | undefined): boolean {
-  return !!card && ("draft" in card || saveAsIntentFacts(card) !== undefined);
+  return !!card && ("guard_summary" in card || "draft" in card || saveAsIntentFacts(card) !== undefined);
 }
 
 /** The answers a card shows, in order; an old request without choices keeps the three it always had. */
 export function approvalChoices(card: Card): ApprovalChoice[] {
+  if ("guard_summary" in card) {
+    return typeof card.guard_summary === "string" && card.guard_summary.trim() && card.choices?.includes("once")
+      ? ["once", "deny"] : ["deny"];
+  }
   const saveAs = saveAsIntentFacts(card);
   if (saveAs) return saveAs.length && card.choices?.includes("once") ? ["once", "deny"] : ["deny"];
   if ("draft" in card) {

@@ -378,12 +378,13 @@ failure in a row and stopped at the fifth.
 
 ## Permissions and persona
 
-The approval-mode button in the composer opens **权限与对话模式**. Choose
-**按需审批** or **完全访问** explicitly, and use the conversation-mode choices for
-Work, Minimal or Bar. Return to Work before switching between isolated
-modes. These controls call the existing backend commands;
-they do not add a model workflow or tool quota. Pending approvals continue to appear
-inside the conversation.
+The approval button beside the composer and `/permissions` open **权限与对话模式**. Choose manual, automatic review or full access for this conversation. The conversation-mode controls include Work, Minimal, Bar and any local mode supplied by the installation. Return to Work before switching between isolated modes.
+
+On the local desktop, expand **执行沙箱** to compare the current backend, its workspace and network boundaries with the saved startup choice. Apply a new choice to this runtime and save it for startup. [Execution backends](execution.md#ordinary-chat-execution)
+
+Under **自动审查**, choose a configured reviewer and its tool-return scope. Formal review and shadow predictions have independent consent. For each purpose, preview the actual HTTP endpoint, model and fields before allowing it. Changing the destination or evidence scope requires fresh consent. Revoking consent stops subsequent sends for that purpose. Shadow predictions leave the tool decision with the person at the approval card.
+
+**全局硬拒绝** edits installation-wide deny rules, which apply to full access by default. **自然语言审查偏好** edits the environment and guidance sent to a reviewer when that purpose has consent. The counter measures the redacted outgoing text, including field names and IDs, against its 2,000-character limit. If an edit invalidates consent, its confirmation preview can be reopened from the editor. Concurrent changes to the same group leave the draft available for comparison.
 
 An approval card answers the same way on the desktop, a paired phone, the terminal and in
 WeChat: **允许一次** (this call), **本任务允许** (until the work of your current message is

@@ -18,7 +18,7 @@ from .prompt_budget import CACHED_PREFIX_ONLY, TURN_OVERSHOOT, WORTHWHILE_GAIN, 
 from .session_store import SessionStore
 from .conversation_folder import current_folder
 from .async_io import durable_io
-from . import compacted_results
+from . import compacted_results, review_sources
 from .token_estimator import estimate_value_tokens
 from .persona import PersonaState, parse_persona_metadata, split_persona_prompt
 from .prompts import get_prompt_profile, is_legacy_persona_prompt, normalize_system_prompt
@@ -313,6 +313,7 @@ class AgentContext:
     # Retained for constructor/session compatibility only. Compression is
     # token-budget driven; long tool-heavy conversations must not compact just
     # because they contain many small protocol messages.
+    _review_returns: review_sources.ReturnIndex = field(default_factory=review_sources.ReturnIndex, init=False, repr=False, compare=False)
     max_messages: int = 500
     max_prompt_tokens: int = 100_000
     show_reasoning: bool = True
@@ -382,6 +383,8 @@ class AgentContext:
             override = os.getenv("CONTEXT_MAX_PROMPT_TOKENS", "").strip()
             if override.isdigit() and int(override) > 0:
                 self.max_prompt_tokens = int(override)
+        if self.messages:
+            self._review_returns = review_sources.ReturnIndex(self.messages)
         self._system_token_cost = _estimate_value_tokens(self.effective_system_prompt)
 
     @property
@@ -419,6 +422,7 @@ class AgentContext:
         self.system_projection.reset()
         self.runtime_projection.reset()
         self.memory_projection.reset()
+        self._review_returns = review_sources.ReturnIndex(self.messages)
         self._session_path = path
         self._session_lease = lease
         self._session_store = store
@@ -643,6 +647,7 @@ class AgentContext:
         """Save an edited prefix on this head and return its context for adoption."""
         candidate = copy.copy(self)
         candidate.messages = copy.deepcopy(messages)
+        candidate._review_returns = review_sources.ReturnIndex(candidate.messages)
         candidate._saved_message_count = 0
         candidate._pending_tool_archives = self._pending_tool_archives.copy()
         candidate.system_projection = SystemPromptProjection()
@@ -769,6 +774,7 @@ class AgentContext:
                     self.persona_affect = ""
                 self._system_token_cost = _estimate_value_tokens(self.effective_system_prompt)
             self.messages = normalized
+            self._review_returns = review_sources.ReturnIndex(normalized)
             self._pending_tool_archives = {}
             self._rebuild_token_cache()
             self.show_reasoning = data.get("show_reasoning", True)
@@ -838,8 +844,14 @@ class AgentContext:
     def add_assistant_raw(self, msg: dict):
         self._append_message(msg)
 
-    def add_tool(self, tool_call_id: str, content: str):
-        self._append_message({"role": "tool", "tool_call_id": tool_call_id, "content": content})
+    def add_tool(self, tool_call_id: str, content: str, *, review_source: review_sources.Dispatch | None = None):
+        message = {"role": "tool", "tool_call_id": tool_call_id, "content": content}
+        self._append_message(message)
+        fact = None
+        if (review_source and review_source.context is self and review_source.call_id == tool_call_id
+                and review_source.scope == (self.session_path, self.branch_id)):
+            fact = review_source.fact
+        self._review_returns.note(message, fact)
 
     def _append_message(self, msg: dict):
         if msg.get("role") in {"user", "assistant"}:
@@ -1246,6 +1258,7 @@ class AgentContext:
         self.runtime_projection.reset()
         self.memory_projection.reset()
         self.messages.clear()
+        self._review_returns = review_sources.ReturnIndex()
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0
         self.total_cache_hit_tokens = 0

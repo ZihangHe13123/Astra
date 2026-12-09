@@ -8,7 +8,8 @@ import time
 
 
 def _write_event(event: dict) -> None:
-    payload = json.dumps(event, ensure_ascii=False) + "\n"
+    # A private editor can contain a lone UTF-16 code unit pasted by the renderer.
+    payload = json.dumps(event, ensure_ascii=event.get("type") == "desktop_permissions_result") + "\n"
     try:
         fd = sys.stdout.fileno()
     except (AttributeError, OSError):
@@ -28,7 +29,7 @@ def _write_event(event: dict) -> None:
 
 def _handshake() -> None:
     _write_event({"type": "backend_hello", "protocol_version": 1,
-                  "capabilities": ["ui_queries", "session_ownership", "gui_ready", "response_versions"]})
+                  "capabilities": ["ui_queries", "session_ownership", "gui_ready", "response_versions", "desktop_permissions"]})
 
 
 _script_startup_started: float | None = None
@@ -87,7 +88,7 @@ from agent.cli import backend_commands, backend_protocol
 from agent.cli.stream_events import tool_progress_event, tool_result_event
 from agent.runtime.bar_mode import BAR_SCENE_TOOL_NAMES, BarModeController
 from agent.runtime import approval_time, conversation_edits, conversation_folder
-from agent.runtime.minimal_mode import MINIMAL_STATUS_OPEN_TEMPLATE, MinimalModeController
+from agent.runtime.minimal_mode import MinimalModeController
 from agent.runtime.local_mode import load_local_mode
 from agent.runtime.harness import RequestLifecycle, build_health_report
 from agent.runtime.mcp import initialize_mcp_tools
@@ -162,13 +163,14 @@ from agent.runtime.tools.user_questions import register_user_question_tools
 from agent.runtime.memory_consolidation import MemoryConsolidator
 from agent.runtime import auto_authorization
 from agent.runtime.auto_review import (
-    ReviewInput, ShadowReviewer, auto_no_card, resolve_review_route, sample_auto_allow, set_shadow_enabled, shadow_settings,
+    ReviewInput, ShadowReviewer, auto_no_card, resolve_review_route, sample_auto_allow, shadow_settings,
 )
 from agent.runtime.json_preferences import update_preferences
 from agent.runtime.session_handoff import generate_handoff, save_handoff
 from agent.runtime.session_store import SessionStore, SessionWriteConflict
 from agent.runtime.conversation_branches import ConversationBranches, branch_scope
 from agent.cli.response_versions import ResponseVersions
+from agent.sandbox.native import NativeSandbox
 from agent.sandbox.local import LocalSandbox
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.router import SandboxRouter
@@ -204,7 +206,7 @@ from agent.speech.service import SpeechService
 from agent.cli.search_preferences import (
     resolve_startup_search_provider,
 )
-from agent.cli.sandbox_preferences import execute_sandbox_command, resolve_startup_sandbox_mode
+from agent.cli.sandbox_preferences import configured_host_backend, execute_sandbox_command, resolve_startup_sandbox_mode
 from agent.cli.vision_tile_preferences import (
     execute_vision_tiles_command,
     load_vision_tiles_enabled,
@@ -475,11 +477,11 @@ def _is_consolidation_command(command: str) -> bool:
 
 def _is_setting_command(command: str) -> bool:
     """Installation settings answered with a status in every mode, during a turn and while a restart drains."""
-    return _is_consolidation_command(command) or _is_shadow_approval_command(command) or is_weixin_command(command)
+    return _is_consolidation_command(command) or _is_review_settings_command(command) or is_weixin_command(command)
 
 
-def _is_shadow_approval_command(command: str) -> bool:
-    return command.lower().split(maxsplit=2)[:2] == ["/approval", "shadow"]
+def _is_review_settings_command(command: str) -> bool:
+    return command.lower().split(maxsplit=2)[:2] in (["/approval", "shadow"], ["/approval", "review"])
 
 
 # Window commands that act through the agent itself, not only on the window's conversation: they end, clear,
@@ -673,25 +675,6 @@ def _float_env(name: str, default: float) -> float:
         return default
 
 
-def _optional_int_env(name: str) -> int | None:
-    value = os.getenv(name, "").strip()
-    if not value:
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return None
-
-
-def _local_sandbox(timeout: int, workdir: str) -> LocalSandbox:
-    return LocalSandbox(
-        timeout=timeout,
-        workdir=workdir,
-        max_output_bytes=_int_env("LOCAL_SANDBOX_MAX_OUTPUT_BYTES", 200_000),
-        max_memory_mb=_optional_int_env("LOCAL_SANDBOX_MAX_MEMORY_MB"),
-        max_cpu_seconds=_optional_int_env("LOCAL_SANDBOX_MAX_CPU_SECONDS"),
-    )
-
 
 def _run_memory_consolidation(memory_store: MemoryStore) -> dict[str, int]:
     """Run deterministic maintenance without letting bookkeeping break chat."""
@@ -867,7 +850,8 @@ async def _main(startup_started: float, lifetime: ExitStack):
         resolve_startup_sandbox_mode(os.getenv("SANDBOX_DOCKER", "auto").lower()),
         timeout=sandbox_timeout, workdir=sandbox_workdir,
         warn=lambda message: print(f"[backend] {message}", file=sys.stderr, flush=True),
-        local_factory=lambda: _local_sandbox(sandbox_timeout, sandbox_workdir),
+        local_factory=lambda: configured_host_backend(LocalSandbox, sandbox_timeout, sandbox_workdir),
+        native_factory=lambda: configured_host_backend(NativeSandbox, sandbox_timeout, sandbox_workdir),
         docker_factory=lambda: DockerSandbox(
             timeout=sandbox_timeout,
             workdir=sandbox_workdir,
@@ -1276,7 +1260,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
     # Remember the tier YOLO replaced separately for Work and Minimal.
     tiers_before_yolo: dict[str, ApprovalTier] = {}
 
-    async def _set_approval_tier(tier: ApprovalTier) -> str:
+    async def _set_approval_tier(tier: ApprovalTier, *, check=None) -> str:
         if tools.approval_tier != tier:
             if tier == "yolo":
                 tiers_before_yolo["minimal" if minimal_mode.active else "work"] = tools.approval_tier
@@ -1290,7 +1274,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
         if tier != "yolo" and not (minimal_mode.active or local_mode.active or bar_mode.active):
             try:
                 await durable_io(update_preferences, model_settings_path(),
-                                 lambda settings: settings.update(approval_tier=tier), keep_unreadable=True)
+                                 lambda settings: settings.update(approval_tier=tier), keep_unreadable=True, check=check)
             except OSError:
                 return "Approval tier changed for this backend, but could not be saved for restart."
         return ""
@@ -1298,6 +1282,8 @@ async def _main(startup_started: float, lifetime: ExitStack):
     shadow_reviewer = (
         ShadowReviewer(approval_inbox, model_settings_path(), resolve_review_route) if approval_inbox else None
     )
+    if shadow_reviewer is not None:
+        tools.safety_config_paths.update((shadow_reviewer.settings_path, shadow_reviewer.inbox.path))
     # Keep ingress provenance in memory. Restored model history also contains synthetic user-role turns.
     latest_human_messages: dict[tuple[str, str], deque[str]] = {}
     auto_denials = auto_authorization.AutoDenials()
@@ -1323,6 +1309,16 @@ async def _main(startup_started: float, lifetime: ExitStack):
             personal_messages.accept("weixin", message.text)
         return place
 
+    def review_request_open(request_id: str) -> bool:
+        current = pending_tool_approvals.get(request_id)
+        cutoff = approval_deadlines.get(request_id)
+        return (
+            current is not None
+            and not current[0].done()
+            and request_id not in approval_resolutions
+            and (cutoff is None or asyncio.get_running_loop().time() < cutoff)
+        )
+
     def capture_approval_snapshot(request: dict, tool: ToolDef, args: dict) -> auto_authorization.ScopedReview | None:
         generation = tools.approval_generation if tools.approval_tier == "auto" else None
         if shadow_reviewer is None or (generation is None and not shadow_settings(shadow_reviewer.settings_path)[0]):
@@ -1330,15 +1326,19 @@ async def _main(startup_started: float, lifetime: ExitStack):
         context = agent_holder["agent"].context if agent_holder and agent_holder.get("agent") else None
         candidate = ToolRegistry.persistence_safe_args(tool, args) if tool.argument_persistence != "durable" else None
         env_file = os.environ.get("ASTRA_ENV_FILE")
-        safety_paths = (shadow_reviewer.settings_path, shadow_reviewer.inbox.path)
+        safety_paths = (shadow_reviewer.settings_path, shadow_reviewer.inbox.path, *tools.safety_config_paths)
         if env_file:
             safety_paths += (Path(env_file).expanduser(),)
-        scope = (context.session_path, context.branch_id) if context and context.session_path else None
+        from agent.runtime.review_sources import current_context
+        executing = current_context()
+        visible_scope = (context.session_path, context.branch_id) if context and context.session_path else None
+        scope = request.get("_review_scope") or (visible_scope if executing is None or executing is context else None)
         messages = tuple(latest_human_messages.get(scope, ())) if scope is not None else ()
-        evidence = shadow_reviewer.prepare(request, context, arguments=args, candidate_arguments=candidate,
+        execution_context = executing or (context if scope == visible_scope else None)
+        evidence = shadow_reviewer.prepare(request, execution_context, arguments=args, candidate_arguments=candidate,
                                            state_dir=state_dir(), latest_user_message=messages[-1] if messages else "",
                                            earlier_user_messages=messages[:-1],
-                                           auto_generation=generation, safety_paths=safety_paths)
+                                           auto_generation=generation, approval_epoch=tools.approval_generation, safety_paths=safety_paths)
         return auto_authorization.ScopedReview(scope, evidence) if evidence is not None else None
 
     async def apply_trial(persisted: ApprovalRecord, request: dict, future: asyncio.Future[str],
@@ -1352,6 +1352,10 @@ async def _main(startup_started: float, lifetime: ExitStack):
             return tools.approval_tier == "auto" and tools.approval_generation == generation
 
         request_id = persisted.request_id
+
+        def review_permitted() -> bool:
+            return permitted() and review_request_open(request_id)
+
         review: asyncio.Task[dict[str, Any]] | None = None
         disposition: dict[str, Any] = {}
         switch: asyncio.Future[ApprovalTier] | None = None
@@ -1372,16 +1376,33 @@ async def _main(startup_started: float, lifetime: ExitStack):
                 )
                 if evidence.should_shadow_unseen(action.reason):
                     # For the audit only: the host disposition proceeds without waiting for the prediction.
-                    review = asyncio.create_task(reviewer.evaluate_trial(evidence, permitted), name="approval-unseen-shadow")
+                    review = asyncio.create_task(
+                        reviewer.evaluate_trial(evidence, review_permitted, observation=True), name="approval-unseen-shadow"
+                    )
                 elif action.action == "allow":
                     disposition.update(model_decision="skipped_rule", final_verdict="allow")
                 elif action.action == "review":
                     switch = asyncio.get_running_loop().create_future()
                     trial_switches[request_id] = switch
-                    review = asyncio.create_task(reviewer.evaluate_trial(evidence, permitted), name="approval-trial-model")
+                    review = asyncio.create_task(
+                        reviewer.evaluate_trial(evidence, review_permitted), name="approval-trial-model"
+                    )
                     await asyncio.wait((review, switch), return_when=asyncio.FIRST_COMPLETED)
                     if permitted():
                         prediction = review.result()
+                        if prediction.get("model_decision") and (
+                            reviewer.current_route(evidence.consent) is None or not review_permitted()
+                        ):
+                            prediction = {"skip_reason": "permission_revoked"}
+                            disposition.update(
+                                prediction,
+                                model_decision=None,
+                                final_verdict=None,
+                                reason=None,
+                                quote=None,
+                                quote_verified=False,
+                                risk_tags="[]",
+                            )
                         action = auto_authorization.review_decision(
                             evidence, prediction, no_card=no_card, sample=lambda: sample_auto_allow(reviewer.settings_path),
                         )
@@ -1446,6 +1467,9 @@ async def _main(startup_started: float, lifetime: ExitStack):
             captured = current_approval_snapshot(request_id)
             if isinstance(captured, auto_authorization.ScopedReview):
                 scope, captured = captured.scope, captured.evidence
+                if scope:
+                    session_path = scope[0]
+                    session_id = Path(session_path).stem
             if isinstance(captured, ReviewInput):
                 evidence = captured
                 trial_generation = evidence.auto_generation
@@ -1460,7 +1484,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
             persisted = await durable_io(approval_inbox.create, request, request_id=request_id,
                                          session_id=session_id, task_id="" if channel_name else active_task_id,
                                          surface=surface, channel=channel_name, offered_choices=choices,
-                                         session_path=session_path, branch_id=context.branch_id if context else "main",
+                                         session_path=session_path, branch_id=scope[1] if scope else "main",
                                          timeout_seconds=timeout_seconds, require_new=True)
         except asyncio.CancelledError:
             await durable_io(approval_inbox.cancel, request_id)
@@ -1490,7 +1514,14 @@ async def _main(startup_started: float, lifetime: ExitStack):
                 pending_yolo_approvals.add(request_id)
             if (evidence is not None and trial_generation is not None
                     and await apply_trial(persisted, request, future, evidence, trial_generation, scope)):
-                return future.result()
+                decision = future.result()
+                if isinstance(decision, approval_time.TimedApprovalDecision) and decision.source == "auto_model":
+                    from agent.runtime.approval_policy import current
+                    call = current()
+                    if call is not None and shadow_reviewer is not None:
+                        reviewer, access = shadow_reviewer, evidence.consent
+                        call.review_current = lambda: reviewer.current_route(access) is not None
+                return decision
             if timeout_seconds is not None and not weixin:
                 approval_deadlines[request_id] = asyncio.get_running_loop().time() + timeout_seconds
             _send({
@@ -1504,7 +1535,12 @@ async def _main(startup_started: float, lifetime: ExitStack):
             })
             if trial_generation is None and shadow_reviewer is not None and evidence is not None:
                 try:
-                    shadow_reviewer.enqueue(persisted, evidence)
+                    epoch = evidence.approval_epoch
+                    shadow_reviewer.enqueue(
+                        persisted,
+                        evidence,
+                        lambda: review_request_open(request_id) and epoch == tools.approval_generation,
+                    )
                 except Exception as exc:
                     logger.warning("approval shadow enqueue failed error_type=%s", type(exc).__name__)
             if tools.yolo and request_id in pending_yolo_approvals:
@@ -3955,7 +3991,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
                 error, code = _mode_command_error(exc, was_active, "Minimal mode could not close")
         elif action == "status":
             output, error = (
-                MINIMAL_STATUS_OPEN_TEMPLATE.format(session=minimal_mode.session_name)
+                minimal_mode.status_text()
                 if minimal_mode.active
                 else "Minimal mode: closed · work context active",
                 "",
@@ -4723,6 +4759,22 @@ async def _main(startup_started: float, lifetime: ExitStack):
         elif target is not None:
             error = await _set_approval_tier(target)
         _send_approval_tier(error)
+        if not error and target == "auto":
+            from agent.cli.review_commands import public_review_status, review_onboarding
+
+            path = model_settings_path()
+            notice = await durable_io(review_onboarding, path, resolve_review_route, "auto")
+            if notice:
+                enabled, model = await durable_io(public_review_status, path)
+                _send(
+                    {
+                        "type": "approval_shadow_status",
+                        "enabled": enabled,
+                        "model": model,
+                        "error": "",
+                        "message": notice,
+                    }
+                )
 
     def _voice_command(c: str) -> None:
         # Like /yolo, a control acknowledgement: it works in every mode and
@@ -4733,21 +4785,21 @@ async def _main(startup_started: float, lifetime: ExitStack):
             message, error = "", f"Invalid voice command: {exc}"
         voice.report(force=True, message=message, error=error)
 
-    async def _shadow_approval_command(c: str) -> None:
-        parts = c.lower().split()
-        action = parts[2] if len(parts) == 3 else ""
-        error = ""
+    async def _review_settings_command(c: str) -> None:
+        from agent.cli.review_commands import public_review_status, review_command
+
         path = model_settings_path()
-        if action in {"on", "off"}:
-            try:
-                await durable_io(set_shadow_enabled, path, action == "on")
-            except OSError:
-                error = "Could not update approval shadow review settings."
-        elif action != "status":
-            error = "Usage: /approval shadow on|off|status"
-        enabled, model, _ = shadow_settings(path)
-        _send({"type": "approval_shadow_status", "enabled": enabled, "model": model, "error": error,
-               "message": "" if error else f"Approval shadow review: {'on' if enabled else 'off'}."})
+        error = message = ""
+        try:
+            if active_channel.get():
+                raise ValueError("请在本机 Astra 客户端设置审查数据外发同意。")
+            message = await durable_io(review_command, path, c)
+        except ValueError as exc:
+            error = str(exc)
+        except OSError:
+            error = "Could not update approval review settings."
+        enabled, model = await durable_io(public_review_status, path)
+        _send({"type": "approval_shadow_status", "enabled": enabled, "model": model, "error": error, "message": message})
 
     def _sip_command() -> None:
         if active_task is not None and not active_task.done():
@@ -5163,14 +5215,14 @@ async def _main(startup_started: float, lifetime: ExitStack):
         if (c.lower().split(maxsplit=1)[:1] not in (["/learn"], ["/yolo"], ["/approval"], ["/cancel"], ["/voice"])
                 and not _is_setting_command(c) and not work_reset):
             await _cancel_manual_reviews()
-        if head in {"/yolo", "/approval"} and not _is_shadow_approval_command(c):
+        if head in {"/yolo", "/approval"} and not _is_review_settings_command(c):
             await _approval_command(c, head)
         elif head == "/voice":
             _voice_command(c)
         elif _is_consolidation_command(c):
             _consolidation_command(c)
-        elif _is_shadow_approval_command(c):
-            await _shadow_approval_command(c)
+        elif _is_review_settings_command(c):
+            await _review_settings_command(c)
         elif is_weixin_command(c):
             await weixin_commands.handle(c)
         elif c == "/bar" or c.startswith("/bar "):
@@ -5364,6 +5416,59 @@ async def _main(startup_started: float, lifetime: ExitStack):
                 await close()
             _runtime_event_stream = None
 
+    from agent.cli.desktop_permissions import DesktopPermissions, EditorRowError, SettingsConflict, display, revision
+    permissions_panel = DesktopPermissions(sandbox, model_settings_path())
+
+    async def desktop_permissions(frame: dict) -> None:
+        request_id = frame.get("request_id")
+        if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", request_id):
+            return
+        reply: dict = {"type": "desktop_permissions_result", "request_id": request_id}
+        try:
+            if os.getenv("ASTRA_UI_SURFACE") != "gui" or active_channel.get():
+                raise ValueError("权限设置仅可在本机桌面操作。")
+            request = frame.get("request")
+            if not isinstance(request, dict):
+                raise ValueError("无效的权限设置请求。")
+            isolated = bar_mode.active or minimal_mode.active or local_mode.active
+            identity = _question_identity()
+            scope = revision(permissions_panel.instance, identity["session_scope"], isolated,
+                             minimal_mode.active, local_mode.active)
+            sandbox_allowed = not (isolated or restart.draining or _response_regenerating or _chat_reply_note("/sandbox"))
+            result: dict
+            tier_allowed = not (bar_mode.active or local_mode.active or _chat_reply_note("/approval") or _response_regenerating)
+            if request.get("action") == "tier":
+                if request.get("scope") != scope:
+                    raise SettingsConflict()
+                tier = request.get("value")
+                if tier not in ("manual", "auto", "yolo"):
+                    raise ValueError("未知的审批档位。")
+                if not tier_allowed:
+                    raise ValueError("当前会话暂时不能切换审批档位。")
+                warning = await _set_approval_tier(tier, check=permissions_panel.check_installation)
+                _send_approval_tier(warning)
+                result = {"warning": warning}
+            elif request.get("action") == "sandbox":
+                # Keep the route change on the owning event loop, as for the interactive command.
+                result = permissions_panel.handle(request, scope=scope, sandbox_allowed=sandbox_allowed)
+            else:
+                result = await durable_io(permissions_panel.handle, request, scope=scope, sandbox_allowed=sandbox_allowed)
+            if request.get("action") == "overview":
+                result.update(tierAllowed=tier_allowed, sessionLabel=display(identity["session_id"]))
+            reply["result"] = result
+        except EditorRowError as exc:
+            reply["result"] = {"error": display(str(exc)), "field": exc.field}
+        except SettingsConflict as exc:
+            reply["result"] = {"error": str(exc), "conflict": True}
+        except (ValueError, OSError) as exc:
+            reply["result"] = {"error": display(str(exc)) if isinstance(exc, ValueError) else "无法访问设置，请重新载入。"}
+        except Exception:
+            reply["result"] = {"error": "权限设置无法完成，请重新载入核实结果。"}
+        if _event_writer is not None:
+            await _event_writer.send_async(reply, private=True)
+        else:
+            _write_event(reply)
+
     lifecycle_task = asyncio.create_task(_lifecycle_tick(), name="session-lifecycle")
     try:
         async for cmd in backend_protocol.read_frames(sys.stdin.readline, _send):
@@ -5377,6 +5482,8 @@ async def _main(startup_started: float, lifetime: ExitStack):
                 await _rewind(cmd)
             elif _response_regenerating and backend_protocol.reject_regenerating_input(cmd, gui_submissions, _send):
                 continue
+            elif kind == "desktop_permissions":
+                await desktop_permissions(cmd)
             elif kind == "ui_query":
                 await backend_protocol.answer_ui_query(cmd, agent, _send)
             elif kind == "restart_ack":

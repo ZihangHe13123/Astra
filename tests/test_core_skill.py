@@ -185,9 +185,10 @@ def test_source_changes_keep_evidence_without_repeated_workflow_prompts(tmp_path
     assert contract["status"] == "unverified"  # A receipt alone does not certify the change.
 
 
-def test_code_mode_can_read_core_through_real_program_transport(tmp_path):
+def test_code_mode_can_read_core_through_real_program_transport(tmp_path, monkeypatch):
     code = 'result = await tools.skill_view(name="astra-core")\nprint(result)'
     agent = make_agent(tmp_path, [call("run_code", {"code": code, "description": "Read core rules"}), DONE], code_mode="code")
+    monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
     register_run_code_tool(agent.tools, lambda: agent)
     asyncio.run(say(agent, "检查这个项目"))
     assert len(agent.llm.requests) == 2

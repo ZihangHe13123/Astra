@@ -29,6 +29,7 @@ class CapturedFile:
     before: bytes
     before_sha256: str
     before_mode: int | None = None
+    requested: str = ""
 
 
 @dataclass
@@ -39,6 +40,12 @@ class PendingCheckpoint:
     created_at: float
     files: list[CapturedFile]
     skipped_paths: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class RestorePlan:
+    manifest_sha256: str
+    files: list[tuple[Path, dict[str, Any], bytes | None]]
 
 
 class FileCheckpointStore:
@@ -138,6 +145,7 @@ class FileCheckpointStore:
                 observe_change(captured, after, after_sha)
             entries.append({
                 "path": captured.relative,
+                **({"requested": captured.requested} if captured.requested else {}),
                 "existed_before": captured.existed,
                 "before_sha256": captured.before_sha256,
                 "exists_after": exists_after,
@@ -196,13 +204,14 @@ class FileCheckpointStore:
             for _path, payload in self._manifests()[:max(1, min(limit, 100))]
         ]
 
-    def restore(self, checkpoint_id: str) -> dict[str, Any]:
+    def prepare_restore(self, checkpoint_id: str) -> RestorePlan:
         if not checkpoint_id or not all(char in "0123456789abcdef" for char in checkpoint_id.lower()):
             raise ValueError("invalid checkpoint_id")
         directory = self.root / checkpoint_id
         manifest_path = directory / "manifest.json"
         try:
-            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = manifest_path.read_bytes()
+            payload = json.loads(manifest.decode("utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"checkpoint not found: {checkpoint_id}") from exc
         entries = payload.get("files")
@@ -214,6 +223,12 @@ class FileCheckpointStore:
             if not isinstance(entry, dict):
                 raise ValueError("checkpoint manifest is invalid")
             target = self._resolve(str(entry.get("path") or ""))
+            if entry.get("requested") and self._resolve(entry["requested"]) != target:
+                raise RuntimeError("Checkpoint logical target changed")
+            from .approval_policy import path_boundary
+            path_boundary(target)
+            if entry.get("requested"):
+                path_boundary(self.workspace / entry["requested"])
             exists = target.is_file()
             current_sha = _sha(target.read_bytes()) if exists else ""
             current_mode = stat.S_IMODE(target.stat().st_mode) if exists else None
@@ -224,10 +239,24 @@ class FileCheckpointStore:
                     "refusing to overwrite user or later Agent edits"
                 )
             backup_name = str(entry.get("backup") or "")
+            if bool(backup_name) != bool(entry.get("existed_before")):
+                raise ValueError("checkpoint manifest has inconsistent backup metadata")
+            if backup_name and (Path(backup_name).name != backup_name or
+                                (directory / backup_name).resolve().parent != directory):
+                raise ValueError("checkpoint backup is outside its directory")
             backup = (directory / backup_name).read_bytes() if backup_name else None
             if backup is not None and _sha(backup) != str(entry.get("before_sha256") or ""):
                 raise RuntimeError(f"checkpoint backup hash mismatch: {entry.get('path')}")
             resolved.append((target, entry, backup))
+
+        return RestorePlan(_sha(manifest), resolved)
+
+    def restore(self, checkpoint_id: str, *, publish_checked: Callable[[RestorePlan], bool] | None = None) -> dict[str, Any]:
+        plan = self.prepare_restore(checkpoint_id)
+        resolved = plan.files
+        if publish_checked is not None and publish_checked(plan):
+            return {"checkpoint_id": checkpoint_id, "restored": [str(entry["path"]) for _, entry, _ in resolved],
+                    "status": "restored"}
 
         rollback: list[tuple[Path, bool, bytes, int | None, bytes | None, int | None]] = []
         restored: list[str] = []

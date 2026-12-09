@@ -932,11 +932,17 @@
   },
   {
     "command": "/sandbox",
-    "description": "show or toggle Docker isolation",
+    "description": "show or switch between native isolation, Docker and guarded host execution",
     "group": "SYSTEM",
     "id": "F41",
     "takes_args": true,
     "options": [
+      {
+        "command": "native",
+        "description": "run Shell/Python with macOS Seatbelt or bubblewrap on Linux and Windows via WSL2",
+        "completion": "/sandbox native",
+        "submitValue": "/sandbox native"
+      },
       {
         "command": "on",
         "description": "run Shell/Python in isolated Docker",
@@ -1054,9 +1060,21 @@
       {"command": "auto", "description": "enable automatic approvals in trial mode", "completion": "/approval auto", "submitValue": "/approval auto"},
       {"command": "yolo", "description": "bypass eligible approval prompts", "completion": "/approval yolo", "submitValue": "/approval yolo"},
       {"command": "status", "description": "show the active approval tier", "completion": "/approval status", "submitValue": "/approval status"},
+      {"command": "review rules", "description": "show installation deny rules", "completion": "/approval review rules", "submitValue": "/approval review rules"},
+      {"command": "review policy auto on", "description": "request consent for formal review preferences", "completion": "/approval review policy auto on", "submitValue": "/approval review policy auto on"},
+      {"command": "review policy auto off", "description": "withhold preferences from formal review", "completion": "/approval review policy auto off", "submitValue": "/approval review policy auto off"},
+      {"command": "review policy shadow on", "description": "request consent for shadow review preferences", "completion": "/approval review policy shadow on", "submitValue": "/approval review policy shadow on"},
+      {"command": "review policy shadow off", "description": "withhold preferences from shadow review", "completion": "/approval review policy shadow off", "submitValue": "/approval review policy shadow off"},
+      {"command": "review returns none", "description": "omit all tool returns from approval reviews", "completion": "/approval review returns none", "submitValue": "/approval review returns none"},
+      {"command": "review returns tiered", "description": "select verified local facts for separately consented reviews", "completion": "/approval review returns tiered", "submitValue": "/approval review returns tiered"},
+      {"command": "review status shadow", "description": "inspect the shadow recipient and data before granting consent", "completion": "/approval review status shadow", "submitValue": "/approval review status shadow"},
+      {"command": "review status auto", "description": "inspect the formal review recipient and data before granting consent", "completion": "/approval review status auto", "submitValue": "/approval review status auto"},
+      {"command": "review revoke shadow", "description": "withdraw shadow review consent", "completion": "/approval review revoke shadow", "submitValue": "/approval review revoke shadow"},
+      {"command": "review revoke auto", "description": "withdraw formal review consent", "completion": "/approval review revoke auto", "submitValue": "/approval review revoke auto"},
       {"command": "shadow on", "description": "enable shadow approval review", "completion": "/approval shadow on", "submitValue": "/approval shadow on"},
       {"command": "shadow off", "description": "disable shadow approval review", "completion": "/approval shadow off", "submitValue": "/approval shadow off"},
-      {"command": "shadow status", "description": "show shadow approval review settings", "completion": "/approval shadow status", "submitValue": "/approval shadow status"}
+      {"command": "shadow status", "description": "show shadow approval review settings", "completion": "/approval shadow status", "submitValue": "/approval shadow status"},
+      {"command": "review model", "description": "select the review provider and model", "completion": "/approval review model ", "argsRequired": true, "usage": "/approval review model <provider::model>"}
     ]
   },
   {

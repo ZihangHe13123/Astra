@@ -13,7 +13,7 @@ import { earlierTaskEvent, taskStartOf, type TaskStart } from "./backend-protoco
 export type UIEvent = { type: string; [key: string]: any };
 export type Message = {
   id: string; role: string; content: string; timestamp?: number; pending?: boolean;
-  reasoning_content?: string;
+  reasoning_content?: string; localOnly?: boolean;
   stream_id?: string; source_ref?: { index: number; digest: string };
   submissionState?: "pending" | "accepted" | "rejected" | "unknown"; submissionError?: string;
 };
@@ -66,6 +66,7 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
     state.serial++;
     state.messages = [...state.messages, { id: id || `${state.id}:${state.serial}`, role, content,
       timestamp: typeof event.timestamp === "number" ? event.timestamp : Date.now() / 1000,
+      ...(event.type === "approval_shadow_status" ? { localOnly: true } : {}),
       ...(event.stream_id ? { stream_id: event.stream_id } : {}) }];
   };
   const notice = () => { state.notices = [...state.notices, event].slice(-200); };

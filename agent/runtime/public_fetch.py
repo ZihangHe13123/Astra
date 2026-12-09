@@ -77,12 +77,15 @@ async def fetch_page_text(client: Any, url: str, *, timeout: float, same_origin:
 
     original = normalized_origin(url)
     async with asyncio.timeout(timeout):
+        from .approval_policy import url_boundary
         for hop in range(MAX_REDIRECTS + 1):
+            url_boundary(url)
             address, authority = await resolve_page_target(url)
             target = httpx.URL(url).copy_with(host=address)
             # httpcore uses sni_hostname for TLS and certificate validation; the TCP/CONNECT target
             # remains the pinned IP, including when using a configured HTTP proxy.
             active_client: Any = client(url) if callable(client) else client
+            url_boundary(url)
             async with active_client.stream("GET", target, timeout=timeout, follow_redirects=False,
                                      headers={"Host": authority, "Accept-Encoding": "identity"},
                                      extensions={"sni_hostname": urlsplit(url).hostname}) as response:
@@ -91,6 +94,7 @@ async def fetch_page_text(client: Any, url: str, *, timeout: float, same_origin:
                     if not location:
                         raise ValueError("Redirect response has no Location")
                     destination = urljoin(url, location)
+                    url_boundary(destination)
                     if same_origin and normalized_origin(destination) != original:
                         raise ValueError(f"Cross-origin redirect blocked before request: {url} -> {destination}")
                     if hop == MAX_REDIRECTS:

@@ -1,8 +1,10 @@
+import emojiRows from "./data/approval-emoji-16.json" with { type: "json" };
+
 /** Shared inert display of control characters in authorization facts. */
 const DEFAULT_IGNORABLE_CODE_POINT = /\p{Default_Ignorable_Code_Point}/u;
-const EXTENDED_PICTOGRAPHIC = /\p{Extended_Pictographic}/u;
-const GRAPHEME_EXTEND = /\p{Grapheme_Extend}/u;
-const EMOJI_MODIFIER = /\p{Emoji_Modifier}/u;
+const APPROVAL_EMOJI = new Set(emojiRows.map((row) =>
+  String.fromCodePoint(...row.split(" ").map((code) => Number.parseInt(code, 16)))
+));
 const APPROVAL_GRAPHEME_SEGMENTER = typeof Intl.Segmenter === "function"
   ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
   : undefined;
@@ -25,34 +27,24 @@ export function isUnsafeDisplayCodePoint(codePoint: number): boolean {
     || isUnicodeDisplayControl(codePoint);
 }
 
-function isValidEmojiFormat(characters: string[], index: number): boolean {
-  const codePoint = characters[index]?.codePointAt(0);
-  if (codePoint === 0xfe0f) {
-    return index > 0 && EXTENDED_PICTOGRAPHIC.test(characters[index - 1] ?? "");
-  }
-  if (codePoint !== 0x200d || index === 0 || index + 1 >= characters.length) return false;
-  let previous = index - 1;
-  while (previous >= 0 && (
-    GRAPHEME_EXTEND.test(characters[previous] ?? "")
-    || EMOJI_MODIFIER.test(characters[previous] ?? "")
-  )) previous -= 1;
-  return previous >= 0
-    && EXTENDED_PICTOGRAPHIC.test(characters[previous] ?? "")
-    && EXTENDED_PICTOGRAPHIC.test(characters[index + 1] ?? "");
-}
-
 /** Escape terminal and directionality controls into inert, visible notation. */
 export function escapeApprovalDisplayText(value: string): string {
   let escaped = "";
-  const graphemes = APPROVAL_GRAPHEME_SEGMENTER && /[\u200d\ufe0f]/.test(value)
+  const graphemes = APPROVAL_GRAPHEME_SEGMENTER && /[\u200d\ufe0e\ufe0f]/.test(value)
     ? Array.from(APPROVAL_GRAPHEME_SEGMENTER.segment(value), ({ segment }) => segment)
     : Array.from(value);
   for (const grapheme of graphemes) {
     const characters = Array.from(grapheme);
+    if (APPROVAL_EMOJI.has(grapheme)) {
+      escaped += grapheme;
+      continue;
+    }
     for (const [index, character] of characters.entries()) {
       const codePoint = character.codePointAt(0) ?? 0;
-      const emojiFormat = isValidEmojiFormat(characters, index);
-      if (!isUnsafeDisplayCodePoint(codePoint) || emojiFormat) {
+      const presentation = (codePoint === 0xfe0e || codePoint === 0xfe0f) && index > 0 &&
+        (APPROVAL_EMOJI.has(characters[index - 1] + character) ||
+         APPROVAL_EMOJI.has(characters.slice(index - 1, index + 2).join("")));
+      if (!isUnsafeDisplayCodePoint(codePoint) || presentation) {
         escaped += character;
       } else if (codePoint === 0x09) {
         escaped += String.raw`\t`;

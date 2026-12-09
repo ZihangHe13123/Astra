@@ -298,7 +298,9 @@ def test_timeout_and_external_cancellation_clean_up_permissions_and_lock(tmp_pat
 
 @pytest.mark.parametrize("mode", ["native", "code"])
 @pytest.mark.parametrize("stage", ["origin", "backend"])
-def test_real_agent_paths_preserve_observe_before_replay_guidance(tmp_path, mode, stage):
+def test_real_agent_paths_preserve_observe_before_replay_guidance(tmp_path, mode, stage, monkeypatch):
+    if mode == "code":
+        monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
     async def scenario():
         registry, backend = await setup(tmp_path, stage)
         agent = ReActAgent("test", SimpleNamespace(), registry, code_mode=mode)

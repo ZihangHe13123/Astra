@@ -137,8 +137,8 @@ def test_default_image_and_runtime_isolation_remain_unchanged() -> None:
         assert ["--workdir", "/workspace"] == args[
             args.index("--workdir") : args.index("--workdir") + 2
         ]
-        assert ["-v", f"{PROJECT_ROOT}:/workspace"] == args[
-            args.index("-v") : args.index("-v") + 2
+        assert ["--mount", f"type=bind,source={PROJECT_ROOT},target=/workspace"] == args[
+            args.index("--mount") : args.index("--mount") + 2
         ]
         assert ["--memory", "768m"] == args[
             args.index("--memory") : args.index("--memory") + 2

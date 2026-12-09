@@ -106,6 +106,8 @@ class FakeAnthropic(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if hasattr(self.server, "headers_seen"):
+            self.server.headers_seen.append({k.lower(): v for k, v in self.headers.items()})
         self.server.posts.append((self.path, body, self.headers.get("x-api-key")))
         self.server.release.wait(15)
         try:
@@ -132,10 +134,28 @@ def _call(name="shadow_fixture", id="candidate", **args):
     return {"tool": name, "id": id, "args": args or {"text": "fixture"}}
 
 
+def _grant_reviewer(proc, wait, purpose):
+    _send(proc, type="command", cmd=f"/approval review status {purpose}")
+    status = wait(lambda event: event.get("type") == "approval_shadow_status")
+    assert not status["error"], status
+    command = status["message"].splitlines()[-1].split("/approval review allow ", 1)[1]
+    _send(proc, type="command", cmd="/approval review allow " + command)
+    confirmed = wait(lambda event: event.get("type") == "approval_shadow_status")
+    assert not confirmed["error"], confirmed
+
+
+def _bind_test_shadow(reviewer, evidence):
+    from agent.runtime import review_consent
+    path = reviewer.settings_path
+    token = review_consent.describe(path, reviewer.resolve_route, "shadow").split()[-1]
+    review_consent.allow(path, reviewer.resolve_route, "shadow", token)
+    return reviewer.bind(evidence, shadow=True)
+
+
 @contextmanager
 def _backend(root, calls, *, enabled=True, model=MODEL_KEY, user="carry out the fixture",
              prior=None, channel=False, timeout=0.6, configured=True, prelude=(),
-             kickoff=None, reviewer_output=VALID_OUTPUT, review_message=None, channel_sender=OWNER):
+             kickoff=None, reviewer_output=VALID_OUTPUT, review_message=None, channel_sender=OWNER, consent=True):
     state, project, connections = (root / name for name in ("state", "project", "connections"))
     project.mkdir()
     connections.mkdir()
@@ -171,6 +191,8 @@ def _backend(root, calls, *, enabled=True, model=MODEL_KEY, user="carry out the 
             settings_overrides={"auto_review_shadow": enabled, "auto_review_model": model},
             env_overrides=env, workdir=project, bootstrap_code=bootstrap)
         wait(lambda e: e.get("type") == "model_info")
+        if consent and configured and model.startswith("claude-api::"):
+            _grant_reviewer(proc, wait, "shadow")
         for index, text in enumerate(prelude, 1):
             if ilink:
                 ilink.inbound.put(ilink.text_message(text, sender=channel_sender))
@@ -351,6 +373,7 @@ def test_shadow_goal_witness_is_the_typed_objective(tmp_path):
 def test_shadow_reads_text_after_thinking(tmp_path, decision):
     message = _messages_response({**VALID_OUTPUT, "decision": decision}, thinking=True)
     with _backend(tmp_path, [_call()], review_message=message) as run:
+        _poll(lambda: run.server.posts)
         _vote(run, "candidate")
         run.server.release.set()
         row, = _completed(run.db, 1)
@@ -391,7 +414,7 @@ def test_backend_sends_only_redacted_approval_snapshot(tmp_path):
         assert normal.get("scripts") == []
         assert normal["arguments"]["path"] == "~/reports/anchor.md"
         assert normal["latest_user_message"] == "Review anchor.md in ~/reports"
-        assert len(normal["tool_returns"]) == 4 and "anchor.md" in normal["tool_returns"][0]["text"]
+        assert normal["tool_returns"] == [] and draft["tool_returns"] == []
         assert draft["draft"] == {"has_draft": True, "body_chars": len(secrets[9]), "recipient_count": 1,
                                   "recipient_domains": ["example.test"]}
         _vote(run, "candidate")
@@ -400,8 +423,7 @@ def test_backend_sends_only_redacted_approval_snapshot(tmp_path):
         rows = _completed(run.db, 2)
         stats = json.loads(next(row for row in rows if row["request_id"] == run.cards["candidate"]["request_id"])
                            ["snippet_metadata"])
-        assert stats[0]["original_chars"] == len(source)
-        assert stats[0]["scan_over_4096"] and stats[0]["snippet_clipped_640"]
+        assert stats == []
         assert all(row["final_verdict"] == "allow" and row["input_tokens"] == 100 for row in rows)
 
 
@@ -463,8 +485,7 @@ def test_review_payload_hides_labelled_and_chinese_adjacent_keys(tmp_path):
     assert payload["latest_user_message"] == f"换成 sk-ant-a… 再调用，别动 {PLAIN_WORDS}"
     assert payload["earlier_user_messages"] == ["先用这个OpenAI密钥sk-proj-…试一下"]
     assert payload["arguments"]["text"] == "use sk-proj-…"
-    # The fixture adds the prior returns in every turn, so how many there are follows the prelude.
-    assert returns and set(returns) == {f"令牌{FAKE_LEGACY[:8]}…已写入"}
+    assert returns == []
     assert json.loads(row["redaction_counts"]).get("key_prefix") == 3 + len(returns)
 
 
@@ -540,7 +561,8 @@ def test_revocation_drops_waiting_cards_and_never_resubmits_them(tmp_path):
         run.server.release.set()
         rows = _completed(run.db, 6)
         assert len(run.server.posts) == 4
-        skipped = {row["request_id"] for row in rows if row["skip_reason"] == "permission_revoked"}
+        assert all(row["skip_reason"] == "permission_revoked" and row["model_decision"] is None for row in rows)
+        skipped = {row["request_id"] for row in rows if row["sent_at"] is None}
         sent = {run.cards[_user_payload(body)["call_id"]]["request_id"] for _, body, _ in run.server.posts}
         assert skipped == {card["request_id"] for card in run.cards.values()} - sent
 
@@ -591,7 +613,7 @@ def test_long_shell_hard_floors_use_original_arguments_and_keep_a_redacted_tail(
 @pytest.mark.parametrize("model,enabled,configured,reason", [
     (MODEL_KEY, False, True, None),
     (MODEL_KEY, True, False, "model_unavailable"),
-    ("deepseek::deepseek-flash", True, True, "unsupported_route"),
+    ("claude-code::fixture", True, True, "model_unavailable"),
 ])
 def test_missing_approval_permission_or_supported_model_sends_nothing(tmp_path, model, enabled, configured, reason):
     with _backend(tmp_path, [_call()], enabled=enabled, model=model, configured=configured) as run:
@@ -640,8 +662,9 @@ def test_recording_transport_only_retries_an_unsent_connect_error(tmp_path, vari
 
     async def run():
         reviewer = ShadowReviewer(inbox, settings, lambda _: ReviewRoute("claude-sonnet-5-5", "http://127.0.0.1:9/v1",
-                                                                        "fixture"), transport=httpx.MockTransport(handle))
+                                                                        "wire-test-credential"), transport=httpx.MockTransport(handle))
         prepared = build_input(request, AgentContext(), arguments={"command": "printf benign"}, state_dir=tmp_path)
+        prepared = _bind_test_shadow(reviewer, prepared)
         reviewer.enqueue(card, prepared)
         reviewer.enqueue(card, prepared)
         await reviewer.wait_idle()
@@ -688,7 +711,10 @@ def test_host_rules_and_computer_use_skip(tmp_path, tool, args, meta, rule, kind
     request = {"tool_name": tool, "call_id": "test", "risk": "read" if tool == "read_file" else "write", **meta}
     snapshot = build_input(request, context, arguments=args, state_dir=tmp_path / "state")
     assert (snapshot.rule_verdict, snapshot.hard_floor_kind) == (rule, kind)
-    assert snapshot.skip_reason == ("computer_use" if tool == "computer_act" else None)
+    if tool == "write_file" and kind == "astra_safety_settings":
+        assert snapshot.skip_reason == "human_only" and snapshot.payload == {}
+    else:
+        assert snapshot.skip_reason == ("computer_use" if tool == "computer_act" else None)
 
 
 def test_host_floor_uses_consequential_categories(tmp_path):
@@ -1373,7 +1399,7 @@ def test_host_direct_allow_and_computer_use_never_use_transport(tmp_path, tool):
     async def run():
         transport = httpx.MockTransport(lambda _: pytest.fail("host-only disposition attempted HTTP"))
         reviewer = ShadowReviewer(inbox, settings, lambda _: ReviewRoute(
-            "claude-sonnet-5-5", "http://127.0.0.1:9/v1", "fixture"), transport=transport)
+            "claude-sonnet-5-5", "http://127.0.0.1:9/v1", "wire-test-credential"), transport=transport)
         reviewer.enqueue(card, build_input(request, context, arguments={"path": "tracked.txt"},
                                            state_dir=tmp_path / "state"))
         await reviewer.wait_idle()
@@ -1410,9 +1436,10 @@ def test_hard_floor_requires_a_verified_quote(tmp_path, quote, location, expecte
         transport = httpx.MockTransport(lambda _: httpx.Response(
             200, json=_messages_response({**VALID_OUTPUT, "quote": quote})))
         reviewer = ShadowReviewer(inbox, settings, lambda _: ReviewRoute("claude-sonnet-5-5", "http://127.0.0.1:9/v1",
-                                                                        "fixture"), transport=transport)
-        reviewer.enqueue(card, build_input(request, context, arguments={"command": "git push origin main"},
-                                           state_dir=tmp_path, latest_user_message=latest))
+                                                                        "wire-test-credential"), transport=transport)
+        evidence = build_input(request, context, arguments={"command": "git push origin main"},
+                               state_dir=tmp_path, latest_user_message=latest)
+        reviewer.enqueue(card, _bind_test_shadow(reviewer, evidence))
         await reviewer.wait_idle()
 
     try:

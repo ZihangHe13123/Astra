@@ -49,6 +49,12 @@ def copy_backend(source: Path, target: Path) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / name, destination)
 
+    # Match the wheel's runtime paths for the shared approval data and its license.
+    data = target / 'agent' / '_data'
+    data.mkdir(parents=True, exist_ok=True)
+    for name in ('approval-emoji-16.json', 'UNICODE-LICENSE.txt'):
+        shutil.copy2(source / 'ui-core' / 'src' / 'data' / name, data / name)
+
 
 def copy_interface(source: Path, target: Path) -> None:
     """The built desktop interface, without a source checkout's note of what it was built from."""

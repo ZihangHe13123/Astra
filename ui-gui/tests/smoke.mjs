@@ -1,4 +1,5 @@
 /** Desktop acceptance: real Python backend, isolated data, loopback-only model. */
+import { verifyPermissions } from './permissions-smoke.mjs';
 import { launchElectron } from './electron-launch.mjs';
 import { expect } from '@playwright/test';
 import assert from 'node:assert/strict';
@@ -10,11 +11,15 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
-const folder = mkdtempSync(join(tmpdir(), 'astra-desktop-smoke-'));
-const workspace = join(folder, '工作区 with spaces'); mkdirSync(workspace);
+const fixtureRoot = mkdtempSync(join(tmpdir(), 'astra-desktop-smoke-'));
+const folder = join(fixtureRoot, 'state'); mkdirSync(folder);
+const workspace = join(fixtureRoot, '工作区 with spaces'); mkdirSync(workspace);
+const nativeReceipt = join(fixtureRoot, 'native-receipt.txt');
 const target = join(workspace, 'receipt.txt');
 const laterTarget = join(workspace, 'later-turn.txt');
 const report = join(workspace, 'report.md');
+const guardTarget = join(workspace, '.agents', 'rules', 'review.md');
+const guardContent = 'a'.repeat(1600) + '\u202e' + 'b';
 const output = join(root, 'output/playwright/gui'); mkdirSync(output, { recursive: true });
 const requests = [];
 const savedReasoning = '先确认请求，再整理结果。';
@@ -72,6 +77,10 @@ const server = createServer(async (req, res) => {
       goal, ...(goal === delegateGoals[0] ? {mode: 'worker', isolation: 'worktree'} : {mode: 'explorer'}),
       fork_turns: 'none', tools: ['read_file'],
     })) }]
+    : !answered && text.includes('核对单次宿主执行') ? ['execute_shell', {
+      command: 'printf approved >> ../native-receipt.txt', reason: '写入测试收据', unsandboxed: true,
+    }]
+    : !answered && text.includes('核对项目规则') ? ['write_file', { path: guardTarget, content: guardContent }]
     : !answered && text.includes('第二个测试文件') ? ['write_file', { path: laterTarget, content: 'LATER_TURN_ONLY\n' }]
     : !answered && text.includes('测试文件') ? ['write_file', { path: target, content: 'apple\norange\ngrape\n' }]
     : !answered && text.includes('追问') ? ['ask_user_question', { questions: [{ id: 'choice', question: '使用哪种格式？', multi_select: false,
@@ -109,6 +118,10 @@ const server = createServer(async (req, res) => {
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const port = server.address().port;
+const phoneProbe = createServer();
+await new Promise(resolve => phoneProbe.listen(0, "127.0.0.1", resolve));
+const phonePort = phoneProbe.address().port;
+await new Promise(resolve => phoneProbe.close(resolve));
 writeFileSync(join(folder, '.env'), '');
 writeFileSync(join(folder, 'settings.json'), JSON.stringify({ selected_model: 'gui-test' }));
 writeFileSync(join(folder, 'models.yaml'), `version: 1\nproviders:\n  test:\n    label: Local fixture\n    provider: openai-compatible\n    base_url: http://127.0.0.1:${port}/v1\n    api_key_env: ''\n    context_limit: 131072\n    capabilities: [tools, streaming, reasoning]\nmodels:\n  gui-test:\n    provider: openai-compatible\n    base_url: http://127.0.0.1:${port}/v1\n    api_key_env: ''\n    context_limit: 131072\n    capabilities: [tools, streaming, reasoning]\n`);
@@ -122,8 +135,8 @@ const env = { ...cleanEnv, ASTRA_GUI_DISABLE_APPSHOT:'1', ASTRA_DELEGATE_CONCURR
  AGENT_MEMORY_PATH:join(folder,'memory.db'), AGENT_LEARNING_PATH:join(folder,'learning.db'), AGENT_SKILLS_PATH:join(folder,'skills'),
  AGENT_MODELS_FILE:join(folder,'models.yaml'), AGENT_USER_MODELS_FILE:join(folder,'missing-models.yaml'), AGENT_LOG_DIR:join(folder,'logs'),
  AGENT_MCP_CONFIG:join(folder,'missing-mcp.json'), AGENT_TOOL_POLICY:'locked', SANDBOX_DOCKER:'false', SANDBOX_WORKDIR:workspace, ASTRA_WORKSPACE:workspace, LEARNING_REVIEW_AUTO:'0',
- // Any free port, so a phone gateway the user runs on 8930 is never touched.
- ASTRA_PHONE_PORT:'0' };
+ // The Native probe and fixture gateway must agree on a fixed, unused management port.
+ ASTRA_PHONE_PORT:String(phonePort) };
 let app;
 const checks = [];
 const passed = name => { checks.push(name); console.log('PASS', name); };
@@ -198,6 +211,12 @@ try {
  assert.equal(await composerInput.inputValue(),'/bar ');
  await suggestions.getByRole('option').filter({hasText:'/bar leave'}).click();
  assert.equal(await composerInput.inputValue(),'/bar leave');
+ await composerInput.fill('/sandbox nat');
+ await suggestions.getByRole('option').filter({hasText:'WSL2'}).click();
+ assert.equal(await composerInput.inputValue(),'/sandbox native');
+ await composerInput.fill('/sandbox str');
+ await suggestions.getByRole('option').filter({hasText:'CLI'}).waitFor();
+ await composerInput.press('Tab'); assert.equal(await composerInput.inputValue(),'/sandbox strict');
  // The window's own sessions: the personal thread is the background host's, always there and never a draft.
  const ownSessions=async()=>(await page.evaluate(()=>window.astra.bootstrap())).sessions.filter(s=>!s.personal);
  assert.equal((await ownSessions()).length,0);
@@ -300,6 +319,52 @@ try {
  await page.getByRole('button',{name:'登录 ChatGPT',exact:true}).waitFor();
  await page.screenshot({path:join(output,'models.png')});
  await page.getByRole('button',{name:'关闭',exact:true}).click(); passed('ChatGPT login entry and model catalogue');
+ const beforeReviewConsent = requests.length;
+ await submit('/approval review model test::gui-test');
+ await page.getByText(/已保存审查模型/).last().waitFor();
+ await submit('/approval shadow on');
+ const reviewNotice = page.locator('.message').filter({hasText:'/approval review allow shadow'}).last();
+ await reviewNotice.waitFor();
+ const disclosure = await reviewNotice.innerText();
+ assert.ok(disclosure.includes(`http://127.0.0.1:${port}/v1`) && disclosure.includes('test::gui-test') && disclosure.includes('none'));
+ const allowReview = disclosure.match(/\/approval review allow shadow [0-9a-f]{24}/)?.[0];
+ assert.ok(allowReview);
+ await submit(allowReview);
+ await page.getByText(/已记录 shadow/).last().waitFor();
+ await submit('/approval review returns tiered');
+ await page.getByText(/工具返回范围已设为 tiered/).last().waitFor();
+ await submit('/approval review status shadow');
+ const tieredNotice = page.locator('.message').filter({hasText:'工具返回为 tiered'}).last();
+ await tieredNotice.waitFor();
+ const tieredText = await tieredNotice.innerText();
+ assert.ok(tieredText.includes('待确认') && tieredText.includes('16') && tieredText.includes('640'));
+ const tieredAllow = tieredText.match(/\/approval review allow shadow [0-9a-f]{24}/)?.[0];
+ assert.ok(tieredAllow && tieredAllow !== allowReview);
+ await submit(tieredAllow);
+ await page.getByText(/已记录 shadow/).nth(1).waitFor();
+ await submit('/approval review revoke shadow');
+ await page.getByText(/已撤回 shadow/).last().waitFor();
+ await submit('/approval review returns none');
+ await page.getByText(/工具返回范围已设为 none/).last().waitFor();
+ await submit('/approval review rules set [{"id":"desktop-rule","kind":"tool","pattern":"desktop_fixture"}]');
+ await page.getByText(/desktop-rule.*manual\/auto\/yolo.*生效/).last().waitFor();
+ await submit('/approval review policy set {"environment":"Desktop review fixture"}');
+ await page.getByText(/已保存审查偏好/).last().waitFor();
+ await submit('/approval review policy shadow on');
+ const policyNotice = page.locator('.message').filter({hasText:'本次策略'}).last();
+ await policyNotice.waitFor();
+ const policyText = await policyNotice.innerText();
+ assert.ok(policyText.includes('Desktop review fixture') && policyText.includes('待确认'));
+ await submit(policyText.match(/\/approval review allow shadow [0-9a-f]{24}/)[0]);
+ await submit('/approval review policy shadow off');
+ await submit('/approval review rules set []');
+ await page.getByText(/全局硬拒绝规则为空/).last().waitFor();
+ await verifyPermissions(page, app, folder, `http://127.0.0.1:${port}/v1/chat/completions`, output);
+ passed('desktop permission drafts, concurrent edits, scoped consent and narrow layout');
+ await submit('/approval shadow off');
+ await page.getByText(/Approval shadow review: off/).last().waitFor();
+ assert.equal(requests.length, beforeReviewConsent);
+ passed('review consent shows its destination, data and purpose before local confirmation and revocation');
  await submit('请写入测试文件');
  await page.getByRole('button',{name:'允许一次',exact:true}).waitFor({timeout:15000});
  assert.equal(existsSync(target), false);
@@ -325,6 +390,36 @@ try {
  await expect(page.locator('.diff')).not.toContainText('LATER_TURN_ONLY');
  await page.getByRole('button',{name:'关闭详情',exact:true}).click();
  passed('earlier change card and file snapshot retain exact turn identity after a newer write');
+ await submit('核对项目规则');
+ const guardCard = page.locator('.approval').filter({hasText:'确认受保护文件操作'});
+ await expect(guardCard.getByRole('note')).toContainText('U+202E，偏移 1600，共 1 处');
+ await expect(guardCard.locator('[data-approval-choice]')).toHaveCount(2);
+ assert.equal(existsSync(guardTarget), false);
+ await guardCard.getByRole('button',{name:'允许一次',exact:true}).click(); await idle();
+ assert.equal(readFileSync(guardTarget,'utf8'), guardContent);
+ passed('protected file approval shows the late Unicode finding and publishes the reviewed bytes');
+ if(process.platform==='darwin'){
+   const selected=()=>JSON.parse(readFileSync(join(folder,'settings.json'),'utf8')).sandbox_mode;
+   await page.getByTitle('工具审批设置').click();
+   const nativePanel=page.getByRole('dialog',{name:'权限与对话模式'});
+   await nativePanel.locator('summary').filter({hasText:'执行沙箱'}).click();
+   await nativePanel.getByLabel('执行环境').selectOption('native');
+   await nativePanel.getByRole('button',{name:'应用到当前会话并保存启动偏好'}).click();
+   await nativePanel.getByText(/NativeSandbox.*macOS Seatbelt/).waitFor();
+   await nativePanel.getByRole('button',{name:'关闭',exact:true}).click();
+   await expect.poll(selected,{timeout:15000}).toBe('native');
+   await submit('核对单次宿主执行');
+   const hostCard=page.locator('.approval').filter({hasText:'允许这一次宿主执行'});
+   const note=hostCard.getByRole('note');
+   for(const fact of ['Native → 本次宿主执行','联网','写入测试收据','SHA-256']) await expect(note).toContainText(fact);
+   await expect(hostCard.locator('[data-approval-choice]')).toHaveCount(2);
+   assert.equal(existsSync(nativeReceipt),false);
+   await hostCard.getByRole('button',{name:'允许一次',exact:true}).click(); await idle();
+   assert.equal(readFileSync(nativeReceipt,'utf8'),'approved');
+   await submit('/sandbox off');
+   await expect.poll(selected,{timeout:15000}).toBe('local');
+   passed('Native approval discloses host files and network before one real macOS dispatch');
+ }
  await submit('请追问格式'); await page.getByRole('radio',{name:'Markdown 便于阅读'}).check();
  await page.getByRole('button',{name:'发送答复',exact:true}).click(); await idle(); passed('structured question and same-turn continuation');
  // Three real children read the approved file and then pause at the HTTP
@@ -732,9 +827,11 @@ try {
  await palette('/permissions');
  const permissionDialog=page.getByRole('dialog',{name:'权限与对话模式'});
  await permissionDialog.waitFor();
+ const connectPermissions = permissionDialog.getByRole('button',{name:'连接此会话以管理权限'});
+ if (await connectPermissions.isVisible()) await connectPermissions.click();
  await permissionDialog.getByRole('button',{name:'自动审批（试用）',exact:false}).click({timeout:2500});
  await page.waitForFunction(async name=>{const b=await window.astra.bootstrap();const s=b.sessions.find(s=>s.id===b.active);return s?.session===name && s.info.yolo_status?.tier==='auto';},menuName);
- await page.getByRole('button',{name:'自动审批（试用）',exact:true}).click();
+ await permissionDialog.getByText('正式审查外发待确认，请预览接收方和数据范围。').waitFor();
  await permissionDialog.getByRole('button',{name:'按需审批',exact:false}).click();
  await page.waitForFunction(async name=>{const b=await window.astra.bootstrap();const s=b.sessions.find(s=>s.id===b.active);return s?.session===name && s.info.yolo_status?.tier==='manual';},menuName);
  await page.getByRole('button',{name:'按需审批',exact:true}).click();
@@ -796,6 +893,15 @@ try {
   document.dispatchEvent(new TouchEvent('touchend',{touches:[],changedTouches:[at(b)]}));},[from,to]);
  await swipe(6,220); await phonePage.getByRole('button',{name:'隐藏侧栏'}).waitFor();
  await swipe(260,30); await phonePage.getByRole('button',{name:'隐藏侧栏'}).waitFor({state:'hidden'});
+ const phonePrivate=await phonePage.evaluate(async()=>{
+   const b=await window.astra.bootstrap();
+   const msg=cmd=>window.astra.send(b.active,cmd).then(()=>false,()=>true);
+   return [typeof window.astra.permissions, !JSON.stringify(b).includes('operator-only preference'),
+     !JSON.stringify(b).includes('/approval review allow shadow'),
+     await msg({type:'desktop_permissions',request:{action:'overview'}}),
+     await msg({type:'command',cmd:'/approval review status shadow'})];
+ });
+ assert.deepEqual(phonePrivate,['undefined',true,true,true,true]);
  // Full access (YOLO) is switched from the phone and takes effect in the Mac's backend.
  await phonePage.getByRole('button',{name:'按需审批',exact:true}).click();
  const phonePermissions=phonePage.getByRole('dialog',{name:'权限与对话模式'}); await phonePermissions.waitFor();
@@ -848,6 +954,16 @@ try {
  await page.getByRole('dialog',{name:'权限与对话模式'}).getByRole('button',{name:'Fixture',exact:false}).click();
  await page.waitForFunction(()=>document.querySelector('.mode-badge')?.textContent==='local');
  await page.getByRole('button',{name:'按需审批',exact:true}).click();
+ const localPermissions=page.getByRole('dialog',{name:'权限与对话模式'});
+ await localPermissions.locator('summary').filter({hasText:'执行沙箱'}).waitFor();
+ await expect(localPermissions.getByRole('button',{name:/自动审批（试用）/})).toBeDisabled();
+ const localBounds=await page.evaluate(async()=>{
+   const {active}=await window.astra.bootstrap();
+   const state=await window.astra.permissions(active,{action:'overview'});
+   const attempt=await window.astra.permissions(active,{action:'tier',scope:state.scope,value:'yolo'});
+   return [state.sandboxAllowed,state.tierAllowed,Boolean(attempt.error)];
+ });
+ assert.deepEqual(localBounds,[false,false,true]);
  assert.equal(await page.getByRole('dialog',{name:'权限与对话模式'}).getByRole('button',{name:'极简',exact:false}).isDisabled(),true);
  await page.getByText('先返回通用模式，再选择其他模式。',{exact:true}).waitFor();
  await page.getByRole('button',{name:'关闭',exact:true}).click();

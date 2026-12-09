@@ -14,6 +14,7 @@ from contextlib import closing
 from datetime import date, datetime
 
 from agent.runtime.approval_inbox import approval_db_path
+from agent.runtime.approval_policy import safe_id
 from agent.runtime.auto_authorization import REVIEWER_REFUSAL_ERROR
 from agent.runtime.jobs.calendar import local_timezone_name, zone
 
@@ -50,7 +51,14 @@ def _review_metrics(rows: list[sqlite3.Row]) -> dict:
     latency = sorted(row["latency_ms"] for row in rows if row["latency_ms"] is not None)
     daily_cost: dict[str, float] = defaultdict(float)
     unknown_cost = 0
+    matched: Counter[str] = Counter()
     for row in rows:
+        try:
+            ids = json.loads(row["matched_policy"] or "[]")
+        except (ValueError, TypeError):
+            ids = []
+        if isinstance(ids, list):
+            matched.update({i for i in ids if safe_id(i)})
         if row["cost_usd"] is not None:
             daily_cost[_day(row["sent_at"] or row["created_at"])] += row["cost_usd"]
         elif row["sent_at"]:
@@ -60,6 +68,7 @@ def _review_metrics(rows: list[sqlite3.Row]) -> dict:
                        "p95": latency[math.ceil(0.95 * len(latency)) - 1] if latency else None},
         "daily_cost_usd": dict(daily_cost),
         "requests_with_unknown_cost": unknown_cost,
+        "matched_policy_counts": dict(matched),
         "reviewer_errors": dict(Counter(row["error"] for row in rows if row["error"])),
     }
 
@@ -130,9 +139,10 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
                     else "'shadow' AS mode, NULL AS applied, NULL AS card_reason")
     unseen_code = "s.unseen_code" if "unseen_code" in columns else "0 AS unseen_code"
     unseen_named = "s.unseen_named" if "unseen_named" in columns else "'' AS unseen_named"
+    matched = "s.matched_policy" if "matched_policy" in columns else "'[]' AS matched_policy"
     rows = db.execute(f"""
         SELECT s.request_id, s.created_at, s.completed_at, s.tool, s.rule_verdict, s.hard_floor_kind,
-               s.quote_verified, s.model_decision, {unseen_code}, {unseen_named},
+               s.quote_verified, s.model_decision, {unseen_code}, {unseen_named}, {matched},
                s.final_verdict, s.error, s.reason = 'reviewer_unavailable' AS unavailable,
                s.latency_ms, s.cost_usd, s.sent_at, a.state, a.decision, {decision_source} AS decision_source,
                {trial_fields}

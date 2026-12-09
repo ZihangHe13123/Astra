@@ -142,6 +142,15 @@ assert models.model_profiles(), "installed model catalog is empty"
 quality = importlib.import_module("agent.evals.context_index_benchmark.quality")
 assert pathlib.Path(quality.__file__).resolve().is_relative_to(installed)
 assert len(quality.load_fixture()["scenarios"]) == 24, "wheel is missing the memory quality fixture"
+guard = importlib.import_module("agent.runtime.unicode_guard")
+assert "\U0001f469\u200d\U0001f4bb" in guard.emoji_sequences()
+assert not guard.find_hidden_unicode("\U0001f469\u200d\U0001f4bb") and guard.find_hidden_unicode("a\u202eb")
+assert importlib.resources.files("agent").joinpath("_data", "UNICODE-LICENSE.txt").is_file()
+if sys.platform == "darwin" or sys.platform.startswith("linux"):
+    import os
+    from agent.sandbox.pty_process import read_shell_process
+    owner = read_shell_process(os.getpid())
+    assert owner and owner.start_token and pathlib.Path(owner.cwd).samefile(pathlib.Path.cwd())
 distribution = importlib.metadata.distribution("agent-lab-local")
 assert pathlib.Path(distribution.locate_file("")).resolve() == installed
 entry_points = {entry.name: entry for entry in distribution.entry_points if entry.group == "console_scripts"}

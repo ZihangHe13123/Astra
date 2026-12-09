@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import replace
 import json
 import os
 import re
@@ -322,6 +323,35 @@ async def _child_started(started, within: float = 15.0) -> float:
         except (OSError, ValueError):
             await asyncio.sleep(0.02)
     raise AssertionError("the child process did not start")
+
+
+@pytest.mark.skipif(sys.platform != "darwin" and not sys.platform.startswith("linux"), reason="POSIX PTY")
+def test_persistent_preflight_reads_kernel_cwd_and_rejects_a_changed_owner(tmp_path, monkeypatch):
+    from agent.sandbox import wsl_pty
+
+    project = tmp_path / "nested directory"
+    project.mkdir()
+    async def scenario():
+        sandbox = LocalSandbox(workdir=str(tmp_path))
+        try:
+            generation, first = await sandbox.persistent_context()
+            assert first and os.path.samefile(first, tmp_path)
+            moved = await sandbox.execute_persistent_bash("cd 'nested directory'")
+            assert moved["exit_code"] == 0
+            current, cwd = await sandbox.persistent_context()
+            assert current == generation and cwd and os.path.samefile(cwd, project)
+            read = wsl_pty.read_shell_process
+            def changed_owner(pid):
+                observed = read(pid)
+                assert observed is not None
+                return replace(observed, start_token=observed.start_token + "-replaced")
+            monkeypatch.setattr(wsl_pty, "read_shell_process", changed_owner)
+            with pytest.raises(ValueError, match="owner changed"):
+                await sandbox.execute_persistent_bash("touch should-not-exist")
+            assert not (project / "should-not-exist").exists()
+        finally:
+            await sandbox.close()
+    asyncio.run(scenario())
 
 
 @_REAL_PTY

@@ -6,10 +6,9 @@ import locale
 import os
 import re
 import signal
-import shlex
 import sys
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 from ..runtime.process_env import hidden_process_creationflags
@@ -18,14 +17,6 @@ from .windows_job import WindowsJob, asyncio_process_handle
 from .base import OutputCallback, Sandbox
 from .wsl_pty import PersistentWslShell
 
-
-DANGEROUS_PATTERNS = [
-    "dd if=",
-    "mkfs", "fdisk", "mkswap",
-    ":(){",
-    "> /dev/sda", "> /dev/nvme",
-    "chmod 777 /", "chown ",
-]
 
 # dsh's persistent bash tool gives one command a five-minute budget. Keep the
 # ordinary host shell timeout independent: Minimal's persistent Bash needs
@@ -288,10 +279,13 @@ class LocalSandbox(Sandbox):
             err = (err + "\n" if err else "") + f"[Output truncated: {', '.join(truncated)} exceeded {self.max_output_bytes} bytes]"
         return out, err
 
+    def _output_directory(self):
+        return Path(self.workdir) / ".astra" / "process-output"
+
     def _preserve_output_artifact(self, stdout: bytes, stderr: bytes) -> str:
         if len(stdout) <= self.max_output_bytes and len(stderr) <= self.max_output_bytes:
             return ""
-        artifact_dir = Path(self.workdir) / ".astra" / "process-output"
+        artifact_dir = self._output_directory()
         artifact_dir.mkdir(parents=True, exist_ok=True)
         artifact = artifact_dir / f"process-{uuid.uuid4().hex}.log"
         sections = []
@@ -330,28 +324,15 @@ class LocalSandbox(Sandbox):
         self.process_guard.check_shell(command, foreign_namespace=resolved == "wsl")
 
     def _check_dangerous(self, command: str, environment: str = "auto"):
-        self.check_host_processes(command, environment)
-        cmd_lower = re.sub(r"\s+", " ", command.lower().strip())
-        for pattern in DANGEROUS_PATTERNS:
-            if pattern in cmd_lower:
-                raise SandboxError(f"Command blocked by safety policy (matched: '{pattern}')")
+        return self._checked_host("shell", command, environment)
+
+    def _checked_host(self, kind, source, environment="auto", *, pty=None):
+        from ..runtime.host_execution import recheck
+        from ..runtime.shell_hardline import HardlineDenied
         try:
-            parts = shlex.split(command, posix=True)
-        except ValueError:
-            parts = command.split()
-        if not parts:
-            return
-
-        executable = os.path.basename(parts[0]).lower()
-        args = [arg.lower() for arg in parts[1:]]
-        compact_flags = "".join(arg[1:] for arg in args if arg.startswith("-"))
-        targets = [arg for arg in args if not arg.startswith("-")]
-
-        if executable == "rm" and "r" in compact_flags and "f" in compact_flags:
-            if any(target in {"/", "/*"} or target.startswith("/.") for target in targets):
-                raise SandboxError("Command blocked by safety policy (recursive force delete at filesystem root)")
-        if executable in {"chmod", "chown"} and any(target == "/" or target.startswith("/*") for target in targets):
-            raise SandboxError("Command blocked by safety policy (root permission change)")
+            return recheck(self, kind, source, environment, pty=pty)
+        except HardlineDenied as exc:
+            raise SandboxError(str(exc)) from exc
 
     async def _collect_stream(
         self,
@@ -523,7 +504,8 @@ class LocalSandbox(Sandbox):
         code: str,
         on_output: OutputCallback | None = None,
     ) -> dict:
-        self.process_guard.check_python(code)
+        checked = await asyncio.to_thread(self._checked_host, "python", code)
+        code = checked.executable or code
         proc = None
         job = None
         try:
@@ -568,16 +550,27 @@ class LocalSandbox(Sandbox):
         environment: str = "auto",
         on_output: OutputCallback | None = None,
     ) -> dict:
-        self._check_dangerous(command, environment)
-        resolved_environment = self.resolve_shell_environment(command, environment)
+        checked = await asyncio.to_thread(self._check_dangerous, command, environment)
+        command = checked.executable or command
+        # Dispatch the dialect verified against the original request. Prepared
+        # shell text may contain helper paths with different routing heuristics.
+        resolved_environment = {
+            "wsl": "wsl",
+            "cmd": "windows",
+            "powershell": "windows",
+            "bash": "posix",
+            "sh": "posix",
+        }[checked.context.dialect]
         if self.windows_job_containment and sys.platform == "win32" and resolved_environment == "wsl":
             raise SandboxError(
                 "Windows Job containment does not isolate Linux processes inside WSL; "
                 "use environment='windows' or DockerSandbox."
             )
+        pins = ExitStack()
         proc = None
         job = None
         try:
+            pins.enter_context(checked.pin_native_scripts())
             if resolved_environment == "wsl" and sys.platform == "win32":
                 proc = await asyncio.create_subprocess_exec(
                     *self._wsl_args(command),
@@ -620,6 +613,7 @@ class LocalSandbox(Sandbox):
             await _stop_process_tree(proc)
             raise
         finally:
+            pins.close()
             if job is not None:
                 job.close()
 
@@ -629,16 +623,24 @@ class LocalSandbox(Sandbox):
         on_output: OutputCallback | None = None,
     ) -> dict:
         """Run a command in the owner-scoped persistent Bash PTY used by Minimal Mode."""
-        self._check_dangerous(command, "wsl" if sys.platform == "win32" else "posix")
+        shell = self._persistent_shell()
+        with ExitStack() as pins:
+            async def check(context):
+                checked = await asyncio.to_thread(self._checked_host, "shell", command,
+                                                   "wsl" if sys.platform == "win32" else "posix", pty=context)
+                pins.enter_context(checked.pin_native_scripts())
+                return checked.executable or command
+            return await shell.execute(command, on_output=on_output, preflight=check)
+
+    def _persistent_shell(self):
         if self._persistent_bash_shell is None:
-            self._persistent_bash_shell = PersistentWslShell(
-                self._persistent_bash_args(),
-                workdir=self.workdir,
-                timeout=self.persistent_bash_timeout,
-                max_output_bytes=self.max_output_bytes,
-                environment="wsl" if sys.platform == "win32" else "posix",
-            )
-        return await self._persistent_bash_shell.execute(command, on_output=on_output)
+            self._persistent_bash_shell = PersistentWslShell(self._persistent_bash_args(), workdir=self.workdir,
+                timeout=self.persistent_bash_timeout, max_output_bytes=self.max_output_bytes,
+                environment="wsl" if sys.platform == "win32" else "posix")
+        return self._persistent_bash_shell
+
+    async def persistent_context(self):
+        return await self._persistent_shell().execution_context()
 
     async def execute_wsl_persistent_shell_stream(
         self,

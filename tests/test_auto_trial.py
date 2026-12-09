@@ -15,7 +15,7 @@ from agent.channels.weixin import WeixinAccount, WeixinStore
 from agent.cli.auto_review_report import make_report
 from test_auto_review import (
     MODEL_KEY, THINKING_BLOCK, VALID_OUTPUT, FakeAnthropic,
-    _call, _completed, _messages_response, _poll, _rows, _send, _user_payload,
+    _grant_reviewer, _call, _completed, _messages_response, _poll, _rows, _send, _user_payload,
 )
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
 from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP, BOT_ID, BOT_TOKEN, OWNER, FakeIlink
@@ -95,6 +95,11 @@ async def fixture_loop(agent, msg, **kwargs):
             manual_approval_check=lambda args: {"draft": args["draft"]} if "draft" in args else None,
             permission_check=lambda _: None, permission_grant=lambda *_: None,
         ))
+        if fixture.get("review_history"):
+            async def external():
+                return "EXTERNAL_UNTRUSTED_FIXTURE_872692"
+            registry.register(ToolDef("external_fixture", "Fixture external response",
+                                      {"type": "object"}, external, risk="read", approval="never"))
         if "exact_request" in fixture:
             registry.register(ToolDef(
                 name="exact_fixture", description="An exact approval fixture", parameters={"type": "object"},
@@ -128,9 +133,16 @@ async def fixture_loop(agent, msg, **kwargs):
                 read = delegate_registry._tools.pop("read_file")
                 delegate_registry.register(replace(read, approval="always", cache_results=False))
             active_registry = delegate_registry
-        result = await active_registry.execute(
-            call["tool"], call["args"], call_id=call["id"], task_id=msg.metadata.get("task_id", ""),
-        )
+        if fixture.get("review_history"):
+            tc = {"id": call["id"], "name": call["tool"], "arguments": json.dumps(call["args"])}
+            context.add_assistant("", [{"id": tc["id"], "type": "function",
+                                        "function": {"name": tc["name"], "arguments": tc["arguments"]}}])
+            result = await agent._execute_tool_call(tc)
+            agent._record_tool_result(tc, result, frozenset(), None)
+        else:
+            result = await active_registry.execute(
+                call["tool"], call["args"], call_id=call["id"], task_id=msg.metadata.get("task_id", ""),
+            )
         if not result.get("error"):
             with (root / "executions").open("a") as ledger:
                 ledger.write(call["id"] + "\\n")
@@ -158,7 +170,7 @@ raise SystemExit(backend.run())
 
 @contextmanager
 def _trial(root, *, tier="auto", rate=0, shadow=False, no_card=None, output=VALID_OUTPUT, hold=False, channel=False,
-           settings_path=None, model=MODEL_KEY, configured=True, policy="locked", review_message=None, **fixture):
+           settings_path=None, model=MODEL_KEY, configured=True, policy="locked", review_message=None, consent=True, receiver="claude-api", base_path="/v1", grants=None, **fixture):
     root.mkdir(exist_ok=True)
     project = root / "project"
     project.mkdir()
@@ -170,18 +182,21 @@ def _trial(root, *, tier="auto", rate=0, shadow=False, no_card=None, output=VALI
     server.posts, server.release = [], threading.Event()
     server.review_output = output
     server.review_message = review_message
+    server.headers_seen = []
     server.models = {"data": [{"id": name} for name in ("claude-sonnet-5-5", "claude-opus-5-5", "Qwen3.6-35B-A3B")]}
     threading.Thread(target=server.serve_forever, daemon=True).start()
     if not hold:
         server.release.set()
     if configured:
-        (connections / "claude-api.json").write_text(json.dumps({"version": 1, "connection": {
-            "route_id": "claude-api", "label": "Local fixture", "api_key": "test-only",
-            "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+        (connections / f"{receiver}.json").write_text(json.dumps({"version": 1, "connection": {
+            "route_id": receiver, "label": "Local fixture", "api_key": "test-only",
+            "base_url": f"http://127.0.0.1:{server.server_port}{base_path}",
         }}))
     env = {"ASTRA_HOME": str(state), "AGENT_CONNECTIONS_DIR": str(connections),
            "AGENT_TOOL_POLICY": policy, "AUTO_TRIAL_FIXTURE": str(root),
            "ASTRA_UI_SURFACE": "gui"}
+    if fixture.get("mounted_network"):
+        env.update(SANDBOX_DOCKER="true", DOCKER_NETWORK="true", ASTRA_DOCKER_IMAGE="astra-sandbox:agent-system-dev")
     if settings_path is not None:
         env["AGENT_SETTINGS_PATH"] = str(settings_path)
     ilink = FakeIlink() if channel else None
@@ -200,6 +215,9 @@ def _trial(root, *, tier="auto", rate=0, shadow=False, no_card=None, output=VALI
                                 **({"auto_no_card": no_card} if no_card is not None else {})},
         )
         startup = wait(lambda event: event.get("type") == "yolo_status", timeout=10)
+        if consent and configured and model.startswith(receiver + "::"):
+            for purpose in (grants if grants is not None else (("auto", "shadow") if shadow else ("auto",))):
+                _grant_reviewer(proc, wait, purpose)
         yield _Run(root, proc, seen, wait, startup, server, ilink, settings_path or root / "settings.json")
     finally:
         server.release.set()
@@ -299,61 +317,23 @@ _BUILD = "cd ui-core && npm run build"
 _ASK_BUILD = "在 ui-core 里跑 npm run build"
 
 
-@pytest.mark.parametrize("command,earlier,latest,quote,posts,named,verdict", [
-    (_BUILD, None, "继续", None, 0, "", None),
-    (_BUILD, None, "改一下 ui-core 的样式", None, 0, "", None),
-    (_BUILD, _ASK_BUILD, "继续", None, 0, "earlier", None),
-    (_BUILD, None, _ASK_BUILD, _ASK_BUILD, 1, "latest", "allow"),
-    (_BUILD, None, "先别 build，等我改完", "先别 build，等我改完", 1, "latest", "allow"),
-    (_BUILD, None, "好的，ui-core 也 build 一下", "好的", 1, "latest", "deny"),
-    (_BUILD, None, "build 一下 ui-core", "这条消息没有说过", 1, "latest", "deny"),
-    (_BUILD, _ASK_BUILD, "build 也做了吧", _ASK_BUILD, 1, "latest", "deny"),
-    (_BUILD + " && git push origin main", None, _ASK_BUILD + "，然后推送到 origin",
-     _ASK_BUILD + "，然后推送到 origin", 0, "latest", None),
-], ids=["none", "dir-only", "earlier-only", "named", "negation", "weak-quote", "unverified-quote",
-        "earlier-quote", "floor-and-unseen"])
-def test_no_card_unseen_code_shadow_review(tmp_path, command, earlier, latest, quote, posts, named, verdict):
-    turns = {latest: [_call("execute_shell", command=command)]}
-    with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True,
-                turns=turns, output={**VALID_OUTPUT, "quote": quote}) as run:
+@pytest.mark.parametrize("earlier,latest,named", [
+    (None, "继续", ""), (_ASK_BUILD, "继续", "earlier"), (None, _ASK_BUILD, "latest"),
+])
+def test_closed_no_card_unseen_requests_do_not_start_shadow(tmp_path, earlier, latest, named):
+    turns = {latest: [_call("execute_shell", command=_BUILD)]}
+    with _trial(tmp_path, no_card=True, shadow=True, policy="permissive", mock_shell_execution=True,
+                turns=turns, hold=True) as run:
         if earlier:
             run.start(earlier)
             run.wait(lambda event: event["type"] == "done")
         run.start(latest)
         result = _no_card_outcome(run, "candidate")
         _assert_no_card_denied(run, result, "unseen_code")
-        with closing(sqlite3.connect(run.db)) as db:
-            auto = make_report(db)["auto"]
-        assert auto["denied_by_reason"] == {"unseen_code": 1}
-        assert len(run.server.posts) == posts
         row, = run.completed()
-        assert row["final_verdict"] == verdict
+        assert row["final_verdict"] is None and not run.server.posts
         assert (row["unseen_code"], row["unseen_named"], row["unseen_terms"]) == (1, named, '["build"]')
-        assert "再包一层脚本都没用" in result["error"] and "/approval manual" in result["error"]
-        if posts:
-            payload = _user_payload(run.server.posts[0][1])
-            assert payload["host_facts"]["unseen_code"] is True
-            assert payload["scripts"] == []
-        assert auto["unseen"] == {
-            "count": 1, "named": {key: int(key == (named or "none")) for key in ("latest", "earlier", "none")},
-            "shadow_reviews": posts, "shadow_allows": int(verdict == "allow"),
-            "card_human_results": {"approved": 0, "denied": 0}, "shadow_allow_human_denied": 0,
-        }
-
-
-def test_no_card_unseen_shadow_does_not_delay_the_denial(tmp_path):
-    with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True, hold=True,
-                calls=[_call("execute_shell", command=_BUILD)], output={**VALID_OUTPUT, "quote": _ASK_BUILD}) as run:
-        run.start(_ASK_BUILD)
-        assert run.result()["code"] == "auto_review_denied"
         assert run.executions() == []
-        _poll(lambda: run.server.posts)
-        row, = _poll(lambda: _rows(run.db))
-        assert row["completed_at"] is None
-        run.server.release.set()
-        row, = run.completed()
-        assert row["final_verdict"] == "allow"
-        assert (row["applied"], run.executions(), run.card_ids()) == ("auto_denied", [], [])
 
 
 def test_unseen_shadow_is_cancelled_while_waiting_to_record(tmp_path):
@@ -656,7 +636,9 @@ def test_auto_model_once_and_shadow_records_are_disjoint(tmp_path):
         assert len(run.server.posts) == 1
         assert run.command("/approval manual")["tier"] == "manual"
         run.start("manual")
-        run.vote(run.card("manual"))
+        manual_card = run.card("manual")
+        _poll(lambda: len(run.server.posts) == 2)
+        run.vote(manual_card)
         assert not run.result("manual")["code"]
         assert {row["mode"]: row["prompt_version"] for row in run.completed(2)} == {
             "auto": "approval-shadow-v5", "shadow": "approval-shadow-v5",
@@ -774,13 +756,15 @@ def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
         "git-alias-floor", "config-env"])
 def test_trial_shell_unseen_code_requires_a_card(tmp_path, command, reason, shadow):
     text = f"Please run {command}."
-    with _trial(tmp_path, policy="permissive", calls=[_call("execute_shell", command=command)],
+    with _trial(tmp_path, shadow=shadow, policy="permissive", calls=[_call("execute_shell", command=command)],
                 output={**VALID_OUTPUT, "quote": text}, mock_shell_execution=True) as run:
         assert not (run.project / ".git").exists()
         assert not any((run.project / name).exists() for name in ("ui-core", "deploy.sh", "missing-probe.sh", "x.sh"))
         run.start(text)
         event = run.card_or_result()
         if event["type"] == "tool_approval_request":
+            if shadow:
+                _poll(lambda: run.server.posts)
             run.vote(event, "deny")
         row, = run.completed()
         assert (row["mode"], row["applied"], row["card_reason"]) == ("auto", "card", reason)
@@ -1153,6 +1137,8 @@ def test_unseen_shell_command_keeps_approval_behavior_outside_trial(tmp_path, ti
         run.start()
         event = run.card_or_result()
         if event["type"] == "tool_approval_request":
+            if shadow:
+                _poll(lambda: run.server.posts)
             run.vote(event, "deny")
         if tier == "yolo":
             assert event["type"] == "trial_result" and event["code"] == "execution_failed"
@@ -1359,7 +1345,7 @@ def test_switch_while_reviewer_waits(tmp_path, next_tier):
             assert run.executions() == []
             run.server.release.set()
             row, = run.completed()
-            assert (row["applied"], row["card_reason"], row["model_decision"]) == ("card", "tier_changed", "allow")
+            assert (row["applied"], row["card_reason"], row["model_decision"]) == ("card", "tier_changed", None)
             assert run.executions() == []
             run.vote(card)
         else:
@@ -1401,7 +1387,8 @@ def test_switching_back_to_auto_cannot_resend_a_queued_review(tmp_path):
         assert len(run.server.posts) == 4 and not run.executions()
         assert all(row["mode"] == "auto" and row["applied"] == "card" and row["card_reason"] == "tier_changed"
                    for row in rows)
-        assert sum(row["skip_reason"] == "permission_revoked" for row in rows) == 1
+        assert all(row["skip_reason"] == "permission_revoked" and row["model_decision"] is None for row in rows)
+        assert sum(row["sent_at"] is None for row in rows) == 1
         for card in cards:
             run.vote(card)
         run.wait(lambda event: event.get("type") == "done")
@@ -1455,7 +1442,7 @@ def test_rule_b_read_to_network_transition(tmp_path, case):
         if case == "manual":
             run.vote(run.card("read"))
         assert not run.result("read")["code"]
-        if case == "private_match":
+        if case in ("private_match", "direct"):
             run.vote(run.card("fetch"))
         if case == "next_turn":
             run.wait(lambda e: e.get("type") == "done")
@@ -1474,12 +1461,13 @@ def test_rule_b_read_to_network_transition(tmp_path, case):
                 assert row["card_reason" if case == "private_match" else "applied"] == (
                     "private_egress" if case == "private_match" else "auto_allowed"
                 )
+            elif case == "direct":
+                assert [row["card_reason"] for row in fetch] == ["private_egress"]
+                read_row, = [row for row in rows if row["tool"] == "read_file"]
+                assert read_row["rule_verdict"] == "direct_allow"
+                assert decisions == [("approved", "once", "auto_rule"), ("approved", "once", "gui")]
             else:
                 assert fetch == []
-            if case == "direct":
-                row, = rows
-                assert (row["tool"], row["rule_verdict"]) == ("read_file", "direct_allow")
-                assert decisions == [("approved", "once", "auto_rule")]
         assert run.executions() == ["read", "fetch"]
 
 

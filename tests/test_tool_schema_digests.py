@@ -8,7 +8,8 @@ know fails; a tool this platform does not offer is not required, and a platform
 whose schema text legitimately differs may list its own digest next to the others.
 
 To accept a reviewed change: UPDATE_TOOL_DIGESTS=1 pytest tests/test_tool_schema_digests.py,
-then write the reason for every entry it left without one.
+then write the reason for every entry it left without one. The updater sees the local
+platform. For execute_shell, review both host routing projections before replacing the pins.
 """
 
 import hashlib
@@ -18,9 +19,14 @@ import shutil
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 from test_backend_task_protocol import _SlowOpenAIHandler, _start_question_protocol_backend, _stop_protocol_backend
 from test_session_lifecycle_protocol import send
+
+from agent.runtime.tools import code
+from agent.runtime.tools.registry import ToolRegistry
+from agent.sandbox.local import LocalSandbox
 
 FIXTURE = Path(__file__).parent / "fixtures" / "tool_schema_digests.json"
 
@@ -89,6 +95,18 @@ def sent_tools(tmp_path, disclosure: str = "full", checkout: Path | None = None)
 
 def test_every_tool_schema_the_model_receives_matches_its_reviewed_digest(tmp_path):
     check_pinned(sent_tools(tmp_path))
+
+
+def test_reviewed_shell_digests_cover_both_host_routing_descriptions(tmp_path, monkeypatch):
+    digests = set()
+    for platform in ("linux", "win32"):
+        monkeypatch.setattr(code, "sys", SimpleNamespace(platform=platform))
+        registry = ToolRegistry()
+        code.register_code_tools(registry, LocalSandbox(workdir=str(tmp_path)))
+        (tool,) = registry.to_openai_tools(names={"execute_shell"})
+        digests.add(digest(tool))
+    pinned = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    assert digests == set(pinned["execute_shell"]["sha256"])
 
 
 def test_deferred_disclosure_sends_the_core_set_and_the_dispatch_pair_as_reviewed(tmp_path):

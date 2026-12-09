@@ -92,6 +92,12 @@ class MinimalModeController:
         path = self.agent.context.session_path if self.active else ""
         return Path(path).stem if path else ""
 
+    def status_text(self):
+        text = MINIMAL_STATUS_OPEN_TEMPLATE.format(session=self.session_name)
+        if getattr(getattr(self.agent, "_sandbox", None), "mode", None) == "native":
+            return text.replace("PTC sandbox ON", "Native Bash · PTC requires Docker")
+        return text
+
     def work_settings(self) -> dict[str, Any]:
         """The work agent's own value of each agent attribute Minimal has replaced; empty while it is closed.
 
@@ -207,13 +213,13 @@ class MinimalModeController:
             if callable(switch_sandbox) and getattr(sandbox, "mode", None)
             else None
         )
-        if callable(switch_sandbox) and work_sandbox_mode != "docker":
+        if callable(switch_sandbox) and work_sandbox_mode not in {"docker", "native"}:
             switch_sandbox("docker")
 
         try:
             minimal = self._minimal_context(path, work)
         except Exception:
-            if callable(switch_sandbox) and work_sandbox_mode is not None and work_sandbox_mode != "docker":
+            if callable(switch_sandbox) and work_sandbox_mode is not None and work_sandbox_mode not in {"docker", "native"}:
                 switch_sandbox(work_sandbox_mode)
             raise
 

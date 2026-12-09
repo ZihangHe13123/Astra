@@ -36,6 +36,18 @@ test("mode help exposes exact subcommands, nested options and translations witho
   assert.equal(new Set(bar.map(item => item.value)).size, bar.length);
 });
 
+test("sandbox help shows the registered actions and explains platform and strict-task scope", () => {
+  const sandbox = raw.find(command => command.command === "/sandbox")!;
+  assert.deepEqual(suggest("/sandbox ").map(item => item.value), sandbox.options.map(option => option.completion));
+  assert.match(suggest("/sandbox")[0].description, /原生/);
+  const [native] = suggest("/sandbox nat");
+  assert.equal(native.value, "/sandbox native");
+  for (const platform of ["Seatbelt", "Linux", "WSL2"]) assert.ok(native.description.includes(platform));
+  assert.equal(suggest("/sandbox 严格任务")[0].value, "/sandbox strict");
+  assert.match(suggest("/sandbox str")[0].description, /CLI/);
+  assert.deepEqual(suggest("/sandbox auto"), []);
+});
+
 test("active mode actions lead and cross-mode choices explain existing isolation", () => {
   assert.equal(suggest("/", "bar")[0].value, "/bar leave");
   assert.equal(suggest("/minimal", "bar")[0].hint, "先执行 /bar leave 返回通用模式");

@@ -301,16 +301,16 @@
   },
   "execute_python": {
     "sha256": [
-      "68a7db26e65b0b9f"
+      "d30e54c3912a5c8c"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-09: Native adds the optional unsandboxed flag for a single human-approved host execution. Sandboxed execution remains the default."
   },
   "execute_shell": {
     "sha256": [
-      "870fcda05b1a2916",
-      "99269103f2569f42"
+      "e563364446401d3e",
+      "3c4aae40f9e67876"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction. Windows hosts add their own text on windows/wsl routing (99269103f2569f42, release gate windows-2025)."
+    "reason": "2026-12-09: Native adds the optional unsandboxed flag for a single human-approved host execution. The POSIX and Windows variants retain their platform-specific shell routing descriptions."
   },
   "fetch_url": {
     "sha256": [

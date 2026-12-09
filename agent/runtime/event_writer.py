@@ -78,15 +78,15 @@ class OrderedEventWriter:
         payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
         self._put("event", payload, len(payload.encode("utf-8")))
 
-    async def send_async(self, event: dict) -> None:
-        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+    async def send_async(self, event: dict, *, private: bool = False) -> None:
+        payload = json.dumps(event, ensure_ascii=private, separators=(",", ":"))
         size = len(payload.encode("utf-8"))
         if size > self.max_bytes:
             raise EventQueueFull("Event exceeds the outbox byte limit")
         while True:
             with self._condition:
                 try:
-                    self._put("event", payload, size)
+                    self._put("private" if private else "event", payload, size)
                     return
                 except EventQueueFull:
                     self._space.clear()
@@ -132,6 +132,10 @@ class OrderedEventWriter:
 
     def _deliver(self, kind: str, payload: str, *, queue_ms: float = 0.0, request_id: str = "") -> None:
         event = json.loads(payload)
+        if kind == "private":
+            # Operator request/reply shares the ordered pipe only, never the journal or profiler.
+            self._write_output(event)
+            return
         if kind == "event":
             self._publish(event, queue_ms=queue_ms, request_id=request_id)
             return

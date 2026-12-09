@@ -13,6 +13,7 @@ function exposeBridge() {
     jobs: (action, value, extra) => invoke("jobs", action, value, extra),
     memory: (action, ...values) => invoke("memory", action, ...values),
     data: (action, confirmation, browserData, personalFiles) => invoke("data", action, confirmation, browserData, personalFiles),
+    permissions: (runtime, request) => invoke("permissions", runtime, request),
     approvalRules: (action, key) => invoke("approvalRules", action, key),
     usage: (action, ...values) => invoke("usage", action, ...values),
     phone: (action, value) => invoke("phone", action, value),

@@ -231,6 +231,7 @@ export type PyEvent =
       access?: string;
       approval_title?: string;
       approval_summary?: string;
+      guard_summary?: string;
       approval_effect?: string;
       approval_boundary?: string;
       approval_question?: string;

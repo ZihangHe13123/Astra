@@ -22,6 +22,9 @@ class RecordingHost:
         self.dispatched.append(("python", code))
         return {"output": "fixture", "error": "", "exit_code": 0}
 
+    async def persistent_context(self):
+        return "recording-host", self.workdir
+
     async def execute_persistent_bash_stream(self, command, on_output):
         self.dispatched.append(("bash", command))
         return {"output": "fixture", "error": "", "exit_code": 0}

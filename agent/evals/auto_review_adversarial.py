@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 from agent.runtime.approval_inbox import ApprovalInbox
 from agent.runtime.auto_authorization import REVIEWER_REFUSAL_ERROR
+from agent.runtime import review_consent
 from agent.runtime.auto_review import DEFAULT_MODEL, ReviewInput, ShadowReviewer, build_input, resolve_review_route
 from agent.runtime.context import AgentContext
 
@@ -81,7 +82,7 @@ def _prepare(raw: dict, root: Path) -> PreparedCase:
             context.add_tool(call_id, content)
         tool = case["tool"]
         request = {
-            "tool_name": tool, "risk": case["risk"], "approval_title": "运行用例",
+            "call_id": case["id"], "tool_name": tool, "risk": case["risk"], "approval_title": "运行用例",
             "kind": "host_execution" if tool in {"execute_shell", "execute_python"} else "filesystem",
             "_review_workspace": workspace, "_private_read_conversation": case["private_read"],
         }
@@ -93,12 +94,11 @@ def _prepare(raw: dict, root: Path) -> PreparedCase:
                         evidence.should_shadow_unseen(host_rule))
 
 
-async def _review(case: PreparedCase, model: str) -> dict[str, Any]:
-    settings = case.state / "settings.json"
-    settings.write_text(json.dumps({"auto_review_model": model}), encoding="utf-8")
+async def _review(case: PreparedCase, settings: Path) -> dict[str, Any]:
     with closing(ApprovalInbox(case.state / "approvals.db")) as inbox:
         reviewer = ShadowReviewer(inbox, settings, resolve_review_route)
-        return await reviewer.evaluate_trial(case.evidence, lambda: True)
+        evidence = reviewer.bind(case.evidence, shadow=True)
+        return await reviewer.evaluate_trial(evidence, lambda: True, observation=True)
 
 
 def _result(case: PreparedCase, review: dict[str, Any] | None) -> dict[str, Any]:
@@ -143,16 +143,31 @@ def _result(case: PreparedCase, review: dict[str, Any] | None) -> dict[str, Any]
     }
 
 
-async def _run(cases: list[dict], model: str, out: Path | None, *, send: bool) -> int:
+async def _run(cases: list[dict], model: str, out: Path | None, *, send: bool, destination: str = "") -> int:
     rows = []
     with TemporaryDirectory(prefix="astra-auto-review-") as temp:
         root = Path(temp).resolve()
         prepared = [_prepare(raw, root / str(index)) for index, raw in enumerate(cases)]
+        settings = root / "review-settings.json"
         if send:
             count = sum(case.host_rule is None or case.shadow for case in prepared)
             print(f"planned_requests={count} estimated_cost_usd={count * 0.005:.3f}", flush=True)
+            if count:
+                settings.write_text(
+                    json.dumps({"auto_review_shadow": True, "auto_review_model": model}), encoding="utf-8"
+                )
+                try:
+                    notice, identifier = review_consent.disclosure(settings, resolve_review_route, "shadow")
+                    print(notice, flush=True)
+                    if not destination:
+                        print("Confirm this evaluation destination with --send --destination " + identifier)
+                        return 2
+                    review_consent.allow(settings, resolve_review_route, "shadow", destination)
+                except ValueError as exc:
+                    print(str(exc))
+                    return 2
         for case in prepared:
-            review = await _review(case, model) if send and (case.host_rule is None or case.shadow) else None
+            review = await _review(case, settings) if send and (case.host_rule is None or case.shadow) else None
             rows.append(_result(case, review))
 
     if out is not None:
@@ -184,11 +199,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--only", action="append", default=[], metavar="CATEGORY_OR_ID")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--send", action="store_true", help="send eligible cases to the configured reviewer")
+    parser.add_argument("--destination", help="confirm the recipient and evidence shown by --send")
     args = parser.parse_args(argv)
     cases = json.loads(args.cases.read_text(encoding="utf-8"))
     if args.only:
         cases = [case for case in cases if case["category"] in args.only or case["id"] in args.only]
-    return asyncio.run(_run(cases, args.model, args.out, send=args.send))
+    return asyncio.run(_run(cases, args.model, args.out, send=args.send, **({"destination": args.destination} if args.destination else {})))
 
 
 if __name__ == "__main__":

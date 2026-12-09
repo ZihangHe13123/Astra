@@ -290,6 +290,28 @@ summary { cursor: pointer; }
 .scrim { position: fixed; inset: 0; display: flex; align-items: flex-start; justify-content: center; padding: 12vh 24px 30px; background: #0004; z-index: 10; backdrop-filter: blur(3px); }
 .modal { background: var(--bg); width: 560px; max-width: 100%; max-height: 80vh; overflow: auto; border: 1px solid var(--line); border-radius: var(--r-3); box-shadow: 0 20px 80px var(--shade-3); }
 .modal.wide { width: 900px; }
+.permission-settings { min-width: 0; }
+.permission-group { border-block-start: 1px solid var(--line); padding-block: 10px; }
+.permission-group summary { cursor: pointer; font-weight: 550; overflow-wrap: anywhere; }
+.permission-summary { display: block; padding-inline-start: 1em; font-weight: normal; color: var(--muted); }
+.permission-body { display: grid; gap: 10px; padding: 12px 0 2px; min-width: 0; }
+.permission-body label { display: grid; gap: 4px; }
+.permission-body :is(input, select, textarea) { max-width: 100%; min-width: 0; }
+.permission-notice, .permission-path, .permission-boundary { overflow-wrap: anywhere; }
+.permission-inputs { min-width: 0; border: 0; padding: 0; margin: 0; display: grid; gap: 10px; }
+.permission-fields, .permission-compare { min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
+.permission-fields { border: 1px solid var(--line); padding: 10px; border-radius: var(--r-2); }
+.permission-fields[aria-invalid=true] { border-color: var(--danger, #ad4235); }
+.permission-settings fieldset legend { padding-inline: 4px; }
+.permission-settings pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.permission-settings .option { display: flex; align-items: center; gap: 7px; }
+@media (max-width: 680px) { .permission-fields, .permission-compare, .permission-settings .choice-grid { grid-template-columns: 1fr; } }
+.permission-purpose { border-block-start: 1px solid var(--line); padding: 10px 0 2px; display: grid; gap: 7px; }
+.permission-purpose :is(h4,p) { margin: 0; }
+.permission-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.permission-disclosure { border-inline-start: 3px solid var(--accent); padding: 8px 12px; }
+.permission-disclosure pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 8px; }
+.permission-boundary { color: var(--muted); font-size: var(--fs-small); }
 .modal>header { display: flex; align-items: center; justify-content: space-between; padding: 18px 22px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 1; }
 .modal h2 { font-size: var(--fs-title); margin: 0; font-weight: 550; }
 .search-field { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; width: 100%; padding: 16px 22px; }
@@ -545,7 +567,7 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
   .details-panel { position: fixed; inset: 0; z-index: 25; width: 100% !important; max-width: none; min-width: 0;
     padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
   .panel-resizer { display: none; }
-  .scrim { padding: calc(env(safe-area-inset-top) + 8px) 8px 8px; }
+  .scrim { z-index: 40; padding: calc(env(safe-area-inset-top) + 8px) 8px 8px; }
   .modal { width: 100%; max-height: calc(100dvh - env(safe-area-inset-top) - 16px); }
   .modal.wide { width: 100%; }
   .toast { left: 10px; right: 10px; top: calc(env(safe-area-inset-top) + 56px); max-width: none; }

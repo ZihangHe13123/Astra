@@ -26,6 +26,11 @@ def test_copied_backend_imports_without_source_checkout(tmp_path):
          "from pathlib import Path; import agent.cli.backend, agent.ui.queries; "
          "from agent.runtime.card_skill import card_skill_content; "
          "assert Path(agent.cli.backend.__file__).is_relative_to(Path.cwd()); "
-         "assert 'interactive-cards' in card_skill_content()"],
+         "assert 'interactive-cards' in card_skill_content(); "
+         "from agent.runtime.unicode_guard import find_hidden_unicode, render_hidden_unicode_preview; "
+         "assert not find_hidden_unicode('👩‍💻'); "
+         "assert 'U+202E' in render_hidden_unicode_preview('a' + chr(0x202E)); "
+         "license = Path('agent/_data/UNICODE-LICENSE.txt'); "
+         "assert 'Unicode, Inc.' in license.read_text(encoding='utf-8')"],
         cwd=target, env=env, text=True, capture_output=True, timeout=60)
     assert result.returncode == 0, result.stderr

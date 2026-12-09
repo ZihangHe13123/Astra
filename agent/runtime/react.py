@@ -70,6 +70,7 @@ from .query_profiler import PROVIDER_PHASES_KEY, QueryProfiler
 from .session_journal import SessionWriteConflict
 from .tool_failure import ToolFailure
 from .tools.disclosure import CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools
+from . import review_sources
 from .tools.registry import ApprovalTier, ToolRegistry, approval_conversation_scope
 from . import compacted_results
 from .tracing import TraceContext, trace_span
@@ -3145,6 +3146,19 @@ class ReActAgent(AgentBase):
             return False
         return bool(cls._CONTEXT_OVERFLOW_RE.search(f"{type(exc).__name__}: {exc}"))
 
+    async def _cached_policy_failure(self, tc, tool, args, cached):
+        from .approval_policy import PolicyDenied
+        try:
+            failure = self.tools.check_cached(tool, args, cached, (self.context.session_path, self.context.branch_id))
+        except PolicyDenied as exc:
+            await self.tools.audit_policy_denial(exc, tool.name, tc["id"])
+            failure = exc.failure()
+        if failure is None:
+            return None
+        return {"type": "tool_result", "id": tc["id"], "name": tool.name, "args": {}, "output": "",
+                "error": failure.message, "tool_output": failure.message, "code": failure.code,
+                "error_type": failure.code, "details": failure.details, "not_executed": True}
+
     async def _execute_tool_call(
         self,
         tc: dict,
@@ -3182,6 +3196,17 @@ class ReActAgent(AgentBase):
                 "error_type": "invalid_input",
                 "recoverable": True,
             }
+        if name in {"execute_shell", "execute_python"} and "unsandboxed" in args:
+            applied = self._applied_tool_schemas()
+            if applied is not None and not any(
+                schema["function"]["name"] == name
+                and "unsandboxed" in schema["function"].get("parameters", {}).get("properties", {})
+                for schema in applied
+            ):
+                message = f"{name}: this conversation's tool schema does not offer unsandboxed; start a new session to request it."
+                return {"type": "tool_result", "id": tc["id"], "name": name, "args": {}, "output": "",
+                        "error": message, "code": "invalid_arguments", "tool_output": message,
+                        "duration_ms": 0, "error_type": "invalid_input", "recoverable": True}
         tool = self.tools.get(name)
         safety_failure = self._source_mutation_failure(name, args, tool)
         if safety_failure is not None:
@@ -3267,6 +3292,8 @@ class ReActAgent(AgentBase):
                 )
                 step_id = claim.step_id
                 if claim.action == "cached" and claim.output is not None:
+                    if tool and (denied := await self._cached_policy_failure(tc, tool, args, claim.output)):
+                        return denied
                     cached = dict(claim.output)
                     cached["id"] = tc["id"]
                     cached["cached"] = True
@@ -3339,6 +3366,7 @@ class ReActAgent(AgentBase):
 
         tool_trace_ctx = trace_ctx.with_tool_call(str(tc.get("id") or "")) if trace_ctx else None
         with (trace_span("agent.react.tool", {"agent.tool.name": name}, ctx=tool_trace_ctx) as tool_span,
+              review_sources.dispatch(self.context, name, str(tc.get("id") or "")) as source,
               edit_scope(self._edit_feedback, str(tc.get("id") or "")),
               compacted_results.result_scope(self.context._session_store, self.context.messages,
                                              self.context._pending_tool_archives, self.tools.artifact_dir)):
@@ -3527,6 +3555,10 @@ class ReActAgent(AgentBase):
             "tool_output": tool_output,
             "duration_ms": result.get("duration_ms"),
         }
+        if source.fact is not None and (not error or execution.get("exit_code") is not None):
+            event["_review_source"] = source
+            if review_sources.is_file_read(name, args):
+                event["_file_origin"] = review_sources.file_origin(source.fact.target)
         if execution:
             event["tool_output"] += "\n[Execution receipt: " + json.dumps(execution, ensure_ascii=False) + "]"
         if mutation_paths:
@@ -3571,11 +3603,14 @@ class ReActAgent(AgentBase):
         if step_id and self.task_store is not None:
             try:
                 tool_phase("persisting_result")
+                stored = self._public_tool_event(event)
+                if "_file_origin" in event:
+                    stored["_file_origin"] = event["_file_origin"]
                 await durable_io(
                     self.task_store.finish_step,
                     step_id,
                     status="failed" if error else "completed",
-                    output=self._public_tool_event(event),
+                    output=stored,
                     error=error,
                 )
             except Exception:
@@ -3887,6 +3922,10 @@ class ReActAgent(AgentBase):
             )
             cached = turn_tool_cache.get(signature) if cacheable else None
             if cached is not None:
+                if tool:
+                    cached_args = self._parse_tool_args(tc["arguments"])
+                    if denied := await self._cached_policy_failure(tc, tool, cached_args, cached):
+                        return denied
                 if progress_callback is not None:
                     progress_callback({
                         "type": "tool_progress",
@@ -3996,7 +4035,8 @@ class ReActAgent(AgentBase):
                 event["_repeat_limit_reached"] = True
             self._note_failure_streak(tc, event, refusals)
             context_result = self._tool_result_context(event)
-        self.context.add_tool(tc["id"], context_result)
+        source = event.pop("_review_source", None)
+        self.context.add_tool(tc["id"], context_result, review_source=None if event.get("cached") else source)
         self.context.messages[-1].update(compacted_results.result_metadata(event, tool_def, self.tools.artifact_dir))
         if event.get("_tool_disclosures"):
             self.context.messages[-1]["_tool_disclosures"] = list(event["_tool_disclosures"])

@@ -73,7 +73,8 @@ def test_legacy_alias_stays_hidden_from_default_schema(tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["native", "code"])
-def test_legacy_alias_executes_once_through_agent_gate(tmp_path, mode):
+def test_legacy_alias_executes_once_through_agent_gate(tmp_path, mode, monkeypatch):
+    monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
     async def scenario():
         agent, backend = make_agent(tmp_path, mode)
         opened = await agent.tools.execute("browser_open", {"url": "https://example.com/form", "extract": False})
@@ -87,7 +88,8 @@ def test_legacy_alias_executes_once_through_agent_gate(tmp_path, mode):
 
 @pytest.mark.parametrize("mode", ["native", "code"])
 @pytest.mark.parametrize("restriction", ["allowlist", "policy"])
-def test_legacy_alias_cannot_bypass_explicit_restrictions(tmp_path, mode, restriction):
+def test_legacy_alias_cannot_bypass_explicit_restrictions(tmp_path, mode, restriction, monkeypatch):
+    monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
     async def scenario():
         agent, backend = make_agent(tmp_path, mode)
         opened = await agent.tools.execute("browser_open", {"url": "https://example.com/form", "extract": False})
@@ -107,7 +109,8 @@ def test_legacy_alias_cannot_bypass_explicit_restrictions(tmp_path, mode, restri
 
 
 @pytest.mark.parametrize("mode", ["native", "code"])
-def test_unrelated_hidden_tool_remains_disabled(tmp_path, mode):
+def test_unrelated_hidden_tool_remains_disabled(tmp_path, mode, monkeypatch):
+    monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
     async def scenario():
         agent, backend = make_agent(tmp_path, mode)
         calls = []
@@ -124,7 +127,8 @@ def test_unrelated_hidden_tool_remains_disabled(tmp_path, mode):
 
 @pytest.mark.parametrize("kind", ["direct", "request_local"])
 @pytest.mark.parametrize("explicit_allowlist", [False, True])
-def test_hidden_opt_in_cannot_bypass_code_mode_exclusions(tmp_path, kind, explicit_allowlist):
+def test_hidden_opt_in_cannot_bypass_code_mode_exclusions(tmp_path, kind, explicit_allowlist, monkeypatch):
+    monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
     """Compatibility admission never overrides the subprocess safety boundary."""
     async def scenario():
         agent, _ = make_agent(tmp_path, "code")

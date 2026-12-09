@@ -15,8 +15,8 @@ from .gemini_wire import (
     BASE_URL,
     StreamAccumulator,
     build_request_body,
+    generate_content_url,
     normalize_discovery_models,
-    normalize_model_id,
 )
 from .harness import default_llm_timeout
 from .llm import (
@@ -286,14 +286,10 @@ class GeminiProvider:
         return True
 
     def _endpoint_url(self, *, stream: bool = True) -> str:
-        base = (self.config.base_url or BASE_URL).rstrip("/")
-        model_id = normalize_model_id(self.config.model)
-        if not model_id or "/" in model_id or any(ord(c) < 32 or ord(c) == 127 for c in model_id):
-            raise GeminiRequestError("Invalid Gemini model ID.", code="gemini_bad_request")
-        encoded = urllib.parse.quote(model_id, safe="._-:")
-        if stream:
-            return f"{base}/models/{encoded}:streamGenerateContent?alt=sse"
-        return f"{base}/models/{encoded}:generateContent"
+        try:
+            return generate_content_url(self.config.base_url, self.config.model, stream=stream)
+        except ValueError as exc:
+            raise GeminiRequestError("Invalid Gemini model ID.", code="gemini_bad_request") from exc
 
     def _api_key(self) -> str:
         if self.config.connection_required:
