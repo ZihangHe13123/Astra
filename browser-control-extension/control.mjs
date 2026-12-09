@@ -5,15 +5,24 @@ const OPERATIONS = new Set(['upload_prepare','upload_chunk','upload_commit','upl
 const bytes = value => new TextEncoder().encode(JSON.stringify(value)).length;
 // Errors are capped at 500 characters; an address too long to quote whole is given as its origin.
 const shown = url => url.length<=300 ? url : new URL(url).origin;
+function httpAddress(value) {
+  try {
+    const url=new URL(value);
+    if (['http:','https:'].includes(url.protocol) && !url.username && !url.password && url.href.length<=4096)
+      return url;
+  } catch { /* No accessible HTTP(S) address. */ }
+  return null;
+}
 function origin(tab) {
   if (!tab || tab.incognito || !Number.isInteger(tab.id)) throw new Error('Private or missing tab');
   const url = new URL(tab.url);
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Only HTTP(S) tabs are supported');
   return url.origin;
 }
-export function createControl(api, {openTimeoutMs=10000}={}) {
+export function createControl(api, {openTimeoutMs=10000,clickNavigationMs=900}={}) {
   let enabled = false, epoch = 0, grantSequence = 0;
   const grants = new Map(), seen = new Set(), revisions = new Map(), queues = new Map(), uploads = new Map(), moved = new Map();
+  const clickWatches = new Map();
   const revision=id=>revisions.get(id)||0;
   const changed=id=>revisions.set(id,revision(id)+1);
   const session = crypto.randomUUID();
@@ -69,6 +78,64 @@ export function createControl(api, {openTimeoutMs=10000}={}) {
     void settled.then(()=>{if(queues.get(id)===settled) queues.delete(id);});
     return result;
   }
+  function observeTabUpdate(id, change, tab) {
+    // Without the destination's host permission Chromium can omit the URL, even
+    // from onUpdated. Its status still lets us detect the loss of the tab grant.
+    const unreadable=!!change.status && tab?.id===id && !tab.url;
+    const watch=clickWatches.get(id);
+    if(watch && !watch.left && !watch.url && grants.get(id)===watch.grant) {
+      watch.loading ||= change.status==='loading';
+      if(change.url && change.url!==watch.before) watch.url=change.url;
+      else if(unreadable) watch.left=true;
+      if(watch.url || watch.left) watch.signal();
+    }
+    return unreadable;
+  }
+  async function clickOnce(tab, grant, token, dispatch, observeResult) {
+    let signal,timer,injection,result;
+    const event=new Promise(resolve=>{signal=resolve;});
+    const watch={grant,before:tab.url,loading:false,left:false,url:'',signal};
+    clickWatches.set(tab.id,watch);
+    try {
+      try {
+        injection=await dispatch();
+        result=injection.result;
+      } catch {
+        result={status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false,
+          message:'Click was submitted; the original document did not return a receipt. Do not replay.'};
+      }
+      check(token);
+      if(result?.dispatch_state==='not_dispatched') return result;
+      const target=httpAddress(result?.navigationTarget);
+      const mayNavigate=result?.mayNavigate===true;
+      delete result.navigationTarget;
+      delete result.mayNavigate;
+      const after=httpAddress(result.after?.url);
+      if(!watch.url && !watch.left && after?.origin===grant.origin && after.href!==tab.url) watch.url=after.href;
+      if(!watch.url && !watch.left && (mayNavigate || watch.loading || !injection)) {
+        await Promise.race([event,new Promise(resolve=>{timer=setTimeout(resolve,clickNavigationMs);})]);
+        check(token);
+      }
+      if(watch.url || watch.left) {
+        const destination=httpAddress(watch.url);
+        const leftGrant=destination?.origin!==grant.origin;
+        // An attached user tab can go anywhere. Report the URL across its
+        // grant only if this click's own link already identified that address.
+        const url=destination && (!leftGrant || grant.owned || destination.href===target?.href)?destination.href:undefined;
+        return {status:'navigated',dispatch_state:result.dispatch_state ?? 'unknown',repeat_input:false,
+          message:url?'Tab navigation observed during the click':'Tab left the grant during the click; the destination address is unavailable',
+          navigation:{url,target:target?.href,crossOrigin:leftGrant,requiresGrant:leftGrant},
+          ...(result.pointer?{pointer:result.pointer}:{})};
+      }
+      if(watch.loading) return {status:'unknown_outcome',dispatch_state:result.dispatch_state ?? 'unknown',repeat_input:false,
+        message:'The tab started loading, but its destination did not appear within the observation window. Do not replay.',
+        navigation:{target:target?.href},...(result.pointer?{pointer:result.pointer}:{})};
+      return injection ? observeResult(injection) : result;
+    } finally {
+      clearTimeout(timer);
+      clickWatches.delete(tab.id);
+    }
+  }
   async function pageNow(id, operation, args, token) {
     const {grant} = await target(id, token);
     const write=['upload_commit','click','type','fill','check','select'].includes(operation);
@@ -88,12 +155,12 @@ export function createControl(api, {openTimeoutMs=10000}={}) {
       const results=await api.scripting.executeScript({target,world:'ISOLATED',func:async (op, input, expected, grantToken) => {
         if((op==='editor_adapter_finish' || op==='editor_observe_finish') && (location.origin!==expected || globalThis.__astraBrowserGrantToken!==grantToken))
           return {status:'unknown_outcome',dispatch_state:'unknown',repeat_input:false};
-        if (location.origin !== expected) return {status:'error',message:'Origin changed before dispatch'};
+        if (location.origin !== expected) return {status:'error',dispatch_state:'not_dispatched',message:'Origin changed before dispatch'};
         if (globalThis.__astraBrowserGrantToken !== grantToken) {
           await globalThis.__astraBrowserPage('invalidate', {});
           globalThis.__astraBrowserGrantToken = grantToken;
         }
-        if (location.origin !== expected) return {status:'error',message:'Origin changed before dispatch'};
+        if (location.origin !== expected) return {status:'error',dispatch_state:'not_dispatched',message:'Origin changed before dispatch'};
         return globalThis.__astraBrowserPage(op, {...input, expectedOrigin:expected, monacoObserve:true});
       },args:[op,input,expected,grantToken]});
       if (!results?.[0] || results[0].result === undefined) throw new Error('No page result');
@@ -125,10 +192,13 @@ export function createControl(api, {openTimeoutMs=10000}={}) {
       } catch { /* Observation failure leaves the original operation's receipt intact. */ }
       return result;
     }
-    recheck(await target(id,token));
+    const current = await target(id,token);
+    recheck(current);
     const editorWrite=operation==='fill' || operation==='type';
     let preparation,prepared;
     try {
+      if(operation==='click' && !Object.hasOwn(args,'choiceGoals'))
+        return await clickOnce(current.tab,grant,token,()=>isolated(operation,args),observeResult);
       // The ordinary isolated path can write immediately.
       preparation=await isolated(operation,editorWrite?{...args,monacoAdapter:true,monacoObserve:true}:{...args,monacoObserve:true});
       prepared=preparation.result;
@@ -213,7 +283,7 @@ export function createControl(api, {openTimeoutMs=10000}={}) {
   }
   function stop() { for(const id of grants.keys()) discardUpload(id);enabled=false;epoch++;grants.clear();moved.clear(); /* IDs survive reconnect: never replay. */ }
   return {
-    enable(){enabled=true;},stop,revoke,
+    enable(){enabled=true;},stop,revoke,observeTabUpdate,hasGrant(id){return grants.has(id);},
     capabilities(){return {version:1,controllerVersion:3,extensionVersion:api.runtime?.getManifest?.().version || '',
       operations:[...OPERATIONS].filter(op=>op!=='screenshot'),waitTimeoutMs:10000};},
     disconnect(){for(const id of grants.keys()) discardUpload(id);enabled=false;epoch++;},

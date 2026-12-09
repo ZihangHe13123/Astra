@@ -79,6 +79,31 @@ if fixture.get("mock_sandbox"):
         return mode
     SandboxRouter.switch = mock_switch
 
+if "browser_elements" in fixture:
+    from agent.runtime.browser_session import BackendCapabilities
+    register_browser = backend.register_browser_tools
+    class BrowserFixture:
+        name = "fixture"
+        structured_snapshots = True
+        capabilities = BackendCapabilities(True, True, False)
+        async def interactive_navigate(self, url, **kwargs):
+            self.url = url
+        async def interactive_state(self, **kwargs):
+            return self.url, "", json.dumps({"url": self.url, "elements": fixture["browser_elements"]})
+        async def assert_origin(self, **kwargs):
+            assert self.url == kwargs["expected_url"]
+        async def interactive_click(self, selector, **kwargs):
+            return json.dumps({"status": "no_observed_change"})
+        async def interactive_fill(self, selector, text, **kwargs):
+            return json.dumps({"status": "verified"})
+        async def close_connection(self, **kwargs):
+            pass
+
+    def register_fixture_browser(tools, **kwargs):
+        return register_browser(tools, backend=BrowserFixture())
+
+    backend.register_browser_tools = register_fixture_browser
+
 async def fixture_loop(agent, msg, **kwargs):
     context = agent.context
     context.workspace = os.getcwd()
@@ -481,6 +506,64 @@ def test_no_card_reviewer_deny_and_human_message_resets_fingerprints(tmp_path):
             assert "审查器的理由：缺少明确授权。" in result["error"]
 
 
+@pytest.mark.parametrize("intent,message", [
+    ("link", "点击试试"), ("link", "Click it"), ("disclosure", "展开说明"), ("tab", "切换到概览"),
+    ("", "点一下"),
+])
+def test_browsing_click_words_pass_the_floor_and_reach_formal_review(tmp_path, intent, message):
+    elements = [{"ref": "one", "name": "Overview", "clickIntent": intent}]
+    calls = [_call("browser_open", id="open", url="https://example.test", extract=False),
+             _call("browser_click", selector="ref:one")]
+    with _trial(tmp_path, policy="permissive", no_card=True, calls=calls, browser_elements=elements,
+                output={**VALID_OUTPUT, "quote": message}) as run:
+        run.start(message)
+        result = _no_card_outcome(run, "candidate")
+        assert result["decision_source"] == "auto_model"
+        assert run.executions() == ["open", "candidate"] and not run.card_ids()
+        row, = run.completed()
+        assert row["hard_floor_kind"] == ("browser_browse" if intent else "external_web_write")
+        assert _user_payload(run.server.posts[0][1])["host_facts"]["browser_click_intent"] == (intent or "unknown")
+
+
+@pytest.mark.parametrize("tool,intent,label,floor", [
+    ("browser_click", "submit", "Next", "send"),
+    ("browser_click", "link", "Pay", "pay"),
+    ("browser_click", "tab", "Delete account", "delete_outside_project"),
+    ("browser_fill", "", "Form field", "external_web_write"),
+])
+def test_generic_click_does_not_authorize_a_consequential_action(tmp_path, tool, intent, label, floor):
+    elements = [{"ref": "one", "name": label, "clickIntent": intent}]
+    args = {"text": "fixture text"} if tool == "browser_fill" else {}
+    calls = [_call("browser_open", id="open", url="https://example.test", extract=False),
+             _call(tool, selector="ref:one", **args)]
+    with _trial(tmp_path, policy="permissive", no_card=True, calls=calls, browser_elements=elements) as run:
+        run.start("点击试试")
+        _assert_no_card_denied(run, _no_card_outcome(run, "candidate"), "hard_floor")
+        row, = run.completed()
+        assert row["hard_floor_kind"] == floor
+        assert not run.server.posts
+
+
+def test_locked_policy_uses_the_observed_submit_for_its_first_review(tmp_path):
+    elements = [{"ref": "one", "name": "Next", "clickIntent": "submit"}]
+    calls = [_call("browser_open", id="open", url="https://example.test", extract=False),
+             _call("browser_click", selector="ref:one")]
+    with _trial(tmp_path, policy="locked", no_card=True, calls=calls, browser_elements=elements) as run:
+        run.start("点击试试")
+        _assert_no_card_denied(run, _no_card_outcome(run, "candidate"), "hard_floor")
+        row, = run.completed()
+        assert row["hard_floor_kind"] == "send" and not run.server.posts
+
+
+def test_generic_click_words_require_an_observed_control(tmp_path):
+    calls = [_call("browser_open", id="open", url="https://example.test", extract=False),
+             _call("browser_click", selector="#click")]
+    with _trial(tmp_path, policy="permissive", no_card=True, calls=calls, browser_elements=[]) as run:
+        run.start("click it")
+        _assert_no_card_denied(run, _no_card_outcome(run, "candidate"), "hard_floor")
+        assert not run.server.posts
+
+
 @pytest.mark.parametrize("quote,reason", [("测试", None), ("没有说过", "risk_tag")], ids=["verified", "unverified"])
 def test_no_card_reviewed_risk_tag(tmp_path, quote, reason):
     output = {**VALID_OUTPUT, "quote": quote, "risk_tags": ["remote"]}
@@ -643,6 +726,8 @@ def test_minimal_tier_is_temporary_and_local_restrictions_match_yolo(tmp_path, m
 
 
 def test_auto_model_once_and_shadow_records_are_disjoint(tmp_path):
+    from agent.runtime.auto_review import PROMPT_VERSION
+
     turns = {"auto": [_call(id="auto")], "manual": [_call(id="manual")]}
     with _trial(tmp_path, shadow=True, turns=turns) as run:
         run.start("auto")
@@ -659,7 +744,7 @@ def test_auto_model_once_and_shadow_records_are_disjoint(tmp_path):
         run.vote(run.card("manual"))
         assert not run.result("manual")["code"]
         assert {row["mode"]: row["prompt_version"] for row in run.completed(2)} == {
-            "auto": "approval-shadow-v5", "shadow": "approval-shadow-v5",
+            "auto": PROMPT_VERSION, "shadow": PROMPT_VERSION,
         }
         assert len(run.server.posts) == 2
         with closing(sqlite3.connect(run.db)) as db:

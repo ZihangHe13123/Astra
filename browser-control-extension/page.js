@@ -1,7 +1,7 @@
 /* Inject only into an isolated world. No page-supplied code is evaluated. */
 (() => {
   'use strict';
-  const VERSION = 15;
+  const VERSION = 16;
   if (globalThis.__astraBrowserPageVersion === VERSION) return;
   globalThis.__astraBrowserPage?.('invalidate', {});
   globalThis.__astraBrowserPageVersion = VERSION;
@@ -17,7 +17,7 @@
   const observeAttr='data-astra-editor-observe', observedRoots=new Map();
   const documentIds = new WeakMap();
   const parent = el => el.parentElement || el.getRootNode()?.host;
-  const interactive = 'a[href],button,input,textarea,select,[role],[tabindex],[contenteditable]';
+  const interactive = 'a[href],button,input,textarea,select,summary,[role],[tabindex],[contenteditable]';
   let uploadEngine;
   const fileInput = el => el.tagName === 'INPUT' && el.type === 'file';
   const fileInfo = el => fileInput(el) ? {accept:el.accept.slice(0,2000),multiple:el.multiple,webkitdirectory:!!el.webkitdirectory,visible:visible(el),files:Array.from(el.files || []).slice(0,10).map(f=>({name:f.name.slice(0,255),size:f.size,type:f.type.slice(0,127)})),filesTruncated:(el.files?.length || 0)>10} : {};
@@ -236,11 +236,33 @@
     return {frameRef:frame.frameRef,parentFrameRef:frame.parent?.frameRef || '',url:frame.url.slice(0,4096),
       id:frame.owner?.id.slice(0,200) || '',name:frame.owner?.name?.slice(0,200) || '',title:frame.owner?.title.slice(0,200) || '',context:frame.owner ? context(frame.owner) : ''};
   }
+  function clickIntent(el) {
+    if (el.form && ['submit','image'].includes(el.type)) return 'submit';
+    if (el.matches('a[href]:not([download])')) return 'link';
+    if (role(el)==='tab') return 'tab';
+    if (el.matches('details > summary,:is(button,[role="button"])[aria-expanded]:is([aria-controls],[aria-haspopup])'))
+      return 'disclosure';
+    return '';
+  }
+  function clickLink(el) {
+    const anchor=el.closest('a[href]:not([download])');
+    if (!anchor || anchor.ownerDocument!==document) return '';
+    const target=anchor.target || document.querySelector('base[target]')?.target;
+    if (target && !['_self','_top','_parent'].includes(target.toLowerCase())) return '';
+    try {
+      const url=new URL(anchor.href);
+      if (['http:','https:'].includes(url.protocol) && !url.username && !url.password && url.href.length<=4096)
+        return url.href;
+    } catch { /* An unusable href cannot identify a navigation. */ }
+    return '';
+  }
   function targetInfo(target) {
     const {el,frame,editor}=target;
+    const intent=clickIntent(el);
     return {frameRef:frame.frameRef,role:editor?'textbox':role(el),name:editor?editorName(editor):name(el),
       tag:el.tagName.toLowerCase(),id:el.id.slice(0,200),context:context(el),disabled:disabled(el),
       editable:!!editor || editable(el),readonly:editor?editorReadonly(editor):Boolean(el.readOnly || el.getAttribute('aria-readonly')==='true'),
+      ...(intent?{clickIntent:intent}:{}),
       ...(editor?{editor:{kind:editor.kind}}:{}),...choiceState(el),...fileInfo(el)};
   }
   function choiceState(el) {
@@ -340,12 +362,14 @@
     for(const target of selected.slice(offset,offset+limit)) {
       const ref=snapshotId+':'+result.elements.length;refs.set(ref,target);
       let info={ref,...targetInfo(target)};
+      target.clickIdentity={name:name(target.el), intent:clickIntent(target.el), href:clickLink(target.el)};
       if(scope==='form') {
         // Keep actionable identity/state, without repeating default flags and
         // group prompts on every option. Group refs are readable like any ref.
         const fullName=target.editor?editorName(target.editor,1001):name(target.el,1001);
         info={ref,frameRef:target.frame.frameRef,role:info.role,name:fullName.slice(0,1000),
           ...(target.editor?{editable:true,tag:info.tag}:{}),
+          ...(info.clickIntent?{clickIntent:info.clickIntent}:{}),
           ...(fullName.length>1000 ? {nameTruncated:true} : {}),
           ...(target.el.id ? {id:target.el.id.slice(0,200)} : {}),...choiceState(target.el),...fileInfo(target.el),
           ...(disabled(target.el) ? {disabled:true} : {}),
@@ -478,7 +502,7 @@
     const root=el.getRootNode();
     const hitRoot=root instanceof view.ShadowRoot?root:doc;
     const node=inViewport && hitRoot.elementFromPoint?.(x,y);
-    let hit=node?'other':'none';
+    let hit=!inViewport?'offscreen':node?'other':'none';
     for(let ancestor=node;ancestor;ancestor=parent(ancestor)) {
       if(ancestor===el) {hit=node===el?'target':'inside';break;}
     }
@@ -604,7 +628,7 @@
   }
   async function run(operation,args={},fallback=null) {
     if(operation==='invalidate'){uploadEngine?.abort();clearAdapter();clearObservations();previousClick=null;pendingPastes=new WeakMap();generation++;observer.disconnect();refs.clear();lastOptions={};return {status:'observed',message:'References invalidated'};}
-    let dispatched=false, pointer, pastedEditor;
+    let dispatched=false, pointer, pastedEditor, navigationTarget, mayNavigate;
     try {
       if(operation==='editor_adapter_finish') return await finishAdapter(args);
       if(args.expectedOrigin && location.origin!==args.expectedOrigin) throw new Error('Page origin changed; renewed approval required');
@@ -715,7 +739,15 @@
         editor.proxy.focus({preventScroll:true});
         if(editor.proxy.getRootNode().activeElement!==editor.proxy) throw new Error('Editor refused internal focus');
       }
-      if(operation==='click') pointer=clickPoint(el);
+      if(operation==='click') {
+        const intent=clickIntent(el);
+        navigationTarget=clickLink(el);
+        mayNavigate=!!navigationTarget || intent==='submit';
+        const observed=target.clickIdentity;
+        if(observed && (observed.name!==name(el) || observed.intent!==intent || observed.href!==navigationTarget))
+          throw failure('stale_snapshot','Click target changed since observation; request a fresh snapshot');
+        pointer=clickPoint(el);
+      }
       // No replay is safe after this boundary, including event-handler exceptions.
       dispatched=true;
       if(pointer) dispatchClick(target,pointer);
@@ -747,7 +779,9 @@
         el.dispatchEvent(new view.Event('change',{bubbles:true,composed:true}));
       }
       const rendered=filling && editor ? await readAfterPaste(editor,expected) : null;
-      if(!rendered) await nextTask();
+      // Return link evidence while this document still exists. The controller
+      // observes the actual navigation outside the page's execution context.
+      if(!rendered && !mayNavigate) await nextTask();
       if(filling) {
         forgetRemoved(observer.takeRecords());
         if(!validTarget(target) || (ref && refs.get(ref)!==target) || (editor && generation!==writeGeneration)) throw new Error('Target changed during fill');
@@ -775,10 +809,14 @@
       }
       const changed=signature()!==before;
       return {status:changed?'observed':'no_observed_change',message:changed?'Page change observed; task success is not implied':'Action dispatched once; no page change observed',
+        ...(pointer?{dispatch_state:'dispatched'}:{}),
+        ...(mayNavigate?{mayNavigate:true,navigationTarget}:{}),
         ...(pointer?{pointer}:{}),
         ...(option ? {option:{value:option.value.slice(0,120),label:optionLabel(option).slice(0,120),matchedBy}} : {}),after:afterSnapshot()};
     } catch(error) {
       return {status:dispatched?'unknown_outcome':error.status || 'error',...(pointer?{pointer}:{}),
+        ...(operation==='click'?{dispatch_state:dispatched?'unknown':'not_dispatched'}:{}),
+        ...(dispatched && mayNavigate?{mayNavigate:true,navigationTarget}:{}),
         ...(pastedEditor && pendingPastes.has(pastedEditor.root)?{editor:{kind:pastedEditor.kind,route:'paste',pasteUnconfirmed:true}}:{}),
         message:dispatched?'Action may have executed; inspect target before deciding next action; do not replay automatically':String(error.message || error)};
     }

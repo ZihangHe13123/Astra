@@ -1327,6 +1327,12 @@ async def _main(startup_started: float, lifetime: ExitStack):
         generation = tools.approval_generation if tools.approval_tier == "auto" else None
         if shadow_reviewer is None or (generation is None and not shadow_settings(shadow_reviewer.settings_path)[0]):
             return None
+        if request.get("kind") == "tool_policy" and tool.name == "browser_click" and tool.permission_check is not None:
+            # Locked mode can ask before the per-origin prompt. Give both
+            # reviews the same observed click and consequential action facts.
+            click = tool.permission_check(args)
+            if isinstance(click, dict):
+                request = {**request, **click}
         context = agent_holder["agent"].context if agent_holder and agent_holder.get("agent") else None
         candidate = ToolRegistry.persistence_safe_args(tool, args) if tool.argument_persistence != "durable" else None
         env_file = os.environ.get("ASTRA_ENV_FILE")

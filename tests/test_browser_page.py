@@ -37,6 +37,27 @@ def test_uncertain_cdp_write_is_not_replayed():
     asyncio.run(check())
 
 
+def test_cdp_click_observes_navigation_even_if_its_document_disappears():
+    async def check():
+        conn = CdpConnection("", page_ws_url="ws://test")
+        def frame(url):
+            return {"frameTree": {"frame": {"id": "main", "url": url}}}
+
+        start, end = "https://example.org/", "https://iana.org/"
+        conn.send = AsyncMock(side_effect=[
+            frame(start), {"executionContextId": 17}, {"result": {}},
+            RuntimeError("Execution context destroyed"), frame(start), frame(end),
+        ])
+        result = json.loads(await conn.click("ref:s1:1"))
+        assert result["status"] == "navigated"
+        assert result["navigation"]["url"] == end
+        assert result["navigation"]["crossOrigin"] and result["repeat_input"] is False
+        evaluates = [call for call in conn.send.await_args_list if call.args[0] == "Runtime.evaluate"]
+        assert len(evaluates) == 2  # Install the page helper, then dispatch one click.
+
+    asyncio.run(check())
+
+
 def test_live_snapshot_keeps_structured_refs_and_does_not_navigate():
     async def check():
         backend = CdpBrowserBackend(chrome_path='/fake')
