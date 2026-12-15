@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -71,6 +72,33 @@ def test_maintenance_preview_is_bounded_and_read_only(tmp_path):
     assert expired.exists()
     assert recent.exists()
     assert outside.exists()
+
+
+def test_linux_preview_skips_content_but_apply_checks_both_kinds_of_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    artifacts = tmp_path / ".astra" / "tool-results"
+    artifacts.mkdir(parents=True)
+    for name in ("old.txt", "old.tmp", "fresh.txt"):
+        (artifacts / name).write_bytes(b"old")
+    for name in ("old.txt", "old.tmp"):
+        _age(artifacts / name, 40)
+    maintenance = RuntimeMaintenance(tmp_path, artifact_dirs=[artifacts])
+    fingerprint = maintenance_module._content_fingerprint
+    reads = []
+
+    def record(path, metadata):
+        reads.append(path.name)
+        return fingerprint(path, metadata)
+
+    monkeypatch.setattr(maintenance_module, "_content_fingerprint", record)
+    preview = format_maintenance_report(maintenance)
+    assert "Expired generated artifacts: 1" in preview
+    assert "Stale .tmp files (>24h, runtime root or generated artifact directories): 1" in preview
+    assert not reads
+    result = maintenance.apply()
+    assert result["released_bytes"] == 6
+    assert sorted(reads) == ["old.tmp", "old.tmp", "old.txt", "old.txt"]
+    assert (artifacts / "fresh.txt").read_bytes() == b"old"
 
 
 def test_maintenance_apply_removes_only_old_owned_artifacts_and_temp(tmp_path):
@@ -192,11 +220,10 @@ def test_symlinked_astra_root_does_not_own_external_files(tmp_path):
     assert RuntimeMaintenance(tmp_path).plan() == []
 
 
+@pytest.mark.parametrize("platform", ["win32", "linux"])
 @pytest.mark.parametrize("mutation", ["rewrite", "hash_failure", "unchanged"])
-def test_windows_content_fingerprint_rechecks_rewrites_and_read_failures(
-    tmp_path, monkeypatch, mutation
-):
-    monkeypatch.setattr(maintenance_module, "_requires_content_fingerprint", lambda: True)
+def test_content_fingerprint_rechecks_rewrites_and_read_failures(tmp_path, monkeypatch, mutation, platform):
+    monkeypatch.setattr(sys, "platform", platform)
     astra = tmp_path / ".astra"
     astra.mkdir()
     path = astra / "old.tmp"
@@ -208,8 +235,7 @@ def test_windows_content_fingerprint_rechecks_rewrites_and_read_failures(
     if mutation == "rewrite":
         path.write_text("new")
         os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-        # Windows reports creation time in st_ctime, so a rewrite leaves the
-        # compared metadata equal. Simulate that equality on POSIX too.
+        # A Linux clock tick or the Windows creation time can hide the rewrite.
         candidates = [replace(item, changed_ns=path.stat().st_ctime_ns) for item in candidates]
     elif mutation == "hash_failure":
         def unreadable(*_args, **_kwargs):
@@ -227,6 +253,7 @@ def test_windows_content_fingerprint_rechecks_rewrites_and_read_failures(
         assert result["released_bytes"] == 0
         assert len(result["failed"]) == 1
         assert path.exists()
+        assert path.read_text() == ("new" if mutation == "rewrite" else "old")
 
 
 def test_windows_unreadable_content_is_not_a_cleanup_candidate(tmp_path, monkeypatch):

@@ -7,7 +7,6 @@ import json
 import os
 import signal
 import subprocess
-import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -15,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Coroutine
 
 from ..metrics import runtime_metrics
-from ..process_env import hidden_process_creationflags, pid_alive
+from ..process_env import direct_python_executable, hidden_process_creationflags, pid_alive
 
 
 OutputCallback = Callable[[str, str], None]
@@ -501,7 +500,7 @@ class ProcessManager:
             else project_root + os.pathsep + existing_pythonpath
         )
         command = [
-            sys.executable,
+            direct_python_executable(environment),
             "-m",
             "agent.runtime.process_supervisor",
             "--spec",
