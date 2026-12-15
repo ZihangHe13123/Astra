@@ -12,7 +12,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import dependencies
+from . import dependencies, startup_health
 from .common import LauncherError, release, spawn, stop_tree
 from .installation import Installation, discover, runtime_environment
 from .locking import RuntimeLease, active_instances
@@ -40,7 +40,10 @@ def launch_gui(install: Installation) -> int:
     if install.kind == "source":
         if not dependencies.is_ready(install) or not dependencies.gui_ready(install):
             raise LauncherError("Run astra setup --gui once to prepare this checkout's desktop dependencies.")
-        dependencies.python_health(install)
+        if os.name == "nt" or sys.platform == "darwin":
+            startup_health.check_python_health(install)
+        else:
+            dependencies.python_health(install)
         dependencies.gui_health(install)
         _refresh_builds(install)
     else:

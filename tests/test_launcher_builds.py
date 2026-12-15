@@ -7,16 +7,18 @@ The checkout here is a stand-in with the real layout. The launcher is the real o
 from __future__ import annotations
 
 import errno
+import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from agent.launcher import cli, dependencies, gui
-from agent.launcher.common import write_json
+from agent.launcher import cli, dependencies, gui, startup_health
+from agent.launcher.common import LauncherError, write_json
 from agent.launcher.installation import discover
 from agent.launcher.locking import RuntimeLease, active_instances
 
@@ -76,8 +78,9 @@ with open(sys.argv[1], "w", encoding="utf-8") as ready:
 START = """
 import sys
 from pathlib import Path
-from agent.launcher import cli, dependencies
+from agent.launcher import cli, dependencies, startup_health
 dependencies.python_health = lambda install: None
+startup_health.run = lambda *args, **kwargs: "[]"
 raise SystemExit(cli.main(sys.argv[2:], root=Path(sys.argv[1])))
 """
 DESKTOP_SOURCES = ("ui-gui/src/main.ts", "ui-gui/index.html", "ui-gui/phone-public/sw.js",
@@ -125,6 +128,7 @@ def checkout(tmp_path, monkeypatch):
     write_json(install.control / "gui-environment.json",
                {"schema": 1, "root": str(root), "fingerprint": dependencies.gui_fingerprint(install)})
     monkeypatch.setattr(dependencies, "python_health", lambda install: None)
+    monkeypatch.setattr(startup_health, "run", lambda *args, **kwargs: "[]")
     # The supervisor would start Electron. Everything up to it, and its start, are the launcher's own.
     real = subprocess.Popen
 
@@ -397,6 +401,71 @@ def desktop(checkout, monkeypatch):
     dependencies.synchronize(checkout, [], python=False, node=False)
     (checkout.root / "builds.log").unlink()
     return checkout
+
+
+def test_mac_interfaces_share_one_python_check_but_activity_still_imports(desktop, monkeypatch):
+    # Only the entry points choose the Mac path. Setup and validation must fingerprint the same host.
+    mac = SimpleNamespace(platform="darwin", stderr=sys.stderr)
+    monkeypatch.setattr(cli, "sys", mac)
+    monkeypatch.setattr(gui, "sys", mac)
+    checks = []
+
+    def probe(*args, **kwargs):
+        checks.append("import")
+        return json.dumps([str(desktop.python)])
+
+    monkeypatch.setattr(startup_health, "run", probe)
+    monkeypatch.setattr(dependencies, "python_health", lambda install: checks.append("full"))
+    for args in ([], ["--gui"], ["--ink"]):
+        assert cli.main(args, root=desktop.root) == 0
+    # The text interfaces would run the stand-in checkout's empty Python executable.
+    monkeypatch.setattr(subprocess, "run", lambda args, **kwargs: subprocess.CompletedProcess(args, 0))
+    assert cli.main(["--cli"], root=desktop.root) == 0
+    assert checks == ["import"]
+    assert cli.main(["activity", "status"], root=desktop.root) == 0
+    assert checks == ["import", "full"]
+
+
+def test_startup_python_probe_is_reused_until_health_inputs_change(checkout, monkeypatch):
+    dependency = checkout.python.parent / "fixture-module.py"
+    write(dependency, "valid fixture")
+    receipt = checkout.control / "gui-python-health.json"
+    runs = []
+
+    def probe(*args, **kwargs):
+        runs.append(args)
+        if not dependency.is_file():
+            raise LauncherError("missing fixture dependency")
+        return json.dumps([str(dependency)])
+
+    monkeypatch.setattr(startup_health, "run", probe)
+    startup_health.check_python_health(checkout)
+    startup_health.check_python_health(checkout)
+    assert len(runs) == 1
+
+    write(checkout.root / "uv.lock", "updated fixture lock")
+    startup_health.check_python_health(checkout)
+    assert len(runs) == 2
+
+    dependency.unlink()
+    with pytest.raises(LauncherError, match="missing fixture dependency"):
+        startup_health.check_python_health(checkout)
+    assert len(runs) == 3
+    assert not receipt.exists()
+
+    write(dependency, "repaired fixture")
+    startup_health.check_python_health(checkout)
+    startup_health.check_python_health(checkout)
+    assert len(runs) == 4
+
+    write(receipt, "{ incomplete record")
+    startup_health.check_python_health(checkout)
+    assert len(runs) == 5
+
+    monkeypatch.setenv("PYTHONPATH", str(checkout.root / "other-packages"))
+    startup_health.check_python_health(checkout)
+    startup_health.check_python_health(checkout)
+    assert len(runs) == 6
 
 
 @pytest.mark.parametrize("changed", DESKTOP_SOURCES)
