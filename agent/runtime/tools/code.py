@@ -149,7 +149,7 @@ def register_code_tools(
         task_store=task_store,
         on_event=on_process_event,
     )
-    if isinstance(initial, NativeSandbox) and sys.platform in {"darwin", "linux"}:
+    if isinstance(initial, NativeSandbox):
         try:
             processes.load_directory(initial.process_directory())
         except (ValueError, OSError, subprocess.SubprocessError):
@@ -829,12 +829,13 @@ def register_code_tools(
     )
     if sys.platform == "win32":
         shell_description += (
-            ". On this Windows host, auto routes common Linux commands and Linux paths to WSL; "
+            ". Windows Native always uses the selected WSL2 distro for Python and Bash. Use auto or wsl "
+            "and Linux paths there. In guarded host mode, auto routes common Linux commands and Linux paths to WSL; "
             "use environment='windows' or environment='wsl' when the target must be explicit. "
             "environment='posix' is unavailable on Windows"
         )
         environment_description = (
-            "Execution environment. auto detects Linux commands/paths on Windows; "
+            "Windows Native accepts auto or wsl. In guarded host mode, auto detects Linux commands/paths; "
             "posix is unavailable on Windows."
         )
     else:

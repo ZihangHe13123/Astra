@@ -771,7 +771,7 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
     /diagnostics        — Explain a runtime snapshot; --raw or json for direct output
     /memory review      — Discuss memory evidence and proposed corrections
     /conclave <question> — Research and continue discussing the findings
-    /sandbox [native|on|off] — Select Native (macOS or Linux), Docker or guarded host execution
+    /sandbox [native|on|off] — Select Native (macOS, Linux or Windows via WSL2), Docker or guarded host execution
     /vision-tiles [on|off]  Show or switch DeepSeek original-pixel tiling
     /context-index [on|off|session|all|status|why]  Configure proactive local context suggestions
     /mcp                — Show MCP server status

@@ -1,0 +1,82 @@
+name: Windows Native
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/native-wsl.yml'
+      - 'agent/sandbox/native*.py'
+      - 'agent/sandbox/router.py'
+      - 'agent/cli/sandbox_preferences.py'
+      - 'agent/runtime/process_supervisor.py'
+      - 'agent/runtime/tools/code.py'
+      - 'agent/runtime/tools/processes.py'
+      - 'tests/test_native*.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/native-wsl.yml'
+      - 'agent/sandbox/native*.py'
+      - 'agent/sandbox/router.py'
+      - 'agent/cli/sandbox_preferences.py'
+      - 'agent/runtime/process_supervisor.py'
+      - 'agent/runtime/tools/code.py'
+      - 'agent/runtime/tools/processes.py'
+      - 'tests/test_native*.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-wsl-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wsl2:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    env:
+      PYTHONUTF8: '1'
+      AGENT_WSL_DISTRO: AstraNativeCI
+      ASTRA_REQUIRE_WSL2_TESTS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        with:
+          version: '0.11.27'
+          python-version: '3.11.15'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          download-from-astral-mirror: false
+      - name: Prepare a disposable Ubuntu WSL2 distribution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archive = Join-Path $env:RUNNER_TEMP 'ubuntu-base.tar.gz'
+          $target = Join-Path $env:RUNNER_TEMP 'native-wsl'
+          curl.exe -fsSL --retry 3 -o $archive 'https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86') {
+            throw 'Unexpected Ubuntu Base checksum'
+          }
+          wsl.exe --version
+          wsl.exe --import $env:AGENT_WSL_DISTRO $target $archive --version 2
+          $setup = @'
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get -o Acquire::Retries=3 update -qq
+          apt-get install -y --no-install-recommends python3 git bubblewrap libseccomp2 util-linux passwd
+          useradd -m -s /bin/bash astra
+          printf '[user]\ndefault=astra\n[interop]\nenabled=false\nappendWindowsPath=false\n' > /etc/wsl.conf
+          '@
+          wsl.exe -d $env:AGENT_WSL_DISTRO -u root --cd / --exec /bin/sh -c ($setup.Replace("`r", ""))
+          wsl.exe --terminate $env:AGENT_WSL_DISTRO
+          wsl.exe -d $env:AGENT_WSL_DISTRO --cd / --exec /usr/bin/id
+          wsl.exe --list --verbose
+      - name: Install locked test dependencies
+        run: uv sync --locked --extra dev --extra mcp --extra tracing --extra server --extra notebook
+      - name: Verify Windows and WSL2 execution through the tools and backend
+        run: >-
+          uv run --locked --no-sync python -m pytest -vv -o faulthandler_timeout=90
+          tests/test_native_wsl.py
+          tests/test_native_seatbelt.py::test_real_backend_selects_native_and_executes_offline

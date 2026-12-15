@@ -157,12 +157,12 @@ Reconciliation observes each path and its recovery slots. An unresolved or mixed
 ### Ordinary chat execution
 
 Use `/sandbox status` to check where Python and shell commands run. Select
-`/sandbox native` for macOS Seatbelt or Linux bubblewrap, `/sandbox on` for Docker or `/sandbox off`
+`/sandbox native` for macOS Seatbelt or bubblewrap on Linux or Windows via WSL2, `/sandbox on` for Docker or `/sandbox off`
 for guarded host execution. The saved choice in `.astra/settings.json` takes
 precedence over `SANDBOX_DOCKER` at startup. Without a saved choice,
 `SANDBOX_DOCKER=native` selects Native. Automatic mode never selects it.
 
-#### Native on macOS and Linux
+#### Native on macOS, Linux and Windows
 
 Open a project and run `/sandbox native`. Astra checks the workspace and tests
 isolation before running your code. A failed switch leaves the previous choice
@@ -176,10 +176,24 @@ and leaves chat available. Check `/sandbox status` before continuing.
   `--bind-fd`, `--ro-bind-fd` and `--disable-userns` support. On Debian, the
   packages are `bubblewrap` and `libseccomp2`. Each invocation gets its own
   loopback interface. Processes in that invocation can talk to each other,
-  with no access to host listeners or external networks. WSL is unsupported.
+  with no access to host listeners or external networks.
   If Ubuntu denies loopback setup during the probe, check with your administrator
   whether the distribution's `bwrap-userns-restrict` AppArmor profile is enabled.
   You can also select Docker with `/sandbox on`.
+- On Windows, start Astra from Windows and select a dedicated WSL2 distribution.
+  Use the Linux prerequisites above plus Bash, Git, util-linux, `/usr/bin/python3`
+  and `wslpath`. The default Linux user must be unprivileged. Disable Windows
+  executable interop in this distribution with `enabled=false` under `[interop]`
+  in `/etc/wsl.conf`, then restart that distribution after saving any work.
+  This also affects other programs in that distribution. Astra does not change
+  WSL settings. It checks the running kernel and tests the interop boundary.
+- Use `wsl --list --verbose` to check the name and version. Set `native_wsl_distro`
+  in Astra's `settings.json` to choose a distribution for Native only. Otherwise
+  Astra uses `AGENT_WSL_DISTRO`, then the WSL default. Open a local drive project
+  or a `\\wsl.localhost\Distro\…` project in that distribution. Check the Linux
+  path with `/sandbox status`. Use Linux paths in Python and Bash. Shell accepts
+  `auto` or `wsl`. Both run in that distribution. WSL1, Windows commands and
+  cross-distribution project paths are rejected.
 - Python and shell programs use the project directly. Writes to ordinary
   project files persist immediately. The child gets a temporary home, a temporary
   cache and a limited tool search path.

@@ -13,12 +13,34 @@ from dataclasses import replace
 from pathlib import Path
 
 from .local import LocalSandbox, _TimeLimitExceeded
-from . import native_job
+from . import native_job, native_linux
 from .native_control import control_directory
 from .native_git import path_stamp
 from .native_probe import probe, scratch_directory
 from .native_policy import NativeSandboxPolicy, directory_identity
 from .native_seatbelt import LAUNCHER, child_environment, profile
+
+
+def _inventory_changed(watched) -> bool:
+    same_leaf = getattr(watched, "same_leaf", None)
+
+    def changed(entries):
+        for path, stamp in entries:
+            current = path_stamp(path)
+            if current != stamp and not (same_leaf and same_leaf(path, current)):
+                return True
+        return False
+
+    if sys.platform != "win32" or len(watched) < 512:
+        return changed(watched.items())
+    # A Windows checkout may have thousands of directory identities. Re-read
+    # every witness from the filesystem before accepting the original inventory.
+    from concurrent.futures import ThreadPoolExecutor
+
+    entries = list(watched.items())
+    workers = 8 if len(entries) >= 4096 else 4
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return any(pool.map(changed, (entries[i::workers] for i in range(workers))))
 
 
 class NativeSandbox(LocalSandbox):
@@ -29,11 +51,49 @@ class NativeSandbox(LocalSandbox):
         self.unavailable_reason = ""
         self._root = None
         self._expected_policy = expected_policy
+        self._wsl_verifier: native_linux.WSLVerifier | None = None
+        self._windows_inventory = None
+        if os.name == "nt":
+            from .native_windows_inventory import WindowsInventory
+
+            self._windows_inventory = WindowsInventory()
+
+    def _release_verifier(self):
+        if self._wsl_verifier is not None:
+            self._wsl_verifier.close()
+            self._wsl_verifier = None
+        if self._windows_inventory is not None:
+            self._windows_inventory.clear()
+        self._verified = None
+
+    def release_verifier(self):
+        # Running jobs have independent controllers. Only the read-only
+        # verifier and the NTFS watches belong to the selected mode.
+        if self._windows_inventory is not None:
+            with self._probe_lock:
+                self._release_verifier()
+
+    async def close(self):
+        if self._windows_inventory is not None:
+            await asyncio.to_thread(self.release_verifier)
+        await super().close()
+
+    @staticmethod
+    def resolve_shell_environment(command, environment="auto"):
+        if sys.platform == "win32":
+            if environment.strip().lower() not in {"auto", "wsl"}:
+                raise ValueError("Windows Native only supports WSL2 Bash. Use auto or wsl.")
+            return "wsl"
+        return LocalSandbox.resolve_shell_environment(command, environment)
 
     def process_directory(self) -> Path:
         # A workspace can contain untrusted supervisor records. Keep Native
         # manifests, output and cancellation requests under the private owner.
-        key = hashlib.sha256(os.fsencode(Path(self.workdir).resolve())).hexdigest()
+        identity = os.fsencode(Path(self.workdir).resolve())
+        if sys.platform == "win32":
+            distro = self._verified.distro if self._verified else native_linux.selected_distro()
+            identity += b"\0" + distro.casefold().encode()
+        key = hashlib.sha256(identity).hexdigest()
         return control_directory() / "jobs" / key
 
     def _output_directory(self):
@@ -49,13 +109,33 @@ class NativeSandbox(LocalSandbox):
         }
 
     def _inventory(self):
-        watched = {}
-        policy = NativeSandboxPolicy.build(self.workdir, control_directory(), watched)
-        if sys.platform == "linux":
-            from . import native_bwrap, native_linux
+        inventory = self._windows_inventory
+        watched = inventory.stamps() if inventory is not None else {}
+        distro = native_linux.selected_distro() if sys.platform == "win32" else ""
+        if distro:
+            verifier = native_linux.WSLVerifier.acquire(distro, self._wsl_verifier)
+            if verifier is not self._wsl_verifier:
+                self._verified = None
+                self._wsl_verifier = verifier
 
-            identity = native_bwrap.layout(native_linux.request_for(policy))[-1]
-            policy = replace(policy, launch_identity=identity)
+        def build(stamps):
+            return NativeSandboxPolicy.build(
+                self.workdir, control_directory(), stamps, distro=distro,
+                inventory=inventory, controller=self._wsl_verifier,
+            )
+
+        def inspect(candidate):
+            return native_linux.inspect_policy(candidate, controller=self._wsl_verifier)
+
+        if inventory is not None and inventory.branches:
+            from .native_windows_inventory import inspect_with_files
+
+            policy, evidence = inspect_with_files(build, inspect, watched)
+        else:
+            policy = build(watched)
+            evidence = inspect(policy) if sys.platform in {"linux", "win32"} else None
+        if evidence is not None:
+            policy = replace(policy, launch_identity=evidence["identity"], guest_workspace=evidence["workspace"])
         if self._expected_policy is not None and policy.digest != self._expected_policy:
             raise ValueError("Native policy changed before supervised execution")
         identity = directory_identity(Path(policy.workspace))
@@ -68,10 +148,9 @@ class NativeSandbox(LocalSandbox):
             try:
                 policy, watched, identity = self._inventory()
                 if self._verified != policy:
-                    if sys.platform == "linux":
-                        from . import native_linux
-
-                        native_linux.probe(policy)
+                    if policy.launch_identity:
+                        if native_linux.inspect_policy(policy, probe=True)["identity"] != policy.launch_identity:
+                            raise ValueError("Native guest changed during verification")
                     else:
                         probe(policy)
                     # The canary itself changes directory timestamps. Rebuild
@@ -83,8 +162,8 @@ class NativeSandbox(LocalSandbox):
                     self._root = identity
                 self.unavailable_reason = ""
                 return policy, watched
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TypeError, AttributeError) as exc:
-                self._verified = None
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TypeError, AttributeError, KeyError) as exc:
+                self._release_verifier()
                 self.unavailable_reason = str(exc)
                 raise ValueError(f"Native unavailable: {exc}") from exc
 
@@ -95,6 +174,9 @@ class NativeSandbox(LocalSandbox):
     def description(self):
         if self._verified is None:
             return "NativeSandbox unavailable: " + (self.unavailable_reason or "verification pending")
+        if self._verified.distro:
+            return (f"NativeSandbox (WSL2 {self._verified.distro}, bubblewrap, workspace writes, private loopback only)"
+                    f"\nGuest workspace: {self._verified.guest_workspace}")
         if sys.platform == "linux":
             return "NativeSandbox (Linux bubblewrap, workspace writes, private loopback only)"
         return "NativeSandbox (macOS Seatbelt, workspace writes, network blocked)"
@@ -119,14 +201,13 @@ class NativeSandbox(LocalSandbox):
             # The execution owner waits for the final check before it receives
             # the program. No permission to run survives a changed workspace.
             policy.verify_launch_inputs()
-            if any(path_stamp(path) != stamp for path, stamp in watched.items()):
-                current, _, _ = self._inventory()
-                if current != policy:
-                    raise ValueError("Native workspace changed before launch")
+            if _inventory_changed(watched):
+                with self._probe_lock:
+                    current, _, _ = self._inventory()
+                    if current != policy:
+                        raise ValueError("Native workspace changed before launch")
 
-        if sys.platform == "linux":
-            from . import native_linux
-
+        if policy.launch_identity:
             result = await native_linux.run(self, policy, kind, source, on_output, authorize)
         else:
             result = await self._run_seatbelt(policy, kind, source, on_output, authorize)
@@ -185,6 +266,6 @@ class NativeSandbox(LocalSandbox):
             "output": output,
             "error": error,
             "exit_code": exit_code,
-            "environment": "posix",
+            "environment": "wsl" if sys.platform == "win32" else "posix",
             "artifact_path": self._preserve_output_artifact(stdout, stderr),
         }

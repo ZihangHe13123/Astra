@@ -378,6 +378,7 @@ def test_unavailable_native_does_not_run_locally_or_change_other_selections(tmp_
     monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
     monkeypatch.setattr("agent.sandbox.native_seatbelt.LAUNCHER", str(tmp_path / "absent"))
     monkeypatch.setattr("agent.sandbox.native_bwrap.BWRAP", str(tmp_path / "absent"))
+    monkeypatch.setattr("agent.sandbox.native_linux.wsl_binary", lambda: str(tmp_path / "absent.exe"))
     router = SandboxRouter(LocalSandbox(workdir=str(tmp_path)), local_factory=LocalSandbox, docker_factory=DockerSandbox)
     _, error = execute_sandbox_command(router, ["native"])
     assert "Native unavailable" in error and router.mode == "local"
@@ -471,11 +472,18 @@ def test_replaced_workspace_is_not_silently_authorized(native):
     assert not (root / "marker").exists()
 
 
+_WSL_DISTRO = os.getenv("AGENT_WSL_DISTRO", "") if os.getenv("ASTRA_REQUIRE_WSL2_TESTS") == "1" else ""
+
+
 @pytest.mark.skipif(
-    sys.platform != "darwin" and not (sys.platform == "linux" and os.getenv("ASTRA_REQUIRE_BWRAP_TESTS") == "1"),
+    sys.platform != "darwin"
+    and not (sys.platform == "linux" and os.getenv("ASTRA_REQUIRE_BWRAP_TESTS") == "1")
+    and not (sys.platform == "win32" and os.getenv("ASTRA_REQUIRE_WSL2_TESTS") == "1"),
     reason="requires a Native execution host",
 )
-def test_real_backend_selects_native_and_executes_offline(tmp_path):
+def test_real_backend_selects_native_and_executes_offline(tmp_path, monkeypatch):
+    if _WSL_DISTRO:
+        monkeypatch.setenv("AGENT_WSL_DISTRO", _WSL_DISTRO)
     from test_backend_deferred_sandbox import model_server
     from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
     from test_session_lifecycle_protocol import send

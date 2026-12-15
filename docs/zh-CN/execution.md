@@ -53,15 +53,17 @@ Minimal Mode 的 `bash` 工具保留一个持久交互式 Shell，工作目录�
 
 ## 主机文件访问
 
-用 `/sandbox` 查看 Python 和 Shell 在哪里运行。macOS 可用 `/sandbox native` 选择 Seatbelt，Linux 可用同一命令选择 bubblewrap。`/sandbox on` 要求使用 Docker，`/sandbox off` 选择受保护的主机执行。设置立即生效并保存到 `.astra/settings.json`，启动时优先于 `SANDBOX_DOCKER`。
+用 `/sandbox` 查看 Python 和 Shell 在哪里运行。macOS 可用 `/sandbox native` 选择 Seatbelt，Linux 和 Windows（WSL2）可用同一命令选择 bubblewrap。`/sandbox on` 要求使用 Docker，`/sandbox off` 选择受保护的主机执行。设置立即生效并保存到 `.astra/settings.json`，启动时优先于 `SANDBOX_DOCKER`。
 
-**macOS 和 Linux 的 Native 离线执行**
+**macOS、Linux 和 Windows 的 Native 离线执行**
 
 在项目目录运行 `/sandbox native`。Astra 会检查工作区，并在执行代码前验证隔离规则。切换失败时保持原选择。已保存的 Native 无法通过检查时，聊天仍可用，代码执行会报错。用 `/sandbox status` 确认状态。没有已保存的选择时也可设置 `SANDBOX_DOCKER=native`，自动模式不会主动选择 Native。
 
 - macOS 通过 `/usr/bin/sandbox-exec` 验证 Seatbelt，并核对 launchd 任务归属。禁止直接联网，包括本机回环连接。
-- Linux 需要普通用户账户、允许用户命名空间的系统、支持 pidfd 的内核、`libseccomp.so.2` 和系统管理的 `/usr/bin/bwrap`。后者需支持 `--bind-fd`、`--ro-bind-fd` 和 `--disable-userns`。Debian 对应的软件包是 `bubblewrap` 和 `libseccomp2`。每次调用都有独立的回环接口，同一次调用内的进程可以互连，无法访问宿主机监听端口或外网。暂不支持 WSL。验证失败时可根据报错排查或选择 Docker。
+- Linux 需要普通用户账户、允许用户命名空间的系统、支持 pidfd 的内核、`libseccomp.so.2` 和系统管理的 `/usr/bin/bwrap`。后者需支持 `--bind-fd`、`--ro-bind-fd` 和 `--disable-userns`。Debian 对应的软件包是 `bubblewrap` 和 `libseccomp2`。每次调用都有独立的回环接口，同一次调用内的进程可以互连，无法访问宿主机监听端口或外网。验证失败时可根据报错排查或选择 Docker。
 - 如果 Ubuntu 在验证时拒绝设置回环接口，可请管理员确认是否启用了发行版提供的 `bwrap-userns-restrict` AppArmor 配置，也可用 `/sandbox on` 选择 Docker。
+- Windows 端请从 Windows 启动 Astra，建议选用独立的 WSL2 发行版。除了上述 Linux 条件，还需要 Bash、Git、util-linux、`/usr/bin/python3` 和 `wslpath`。默认 Linux 用户须为普通账户。在该发行版 `/etc/wsl.conf` 的 `[interop]` 节设置 `enabled=false`，保存工作后重启该发行版。这会影响其中的其他程序。Astra 会核验运行中的内核和互操作隔离情况，不会代改系统配置。
+- 用 `wsl --list --verbose` 查看发行版名称和版本。在 Astra 的 `settings.json` 里用 `native_wsl_distro` 为 Native 单独指定发行版。未设置时依次使用 `AGENT_WSL_DISTRO` 和 WSL 默认发行版。可打开本地盘符目录或同一发行版下的 `\\wsl.localhost\发行版名\…` 目录。用 `/sandbox status` 查看映射后的 Linux 路径，Python 和 Bash 都使用 Linux 路径。Shell 的 `auto` 和 `wsl` 均在所选发行版内执行。拒绝 WSL1、Windows 命令和跨发行版项目路径。
 - Python 和 Shell 直接使用项目目录，普通项目文件的改动立即保留。子进程使用临时主目录、缓存和受限的工具搜索路径。
 - 请选择 Astra 私有数据目录之外的项目。用户主目录、系统目录和 `ASTRA_HOME` 内的个人对话工作区不能作为 Native 项目。现有的 Astra 状态、项目根目录的 `.env`、Git 元数据和指令文件受额外保护。普通项目文件仍可读取，请将无关密钥放在项目之外。
 - 后台任务也受执行超时限制，输出和监督记录保存在项目外的私有目录。切换模式不改变已启动任务的执行环境，停止任务会回收它的子进程。

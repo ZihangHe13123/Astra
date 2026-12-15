@@ -30,7 +30,7 @@ flowchart LR
     PHONE -->|"HTTPS over Tailscale"| GUI
     MSG <-->|"channel adapters"| CMD
     LOOP --> PROV["Model providers<br/>Codex · Claude Code · APIs · local"]
-    LOOP --> HELP["Native helpers · browser<br/>Docker · Seatbelt · bubblewrap"]
+    LOOP --> HELP["Native helpers · browser<br/>Docker · Seatbelt · bubblewrap (Linux/WSL2)"]
     IDX -.->|optional| EMB["Local embedding worker"]
 ```
 

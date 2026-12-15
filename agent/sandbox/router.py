@@ -161,6 +161,8 @@ class SandboxRouter(Sandbox):
         normalized = mode.strip().lower()
         if normalized == "auto" and self._automatic:
             # An isolated conversation mode may restore a still-pending choice.
+            if self._mode == "native":
+                self._native().release_verifier()
             self._mode = "auto"
             return self.mode
         aliases = {
@@ -180,7 +182,14 @@ class SandboxRouter(Sandbox):
         if isinstance(active, NativeSandbox):
             active.ensure_available()
         if persist is not None:
-            persist(selected)
+            try:
+                persist(selected)
+            except Exception:
+                if selected == "native" and self._mode != "native":
+                    self._native().release_verifier()
+                raise
+        if self._mode == "native" and selected != "native":
+            self._native().release_verifier()
         self._mode = selected
         self.timeout = getattr(active, "timeout", self.timeout)
         self.workdir = getattr(active, "workdir", self.workdir)
