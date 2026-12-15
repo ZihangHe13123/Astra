@@ -11,14 +11,8 @@ from agent.runtime.tools.registry import ToolRegistry
 from agent.runtime.tools.skills import register_skill_tools
 
 
-MODEL_LINE = (
-    "[技能 {name} · 模型维护] 发现错漏，在任务收尾前用 skill_manage（origin=auto）修改它；"
-    "改不了（手上没有这个工具，或写入被拒绝）时，在回复或报告里给出修订建议。\n"
-)
-USER_LINE = (
-    "[技能 {name} · 用户维护] 发现错漏就在回复或报告里给出修订建议：哪一段、改成什么、依据和怎么验证。"
-    "不要自己改，也不要另建一个技能代替它。\n"
-)
+MODEL_LINE = "[技能 {name} · 模型维护] 可用 skill_manage（origin=auto）修正已确认的错漏。\n"
+USER_LINE = "[技能 {name} · 用户维护] 未经用户授权不可修改，可提出修订建议。\n"
 
 
 @pytest.fixture
