@@ -240,8 +240,9 @@ class _JournalChanged(Exception):
 class _HashedJournal(io.RawIOBase):
     """Hash exactly the bytes supplied to the ordinary streaming text decoder."""
 
-    def __init__(self, source: io.FileIO):
+    def __init__(self, source: io.FileIO, limit: int):
         self.source = source
+        self.limit = limit
         self.sha256 = hashlib.sha256()
         self.size = 0
         self.terminated = False
@@ -250,7 +251,7 @@ class _HashedJournal(io.RawIOBase):
         return True
 
     def readinto(self, buffer):
-        count = self.source.readinto(buffer)
+        count = self.source.readinto(memoryview(buffer)[:self.limit - self.size])
         if count:
             chunk = memoryview(buffer)[:count]
             self.sha256.update(chunk)
@@ -284,7 +285,8 @@ def _rebuild(store: SessionStore, db: sqlite3.Connection) -> _IndexState:
     digest: str | None = None
     if store.jsonl_path.exists():
         with io.FileIO(store.jsonl_path, "r") as source, io.TextIOWrapper(
-                io.BufferedReader(journal := _HashedJournal(source)), encoding="utf-8") as handle:
+                io.BufferedReader(journal := _HashedJournal(source, store.committed_size(os.fstat(source.fileno())))),
+                encoding="utf-8") as handle:
             reader = _JSONStream(handle, lines=True)
             complete = False
             while reader.peek():

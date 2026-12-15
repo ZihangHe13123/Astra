@@ -14,6 +14,7 @@ from pathlib import Path
 
 from agent.runtime.paths import sessions_dir
 from agent.runtime.session_recall import SessionRecall, configured_session_recall_path
+from agent.runtime.session_store import SessionStore
 from agent.runtime.sqlite_snapshot import backup_sqlite, preview_sqlite
 
 _DUPLICATE_SECONDS = 300
@@ -67,43 +68,43 @@ def _read_journal(path: Path) -> tuple[list[_Message], _Stats]:
             messages.append(_Message("assistant", "\n\n".join(part.text for part in assistant), assistant[-1].timestamp))
             assistant.clear()
 
-    with path.open("rb") as journal:
-        for line in journal:
-            stats.records += 1
-            try:
-                event = json.loads(line)
-            except (ValueError, RecursionError):
-                stats.bad_lines += 1
-                continue
-            if not isinstance(event, dict):
-                stats.bad_lines += 1
-                continue
-            if event.get("type") != "message":
-                continue
-            message = event.get("message")
-            if not isinstance(message, dict):
-                stats.bad_lines += 1
-                continue
-            role = message.get("role")
-            if role not in ("user", "assistant"):
-                continue
-            timestamp = _timestamp(message.get("timestamp"))
-            if timestamp is None:
-                stats.missing_timestamp += 1
-                if role == "user":
-                    flush_assistant()
-                continue
-            row = _Message(role, _text(role, message.get("content")), timestamp)
-            if row in seen:
-                stats.duplicates += 1
-                continue
-            seen.add(row)
+    store = SessionStore(path.with_suffix(".json"), branch_id="main")
+    for line in store.committed_lines():
+        stats.records += 1
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            stats.bad_lines += 1
+            continue
+        if not isinstance(event, dict):
+            stats.bad_lines += 1
+            continue
+        if event.get("type") != "message":
+            continue
+        message = event.get("message")
+        if not isinstance(message, dict):
+            stats.bad_lines += 1
+            continue
+        role = message.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        timestamp = _timestamp(message.get("timestamp"))
+        if timestamp is None:
+            stats.missing_timestamp += 1
             if role == "user":
                 flush_assistant()
-                if row.text.strip():
-                    messages.append(row)
-            elif row.text.strip():
-                assistant.append(row)
+            continue
+        row = _Message(role, _text(role, message.get("content")), timestamp)
+        if row in seen:
+            stats.duplicates += 1
+            continue
+        seen.add(row)
+        if role == "user":
+            flush_assistant()
+            if row.text.strip():
+                messages.append(row)
+        elif row.text.strip():
+            assistant.append(row)
     flush_assistant()
     messages.sort(key=lambda message: message.timestamp)
     return messages, stats

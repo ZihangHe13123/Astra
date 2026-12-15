@@ -386,9 +386,45 @@ def test_reset_preserves_desktop_state_on_a_write_conflict(desktop_window):
 
 
 @pytest.mark.parametrize("mode", ["work", "minimal"])
-def test_same_process_session_reopen_and_minimal_reset_still_save(channels, mode):
+def test_same_process_session_reopen_and_minimal_reset_still_save(channels, mode, monkeypatch):
     start, _, path = channels
-    proc, _, seen, wait = start("window", weixin=False, bootstrap=SANDBOX_SWITCH_BOOTSTRAP)
+    # The second reply is durable at done. Hold the subsequent bookkeeping
+    # save until the other process has sampled the previous header.
+    barrier = """
+import threading
+from agent.cli import backend
+from agent.runtime.session_store import SessionStore
+
+emit = backend._send
+publish = SessionStore._write_header
+normalize = backend.normalize_direct_command
+release = threading.Event()
+turns = 0
+
+def observe(event):
+    global turns
+    if event.get("type") == "done" and "request_id" in event:
+        turns += 1
+    emit(event)
+
+def held(store, header):
+    if turns != 2 or release.is_set():
+        return publish(store, header)
+    emit({"type": "fixture_before_publish"})
+    assert release.wait(10)
+    publish(store, header)
+    emit({"type": "fixture_after_publish"})
+
+def received(command):
+    if command == "/help":
+        release.set()
+    return normalize(command)
+
+backend._send = observe
+backend.normalize_direct_command = received
+SessionStore._write_header = held
+"""
+    proc, _, seen, wait = start("window", weixin=False, bootstrap=barrier + SANDBOX_SWITCH_BOOTSTRAP)
     wait(lambda e: e.get("type") == "session_info")
     if mode == "minimal":
         send(proc, {"type": "command", "cmd": "/minimal scratch"})
@@ -399,9 +435,23 @@ def test_same_process_session_reopen_and_minimal_reset_still_save(channels, mode
     wait(lambda e: e.get("type") == "done")
     send(proc, {"type": "message", "text": "next turn"})
     wait(lambda e: e.get("type") == "done")
+    wait(lambda e: e.get("type") == "fixture_before_publish")
+    read = SessionStore._header
+    observed = []
+
+    def overlapping_read(store):
+        header = read(store)
+        observed.append(header)
+        if len(observed) == 1:
+            send(proc, {"type": "command", "cmd": "/help"})
+            wait(lambda e: e.get("type") == "fixture_after_publish")
+        return header
+
+    monkeypatch.setattr(SessionStore, "_header", overlapping_read)
     assert not [e for e in seen if e.get("type") == "error"]
     saved = path.with_name("desktop.json") if mode == "work" else path.parent / "minimal" / "scratch.json"
     assert _saved_users(saved) == (["first turn", "next turn"] if mode == "work" else ["next turn"])
+    assert len(observed) >= 2
 
 
 def test_minimal_reset_waits_for_the_save_of_a_finished_reply(channels):

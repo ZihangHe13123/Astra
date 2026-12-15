@@ -5,7 +5,8 @@ import logging
 import mmap
 import os
 import re
-import sys
+import shutil
+import stat
 import time
 import uuid
 from collections.abc import Iterable, Iterator
@@ -15,6 +16,7 @@ from typing import Any
 
 from agent.ui.session_ownership import SessionLease
 from .history_receipts import AppendCapture
+from .process_env import pid_alive
 from .session_journal import JournalState, SessionWriteConflict, session_journal
 
 logger = logging.getLogger(__name__)
@@ -40,6 +42,12 @@ _LIFECYCLE_MARKERS = (b"session_started", b"session_ended", b"session_interrupte
 _MESSAGE_PREFIXES = (b'{"type": "message"', b'{"type":"message"')
 _REPLACE_PREFIXES = (b'{"type": "replace"', b'{"type":"replace"')
 _STATE_PREFIXES = (b'{"type": "state"', b'{"type":"state"')
+
+_PENDING = "_pending_journal_append"
+
+
+class _HeaderChanged(OSError):
+    """A concurrent publication invalidated the read before journal replay."""
 
 
 class SessionStore:
@@ -107,6 +115,7 @@ class SessionStore:
             tuple[int, int, int] | None,
         ] | None = None
         self._cached_message_count: int | None = None
+        self._pending_view: list[int] | None = None
         self._tool_archive_offsets: dict[str, int] = {}
         self._recovered_jsonl_signature: tuple[int, int, int] | None = None
         self._last_start_bytes: int | None = None
@@ -283,6 +292,14 @@ class SessionStore:
 
     def load(self, *, readonly: bool = False) -> dict[str, Any]:
         with self._journal.lock:
+            # A reply can be durable at done while another process publishes
+            # its final bookkeeping. Only a read-only view can be discarded.
+            if readonly:
+                for _ in range(2):
+                    try:
+                        return self._load(readonly=True)
+                    except _HeaderChanged:
+                        continue
             return self._load(readonly=readonly)
 
     def observe_staged_load(self) -> None:
@@ -298,11 +315,72 @@ class SessionStore:
         log, legacy = storage[:2]
         return log[:2] if log else None, legacy[:2] if legacy else None
 
+    def _header(self) -> dict[str, Any]:
+        try:
+            with self.header_path.open(encoding="utf-8") as source:
+                header = json.load(source)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+        return header if isinstance(header, dict) else {}
+
+    @staticmethod
+    def _pending_offset(header: dict, info: os.stat_result) -> int | None:
+        if _PENDING not in header:
+            return None
+        marker = header[_PENDING]
+        if (not isinstance(marker, list) or len(marker) != 5
+                or not all(type(item) is int for item in marker)
+                or marker[3] <= 0 or marker[:2] != [info.st_dev, info.st_ino] or not 0 <= marker[2] <= info.st_size):
+            raise OSError("Session journal changed during an incomplete save")
+        return marker[2]
+
+    def committed_size(self, info: os.stat_result) -> int:
+        """Pin a reader to the last published batch, including during a writer crash."""
+        offset = self._pending_offset(self._header(), info)
+        return info.st_size if offset is None else offset
+
+    def _recover_pending(self, header: dict) -> None:
+        """Only a writer may quarantine an interrupted tail, never a preview."""
+        if _PENDING not in header:
+            return
+        with self.jsonl_path.open("r+b") as stream:
+            info = os.fstat(stream.fileno())
+            offset = self._pending_offset(header, info)
+            assert offset is not None
+            pid = header[_PENDING][3]
+            if pid != os.getpid() and self._process_alive(pid):
+                raise OSError("Session save is still in progress")
+            if info.st_size > offset:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or self.jsonl_path.is_symlink():
+                    raise OSError("Cannot recover an aliased session journal")
+                # Keep the original tail as evidence. A damaged legacy line BEFORE
+                # the transaction boundary is never touched.
+                directory = self.legacy_path.parent / ".conflicts"
+                directory.mkdir(mode=0o700, exist_ok=True)
+                path = directory / f"{self.legacy_path.stem}-{uuid.uuid4().hex}.uncommitted"
+                stream.seek(offset)
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as backup:
+                    shutil.copyfileobj(stream, backup)
+                current = self.jsonl_path.stat()
+                if (not os.path.samestat(current, info) or current.st_size != info.st_size
+                        or current.st_mtime_ns != info.st_mtime_ns or self._header() != header):
+                    raise OSError("Session journal changed during recovery")
+                stream.truncate(offset)
+        del header[_PENDING]
+        self._write_header(header)
+        self._journal.seen = self._journal.state()
+        self._invalidate_message_count_cache()
+
     def _load(self, *, readonly: bool) -> dict[str, Any]:
         custom_recover = type(self).recover_interrupted is not SessionStore.recover_interrupted
         if not readonly and custom_recover:
             self.recover_interrupted()
+        # Pin both documents and the journal end before replay. A concurrent
+        # append after this point belongs to the next read, even on the mmap path.
+        header_stamp = self._file_signature(self.header_path)
         sig_before = self._storage_signature()
+        header = self._header()
         complete = True
         data = dict(DEFAULT_SESSION_DATA)
         data["messages"] = []
@@ -324,10 +402,19 @@ class SessionStore:
 
         last_lifecycle: dict[str, Any] | None = None
         track_lifecycle = not readonly and not custom_recover
-        jsonl_existed = sig_before[0] is not None or self.jsonl_path.exists()
+        if header_stamp != self._file_signature(self.header_path):
+            raise _HeaderChanged("Session changed during load; reopen the conversation")
+        jsonl_existed = sig_before[0] is not None
+        if _PENDING in header:
+            # A batch can end in the middle of an otherwise valid call chain.
+            # Keep its physical signature for conflict detection on the next save.
+            end = self._pending_offset(header, self.jsonl_path.stat())
+            track_lifecycle = False
+        else:
+            end = sig_before[0][1] if sig_before[0] is not None else 0
         if jsonl_existed:
             last_lifecycle, replay_ok = self._replay_jsonl_with_lifecycle(
-                data, track_lifecycle=track_lifecycle
+                data, track_lifecycle=track_lifecycle, limit=end
             )
             if not replay_ok:
                 complete = False
@@ -352,7 +439,9 @@ class SessionStore:
             else:
                 self._recovered_jsonl_signature = None
 
-        header = self._read_json(self.header_path)
+        # Two readers can see the same journal length on opposite sides of
+        # publication. A pending view must be reopened before editing the commit.
+        self._pending_view = header.pop(_PENDING, None)
         if header:
             data.update(header)
 
@@ -368,9 +457,13 @@ class SessionStore:
     def save(self, data: dict[str, Any], append_from: int = 0, snapshot: bool = False,
              *, lease: SessionLease | None = None) -> None:
         with self._journal.lock:
-            if self._journal.changed(self._journal.state()):
+            previous = self._header()
+            if (self._journal.changed(self._journal.state())
+                    or self._pending_view is not None and self._pending_view != previous.get(_PENDING)):
                 self.write_conflicted = True
                 raise SessionWriteConflict(self.logical_path, data)
+            self._recover_pending(previous)
+            self._pending_view = None
             capture = None
             # An opened or recovered run first writes lifecycle bytes. Only a
             # steady writer may vouch for the entire interval around _save.
@@ -380,7 +473,7 @@ class SessionStore:
                         capture = AppendCapture.begin(self)
                 except Exception:
                     logger.debug("History index receipt sampling unavailable", exc_info=True)
-            self._save(data, append_from, snapshot, capture)
+            self._save(data, append_from, snapshot, capture, previous)
             self._journal.seen = self._journal.state()
             self.write_conflicted = False
             if capture is not None and capture.end is not None:
@@ -390,7 +483,8 @@ class SessionStore:
                     # The journal is committed. A missing link just costs a rebuild.
                     logger.debug("History index receipt publication unavailable", exc_info=True)
 
-    def _save(self, data: dict[str, Any], append_from: int, snapshot: bool, capture: AppendCapture | None) -> None:
+    def _save(self, data: dict[str, Any], append_from: int, snapshot: bool,
+              capture: AppendCapture | None, previous: dict) -> None:
         archives = data.get("_pending_tool_archives", {})
         if archives:
             data = dict(data)
@@ -429,7 +523,7 @@ class SessionStore:
             baseline_sig = self._cached_signature
         replace = existing_count > append_from
 
-        self._write_header(self._state_without_messages(data))
+        header = self._state_without_messages(data)
         if replace:
             records = iter([json.dumps({"type": "replace", "messages": messages}, ensure_ascii=False)])
         else:
@@ -440,7 +534,26 @@ class SessionStore:
         if archives:
             from .compacted_results import journal_groups
             records = chain(journal_groups(self, list(archives.values())), records)
-        written = self._append_jsonl(records, capture=capture if not replace and not archives else None)
+        # Publish the old header plus a rollback boundary before writing ANY
+        # part of a batch. Replacing it with the new plain header commits the
+        # whole batch. Snapshots and the history index are rebuildable.
+        if replace or archives or append_from < len(messages):
+            with self.jsonl_path.open("ab") as journal:
+                info = os.fstat(journal.fileno())
+            marker = [info.st_dev, info.st_ino, info.st_size, os.getpid(), uuid.uuid4().int]
+            self._publish_header({**previous, _PENDING: marker})
+            self._pending_view = marker
+        try:
+            written = self._append_jsonl(records, capture=capture if not replace and not archives else None)
+        except Exception:
+            # Remember only this writer's failed attempt. The next save can
+            # quarantine it without mistaking the partial growth for a conflict.
+            if self._pending_view is not None and self._header().get(_PENDING) == self._pending_view:
+                self._journal.seen = self._journal.state()
+            raise
+        self._journal.seen = self._journal.state()
+        self._write_header(header)
+        self._pending_view = None
 
         wrote_snapshot = snapshot or not self.snapshot_path.exists()
         if wrote_snapshot:
@@ -481,6 +594,9 @@ class SessionStore:
 
     def _write_header(self, header: dict[str, Any]) -> None:
         """Persist mutable session metadata outside the append-only message stream."""
+        self._publish_header(header)
+
+    def _publish_header(self, header: dict[str, Any]) -> None:
         self.header_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.header_path.with_suffix(".tmp")
         with open(temporary, "w", encoding="utf-8") as handle:
@@ -496,7 +612,7 @@ class SessionStore:
     ) -> tuple[int, tuple[int, int, int] | None]:
         with self._journal.lock:
             pre_sig = self._storage_signature()
-            if self._journal.changed(self._journal_state(pre_sig)):
+            if self._journal.changed(self._journal_state(pre_sig)) or _PENDING in self._header():
                 # Leave the foreign journal and the last trusted observation alone.
                 return 0, None
             return self._write_lifecycle(event_type, expected_jsonl_sig=expected_jsonl_sig, **payload)
@@ -560,13 +676,28 @@ class SessionStore:
             capture.end = start + bytes_written
         return bytes_written
 
+    def committed_lines(self) -> Iterator[bytes]:
+        """Raw published lines for importers which also count malformed records."""
+        with self.jsonl_path.open("rb") as stream:
+            end = self.committed_size(os.fstat(stream.fileno()))
+            if end:
+                yield from self._lines_until(stream, end)
+
+    @staticmethod
+    def _lines_until(stream: Iterable[bytes], end: int) -> Iterator[bytes]:
+        for line in stream:
+            yield line[:end]
+            end -= len(line)
+            if end <= 0:
+                break
+
     def history_records(self, *, archives_only: bool = False) -> Iterator[tuple[int, dict[str, Any]]]:
         """Read complete branch records and their exact byte positions without repairing the journal."""
         try:
             with open(self.jsonl_path, "rb") as handle:
-                while True:
-                    offset = handle.tell()
-                    line = handle.readline()
+                end = self.committed_size(os.fstat(handle.fileno()))
+                while (offset := handle.tell()) < end:
+                    line = handle.readline(end - offset)
                     if not line:
                         break
                     if archives_only and not line.startswith(b'{"type": "tool_archive",'):
@@ -583,8 +714,11 @@ class SessionStore:
     def history_record_at(self, offset: int) -> dict:
         try:
             with self.jsonl_path.open("rb") as handle:
+                end = self.committed_size(os.fstat(handle.fileno()))
+                if not 0 <= offset < end:
+                    return {}
                 handle.seek(offset)
-                event = json.loads(handle.readline())
+                event = json.loads(handle.readline(end - offset))
                 return event if isinstance(event, dict) else {}
         except (OSError, ValueError):
             return {}
@@ -635,33 +769,9 @@ class SessionStore:
         events, _ok = self._read_lifecycle_events_checked()
         return events
 
-    @staticmethod
-    def _process_alive(pid: int) -> bool:
-        if pid <= 0:
-            return False
-        if sys.platform == "win32":
-            import ctypes
-            from ctypes import wintypes
-
-            process_query_limited_information = 0x1000
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel32.OpenProcess.restype = wintypes.HANDLE
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-            handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
-            if not handle:
-                # Access denied means the process exists but cannot be queried
-                # with the current token. Prefer a missed recovery event over a
-                # false crash marker for a live protected process.
-                return ctypes.get_last_error() == 5
-            kernel32.CloseHandle(handle)
-            return True
-        try:
-            os.kill(pid, 0)
-            return True
-        except OSError:
-            return False
+    # Sessions and branches must agree about writer exit. Opening a Windows
+    # handle alone does not prove liveness, and a failed query cannot prove exit.
+    _process_alive = staticmethod(pid_alive)
 
     def _recover_from_lifecycle_event_state(
         self,
@@ -920,6 +1030,7 @@ class SessionStore:
         data: dict[str, Any],
         *,
         track_lifecycle: bool = False,
+        limit: int | None = None,
     ) -> tuple[dict[str, Any] | None, bool]:
         messages = list(data.get("messages", []))
         last_lifecycle: dict[str, Any] | None = None
@@ -927,13 +1038,15 @@ class SessionStore:
         try:
             with open(self.jsonl_path, "rb") as handle:
                 file_size = os.fstat(handle.fileno()).st_size
+                if limit is not None:
+                    file_size = min(file_size, limit)
                 if file_size == 0:
                     data["messages"] = messages
                     return None, True
 
                 if file_size >= self._MMAP_MIN_BYTES:
                     try:
-                        mm = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+                        mm = mmap.mmap(handle.fileno(), file_size, access=mmap.ACCESS_READ)
                     except (OSError, ValueError):
                         mm = None
                     if mm is not None:
@@ -998,7 +1111,7 @@ class SessionStore:
                         return last_lifecycle, replay_ok
 
                 last_lifecycle, replay_ok = self._replay_lines(
-                    handle,
+                    self._lines_until(handle, file_size),
                     data,
                     messages,
                     track_lifecycle=track_lifecycle,
