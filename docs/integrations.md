@@ -25,6 +25,8 @@ also require configured bearer authentication, even on loopback.
 At startup the API reads the same [execution setting](execution.md#ordinary-chat-execution)
 as the interactive clients. Check the saved selection before exposing the API.
 A saved `/sandbox off` permits host execution even when `SANDBOX_DOCKER=true`.
+A saved `/sandbox native` requires a verified macOS Seatbelt environment.
+If it is unavailable, Python and shell calls fail without falling back to the host.
 The API has no interactive approval prompt. In automatic mode it requires Docker
 on every platform. If Docker is unavailable, chat still works but Python and
 shell calls fail. Restart the API after changing the saved selection.

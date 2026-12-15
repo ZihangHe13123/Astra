@@ -9,11 +9,12 @@ from agent.runtime.json_preferences import update_preferences
 from agent.runtime.paths import state_path
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.local import LocalSandbox
+from agent.sandbox.native import NativeSandbox
 from agent.sandbox.router import SandboxRouter
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-VALID_SANDBOX_MODES = ("docker", "local")
+VALID_SANDBOX_MODES = ("docker", "local", "native")
 
 
 def sandbox_settings_path() -> Path:
@@ -35,6 +36,8 @@ def resolve_startup_sandbox_mode(env_mode: str) -> str:
     if env_mode in {"strict", "isolated", "transactional"}:
         raise ValueError("Strict tasks require explicit input files. Use 'astra sandbox start FILE ...'.")
     selected = load_selected_sandbox_mode()
+    if selected == "native":
+        return "native"
     if selected == "docker":
         return "true"
     if selected == "local":
@@ -43,17 +46,17 @@ def resolve_startup_sandbox_mode(env_mode: str) -> str:
         return "true"
     if env_mode in {"false", "local", "off", "0", "no"}:
         return "false"
-    return "auto"
+    return "native" if env_mode == "native" else "auto"
 
 
-def _local_sandbox(timeout: int, workdir: str) -> LocalSandbox:
+def _host_backend(cls, timeout: int, workdir: str):
     def limit(name, default=None):
         try:
             return int(os.environ[name])
         except (KeyError, ValueError):
             return default
 
-    return LocalSandbox(
+    return cls(
         timeout=timeout, workdir=workdir,
         max_output_bytes=limit("LOCAL_SANDBOX_MAX_OUTPUT_BYTES", 200_000),
         max_memory_mb=limit("LOCAL_SANDBOX_MAX_MEMORY_MB"),
@@ -74,7 +77,8 @@ async def startup_sandbox(
 
     return await SandboxRouter.from_startup_mode(
         mode, timeout=timeout, workdir=workdir, warn=warn,
-        local_factory=lambda: _local_sandbox(timeout, workdir),
+        local_factory=lambda: _host_backend(LocalSandbox, timeout, workdir),
+        native_factory=lambda: _host_backend(NativeSandbox, timeout, workdir),
         docker_factory=lambda: DockerSandbox(
             timeout=timeout, workdir=workdir, network=enabled("DOCKER_NETWORK"),
             reuse_container=enabled("DOCKER_REUSE_CONTAINER"),
@@ -85,7 +89,8 @@ async def startup_sandbox(
 def save_selected_sandbox_mode(mode: str) -> Path:
     if mode not in VALID_SANDBOX_MODES:
         raise ValueError(f"Unknown sandbox mode: {mode}")
-    return update_preferences(sandbox_settings_path(), lambda data: data.update(sandbox_mode=mode))
+    return update_preferences(sandbox_settings_path(), lambda data: data.update(sandbox_mode=mode),
+                              keep_unreadable=True)
 
 
 def execute_sandbox_command(router: SandboxRouter, args: list[str]) -> tuple[str, str]:
@@ -96,21 +101,26 @@ def execute_sandbox_command(router: SandboxRouter, args: list[str]) -> tuple[str
                 f"This chat uses {router.description}.")
         return ("", help_text) if len(args) > 1 else (help_text, "")
     if action in {"status", "show"}:
-        state = "AUTO" if router.mode == "auto" else ("ON" if router.enabled else "OFF")
+        state = {"auto": "AUTO", "native": "NATIVE", "docker": "ON", "local": "OFF"}[router.mode]
         return (
             f"Sandbox: {state}\n"
             f"Execution backend: {router.description}\n"
-            "Use /sandbox on for Docker isolation or /sandbox off for guarded host execution. "
+            "Use /sandbox native for macOS Seatbelt, /sandbox on for Docker, "
+            "or /sandbox off for guarded host execution. "
             "Use /sandbox strict for the isolated task CLI.",
             "",
         )
+    if len(args) > 1:
+        return "", "Usage: /sandbox [native|on|off|status]"
     if action == "auto":
         return "", f"Unknown sandbox mode: {action}"
     try:
-        mode = router.switch(action)
-        path = save_selected_sandbox_mode(mode)
+        mode = router.switch(action, persist=save_selected_sandbox_mode)
+        path = sandbox_settings_path()
     except (OSError, ValueError) as exc:
         return "", str(exc)
+    if mode == "native":
+        return f"Sandbox switched to Native.\n{router.description}\nSaved as startup default in {path}.", ""
     warning = (
         "Shell/Python now require Docker. If it is unavailable, execution will fail."
         if mode == "docker"

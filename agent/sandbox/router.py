@@ -12,10 +12,11 @@ from ..runtime.process_env import hidden_process_creationflags
 from .base import OutputCallback, Sandbox
 from .docker import DockerSandbox
 from .local import LocalSandbox
+from .native import NativeSandbox
 
 
 class SandboxRouter(Sandbox):
-    """Route execution to Docker or the guarded local host at runtime."""
+    """Pin execution to the selected backend for the duration of a tool call."""
 
     def __init__(
         self,
@@ -23,12 +24,14 @@ class SandboxRouter(Sandbox):
         *,
         local_factory: Callable[[], LocalSandbox],
         docker_factory: Callable[[], DockerSandbox],
+        native_factory: Callable[[], NativeSandbox] | None = None,
         timeout: int = 30,
         workdir: str = ".",
         warn: Callable[[str], None] | None = None,
     ):
         self._local_factory = local_factory
         self._docker_factory = docker_factory
+        self._native_factory = native_factory or (lambda: NativeSandbox(timeout=self.timeout, workdir=self.workdir))
         self._sandboxes: dict[str, Sandbox] = {}
         self._sidecar_lock = asyncio.Lock()
         self._mode = "auto" if initial is None else self._mode_for(initial)
@@ -47,9 +50,18 @@ class SandboxRouter(Sandbox):
     async def from_startup_mode(
         cls, mode: str, *, timeout: int, workdir: str, local_factory: Callable[[], LocalSandbox],
         docker_factory: Callable[[], DockerSandbox], warn: Callable[[str], None],
+        native_factory: Callable[[], NativeSandbox] | None = None,
     ) -> SandboxRouter:
         initial: Sandbox | None = None
-        if mode == "true":
+        if mode == "native":
+            native = native_factory() if native_factory else NativeSandbox(timeout=timeout, workdir=workdir)
+            try:
+                await asyncio.to_thread(native.ensure_available)
+            except ValueError as exc:
+                # A saved choice must stay selected even on an unsupported machine.
+                warn(str(exc))
+            initial = native
+        elif mode == "true":
             # Keep the chosen backend. A later call can use Docker when it recovers.
             initial = docker_factory()
             if not await _docker_available():
@@ -57,10 +69,12 @@ class SandboxRouter(Sandbox):
         elif mode == "false" or sys.platform == "win32":
             initial = local_factory()
         return cls(initial, local_factory=local_factory, docker_factory=docker_factory,
-                   timeout=timeout, workdir=workdir, warn=warn)
+                   timeout=timeout, workdir=workdir, warn=warn, native_factory=native_factory)
 
     @staticmethod
     def _mode_for(sandbox: Sandbox) -> str:
+        if isinstance(sandbox, NativeSandbox):
+            return "native"
         return "docker" if isinstance(sandbox, DockerSandbox) else "local"
 
     @property
@@ -69,7 +83,7 @@ class SandboxRouter(Sandbox):
 
     @property
     def enabled(self) -> bool:
-        return self.mode == "docker"
+        return self.mode in {"docker", "native"}
 
     @property
     def current(self) -> Sandbox:
@@ -84,9 +98,19 @@ class SandboxRouter(Sandbox):
     def description(self) -> str:
         if self.mode == "auto":
             return "Automatic sandbox (selection pending first use)"
+        if self.mode == "native":
+            return self._native().description
         if self.enabled:
             return "DockerSandbox (ON, container required)"
         return "LocalSandbox (OFF; guarded host execution)"
+
+    def _native(self) -> NativeSandbox:
+        if "native" not in self._sandboxes:
+            self._sandboxes["native"] = self._native_factory()
+        native = self._sandboxes["native"]
+        if not isinstance(native, NativeSandbox):
+            raise ValueError("Invalid Native backend")
+        return native
 
     def _backend(self, mode: str) -> Sandbox:
         if mode not in self._sandboxes:
@@ -133,7 +157,7 @@ class SandboxRouter(Sandbox):
         token = self._bound.set(await self.resolve())
         return lambda: self._bound.reset(token)
 
-    def switch(self, mode: str) -> str:
+    def switch(self, mode: str, *, persist: Callable[[str], object] | None = None) -> str:
         normalized = mode.strip().lower()
         if normalized == "auto" and self._automatic:
             # An isolated conversation mode may restore a still-pending choice.
@@ -147,11 +171,16 @@ class SandboxRouter(Sandbox):
             "false": "local",
             "local": "local",
             "host": "local",
+            "native": "native",
         }
         selected = aliases.get(normalized)
         if selected is None:
-            raise ValueError("Sandbox mode must be on/off (aliases: docker/local/host)")
-        active = self._backend(selected)
+            raise ValueError("Sandbox mode must be native/on/off (aliases: docker/local/host)")
+        active = self._native() if selected == "native" else self._backend(selected)
+        if isinstance(active, NativeSandbox):
+            active.ensure_available()
+        if persist is not None:
+            persist(selected)
         self._mode = selected
         self.timeout = getattr(active, "timeout", self.timeout)
         self.workdir = getattr(active, "workdir", self.workdir)
@@ -199,6 +228,8 @@ class SandboxRouter(Sandbox):
         for the rest of the agent session, and repeated calls reuse the same
         owner-scoped PTY.
         """
+        if isinstance(self.current, NativeSandbox):
+            raise ValueError("Native does not support persistent Bash. Use execute_shell.")
         async with self._sidecar_lock:
             local = self._sandboxes.get("local")
             if local is None:

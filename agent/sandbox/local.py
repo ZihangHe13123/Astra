@@ -288,10 +288,13 @@ class LocalSandbox(Sandbox):
             err = (err + "\n" if err else "") + f"[Output truncated: {', '.join(truncated)} exceeded {self.max_output_bytes} bytes]"
         return out, err
 
+    def _output_directory(self):
+        return Path(self.workdir) / ".astra" / "process-output"
+
     def _preserve_output_artifact(self, stdout: bytes, stderr: bytes) -> str:
         if len(stdout) <= self.max_output_bytes and len(stderr) <= self.max_output_bytes:
             return ""
-        artifact_dir = Path(self.workdir) / ".astra" / "process-output"
+        artifact_dir = self._output_directory()
         artifact_dir.mkdir(parents=True, exist_ok=True)
         artifact = artifact_dir / f"process-{uuid.uuid4().hex}.log"
         sections = []

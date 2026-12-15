@@ -233,7 +233,9 @@ def build_runtime_capabilities(agent, sandbox=None, mcp_manager=None) -> Capabil
         report.add("sandbox", CapabilityState.UNSUPPORTED, "not initialized")
     else:
         name = getattr(sandbox, "description", type(sandbox).__name__)
-        report.add("sandbox", CapabilityState.AVAILABLE, str(name))
+        active = getattr(sandbox, "current", sandbox)
+        state = CapabilityState.DEGRADED if getattr(active, "unavailable_reason", "") else CapabilityState.AVAILABLE
+        report.add("sandbox", state, str(name))
 
     if mcp_manager is None:
         report.add("mcp", CapabilityState.UNSUPPORTED, "manager is not initialized")

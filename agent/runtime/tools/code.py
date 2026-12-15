@@ -6,12 +6,14 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.local import LocalSandbox
+from agent.sandbox.native import NativeSandbox
 from agent.sandbox.router import SandboxRouter
 from ..hook_config import install_project_hooks
 from ..tool_execution import ExecutionFailure, ExecutionResult, PartialResult
@@ -58,7 +60,7 @@ _FOREGROUND_YIELD_DESCRIPTION = (
     "How long to wait for the run, in milliseconds, before returning a process_id and "
     "letting it continue. 0 does not yield: the run stays in the foreground and is "
     "stopped at the sandbox time limit. On the host sandbox a positive value or "
-    "background=true runs without that limit; the Docker sandbox applies it to every run."
+    "background=true runs without that limit. Docker and Native apply it to every run."
 )
 _BACKGROUND_DESCRIPTION = (
     "Return immediately with a process_id. Suits long builds and test runs, servers, and "
@@ -140,11 +142,19 @@ def register_code_tools(
         install_project_hooks(registry, getattr(sandbox, "workdir", "."))
         registry._project_hooks_loaded = True
     process_dir = Path(getattr(sandbox, "workdir", ".")) / ".astra" / "processes"
+    initial = getattr(sandbox, "current", sandbox)
     processes = ProcessManager(
+        recover=not isinstance(initial, NativeSandbox),
         artifact_dir=process_dir,
         task_store=task_store,
         on_event=on_process_event,
     )
+    if isinstance(initial, NativeSandbox) and sys.platform == "darwin":
+        try:
+            processes.load_directory(initial.process_directory())
+        except (ValueError, OSError, subprocess.SubprocessError):
+            # A failed startup probe must leave chat and mode switching usable.
+            pass
     host_approvals = ScopedApprovalStore(
         enabled=lambda: registry.approval_handler is not None,
         approved_scopes=registry.approved_permission_scopes,
@@ -152,10 +162,12 @@ def register_code_tools(
 
     def _uses_host_sandbox() -> bool:
         active = getattr(sandbox, "current", sandbox)
-        return not isinstance(active, DockerSandbox)
+        return not isinstance(active, (DockerSandbox, NativeSandbox))
 
-    def _supervisor_sandbox_spec() -> dict | None:
+    async def _supervisor_sandbox_spec() -> dict | None:
         active = getattr(sandbox, "current", sandbox)
+        if isinstance(active, NativeSandbox):
+            return await asyncio.to_thread(active.supervisor_spec)
         if type(active) is LocalSandbox:
             return {
                 "type": "local",
@@ -542,6 +554,8 @@ def register_code_tools(
         supervisor_spec: dict | None = None,
     ):
         validate_wait_ms(foreground_yield_ms, name="foreground_yield_ms", maximum=COMMAND_FOREGROUND_MAX_MS)
+        active = getattr(sandbox, "current", sandbox)
+        directory = active.process_directory() if isinstance(active, NativeSandbox) else None
         use_supervisor = (
             supervisor_spec is not None
             and (background or foreground_yield_ms > 0)
@@ -550,6 +564,7 @@ def register_code_tools(
             assert supervisor_spec is not None
             process = await processes.start_supervised(
                 supervisor_spec,
+                directory=directory,
                 kind=kind,
                 label=label[:240],
                 task_id=task_id,
@@ -569,6 +584,7 @@ def register_code_tools(
 
             process = processes.start(
                 keeping_output,
+                directory=directory,
                 kind=kind,
                 label=label[:240],
                 task_id=task_id,
@@ -633,7 +649,7 @@ def register_code_tools(
         active = getattr(sandbox, "current", sandbox)
         if isinstance(active, LocalSandbox):
             active.process_guard.check_python(code)
-        sandbox_spec = _supervisor_sandbox_spec()
+        sandbox_spec = await _supervisor_sandbox_spec()
         result, process = await _run_or_background(
             lambda on_output: _execute_python_stream(code, on_output),
             kind="python",
@@ -663,7 +679,7 @@ def register_code_tools(
         active = getattr(sandbox, "current", sandbox)
         if isinstance(active, LocalSandbox):
             active.check_host_processes(command, environment)
-        sandbox_spec = _supervisor_sandbox_spec()
+        sandbox_spec = await _supervisor_sandbox_spec()
         result, process = await _run_or_background(
             lambda on_output: _execute_shell_stream(command, environment, on_output),
             kind="shell",
