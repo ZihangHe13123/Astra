@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-
-from .native_policy import INSTRUCTION_NAMES, PROJECT_CONFIG_FILES, PROJECT_RULE_DIRS, NativeSandboxPolicy
+from agent.runtime.protected_files import INSTRUCTION_NAMES, PROJECT_CONFIG_FILES, PROJECT_RULE_DIRS
+from .native_policy import NativeSandboxPolicy
 
 LAUNCHER = "/usr/bin/sandbox-exec"
 SYSTEM_READ = (
@@ -41,7 +41,8 @@ def _folded(text):
     )
 
 
-def profile(policy: NativeSandboxPolicy, scratch: Path):
+def profile(policy: NativeSandboxPolicy, scratch: Path, *, probe_ports: tuple[int, ...] = (),
+            notebook_ipc: bool = False, proxy_socket: Path | None = None):
     rules = [
         "(version 1)",
         "(deny default file-link)",
@@ -63,6 +64,9 @@ def profile(policy: NativeSandboxPolicy, scratch: Path):
     rule("allow", "file-read* file-map-executable", "literal", {t.executable for t in policy.toolchain})
     rule("allow", "file-read* file-map-executable", "subpath", {t.package for t in policy.toolchain if t.package})
     rule("allow", "file-write*", "subpath", (*policy.writable, str(scratch)))
+    if proxy_socket is not None:
+        # Apple's curl initializes LibreSSL even for local HTTP over a Unix socket.
+        rules.append('(allow file-read-data (literal "/private/etc/ssl/openssl.cnf"))')
     if policy.toolchain:
         rule("deny", "file-write*", "subpath", [scratch / "tools"])
     rule("deny", "file-read* file-write* file-map-executable", "subpath", policy.private)
@@ -72,6 +76,25 @@ def profile(policy: NativeSandboxPolicy, scratch: Path):
     regex = "/(" + "|".join(map(_folded, sorted(protected))) + ")(/|$)"
     work_roots = " ".join(f"(subpath {_quoted(p)})" for p in policy.writable)
     rules.append(f'(deny file-write* (require-all (require-any {work_roots}) (regex #"{regex}")))')
+    # Only the fixed trusted capability probe may try this candidate. User launches always deny TCP.
+    if proxy_socket is not None:
+        if notebook_ipc or probe_ports or proxy_socket != scratch / "api.sock" or not proxy_socket.is_socket():
+            raise ValueError("Expected the private proxy socket for this launch")
+        literal = _quoted(str(proxy_socket))
+        rules.append(f"(deny file-write* (literal {literal}))")
+        rules.append(f"(allow network-outbound (remote unix-socket (literal {literal})))")
+    if notebook_ipc:
+        directory = _quoted(str(scratch))
+        rules.extend((f"(allow network-bind network-inbound (local unix-socket (subpath {directory})))",
+                      f"(allow network-outbound (remote unix-socket (subpath {directory})))"))
+    # A broad localhost allow followed by port denials is not reliable on all macOS versions.
+    # The listener lives in the parent. Only the fixed probe needs outbound connections.
+    if any(type(port) is not int or not 1 <= port <= 65535 for port in probe_ports):
+        raise ValueError("Invalid Native probe port")
+    allowed = sorted(set(probe_ports).difference(policy.ports))
+    if allowed:
+        filters = " ".join(f'(remote tcp "localhost:{port}")' for port in allowed)
+        rules.append(f"(allow network-outbound {filters})")
     return "\n".join(rules) + "\n"
 
 

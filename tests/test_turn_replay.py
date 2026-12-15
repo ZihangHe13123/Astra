@@ -40,3 +40,16 @@ def test_replay_refuses_unbounded_input_and_live_tools(tmp_path):
     case.responses[0].frames[0].calls[0].name = "execute_shell"
     with pytest.raises(ValueError, match="offline replay fixture"):
         asyncio.run(run_case(case, tmp_path))
+
+
+def test_replays_do_not_share_the_callers_turn_change_area(tmp_path, monkeypatch, caplog):
+    workspace = tmp_path / "caller"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    case = next(c for c in load_suite().cases if c.id == "ordered-write-read")
+    for name in ("first", "second"):
+        root = tmp_path / name
+        assert asyncio.run(run_case(case, root))["passed"]
+        assert (root / "state.txt").read_text() == case.expected.writes[-1]
+    assert not (workspace / ".astra" / "turn-changes").exists()
+    assert "refusing writes" not in caplog.text

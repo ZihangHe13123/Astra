@@ -134,7 +134,7 @@ class UsageLedger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Called once a day, in the process whose request first went over the budget.
         self.on_over_budget: Callable[[dict[str, Any]], None] | None = None
-        with self._connect() as db:
+        with closing(self._connect()) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS requests (
                     id INTEGER PRIMARY KEY, at REAL NOT NULL, day TEXT NOT NULL, source TEXT NOT NULL,

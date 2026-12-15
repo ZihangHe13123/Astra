@@ -173,8 +173,11 @@ def apply_decisions(store: FollowupStore, db: JobConnection, reply: dict, *, row
                         at, all_day = _event(op.get("event_at"), now, tz)
                         plan, adjustments = _plan(op.get("plan", {}), now, at, all_day, tz, quiet)
                         values = {**plan, "event_at": at, "all_day": all_day}
-                    ids = {r["message_id"] for r in evidence}
-                    if any({e["message_id"] for e in json.loads(i["evidence"])} == ids for i in live.values()):
+                    # Evidence identifies a source, not the number or identity of its commitments.
+                    values.update(kind=op["kind"], what=what)
+                    fields = (("kind", "question", "window_from", "window_to") if op["kind"] == "followup"
+                              else ("kind", "what", "event_at", "all_day"))
+                    if any(all(i.get(key) == values[key] for key in fields) for i in live.values()):
                         raise Rejected("duplicate")
                     if counts["added"] >= 5:
                         raise Rejected("too_many")
@@ -182,9 +185,8 @@ def apply_decisions(store: FollowupStore, db: JobConnection, reply: dict, *, row
                         raise Rejected("too_many_open")
                     if op["kind"] == "followup" and sum(i["kind"] == "followup" for i in live.values()) >= 10:
                         raise Rejected("too_many_followups")
-                    ident = store.add_item(db, {**values, "kind": op["kind"], "what": what, "evidence": evidence},
-                                           now, adjust=adjustments)
-                    live[ident] = {"kind": op["kind"], "evidence": json.dumps(evidence)}
+                    ident = store.add_item(db, {**values, "evidence": evidence}, now, adjust=adjustments)
+                    live[ident] = values
                     counts["added"] += 1
                 else:
                     ident = op.get("id")

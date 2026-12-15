@@ -260,3 +260,50 @@ for (const kind of ["computer_write", "computer_foreground_takeover"]) {
     });
   });
 }
+
+test("a guarded write needs all displayed safety facts, including the late Unicode hit", async () => {
+  const request = {tool_name: "write_file", kind: "protected_instruction_file", human_only: true,
+    choices: ["once", "deny"], agent_reason: "routine".repeat(300),
+    guard_summary: "write_file AGENTS.md\nU+202E，偏移 1700，共 1 处，⟨U+202E RLO⟩"};
+  await withApproval(34, 9, request, async h => {
+    await h.key("y"); assert.deepEqual(h.answers, []);
+    await h.resize(120, 36);
+    assert.ok(h.frame().includes("U+202E，偏移 1700，共 1 处"));
+    await h.key("y"); assert.deepEqual(h.answers, ["once"]);
+  });
+});
+
+test("a Native network grant needs its complete origin, export warning and lifetime on screen", async () => {
+  const target = "https://project.customer-service.api.example.org:8443";
+  const request = { tool_name: "execute_python", kind: "native_network", human_only: true, target,
+    choices: ["once", "task", "session", "deny"], approval_boundary: "仅限此来源和当前项目，最长 30 分钟",
+    approval_summary: "Native Python · " + target + "\n程序及子进程可能外发工作区内容。\n本次输入 · read_data()" };
+  await withApproval(36, 9, request, async h => {
+    for (const key of ["y", "t", "a"]) await h.key(key);
+    assert.deepEqual(h.answers, []);
+    await h.resize(120, 36);
+    for (const fact of [target, "外发工作区内容", "30 分钟", "read_data()", "[T]", "[A]"]) {
+      assert.ok(h.frame().includes(fact), h.frame());
+    }
+    await h.overwrite("30 分钟");
+    await h.key("a"); assert.deepEqual(h.answers, []);
+    await h.restoreWithBlockedWriter(); await h.ack();
+    await h.key("a"); assert.deepEqual(h.answers, ["session"]);
+  });
+});
+
+test("a Native host launch can be approved only after its full boundary is painted", async () => {
+  const request = {tool_name: "execute_shell", kind: "native_host_once", human_only: true,
+    choices: ["once", "deny"], guard_summary: [
+      "Native → 本次宿主执行 · 当前账户权限", "本次整段程序可读写宿主文件并联网。",
+      "显式后台，持续至任务结束或取消", "输入：执行测试 · SHA-256 123456789abcdef0",
+    ].join("\n")};
+  await withApproval(36, 9, request, async h => {
+    await h.key("y");
+    assert.deepEqual(h.answers, []);
+    await h.resize(120, 32);
+    for (const fact of ["本次宿主执行", "联网", "显式后台", "SHA-256"]) assert.ok(h.frame().includes(fact), h.frame());
+    await h.key("y");
+    assert.deepEqual(h.answers, ["once"]);
+  });
+});

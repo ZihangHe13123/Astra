@@ -15,9 +15,11 @@ version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
+    { name = "h11" },
     { name = "httpx" },
     { name = "markdownify" },
     { name = "openai" },
+    { name = "packaging" },
     { name = "pillow" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
@@ -81,6 +83,7 @@ weixin = [
 requires-dist = [
     { name = "beautifulsoup4", specifier = ">=4.12" },
     { name = "cryptography", marker = "extra == 'weixin'", specifier = ">=42" },
+    { name = "h11", specifier = ">=0.16" },
     { name = "hindsight-client", marker = "extra == 'hindsight'", specifier = "==0.6.1" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "ipykernel", marker = "extra == 'notebook'", specifier = ">=6,<8" },
@@ -97,6 +100,7 @@ requires-dist = [
     { name = "opentelemetry-api", marker = "extra == 'tracing'", specifier = ">=1.28" },
     { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'tracing'", specifier = ">=1.28" },
     { name = "opentelemetry-sdk", marker = "extra == 'tracing'", specifier = ">=1.28" },
+    { name = "packaging", specifier = ">=24.2" },
     { name = "pillow", specifier = ">=11.0" },
     { name = "pydantic", marker = "extra == 'dev'", specifier = ">=2,<3" },
     { name = "pypdf", marker = "extra == 'dev'", specifier = ">=5" },

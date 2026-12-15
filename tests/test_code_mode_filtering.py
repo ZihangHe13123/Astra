@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from agent.runtime.code_mode import register_run_code_tool
+from agent.runtime.code_mode import format_nested_tool_signature, register_run_code_tool
 from agent.runtime.react import ReActAgent
 from agent.runtime.tools.bar import register_bar_tools
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
@@ -99,7 +99,7 @@ def test_code_keeps_run_code_and_lists_tools():
     result = agent._apply_code_mode(_schemas())
     assert [item["function"]["name"] for item in result] == ["run_code"]
     code_desc = result[0]["function"]["parameters"]["properties"]["code"]["description"]
-    assert "echo" in code_desc
+    assert "- echo(message?: str)" in code_desc
     assert "run_code" not in code_desc.split("Available tools")[-1]
 
 
@@ -130,14 +130,9 @@ def test_code_keeps_question_and_plan_direct_but_excludes_nested_bindings():
         "plan_update",
     ]
     code_desc = result[0]["function"]["parameters"]["properties"]["code"]["description"]
-    nested_catalog = code_desc.split("Available tools", 1)[-1]
-    nested_names = {
-        name.strip()
-        for name in nested_catalog.split(":", 1)[-1].split(",")
-    }
-    assert "echo" in nested_names
-    assert "ask_user_question" not in nested_names
-    assert "plan_update" not in nested_names
+    assert "- echo(message?: str)" in code_desc
+    assert "ask_user_question" not in code_desc
+    assert "plan_update" not in code_desc
 
 
 def test_code_keeps_request_local_tools_direct_and_excludes_nested_bindings():
@@ -159,8 +154,72 @@ def test_code_keeps_request_local_tools_direct_and_excludes_nested_bindings():
         "ephemeral_lookup",
     ]
     code_desc = result[0]["function"]["parameters"]["properties"]["code"]["description"]
-    nested_catalog = code_desc.split("Available tools", 1)[-1]
-    assert "ephemeral_lookup" not in nested_catalog
+    assert "- echo(message?: str)" in code_desc
+    assert "ephemeral_lookup" not in code_desc
+
+
+def test_full_code_lists_only_callable_native_tools(monkeypatch):
+    monkeypatch.setenv("ASTRA_TOOL_DISCLOSURE", "full")
+    registry = _registry()
+    params = {"type": "object", "properties": {}}
+    registry.register(ToolDef(
+        "fixture_ephemeral_lookup", "Inspect synthetic evidence", params, lambda: "fixture",
+        result_persistence="request_local",
+    ))
+    registry.register(ToolDef("execute_shell", "Execute", params, lambda: "ok", approval="on_risk"))
+    agent = ReActAgent("a", SimpleNamespace(), registry, code_mode="code")
+
+    tools = {schema["function"]["name"]: schema["function"]
+             for schema in agent._available_tool_schemas("test", set(), {}, set())}
+    assert "fixture_ephemeral_lookup" in tools
+    description = tools["run_code"]["parameters"]["properties"]["code"]["description"]
+    (native_listing,) = [line for line in description.splitlines() if line.startswith("Also callable")]
+    assert native_listing.split(": ", 1)[1].split(", ") == ["execute_shell"]
+
+
+def test_nested_tool_signature_preserves_schema_order_within_required_and_optional_groups():
+    tool = ToolDef("example", "format this schema", {
+        "type": "object",
+        "properties": {
+            "source": {"type": "string", "enum": ["auto", "exa"]},
+            "urls": {"type": "array", "items": {"type": "string"}},
+            "count": {"type": "integer"},
+            "nested": {"type": "array", "items": {"type": "array", "items": {"type": ["number", "boolean"]}}},
+            "long": {"type": "string", "enum": ["x" * 60]},
+            "many": {"type": "integer", "enum": list(range(7))},
+            "meta": {"type": "object"},
+            "untyped": {},
+            "items_without_schema": {"type": "array"},
+        },
+        "required": ["nested", "urls"],
+    }, lambda: "")
+    assert format_nested_tool_signature(tool) == (
+        'example(urls: list[str], nested: list[list[float|bool]], source?: "auto"|"exa", '
+        "count?: int, long?: str, many?: int, meta?: dict, untyped?: any, items_without_schema?: list)"
+    )
+
+
+def test_code_deferred_lists_only_hidden_core_signatures_and_retained_non_image_names(monkeypatch):
+    monkeypatch.setenv("ASTRA_TOOL_DISCLOSURE", "deferred")
+    registry = _registry()
+    params = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+    registry.register(ToolDef("search_web", "search", params, lambda query: query))
+    registry.register(ToolDef("execute_shell", "run", params, lambda query: query, approval="on_risk"))
+    registry.register(ToolDef("read_image", "read pixels", params, lambda query: query, group="image"))
+    deferred_names = [f"deferred_example_{index}" for index in range(70)]
+    for name in deferred_names:
+        registry.register(ToolDef(name, "deferred example", params, lambda query: query))
+    agent = ReActAgent("a", SimpleNamespace(), registry, code_mode="code")
+    tools = agent._available_tool_schemas("test", set(), {}, set())
+    assert {"execute_shell", "read_image", "tool_search", "call_tool"} <= {
+        schema["function"]["name"] for schema in tools
+    }
+    run_code = next(schema["function"] for schema in tools if schema["function"]["name"] == "run_code")
+    description = run_code["parameters"]["properties"]["code"]["description"]
+    assert [line for line in description.splitlines() if line.startswith("- ")] == ["- search_web(query: str)"]
+    assert "Also callable via tools.<name>(...) (full schemas in your tool list): execute_shell" in description
+    assert "read_image" not in description
+    assert all(name not in description for name in deferred_names)
 
 
 def test_code_does_not_list_mode_private_bar_tools():
@@ -285,12 +344,11 @@ def test_code_mode_reload_invalidates_stable_schema_cache():
     ]
 
 
-def test_code_without_run_code_schema_is_empty():
+def test_code_without_run_code_schema_preserves_original_list():
     registry = ToolRegistry()
     registry.register(ToolDef("echo", "echo", {
         "type": "object", "properties": {},
     }, lambda: "ok", group="core"))
     agent = ReActAgent("a", SimpleNamespace(), registry, code_mode="code")
-    # No run_code in the incoming schemas -> nothing survives code filtering.
     schemas = [{"function": {"name": "echo", "parameters": {}}}]
-    assert agent._apply_code_mode(schemas) == []
+    assert agent._apply_code_mode(schemas) is schemas

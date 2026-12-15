@@ -60,6 +60,27 @@ def _read(home: Path, start: float, now: float) -> tuple[list, list, int, list]:
         return passes, events, total, first
 
 
+def _assistance(home: Path, start: float, now: float) -> dict:
+    path = home / "jobs" / "jobs.sqlite3"
+    if not path.is_file():
+        return {}
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        if db.execute("PRAGMA user_version").fetchone()[0] < 11:
+            return {}
+        stages = [{"stage": stage, "outcome": outcome, "model": model, "count": count,
+                   "requests": requests, "tokens": tokens} for stage, outcome, model, count, requests, tokens in
+                  db.execute("""SELECT stage,outcome,model,count(*),sum(requests),sum(tokens)
+                    FROM assistance_events WHERE at BETWEEN ? AND ? GROUP BY stage,outcome,model""", (start, now))]
+        exclude_manual = (""" AND NOT EXISTS (SELECT 1 FROM assistance_suggestions s
+                            WHERE s.run_id=p.run_id AND s.feedback='adopted')"""
+                          if db.execute("PRAGMA user_version").fetchone()[0] >= 12 else "")
+        published, viewed = db.execute("""SELECT count(*),count(read_at) FROM personal_receipts p
+            JOIN runs r ON r.id=p.run_id WHERE json_extract(r.spec,'$.assistance')=1
+            AND p.written BETWEEN ? AND ?""" + exclude_manual,
+                                       (start, now)).fetchone()
+        return {"stages": stages, "published": published, "viewed": viewed}
+
+
 def stats(home: Path, days: int, *, now: float | None = None) -> dict:
     if not 1 <= days <= 90:
         raise ValueError("Follow-up stats requires 1–90 days.")
@@ -105,4 +126,5 @@ def stats(home: Path, days: int, *, now: float | None = None) -> dict:
                       "checks_before_first_report": _median(first), "engaged_2h": _engagement(research),
                       "closed": dict(Counter(e["reason"] for e in research if e["event"] == "closed")),
                       "tokens": tokens, "median_check_minutes": _median((d["seconds"] for d in done if "seconds" in d), 60)}
-    return {"days": days, "from": start, "to": now, "planner": planner, "reminders": reminder_stats, "research": research_stats}
+    return {"days": days, "from": start, "to": now, "planner": planner, "reminders": reminder_stats,
+            "research": research_stats, "assistance": _assistance(home, start, now)}

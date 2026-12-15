@@ -117,6 +117,7 @@ def register_channel_tools(
 
     registry.register(ToolDef(
         name="channel_send_file",
+        discover_when=lambda: active_channel_message.get() is not None,
         description=(
             "Send an existing local file to the user in the active QQ or WeChat conversation; "
             "an image or video arrives as one, anything else as a file. In WeChat, speak instead "

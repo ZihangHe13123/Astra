@@ -406,11 +406,15 @@ export function streamingUpdateToRenderLines(
 
 export type SubmitStreamLifecycle = "preserve" | "clear";
 
+function networkControl(text: string): boolean {
+  return /^\/sandbox\s+(?:network|revoke-network(?:\s+\S+)?)$/i.test(text.trim());
+}
+
 export function submitStreamLifecyclePolicy(
   text: string,
   timelineCommand: ReturnType<typeof resolveTimelineCommand> = resolveTimelineCommand(text, false),
 ): SubmitStreamLifecycle {
-  if (timelineCommand !== null || /^\/(?:cancel|theme|restart|wakeup|yolo|approval|voice|help|memory\s+consolidation)(?:\s|$)/i.test(text.trim())) {
+  if (networkControl(text) || timelineCommand !== null || /^\/(?:cancel|theme|restart|wakeup|yolo|approval|voice|help|memory\s+consolidation)(?:\s|$)/i.test(text.trim())) {
     return "preserve";
   }
   return "clear";
@@ -1309,49 +1313,74 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         }));
         toolResultsRef.current = restoredTools;
         setToolResults(restoredTools);
-        // Unplaced results stay accessible via /tool without inventing a transcript position.
+        // Each restored call goes where the backend places it: after the message shown before it.
         const toolsAfter = new Map<string, ToolResultRecord[]>();
-        savedResults.forEach(({ after_message: place }, index) => {
-          if (typeof place !== "string") return;
-          const group = toolsAfter.get(place);
-          if (group) group.push(restoredTools[index]);
-          else toolsAfter.set(place, [restoredTools[index]]);
+        savedResults.forEach((result, index) => {
+          const record = restoredTools[index];
+          if (!record || typeof result.after_message !== "string") return;
+          toolsAfter.set(result.after_message, [...(toolsAfter.get(result.after_message) ?? []), record]);
         });
-
+        const restoredCalls = (place: string) => (toolsAfter.get(place) ?? []).map((tool) => ({ tool }));
+        // A reply saved with no words of its own only made calls: they are its lines.
+        const wordless = (m: { role: string; content: string }) => m.role === "assistant" && !String(m.content ?? "").trim();
+        const restoredPieces = [
+          ...restoredCalls(""),
+          ...event.messages.flatMap((m) => [
+            ...((m.role === "user" || m.role === "reasoning" || m.role === "assistant" || m.role === "system") && !wordless(m)
+              ? [{ m }] : []),
+            ...(typeof m.id === "string" ? restoredCalls(m.id) : []),
+          ]),
+        ];
+        const visibleMessages = restoredPieces.flatMap((piece) => "m" in piece ? [piece.m] : []);
         timeRailCursorRef.current.reset();
+        const decoratedMessages = visibleMessages.map((m: any, index: number) => {
+          const timestamp = typeof m.timestamp === "number"
+            && Number.isFinite(m.timestamp)
+            && m.timestamp > 0
+            ? m.timestamp * 1000
+            : undefined;
+          const rail = timelineVisibleRef.current
+            ? timeRailCursorRef.current.next(
+                m.role,
+                timestamp,
+                railLayout(m.role as Role),
+              )
+            : undefined;
+          return {
+            message: {
+              role: m.role,
+              content: m.content,
+              timestamp,
+              id: index + 1,
+            } as ChatMessage,
+            rail,
+          };
+        });
+        // A restored conversation is spaced as a live one: the rail runs through a turn, and
+        // a clear line parts one turn from the next.
         const restoredFlow = new TranscriptFlow();
         const spaced: (
           | { kind: "message"; message: ChatMessage; rail?: TimeRail; lead: FlowGap }
           | { kind: "tool"; tool: ToolResultRecord; first: boolean; rail?: TimeRail; lead: FlowGap }
         )[] = [];
-        const appendCalls = (place: string) => {
-          for (const tool of toolsAfter.get(place) ?? []) {
+        let decorated = 0;
+        for (const piece of restoredPieces) {
+          if ("tool" in piece) {
+            // A saved call has no time of its own: the rail runs past it without a label.
             const first = restoredFlow.previous !== "tool";
             const rail = timelineVisibleRef.current ? { ...railLayout("tool"), label: "", kind: "relative" as const } : undefined;
-            spaced.push({ kind: "tool", tool, first, rail, lead: restoredFlow.before("tool") });
+            spaced.push({ kind: "tool", tool: piece.tool, first, rail, lead: restoredFlow.before("tool") });
+            continue;
           }
-        };
-
-        appendCalls("");
-        event.messages.forEach(({ id, role, content, timestamp: seconds }, index) => {
-          if (role === "user" || role === "system" || role === "reasoning" || (role === "assistant" && content?.trim())) {
-            const timestamp = typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
-              ? seconds * 1000 : undefined;
-            const rail = timelineVisibleRef.current
-              ? timeRailCursorRef.current.next(role, timestamp, railLayout(role)) : undefined;
-            if (role !== "reasoning" || showReasoningRef.current) {
-              const item = role === "system" ? noticeItem(content) : role;
-              spaced.push({
-                kind: "message", message: { role, content, timestamp, id: index + 1 },
-                rail: role === "system" && timelineVisibleRef.current
-                  ? { ...railLayout("assistant"), label: "", kind: "relative" } : rail,
-                lead: restoredFlow.before(item),
-              });
-            }
-          }
-          // Calls keep their place even if a wordless or hidden message adds no lines.
-          if (id) appendCalls(id);
-        });
+          const entry = decoratedMessages[decorated++];
+          if (!entry || entry.message.role === "reasoning" && !showReasoningRef.current) continue;
+          const notice = entry.message.role === "system";
+          const item: FlowItem = notice ? noticeItem(entry.message.content) : entry.message.role as FlowItem;
+          const rail = notice && timelineVisibleRef.current
+            ? { ...railLayout("assistant"), label: "", kind: "relative" as const }
+            : entry.rail;
+          spaced.push({ kind: "message", message: entry.message, rail, lead: restoredFlow.before(item) });
+        }
         const restored = restoreRecentHistory(
           spaced,
           MAX_RESTORED_RENDER_LINES,
@@ -2256,7 +2285,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       return;
     }
     const timelineCommand = resolveTimelineCommand(text, timelineVisibleRef.current);
-    const controlWhileBusy = /^\/(?:cancel|theme|timeline|reconnect|restart|wakeup|yolo|approval|voice|help|memory\s+consolidation)(?:\s|$)/i.test(trimmedText);
+    const controlWhileBusy = networkControl(trimmedText) || /^\/(?:cancel|theme|timeline|reconnect|restart|wakeup|yolo|approval|voice|help|memory\s+consolidation)(?:\s|$)/i.test(trimmedText);
     const streamLifecycle = submitStreamLifecyclePolicy(text, timelineCommand);
     if (busyRef.current && !controlWhileBusy) {
       // Auto-steering: send as a normal message; the backend routes it
@@ -2379,8 +2408,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
             "Esc Esc on an empty composer opens saved prompts and branches.",
             "/approval manual|auto|yolo|status works during replies. Ctrl+Y also works in approval panels.",
             `CHAT     /image  /bar  /minimal${localMode ? `  ${localMode.command}` : ""}  /reset  /compress  /undo  /retry  /changes  /think`,
-            "MODEL    /model  /connect  /persona",
-            "TOOLS    /search  /tool  /doc  /memory  /skills  /learn  /tools  /browser  /computer  /conclave",
+            "MODEL    /model  /effort  /connect  /persona",
+            "TOOLS    /ptc  /search  /tool  /doc  /memory  /skills  /learn  /tools  /browser  /computer  /conclave",
+            "MEMORY   /memory wiki status  /memory wiki pages  /memory consolidation status",
             "SESSION  /tasks  /resume  /cancel  /session  /handoff",
             "CAPTURE  /appshot status · shortcut · enable · disable",
             "DISPLAY  /theme  /timeline  /voice",

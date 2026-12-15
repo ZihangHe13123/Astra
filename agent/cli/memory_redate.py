@@ -71,7 +71,7 @@ def _plan(
     changes, missing = [], []
     now = datetime.now(timezone.utc)
     for row in db.execute(
-        "SELECT * FROM memory_records WHERE status = 'active' AND source_message_id GLOB 'archive:*' ORDER BY id"
+        "SELECT * FROM memory_records WHERE status = 'active' AND kind != 'page' AND source_message_id GLOB 'archive:*' ORDER BY id"
     ):
         source = row["source_message_id"].removeprefix("archive:")
         if not source.isascii() or not source.isdecimal():

@@ -7,6 +7,7 @@ export type Preferences = { theme: string; drafts: Record<string, string>; attac
 export type DesktopEvent = { removed: string } | { runtime: string; revision: number; event: UIEvent } | { refresh: true } | { appshot: { connection: string; enabled: boolean } }
   /** A session the window did not open: the personal thread, started (again) by the background host. */
   | { opened: SessionState }
+  | { locatePersonal: string }
   /** On a phone: whether the Mac can be reached (it may be asleep, closed, or off the tailnet). */
   | { link: "online" | "offline" };
 /** The personal thread's session name (specs/personal-thread.md); the background host holds it. */
@@ -15,8 +16,8 @@ export const PERSONAL_SESSION = "personal";
 export const PERSONAL_PEER_NAME = "个人对话";
 export type Bootstrap = { sessions: SessionState[]; active: string; workspace: string; preferences: Preferences; appshot: { connection: string; enabled: boolean };
   /** Told once, to the window that loads next: a wipe that left something, and why. */
-  notice?: string };
-export type CommandDescription = { id: string; command: string; description: string; takes_args: boolean; group: string; options: { command: string; description: string; completion: string; submitValue?: string }[] };
+  notice?: string; locatePersonal?: string };
+export type CommandDescription = { id: string; command: string; description: string; takes_args: boolean; group: string; options: { command: string; description: string; completion: string; submitValue?: string; argsRequired?: boolean }[] };
 import type { PhoneAction, PhoneNotificationState, PhoneStatus } from "./phone-protocol.js";
 export interface DesktopBridge {
   /** Set on a paired phone, where the window runs over the gateway and Mac-only actions are unavailable. */
@@ -33,9 +34,13 @@ export interface DesktopBridge {
   select(id: string): Promise<void>;
   close(id: string): Promise<void>;
   send(id: string, command: UIEvent): Promise<void>;
+  permissions?(runtime: string, request: import("./permissions-protocol.js").PermissionRequest): Promise<import("./permissions-protocol.js").PermissionReply>;
   query(method: string, params?: Record<string, unknown>, runtime?: string): Promise<any>;
   /** The person's change to a scheduled job (pause, resume, remove, run, read) or to the quiet hours. */
-  jobs(action: "followups-mode" | "followups-research" | "followups-model" | "followups-reasoning" | "followups-allow" | "followups-revoke" | "followups-dismiss" | "pause" | "resume" | "remove" | "run" | "read" | "quiet" | "model", value?: string, extra?: string): Promise<any>;
+  jobs(action: "followups-mode" | "followups-research" | "followups-model" | "followups-reasoning" | "followups-allow" | "followups-revoke" | "followups-dismiss"
+    | "followups-assistance" | "followups-assistance-web" | "followups-executor" | "followups-executor-allow" | "followups-executor-revoke" | "followups-read-result"
+    | "followups-assistance-projects" | `followups-suggestion-${"open" | "later" | "weekend" | "ignore" | "decline" | "continue" | "archive-delete"}`
+    | "pause" | "resume" | "remove" | "run" | "read" | "quiet" | "model", value?: string, extra?: string): Promise<any>;
   /** The person's change to their memory: core entries (add, edit, remove), saved memories (forget, correct), proposals. */
   memory(action: "core-add" | "core-edit" | "core-remove" | "forget" | "correct" | "standing" | "accept" | "dismiss", ...values: string[]): Promise<string>;
   /** The person's daily model budget ("off", a token count or an amount like ¥5) and per-million prices. */

@@ -52,7 +52,7 @@ class DarwinProcesses:
         return counts[0] - counts[1]
 
     def drain(self, coalition, *, keep=0):
-        if sys.platform != "darwin":
+        if sys.platform == "win32":
             raise OSError("Native coalition cleanup requires macOS")
         if not coalition or coalition <= 1 or self.coalition(os.getpid()) == coalition and keep != os.getpid():
             raise ValueError("Missing exclusive Native process ownership")
@@ -93,7 +93,7 @@ def _launchctl(*args):
 
 
 def _domain():
-    if sys.platform != "darwin":
+    if sys.platform == "win32":
         raise OSError("Native launchd domains require macOS")
     gui = f"gui/{os.getuid()}"
     return gui if _launchctl("print", gui).returncode == 0 else f"user/{os.getuid()}"
@@ -105,7 +105,7 @@ def _peer_pid(channel):
 
 
 def _serve(folder: Path, address: str, parent: int, version: int):
-    if sys.platform != "darwin":
+    if sys.platform == "win32":
         raise OSError("Native job handoff requires macOS")
     kernel = DarwinProcesses()
     mine = os.getpid()
@@ -129,7 +129,7 @@ def _serve(folder: Path, address: str, parent: int, version: int):
 
 
 def _serve_request(folder, request, source, kernel, group, parent, version):
-    if sys.platform != "darwin":
+    if sys.platform == "win32":
         raise OSError("Native job limits require macOS")
     import resource
 
@@ -140,6 +140,11 @@ def _serve_request(folder, request, source, kernel, group, parent, version):
             if limit is not None:
                 resource.setrlimit(which, (limit, limit + (which == resource.RLIMIT_CPU)))
 
+    if request.get("terminal") or request.get("rpc"):
+        serve = _serve_rpc if request.get("rpc") else _serve_terminal
+        code = serve(folder, request, kernel, group, parent, version, limits)
+        _publish(folder / "done", {"exit": code})
+        return
     with selectors.DefaultSelector() as readers:
         child = subprocess.Popen(
             request["argv"],
@@ -173,6 +178,147 @@ def _serve_request(folder, request, source, kernel, group, parent, version):
     _publish(folder / "done", {"exit": child.returncode})
 
 
+def _serve_terminal(folder, request, kernel, group, parent, version, limits):
+    if sys.platform == "win32":
+        raise OSError("Native terminal ownership requires macOS")
+    import fcntl
+    import select
+    import termios
+
+    with ExitStack() as held:
+        master, slave = os.openpty()
+        held.callback(os.close, master)
+        os.set_blocking(master, False)
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+        attrs[1] &= ~termios.ONLCR
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        termios.tcsetwinsize(slave, (24, 120))
+
+        def setup():
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            limits()
+
+        try:
+            child = subprocess.Popen(
+                request["argv"],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                close_fds=True,
+                start_new_session=True,
+                preexec_fn=setup,
+                cwd=request["cwd"],
+                env=request["env"],
+            )
+        finally:
+            os.close(slave)
+        try:
+            incoming = os.open(folder / "stdin", os.O_RDONLY | os.O_NONBLOCK)
+            held.callback(os.close, incoming)
+            outgoing = os.open(folder / "stdout", os.O_WRONLY | os.O_NONBLOCK)
+            held.callback(os.close, outgoing)
+            to_shell, to_owner = bytearray(), bytearray()
+            while child.poll() is None and not (folder / "stop").exists() and kernel.version(parent) == version:
+                reads = ([master] if len(to_owner) < 65536 else []) + ([incoming] if len(to_shell) < 65536 else [])
+                writes = ([outgoing] if to_owner else []) + ([master] if to_shell else [])
+                ready, writable, _ = select.select(reads, writes, [], 0.025)
+                if master in ready:
+                    try:
+                        to_owner.extend(os.read(master, 8192))
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            raise
+                if incoming in ready:
+                    to_shell.extend(os.read(incoming, 4096))
+                if outgoing in writable:
+                    del to_owner[: os.write(outgoing, to_owner[:4096])]
+                if master in writable:
+                    del to_shell[: os.write(master, to_shell[:4096])]
+        finally:
+            kernel.drain(group, keep=os.getpid())
+            child.wait(timeout=5)
+        return child.returncode
+
+
+def _serve_rpc(folder, request, kernel, group, parent, version, limits):
+    if sys.platform == "win32":
+        raise OSError("Native RPC ownership requires macOS")
+    import select
+
+    with ExitStack() as held:
+        incoming = os.open(folder / "stdin", os.O_RDONLY | os.O_NONBLOCK)
+        held.callback(os.close, incoming)
+        outgoing = os.open(folder / "stderr", os.O_WRONLY | os.O_NONBLOCK)
+        held.callback(os.close, outgoing)
+        child = subprocess.Popen(
+            request["argv"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+            start_new_session=True,
+            preexec_fn=limits if request["cpu"] or request["memory"] else None,
+            cwd=request["cwd"],
+            env=request["env"],
+        )
+        assert child.stdin is not None and child.stderr is not None
+        source, sink = held.enter_context(child.stderr), held.enter_context(child.stdin)
+        source_fd, sink_fd = source.fileno(), sink.fileno()
+        try:
+            os.set_blocking(source_fd, False)
+            os.set_blocking(sink_fd, False)
+            to_child, to_owner = bytearray(), bytearray()
+            output_open = True
+            while child.poll() is None or output_open or to_owner:
+                if (folder / "stop").exists() or kernel.version(parent) != version:
+                    break
+                if not sink.closed and child.returncode is not None:
+                    sink.close()
+                if not sink.closed and not to_child and (folder / "stdin-eof").exists():
+                    # The marker follows the last write. Drain bytes already in
+                    # the FIFO before closing the child's input.
+                    try:
+                        to_child.extend(os.read(incoming, 65536))
+                    except BlockingIOError:
+                        pass
+                    if not to_child:
+                        sink.close()
+                reads = []
+                if output_open and len(to_owner) < 65536:
+                    reads.append(source_fd)
+                if not sink.closed and len(to_child) < 65536:
+                    reads.append(incoming)
+                writes = [outgoing] if to_owner else []
+                if not sink.closed and to_child:
+                    writes.append(sink_fd)
+                ready, writable, _ = select.select(reads, writes, [], 0.025)
+                if source_fd in ready:
+                    data = os.read(source_fd, 65536)
+                    if data:
+                        to_owner.extend(data)
+                    else:
+                        output_open = False
+                if incoming in ready:
+                    to_child.extend(os.read(incoming, 65536))
+                if outgoing in writable:
+                    try:
+                        del to_owner[:os.write(outgoing, to_owner)]
+                    except BlockingIOError:
+                        pass
+                if sink_fd in writable:
+                    try:
+                        del to_child[:os.write(sink_fd, to_child)]
+                    except BlockingIOError:
+                        pass
+                    except BrokenPipeError:
+                        sink.close()
+        finally:
+            kernel.drain(group, keep=os.getpid())
+            child.wait(timeout=5)
+        return child.returncode
+
+
 def _copy_ready(readers):
     for entry, _ in readers.select(0.025):
         data = os.read(entry.fd, 65536)
@@ -180,6 +326,108 @@ def _copy_ready(readers):
             entry.data.write(data)
         else:
             readers.unregister(entry.fd)
+
+
+class TerminalChannel:
+    """Private FIFOs between the launchd PTY owner and its live caller."""
+
+    def __init__(self, incoming, emit, capacity):
+        self.capacity = capacity
+        self.incoming = incoming
+        self.emit = emit
+        self.pending = b""
+        self.fds = {}
+        self.coalition = None
+
+    def open(self, folder, stack):
+        if sys.platform == "win32":
+            raise OSError("Native terminal pipes require macOS")
+        for key in ("stdin", "stdout", "stderr"):
+            path = folder / key
+            os.mkfifo(path, 0o600)
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            self.fds[key] = fd
+
+    def pump(self):
+        import queue
+
+        if not self.pending:
+            try:
+                self.pending = self.incoming.get_nowait()
+            except queue.Empty:
+                pass
+        if self.pending:
+            try:
+                written = os.write(self.fds["stdin"], self.pending[:4096])
+                self.pending = self.pending[written:]
+            except BlockingIOError:
+                pass
+        for key in ("stdout", "stderr"):
+            while (room := self.capacity()) > 0:
+                try:
+                    data = os.read(self.fds[key], min(room, 65536))
+                except BlockingIOError:
+                    break
+                if not data:
+                    break
+                self.emit(data)
+
+
+class RpcChannel:
+    """Raw PTC bytes between the launchd worker and its authenticated owner."""
+
+    folder: Path
+    fds: dict[str, int]
+
+    def __init__(self, incoming, emit, capacity, on_started):
+        self.incoming = incoming
+        self.emit = emit
+        self.capacity = capacity
+        self.on_started = on_started
+        self.pending = b""
+        self.eof = False
+
+    def open(self, folder, stack):
+        if sys.platform == "win32":
+            raise OSError("Native RPC pipes require macOS")
+        self.folder = folder
+        self.fds = {}
+        for key in ("stdin", "stderr"):
+            path = folder / key
+            os.mkfifo(path, 0o600)
+            fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            stack.callback(os.close, fd)
+            self.fds[key] = fd
+
+    def pump(self, *, final=False):
+        import queue
+
+        if not final and not self.eof:
+            if not self.pending:
+                try:
+                    pending = self.incoming.get_nowait()
+                except queue.Empty:
+                    pending = b""
+                if pending is None:
+                    (self.folder / "stdin-eof").touch()
+                    self.eof = True
+                else:
+                    self.pending = pending
+            if self.pending:
+                try:
+                    written = os.write(self.fds["stdin"], self.pending[:65536])
+                    self.pending = self.pending[written:]
+                except BlockingIOError:
+                    pass
+        while (room := 65536 if final else self.capacity()) > 0:
+            try:
+                data = os.read(self.fds["stderr"], min(room, 65536))
+            except BlockingIOError:
+                break
+            if not data:
+                break
+            self.emit(data)
 
 
 def run(
@@ -194,10 +442,14 @@ def run(
     memory_mb=None,
     stop=None,
     on_output=None,
+    terminal=None,
+    rpc=None,
     authorize=None,
 ) -> tuple[int, bytes, bytes, bool]:
-    if sys.platform != "darwin":
+    if sys.platform == "win32":
         raise OSError("Native launchd jobs require macOS")
+    if terminal is not None and rpc is not None:
+        raise ValueError("Native terminal and RPC modes are mutually exclusive")
     kernel = DarwinProcesses()
     label = "org.astra.native." + uuid.uuid4().hex
     domain = _domain()
@@ -216,6 +468,8 @@ def run(
                     "argv": argv,
                     "cwd": str(cwd),
                     "env": env,
+                    "terminal": terminal is not None,
+                    "rpc": rpc is not None,
                     "cpu": cpu,
                     "memory": memory_mb * 1024**2 if memory_mb is not None else None,
                 }
@@ -232,6 +486,10 @@ def run(
         server.bind(address)
         server.listen(1)
         server.settimeout(5)
+        if terminal is not None:
+            terminal.open(folder, handles)
+        elif rpc is not None:
+            rpc.open(folder, handles)
         plist = folder / "launch.plist"
         plist.write_bytes(
             plistlib.dumps(
@@ -261,6 +519,12 @@ def run(
         decoders = {key: codecs.getincrementaldecoder("utf-8")(errors="replace") for key in buffers}
 
         def output(final=False):
+            if terminal is not None:
+                terminal.pump()
+                return
+            if rpc is not None:
+                rpc.pump(final=final)
+                return
             for key, buf in buffers.items():
                 path = folder / key
                 if path.exists():
@@ -300,6 +564,8 @@ def run(
             ):
                 raise RuntimeError("Cannot verify the launchd job's private resource coalition")
             group = expected
+            if terminal is not None:
+                terminal.coalition = group
             if stop and stop.is_set():
                 raise InterruptedError("Native launch cancelled")
             with server.accept()[0] as channel:
@@ -311,11 +577,14 @@ def run(
                     raise InterruptedError("Native launch cancelled")
                 if socket.send_fds(channel, [b"G"], [metadata.fileno(), source.fileno()]) != 1:
                     raise RuntimeError("Native job handoff was interrupted")
+            if rpc is not None:
+                rpc.on_started()
             started = time.monotonic()
             expired = False
             stopping = None
             while not (folder / "done").exists():
-                output()
+                if rpc is None:
+                    output()
                 expired = expired or (timeout is not None and time.monotonic() - started >= timeout)
                 if expired or stop and stop.is_set():
                     if stopping is None:
@@ -323,6 +592,8 @@ def run(
                         (folder / "stop").touch()
                     if time.monotonic() - stopping > 10:
                         raise RuntimeError("Native worker did not confirm cancellation")
+                if rpc is not None and stopping is None:
+                    output()
                 if kernel.coalition(pid) != group and not (folder / "done").exists():
                     raise RuntimeError("Native worker stopped before confirming the result")
                 time.sleep(0.02)
@@ -332,7 +603,8 @@ def run(
             output(final=True)
             return result["exit"], bytes(buffers["stdout"]), bytes(buffers["stderr"]), expired
         finally:
-            (folder / "stop").touch(exist_ok=True)
+            if rpc is None:
+                (folder / "stop").touch(exist_ok=True)
             try:
                 if registered:
                     unloaded = _launchctl("bootout", job)

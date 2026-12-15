@@ -39,7 +39,7 @@ def test_frontends_share_expansion_and_preserve_arguments(command, kind):
 @pytest.mark.parametrize("command", [
     "/learn history", "/learn undo sl_example", "/learn migrate", "/memory inspect", "/memory correct id replacement",
     "/skills show x", "/skills create --template x y", "/doctor --raw computer", "/diagnostics json",
-    "/diagnostics --raw tasks", "/handoff --raw Windows notes", "/conclave config", "/mode high", "/cancel",
+    "/diagnostics --raw tasks", "/handoff --raw Windows notes", "/conclave config", "/effort high", "/cancel",
 ])
 def test_exact_commands_do_not_start_model_work(command):
     assert workflow_message(command) is None

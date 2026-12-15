@@ -8,15 +8,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..session_recall import CJK_PAIRS_TABLE, CJK_PAIRS_THROUGH
+from ..session_recall import CJK_PAIRS_TABLE, CJK_PAIRS_THROUGH, SessionRecall, _hidden_clause
 from .models import (
     EvidenceResult,
     MemoryChainNote,
     RecommendationCandidate,
     SourceLocator,
     SourceResult,
+    WikiCitationNote,
 )
-from .sqlite_reader import observe_stage, open_readonly, set_read_window
+from .sqlite_reader import observe_stage, open_readonly, remaining_read_ms, set_read_window
 from .lexical import LexicalQuery, PairIndex, idf_enabled
 from .query import QueryPlan
 from .workspace import WorkspaceIdentity
@@ -154,15 +155,12 @@ def _candidate_pool_limit(active_count: int) -> int:
     )
 
 
-def _eligible_rows(
-    rows: Sequence[sqlite3.Row],
-    workspace: WorkspaceIdentity,
-    current_session_id: str,
-    current_message_id: int | None,
-    active_fingerprints: frozenset[str],
-    *,
-    relevance: bool,
+def _prepare_rows(
+    rows: Sequence[sqlite3.Row], workspace: WorkspaceIdentity, *,
+    current_session_id: str = "", current_message_id: int | None = None,
+    active_fingerprints: frozenset[str] | None = None,
 ) -> list[_PreparedSessionRow]:
+    """Deduplicate and assign workspace tiers without changing the pool order."""
     unique: dict[tuple[str, int], _PreparedSessionRow] = {}
     for row in rows:
         identity = (str(row["session_id"]), int(row["id"]))
@@ -174,7 +172,7 @@ def _eligible_rows(
         ):
             continue
         content = str(row["content"] or "")
-        if content_fingerprint(content) in active_fingerprints:
+        if active_fingerprints is not None and content_fingerprint(content) in active_fingerprints:
             continue
         tier = _workspace_tier(
             workspace,
@@ -196,6 +194,21 @@ def _eligible_rows(
             workspace_tier=tier,
         )
 
+    return list(unique.values())
+
+
+def _eligible_rows(
+    rows: Sequence[sqlite3.Row],
+    workspace: WorkspaceIdentity,
+    current_session_id: str,
+    current_message_id: int | None,
+    active_fingerprints: frozenset[str],
+    *,
+    relevance: bool,
+) -> list[_PreparedSessionRow]:
+    prepared = _prepare_rows(rows, workspace, current_session_id=current_session_id,
+                             current_message_id=current_message_id, active_fingerprints=active_fingerprints)
+
     def ordering(row: _PreparedSessionRow) -> tuple[object, ...]:
         private_identity = _identity(row.session_id, row.id)
         if relevance:
@@ -207,7 +220,7 @@ def _eligible_rows(
             )
         return (row.workspace_tier, -row.timestamp, private_identity)
 
-    return sorted(unique.values(), key=ordering)[:_CHANNEL_LIMIT]
+    return sorted(prepared, key=ordering)[:_CHANNEL_LIMIT]
 
 
 def _bounded_text(value: object, limit: int) -> str:
@@ -683,30 +696,12 @@ class SessionRecommendationSource:
         lexical: LexicalQuery | None = None,
     ) -> list[sqlite3.Row]:
         lexical = lexical or LexicalQuery.from_text(query, use_switches=True)
-        terms = lexical.terms
-        if not terms:
+        if not lexical.terms:
             return []
-        mask, term_params = lexical.mask_sql("m.content")
-        anchors, anchor_params = lexical.bind_anchor_sql(connection, "m.content"), ()
-        minimum = lexical.minimum
         pool_limit = _candidate_pool_limit(len(active_fingerprints))
         guards, _ = self._pool_guards()
         # A self-hit must not consume a pool slot or suppress partial matches.
         guards += " AND m.id != ? "
-        from_clause = "messages AS m"
-        fts_guard = ""
-        fts_params: tuple[str, ...] = ()
-        long_terms = tuple(term for term in terms if len(term) >= 3)
-        anchor_query = lexical.anchor_fts_query()
-        if anchor_query or len(terms) - len(long_terms) < minimum:
-            # Fewer short terms than the required coverage means every valid
-            # row must contain an indexed term: this prefilter loses no hits.
-            from_clause += " JOIN messages_fts ON messages_fts.rowid = m.id"
-            fts_guard = " AND messages_fts MATCH ? "
-            # A required indexed target is more selective than common CJK
-            # grams, and already implies a query-term match.
-            fts_params = (anchor_query or " OR ".join(f'"{term}"' for term in long_terms),)
-
         pools = [""]
         pool_params: list[object] = [pool_limit]
         if has_workspace_key and workspace.key:
@@ -720,7 +715,60 @@ class SessionRecommendationSource:
             placeholders = ", ".join("?" for _ in inferred_ids)
             pools.append(f"AND session_id IN ({placeholders})")
             pool_params.extend((*inferred_ids, pool_limit))
-        indexed_masks, indexed_params = lexical.indexed_masks_sql("messages_fts", _pair_index(connection))
+        return self._coverage_rows(connection, lexical, lexical.minimum, guards, (current_message_id or 0,),
+                                   pools, pool_params, has_workspace_key=has_workspace_key)
+
+    @staticmethod
+    def _search_filters(source_type: str, hide: frozenset[int]) -> tuple[str, tuple[int, ...]]:
+        hidden, ids = _hidden_clause("m.id", hide)
+        predicate = SessionRecall._source_filter_sql(source_type)
+        return f" AND EXISTS (SELECT 1 FROM sessions AS s WHERE s.id = m.session_id AND {predicate}){hidden}", ids
+
+    def search(
+        self, plan: QueryPlan, workspace: WorkspaceIdentity, source_type: str, hide: frozenset[int],
+        *, deadline: float, limit: int, minimum: int | None = None,
+    ) -> SourceResult:
+        """Read a single ranked global pool for the explicit conversation tool."""
+        with open_readonly(self._database_path, remaining_read_ms(deadline)) as db:
+            set_read_window(db, plan.cutoff, plan.time_start, plan.time_end)
+            columns = _validate_schema(db)
+            guards, _ = self._pool_guards()
+            filters, ids = self._search_filters(source_type, hide)
+            guards += filters
+            lexical = LexicalQuery.from_text(plan.query, use_switches=True)
+            if idf_enabled():
+                lexical = lexical.with_idf(db, "messages AS m", "m.content",
+                                           f"m.role IN ('user', 'assistant') {guards}", ids)
+            rows = self._coverage_rows(db, lexical, lexical.minimum if minimum is None else minimum,
+                                       guards, ids, [""], [limit], has_workspace_key="workspace_key" in columns)
+            # The enrichment join need not retain the order of its VALUES input.
+            rows.sort(key=lambda row: (row["native_query_rank"], -row["timestamp"], -row["id"]))
+            candidates = self._candidates(_prepare_rows(rows, workspace), workspace, limit=limit)
+            remaining_read_ms(deadline)
+            return SourceResult("available", relevance=candidates, lexical=lexical)
+
+    def _coverage_rows(
+        self, connection: sqlite3.Connection, lexical: LexicalQuery, minimum: int,
+        guards: str, guard_params: tuple[object, ...], pools: Sequence[str], pool_params: Sequence[object],
+        *, has_workspace_key: bool,
+    ) -> list[sqlite3.Row]:
+        terms = lexical.terms
+        mask, term_params = lexical.mask_sql("m.content")
+        anchors, anchor_params = lexical.bind_anchor_sql(connection, "m.content"), ()
+        from_clause = "messages AS m"
+        fts_guard = ""
+        fts_params: tuple[str, ...] = ()
+        long_terms = tuple(term for term in terms if len(term) >= 3)
+        anchor_query = lexical.anchor_fts_query()
+        if anchor_query or len(terms) - len(long_terms) < minimum:
+            # Fewer short terms than the required coverage means every valid
+            # row must contain an indexed term: this prefilter loses no hits.
+            from_clause += " JOIN messages_fts ON messages_fts.rowid = m.id"
+            fts_guard = " AND messages_fts MATCH ? "
+            # A required indexed target is more selective than common CJK
+            # grams, and already implies a query-term match.
+            fts_params = (anchor_query or " OR ".join(f'"{term}"' for term in long_terms),)
+        indexed_masks, indexed_params = lexical.indexed_masks_sql("messages_fts", _pair_index(connection), minimum=minimum)
         if indexed_masks:
             from_clause = "query_masks AS q JOIN messages AS m ON m.id = q.id"
             mask, term_params = "q.query_match_mask", ()
@@ -751,7 +799,7 @@ class SessionRecommendationSource:
             "covered AS MATERIALIZED ("
             f"SELECT *, -({lexical.coverage_sql('query_match_mask')}) AS native_query_rank FROM matched "
             f"WHERE ({lexical.count_sql('query_match_mask')}) >= ?) " + pool_sql,
-            (*indexed_params, *term_params, *fts_params, current_message_id or 0, *anchor_params, minimum, *pool_params),
+            (*indexed_params, *term_params, *fts_params, *guard_params, *anchor_params, minimum, *pool_params),
         ).fetchall()
         return self._enrich_seed_rows(
             connection,
@@ -1014,7 +1062,7 @@ class SessionRecommendationSource:
     @staticmethod
     def _candidates(
         rows: Sequence[_PreparedSessionRow],
-        workspace: WorkspaceIdentity,
+        workspace: WorkspaceIdentity, *, limit: int = _CHANNEL_LIMIT,
     ) -> tuple[RecommendationCandidate, ...]:
         candidates: list[RecommendationCandidate] = []
         for row in rows:
@@ -1042,12 +1090,12 @@ class SessionRecommendationSource:
                     project_label=workspace.label if tier < 2 else "",
                 )
             )
-            if len(candidates) >= _CHANNEL_LIMIT:
+            if len(candidates) >= limit:
                 break
         return tuple(candidates)
 
     def open(self, locator: SourceLocator, window: int, plan: QueryPlan | None = None, *,
-             notes: tuple[MemoryChainNote, ...] = ()) -> EvidenceResult:
+             notes: tuple[MemoryChainNote, ...] = (), wiki_notes: tuple[WikiCitationNote, ...] = ()) -> EvidenceResult:
         empty = EvidenceResult(
             source="session",
             trust_label="historical_context",
@@ -1094,9 +1142,10 @@ class SessionRecommendationSource:
                 items = [f"{row['role']}: {str(row['content'] or '')[:_MAX_EVIDENCE_CONTENT_CHARS]}" for row in rows]
         except (FileNotFoundError, _IncompatibleSchema, sqlite3.DatabaseError):
             return empty
-        if notes and anchor["role"] == "user":
+        if wiki_notes or (notes and anchor["role"] == "user"):
             from .memory_chains import opened_lines
-            items[len(before)] = "\n".join([items[len(before)], *opened_lines(notes)])
+            memory_notes = notes if anchor["role"] == "user" else ()
+            items[len(before)] = "\n".join([items[len(before)], *opened_lines(memory_notes, wiki_notes)])
         return EvidenceResult(
             source="session",
             trust_label="historical_context",

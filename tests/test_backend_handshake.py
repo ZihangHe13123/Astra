@@ -94,8 +94,17 @@ def test_script_handshake_precedes_blocked_optional_import(cold_backend_source, 
             assert entered.exists(), diagnostic.read_text(encoding="utf-8")
             seen = events()
             assert [event["type"] for event in seen] == ["backend_hello"], "protocol must connect while optional imports are still blocked"
-            assert seen[0] == {"type": "backend_hello", "protocol_version": 1,
-                               "capabilities": ["ui_queries", "session_ownership", "gui_ready", "response_versions"]}
+            assert seen[0] == {
+                "type": "backend_hello",
+                "protocol_version": 1,
+                "capabilities": [
+                    "ui_queries",
+                    "session_ownership",
+                    "gui_ready",
+                    "response_versions",
+                    "desktop_permissions",
+                ],
+            }
             release.touch()
             if release_action == "continue":
                 deadline = time.monotonic() + 20

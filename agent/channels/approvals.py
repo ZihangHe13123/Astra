@@ -79,9 +79,241 @@ _DESKTOP_DRAFT = "无法在当前聊天中完整展示这份草稿。请在桌�
 _CREDENTIAL_WARNING = "此操作可能向外发送凭证，请核对接收方。"
 
 
+# Approval summaries may quote a shell, a Windows command or ordinary prose.
+# Work on spans so surrounding quoting, line breaks and non-credential text survive.
+_CURL_NAME = re.compile(r"\bcurl(?:\.exe)?\b", re.I | re.ASCII)
+# Only switches without their own argument can precede u/U in one word.
+_CURL_FLAGS = r"(?<!\S)(?:--(?:proxy-user|user)(?:=|(?=\s|$))|-[012346aBfgGiIjJklLMnNOpqRsSvVZ#]*[uU])"
+_CURL_OPTION = re.compile(_CURL_FLAGS)
+_CURL_CONFIG_FLAG = re.compile(r"(?<!\S)(?:-K|--config(?:=|(?=\s|$)))")
+_CURL_STDIN_ARG = r"(?<!\S)(?:-K[ \t]*|--config(?:[ \t]+|=))-(?=[\s<]|$)"
+_CURL_CONFIG_FIELD = r"[ \t]*(?:--)?(?:proxy-)?user(?:[ \t]*[=:][ \t]*|[ \t]+)(?=\S)"
+_CURL_CONFIG_USER = re.compile("^" + _CURL_CONFIG_FIELD, re.I | re.M)
+_CURL_CONFIG_OPTIONS = re.compile(
+    rf"(?P<entry>^(?i:{_CURL_CONFIG_FIELD}))|(?P<stdin>{_CURL_STDIN_ARG})"
+    rf"""|(?P<literal>(?<!\S)["'](?=(?i:{_CURL_CONFIG_FIELD})))|{_CURL_FLAGS}""",
+    re.M,
+)
+_CURL_STDIN = re.compile(_CURL_STDIN_ARG)
+_CURL_CONFIG_URL = re.compile(r"""^[ \t]*url[ \t]*=[ \t]*["']?[a-z][a-z0-9+.-]*://""", re.I | re.M)
+_CURL_HERE_STRING = re.compile(r"[ \t]*<<<[ \t]*")
+_CURL_HERE_DOC = re.compile(r"""[ \t]*<<(-?)[ \t]*(["']?)([A-Za-z_][A-Za-z0-9_]*)\2[ \t]*\r?\n""")
+_CURL_SPACE = re.compile(r"(?:\s|\\\r?\n)*")
+_CURL_BARE = re.compile(r"""(?:\\[ \t]|[^\s"'$;&|)\x60]|\$(?![({]|IFS))+""")
+_CURL_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*://", re.I)
+_CURL_UNCLOSED_BOUNDARY = re.compile(r"[\r\n]|[ \t]+(?=[a-z][a-z0-9+.-]*://)", re.I)
+_CURL_DOUBLE_QUOTE_OR_ESCAPE = re.compile(r'["\\]')
+_CURL_QUOTE_LIMIT = 200
+
+
+def _curl_quote(text: str, start: int, *, config: bool) -> str:
+    ch = text[start : start + 1]
+    if ch in {"'", '"'}:
+        return ch
+    return r'\"' if config and text.startswith(r'\"', start) else ""
+
+
+def _closing_curl_quote(text: str, start: int, end: int, quote: str) -> int:
+    if quote != '"':
+        return text.find(quote, start, end)
+    while match := _CURL_DOUBLE_QUOTE_OR_ESCAPE.search(text, start, end):
+        if match[0] == '"':
+            return match.start()
+        start = match.end() + 1
+    return -1
+
+
+def _curl_field(
+    text: str, start: int, *, config=False, limit: int | None = _CURL_QUOTE_LIMIT, username=False,
+) -> tuple[int, int, int]:
+    """Locate the value segment and the next scan position."""
+    quote = _curl_quote(text, start, config=config)
+    if not quote:
+        match = _CURL_BARE.match(text, start)
+        end = match.end() if match else start
+        return start, end, end
+    left = start + len(quote)
+    if limit is None:
+        end = len(text)
+    else:
+        end = min(len(text), left + limit)
+        if username and (colon := text.find(":", left, end)) >= 0:
+            end = min(len(text), colon + 1 + limit)
+    closing = _closing_curl_quote(text, left, min(len(text), end + len(quote)), quote)
+    if closing >= 0:
+        return left, closing, closing + len(quote)
+    if limit is None:
+        end = min(len(text), left + _CURL_QUOTE_LIMIT)
+    # A malformed quote must not consume a later line or an obvious destination.
+    if boundary := _CURL_UNCLOSED_BOUNDARY.search(text, left, end):
+        end = boundary.start()
+    return left, end, end
+
+
+def _curl_password_spans(text, left, end, following, *, quoted, config):
+    spans = [(left, end)] if left < end else []
+    remaining = _CURL_QUOTE_LIMIT - (end - left)
+    while quoted and following > end and remaining > 0 and _curl_quote(text, following, config=config):
+        left, end, following = _curl_field(text, following, config=config, limit=remaining)
+        if left < end:
+            spans.append((left, end))
+            remaining -= end - left
+    return spans, following
+
+
+def _curl_mask_spans(text: str, start: int, *, config=False):
+    if text[start : start + 1] in {"-", "<"}:
+        return [], start
+    left, end, following = _curl_field(text, start, config=config, username=True)
+    if _CURL_SCHEME.match(text, left, end):
+        return [], following
+    colon = text.find(":", left, end)
+    quoted = left > start
+    if colon >= 0:
+        if colon + 1 < end:
+            return _curl_password_spans(text, colon + 1, end, following, quoted=quoted, config=config)
+        user_end = colon
+        password_start = following
+        if quoted and (following == end or not _curl_quote(text, following, config=config)):
+            return ([(left, user_end)] if left < user_end else []), following
+    elif following > end and text.startswith(":", following):
+        # The username and password can have separate quotes.
+        user_end = end
+        password_start = following + 1
+    else:
+        return [], following
+    pw_left, pw_end, following = _curl_field(text, password_start, config=config)
+    if pw_left < pw_end or following > pw_end:
+        spans, following = _curl_password_spans(
+            text, pw_left, pw_end, following, quoted=pw_left > password_start, config=config
+        )
+        if spans:
+            return spans, following
+    return ([(left, user_end)] if left < user_end else []), following
+
+
+def _inline_curl_config(text: str, start: int) -> tuple[int, int, int] | None:
+    """Locate literal stdin config in the supplied text."""
+    if marker := _CURL_HERE_STRING.match(text, start):
+        return _curl_field(text, marker.end(), limit=None)
+    marker = _CURL_HERE_DOC.match(text, start)
+    if marker is None:
+        return None
+    pos = marker.end()
+    while pos < len(text):
+        end = text.find("\n", pos)
+        if end == -1:
+            end = len(text)
+        line = text[pos:end].removesuffix("\r")
+        if (line.lstrip("\t") if marker[1] else line) == marker[3]:
+            return marker.end(), pos, end
+        pos = end + 1
+    return marker.end(), len(text), len(text)
+
+
+def _config_masks(config: str, offset: int):
+    for line in config.splitlines(keepends=True):
+        if entry := _CURL_CONFIG_USER.match(line):
+            spans, _ = _curl_mask_spans(line, entry.end(), config=True)
+            if spans:
+                yield [(offset + left, offset + right) for left, right in spans]
+        offset += len(line)
+
+
+def _hide_curl_users(text: str) -> tuple[str, int]:
+    if _CURL_NAME.search(text) is None:
+        return text, 0
+    config = _CURL_CONFIG_FLAG.search(text) is not None
+    options = _CURL_CONFIG_OPTIONS if config else _CURL_OPTION
+    chunks, copied, hits = [], 0, 0
+    pos = 0
+    while option := options.search(text, pos):
+        pos = option.end()
+        kind = option.lastgroup
+        if kind in {"stdin", "literal"}:
+            payload = (
+                _inline_curl_config(text, pos) if kind == "stdin" else _curl_field(text, pos - 1, limit=None)
+            )
+            if payload is None:
+                continue
+            begin, end, pos = payload
+            masks = _config_masks(text[begin:end], begin)
+        elif kind == "entry":
+            newline = text.find("\n", pos)
+            end = newline if newline >= 0 else len(text)
+            spans, following = _curl_mask_spans(text[pos:end], 0, config=True)
+            masks = ([(pos + left, pos + right) for left, right in spans],)
+            pos += following
+        else:
+            space = _CURL_SPACE.match(text, pos)
+            assert space is not None
+            spans, pos = _curl_mask_spans(text, space.end())
+            masks = (spans,)
+        for spans in masks:
+            if spans:
+                hits += 1
+                for left, right in spans:
+                    chunks.extend((text[copied:left], "…"))
+                    copied = right
+    return "".join([*chunks, text[copied:]]) if hits else text, hits
+
+
+def _curl_destination_lines(text: str) -> set[int]:
+    """Identify URL assignments in literal stdin config or next to a supplied user entry."""
+    starts: set[int] = set()
+    if "://" not in text:
+        return starts
+    for entry in _CURL_CONFIG_USER.finditer(text):
+        if entry.start():
+            previous = text.rfind("\n", 0, entry.start() - 1) + 1
+            if _CURL_CONFIG_URL.match(text, previous):
+                starts.add(previous)
+        newline = text.find("\n", entry.end())
+        if newline >= 0 and _CURL_CONFIG_URL.match(text, newline + 1):
+            starts.add(newline + 1)
+    pos = 0
+    while option := _CURL_STDIN.search(text, pos):
+        pos = option.end()
+        payload = _inline_curl_config(text, pos)
+        if payload is not None:
+            begin, end, pos = payload
+            starts.update(begin + match.start() for match in _CURL_CONFIG_URL.finditer(text[begin:end]))
+    return starts
+
+
+def _mask_assignment_values(text, pattern, replacement):
+    if _CURL_NAME.search(text) is None or _CURL_CONFIG_FLAG.search(text) is None:
+        return pattern.subn(replacement, text)
+    destinations = _curl_destination_lines(text)
+    kept = 0
+
+    def mask(match):
+        nonlocal kept
+        field = match[0]
+        entry = _CURL_CONFIG_USER.match(field)
+        if entry:
+            spans, _ = _curl_mask_spans(field, entry.end(), config=True)
+            if spans and field[spans[0][0]] == "…":
+                kept += 1
+                return field
+        if match.start() in destinations:
+            kept += 1
+            return field
+        return match.expand(replacement)
+
+    masked, matches = pattern.subn(mask, text)
+    return masked, matches - kept
+
+
 def hide_credentials(text: str, *, counts: dict[str, int] | None = None) -> str:
+    text, hits = _hide_curl_users(text)
+    if counts is not None and hits:
+        counts["curl_user"] = counts.get("curl_user", 0) + hits
     for category, pattern, replacement in _HIDE:
-        text, matched = pattern.subn(replacement, text)
+        if category in {"shell_assignment", "dotenv"}:
+            text, matched = _mask_assignment_values(text, pattern, replacement)
+        else:
+            text, matched = pattern.subn(replacement, text)
         if counts is not None and matched:
             counts[category] = counts.get(category, 0) + matched
     return text
@@ -247,6 +479,25 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
     ending = f"\n回复{'，'.join(replies)}；{minutes} 分钟内没回复就不执行。" + footer
     if warning:
         ending = "\n" + warning + ending
+    if request.get("kind") == "native_network":
+        facts = request.get("guard_summary") or request.get("approval_summary")
+        boundary = request.get("approval_boundary")
+        if private and isinstance(facts, str) and facts.strip() and isinstance(boundary, str) and boundary.strip():
+            summary = "\n".join(_display(line) for line in facts.split("\n"))
+            prompt = "\n".join([title, summary, _display(boundary)]) + ending
+            if len(prompt) <= limit and len(prompt.encode("utf-8")) <= _CHAT_PROMPT_BYTES:
+                return prompt, True
+        return "请到桌面核对完整的联网请求，或回复“拒绝”。" + footer, False
+    if "guard_summary" in request:
+        guard = request["guard_summary"]
+        if isinstance(guard, str) and guard.strip():
+            facts = "\n".join(_display(line) for line in guard.split("\n"))
+            prompt = f"需要你批准：{title}\n{facts}" + ending
+            compact = facts + ("\n" + warning if warning else "") + f"\n{minutes} 分钟内回复“同意”或“拒绝”。" + footer
+            for offer in (prompt, compact):
+                if len(offer) <= limit and len(offer.encode("utf-8")) <= _CHAT_PROMPT_BYTES:
+                    return offer, True
+        return "当前聊天无法完整显示安全摘要。请到桌面核对，或回复“拒绝”。" + footer, False
     body = "\n".join(lines)
     prompt = body + ending
     if len(prompt) > limit or len(prompt.encode("utf-8")) > _CHAT_PROMPT_BYTES:
@@ -307,12 +558,15 @@ async def await_chat_approval(
     presentation = None
     owner = None
     if approver is not None and message is not None and not decision.done():
-        has_draft = "draft" in request
+        network = request.get("kind") == "native_network"
+        requires_disclosure = "draft" in request or "guard_summary" in request or network
         can_send = False
 
         def answer(choice: str, delivery_id: str = "") -> object:
-            if decision.done() or (has_draft and choice != "deny"
-                                   and not (choice == "once" and registration.delivered and can_send)):
+            offered = choice == "once" or (network and "guard_summary" not in request
+                       and choice in {"task", "session"} and choice in request.get("choices", ()))
+            if decision.done() or (requires_disclosure and choice != "deny"
+                                   and not (offered and registration.delivered and can_send)):
                 return False
             if resolve_delivery is not None and delivery_id:
                 return resolve_delivery(choice, delivery_id)

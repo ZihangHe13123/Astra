@@ -1,13 +1,15 @@
 import "./file-preview.css";
+import { Suggestions, useSuggestions } from "./suggestions.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { Palette, Drama, Smartphone, MessagesSquare, Wrench, Power, ArrowDown, ArrowUp, Square, Plus, Search, PanelLeft, PanelRight, ChevronDown, Folder, Settings, Paperclip, X, Copy, RotateCcw, ChevronRight, Command, Pin, Moon, Sun, Monitor, ArrowLeft, LoaderCircle, SlidersHorizontal, FileDiff, Terminal, Check, FileText, AlarmClock, History, Brain, MessageCircle, Sparkles, ShieldCheck, ShieldAlert, Volume2, VolumeX } from "lucide-react";
+import { ArrowUp, ArrowDown, Square, Plus, Search, PanelLeft, PanelRight, ChevronDown, Folder, Settings, Paperclip, X, Copy, RotateCcw, ChevronRight, Command, Pin, Moon, Sun, Monitor, ArrowLeft, LoaderCircle, SlidersHorizontal, FileDiff, Terminal, Check, FileText, AlarmClock, History, Brain, MessageCircle, Sparkles, ShieldCheck, ShieldAlert, Volume2, VolumeX, Palette, Smartphone, MessagesSquare, Power, Wrench, Drama } from "lucide-react";
 import { projectEvent, textContent, type SessionState, type UIEvent, type Message } from "@astra/ui-core/session-state";
 import { COMPACTION_LABEL } from "@astra/ui-core/context-compaction";
 import { responseControlsBusy, responseOperationActive, type ResponseSource, type ResponseGroup } from "@astra/ui-core/response-versions";
 import { EarlierResponseVersions, type ResponseControls } from "./response-versions.js";
 import "./response-versions.css";
 import { modelDisplayName } from "@astra/ui-core/model-label";
+import { modeLabel } from "@astra/ui-core/display-names";
 import { channelSessionLabel, type CommandDescription, type CreateSessionOptions, type Preferences, type SessionEntry } from "../bridge.js";
 import { Approval, CommandPalette, Modal, ModelPicker, ModelSettings, Question } from "./controls.js";
 import { Details, PlanProgress, type Panel } from "./details.js";
@@ -19,24 +21,23 @@ import type { ChangeTarget } from "./change-navigation.js";
 import { migrateBlankDraft } from "./drafts.js";
 import { ToolPreparation } from "./tool-preparation.js";
 import { SessionLogPanel, sameSource, recordChatSource, supportsSessionLog, type LogTarget, type SessionLogRecord, type SourceRef } from "./session-log.js";
-import { modeLabel } from "@astra/ui-core/display-names";
+import { MessageList, type OpenPanel, type Recovery } from "./messages.js";
 import { askingOf, workState } from "./work-state.js";
 import { WorkspaceContext } from "./activity.js";
-import { SettingsLayout, SettingsLink } from "./settings-layout.js";
-import { MessageList, type OpenPanel, type Recovery } from "./messages.js";
 import { DelegateHistory, DelegateSummary } from "./delegates.js";
 import { CommandInput } from "./command-input.js";
 import { commandNames, describeCommands, modeSessionTarget, type CommandMode } from "./command-help.js";
 import { VoiceSettings } from "./voice.js";
+import { SettingsLayout, SettingsLink } from "./settings-layout.js";
 import { MemoryReviewSettings, reviewAnswer, withProposalOptions } from "./memory-review.js";
 import { PhoneNotifications, PhoneSettings } from "./phone-settings.js";
 import { conversationRows, managedBy } from "./chat-view.js";
 import { WeixinSettings } from "./weixin-settings.js";
-import { EFFORTS } from "./efforts.js";
+import { EFFORTS, ptcLabel } from "./efforts.js";
 import { JobsPanel } from "./jobs-page.js";
 import { ActivityPanel } from "./activity-page.js";
 import { MemoryPanel } from "./memory-page.js";
-import { ApprovalRules } from "./approval-rules.js";
+import { PermissionsDialog } from "./permissions-dialog.js";
 import { approvalTierChoices } from "./approval-tier.js";
 import { usageStatus } from "./usage-view.js";
 import { voiceAnswer, voiceButton, voiceNotice, withVoiceOptions } from "./voice-state.js";
@@ -79,8 +80,7 @@ function App() {
   const narrow = useNarrow();
   const [side, setSide] = useState(() => !narrowScreen());
   const [panel, setPanel] = useState<Panel>();
-  const [settingsSection, setSettingsSection] = useState("appearance");
-  const [modal, setModal] = useState<"commands" | "models" | "model-picker" | "settings" | "permissions" | "sessions" | "persona" | "voice" | "jobs" | "activity" | "memory">();
+  const [modal, setModal] = useState<"commands" | "models" | "model-picker" | "settings" | "permissions" | "sessions" | "persona" | "voice" | "jobs" | "activity" | "memory" | "suggestions">();
   const [sessionMode, setSessionMode] = useState<string>();
   const [commandQuery, setCommandQuery] = useState("");
   const [sessionDialog, setSessionDialog] = useState<{ action: "rename" | "delete"; entry: SessionEntry; title: string }>();
@@ -91,6 +91,7 @@ function App() {
   const [detailsWide, setDetailsWide] = useState(false);
   const [logTarget, setLogTarget] = useState<LogTarget>({ serial: 0 });
   const [chatLocation, setChatLocation] = useState<{ id: string; serial: number }>();
+  const [personalTarget, setPersonalTarget] = useState<string>();
   const logNavigation = useRef(0);
   const [docTarget, setDocTarget] = useState<{ path: string; serial: number }>();
   // The file the user closed or walked away from: it is not opened over them again, a different one is.
@@ -141,7 +142,6 @@ function App() {
     setPreview((old: any) => old?.locatedFromRuntime === active ? undefined : old);
   }, [active, state?.branchId, responseVersions?.revision]);
   const localDefinition = state?.info.local_mode_info?.definition;
-  const displayedMode = state?.mode === "local" && localDefinition?.label ? localDefinition.label : modeLabel(state?.mode || "work");
   const commandModes = useMemo(() => [...builtinCommandModes, ...(localDefinition ? [{ mode: "local", ...localDefinition }] : [])], [localDefinition]);
   useEffect(() => { setChangeTarget(undefined); }, [active, state?.mode, state?.session, state?.branchId]);
   // Open the Files panel on the document or page the agent is writing. Once the user closes or
@@ -185,6 +185,7 @@ function App() {
     const apply = (events: any[]) => setStates(old => {
       const next = { ...old };
       for (const message of events) {
+        if (message.locatePersonal) { setPersonalTarget("followup:" + message.locatePersonal); continue; }
         if (message.refresh) { refresh(); continue; }
         if (message.appshot) { setNativeCapture(message.appshot); continue; }
         if (message.link) { setMacOffline(message.link === "offline"); continue; }
@@ -212,6 +213,7 @@ function App() {
       setStates(Object.fromEntries(boot.sessions.map(s => [s.id, s]))); setActive(boot.active); setWorkspace(boot.workspace); setNativeCapture(boot.appshot); setPrefs(migrateBlankDraft(boot.preferences, boot.workspace));
       loaded.current = true; if (buffered.length) apply(buffered); refresh();
       if (boot.notice) setToast(boot.notice);
+      if (boot.locatePersonal) setPersonalTarget("followup:" + boot.locatePersonal);
       if (!boot.active && boot.preferences.lastSession) void create(boot.preferences.lastSession).catch(fail);
     }).catch(fail);
     void window.astra.query("commands").then(setCatalog).catch(fail);
@@ -323,6 +325,8 @@ function App() {
     return state || create();
   };
   const openSessionSettings = async (next: "models" | "model-picker" | "permissions" | "persona") => {
+    // Viewing permissions should not start a dormant runtime or its startup probes.
+    if (next === "permissions" && !window.astra.remote) { setModal(next); return; }
     try { if (await ensureSession()) setModal(next); } catch (e) { fail(e); }
   };
   // Asking for the status makes the backend read the settings file again, so the panel shows what is saved now.
@@ -382,7 +386,7 @@ function App() {
     if (value === "/permissions") { await openSessionSettings("permissions"); return; }
     if (value === "/persona") { await openSessionSettings("persona"); return; }
     if (/^\/voice(?:\s+(?:status|list))?$/i.test(value)) { await openVoice(target); return; }
-    if (/^\/memory\s+consolidation(?:\s+status)?$/i.test(value)) { setSettingsSection("memory"); setModal("settings"); return; }
+    if (/^\/memory\s+consolidation(?:\s+status)?$/i.test(value)) { setModal("settings"); return; }
     if (value === "/help") { showCommands(); return; }
     if (/^\/(tool|gallery)(?:\s+\d+)?$/.test(value)) {
       const [name, number] = value.split(/\s+/);
@@ -404,7 +408,7 @@ function App() {
     if (value.startsWith("/theme")) { const t = value.split(/\s+/)[1]; if (t) {
       if (!isDesktopThemeName(t)) { fail("未知主题，请使用命令面板选择主题。"); return false; }
       savePrefs({ theme: t });
-    } else { setSettingsSection("appearance"); setModal("settings"); } return; }
+    } else setModal("settings"); return; }
     if (/^\/timeline(?:\s|$)/.test(value)) {
       const option = value.split(/\s+/)[1];
       if (option && !["on", "off"].includes(option)) { fail("用法：/timeline [on|off]"); return false; }
@@ -543,6 +547,7 @@ function App() {
     });
   };
   const messages: Message[] = useMemo(() => preview ? preview.messages.map((m: Message) => ({ ...m, content: textContent(m.content) })) : state?.messages || [], [preview?.messages, state?.messages]);
+  // Tool results the conversation cannot place (a backend that gives a restored result no place) keep their one-line summary.
   // From a row in the conversation the tools panel opens at that row's call, as `/tool <n>` does.
   const openPanelAt = useCallback<OpenPanel>((name, resultIndex, source) => {
     if (name === "tools" && resultIndex) setSelection(old => ({ index: resultIndex, serial: old.serial + 1 }));
@@ -588,6 +593,23 @@ function App() {
   const currentTitle = preview ? sessionTitle({ name: preview.session_id, mode: preview.mode, modified: 0 }, prefs.titles) : state?.personal ? "个人对话" : !state || state.isDraft ? "新对话" : sessionTitle({ name: state.session, mode: state.mode, modified: 0 }, prefs.titles);
   // The background host's conversation: always open, at the top of the sidebar (specs/personal-thread.md).
   const personal = Object.values(states).find(s => s.personal);
+  const unread = personal?.messages.filter(m => m.unread) ?? [];
+  const suggestions = useSuggestions(personal, modal === "suggestions" || modal === "jobs");
+  useEffect(() => {
+    if (!personalTarget || !personal) return;
+    setModal(undefined);
+    if (active !== personal.id || preview) { select(personal.id); return; }
+    if (!personal.messages.some(m => m.id === personalTarget)) {
+      if (personal.status === "ready") {
+        setToast("这条消息已不在当前个人对话中");
+        setPersonalTarget(undefined);
+      }
+      return;
+    }
+    setFollow(false);
+    setChatLocation({ id: personalTarget, serial: ++logNavigation.current });
+    setPersonalTarget(undefined);
+  }, [personalTarget, personal, active, preview]);
   // It reads as a chat, on the desktop and on a phone alike.
   const chat = !!state?.personal && !preview;
   // Conversations it handed work to; and, in one of them, the task it manages there.
@@ -597,16 +619,19 @@ function App() {
   const appshotStatus = state?.info.gui_appshot;
   const appshotUnavailable = appshotStatus?.broker?.connection === "disconnected" && appshotStatus?.notice;
   const model = state?.info.model_info;
+  const toolFormLabel = ptcLabel(model?.code_mode);
   const usage = usageStatus(model?.usage_today);
   const commands = useMemo(() => describeCommands([...catalog, ...localCommandEntry(localDefinition)].map(c => c.command === "/persona" && model?.personas ? { ...c, options: model.personas.map((p: UIEvent) => ({ command: p.name, description: p.description, completion: `/persona ${p.name}` })) }
     : c.command === "/voice" ? withVoiceOptions(c, voiceStatus) : c.command === "/memory" ? withProposalOptions(c, reviewStatus) : c), commandModes), [catalog, model?.personas, commandModes, localDefinition, voiceStatus?.voice, voiceStatus?.voices?.join("\n"), reviewStatus]);
   const voiceLine = voiceNotice(voiceStatus);
   const voiceControl = voiceButton(voiceStatus);
+  // What the conversation is doing, and what in it waits for the person.
+  const work = state && !preview ? workState(state) : undefined;
   const reasoning = model?.show_reasoning !== false;
   const transcript = useMemo(() => conversationRows(messages, preview ? undefined : state?.tools, preview ? undefined : state?.turnChanges, chat, reasoning),
     [messages, !!preview, state?.tools, state?.turnChanges, chat, reasoning]);
   const unplacedTools = transcript.unplaced;
-  const work = state && !preview ? workState(state) : undefined;
+  // Keep prompts for the person with their cards. The current run can carry its own live status.
   const status = work?.label && <div className="generating" data-work={work.kind} role="status"><span className="pulse"/>{work.label}</div>;
   const inlineStatus = transcript.rows.at(-1)?.role === "activity-summary" && !unplacedTools.length &&
     work && ["tools", "thinking", "waiting", "working"].includes(work.kind);
@@ -626,13 +651,18 @@ function App() {
       workspaces: { ...old.workspaces, [`${state.mode}:${state.session}`]: state.workspace } }));
   }, [state?.session, state?.mode, state?.workspace, state?.status, state?.isDraft, preview?.session_id]);
   useEffect(() => { if (state?.info.task_status?.task?.finished_at) refresh(); }, [state?.info.task_status?.task?.finished_at]);
+  const permissionMode = preview?.mode || state?.mode || "work";
   const changeMode = async (mode: string) => {
-    setModal(undefined);
-    if (state?.mode !== "work" && mode !== "work") return;
-    const selected = modeCommand(mode === "work" ? state?.mode || "work" : mode, localDefinition);
-    if (!selected) { fail("当前安装未提供这个模式。"); return; }
-    if (mode === "work" && state && state.mode !== "work") await command(`${selected} leave`);
-    else if (mode !== "work") await command(mode === "bar" ? selected : `${selected} new`);
+    if (mode === permissionMode || (permissionMode !== "work" && mode !== "work")) return;
+    try {
+      const rt = await ensureSession();
+      if (!rt) return;
+      setModal(undefined);
+      const selected = modeCommand(mode === "work" ? permissionMode : mode, localDefinition);
+      if (!selected) { fail("当前安装未提供这个模式。"); return; }
+      const value = mode === "work" ? `${selected} leave` : mode === "bar" ? selected : `${selected} new`;
+      await command(value, rt);
+    } catch (error) { fail(error); }
   };
   const sessionAction = async (entry: SessionEntry, action: SessionAction) => {
     const sessionKey = `${entry.mode}:${entry.name}`;
@@ -684,7 +714,7 @@ function App() {
     const status = live ? live.approvals.length || live.questions.length ? "需要处理" : live.busy ? "运行中" : live.status === "disconnected" ? "已断开" : "已打开" : "";
     const project = showProject ? projectLabel(entry, prefs.projects) : "";
     return <div key={`${entry.mode}:${entry.name}`} className={`session-row ${preview?.session_id === entry.name && preview?.mode === entry.mode || state?.session === entry.name && state?.mode === entry.mode && !preview ? "selected" : ""}`}>
-      <button onClick={() => { browse(entry); if (modal === "sessions") setModal(undefined); }} title={entry.name}><span>{sessionTitle(entry, prefs.titles)}</span>{(status || entry.mode !== "work") && <small className="session-status"><i className={`status-dot ${live?.approvals.length || live?.questions.length ? "waiting" : live?.busy ? "running" : ""}`}/>{status}{entry.mode !== "work" && ` · ${entry.mode === "local" ? live?.info.local_mode_info?.definition?.label || "本地模式" : entry.mode === "minimal" ? "极简" : entry.mode === "bar" ? "酒吧" : entry.mode}`}</small>}{project && <small className="session-project">{project}</small>}</button>
+      <button onClick={() => { browse(entry); if (modal === "sessions") setModal(undefined); }} title={entry.name}><span>{sessionTitle(entry, prefs.titles)}</span>{(status || entry.mode !== "work") && <small className="session-status"><i className={`status-dot ${live?.approvals.length || live?.questions.length ? "waiting" : live?.busy ? "running" : ""}`}/>{status}{entry.mode !== "work" && ` · ${entry.mode === "local" ? live?.info.local_mode_info?.definition?.label || modeLabel(entry.mode) : modeLabel(entry.mode)}`}</small>}{project && <small className="session-project">{project}</small>}</button>
       {rowMenu(entry)}
     </div>;
   };
@@ -692,8 +722,11 @@ function App() {
     {narrow && side && <div className="side-scrim" aria-hidden="true" onClick={() => setSide(false)}/>}
     <aside className="sidebar"><div className="traffic-space"/><div className="brand">{theme.console ? <><ThemeMark className="brand-mark"/><span className="brand-name"><strong>ASTRA</strong><small title={theme.wording.brand}>{theme.wording.brand}</small></span></> : <><span className="astra-mark">A</span><strong>Astra</strong></>}<button className="icon" aria-label="隐藏侧栏" onClick={() => setSide(false)}><PanelLeft size={17}/></button></div>
       <button className="new-chat" onClick={() => newChat()}><Plus size={18}/>新对话<span>{navigator.platform.includes("Mac") ? "⌘" : "Ctrl"} N</span></button>
-      {personal && <button className={`nav-button personal-entry ${state?.personal && !preview ? "selected" : ""}`} onClick={() => select(personal.id)}>
+      {personal && <button className={`nav-button personal-entry ${state?.personal && !preview ? "selected" : ""}`}
+        onClick={() => unread.length ? setPersonalTarget(unread[0].id) : select(personal.id)}>
         <MessageCircle size={17}/>个人对话{!!(personal.approvals.length || personal.questions.length || personal.busy) && <i className={`status-dot ${personal.approvals.length || personal.questions.length ? "waiting" : "running"}`}/>}
+        {!!unread.length && <span className="personal-unread" aria-label={`${unread.length} 条未读`}>{unread.length}</span>}
+        {!!suggestions.unread && <span className="suggestion-count">建议 {suggestions.unread}</span>}
       </button>}
       <button className="nav-button" onClick={() => showCommands()}><Command size={17}/>命令与功能<kbd>{navigator.platform.includes("Mac") ? "⌘" : "Ctrl"} K</kbd></button>
       <button className="nav-button" onClick={() => setModal("jobs")}><AlarmClock size={17}/>定时任务</button>
@@ -729,10 +762,13 @@ function App() {
         </div>}
         {!historyFiltered.length && <p className="sidebar-empty">{search ? "没有匹配的会话。" : "你的对话会保存在这里。"}</p>}
       </div>
-      <button className="account" onClick={() => { setSettingsSection("appearance"); setModal("settings"); }}><span className="account-icon">A</span><span>Astra 本地工作区<small>{model?.model && model.model !== "none" ? modelDisplayName(model.model, model.served_model) : "连接你的模型"}</small></span><Settings size={17}/></button>
+      <button className="account" onClick={() => setModal("settings")}><span className="account-icon">A</span><span>Astra 本地工作区<small>{model?.model && model.model !== "none" ? modelDisplayName(model.model, model.served_model) : "连接你的模型"}</small></span><Settings size={17}/></button>
     </aside>
-    <main className={`main${chat ? " chat-view" : ""}`}><header className="topbar"><div>{!side && <button className="icon" aria-label="显示侧栏" onClick={() => setSide(true)}><PanelLeft size={18}/></button>}{chat ? <span className="chat-avatar" aria-hidden="true"><Sparkles size={15}/></span> : <Folder size={17}/>}<span className="title" title={currentTitle}>{currentTitle}</span>{chat && model?.model && model.model !== "none" && <span className="chat-model muted small">{modelDisplayName(model.model, model.served_model)}</span>}{theme.console && theme.wording.tag && <span className="topbar-tag">{theme.wording.tag}</span>}<span className="mode-badge">{preview ? "只读历史" : state?.mode && state.mode !== "work" ? displayedMode : ""}</span></div>
-      <div>{logSession && <button className="icon" aria-label="查看会话记录" onClick={() => openLog()}><FileText size={17}/></button>}<span className="workspace" title={state?.workspace || workspace}>{(state?.workspace || workspace).split(/[\\/]/).pop()}</span>{historyLoading || state?.status === "connecting" || state?.status === "loading" ? <LoaderCircle size={16} className="spin"/> : null}<button className="icon" aria-label="执行详情" onClick={() => { if (panel) leaveDoc(); setPanel(panel ? undefined : "tools"); }}><PanelRight size={18}/></button></div></header>
+    <main className={`main${chat ? " chat-view" : ""}`}><header className="topbar"><div>{!side && <button className="icon" aria-label="显示侧栏" onClick={() => setSide(true)}><PanelLeft size={18}/></button>}{chat ? <span className="chat-avatar" aria-hidden="true"><Sparkles size={15}/></span> : <Folder size={17}/>}<span className="title" title={currentTitle}>{currentTitle}</span>{chat && model?.model && model.model !== "none" && <span className="chat-model muted small">{modelDisplayName(model.model, model.served_model)}</span>}{theme.console && theme.wording.tag && <span className="topbar-tag">{theme.wording.tag}</span>}<span className="mode-badge">{preview ? "只读历史" : state?.mode && state.mode !== "work" ? modeLabel(state.mode) : ""}</span></div>
+      <div>{chat && !window.astra.remote && <>
+        <button className="small" onClick={() => setModal("suggestions")}>建议{!!suggestions.unread && <span className="suggestion-count">{suggestions.unread}</span>}</button>
+        <button className="small" onClick={() => setModal("jobs")}><Sparkles size={14}/>主动帮助</button></>}
+        {logSession && <button className="icon" aria-label="查看会话记录" onClick={() => openLog()}><FileText size={17}/></button>}<span className="workspace" title={state?.workspace || workspace}>{(state?.workspace || workspace).split(/[\\/]/).pop()}</span>{historyLoading || state?.status === "connecting" || state?.status === "loading" ? <LoaderCircle size={16} className="spin"/> : null}<button className="icon" aria-label="执行详情" onClick={() => { if (panel) leaveDoc(); setPanel(panel ? undefined : "tools"); }}><PanelRight size={18}/></button></div></header>
       <div className={`body ${(panel === "logs" && logSession || panel && panel !== "logs" && state && !preview) ? "with-details" : ""}${detailsWide && panel === "files" && state && !preview ? " details-wide" : ""}`}><div className="conversation"><div className="messages-scroll" aria-busy={historyLoading} data-history-request={preview?.request || 0} ref={scroller} onScroll={followScroll} onWheel={followWheel}>
         <div className="messages">
           {!messages.length && (chat ? <div className="chat-welcome"><span className="chat-avatar" aria-hidden="true"><Sparkles size={18}/></span><p>这是你的个人对话：随时聊，定时任务的结果也会发到这里。项目里的活还在各自的会话里做。</p></div>
@@ -757,7 +793,7 @@ function App() {
           </>}
         </div></div>
         <div className="composer-wrap">
-          {!follow && messages.length > 0 && <button className="jump-latest" onClick={() => { if (preview?.locatedFromRuntime) select(preview.locatedFromRuntime); else if (preview?.locatedFromLog) browse({ name: preview.session_id, mode: preview.mode, modified: 0 }); else setFollow(true); }}>回到最新消息 ↓</button>}
+          {!follow && messages.length > 0 && <button className="jump-latest" onClick={() => { if (preview?.locatedFromRuntime) select(preview.locatedFromRuntime); else if (preview?.locatedFromLog) browse({ name: preview.session_id, mode: preview.mode, modified: 0 }); else setFollow(true); }} aria-label="回到最新消息" title="回到最新消息"><ArrowDown size={16}/></button>}
           {managing && <div className="connection-status managed-banner" role="status"><span>个人对话正在管理这个任务：{managing.title}</span>
             <button onClick={() => { void command("/peers takeover").catch(fail); }}>接管</button></div>}
           {macOffline && <div className="connection-status" role="status"><span>连不上 Mac：它可能休眠了、Astra 没开，或手机没连上 Tailscale。恢复后会自动接上。</span></div>}
@@ -796,7 +832,8 @@ function App() {
               </button>
               {usage && <span className={`usage-status small ${usage.over ? "over" : "muted"}`} title="今天全部对话、微信和定时任务的模型用量">{usage.text}</span>}{voiceControl && <button className={`permission voice ${voiceControl.on ? "on" : ""}`} onClick={() => { void openVoice(); }} title="语音朗读设置">{voiceControl.on ? <Volume2 size={15}/> : <VolumeX size={15}/>}<span>{voiceControl.label}</span></button>}</div>
               <div className="composer-send"><div className="model-choice"><button className="model-button" title={model?.served_model ? `${model.model}（实际：${model.served_model}）` : undefined} onClick={() => { void openModels(); }}><span>{model?.model && model.model !== "none" ? modelDisplayName(model.model, model.served_model) : "选择模型"}</span><ChevronDown size={13}/></button>
-                <span className="effort-picker" title="推理强度"><Brain size={13}/><span aria-hidden="true">{EFFORTS.find(([value]) => value === (model?.reasoning_effort || "high"))?.[1] ?? model?.reasoning_effort}</span><ChevronDown size={12}/><select aria-label="推理强度" value={model?.reasoning_effort || "high"} disabled={!model?.reasoning_effort} onChange={e => command(`/mode ${e.target.value}`)}>{EFFORTS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></span></div>
+                <span className="effort-picker" title="推理强度"><Brain size={13}/><span aria-hidden="true">{EFFORTS.find(([value]) => value === (model?.reasoning_effort || "high"))?.[1] ?? model?.reasoning_effort}</span><ChevronDown size={12}/><select aria-label="推理强度" value={model?.reasoning_effort || "high"} disabled={!model?.reasoning_effort} onChange={e => command(`/effort ${e.target.value}`)}>{EFFORTS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></span>
+                {toolFormLabel && <span className="small muted" title="本对话的工具形态；/ptc 切换，只对新对话生效">{toolFormLabel}</span>}</div>
                 {(responsePending || state?.busy && !draft.trim() && !files.length && !hasAppshot) ? <button className="send" aria-label="停止" onClick={() => command("/cancel")}><Square size={16} fill="currentColor"/></button> : <button className="send" aria-label="发送" disabled={sending || opening || responsePending || (!draft.trim() && !files.length && !hasAppshot)} onClick={() => { void submit(); }}><ArrowUp size={19}/></button>}
               </div></div>
           </div>}
@@ -813,6 +850,9 @@ function App() {
     {modal === "persona" && <Modal title="人格设置" close={() => setModal(undefined)}><div className="form"><p className="muted small">选择当前会话使用的人格。</p>{(model?.personas || []).map((p: UIEvent) => <button key={p.name} onClick={() => { setModal(undefined); void command(`/persona ${p.name}`); }}><span>{p.name}<small>{p.description}</small></span></button>)}</div></Modal>}
     {modal === "memory" && <Modal title="记忆" wide close={() => setModal(undefined)}><MemoryPanel fail={fail}/></Modal>}
     {modal === "jobs" && <Modal title="定时任务" wide close={() => setModal(undefined)}><JobsPanel fail={fail} models={state?.info.model_info?.models}/></Modal>}
+    {modal === "suggestions" && chat && !window.astra.remote && <Modal title="建议" close={() => setModal(undefined)}>
+      <Suggestions list={suggestions} busy={!!personal?.busy} close={() => setModal(undefined)} fail={fail}/>
+    </Modal>}
     {modal === "activity" && <Modal title="活动" wide close={() => setModal(undefined)}><ActivityPanel fail={fail} openSession={name => {
       // A turn names its conversation's scope; a branch adds to the file's name.
       const entry = history.find(item => item.name === name) || history.find(item => name.startsWith(`${item.name}`));
@@ -820,23 +860,18 @@ function App() {
       setModal(undefined); browse(entry);
     }}/></Modal>}
     {modal === "voice" && <VoiceSettings status={voiceStatus} ready={state?.status === "ready"} run={cmd => { void send({ type: "command", cmd }); }} close={() => setModal(undefined)}/>}
-    {modal === "permissions" && <Modal title="权限与对话模式" close={() => setModal(undefined)}><div className="form"><h3>工具审批</h3><p className="muted small">控制工具操作是否需要你确认。</p>
-      <div className="choice-grid">{approvalTierChoices.map(option => <button key={option.tier} disabled={state?.status !== "ready"}
-        aria-pressed={approvalTier === option.tier} className={approvalTier === option.tier ? "selected" : ""}
-        onClick={() => { setModal(undefined); void command(option.command); }}>
-        <strong>{option.label}</strong><small>{option.description}</small>
-      </button>)}</div>
-      {!window.astra.remote && <ApprovalRules fail={fail}/>}
-      <h3>对话模式</h3><div className="choice-grid">{modeChoices(localDefinition).map(option => <button key={option.mode} disabled={state?.status !== "ready" || !!state?.busy || option.mode === state?.mode || state?.mode !== "work" && option.mode !== "work"} aria-pressed={option.mode === (state?.mode || "work")} onClick={() => { void changeMode(option.mode); }}><strong>{option.label}</strong><small>{option.description}</small></button>)}</div>
-      {state?.mode && state.mode !== "work" && <p className="muted small">先返回通用模式，再选择其他模式。</p>}
-      <button className="text-button" onClick={() => showCommands(commandModes.find(mode => mode.mode === state?.mode)?.command || "")}>查看{commandModes.find(mode => mode.mode === state?.mode)?.label || "全部"}模式指令 <ChevronRight size={14}/></button>
-    </div></Modal>}
-    {modal === "settings" && <Modal title="设置" close={() => setModal(undefined)}><SettingsLayout narrow={narrow} initial={settingsSection} sections={[
+    {modal === "permissions" && <PermissionsDialog key={JSON.stringify([active, preview?.session_id, state?.session, state?.mode, responseVersions?.branch_id])} state={preview ? undefined : state}
+      contextLabel={preview?.session_id || workspace} connect={() => { void ensureSession().catch(fail); }} close={() => setModal(undefined)} command={value => { void command(value); }} fail={fail}>{leave => <>
+      <h3>对话模式</h3><div className="choice-grid">{modeChoices(localDefinition).map(option => <button key={option.mode} disabled={(!preview && !!state?.busy) || option.mode === permissionMode || (permissionMode !== "work" && option.mode !== "work")} aria-pressed={option.mode === permissionMode} onClick={() => leave(() => { void changeMode(option.mode); })}><strong>{option.label}</strong><small>{option.description}</small></button>)}</div>
+      {permissionMode !== "work" && <p className="muted small">先返回通用模式，再选择其他模式。</p>}
+      <button className="text-button" onClick={() => leave(() => showCommands(commandModes.find(mode => mode.mode === permissionMode)?.command || ""))}>查看{commandModes.find(mode => mode.mode === permissionMode)?.label || "全部"}模式指令 <ChevronRight size={14}/></button>
+    </>}</PermissionsDialog>}
+    {modal === "settings" && <Modal title="设置" close={() => setModal(undefined)}><SettingsLayout sections={[
       { id: "appearance", label: "外观", icon: Palette, content: <><h3>主题</h3><div className="theme-choices">{[{ name: "system", label: "跟随系统", icon: Monitor }, { name: "light", label: "浅色", icon: Sun }, { name: "dark", label: "深色", icon: Moon }].map(t => <button key={t.name} className={prefs.theme === t.name ? "selected" : ""} onClick={() => savePrefs({ theme: t.name })}><t.icon size={18}/>{t.label}</button>)}</div><div className="theme-grid">{DESKTOP_THEME_NAMES.filter(name => !(PLAIN_THEMES as readonly string[]).includes(name)).map(name => { const theme = desktopTheme(name); return <button key={name} aria-pressed={prefs.theme === name} className={prefs.theme === name ? "selected" : ""} onClick={() => savePrefs({ theme: name })}><span className="theme-swatch" aria-hidden="true" style={{ background: theme.colors["--bg"], borderColor: theme.colors["--frame"] }}>{["--accent", "--accent-2", "--value"].map(key => <i key={key} style={{ background: theme.colors[key] }}/>)}</span><span>{theme.label}</span></button>; })}</div>
         <h3>对话</h3><label className="option"><input type="checkbox" checked={prefs.timeline} onChange={e => savePrefs({ timeline: e.target.checked })}/>显示消息时间</label></> },
       { id: "models", label: "模型与权限", icon: SlidersHorizontal, content: <><h3>模型与权限</h3><div className="settings-links">
         <SettingsLink label="模型与账号" hint={model?.model && model.model !== "none" ? `当前模型：${modelDisplayName(model.model, model.served_model)}` : "还没有连接模型"} icon={<ChevronRight size={15}/>} onClick={() => configureModels()}/>
-        <SettingsLink label="权限与对话模式" hint={`${approvalLabel} · ${displayedMode}`} icon={<ChevronRight size={15}/>} onClick={() => { void openSessionSettings("permissions"); }}/>
+        <SettingsLink label="权限与对话模式" hint={`${approvalLabel} · ${modeLabel(permissionMode)}模式`} icon={<ChevronRight size={15}/>} onClick={() => { void openSessionSettings("permissions"); }}/>
       </div></> },
       { id: "persona", label: "人格与语音", icon: Drama, content: <><h3>人格与语音</h3><div className="settings-links">
         <SettingsLink label="人格设置" hint="选择当前会话使用的人格" icon={<ChevronRight size={15}/>} onClick={() => { void command("/persona"); }}/>

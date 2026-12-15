@@ -24,6 +24,7 @@ def _evidence(rows: list[dict]) -> str:
 class FollowupStore:
     def __init__(self, home: Path | JobStore):
         self.jobs = home if isinstance(home, JobStore) else JobStore(home)
+        self.project_scan: tuple[str, dict, dict] | None = None
 
     @staticmethod
     def prune_evidence(db: sqlite3.Connection, now: float) -> None:

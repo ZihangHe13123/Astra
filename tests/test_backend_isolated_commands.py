@@ -57,6 +57,8 @@ def test_vision_tiles_is_allowed_in_isolated_modes() -> None:
 def test_work_context_commands_are_blocked_in_isolated_modes() -> None:
     for command in (
         "/mode high",
+        "/effort high",
+        "/ptc both",
         "/session work",
         "/permissions mode safe",
         "/search exa",

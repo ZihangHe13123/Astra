@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 import { PERSONAL_SESSION, channelSessionLabel, type CreateSessionOptions, type DesktopEvent, type Preferences } from "../bridge.js";
@@ -23,13 +23,14 @@ import { commentOnDocument, isCanvasManifest, listVersions, restoreVersion } fro
 import { configurePackagedRuntime, acquirePackagedLease } from "./packaged-runtime.js";
 import { ClipboardFiles } from "./clipboard-files.js";
 import { DesktopAppshot } from "./appshot.js";
+import { checkedPermissionRequest } from "../permissions-protocol.js";
 import { checkedCommand, checkedPreferences, checkedString, externalURL, inside } from "./validation.js";
 import { captureHostResponse, cardFrameResponse, guardCardFrames } from "./card-frame.js";
 import { PageSnapshots } from "./page-snapshot.js";
 import { CARD_THEME_COLORS, checkedCardTheme } from "../card-theme.js";
 import { SHARED_PREFERENCE_KEYS, type PhoneInvokeMethod, type PhoneStatus } from "../phone-protocol.js";
 import { PhoneDevices } from "./phone-devices.js";
-import { PhoneGateway } from "./phone-gateway.js";
+import { PhoneGateway, type PhoneGatewayOptions } from "./phone-gateway.js";
 import { PhonePush, phonePushRequest } from "./phone-push.js";
 import { VapidKey, webPushSender } from "./web-push.js";
 import { tailscaleName } from "./phone-tailscale.js";
@@ -87,11 +88,10 @@ let queued: DesktopEvent[] = [];
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 // Paired phones follow the same sessions as the window (specs/phone-companion.md, phase 1: read-only).
 const phoneDevices = new PhoneDevices(join(gui, "phone-devices.json"));
-const phone = new PhoneGateway(phoneDevices, { staticRoot: join(__dirname, "phone"), rendererRoot: join(__dirname, "renderer"), audioRoot: phoneAudio,
+const phoneOptions: PhoneGatewayOptions = { staticRoot: join(__dirname, "phone"), rendererRoot: join(__dirname, "renderer"), audioRoot: phoneAudio,
   invoke: (device, method, args) => phoneInvoke(device, method, args), port: Number(process.env.ASTRA_PHONE_PORT || 8930),
-  // Photos and files from a phone, inside the personal thread's own folder so it reads them without asking.
-  uploadRoot: join(data, "personal", "uploads"),
-  uploaded: (device, path, bytes) => phoneAudit(device, { method: "upload", name: basename(path), bytes }) });
+  uploaded: (device, path, bytes) => phoneAudit(device, { method: "upload", name: basename(path), bytes }) };
+const phone = new PhoneGateway(phoneDevices, phoneOptions);
 let phoneError = "";
 let phoneHost: { name?: string; at: number } = { at: 0 };
 async function syncPhone() {
@@ -128,17 +128,47 @@ const phonePush = new PhonePush({
 });
 // Held until closed or clicked, so a notification is not collected before its click handler runs.
 const notices = new Set<Notification>();
+const pendingPersonal = new Map<string, ReturnType<typeof setTimeout>>();
+let locatePersonal: string | undefined;
 function notify(notice: AttentionNotice | undefined) {
+  if (notice?.personalResult) {
+    const id = notice.personalResult;
+    if (pendingPersonal.has(id)) return;
+    pendingPersonal.set(id, setTimeout(() => {
+      pendingPersonal.delete(id);
+      if (personal?.state.messages.some(m => m.id === "followup:" + id && m.unread)) showNotice(notice);
+    }, 1200));
+    return;
+  }
   if (notice) phonePush.notify(notice);
+  showNotice(notice);
+}
+function showNotice(notice: AttentionNotice | undefined) {
   if (!notice || !Notification.isSupported()) return;
   const shown = new Notification({ title: notice.title, body: notice.body });
   notices.add(shown);
-  shown.on("click", () => { notices.delete(shown); showWindow(); });
+  shown.on("click", () => {
+    notices.delete(shown);
+    if (notice.personalResult) {
+      if (personal) active = personal.id;
+      if (!window || window.isDestroyed() || window.webContents.isLoading()) locatePersonal = notice.personalResult;
+      else broadcast({ locatePersonal: notice.personalResult });
+    }
+    showWindow();
+  });
   shown.on("close", () => notices.delete(shown));
   shown.show();
 }
+function phoneState(state: SessionState): SessionState {
+  return { ...state, messages: state.messages.filter(message => !message.localOnly) };
+}
 function broadcast(event: DesktopEvent) {
-  phone.publish(event);
+  if ("locatePersonal" in event || ("event" in event && event.event.type === "job_notification" && event.event.personal_result)) {
+    // Local notification and navigation only. The personal message itself syncs normally.
+  } else if ("opened" in event) phone.publish({ opened: phoneState(event.opened) });
+  else if ("event" in event && event.event.type === "approval_shadow_status")
+    phone.publish({ ...event, event: { type: "approval_shadow_status", message: "", error: "" } });
+  else phone.publish(event);
   queued.push(event);
   if (!flushTimer) flushTimer = setTimeout(() => {
     const events = queued; queued = []; flushTimer = undefined;
@@ -182,8 +212,9 @@ ipcMain.on("astra:flushPreferences", (event, value) => {
 register("bootstrap", () => {
   staleRenderer = false;
   const notice = wipeNotice; wipeNotice = "";
+  const target = locatePersonal; locatePersonal = undefined;
   return { sessions: [...runtimes.values()].map(r => r.state), active, workspace, preferences, appshot: { connection: appshot.client.state.connection, enabled: appshot.client.state.enabled },
-    ...(notice ? { notice } : {}) };
+    ...(target ? { locatePersonal: target } : {}), ...(notice ? { notice } : {}) };
 });
 /** Opens a session or a fresh draft. The window's call selects it; a phone's call leaves the window's selection alone. */
 function openSession(options: CreateSessionOptions = {}, select = true): SessionState | { missingWorkspace: string } {
@@ -286,12 +317,31 @@ register("appshot", async (id, action, value = "") => {
     else rt.accept({ type: "gui_notice", message: "没有待确认的 Appshot 请求。" });
   } else rt.accept({ type: "gui_notice", message: await appshot.command(rt.id, value) });
 });
+register("permissions", async (id, value) => {
+  const rt = runtime(id);
+  if (active !== rt.id) throw new Error("当前会话已变化。");
+  const result = await rt.permissions(checkedPermissionRequest(value));
+  if (active !== rt.id || runtimes.get(rt.id) !== rt) throw new Error("当前会话已变化。");
+  return result;
+});
+
 function runQuery(method: any, params: any = {}, id?: unknown) {
   if (!["sessions", "history", "commands", "changes", "request_timeline", "session_log", "jobs", "activity", "memory"].includes(method)) throw new Error("Unsupported query");
   if (!params || typeof params !== "object" || Array.isArray(params) || JSON.stringify(params).length > 32768) throw new Error("Invalid query");
   return method === "changes" ? runtime(id).query(method, params) : queries.query(method, params);
 }
-register("query", runQuery);
+// Personal suggestions are available only to the local desktop, outside phoneInvoke's shared queries.
+register("query", (method, params, id) => {
+  if (method === "suggestions") return queries.query(method, {});
+  if (method === "suggestion_archive" || method === "suggestion_archive_detail") {
+    const field = method === "suggestion_archive" ? "before" : "id";
+    const key = params?.[field];
+    if (field === "before" && key === undefined) return queries.query(method, {});
+    if (typeof key !== "string" || !/^[0-9a-f]{32}$/.test(key)) throw new Error("Invalid suggestion id");
+    return queries.query(method, { [field]: key });
+  }
+  return runQuery(method, params, id);
+});
 /** The person's own changes to scheduled jobs, from the jobs page: the same as `astra jobs` in a terminal. */
 function runJobs(action: unknown, value?: unknown, extra?: unknown, desktop = false): Promise<unknown> {
   let args: string[];
@@ -318,7 +368,21 @@ function runJobs(action: unknown, value?: unknown, extra?: unknown, desktop = fa
     { cwd: root, env: process.env, timeout: 30_000, windowsHide: true, encoding: "utf8" },
     (error, stdout, stderr) => error ? fail(new Error(String(stderr).trim().split("\n").at(-1) || error.message)) : done(JSON.parse(stdout || "null"))));
 }
-register("jobs", (action, value, extra) => runJobs(action, value, extra, true));
+register("jobs", async (action, value, extra) => {
+  if (action === "followups-suggestion-continue") {
+    if (typeof value !== "string" || !/^[0-9a-f]{32}$/.test(value) || extra !== undefined) throw new Error("建议标识无效");
+    if (!personal || personal.id !== active || personal.state.busy) throw new Error("请在空闲的个人对话中继续");
+    return personal.send({ type: "continue_suggestion", run_id: value });
+  }
+  const reading = action === "followups-read-result" && typeof value === "string";
+  if (reading) {
+    clearTimeout(pendingPersonal.get(value));
+    pendingPersonal.delete(value);
+  }
+  const result = await runJobs(action, value, extra, true);
+  if (reading) personal?.accept({ type: "personal_result_read", run_id: value });
+  return result;
+});
 /** The person's own change to their memory, from the memory page: no approval, it is theirs. */
 function runMemory(action: unknown, ...values: unknown[]): Promise<unknown> {
   const allowed: Record<string, number> = { "core-add": 2, "core-edit": 3, "core-remove": 1, forget: 1, correct: 2, standing: 2, accept: 1, dismiss: 1 };
@@ -463,10 +527,13 @@ function phoneAudit(device: string, entry: Record<string, unknown>) {
 async function phoneInvoke(device: string, method: PhoneInvokeMethod, args: any[]) {
   if (quitting || leaseLost) throw new Error("应用正在退出，请稍候。");
   // A phone opens on the personal thread.
-  if (method === "bootstrap") return { sessions: [...runtimes.values()].map(r => r.state), active: personal?.id ?? "", workspace,
+  if (method === "bootstrap") return { sessions: [...runtimes.values()].map(r => phoneState(r.state)), active: personal?.id ?? "", workspace,
     preferences: Object.fromEntries(SHARED_PREFERENCE_KEYS.map(key => [key, preferences[key]])),
     appshot: { connection: "disconnected", enabled: false } };
-  if (method === "create") return openSession(args[0] ?? {}, false);
+  if (method === "create") {
+    const opened = await openSession(args[0] ?? {}, false);
+    return "missingWorkspace" in opened ? opened : phoneState(opened);
+  }
   if (method === "query") return runQuery(args[0], args[1], args[2]);
   if (method === "jobs") { phoneAudit(device, { method, action: String(args[0]).slice(0, 20) }); return runJobs(args[0], args[1], args[2]); }
   if (method === "memory") { phoneAudit(device, { method, action: String(args[0]).slice(0, 20) }); return runMemory(args[0], ...args.slice(1)); }
@@ -477,6 +544,12 @@ async function phoneInvoke(device: string, method: PhoneInvokeMethod, args: any[
   if (method === "close") { phoneAudit(device, { method, runtime: String(args[0]) }); return closeSession(args[0]); }
   if (method === "deleteSession") { phoneAudit(device, { method, session: args[0]?.name, mode: args[0]?.mode }); return runSessionAction("delete", args[0]); }
   const rt = runtime(args[0]); const command = checkedCommand(args[1]);
+  if (command.type === "command") {
+    const text = command.cmd.trim().toLowerCase();
+    const ordinaryTier = /^\/approval(?:\s+(?:manual|auto|yolo|status))?$/.test(text);
+    if (text.startsWith("/sandbox") || (text.startsWith("/approval") && !ordinaryTier))
+      throw new Error("沙箱和审查设置只能在本机管理。");
+  }
   phoneAudit(device, { method, runtime: rt.id, type: command.type,
     ...(command.type === "message" ? { chars: String(command.text).length } : {}),
     ...(command.type === "command" ? { cmd: String(command.cmd).slice(0, 200) } : {}),
@@ -553,12 +626,14 @@ register("canvas", async (id, value, action, argument) => {
  * and on a paired phone like a session that is always open. Its own folder is its workspace; project work
  * belongs to the window's sessions.
  */
-const personalHome = join(data, "personal");
+let personalHome: string | undefined;
 let personal: Runtime | undefined;
 function openPersonal(): HostedBackend {
+  const home = personalHome;
+  if (!home) throw new Error("个人工作区尚未准备好。");
   if (personal) { const old = personal; personal = undefined; forgetRuntime(old); }
-  mkdirSync(personalHome, { recursive: true, mode: 0o700 });
-  const rt = new Runtime(root, python, personalHome, PERSONAL_SESSION, "work", (r, event) => {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const rt = new Runtime(root, python, home, PERSONAL_SESSION, "work", (r, event) => {
     broadcast({ runtime: r.id, revision: r.state.revision, event }); appshot.handle(r.id, event);
     // A job's result opens this thread when its notification is tapped; the thread's own approvals,
     // questions and long replies notify like any session's.
@@ -572,7 +647,7 @@ function openPersonal(): HostedBackend {
   // Work in a project goes to a conversation there, which the thread then manages (specs/personal-thread.md D6).
   rt.openConversation = async where => {
     const known = [...preferences.projects, ...Object.values(preferences.workspaces), ...[...runtimes.values()].map(r => r.workspace)]
-      .filter(folder => folder && resolve(folder) !== resolve(personalHome));
+      .filter(folder => folder && resolve(folder) !== resolve(home));
     const found = projectFolder(where, known, path => { try { return statSync(path).isDirectory(); } catch { return false; } });
     if ("error" in found) throw new Error(found.error);
     const session = `session_${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}_${randomUUID().slice(0, 8)}`;
@@ -685,6 +760,10 @@ else {
         detail: "为避免与更新发生冲突，Astra 将保存草稿并停止当前任务后退出。请重新打开应用。",
         buttons: ["停止并退出"] }).then(() => performQuit()).catch(cause => console.error("Astra protected exit failed:", cause));
     } });
+    const prepared = await dataCommand(["prepare-personal"], 30 * 60_000);
+    if (typeof prepared.workspace !== "string" || !isAbsolute(prepared.workspace)) throw new Error("个人工作区路径无效。");
+    personalHome = prepared.workspace;
+    phoneOptions.uploadRoot = join(prepared.workspace, "uploads");
     const staticRoot = realpathSync(join(__dirname, "renderer"));
     protocol.handle("astra", request => {
       const url = new URL(request.url);

@@ -2,7 +2,7 @@ import { checkedSubscription, type PhoneDevices } from "./phone-devices.js";
 import type { PushSender, PushSubscription, VapidKey } from "./web-push.js";
 
 /** What the desktop would show as a notification, and whether it is waiting for an answer. */
-export type PushNotice = { title: string; body: string; runtime?: string; urgent?: boolean };
+export type PushNotice = { title: string; body: string; runtime?: string; urgent?: boolean; personalResult?: string };
 type Target = { id: string; push: PushSubscription };
 
 /**
@@ -20,6 +20,7 @@ export class PhonePush {
   }) {}
 
   notify(notice: PushNotice) {
+    if (notice.personalResult) return;
     for (const target of this.options.targets()) {
       if (this.options.live(target.id)) continue;
       if (notice.urgent) { void this.deliver(target, [notice], true); continue; }

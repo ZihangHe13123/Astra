@@ -363,6 +363,85 @@ def test_the_catalog_names_each_family_once_and_mcp_servers_by_name():
     assert "- other: other tools: odd_tool" in lines
 
 
+def test_discovery_in_chinese_and_exact_names_across_pages(deferred):
+    registry = registry_with([])
+    schema = {"type": "object", "properties": {}}
+    for name in ("mail", "calendar", "canvas", *(f"mcp__sample__item{i:02}" for i in range(24))):
+        registry.register(ToolDef(name, "A configured tool.", schema, lambda: "ok"))
+    agent_with(registry, ScriptedLLM([]))
+    search = registry.get("tool_search").fn
+    for query, name in (("查邮件", "mail"), ("日历", "calendar"), ("幻灯片", "canvas")):
+        assert search(query=query).names == (name,)
+    target = "mcp__sample__item23"
+    query = {"family": "mcp:sample", "names": [target]}
+    first = search(**query)
+    assert first.names[0] == target and f"offset={len(first.names)}" in first
+    last = search(**query, offset=len(first.names))
+    assert not set(first.names) & set(last.names)
+    assert set(first.names + last.names) == {n for n in registry.tool_names if n.startswith("mcp__sample__")}
+
+
+def test_a_late_mcp_server_is_searchable_from_an_existing_conversation(deferred):
+    registry = registry_with([])
+    search = {"query": "studio"}
+    llm = ScriptedLLM([calls(("early", "tool_search", search))])
+    agent = agent_with(registry, llm)
+    assert any(e.get("id") == "early" and e.get("error") for e in reply(agent))
+    name = "mcp__studio__status"
+    registry.replace_owned_tools("mcp:studio", [ToolDef(name, "Read studio status.",
+                                 {"type": "object", "properties": {}}, lambda: "studio ready")])
+    llm.replies.extend([calls(("loaded", "tool_search", search)),
+                        calls(("status", "call_tool", {"name": name, "arguments": {}}))])
+    events = reply(agent)
+    assert any(e.get("id") == "status" and e.get("output") == "studio ready" for e in events)
+    assert all(tools == llm.calls[0][1] for _, tools in llm.calls)
+
+
+def test_wakeup_discovery_changes_without_replacing_the_applied_tool_list(deferred):
+    active = False
+    ran = []
+    registry = registry_with(ran)
+    schema = {"type": "object", "properties": {}}
+    registry.register(ToolDef("wakeup_status", "Check the schedule.", schema, lambda: "ok"))
+    registry.register(ToolDef("report_wakeup", "Report a wakeup.", schema, lambda: ran.append("reported") or "ok",
+                              discover_when=lambda: active, keep_in_full=True))
+    llm = ScriptedLLM([calls(("idle", "tool_search", {"names": ["report_wakeup"]}))])
+    agent = agent_with(registry, llm)
+    assert any(e.get("id") == "idle" and e.get("error") for e in reply(agent))
+    active = True
+    llm.replies.extend([calls(("search", "tool_search", {"family": "schedule"})),
+                        calls(("report", "call_tool", {"name": "report_wakeup"}))])
+    reply(agent)
+    assert ran == ["reported"]
+    active = False
+    llm.replies.append(calls(("late", "call_tool", {"name": "report_wakeup"})))
+    assert any(e.get("id") == "late" and e.get("error") for e in reply(agent))
+    assert ran == ["reported"] and all(tools == llm.calls[0][1] for _, tools in llm.calls)
+
+
+@pytest.mark.parametrize("mode", ["full", "deferred"])
+def test_channel_file_tool_only_appears_in_new_channel_conversations(tmp_path, monkeypatch, mode):
+    from agent.channels.base import ChannelMessage
+    from agent.channels.router import active_channel_message
+    from agent.channels.tools import register_channel_tools
+
+    monkeypatch.setenv("ASTRA_TOOL_DISCLOSURE", mode)
+    registry = registry_with([])
+    register_channel_tools(registry, lambda: None)
+    registry.add_core_tools({"channel_send_file"})
+    llm = ScriptedLLM([])
+    agent = agent_with(registry, llm)
+    for index, channel in enumerate((None, ChannelMessage("weixin", "chat", "sender", "hi"), None)):
+        token = active_channel_message.set(channel)
+        try:
+            agent.context.set_session(str(tmp_path / f"session-{index}.json"))
+            reply(agent)
+            assert ("channel_send_file" in names(llm.calls[-1][1])) is (channel is not None)
+            assert ("channel_send_file" in {d["name"] for d in registry.describe()}) is (channel is not None)
+        finally:
+            active_channel_message.reset(token)
+
+
 @pytest.mark.parametrize("saved, default", [("full", "deferred"), ("deferred", "full")])
 def test_a_restored_conversation_keeps_the_disclosure_its_tool_list_was_applied_with(tmp_path, monkeypatch, saved, default):
     monkeypatch.setenv("ASTRA_TOOL_DISCLOSURE", saved)

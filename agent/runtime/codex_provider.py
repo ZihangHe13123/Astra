@@ -88,7 +88,7 @@ class CodexProvider:
             effort = next((v for v in ("high", "medium", "low", "minimal") if v in levels), levels[-1])
         elif levels and effort not in levels:
             raise codex_auth.CodexAuthError(f"This Codex model supports reasoning efforts: {', '.join(levels)}; "
-                                            "use /mode high, /mode xhigh or /mode max.")
+                                            "use /effort high, /effort xhigh or /effort max.")
         body = {"model": self.config.model, "instructions": instructions, "input": items,
                 "store": False, "stream": True, "reasoning": {"effort": effort, "summary": "auto"},
                 "include": ["reasoning.encrypted_content"]}

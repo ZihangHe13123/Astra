@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import io
 import subprocess
@@ -151,6 +152,82 @@ def test_normal_gate_uses_external_temporary_storage_and_excludes_performance(mo
     basetemp = Path(next(value.removeprefix("--basetemp=") for value in command if value.startswith("--basetemp=")))
     assert not basetemp.is_relative_to(phase_t_gate.PROJECT_ROOT / ".astra")
     assert not basetemp.parent.exists()
+
+
+def _gate_commands(monkeypatch, platform, actions):
+    calls = []
+    with monkeypatch.context() as patch:
+        patch.setattr(phase_t_gate.sys, "platform", platform)
+        patch.setenv("GITHUB_ACTIONS", actions)
+        patch.setattr(phase_t_gate, "run", lambda label, command, **kwargs: calls.append((label, command)))
+        assert phase_t_gate.main(["--context-index-performance"]) == 0
+    return dict(calls)
+
+
+@pytest.mark.parametrize(("platform", "actions", "enabled"), [
+    ("win32", "true", True), ("win32", "false", False), ("linux", "true", False), ("darwin", "true", False),
+])
+def test_live_failure_reporting_only_for_windows_actions(monkeypatch, platform, actions, enabled):
+    calls = _gate_commands(monkeypatch, platform, actions)
+    reporting = [label for label, args in calls.items() if "scripts.phase_t_failures" in args]
+    assert reporting == (["Python tests"] if enabled else [])
+
+
+def test_failures_are_visible_while_the_next_test_is_running(tmp_path, monkeypatch):
+    sample = tmp_path / "test_sample.py"
+    sample.write_text("""
+from pathlib import Path
+import pytest
+
+@pytest.fixture
+def broken():
+    raise ValueError("private-setup")
+
+def test_setup(broken):
+    pass
+
+@pytest.fixture
+def cleanup():
+    yield
+    raise ValueError("private-teardown")
+
+@pytest.mark.parametrize("value", ["private-parameter"])
+def test_call(value, cleanup):
+    print("private-output")
+    raise ValueError("private-call")
+
+def test_skipped():
+    pytest.skip()
+
+def test_expected_failure():
+    pytest.xfail()
+
+@pytest.mark.xfail(strict=True, reason="private-reason")
+def test_unexpected_success():
+    pass
+
+def test_still_running():
+    root = Path(__file__).parent
+    (root / "early.log").write_bytes((root / "full.log").read_bytes())
+""", encoding="utf-8")
+    # Use the gate's actual pytest flags, with a fresh location for this nested run.
+    command = _gate_commands(monkeypatch, "win32", "true")["Python tests"]
+    args = [arg for arg in command[1:] if not arg.startswith("--basetemp=")]
+    with (tmp_path / "full.log").open("wb") as output:
+        result = subprocess.run(
+            [sys.executable, *args, f"--basetemp={tmp_path / 'nested'}", str(sample)],
+            cwd=phase_t_gate.PROJECT_ROOT, stdout=output, stderr=subprocess.STDOUT, timeout=30,
+            env={**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        )
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, (tmp_path / "full.log").read_text(errors="replace")
+    early = (tmp_path / "early.log").read_text(errors="replace")
+    lines = [line for line in early.splitlines() if line.startswith("[Phase T] pytest ")]
+    expected = [("setup", "test_setup"), ("call", "test_call"), ("teardown", "test_call"),
+                ("call", "test_unexpected_success")]  # A strict XPASS has no exception traceback.
+    for line, (stage, case) in zip(lines, expected, strict=True):
+        assert f"pytest {stage} failed" in line and f"test_sample.py::{case} " in line
+        assert "at test_sample.py:" in line and line.rsplit(":", 1)[1].isdigit()
+    assert "private-" not in early
 
 
 def test_optional_acceptance_checks_run_serially_with_the_real_performance_flag(monkeypatch):

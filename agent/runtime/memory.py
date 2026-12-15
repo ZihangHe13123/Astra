@@ -21,6 +21,7 @@ from typing import AbstractSet, Any, Callable, Iterable, Iterator
 
 from . import memory_records
 from .memory_records import MemoryRecord, MemoryRecordRepository, holds_at, instant
+from .wiki.read import format_directory
 
 
 CONVERSATION_FIELDS = (
@@ -607,6 +608,8 @@ class MemoryStore:
         metadata: dict[str, Any] | None = None,
     ) -> MemoryRecord:
         """Retain one auditable record without changing prompt injection."""
+        if str(kind).strip().lower() == "page":
+            raise ValueError(f"Unknown memory kind: {kind}")
         text = _safe_memory_text(content, max_chars=4000)
         return self.record_store.add(
             kind=kind,
@@ -964,7 +967,7 @@ class MemoryStore:
     def _standing_candidate(record: MemoryRecord, now: float) -> bool:
         from .learning_scope import learning_scope_matches
 
-        return (record.metadata.get("standing") in STANDING_GROUPS and record.kind != "episode"
+        return (record.metadata.get("standing") in STANDING_GROUPS and record.kind not in {"episode", "page"}
                 and holds_at(record.valid_until, now) and record.metadata.get("conflict_state") != "pending"
                 and learning_scope_matches(record.metadata))
 
@@ -1350,10 +1353,14 @@ class MemoryStore:
         return str(text).replace("<", "&lt;").replace(">", "&gt;")
 
     def format_core_prompt(self, workspace_key: str = "") -> str:
-        """The always-visible memory: pinned core entries, then the saved-memory index."""
+        """The always-visible memory and wiki page summaries."""
         standing, shown = self.standing_block(workspace_key)
         return "\n".join(block for block in (self._format_pinned_prompt(), standing,
-                                             self.memory_index(workspace_key, exclude=shown)) if block)
+                                             self.memory_index(workspace_key, exclude=shown),
+                                             self._wiki_directory(workspace_key)) if block)
+
+    def _wiki_directory(self, workspace_key: str) -> str:
+        return format_directory(self.record_store, workspace_key, self._prompt_safe, instant(_now()))
 
     def _format_pinned_prompt(self) -> str:
         memory_entries = [self._core_item("memory", item) for item in self._bounded_core_entries("memory")]
@@ -1408,7 +1415,8 @@ class MemoryStore:
         working_prompt = self.format_working_prompt(session_id)
         standing, shown = self.standing_block(workspace_key)
         index = self.memory_index(workspace_key, exclude=shown)
-        if not memory_entries and not user_entries and not working_prompt and not index and not standing:
+        wiki = self._wiki_directory(workspace_key)
+        if not memory_entries and not user_entries and not working_prompt and not index and not standing and not wiki:
             return ""
 
         lines = [
@@ -1425,6 +1433,8 @@ class MemoryStore:
             lines.append(standing)
         if index:
             lines.append(index)
+        if wiki:
+            lines.append(wiki)
         if working_prompt:
             lines.append(working_prompt)
         lines.append("</agent-memory>")

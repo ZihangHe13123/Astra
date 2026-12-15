@@ -4,7 +4,6 @@ import asyncio
 import json
 import sqlite3
 import threading
-import time
 from contextlib import closing
 from http.server import ThreadingHTTPServer
 from queue import Queue
@@ -18,7 +17,6 @@ from agent.channels.weixin import WeixinAccount, WeixinStore
 from agent.cli import api_server
 from agent.cli import sessions as session_helpers
 from agent.runtime.session_recall import SessionRecall
-from agent.runtime.task_store import TERMINAL_TASK_STATUSES
 from agent.runtime.tools import session_recall as recall_tool
 from agent.runtime.tools.registry import ToolRegistry
 from test_api_session_recording import FakeAgent
@@ -26,7 +24,7 @@ from test_approval_lifecycle import wait_chat
 from test_backend_task_protocol import (
     _SlowOpenAIHandler, _start_question_protocol_backend, _stop_protocol_backend,
 )
-from weixin_fixture import BOT_ID, BOT_TOKEN, OWNER, FakeIlink
+from weixin_fixture import BOT_ID, BOT_TOKEN, OWNER, FakeIlink, wait_for_weixin_turn
 
 REQUEST = "Where did I put the orchid fertilizer last time?"
 OTHER = "The orchid fertilizer is in the blue cabinet under the sink."
@@ -185,21 +183,6 @@ def test_api_turn_search_skips_the_request(tmp_path, monkeypatch):
     _assert_discovery(agent.found, {other}, current)
 
 
-def _wait_for_weixin_turn(task_db, name):
-    deadline = time.monotonic() + 15
-    with closing(sqlite3.connect(task_db)) as db:
-        while time.monotonic() < deadline:
-            row = db.execute(
-                "SELECT status FROM task_runs WHERE source = 'weixin' AND session_id = ? AND input_text = ?",
-                (name, REQUEST),
-            ).fetchone()
-            if row is not None and row[0] in TERMINAL_TASK_STATUSES:
-                assert row[0] == "completed"
-                return
-            time.sleep(0.02)
-    pytest.fail("the WeChat turn did not reach a terminal task status")
-
-
 def test_weixin_private_turn_search_skips_the_inbound_message(searching_model, tmp_path):
     archive = tmp_path / "recall.db"
     other, = _seed(archive, garden_notes=OTHER)
@@ -226,7 +209,7 @@ def test_weixin_private_turn_search_skips_the_inbound_message(searching_model, t
             ilink.inbound.put(ilink.text_message(REQUEST, message_id="echo-fixture"))
             wait_chat(SimpleNamespace(ilink=ilink), lambda texts: REPLY in texts, timeout=15)
             name = channel_session_name(ChannelMessage("weixin", OWNER, OWNER, ""))
-            _wait_for_weixin_turn(tmp_path / "tasks.db", name)
+            wait_for_weixin_turn(tmp_path / "tasks.db", name, REQUEST)
             found = _tool_output(searching_model)
         finally:
             _stop_protocol_backend(proc)

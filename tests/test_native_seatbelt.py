@@ -1,21 +1,27 @@
-"""Exercise Native through the public sandbox selection and real macOS processes."""
+"""Native Phase 1 acceptance through real Seatbelt, isolated settings and benign fixtures."""
 
 import asyncio
+import contextlib
+from dataclasses import replace
+import errno
 import json
 import os
+from pathlib import Path
+import re
+import select
 import socket
 import subprocess
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agent.cli.sandbox_preferences import execute_sandbox_command, resolve_startup_sandbox_mode, startup_sandbox
-from agent.runtime.code_mode import CodeRunFailed, _spawn_program
+from agent.cli.sandbox_preferences import execute_sandbox_command, resolve_startup_sandbox_mode
+from agent.runtime import shell_parse
+from agent.runtime.code_mode import register_run_code_tool
 from agent.runtime.process_supervisor import _sandbox_from_spec
 from agent.runtime.tools.code import register_code_tools
-from agent.runtime.tools.delegate import _workspace_sandbox
+from agent.runtime.tools.delegate import register_delegate_tools
 from agent.runtime.tools.registry import ToolRegistry
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.local import LocalSandbox
@@ -31,6 +37,8 @@ def native_fixture(tmp_path, monkeypatch):
         pytest.skip("macOS Seatbelt acceptance")
     root = tmp_path / 'space "project"'
     root.mkdir()
+    private = tmp_path / "private-control"
+    private.mkdir(mode=0o700)
     home = root / "relocated" / "state"
     home.mkdir(parents=True)
     monkeypatch.setenv("ASTRA_HOME", str(home))
@@ -39,7 +47,9 @@ def native_fixture(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_FILESYSTEM_CONFIG", str(home / "filesystem.json"))
     monkeypatch.setenv("ASTRA_ENV_FILE", str(root / "credentials"))
     monkeypatch.setenv("AGENT_MCP_CONFIG", str(root / "custom-mcp.json"))
-    return NativeSandbox(workdir=str(root))
+    monkeypatch.setenv("ASTRA_API_PORT", "18901")
+    monkeypatch.setattr("agent.sandbox.native.control_directory", lambda: private)
+    return NativeSandbox(workdir=str(root), control=private)
 
 
 def registry_for(backend):
@@ -52,9 +62,9 @@ def execute(registry, tool, args):
     return asyncio.run(registry.execute(tool, args))
 
 
-def raw(policy, program, args=()):
+def raw(policy, program, probe_ports=None, args=()):
     with scratch_directory(policy) as scratch:
-        rules = profile(policy, scratch)
+        rules = profile(policy, scratch) if probe_ports is None else profile(policy, scratch, probe_ports=probe_ports)
         return subprocess.run(
             [
                 LAUNCHER,
@@ -73,6 +83,94 @@ def raw(policy, program, args=()):
             timeout=10,
             text=True,
         )
+
+
+def test_personal_workspace_and_project_keep_private_state_out_of_native(native):
+    from agent.cli.data_commands import prepare_personal_workspace
+
+    state = Path(os.environ["ASTRA_HOME"])
+    legacy = state / "personal"
+    legacy.mkdir()
+    (legacy / "note.txt").write_text("legacy note")
+    personal = prepare_personal_workspace()
+    secrets = [state / name for name in ("settings.json", "connections/model.json", "sessions/index.db", ".env")]
+    for path in secrets:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("{}")
+    personal_notes = personal / "note.txt"
+    assert personal_notes.read_text() == "legacy note"
+    for path, sandbox in ((personal, NativeSandbox(workdir=personal)), (Path(native.workdir), native)):
+        policy = sandbox.ensure_available()
+        denied = [*secrets, legacy / "note.txt"]
+        if path != personal:
+            denied.append(personal_notes)
+        result = raw(policy, """
+from pathlib import Path
+import sys
+for name in sys.argv[1:]:
+    for mode in ("rb", "r+b"):
+        try:
+            open(name, mode).close()
+        except PermissionError:
+            continue
+        raise RuntimeError(f"unexpected access: {name} {mode}")
+Path("native-output.txt").write_text("writable")
+""", args=tuple(map(str, denied)))
+        assert result.returncode == 0, result.stderr
+        assert (path / "native-output.txt").read_text() == "writable"
+
+
+def test_switch_restore_fail_closed_and_save_errors(native, monkeypatch):
+    settings = Path(os.environ["AGENT_SETTINGS_PATH"])
+    settings.write_text('{"colour":"green"}')
+    router = SandboxRouter(
+        LocalSandbox(workdir=native.workdir), local_factory=LocalSandbox, docker_factory=DockerSandbox
+    )
+    text, error = execute_sandbox_command(router, ["native"])
+    assert not error and "Seatbelt" in text and "18901" in text and router.mode == "native"
+    assert json.loads(settings.read_text()) == {"colour": "green", "sandbox_mode": "native"}
+    assert resolve_startup_sandbox_mode("auto") == "native"
+    caps = router.capabilities
+    assert (
+        caps.isolates_host_os
+        and caps.mounts_host_workspace
+        and not caps.allows_network
+        and not caps.allows_host_localhost
+    )
+    calls = []
+
+    def no_fallback():
+        calls.append("unexpected factory")
+        raise AssertionError
+
+    def restore():
+        return asyncio.run(
+            SandboxRouter.from_startup_mode(
+                "native",
+                timeout=10,
+                workdir=native.workdir,
+                local_factory=no_fallback,
+                docker_factory=no_fallback,
+                warn=lambda _: None,
+            )
+        )
+
+    assert asyncio.run(restore().execute_shell("pwd"))["exit_code"] == 0
+    monkeypatch.setenv("ASTRA_API_PORT", "invalid")
+    disabled = restore()
+    assert disabled.mode == "native" and "unavailable" in execute_sandbox_command(disabled, ["status"])[0]
+    record = execute(registry_for(disabled), "execute_python", {"code": "print(7)"})
+    assert record["error"] and not calls
+    router.switch("off")
+    assert execute_sandbox_command(router, ["native"])[1] and router.mode == "local"
+    monkeypatch.setenv("ASTRA_API_PORT", "8900")
+
+    def fail_save(_):
+        raise OSError("read-only fixture settings")
+
+    monkeypatch.setattr("agent.cli.sandbox_preferences.save_selected_sandbox_mode", fail_save)
+    assert "not saved" in execute_sandbox_command(router, ["native"])[1]
+    assert router.mode == "native"
 
 
 @pytest.mark.parametrize("tool", ["execute_shell", "execute_python"])
@@ -144,7 +242,7 @@ def test_kernel_boundaries_and_normal_child_process(native, tmp_path):
         root / "absent" / "aGeNtS.override.md",
         fixed / "phase-test",
         hooks / "hook",
-        extra / "ordinary.txt",
+        extra / "CLAUDE.md",
         root / "outside-alias",
         Path(policy.control) / "record",
         Path(sys.prefix) / "pyvenv.cfg",
@@ -174,7 +272,7 @@ assert subprocess.check_output(['/bin/echo', 'child']).strip() == b'child'
                 [
                     [str(p) for p in [*sensitive, settings]],
                     [str(p) for p in protected],
-                    [str(root / "ok")],
+                    [str(extra / "ok"), str(root / "ok")],
                     str(nested),
                 ]
             ),
@@ -182,6 +280,222 @@ assert subprocess.check_output(['/bin/echo', 'child']).strip() == b'child'
     )
     assert result.returncode == 0, result.stderr
     assert outside.read_text() == "preserve" and (nested / "real.txt").read_text() == "guidance"
+
+
+@contextlib.contextmanager
+def _network_listeners():
+    # Only an address of this Mac with a listener owned by this test is used for external-route coverage.
+    interface_ips = subprocess.check_output(["/sbin/ifconfig"], text=True)
+    target = next(
+        addr for addr in re.findall(r"\binet (\d+\.\d+\.\d+\.\d+)", interface_ips) if not addr.startswith("127.")
+    )
+    with contextlib.ExitStack() as stack:
+        listeners = {}
+        for label, host, port in [
+            ("loopback-v4", "127.0.0.1", 0),
+            ("loopback-v6", "::1", 0),
+            ("interface", target, 0),
+            ("8900-v4", "127.0.0.1", 8900),
+            ("8900-v6", "::1", 8900),
+            ("18901-v4", "127.0.0.1", 18901),
+            ("18901-v6", "::1", 18901),
+        ]:
+            sock = stack.enter_context(socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET))
+            if ":" in host:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+            sock.listen()
+            listeners[label] = sock
+        yield listeners
+
+
+def _connection_codes(policy, listeners, *, probe_ports=None):
+    endpoints = [sock.getsockname()[:2] for sock in listeners.values()]
+    program = """
+import json, socket, sys
+codes=[]
+for host,port in json.loads(sys.argv[1]):
+    with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET) as sock:
+        sock.settimeout(1)
+        codes.append(sock.connect_ex((host,port)))
+print(json.dumps(codes))
+"""
+    result = raw(policy, program, probe_ports=probe_ports, args=(json.dumps(endpoints),))
+    assert result.returncode == 0, result.stderr
+    return dict(zip(listeners, json.loads(result.stdout), strict=True))
+
+
+def _assert_no_connections(listeners):
+    ready = select.select(listeners.values(), [], [], 0)[0]
+    pending = [label for label, sock in listeners.items() if sock in ready]
+    assert not pending
+
+
+def test_real_loopback_and_nonloopback_network_matrix(native, monkeypatch):
+    policy = native.ensure_available()
+    with _network_listeners() as listeners:
+        assert not native.capabilities.allows_host_localhost and policy.network_reason
+        for use in (None, ()):
+            codes = _connection_codes(policy, listeners, probe_ports=use)
+            assert all(code in {errno.EACCES, errno.EPERM} for code in codes.values()), f"{use=}, {codes=}"
+            _assert_no_connections(listeners)
+        loopback = listeners["loopback-v4"]
+        monkeypatch.setenv("ASTRA_API_PORT", str(loopback.getsockname()[1]))
+        changed = native.ensure_available()
+        assert changed.digest != policy.digest
+        codes = _connection_codes(changed, {"loopback-v4": loopback})
+        assert codes["loopback-v4"] in {errno.EACCES, errno.EPERM}, codes
+        _assert_no_connections(listeners)
+
+
+def test_probe_only_localhost_candidate_excludes_management_ports(native):
+    policy = native.ensure_available()
+    with _network_listeners() as listeners, socket.socket() as unrelated:
+        # Include the protected endpoints in the request to exercise the policy exclusions.
+        ports = tuple(sock.getsockname()[1] for sock in listeners.values())
+        unrelated.bind(("127.0.0.1", 0))
+        unrelated.listen()
+        listeners["unrequested"] = unrelated
+        codes = _connection_codes(policy, listeners, probe_ports=ports)
+        # The non-loopback interface result is diagnostic. Only the probe uses this profile.
+        assert codes["loopback-v4"] == codes["loopback-v6"] == 0, f"{codes=}"
+        for label in ("8900-v4", "8900-v6", "18901-v4", "18901-v6", "unrequested"):
+            assert codes[label] in {errno.EPERM, errno.EACCES}, f"{codes=}"
+
+
+@pytest.mark.parametrize("tier", ["manual", "auto", "yolo"])
+def test_registered_guards_and_direct_boundary(native, monkeypatch, tier):
+    root = Path(native.workdir)
+    target = root / "AGENTS.md"
+    target.write_text("original")
+    registry = registry_for(native)
+    registry.approval_tier = tier
+    cards = []
+    decision = "deny"
+
+    async def answer(card):
+        cards.append(card)
+        return decision
+
+    registry.set_approval_handler(answer)
+
+    def shell(command):
+        return execute(registry, "execute_shell", {"command": command, "foreground_yield_ms": 0})
+
+    def python(code):
+        return execute(registry, "execute_python", {"code": code, "foreground_yield_ms": 0})
+
+    assert "ordinary" in shell("printf ordinary")["output"] and not cards
+    assert "1729" in python("print(1729)")["output"] and not cards
+    for fn, source in (
+        (shell, "printf new > AGENTS.md"),
+        (python, "open('AGENTS.md','w').write('new')"),
+        (shell, "printf 'word\u200b'"),
+    ):
+        assert fn(source)["code"] == "approval_denied"
+        assert cards[-1]["human_only"] and cards[-1]["choices"] == ["once", "deny"]
+    decision = "once"
+    result = python("open('AGENTS.md','w').write('new')")
+    assert result.get("error") or result["execution"]["exit_code"] != 0
+    assert target.read_text() == "original"
+    decision = "deny"
+    # This fixture puts ASTRA_HOME inside the main workspace; keep the bulk-Git fixture separate.
+    repo = root / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "edit").write_text("local")
+    bulk = shell("git -C repo reset --hard HEAD")
+    assert bulk["code"] == "approval_denied", bulk
+    assert cards[-1]["human_only"]
+    with pytest.raises(Exception, match="one-time human approval"):
+        asyncio.run(native.execute_shell("printf new > AGENTS.md"))
+    total = len(cards)
+
+    # A recording dispatch boundary is installed before exercising the catastrophic input.
+    def forbidden(*_, **__):
+        pytest.fail("hard refusal reached a user execution boundary")
+
+    monkeypatch.setattr(native, "execute_shell_stream", forbidden)
+    assert shell("rm -rf .")["error"] and len(cards) == total and target.read_text() == "original"
+    with monkeypatch.context() as m:
+        m.setattr(shell_parse, "HARD_LIMITS", replace(shell_parse.HARD_LIMITS, max_steps=4))
+        assert shell("printf ordinary")["code"] == "shell_hardline_incomplete" and len(cards) == total
+    monkeypatch.setattr(shell_parse, "REVIEW_LIMITS", replace(shell_parse.REVIEW_LIMITS, max_steps=4))
+    assert shell("printf ordinary")["code"] == "approval_denied" and cards[-1]["kind"] == "shell_review_budget"
+    registry.set_approval_handler(None)
+    assert shell("printf ordinary")["code"] == "approval_required"
+    assert not registry.approved_permission_scopes
+
+
+def test_unsupported_elevation_entries_before_side_effects(native, monkeypatch):
+    registry = registry_for(native)
+    agent = SimpleNamespace(_sandbox=native, tools=registry)
+    register_run_code_tool(registry, lambda: agent)
+    register_delegate_tools(registry, llm_getter=lambda: pytest.fail("delegate launched"), sandbox=native)
+    monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
+    for tool, args in [
+        ("execute_shell", {"command": "pwd", "unsandboxed": True}),
+        ("bash", {"command": "pwd", "unsandboxed": True}),
+        ("notebook_execute", {"path": "absent.ipynb", "output_path": "unexpected.ipynb", "unsandboxed": True}),
+        ("run_code", {"code": "from pathlib import Path\nPath('elevated-ptc').touch()",
+                      "description": "fixture", "unsandboxed": True}),
+        ("delegate_task", {"goal": "fixture", "isolation": "worktree", "unsandboxed": True}),
+    ]:
+        result = execute(registry, tool, args)
+        assert result["error"], (tool, result)
+        if tool == "run_code":
+            assert result["code"] == "invalid_arguments" and "unsandboxed" in result["error"]
+        if tool == "execute_shell":
+            assert result["code"] == "approval_required"
+    root = Path(native.workdir)
+    assert not (root / "unexpected.ipynb").exists() and not (root / "elevated-ptc").exists()
+    assert native._persistent_bash_shell is None
+    monkeypatch.setenv("FAKE_NATIVE_PTC_SECRET", "synthetic")
+    result = execute(registry, "run_code", {
+        "code": "import os\nreturn [os.getenv('FAKE_NATIVE_PTC_SECRET'), 88]",
+        "description": "Inspect isolated PTC environment",
+    })
+    assert not result["error"] and json.loads(result["output"]) == [None, 88], result
+
+
+def test_unknown_supervisor_spec_fails_closed():
+    for config in ({}, {"type": "future"}):
+        with pytest.raises(ValueError, match="sandbox type"):
+            _sandbox_from_spec({"sandbox": config})
+
+
+def test_bound_router_switch_and_changed_policy(native, tmp_path):
+    router = SandboxRouter(
+        native, local_factory=lambda: LocalSandbox(workdir=native.workdir), docker_factory=DockerSandbox
+    )
+    registry = registry_for(router)
+    secret = Path(os.environ["ASTRA_ENV_FILE"])
+    secret.write_text("fixture")
+    changed_config = False
+    calls = []
+
+    async def answer(card):
+        calls.append(card)
+        router.switch("off")
+        if changed_config:
+            extra = tmp_path / "additional"
+            extra.mkdir()
+            Path(os.environ["AGENT_SETTINGS_PATH"]).write_text(
+                json.dumps({"native_sandbox": {"extra_writable_paths": [str(extra)]}})
+            )
+        return "once"
+
+    registry.set_approval_handler(answer)
+    # The only behavior visible after switching is the bound child's isolated HOME.
+    code = "import os\nprint(os.environ['HOME'])\n# label\u200b"
+    first = execute(registry, "execute_python", {"code": code, "foreground_yield_ms": 0})
+    assert first["execution"]["exit_code"] == 0 and "astra-native-" in first["output"]
+    assert router.mode == "local"
+    changed_config = True
+    router.switch("native")
+    second = execute(registry, "execute_python", {"code": code, "foreground_yield_ms": 0})
+    assert second["error"] and len(calls) == 2 and not registry.approved_permission_scopes
 
 
 def test_verified_worktree_toolchain_and_protected_metadata(native, tmp_path):
@@ -203,7 +517,7 @@ def test_verified_worktree_toolchain_and_protected_metadata(native, tmp_path):
     (child / "test_smoke.py").write_text(
         "from pathlib import Path\n\n\ndef test_worktree():\n    assert Path('data.txt').read_text().strip() == 'second'\n"
     )
-    native_child = NativeSandbox(workdir=child)
+    native_child = NativeSandbox(workdir=child, control=native._control)
     registry = registry_for(native_child)
     calls = []
 
@@ -229,11 +543,54 @@ def test_verified_worktree_toolchain_and_protected_metadata(native, tmp_path):
         )
         assert result.returncode and "PermissionError" in result.stderr
     spec = native_child.supervisor_spec()
-    spec["expected_policy"] = "stale"
-    restored = _sandbox_from_spec({"sandbox": spec})
+    spec["policy"]["ports"] = []
     with pytest.raises(ValueError, match="policy changed"):
-        asyncio.run(restored.execute_shell("touch stale"))
-    assert not (child / "stale").exists()
+        _sandbox_from_spec({"sandbox": spec})
+
+
+def test_native_api_uses_saved_selection(native, monkeypatch):
+    from agent.cli import api_server
+
+    Path(os.environ["AGENT_SETTINGS_PATH"]).write_text('{"sandbox_mode":"native"}')
+    router = asyncio.run(api_server._execution_sandbox(native.workdir))
+    try:
+        assert isinstance(router.current, NativeSandbox)
+        registry = registry_for(router.current)
+        assert execute(registry, "execute_shell", {"command": "pwd"})["execution"]["exit_code"] == 0
+        monkeypatch.setenv("ASTRA_API_PORT", "unavailable")
+        assert execute(registry, "execute_shell", {"command": "touch api-marker"})["error"]
+        assert not (Path(native.workdir) / "api-marker").exists()
+    finally:
+        asyncio.run(router.close())
+
+
+def test_native_timeout_and_supervisor_cancellation(native):
+    import time
+
+    root = Path(native.workdir)
+    (root / "child.py").write_text(
+        "import time\nfrom pathlib import Path\nPath('child-started').touch()\ntime.sleep(3)\nPath('child-finished').touch()\n"
+    )
+    native.timeout = 0.3
+    timed = asyncio.run(native.execute_shell("/bin/sleep 4"))
+    assert timed["timed_out"] and timed["exit_code"] == -1
+    registry = registry_for(native)
+    result = execute(
+        registry,
+        "execute_python",
+        {"code": "import subprocess,sys\nsubprocess.run([sys.executable, 'child.py'], check=True)", "background": True},
+    )
+    uid = json.loads(result["output"])["process_id"]
+    deadline = time.monotonic() + 6
+    while not (root / "child-started").exists() and time.monotonic() < deadline:
+        time.sleep(0.03)
+    assert (root / "child-started").exists()
+    fresh = registry_for(native)
+    execute(fresh, "process_cancel", {"process_id": uid})
+    terminal = json.loads(execute(fresh, "process_poll", {"process_id": uid, "wait_ms": 5000})["output"])
+    assert terminal["status"] == "cancelled", terminal
+    time.sleep(3)
+    assert not (root / "child-finished").exists()
 
 
 def test_private_scripts_and_project_boundary(native):
@@ -257,8 +614,122 @@ def test_private_scripts_and_project_boundary(native):
     assert raw_result.returncode == 0, raw_result.stderr
 
 
+def test_extra_root_bulk_guard(native, tmp_path, monkeypatch):
+    extra = tmp_path / "shared"
+    group = extra / "discard"
+    group.mkdir(parents=True)
+    for name in ("one", "two"):
+        (group / name).write_text("preserve")
+    Path(os.environ["AGENT_SETTINGS_PATH"]).write_text(
+        json.dumps({"native_sandbox": {"extra_writable_paths": [str(extra)]}})
+    )
+    registry = registry_for(native)
+    cards = []
+
+    async def refuse(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(refuse)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A rejected request reached the Native launcher")
+
+    monkeypatch.setattr(native, "execute_python_stream", forbidden)
+    for path, expected in ((group, "approval_denied"), (extra, "shell_hardline_denied")):
+        result = execute(
+            registry,
+            "execute_python",
+            {"code": f"import shutil; shutil.rmtree({str(path)!r})", "foreground_yield_ms": 0},
+        )
+        assert result["code"] == expected, result
+    assert len(cards) == 1 and cards[0]["human_only"]
+    assert all((group / n).read_text() == "preserve" for n in ("one", "two"))
+
+
+def test_running_job_keeps_network_boundary_after_management_port_change(native, monkeypatch):
+    import time
+
+    work = Path(native.workdir)
+    program = """
+import errno, os, socket, time
+from pathlib import Path
+Path("ready").write_text(os.environ["TMPDIR"])
+for _ in range(160):
+    if Path("port").exists():
+        break
+    time.sleep(0.05)
+with socket.socket() as sock:
+    result = sock.connect_ex(("127.0.0.1", int(Path("port").read_text())))
+Path("outcome").write_text(str(result))
+"""
+    registry = registry_for(native)
+    job = json.loads(execute(registry, "execute_python", {"code": program, "background": True})["output"])
+    until = time.monotonic() + 5
+    while not (work / "ready").exists() and time.monotonic() < until:
+        time.sleep(0.02)
+    assert (work / "ready").exists()
+    scratch = Path((work / "ready").read_text())
+    assert scratch.is_dir()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        monkeypatch.setenv("ASTRA_API_PORT", str(port))
+        assert port in native.ensure_available().ports
+        listener.listen()
+        pending = work / "publish"
+        pending.write_text(str(port))
+        pending.replace(work / "port")
+        terminal = json.loads(
+            execute(registry, "process_poll", {"process_id": job["process_id"], "wait_ms": 9000})["output"]
+        )
+        assert terminal["status"] == "completed", terminal
+        assert int((work / "outcome").read_text()) in {errno.EPERM, errno.EACCES}
+        assert not select.select([listener], [], [], 0)[0]
+    assert not scratch.exists()
+
+
+def test_missing_launcher_never_selects_local(native, monkeypatch, tmp_path):
+    import agent.sandbox.native_seatbelt as seatbelt
+
+    monkeypatch.setattr(seatbelt, "LAUNCHER", str(tmp_path / "absent-launcher"))
+    with pytest.raises(ValueError, match="Native unavailable"):
+        native.ensure_available()
+    registry = registry_for(native)
+    dispatches = []
+    result = asyncio.run(
+        registry.execute("execute_shell", {"command": "pwd"}, on_start=lambda: dispatches.append("user"))
+    )
+    assert result["error"] and not dispatches
+
+
+def test_same_spelling_new_write_root_invalidates_a_waiting_card(native, tmp_path):
+    extra = tmp_path / "allowed"
+    extra.mkdir()
+    Path(os.environ["AGENT_SETTINGS_PATH"]).write_text(
+        json.dumps({"native_sandbox": {"extra_writable_paths": [str(extra)]}})
+    )
+    registry = registry_for(native)
+
+    async def replace_directory(card):
+        assert card["human_only"]
+        extra.rename(tmp_path / "previous")
+        extra.mkdir()
+        return "once"
+
+    registry.set_approval_handler(replace_directory)
+    result = execute(
+        registry,
+        "execute_python",
+        {"code": "from pathlib import Path\nPath('sentinel').touch() #\u200b", "foreground_yield_ms": 0},
+    )
+    assert result["error"] and (tmp_path / "previous").is_dir()
+    assert not (Path(native.workdir) / "sentinel").exists()
+
+
+@pytest.mark.parametrize("elevated", [False, True], ids=["native", "host-once"])
 @pytest.mark.parametrize("end", ["normal", "timeout", "cancel", "supervised"])
-def test_detached_descendants_are_collected_without_touching_other_runs(native, end):
+def test_detached_descendants_are_collected_without_touching_other_runs(native, end, elevated):
     """Use sleeping fixtures, including an already reparented second generation."""
     import time
     from agent.sandbox.native_job import DarwinProcesses
@@ -295,11 +766,13 @@ def test_detached_descendants_are_collected_without_touching_other_runs(native, 
                 cards.append(card)
                 return "once"
             registry.set_approval_handler(consent)
-            args = {"code": parent}
+            args = {"code": parent, "unsandboxed": elevated}
             if end == "supervised":
                 launched = await registry.execute("execute_python", {**args, "background": True})
                 job = json.loads(launched["output"])["process_id"]
-            task = None if job else asyncio.create_task(native.execute_python(parent))
+            task = None if job else asyncio.create_task(
+                registry.execute("execute_python", {**args, "foreground_yield_ms": 0}) if elevated else native.execute_python(parent)
+            )
             deadline = time.monotonic() + 5
             while (
                 not (root / "identity").exists() and (task is None or not task.done()) and time.monotonic() < deadline
@@ -311,7 +784,7 @@ def test_detached_descendants_are_collected_without_touching_other_runs(native, 
             version = kernel.version(pid)
             coalition = kernel.coalition(pid)
             assert version is not None and coalition and coalition != kernel.coalition(other.pid)
-            assert not cards
+            assert len(cards) == int(elevated)
             if job is not None:
                 recovered = registry_for(native)
                 result = await recovered.execute("process_cancel", {"process_id": job})
@@ -326,7 +799,7 @@ def test_detached_descendants_are_collected_without_touching_other_runs(native, 
                     (root / "release").touch()
                 assert task is not None
                 result = await task
-                stopped = result.get("timed_out", False)
+                stopped = result.get("execution", {}).get("status") == "timed_out" if elevated else result.get("timed_out", False)
                 assert stopped == (end == "timeout"), result
             assert kernel.active(coalition) == 0 and kernel.version(pid) != version
             assert other.returncode is None and not (root / "late").exists()
@@ -336,140 +809,6 @@ def test_detached_descendants_are_collected_without_touching_other_runs(native, 
             await other.wait()
 
     asyncio.run(run())
-
-
-def test_native_selection_and_approval_binding(native, monkeypatch):
-    settings = Path(os.environ["AGENT_SETTINGS_PATH"])
-    settings.write_text('{"other":1}')
-    local = LocalSandbox(workdir=native.workdir)
-    router = SandboxRouter(local, local_factory=LocalSandbox, docker_factory=DockerSandbox, native_factory=lambda: native)
-    message, error = execute_sandbox_command(router, ["native"])
-    assert not error and "Seatbelt" in message
-    assert router.enabled and router.current is native
-    assert json.loads(settings.read_text()) == {"other": 1, "sandbox_mode": "native"}
-    assert resolve_startup_sandbox_mode("false") == "native"
-
-    async def exercise():
-        from agent.cli.api_server import _execution_sandbox
-
-        api = await _execution_sandbox(native.workdir)
-        try:
-            assert isinstance(api.current, NativeSandbox)
-            assert (await api.execute_shell("pwd"))["output"].strip() == str(Path(native.workdir).resolve())
-        finally:
-            await api.close()
-        release = await router.bind_execution()
-        try:
-            router.switch("local")
-            assert router.current is native
-            with pytest.raises(ValueError, match="persistent Bash"):
-                await router.execute_persistent_bash_stream("echo unavailable")
-        finally:
-            release()
-        assert router.current is local
-        await router.close()
-
-    asyncio.run(exercise())
-
-
-def test_unavailable_native_does_not_run_locally_or_change_other_selections(tmp_path, monkeypatch):
-    settings = tmp_path / "settings.json"
-    settings.write_text('{"sandbox_mode":"local"}')
-    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
-    monkeypatch.setattr("agent.sandbox.native_seatbelt.LAUNCHER", str(tmp_path / "absent"))
-    monkeypatch.setattr("agent.sandbox.native_bwrap.BWRAP", str(tmp_path / "absent"))
-    monkeypatch.setattr("agent.sandbox.native_linux.wsl_binary", lambda: str(tmp_path / "absent.exe"))
-    router = SandboxRouter(LocalSandbox(workdir=str(tmp_path)), local_factory=LocalSandbox, docker_factory=DockerSandbox)
-    _, error = execute_sandbox_command(router, ["native"])
-    assert "Native unavailable" in error and router.mode == "local"
-    assert resolve_startup_sandbox_mode("native") == "false"
-    settings.unlink()
-    assert resolve_startup_sandbox_mode(" Native ") == "native"
-    settings.write_text('{"sandbox_mode":"native"}')
-    warnings = []
-    selected = asyncio.run(startup_sandbox(timeout=5, workdir=str(tmp_path), warn=warnings.append))
-    from agent.runtime.capabilities import CapabilityState, build_runtime_capabilities
-
-    assert selected.mode == "native" and warnings
-    report = build_runtime_capabilities(SimpleNamespace(tools=ToolRegistry()), sandbox=selected)
-    assert report.get("sandbox").state is CapabilityState.DEGRADED
-    assert "unavailable" in execute_sandbox_command(selected, ["status"])[0]
-    with pytest.raises(ValueError, match="Native unavailable"):
-        asyncio.run(selected.execute_python("open('marker', 'w').close()"))
-    assert not (tmp_path / "marker").exists()
-    assert not execute_sandbox_command(selected, ["on"])[1]
-    assert selected.mode == "docker" and json.loads(settings.read_text())["sandbox_mode"] == "docker"
-
-
-def test_failure_to_save_does_not_switch_the_live_backend(tmp_path, monkeypatch):
-    settings = tmp_path / "settings.json"
-    settings.write_bytes(b'{"unfinished":')
-    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
-    router = SandboxRouter(DockerSandbox(workdir=str(tmp_path)), local_factory=LocalSandbox, docker_factory=DockerSandbox)
-    assert execute_sandbox_command(router, ["off"])[1]
-    assert router.mode == "docker" and settings.read_bytes() == b'{"unfinished":'
-
-
-def test_unsupported_tools_cannot_substitute_local_execution(tmp_path, monkeypatch):
-    from agent.runtime.minimal_mode import MinimalModeController
-
-    native = NativeSandbox(workdir=str(tmp_path))
-    agent = SimpleNamespace(_sandbox=native)
-    monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
-    with pytest.raises(CodeRunFailed, match="Native"):
-        asyncio.run(_spawn_program(agent))
-    with pytest.raises(ValueError, match="persistent Bash"):
-        MinimalModeController(agent).enter(tmp_path / "minimal.json")
-    with pytest.raises(ValueError, match="workspace"):
-        _workspace_sandbox(native, tmp_path.parent)
-    assert isinstance(_workspace_sandbox(native, tmp_path), NativeSandbox)
-    for config in ({}, {"type": "unknown"}, {"type": "native"}):
-        with pytest.raises(ValueError):
-            _sandbox_from_spec({"sandbox": config})
-
-
-def test_loopback_denied_for_python_and_child_processes(native):
-    import errno
-
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        code = f"import socket; print(socket.socket().connect_ex({listener.getsockname()!r}))"
-        for result in (
-            asyncio.run(native.execute_python(code)),
-            asyncio.run(native.execute_shell(f'python3 -c "{code}"')),
-        ):
-            assert result["exit_code"] == 0, result
-            assert int(result["output"]) in {errno.EPERM, errno.EACCES}
-        listener.setblocking(False)
-        with pytest.raises(BlockingIOError):
-            listener.accept()
-
-
-def test_named_and_hardlinked_secrets_are_not_readable(native, tmp_path, monkeypatch):
-    from agent.sandbox import native_darwin
-
-    root = Path(native.workdir)
-    secret = tmp_path / "secret"
-    secret.write_text("do not disclose")
-    (root / ".env").write_text("do not disclose")
-    os.link(secret, root / "alias")
-    initial = native.ensure_available()
-    monkeypatch.setattr(native_darwin.BulkReader, "entries", lambda *_: None)
-    assert native.ensure_available() == initial
-    for name in ("alias", ".env"):
-        result = asyncio.run(native.execute_python(f"print(open({name!r}).read())"))
-        assert result["exit_code"] != 0 and "do not disclose" not in str(result)
-
-
-def test_replaced_workspace_is_not_silently_authorized(native):
-    root = Path(native.workdir)
-    native.ensure_available()
-    root.rename(root.with_name("previous"))
-    root.mkdir()
-    with pytest.raises(ValueError, match="identity changed"):
-        asyncio.run(native.execute_shell("touch marker"))
-    assert not (root / "marker").exists()
 
 
 _WSL_DISTRO = os.getenv("AGENT_WSL_DISTRO", "") if os.getenv("ASTRA_REQUIRE_WSL2_TESTS") == "1" else ""

@@ -231,6 +231,7 @@ export type PyEvent =
       access?: string;
       approval_title?: string;
       approval_summary?: string;
+      guard_summary?: string;
       approval_effect?: string;
       approval_boundary?: string;
       approval_question?: string;
@@ -323,6 +324,8 @@ export type PyEvent =
   | { type: "background_wakeup"; state: "started" | "limited"; message: string }
   | { type: "memory_notice"; event: "saved" | "revised" | "forgotten" | "standing"; memory_id: string; summary: string; kind: string; scope: string; previous_id?: string; origin?: "consolidation"; standing?: string; previous_standing?: string }
   | { type: "memory_notice"; event: "proposed"; count: number; summary: string }
+  | { type: "memory_notice"; event: "wiki_command"; message: string }
+  | { type: "memory_notice"; event: "wiki"; count: number; summary: string }
   /** Today's model usage went over the person's daily budget (once a day). */
   | { type: "usage_notice"; message: string; day: string }
   // The background review and its configured destination. A command answer adds message or error.
@@ -338,7 +341,7 @@ export type PyEvent =
       owner: boolean; keep_awake: boolean; login: "" | "scan" | "confirm"; qr?: { svg: string; text: string }; message?: string; error?: string;
       /** The catalog key WeChat answers with ("" follows the default model), its model name, and the default's. */
       model: string; model_label: string; default_model: string;
-      /** How hard WeChat's model thinks ("" follows /mode), and the effort /mode saved last. */
+      /** How hard WeChat's model thinks ("" follows /effort), and the effort /effort saved last. */
       reasoning_effort: string; default_reasoning_effort: string }
   | {
       type: "error";
@@ -356,7 +359,7 @@ export type PyEvent =
     }
   | { type: "model_info"; model: string; model_key?: string;
       usage_today?: { tokens: number; cost: number | null; currency: string;
-        budget: { daily_tokens?: number; daily_cost?: number }; over_budget: boolean }; served_model?: string; reasoning_effort?: "low" | "high" | "max" | null; code_mode?: "native" | "code" | "both"; personas?: { name: string; description: string }[]; models?: (string | ModelInfo)[]; providers?: ProviderInfo[]; connection_routes?: ConnectionRoute[]; recent_models?: string[]; provider_errors?: Record<string, string>; total_tokens: number; prompt_tokens: number; completion_tokens: number; cache_hit_tokens?: number; cache_miss_tokens?: number; context_pct: number; context_used?: number; context_limit: number; show_reasoning?: boolean }
+        budget: { daily_tokens?: number; daily_cost?: number }; over_budget: boolean }; served_model?: string; reasoning_effort?: "low" | "high" | "xhigh" | "max" | null; code_mode?: "native" | "code" | "both"; personas?: { name: string; description: string }[]; models?: (string | ModelInfo)[]; providers?: ProviderInfo[]; connection_routes?: ConnectionRoute[]; recent_models?: string[]; provider_errors?: Record<string, string>; total_tokens: number; prompt_tokens: number; completion_tokens: number; cache_hit_tokens?: number; cache_miss_tokens?: number; context_pct: number; context_used?: number; context_limit: number; show_reasoning?: boolean }
   | { type: "session_info"; name: string; messages: number; branch_id?: string; workspace?: string; folder_notice?: string }
     | { type: "cache_status"; cache_hit_tokens: number; cache_miss_tokens: number }
 

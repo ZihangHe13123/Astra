@@ -281,11 +281,15 @@ never create or migrate this table, and validate model identity and dimensions.
 They cache at most four immutable archive matrices and invalidate snapshots on
 database/WAL changes. Source SQL has its own deadline.
 
-Each source indexes at most its 5,000 latest eligible items. Embeddings use the
-first 900 redacted characters, so facts beyond that prefix may still need text
-retrieval. This is a bounded first semantic channel, with no automatic summaries
-or chunking model. Named-target, time-window, active-context and current-message
-filters still apply; a cosine match cannot bypass them. Candidates are checked
+The memory source indexes at most its 5,000 latest eligible items, and the session
+source up to its 100,000 latest eligible messages. Recommendation reads only the
+latest 5,000 of each. Older session vectors serve only the `session_search`
+closest-match fallback, enabled by default when word search finds nothing.
+Embeddings use the first 900 redacted characters, so facts beyond that prefix
+may still need text retrieval. This is
+a bounded first semantic channel, with no automatic summaries or chunking model.
+Named-target, time-window, active-context and current-message filters still
+apply; a cosine match cannot bypass them. Candidates are checked
 against their canonical source revision before selection. Record status, pinned
 and conflict metadata, and validity intervals remain authoritative. Changed or
 deleted entries cannot be used through stale vectors, even before maintenance
@@ -295,10 +299,10 @@ not combine votes from two different versions of the same item.
 Bootstrap explicitly with `python -m agent.runtime.context_index.semantic_indexer`.
 It uses the configured backend and processes at most 128 changed entries per
 source, reporting the remaining `pending` count. Repeated calls continue the
-backlog; `--max-encode 5000` raises the maintenance cap. Use
-`--rebuild --max-encode 5000` for a full re-encode of the bounded source window,
-or a separate vector path after a model identity change. Explicit bootstrap may
-load/download the configured model; ordinary query readers never do.
+backlog, newest entries first; `--max-encode` raises the maintenance cap up to
+100,000. Use `--rebuild --max-encode 100000` for a full re-encode of the indexed
+window, or a separate vector path after a model identity change. Explicit
+bootstrap may load/download the configured model; ordinary query readers never do.
 
 After restart, an enabled broker with an existing vector file starts the normal
 backend warmup and a daemon which checks source versions every 30 seconds.
@@ -439,9 +443,15 @@ nonempty long-Chinese Session recall on a 100,000-message synthetic archive
 within the existing 75 ms source budget. These are behavioral regressions,
 not downstream answer-quality scores.
 
-The fourth performance case measures 5,000 fixed 4,096-dimensional vectors with
-canonical Session revalidation and a 75 ms warm-search p95 bound. It does not
-load a model and measures neither embedding accuracy nor encoding latency.
+The warm semantic search test uses the same 100,000-message archive. It sets
+`max_encode=5_000` on an empty vector store to prepare the recommendation window,
+leaving 95,000 messages pending. The test loads 5,000 fixed 4,096-dimensional
+vectors into the cache before timing 30 queries. Each query must return evidence
+verified against the original messages. The p95 latency must be at most 75 ms.
+The test loads no model.
+
+[Session search tests](../tests/test_session_search_hybrid.py) separately check
+that a full rebuild makes older messages searchable beyond the recommendation window.
 Semantic contract tests separately exercise cold/busy fallback, shared encoding,
 source timeouts, stale and deleted rows, version-bound opens, archive/model
 isolation, malformed vectors, and bounded incremental maintenance.

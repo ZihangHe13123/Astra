@@ -10,13 +10,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
 import json
-import os
 from pathlib import Path
 import sqlite3
 import tempfile
 from typing import Any
 from unittest.mock import patch
 
+from agent.evals.environment import temporary_environment
 from agent.cli.context_index_preferences import ContextIndexPreferences
 from agent.runtime.activity_store import ActivityStore, ActivitySummary
 from agent.runtime.context_index import embedder
@@ -132,7 +132,7 @@ def _case(archive: Archive, case: Json, planned: QueryPlan) -> Json:
         "ASTRA_CONTEXT_INDEX_VECTORS_DB": str(archive.vectors),
         "ASTRA_CONTEXT_INDEX_FEEDBACK_DB": str(archive.activity.with_name("feedback.db")),
     }
-    with patch.dict(os.environ, env):
+    with temporary_environment(env):
         broker = create_context_index_broker(ContextIndexPreferences(mode="all", char_budget=900), archive.activity.parent)
         selected: dict[str, Json] = {}
         activity_candidates: list[str] = []
@@ -198,16 +198,15 @@ def _summary(rows: list[Json]) -> Json:
 def replay(fixture: Json, backend) -> Json:
     """Run both configurations with the same archived evidence and cached embeddings."""
     cases = fixture["queries"]
-    with tempfile.TemporaryDirectory(prefix="astra-activity-quality-") as directory, patch.dict(os.environ):
-        root = Path(directory)
-        for key in tuple(os.environ):
-            if key.startswith("ASTRA_CONTEXT_INDEX_"):
-                del os.environ[key]
-        os.environ.update({
-            "ASTRA_HOME": str(root / "state"),
-            "ASTRA_EMBEDDING_RUNTIME_DIR": str(root / "embedding-runtime"),
+    with (
+        tempfile.TemporaryDirectory(prefix="astra-activity-quality-") as directory,
+        temporary_environment({
+            "ASTRA_HOME": str(Path(directory) / "state"),
+            "ASTRA_EMBEDDING_RUNTIME_DIR": str(Path(directory) / "embedding-runtime"),
             embedder.ENV_SWITCH: "on",
-        })
+        }, clear_prefixes=("ASTRA_CONTEXT_INDEX_",)),
+    ):
+        root = Path(directory)
         plans = [plan_query(case["text"], _timestamp(case)) for case in cases]
         archives = [_archives(root / str(i), fixture, _timestamp(case)) for i, case in enumerate(cases)]
         texts = [query_encoding_input(plan.query) for plan in plans]
@@ -236,7 +235,7 @@ def replay(fixture: Json, backend) -> Json:
                     "time_start": datetime.fromtimestamp(plan.time_start, tz).isoformat() if plan.time_start else None,
                     "time_end": datetime.fromtimestamp(plan.time_end, tz).isoformat() if plan.time_end else None,
                 }
-                with patch.dict(os.environ, ROLLBACK):
+                with temporary_environment(ROLLBACK):
                     row["rollback"] = _case(archive, case, plan)
                 row["default"] = _case(archive, case, plan)
                 observations.append(row)
@@ -257,7 +256,7 @@ def _configured_backend():
     with tempfile.TemporaryDirectory(prefix="astra-activity-embedding-") as directory:
         root = Path(directory)
         runtime = root / "embedding-runtime"
-        with patch.dict(os.environ, {"ASTRA_HOME": str(root / "state"),
+        with temporary_environment({"ASTRA_HOME": str(root / "state"),
                                      "ASTRA_EMBEDDING_RUNTIME_DIR": str(runtime)}):
             backend = embedder._default_backend()
             try:

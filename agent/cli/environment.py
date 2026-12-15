@@ -5,6 +5,7 @@ from __future__ import annotations
 from agent.runtime.paths import env_file, sessions_dir, state_dir
 
 import os
+import sys
 from pathlib import Path
 
 from agent.runtime.process_env import mark_agent_environment
@@ -40,6 +41,9 @@ def load_project_env(project_root: str | Path) -> None:
         return
     path = env_file(Path(project_root))
     load_dotenv(path, override=False)
+    # Direct CLI and source GUI launches also provide the installation paths used by stdio MCP entries.
+    os.environ.setdefault("AGENT_PYTHON", sys.executable)
+    os.environ.setdefault("AGENT_PROJECT_ROOT", str(Path(project_root).resolve()))
     values = dotenv_values(path)
     if not os.environ.get("SANDBOX_WORKDIR", "").strip() and os.environ.get("ASTRA_WORKSPACE", "").strip():
         os.environ["SANDBOX_WORKDIR"] = os.environ["ASTRA_WORKSPACE"]

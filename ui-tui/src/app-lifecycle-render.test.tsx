@@ -39,13 +39,13 @@ childProcess.spawn = (() => { const child = new FakeChild(); children.push(child
 childProcess.execFile = (() => { throw new Error("render tests must never execute an installed Appshot helper"); }) as unknown as typeof childProcess.execFile;
 syncBuiltinESMExports();
 process.env.TUI_STARTUP_ANIMATION = "0";
-const settingsHome = mkdtempSync(join(tmpdir(), "astra-app-lifecycle-"));
-process.env.ASTRA_HOME = settingsHome;
-test.after(() => rmSync(settingsHome, { recursive: true, force: true }));
 const localDefinition = {
   command: "/fixture", label: "Fixture", description: "local fixture",
   ui: { brand: "FIXTURE MODE", exitLabel: "leave fixture", headerTag: "PRIVATE", idle: "FIXTURE OPEN", busy: "FIXTURE…", placeholder: "local input" },
 };
+const settingsHome = mkdtempSync(join(tmpdir(), "astra-app-lifecycle-"));
+process.env.ASTRA_HOME = settingsHome;
+test.after(() => rmSync(settingsHome, { recursive: true, force: true }));
 const { default: App } = await import("./app.js");
 class Input extends PassThrough { isTTY = true; setRawMode() {} ref() { return this; } unref() { return this; } }
 class Output extends Writable {
@@ -686,6 +686,19 @@ test("Ctrl+Y toggles yolo through approvals without approving a request or losin
     await settle();
     await h.key("\r");
     assert.equal(h.child.commands.at(-1)?.text, "unsent draft");
+  } finally { h.app.unmount(); }
+});
+
+test("a busy reply still allows network inspection and revocation without a sandbox switch", async () => {
+  const h = await setup();
+  try {
+    await h.submit("first");
+    for (const cmd of ["/sandbox network", "/sandbox revoke-network https://api.example.org"]) {
+      await h.submit(cmd);
+      assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd });
+    }
+    await h.submit("/sandbox off");
+    assert.equal(h.child.commands.filter(c => c.cmd === "/sandbox off").length, 0);
   } finally { h.app.unmount(); }
 });
 
@@ -1822,6 +1835,24 @@ test("the memory review mode can be switched during a reply, and only an answer 
     // A status without an answer (after a review pass) adds nothing to the conversation.
     assert.equal(h.frame().match(/Memory consolidation: auto \(saves itself\)/g)?.length, 1);
     assert.match(h.frame(), /Usage: \/memory consolidation \[off\|review\|auto\|now\]/);
+  } finally { h.app.unmount(); }
+});
+
+test("Wiki helpers complete a page argument before dispatching a memory command", async () => {
+  const h = await setup(100, 30);
+  try {
+    await h.submit("/help");
+    assert.match(h.frame(), /\/memory wiki status/);
+    await h.key("/memory wiki st");
+    assert.match(h.frame(), /wiki status/);
+    await h.key("\r");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/memory wiki status" });
+    const previous = h.child.commands.length;
+    await h.key("/memory wiki sh");
+    await h.key("\r");
+    assert.equal(h.child.commands.length, previous);
+    await h.submit("p12");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/memory wiki show p12" });
   } finally { h.app.unmount(); }
 });
 

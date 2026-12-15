@@ -9,17 +9,20 @@ import * as previews from '../src/main/file-preview.js';
 const pdf = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n');
 async function fixture(run: (dir: string) => Promise<void>) { const dir = await mkdtemp(join(tmpdir(), 'astra-doc-preview-')); try { await run(dir); } finally { await rm(dir, {recursive:true, force:true}); } }
 
-test('PDF preview returns complete PDF bytes and source identity rather than text', () => fixture(async dir => {
+test('PDF preview returns complete PDF bytes and source identity rather than text', t => fixture(async dir => {
+  const service = new previews.DocumentPreviewService();
+  t.after(() => service.dispose());
   const path = join(dir, 'document.pdf'); await writeFile(path, pdf);
-  const result = await previews.filePreview(path);
+  const result = await service.preview(path);
   assert.equal(result.kind, 'pdf'); assert.ok(result.sourceVersion);
   assert.equal(result.data, `data:application/pdf;base64,${pdf.toString('base64')}`);
 }));
 
-test('PDF preview rejects invalid PDF and oversized files', () => fixture(async dir => {
-  const path = join(dir, 'document.pdf'); await writeFile(path, 'not a pdf');
-  await assert.rejects(previews.filePreview(path), /PDF/);
+test('PDF preview rejects invalid PDF and oversized files', t => fixture(async dir => {
   const service = new previews.DocumentPreviewService({maxInputBytes:32});
+  t.after(() => service.dispose());
+  const path = join(dir, 'document.pdf'); await writeFile(path, 'not a pdf');
+  await assert.rejects(service.preview(path), /PDF/);
   await writeFile(path, pdf); await assert.rejects(service.preview(path), /大小限制/);
 }));
 

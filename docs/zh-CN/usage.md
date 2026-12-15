@@ -143,21 +143,31 @@ Claude 通过本地桥接原生调用 Astra 的工具，桥接从不执行工具
 
 ## 推理强度
 
-`/mode` 只控制推理强度，与人格、工具和输出预算分开：
+`/effort` 只控制推理强度，与人格、工具和输出预算分开：
 
 ```text
-/mode
-/mode low
-/mode high
-/mode xhigh
-/mode max
+/effort
+/effort low
+/effort high
+/effort xhigh
+/effort max
 ```
 
 默认 `high`。`xhigh` 比 `high` 想得更深、token 花费更高，但远低于 `max`；`max` 最耗额度，也容易想过头。选定的 `reasoning_effort` 保存到 `.astra/settings.json`，从下一次模型请求起应用。DeepSeek、Codex 和 Claude 适配器会发送该参数：DeepSeek 把 `xhigh` 当 `high` 执行，不支持 `xhigh` 的 Codex 模型按它低于 `xhigh` 的最高档执行。其他适配器保留原行为，并说明该偏好未生效。输出预算仍由模型配置控制，`/think` 单独控制是否显示思考内容。
 
-旧 `agent_mode` 的 `coding` 迁移到 `max`，`chat` 迁移到 `high`。旧 coding/chat 命令和 `/mode code` 已退休。普通会话使用原生工具，工具暴露方式不再作为用户模式选项。
+旧 `agent_mode` 的 `coding` 迁移到 `max`，`chat` 迁移到 `high`。旧 coding/chat 命令已退休。
 
-状态栏中的 `TOOLS NATIVE` 是只读运行状态，位于推理强度之后，随后显示模型、上下文占用和最近工具结果。工具执行时仍显示模型。`Ctrl+L` 展开会话和上下文详情；窄窗口会缩短次要标签，优先保留模型、上下文和展开快捷键，极窄时优先显示 Computer Use 控制状态。
+## 工具形态（PTC）
+
+`/ptc` 选择模型拿到的工具形态：
+
+- `native`（默认）：只用原生工具调用。
+- `code`：`run_code`，加上需要审批的工具、看图工具、少数交互工具，以及按需加载用的 `tool_search` 和 `call_tool`；其余核心工具只能在 `run_code` 的程序里调用。
+- `both`：保留全部原生工具，另加 `run_code`。
+
+设置保存为 `.astra/settings.json` 的 `ptc_mode`，只对还没发出第一次请求的对话生效。已有对话（包括恢复的）保持应用时的形态，`/reset` 或新开对话才会换。换模型、`/reload code` 和 `/vision-tiles` 会重新应用当前对话的工具列表，那时取当下的设置。`run_code` 支持原生沙箱（macOS Seatbelt 或 Linux / WSL2 bubblewrap）、Docker 沙箱，以及用 `RUN_CODE_ALLOW_HOST` 明确允许的宿主执行。原生沙箱启动失败时，调用会直接报错。`run_code` 不可用时，新对话按 `native` 处理，`/ptc` 会说明原因。程序拿不到图片：在程序里调用返回图片的工具会得到 `[ImageResult]` 错误。Bar、极简和写作模式使用各自固定的工具。微信和 QQ 的对话也按同一规则；受限的 QQ 回合没有 `run_code`，始终是 `native`。已经开着的其他后端在下次启动时读到新设置。状态栏的 `TOOLS NATIVE|PTC|BOTH` 显示当前对话的形态。旧的 `code_mode` 设置不再生效，`/mode` 只提示改用 `/effort` 或 `/ptc`。
+
+状态栏在推理强度后显示工具形态，接着显示模型、上下文占用和最近工具结果。工具执行时仍显示模型。`Ctrl+L` 展开会话和上下文详情。窄窗口会缩短次要标签，优先保留模型、上下文和展开快捷键，极窄时优先显示 Computer Use 控制状态。
 
 每次成功的模型请求结束后，状态栏显示该次平均输出速度 `tok/s`（紧凑布局为 `t/s`）。它等于提供方报告的 `completion_tokens` 除以请求总耗时，包含首 token 等待，不包含工具执行；DeepSeek 的计数包含思考 token。展开后的 `SPEED` 行显示计数与时长。这是最近完成请求的平均值，不是实时估计；缺少用量时不猜测速度，切换模型或会话会清除旧值。
 

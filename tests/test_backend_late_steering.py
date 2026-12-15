@@ -14,6 +14,7 @@ from agent.runtime.react import ReActAgent
 from agent.runtime.session_store import SessionStore
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
+from turn_fixture import wait_for_completed_task
 
 STEERING = "[USER STEERING"
 
@@ -147,8 +148,11 @@ def test_messages_sent_while_the_final_answer_streams_get_their_own_turns(tmp_pa
         for sid in ("late-1", "late-2"):
             sources[sid] = wait(lambda e, sid=sid: e.get("type") == "message_source" and e.get("submission_id") == sid)
             wait(lambda e: e.get("type") == "done")
+        turns = [e["task"] for e in seen[boundary:] if e.get("type") == "task_started"]
+        assert [task["status"] for task in turns] == ["running", "running"]
+        for task in turns:
+            wait_for_completed_task(seen, wait, task["id"])
         events = seen[boundary:]
-        assert [e["task"]["status"] for e in events if e.get("type") == "task_started"] == ["running", "running"]
         assert [e for e in events if e.get("type") in {"error", "message_rejected"}] == []
         answers = "".join(e.get("content", "") for e in events if e.get("type") == "chunk")
         assert answers.index("answer to late one") < answers.index("answer to late two")

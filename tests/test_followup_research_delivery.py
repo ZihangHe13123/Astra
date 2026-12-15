@@ -68,7 +68,7 @@ def test_real_check_worker_and_terminal_receipts(tmp_path, provider, case, settl
     spec = run["spec"]
     assert (spec["kind"], spec["check"], spec["web"], spec["model"], spec["max_iterations"],
             spec["timeout_seconds"], spec["idle_seconds"]) == ("followup", True, True, "", 15, 900, 180)
-    assert spec["targets"] == (["desktop"] if waiting else [])
+    assert spec["targets"] == ["desktop"]
     assert spec["prompt"] == f"跟进事项 {ident} 第 {done+1} 次检查"
     assert spec["original_request"] == f"跟进事项 {ident}：耳机多少钱？"
     assert Path(spec["workdir"]) == store.jobs.root / "followup-work" / run["job_id"]
@@ -105,7 +105,10 @@ def test_real_check_worker_and_terminal_receipts(tmp_path, provider, case, settl
     saved, desktop = deliver(store)
     fire(store)
     assert saved == ([] if quiet else ["【跟进：耳机价格】\n今天公布了价格。"])
-    assert len(desktop) == int(waiting and not quiet)
+    assert len(desktop) == int(not quiet)
+    if desktop:
+        assert desktop[0]["personal_result"] and desktop[0]["run_id"] == run["id"]
+        assert raw not in desktop[0]["body"]
     assert deliver(store) == ([], [])
     item = store.item(ident)
     assert item["checks_done"] == done+1
@@ -238,7 +241,7 @@ def test_only_the_closing_run_can_send_after_quiet_hours(store):
     store.jobs.finish(r2["id"], "completed", output="最终消息", meta='{"answered":true}', now=later)
     store.jobs.deliver_pending(now=later)
     fire(store, later)
-    assert deliver(store, later) == (["【跟进：耳机价格】\n最终消息"], [])
+    assert deliver(store, later) == ([], [])
     saved, desktop = deliver(store, later+1800)
-    assert not saved and len(desktop) == 1
+    assert saved == ["【跟进：耳机价格】\n最终消息"] and len(desktop) == 1
     assert {(p["state"], p["detail"]) for p in store.jobs.pushes(r1["id"])} == {("failed", "followup closed")}

@@ -26,7 +26,7 @@ from agent.runtime.sqlite_wal import enable_wal
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT = 64_000
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 15
 # A job started by events (new mail, a new file) has no time of its own.
 NEVER = 253402300799.0
 TRIGGER_TYPES = frozenset({"mail", "file", "webhook"})
@@ -38,6 +38,12 @@ DEFAULT_TARGETS = ("desktop",)
 # Every result is also written into the personal thread, the conversation the desktop's background host
 # keeps (specs/personal-thread.md). It is queued like a push but chosen by no job.
 THREAD_TARGET = "thread"
+
+
+def personal_result(spec: dict) -> bool:
+    return spec.get("kind") == "followup" and bool(spec.get("check") or spec.get("assistance"))
+
+
 # Exists while a job may still run or a result still waits to be pushed: the desktop starts
 # its background host for it.
 ACTIVE_MARKER = "active"
@@ -47,6 +53,7 @@ FAILURES_BEFORE_PAUSE = 3
 # A check's ceilings on model rounds and on wall time. Searching the web takes many more rounds than reading files.
 CHECK_ROUNDS, WEB_CHECK_ROUNDS = 10, 30
 CHECK_SECONDS, WEB_CHECK_SECONDS = 900.0, 2700.0
+FOLLOWUP_RESEARCH_LIMITS = {"max_iterations": 15, "timeout_seconds": 900, "idle_seconds": 180}
 # A run a safety guard stopped still answers from what it found: a result, though maybe an incomplete one.
 # Out of rounds; the same call again and again; a tool's calls for the turn used up; a tool failing in a row.
 ROUNDS_USED_UP = "iteration_budget"
@@ -267,6 +274,50 @@ class JobStore:
                         run_id TEXT NOT NULL REFERENCES runs(id), position INTEGER NOT NULL, path TEXT NOT NULL,
                         size INTEGER NOT NULL, sha256 TEXT NOT NULL, data BLOB, state TEXT NOT NULL,
                         detail TEXT NOT NULL, confirmed_at REAL, PRIMARY KEY(run_id,position))""")
+                if current < 11:
+                    db.execute("""CREATE TABLE IF NOT EXISTS assistance_progress (
+                        id INTEGER PRIMARY KEY CHECK(id=1), through INTEGER NOT NULL, report_at REAL NOT NULL,
+                        dreaming TEXT NOT NULL, memories TEXT NOT NULL, inspected REAL NOT NULL)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS assistance (
+                        id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, goal TEXT NOT NULL, step TEXT NOT NULL,
+                        evidence TEXT NOT NULL, through INTEGER NOT NULL, epoch TEXT NOT NULL,
+                        state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', created REAL NOT NULL,
+                        due REAL NOT NULL, expires REAL NOT NULL, job_id TEXT UNIQUE, started REAL,
+                        web_at REAL, model TEXT, destination TEXT, published REAL, run_id TEXT UNIQUE,
+                        material TEXT NOT NULL DEFAULT '')""")
+                    db.execute("CREATE INDEX IF NOT EXISTS assistance_due ON assistance(state,due)")
+                    db.execute("""CREATE TABLE IF NOT EXISTS personal_receipts (
+                        run_id TEXT PRIMARY KEY REFERENCES runs(id), written REAL, notified REAL, read_at REAL)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS assistance_events (
+                        id INTEGER PRIMARY KEY, at REAL NOT NULL, stage TEXT NOT NULL, outcome TEXT NOT NULL,
+                        model TEXT NOT NULL DEFAULT '', requests INTEGER NOT NULL DEFAULT 0,
+                        tokens INTEGER NOT NULL DEFAULT 0)""")
+                    db.execute("CREATE INDEX IF NOT EXISTS assistance_events_at ON assistance_events(at)")
+                if current < 12:
+                    db.execute("""CREATE TABLE IF NOT EXISTS assistance_reviews (
+                        scope TEXT PRIMARY KEY, version TEXT NOT NULL, reviewed REAL NOT NULL,
+                        day TEXT NOT NULL, week TEXT NOT NULL, epoch TEXT NOT NULL)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS assistance_goals (
+                        id TEXT PRIMARY KEY, scope TEXT NOT NULL, goal TEXT NOT NULL, step TEXT NOT NULL,
+                        state TEXT NOT NULL, evidence TEXT NOT NULL, epoch TEXT NOT NULL, updated REAL NOT NULL,
+                        due REAL NOT NULL, expires REAL NOT NULL, last_item TEXT NOT NULL DEFAULT '')""")
+                    db.execute("CREATE INDEX IF NOT EXISTS assistance_goal_review ON assistance_goals(state,due)")
+                    db.execute("""CREATE TABLE IF NOT EXISTS assistance_suggestions (
+                        run_id TEXT PRIMARY KEY REFERENCES runs(id), created REAL NOT NULL, read_at REAL,
+                        feedback TEXT NOT NULL DEFAULT '', feedback_at REAL, snooze_until REAL, promoted_at REAL)""")
+                if current < 13:
+                    db.execute("""CREATE TABLE IF NOT EXISTS assistance_stops (
+                        goal_id TEXT NOT NULL REFERENCES assistance_goals(id) ON DELETE CASCADE,
+                        step_key TEXT NOT NULL, through INTEGER NOT NULL, stopped_at REAL NOT NULL,
+                        place TEXT NOT NULL, source_ids TEXT NOT NULL, PRIMARY KEY(goal_id,step_key))""")
+                if current < 14:
+                    from agent.runtime.followups import suggestion_archive
+                    suggestion_archive.install(db)
+                if current < 15:
+                    columns = {r["name"] for r in db.execute("PRAGMA table_info(assistance)")}
+                    for column in ("opening", "opening_context"):
+                        if column not in columns:
+                            db.execute(f"ALTER TABLE assistance ADD COLUMN {column} TEXT")
                 if current < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             except BaseException:
@@ -427,8 +478,13 @@ class JobStore:
         label = f"跟进事项 {item['id']}"
         spec = {"kind": "followup", "followup_id": item["id"], "check": True, "name": item["what"],
                 "prompt": f"{label} 第 {item['checks_done'] + 1} 次检查", "original_request": f"{label}：{item['question']}",
-                "model": "", "max_iterations": 15, "timeout_seconds": 900,
-                "idle_seconds": 180, "web": True, "targets": ["desktop"] if waiting else []}
+                "model": "", **FOLLOWUP_RESEARCH_LIMITS, "web": True, "targets": ["desktop"]}
+        return self._insert_followup(db, spec, now)
+
+    def add_assistance(self, db: JobConnection, identity: str, now: float) -> str:
+        spec = {"kind": "followup", "followup_id": identity, "assistance": True, "name": "主动帮助",
+                "prompt": "主动帮助", "original_request": "主动帮助", "model": "",
+                **FOLLOWUP_RESEARCH_LIMITS, "web": False, "targets": ["desktop"]}
         return self._insert_followup(db, spec, now)
 
     def followup_closed(self, identity: str, run_id: str) -> bool:
@@ -858,9 +914,12 @@ class JobStore:
             raise ValueError("Unknown occurrence ID.")
         return self.record(row)
 
-    def history(self, job_id: str = "", *, active: bool = False, limit: int = 50) -> list[dict]:
+    def history(self, job_id: str = "", *, active: bool = False, limit: int = 50,
+                include_internal: bool = True) -> list[dict]:
         limit = min(100, max(1, limit))
         sql = "SELECT * FROM runs WHERE (?='' OR job_id=?)"
+        if not include_internal:
+            sql += " AND json_extract(spec,'$.kind') IS NOT 'followup'"
         if active:
             sql += " AND state IN ('claimed','running')"
         with self.connect() as db:
@@ -962,15 +1021,22 @@ class JobStore:
             pending = db.execute("SELECT runs.* FROM deliveries JOIN runs ON runs.id=deliveries.run_id "
                                  "WHERE deliveries.state='pending'").fetchall()
             for run in pending:
-                db.execute("INSERT OR IGNORE INTO inbox (run_id,received_at) VALUES (?,?)", (run["id"], now))
+                spec = json.loads(run["spec"])
+                if spec.get("assistance"):
+                    from agent.runtime.followups.assistance import settle
+                    publish = settle(self, db, run, now)
+                else:
+                    publish = True
+                if not personal_result(spec):
+                    db.execute("INSERT OR IGNORE INTO inbox (run_id,received_at) VALUES (?,?)", (run["id"], now))
                 db.execute("UPDATE deliveries SET state='delivered',delivered_at=? WHERE run_id=?", (now, run["id"]))
                 # Quiet results and records of missed slots stay in the inbox only.
                 if run["quiet"] or (run["state"] == "skipped" and run["skipped_count"]):
                     continue
-                spec = json.loads(run["spec"])
-                if spec["kind"] == "followup" and run["state"] != "completed":
+                if not publish or (spec["kind"] == "followup" and run["state"] != "completed"):
                     continue
-                for target in (*spec.get("targets", PUSH_TARGETS), THREAD_TARGET):
+                targets = (THREAD_TARGET, "desktop") if personal_result(spec) else (*spec.get("targets", PUSH_TARGETS), THREAD_TARGET)
+                for target in targets:
                     db.execute("INSERT OR IGNORE INTO pushes (run_id,target,state,next_try,updated_at) "
                                "VALUES (?,?,'pending',?,?)", (run["id"], target, now, now))
         if pending:
@@ -982,9 +1048,13 @@ class JobStore:
         with self.connect() as db:
             return [self.record(row) for row in db.execute(
                 "SELECT pushes.run_id,pushes.target,pushes.attempts,runs.job_id,runs.state AS run_state,runs.output,"
-                "runs.detail,runs.spec,runs.created_at,runs.finished_at,jobs.state AS job_state,jobs.paused_reason "
+                "runs.detail,runs.spec,coalesce(s.promoted_at,runs.created_at) AS created_at,runs.finished_at,"
+                "jobs.state AS job_state,jobs.paused_reason "
                 "FROM pushes JOIN runs ON runs.id=pushes.run_id JOIN jobs ON jobs.id=runs.job_id "
-                "WHERE pushes.state='pending' AND pushes.next_try<=? ORDER BY pushes.next_try,pushes.run_id LIMIT ?",
+                "LEFT JOIN assistance_suggestions s ON s.run_id=runs.id "
+                "WHERE pushes.state='pending' AND pushes.next_try<=? ORDER BY pushes.next_try,pushes.run_id,"
+                "CASE WHEN json_extract(runs.spec,'$.check') OR json_extract(runs.spec,'$.assistance') "
+                "THEN pushes.target='thread' ELSE pushes.target='desktop' END DESC LIMIT ?",
                 (time.time() if now is None else now, min(100, max(1, limit))))]
 
     @staticmethod

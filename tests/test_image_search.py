@@ -251,6 +251,12 @@ def test_search_images_without_an_exa_key_is_a_failure_that_names_what_to_use(mo
     monkeypatch.setattr(web.httpx, "AsyncClient", Client)
     registry = ToolRegistry(artifact_dir=tmp_path)
     register_web_tools(registry, None)
+    assert {"search_images", "read_search_images"}.isdisjoint(registry.tool_names)
+    monkeypatch.setenv("EXA_API_KEY", "fixture")
+    registry = ToolRegistry(artifact_dir=tmp_path)
+    register_web_tools(registry, None)
+    assert {"search_images", "read_search_images"} <= set(registry.tool_names)
+    monkeypatch.delenv("EXA_API_KEY")
     result = asyncio.run(registry.execute("search_images", {"query": "garden"}))
     assert result["output"] == "" and result["code"] == "exa_not_configured"
     assert "EXA_API_KEY is not configured" in result["error"] and "unavailable" in result["error"]

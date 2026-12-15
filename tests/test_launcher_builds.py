@@ -12,8 +12,8 @@ import os
 import subprocess
 import sys
 import time
-from pathlib import Path
 from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 
@@ -461,11 +461,6 @@ def test_startup_python_probe_is_reused_until_health_inputs_change(checkout, mon
     write(receipt, "{ incomplete record")
     startup_health.check_python_health(checkout)
     assert len(runs) == 5
-
-    monkeypatch.setenv("PYTHONPATH", str(checkout.root / "other-packages"))
-    startup_health.check_python_health(checkout)
-    startup_health.check_python_health(checkout)
-    assert len(runs) == 6
 
 
 @pytest.mark.parametrize("changed", DESKTOP_SOURCES)

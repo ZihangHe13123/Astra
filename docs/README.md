@@ -46,6 +46,7 @@ The source preview is available; full feature and native platform acceptance rem
 
 | Area | Reference |
 | --- | --- |
+| Personal follow-ups, proactive assistance and delivery | [Design and phased acceptance criteria (Chinese)](design/personal-followups.md) |
 | Memory selection, retrieval budgets and quality replay | [Native memory](native-memory-recommendation.md) |
 | Public Lyra, persona selection and session compatibility | [Persona](persona.md) |
 | Core Skill loading and prompt boundaries | [Core rules](runtime/core-rules.md) |

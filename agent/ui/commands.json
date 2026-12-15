@@ -193,8 +193,8 @@
     ]
   },
   {
-    "command": "/mode",
-    "description": "set reasoning effort (low/high/max)",
+    "command": "/effort",
+    "description": "set reasoning effort (low/high/xhigh/max)",
     "group": "MODEL",
     "id": "F13",
     "takes_args": true,
@@ -202,20 +202,26 @@
       {
         "command": "low",
         "description": "light reasoning",
-        "completion": "/mode low",
-        "submitValue": "/mode low"
+        "completion": "/effort low",
+        "submitValue": "/effort low"
       },
       {
         "command": "high",
         "description": "standard reasoning (default)",
-        "completion": "/mode high",
-        "submitValue": "/mode high"
+        "completion": "/effort high",
+        "submitValue": "/effort high"
+      },
+      {
+        "command": "xhigh",
+        "description": "deeper reasoning, costs more than high",
+        "completion": "/effort xhigh",
+        "submitValue": "/effort xhigh"
       },
       {
         "command": "max",
-        "description": "deepest reasoning",
-        "completion": "/mode max",
-        "submitValue": "/mode max"
+        "description": "deepest reasoning, costs the most",
+        "completion": "/effort max",
+        "submitValue": "/effort max"
       }
     ]
   },
@@ -234,6 +240,33 @@
     "id": "F15",
     "takes_args": true,
     "options": []
+  },
+  {
+    "command": "/ptc",
+    "description": "tool form for new conversations (native/code/both)",
+    "group": "TOOLS",
+    "id": "F67",
+    "takes_args": true,
+    "options": [
+      {
+        "command": "native",
+        "description": "native tool calls only (default)",
+        "completion": "/ptc native",
+        "submitValue": "/ptc native"
+      },
+      {
+        "command": "code",
+        "description": "run_code plus tools that need approval or show pictures",
+        "completion": "/ptc code",
+        "submitValue": "/ptc code"
+      },
+      {
+        "command": "both",
+        "description": "all native tools plus run_code",
+        "completion": "/ptc both",
+        "submitValue": "/ptc both"
+      }
+    ]
   },
   {
     "command": "/search",
@@ -313,7 +346,7 @@
       },
       {
         "command": "effort",
-        "description": "how hard WeChat thinks: low, high, xhigh, max, or default to follow /mode",
+        "description": "how hard WeChat thinks: low, high, xhigh, max, or default to follow /effort",
         "completion": "/weixin effort ",
         "submitValue": "/weixin effort"
       }
@@ -345,7 +378,7 @@
   },
   {
     "command": "/memory",
-    "description": "inspect or update working/core memory",
+    "description": "inspect or update memory and manage Wiki pages",
     "group": "TOOLS",
     "id": "F19",
     "takes_args": true,
@@ -425,6 +458,29 @@
         "description": "drop proposed memory changes · <n|all>",
         "completion": "/memory dismiss "
       },
+      {"command": "wiki status", "description": "show Wiki models, permissions, limits and pending work", "completion": "/memory wiki status", "submitValue": "/memory wiki status"},
+      {"command": "wiki pages", "description": "list Wiki pages and their IDs", "completion": "/memory wiki pages", "submitValue": "/memory wiki pages"},
+      {"command": "wiki show", "description": "read a Wiki page and its sources · <page-id>", "completion": "/memory wiki show ", "argsRequired": true},
+      {"command": "wiki history", "description": "list recent Wiki merges · [count]", "completion": "/memory wiki history", "submitValue": "/memory wiki history"},
+      {"command": "wiki run", "description": "request a Wiki pass at the next idle moment", "completion": "/memory wiki run", "submitValue": "/memory wiki run"},
+      {"command": "wiki recover --dry-run", "description": "preview missing Wiki claims without model requests", "completion": "/memory wiki recover --dry-run", "submitValue": "/memory wiki recover --dry-run"},
+      {"command": "wiki recover", "description": "recover missing evidence with the merge model only", "completion": "/memory wiki recover", "submitValue": "/memory wiki recover"},
+      {"command": "wiki recover status", "description": "show recovery progress and remaining claims", "completion": "/memory wiki recover status", "submitValue": "/memory wiki recover status"},
+      {"command": "wiki recover resume", "description": "retry unfinished recovery work", "completion": "/memory wiki recover resume", "submitValue": "/memory wiki recover resume"},
+      {"command": "wiki recover backup", "description": "make a local SQLite backup before recovery", "completion": "/memory wiki recover backup", "submitValue": "/memory wiki recover backup"},
+      {"command": "wiki recover rollback", "description": "undo a recovery · <recovery-id>", "completion": "/memory wiki recover rollback ", "argsRequired": true},
+      {"command": "wiki recover ignore", "description": "ignore one unresolved recovery claim · <claim-id>", "completion": "/memory wiki recover ignore ", "argsRequired": true},
+      {"command": "wiki on", "description": "enable background Wiki updates", "completion": "/memory wiki on", "submitValue": "/memory wiki on"},
+      {"command": "wiki off", "description": "stop background Wiki updates", "completion": "/memory wiki off", "submitValue": "/memory wiki off"},
+      {"command": "wiki model digest", "description": "select the summary model · <provider::model>", "completion": "/memory wiki model digest ", "argsRequired": true},
+      {"command": "wiki model merge", "description": "select the page merge model · <provider::model>", "completion": "/memory wiki model merge ", "argsRequired": true},
+      {"command": "wiki allow digest", "description": "allow summary requests · <destination-id>", "completion": "/memory wiki allow digest ", "argsRequired": true},
+      {"command": "wiki allow merge", "description": "allow page merge requests · <destination-id>", "completion": "/memory wiki allow merge ", "argsRequired": true},
+      {"command": "wiki revoke", "description": "revoke both Wiki destination permissions", "completion": "/memory wiki revoke", "submitValue": "/memory wiki revoke", "argsRequired": false},
+      {"command": "wiki revoke digest", "description": "revoke the summary destination permission", "completion": "/memory wiki revoke digest", "submitValue": "/memory wiki revoke digest"},
+      {"command": "wiki revoke merge", "description": "revoke the page merge destination permission", "completion": "/memory wiki revoke merge", "submitValue": "/memory wiki revoke merge"},
+      {"command": "wiki forget", "description": "forget a Wiki page · <page-id>", "completion": "/memory wiki forget ", "argsRequired": true},
+      {"command": "wiki undo", "description": "undo one Wiki merge · <pass-id>", "completion": "/memory wiki undo ", "argsRequired": true},
       {
         "command": "consolidation",
         "description": "show the background memory review mode",
@@ -455,6 +511,16 @@
         "completion": "/memory consolidation now",
         "submitValue": "/memory consolidation now"
       },
+      {"command": "consolidation status", "description": "show the memory review configuration", "completion": "/memory consolidation status", "submitValue": "/memory consolidation status"},
+      {"command": "consolidation model", "description": "select a review model · <provider::model|none>", "completion": "/memory consolidation model ", "argsRequired": true},
+      {"command": "consolidation reasoning off", "description": "disable reasoning during memory reviews", "completion": "/memory consolidation reasoning off", "submitValue": "/memory consolidation reasoning off"},
+      {"command": "consolidation reasoning high", "description": "use high reasoning during memory reviews", "completion": "/memory consolidation reasoning high", "submitValue": "/memory consolidation reasoning high"},
+      {"command": "consolidation allow", "description": "allow memory reviews · <destination-id>", "completion": "/memory consolidation allow ", "argsRequired": true},
+      {"command": "consolidation revoke", "description": "revoke the memory review destination permission", "completion": "/memory consolidation revoke", "submitValue": "/memory consolidation revoke"},
+      {"command": "consolidation standing-review", "description": "review standing memory at the next idle moment", "completion": "/memory consolidation standing-review", "submitValue": "/memory consolidation standing-review"},
+      {"command": "core migrate", "description": "preview core memory migration · [apply]", "completion": "/memory core migrate", "submitValue": "/memory core migrate"},
+      {"command": "core restore", "description": "preview restoring core memory · [apply]", "completion": "/memory core restore", "submitValue": "/memory core restore"},
+      {"command": "validate-core", "description": "validate and import core Markdown edits", "completion": "/memory validate-core", "submitValue": "/memory validate-core"},
       {
         "command": "clear-working",
         "description": "clear this session's working memory",
@@ -932,14 +998,14 @@
   },
   {
     "command": "/sandbox",
-    "description": "show or switch the execution sandbox",
+    "description": "show or switch between native isolation, Docker and guarded host execution",
     "group": "SYSTEM",
     "id": "F41",
     "takes_args": true,
     "options": [
       {
         "command": "native",
-        "description": "run Shell/Python offline on macOS, Linux or Windows via WSL2",
+        "description": "run Shell/Python with macOS Seatbelt or bubblewrap on Linux and Windows via WSL2",
         "completion": "/sandbox native",
         "submitValue": "/sandbox native"
       },
@@ -960,6 +1026,49 @@
         "description": "show the active execution backend",
         "completion": "/sandbox status",
         "submitValue": "/sandbox status"
+      },
+      {
+        "command": "previews",
+        "description": "show this conversation's active local previews and time remaining",
+        "completion": "/sandbox previews",
+        "submitValue": "/sandbox previews"
+      },
+      {
+        "command": "stop-preview",
+        "description": "stop a local preview by ID",
+        "completion": "/sandbox stop-preview "
+      },
+      {
+        "command": "grants",
+        "description": "list saved Native directory permissions for this project",
+        "completion": "/sandbox grants",
+        "submitValue": "/sandbox grants"
+      },
+      {
+        "command": "allow read",
+        "description": "let Native commands request read access to a directory in this project",
+        "completion": "/sandbox allow read "
+      },
+      {
+        "command": "allow write",
+        "description": "let Native commands request read and write access to a directory in this project",
+        "completion": "/sandbox allow write "
+      },
+      {
+        "command": "revoke",
+        "description": "revoke Native access to this directory for future calls",
+        "completion": "/sandbox revoke "
+      },
+      {
+        "command": "network",
+        "description": "list active Native HTTPS proxy permissions in this conversation",
+        "completion": "/sandbox network",
+        "submitValue": "/sandbox network"
+      },
+      {
+        "command": "revoke-network",
+        "description": "stop further Native proxy requests to this exact HTTPS origin",
+        "completion": "/sandbox revoke-network "
       },
       {
         "command": "strict",
@@ -1060,9 +1169,21 @@
       {"command": "auto", "description": "enable automatic approvals in trial mode", "completion": "/approval auto", "submitValue": "/approval auto"},
       {"command": "yolo", "description": "bypass eligible approval prompts", "completion": "/approval yolo", "submitValue": "/approval yolo"},
       {"command": "status", "description": "show the active approval tier", "completion": "/approval status", "submitValue": "/approval status"},
+      {"command": "review rules", "description": "show installation deny rules", "completion": "/approval review rules", "submitValue": "/approval review rules"},
+      {"command": "review policy auto on", "description": "request consent for formal review preferences", "completion": "/approval review policy auto on", "submitValue": "/approval review policy auto on"},
+      {"command": "review policy auto off", "description": "withhold preferences from formal review", "completion": "/approval review policy auto off", "submitValue": "/approval review policy auto off"},
+      {"command": "review policy shadow on", "description": "request consent for shadow review preferences", "completion": "/approval review policy shadow on", "submitValue": "/approval review policy shadow on"},
+      {"command": "review policy shadow off", "description": "withhold preferences from shadow review", "completion": "/approval review policy shadow off", "submitValue": "/approval review policy shadow off"},
+      {"command": "review returns none", "description": "omit all tool returns from approval reviews", "completion": "/approval review returns none", "submitValue": "/approval review returns none"},
+      {"command": "review returns tiered", "description": "select verified local facts for separately consented reviews", "completion": "/approval review returns tiered", "submitValue": "/approval review returns tiered"},
+      {"command": "review status shadow", "description": "inspect the shadow recipient and data before granting consent", "completion": "/approval review status shadow", "submitValue": "/approval review status shadow"},
+      {"command": "review status auto", "description": "inspect the formal review recipient and data before granting consent", "completion": "/approval review status auto", "submitValue": "/approval review status auto"},
+      {"command": "review revoke shadow", "description": "withdraw shadow review consent", "completion": "/approval review revoke shadow", "submitValue": "/approval review revoke shadow"},
+      {"command": "review revoke auto", "description": "withdraw formal review consent", "completion": "/approval review revoke auto", "submitValue": "/approval review revoke auto"},
       {"command": "shadow on", "description": "enable shadow approval review", "completion": "/approval shadow on", "submitValue": "/approval shadow on"},
       {"command": "shadow off", "description": "disable shadow approval review", "completion": "/approval shadow off", "submitValue": "/approval shadow off"},
-      {"command": "shadow status", "description": "show shadow approval review settings", "completion": "/approval shadow status", "submitValue": "/approval shadow status"}
+      {"command": "shadow status", "description": "show shadow approval review settings", "completion": "/approval shadow status", "submitValue": "/approval shadow status"},
+      {"command": "review model", "description": "select the review provider and model", "completion": "/approval review model ", "argsRequired": true, "usage": "/approval review model <provider::model>"}
     ]
   },
   {
@@ -1150,6 +1271,14 @@
     "takes_args": true,
     "options": [
       {"command": "list", "description": "show saved jobs", "completion": "/jobs list", "submitValue": "/jobs list"},
+      {"command": "followups status", "description": "查看个人跟进和主动帮助设置", "completion": "/jobs followups status", "submitValue": "/jobs followups status"},
+      {"command": "followups now", "description": "立即检查新消息和到期的主动帮助", "completion": "/jobs followups now", "submitValue": "/jobs followups now"},
+      {"command": "followups assistance", "description": "主动程度 off / low / active / high", "completion": "/jobs followups assistance ", "argsRequired": true},
+      {"command": "followups assistance-web", "description": "主动帮助公开检索 on / off", "completion": "/jobs followups assistance-web ", "argsRequired": true},
+      {"command": "followups assistance-projects", "description": "允许主动帮助参考本机项目资料 on / off", "completion": "/jobs followups assistance-projects ", "argsRequired": true},
+      {"command": "followups executor", "description": "主动帮助执行模型，default 跟随主模型", "completion": "/jobs followups executor ", "argsRequired": true},
+      {"command": "followups executor-allow", "description": "授权执行模型接收所选材料，需指定目的地 ID", "completion": "/jobs followups executor-allow ", "argsRequired": true},
+      {"command": "followups executor-revoke", "description": "撤销主动帮助执行授权", "completion": "/jobs followups executor-revoke", "submitValue": "/jobs followups executor-revoke"},
       {"command": "inbox", "description": "read results and delivery receipts", "completion": "/jobs inbox", "submitValue": "/jobs inbox"},
       {"command": "history", "description": "inspect execution outcomes and missed slots", "completion": "/jobs history", "submitValue": "/jobs history"}
     ]

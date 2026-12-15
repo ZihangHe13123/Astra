@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import json as _json
 import logging
@@ -13,16 +14,18 @@ import subprocess
 import threading
 import time
 import uuid
+from functools import partial
 from pathlib import Path
+from .. import review_sources
 from ..runtime_context_projection import RuntimeContextProjection
 from ..worker_guidance import WorkerGuidance
 from dataclasses import replace
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterator
 from typing import TYPE_CHECKING, Any, Callable
 from urllib.parse import urlparse
 
 from ..deepseek import is_deepseek_model
-from ..delegate_worktree import finalize_worktree as _finalize_detached_worktree, verify_worker_checkout
+from ..delegate_worktree import finalize_worktree as _finalize_detached_worktree, native_git, verify_worker_checkout
 from ..execution_limits import (
     DELEGATE_FOREGROUND_MAX_MS, POLL_MAX_MS, WORKER_TIMEOUT_DEFAULT_SECONDS, WORKER_TIMEOUT_MAX_SECONDS, validate_wait_ms,
 )
@@ -75,7 +78,7 @@ from .files import FilesystemPolicy, register_file_tools
 from .code import register_code_tools
 from .git import register_git_tools
 from agent.sandbox.local import LocalSandbox
-from agent.sandbox.native import NativeSandbox
+from agent.sandbox.native import NativeSandbox, bind_native_inventory
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.router import SandboxRouter
 
@@ -243,9 +246,14 @@ class DelegateMailboxStore:
                    ON delegate_notifications(session_id, delivered, updated_at)"""
             )
 
-    def _connection(self):
+    @contextlib.contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        # A connection's own context manager only commits or rolls back. Close it as well: an unclosed
+        # connection keeps the database and WAL open until a cyclic garbage collection, which a
+        # long-lived host may not run for a long time.
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        return sqlite3.connect(self.path, timeout=10)
+        with contextlib.closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            yield db
 
     def upsert(self, owner_task_id: str, entry: dict[str, Any]) -> None:
         with self._lock, self._connection() as db:
@@ -503,6 +511,8 @@ class DelegateMailbox:
             current["payload"] = self._bounded_payload(payload)
             current["status"] = final_status
             current.pop("restored", None)
+            if sink := getattr(process, "remember_private_output", None):
+                sink(self._result_text(payload))
             if not same_report:
                 current["delivered"] = False
             current["transcript_path"] = str(
@@ -528,6 +538,8 @@ class DelegateMailbox:
         entry["delivered"] = False
         entry.pop("restored", None)
         entry["payload"] = self._bounded_payload(payload) if payload is not None else {}
+        if payload is not None and (sink := getattr(process, "remember_private_output", None)):
+            sink(self._result_text(payload))
         entry["transcript_path"] = str(process.metadata.get("session_transcript_path") or "")
         if self.store is not None:
             self.store.upsert(str(owner or ""), entry)
@@ -1316,6 +1328,52 @@ def _normalize_mode(value: str) -> str:
     return mode
 
 
+def _worker_assistant_message(content, raw, calls):
+    assistant_msg: dict = {"role": "assistant", "content": content}
+    if calls:
+        assistant_msg["tool_calls"] = [
+            {
+                "id": tc.get("id", f"call_{i}"),
+                "type": "function",
+                "function": {
+                    "name": tc.get("name", ""),
+                    "arguments": tc.get("arguments", "{}"),
+                },
+            }
+            for i, tc in enumerate(calls)
+        ]
+    if raw.get("_provider_state"):
+        assistant_msg["_provider_state"] = raw["_provider_state"]
+    return assistant_msg
+
+
+def _worker_tool_result(result, registry, definition, durable, source):
+    def render(value):
+        text = value if isinstance(value, str) else _json.dumps(value, default=str)
+        return text if len(text) <= 8000 else text[:8000] + "\n[Tool output truncated at 8000 characters]"
+
+    output = render(result)
+    saved = output
+    metadata = {}
+    if durable and isinstance(result, dict):
+        metadata = compacted_results.result_metadata(result, definition, registry.artifact_dir)
+        safe = registry.persistence_safe_result(definition, result)
+        safe.pop("fresh_output", None)
+        saved = render(safe)
+    if source and source.fact and isinstance(result, dict) and not result.get("error"):
+        metadata["_review_fact"] = source.fact
+    return output, saved, metadata
+
+
+def _register_member_tools(registry, sub_registry, team) -> frozenset[str]:
+    names = CREW_MEMBER_TOOLS if team.get("kind") == "crew" else TEAM_MEMBER_TOOLS
+    for name in names:
+        definition = registry.get(name)
+        if definition is not None and name not in sub_registry.tool_names:
+            sub_registry.register(replace(definition, expose_by_default=True))
+    return frozenset(name for name in names if name in sub_registry.tool_names)
+
+
 def _build_subagent_registry(
     main_registry: ToolRegistry,
     mode: str = "explorer",
@@ -1403,21 +1461,16 @@ def _validated_workspace_root(
     return str(resolved)
 
 
-def _workspace_sandbox(sandbox, root: Path):
+def _workspace_sandbox(sandbox, root: Path, *, isolated=False, selection_parent=None):
     """Preserve the execution environment while changing its physical root."""
     base = getattr(sandbox, "current", sandbox)
     if isinstance(base, NativeSandbox):
-        if not root.resolve().is_relative_to(Path(base.workdir).resolve()):
-            raise ValueError("Native worker roots must stay inside the selected workspace")
-        return NativeSandbox(
-            workdir=str(root), timeout=base.timeout, max_output_bytes=base.max_output_bytes,
-            max_memory_mb=base.max_memory_mb, max_cpu_seconds=base.max_cpu_seconds,
-        )
+        return base.delegate_workspace(root, isolated=isolated, selection_parent=selection_parent)
     if isinstance(base, DockerSandbox):
         return DockerSandbox(
             timeout=base.timeout, workdir=str(root), memory_limit=base.memory_limit,
             network=base.network, docker_cmd=base.docker_cmd, image=base.image,
-            reuse_container=False,
+            workspace_read_only=base.workspace_read_only, endpoint=base.endpoint, reuse_container=False,
         )
     return LocalSandbox(
         timeout=int(getattr(base, "timeout", 30) or 30), workdir=str(root),
@@ -1435,12 +1488,14 @@ def _create_workspace_registry(
     workspace_root: Path,
     *,
     mode: str,
+    isolated: bool = False,
+    selection_parent=None,
 ) -> ToolRegistry:
     """Rebind only the mode's allowed workspace tools to an explicit root."""
 
     mode = _normalize_mode(mode)
     root = Path(workspace_root).resolve()
-    local = _workspace_sandbox(sandbox, root)
+    local = _workspace_sandbox(sandbox, root, isolated=isolated, selection_parent=selection_parent)
     rebound = ToolRegistry(policy=main_registry.policy)
     rebound.share_session_with(main_registry, workspace=True)
     # The parent's configured roots, not a reload: this runs on the event loop.
@@ -1454,6 +1509,7 @@ def _create_workspace_registry(
         rebound,
         workdir=str(root),
         allow_sibling_paths=False,
+        sandbox=local,
     )
     if mode == "worker":
         register_code_tools(rebound, local)
@@ -1487,21 +1543,33 @@ def _create_worker_worktree_registry(main_registry: ToolRegistry, sandbox, workt
     worker capabilities from the parent registry. This avoids shared-checkout
     writes rather than merely telling the model to use a different cwd.
     """
-    return _create_workspace_registry(main_registry, sandbox, worktree, mode="worker")
+    return _create_workspace_registry(main_registry, sandbox, worktree, mode="worker", isolated=True)
 
 
 def _create_detached_worktree(sandbox, name: str = "") -> Path:
     """A detached worktree of HEAD. A named one is a subagent's own: one it kept, with its changes, is used again."""
     base = getattr(sandbox, "current", sandbox)
     root = Path(getattr(base, "workdir", ".")).resolve()
-    parent = root / ".astra" / "delegate-worktrees"
+    native = isinstance(base, NativeSandbox)
+    parent = base.delegate_checkout_parent() if native else root / ".astra" / "delegate-worktrees"
+    from agent.sandbox.native_linux import wsl_delegate_git
+
+    distro = base.execution_policy().distro if native and os.name == "nt" else ""
+    command, env = ["git", "-C", str(root)], None
+    if distro:
+        wsl_delegate_git(root, distro, ())  # Verify configured filters before creating the checkout parent.
+    elif native:
+        command, env = native_git(root)
     parent.mkdir(parents=True, exist_ok=True)
     path = parent / (re.sub(r"[^A-Za-z0-9_-]", "", name)[:40] or uuid.uuid4().hex[:12])
     if name and path.exists():
-        verify_worker_checkout(root, path)
+        verify_worker_checkout(root, path, native=native)
+        return path
+    if distro:
+        wsl_delegate_git(root, distro, ("worktree", "add", "--detach", str(path), "HEAD"))
         return path
     completed = subprocess.run(
-        ["git", "-C", str(root), "-c", "core.fsmonitor=false", "worktree", "add", "--detach", str(path), "HEAD"],
+        [*command, "worktree", "add", "--detach", str(path), "HEAD"], env=env,
         stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
         creationflags=hidden_process_creationflags(),
     )
@@ -1643,6 +1711,7 @@ def register_delegate_tools(
         on_progress: Callable[..., None] | None = None,
         on_episode: Callable[[dict[str, Any] | None], None] | None = None,
         sub_registry_override: ToolRegistry | None = None,
+        validate_native_checkout: Callable[[], None] | None = None,
         lifecycle: WorkerLifecycle,
         conversation: SubagentConversation | None = None,
         conversation_data: dict | None = None,
@@ -1757,18 +1826,15 @@ def register_delegate_tools(
                 "your rules. Do not create subagents."
             )
         sub_registry = sub_registry_override or _build_subagent_registry(registry, spec.worker_type)
-        member_tools: frozenset[str] = frozenset()
-        if team_runtime is not None:
-            names = CREW_MEMBER_TOOLS if str(member_team.get("kind") or "") == "crew" else TEAM_MEMBER_TOOLS
-            for name in names:
-                tooldef = registry.get(name)
-                if tooldef is not None and name not in sub_registry.tool_names:
-                    sub_registry.register(replace(tooldef, expose_by_default=True))
-            member_tools = frozenset(name for name in names if name in sub_registry.tool_names)
+        member_tools = _register_member_tools(registry, sub_registry, member_team) if team_runtime is not None else frozenset()
         messages, resume_state, identity = initial_conversation(
             spec, system_text, data=conversation_data, session_id=conversation_session_id,
         )
 
+        review_history = review_sources.WorkerHistory(
+            str(getattr(sub_registry.filesystem_policy, "workspace", native_workspace)), messages,
+            conversation_session_id, spec.team_agent_id or uuid.uuid4().hex, review_sources.ReturnIndex(messages),
+        )
         turns = int(resume_state.get("turns_used", 0))
         last_result = str(resume_state.get("last_result") or "")
         evidence_fragments: list[str] = list(resume_state.get("evidence_fragments", []))
@@ -2336,21 +2402,7 @@ def register_delegate_tools(
                         for i, tc in enumerate(tool_calls_raw)
                     ],
                 })
-                assistant_msg: dict = {"role": "assistant", "content": content}
-                if tool_calls_raw:
-                    assistant_msg["tool_calls"] = [
-                        {
-                            "id": tc.get("id", f"call_{i}"),
-                            "type": "function",
-                            "function": {
-                                "name": tc.get("name", ""),
-                                "arguments": tc.get("arguments", "{}"),
-                            },
-                        }
-                        for i, tc in enumerate(tool_calls_raw)
-                    ]
-                if raw.get("_provider_state"):
-                    assistant_msg["_provider_state"] = raw["_provider_state"]
+                assistant_msg = _worker_assistant_message(content, raw, tool_calls_raw)
                 messages.append(assistant_msg)
                 if conversation is None:
                     turns += 1
@@ -2367,8 +2419,10 @@ def register_delegate_tools(
                             "risk": recovery_tool_risk(sub_registry, str(call.get("name") or ""), call.get("arguments")),
                         }
                         if finalizing:
-                            messages.append({"role": "tool", "tool_call_id": call["id"],
-                                             "content": "Not dispatched: tools are disabled for finalization."})
+                            message = {"role": "tool", "tool_call_id": call["id"],
+                                       "content": "Not dispatched: tools are disabled for finalization."}
+                            messages.append(message)
+                            review_history._review_returns.note(message, None)
                     if finalizing:
                         pending_calls.clear()
                     await _save_conversation()
@@ -2489,8 +2543,11 @@ def register_delegate_tools(
                         except _json.JSONDecodeError:
                             tc_args = {}
 
+                        source = None
                         try:
-                            if sandbox is not None and spec.workspace_root:
+                            if validate_native_checkout is not None:
+                                await asyncio.to_thread(validate_native_checkout)
+                            elif sandbox is not None and spec.workspace_root:
                                 # Explicit external grants can be revoked while
                                 # a worker is alive. Rebinding a root must not
                                 # turn that grant into permanent workspace access.
@@ -2516,7 +2573,8 @@ def register_delegate_tools(
                             if operation_remaining <= 0:
                                 raise asyncio.TimeoutError
                             async with slots:
-                                with (team_execution_context(spec.team_agent_id, turn),
+                                with (review_sources.dispatch(review_history, tc_name, tc_id) as source,
+                                      team_execution_context(spec.team_agent_id, turn),
                                       compacted_results.result_scope(conversation.store if conversation else None, messages,
                                                                      pending_archives, sub_registry.artifact_dir)):
                                     tool_result = await asyncio.wait_for(
@@ -2548,19 +2606,9 @@ def register_delegate_tools(
                             execution_observations.append({
                                 "tool": tc_name, "call_id": tc_id, **execution,
                             })
-                        output = tool_result if isinstance(tool_result, str) else _json.dumps(tool_result, default=str)
-                        output = str(output)
-                        if len(output) > 8000:
-                            output = output[:8000] + "\n[Tool output truncated at 8000 characters]"
-                        saved_output = output
-                        metadata = {}
-                        if conversation is not None and isinstance(tool_result, dict):
-                            metadata = compacted_results.result_metadata(tool_result, tool_def, sub_registry.artifact_dir)
-                            safe_result = sub_registry.persistence_safe_result(tool_def, tool_result)
-                            safe_result.pop("fresh_output", None)
-                            saved_output = _json.dumps(safe_result, default=str)
-                            if len(saved_output) > 8000:
-                                saved_output = saved_output[:8000] + "\n[Tool output truncated at 8000 characters]"
+                        output, saved_output, metadata = _worker_tool_result(
+                            tool_result, sub_registry, tool_def, conversation is not None, source,
+                        )
                         return tc_id, tc_name, output, saved_output, metadata
 
                     async def record_tool_result(result: tuple[str, str, str, str, dict], *, turn: int = turns,
@@ -2572,7 +2620,9 @@ def register_delegate_tools(
                         )
                         if len(evidence_fragments) > _FINALIZATION_EVIDENCE_ITEMS:
                             evidence_fragments.pop(0)
+                        fact = metadata.pop("_review_fact", None)
                         message = {"role": "tool", "tool_call_id": tc_id, "content": durable_output, **metadata}
+                        review_history._review_returns.note(message, fact)
                         call = next((item for item in calls if item["id"] == tc_id), {})
                         message, output, saved_output = guidance.decorate_result(
                             message, output, saved_output, call.get("arguments", "{}"))
@@ -3028,8 +3078,14 @@ def register_delegate_tools(
 
         worktree: Path | None = None
         base_sandbox = getattr(sandbox, "current", sandbox)
+        native_parent = (
+            (sandbox, base_sandbox, sandbox.selection_generation)
+            if isinstance(sandbox, SandboxRouter) and isinstance(base_sandbox, NativeSandbox) else None
+        )
         granted_tools = spec.requested_tools if spec.requested_tools is not None else sub_registry.tool_names
         worker_registry: ToolRegistry | None = None
+
+        validate_native_checkout: Callable[[], None] | None = None
 
         def create_checkout() -> Path:
             nonlocal worktree
@@ -3042,11 +3098,35 @@ def register_delegate_tools(
             if isinstance(base_sandbox, SandboxRouter) and {"execute_python", "execute_shell"}.intersection(granted_tools):
                 base_sandbox = await base_sandbox.resolve()
             if isolation == "worktree":
-                if isinstance(base_sandbox, NativeSandbox):
-                    raise ValueError("Native worktree isolation is unavailable. Use a shared workspace.")
                 worktree = await durable_io(create_checkout)
                 display["worktree_path"] = str(worktree)
-                worker_registry = _create_worker_worktree_registry(registry, base_sandbox, worktree)
+                if isinstance(base_sandbox, NativeSandbox):
+                    checkout_root = worktree
+                    identity = checkout_root.stat()
+
+                    def check_checkout():
+                        if native_parent is not None:
+                            parent_router, owner, generation = native_parent
+                            if not parent_router.is_selected(owner) or parent_router.selection_generation != generation:
+                                raise ValueError("The delegating Native selection changed")
+                        if (checkout_root.parent != base_sandbox.delegate_checkout_parent()
+                                or not os.path.samestat(identity, checkout_root.stat())):
+                            raise ValueError("Native worker checkout changed")
+                        verify_worker_checkout(Path(base_sandbox.workdir), checkout_root, native=True)
+
+                    validate_native_checkout = check_checkout
+
+                    worker_registry = await asyncio.to_thread(
+                        _create_workspace_registry, registry, base_sandbox, worktree,
+                        mode="worker", isolated=True, selection_parent=native_parent,
+                    )
+                else:
+                    worker_registry = _create_worker_worktree_registry(registry, base_sandbox, worktree)
+            elif isinstance(base_sandbox, NativeSandbox):
+                worker_registry = await asyncio.to_thread(
+                    _create_workspace_registry, registry, base_sandbox, Path(spec.workspace_root or base_sandbox.workdir),
+                    mode=spec.worker_type, selection_parent=native_parent,
+                )
             elif spec.workspace_root:
                 worker_registry = _create_workspace_registry(
                     registry,
@@ -3083,10 +3163,10 @@ def register_delegate_tools(
             conversation = SubagentConversation(conv_store_for(
                 run_session_id, spec.team_agent_id or str(display["process_id"]),
             ))
-        if isinstance(base_sandbox, DockerSandbox):
-            environment, shell_cwd = "docker", "/workspace"
-        elif isinstance(base_sandbox, NativeSandbox):
+        if isinstance(base_sandbox, NativeSandbox):
             environment, shell_cwd = "native", effective_root
+        elif isinstance(base_sandbox, DockerSandbox):
+            environment, shell_cwd = "docker", "/workspace"
         elif isinstance(base_sandbox, SandboxRouter):
             environment, shell_cwd = "auto", None
         else:
@@ -3230,7 +3310,10 @@ def register_delegate_tools(
             def finish_checkout(root: Path, tree: Path) -> None:
                 # durable_io drains an operation before propagating late cancellation.
                 # Keep its result so the terminal status can still describe the checkout.
-                checkout.update(_finalize_detached_worktree(root, tree, remove_clean=not cancelled))
+                if isinstance(base_sandbox, NativeSandbox):
+                    checkout.update(_finalize_detached_worktree(root, tree, remove_clean=not cancelled, native=True))
+                else:
+                    checkout.update(_finalize_detached_worktree(root, tree, remove_clean=not cancelled))
 
             try:
                 conversation_data = None
@@ -3258,6 +3341,8 @@ def register_delegate_tools(
                 # The inner loop owns the authoritative deadline so it can
                 # preserve collected evidence instead of being cancelled and
                 # replaced by an empty outer-timeout payload.
+                # Stay live across background yields and idle periods. Release staged
+                # writes before the checkout can be removed in the outer finally.
                 with execution_registry.hooks.active_workspace(conversation_session_id):
                     result = await _run_subagent_stream(
                         spec,
@@ -3270,6 +3355,7 @@ def register_delegate_tools(
                         on_progress=_record_progress,
                         on_episode=_record_episode,
                         sub_registry_override=execution_registry,
+                        validate_native_checkout=validate_native_checkout,
                         lifecycle=lifecycle,
                         conversation=conversation,
                         conversation_data=conversation_data,
@@ -3400,6 +3486,7 @@ def register_delegate_tools(
                 return await _factory_body(on_output)
 
         def _started(process) -> None:
+            process.remember_private_output = registry.worker_result_sink()
             process_holder["process"] = process
             display["process_id"] = process.process_id
             _delegate_event("queued")
@@ -3485,6 +3572,8 @@ def register_delegate_tools(
                     process,
                     process.result or {},
                 )
+                if process.remember_private_output is not None:
+                    process.remember_private_output(mailbox._result_text(result))
                 _sub_processes.discard_unexposed(process)
                 return _sub_processes.dumps(result)
             _sub_processes.expose(process)
@@ -4728,17 +4817,12 @@ def register_delegate_tools(
     registry.register(ToolDef(
         name="delegate_task",
         description=(
-            "Start subagents for concrete, bounded work: mode=explorer for read-only web research, "
-            "code exploration, log analysis or review; mode=worker for workspace edits and tests "
-            "(isolation=worktree gives a worker its own Git worktree). Every subagent stays for this "
-            "conversation: once it has reported, give related follow-up work or corrections to the same "
-            "one with delegate_send instead of starting another; it goes on with what it learnt. Name "
-            "subagents you will address again. Subagents given the same group may write to each other; "
-            "otherwise they write only to you. Proactively use it when parallel work materially speeds up a "
-            "long task, but not for your own critical-path work or one-step questions. Pass 2-3 items in tasks for "
-            "parallel fan-out; parallel workers must own disjoint files; collect every result before the "
-            "final answer. Reports and subagents' messages reach you by themselves; delegate_wait waits "
-            "for them. Workers return compact conclusions with evidence, risks, and next actions."
+            "Proactively delegate bounded work when parallelism helps a long task. Keep critical-path work and "
+            "one-step questions local. Explorers research and review read-only. Workers edit and test, optionally "
+            "in their own worktrees. For parallel work, pass 2–3 tasks and give workers disjoint files. "
+            "Name subagents for follow-ups with delegate_send. A subagent retains its conversation after reporting. "
+            "Members of one group can message each other. Reports arrive automatically with evidence, risks and next "
+            "actions. Collect every result before answering. Use delegate_wait to wait."
         ),
         parameters={
             "type": "object",
@@ -4792,6 +4876,7 @@ def register_delegate_tools(
             "required": [],
         },
         fn=_delegate_task,
+        bind_execution=partial(bind_native_inventory, sandbox),
         timeout=None,
         risk="read",
         group="core",

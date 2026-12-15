@@ -70,9 +70,11 @@ runs the desktop's own interface. Models, tools and memory stay on the Mac. See
 - Browser control uses a CDP backend with structured page observations, or an
   extension connected through Native Messaging for your existing Edge. See
   [browser interaction](browser-interaction.md).
-- The CLI, desktop backend and API share the saved execution setting. An explicit
-  Docker or Native selection stays in effect if unavailable. File tools follow their
-  own path policy. See [tool execution](execution.md#ordinary-chat-execution).
+- Ordinary interactive Python and shell calls use the [selected execution
+  backend](execution.md#ordinary-chat-execution). The CLI, desktop backend and API
+  share the saved setting. Automatic mode can run on the host. An explicit Docker or
+  Native selection stays in effect if unavailable. The API requires Docker in
+  automatic mode. File tools follow their own path policy. See [tool execution](execution.md).
 - The optional embedding worker is one local process per runtime directory and
   model, reached over authenticated loopback IPC and stopped when idle. It uses
   MLX on macOS and a llama.cpp server on Windows and Linux. See

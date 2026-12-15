@@ -197,9 +197,9 @@ def test_feedback_impression_is_once_bounded_and_content_free() -> None:
     assert first is second
     assert len(events) == 1
     event = events[0]
-    assert set(event) == {"type", "schema_version", "request_id", "mode", "rows", "diagnostics"}
+    assert set(event) == {"type", "schema_version", "request_id", "mode", "rows", "diagnostics", "folded_by_page"}
     assert event["type"] == "context_index_built"
-    assert event["schema_version"] == 3
+    assert event["schema_version"] == 4 and event["folded_by_page"] == 0
     assert event["request_id"] == "req-1"
     assert event["mode"] == "all"
     assert len(event["rows"]) == len(first.rows) <= 6

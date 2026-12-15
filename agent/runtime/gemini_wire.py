@@ -36,6 +36,16 @@ def normalize_model_id(name: str) -> str:
     return value
 
 
+def generate_content_url(base_url: str, name: str, *, stream: bool) -> str:
+    from urllib.parse import quote
+
+    model = normalize_model_id(name)
+    if not model or "/" in model or model in {".", ".."} or any(ord(c) < 32 or ord(c) == 127 for c in model):
+        raise ValueError("Invalid Gemini model ID.")
+    method = "streamGenerateContent?alt=sse" if stream else "generateContent"
+    return f"{(base_url or BASE_URL).rstrip('/')}/models/{quote(model, safe='._-:')}:{method}"
+
+
 def is_gemini_4_model(model: str) -> bool:
     return normalize_model_id(model).lower().startswith("gemini-4")
 

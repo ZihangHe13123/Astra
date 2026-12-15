@@ -8,8 +8,11 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from agent.channels.approvals import approval_prompt, approval_reply
 from agent.runtime.approval_inbox import ApprovalInbox
+from agent.runtime.approval_time import TimedApprovalDecision
 from agent.runtime.tools.consequence import command_category, draft_from_arguments, label_category, tool_category
 from agent.runtime.tools.grants import AllowRules, enter_grant_space, leave_grant_space
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
@@ -89,6 +92,75 @@ def test_a_session_grant_belongs_to_its_conversation_alone(tmp_path):
     finally:
         leave_grant_space(token)
     assert len(asked) == 2
+
+
+@pytest.mark.parametrize("source", ["gui", "auto_model", "auto_rule"])
+def test_policy_approval_source_controls_reuse_of_existing_resource_grant(tmp_path, source):
+    registry, asked, granted = registry_with(tmp_path, ["session", TimedApprovalDecision("once", source=source), "deny"])
+    assert call(registry)["output"] == "wrote a"
+    assert [card["kind"] for card in asked] == ["fixture_write"] and granted == ["once"]
+    asked.clear()
+    granted.clear()
+
+    # Hold the tier constant: a person can also answer a card in automatic mode.
+    registry.approval_tier = "auto"
+    registry.policy.add_rule_shortcut("fixture_write", "ask")
+    events = []
+    result = asyncio.run(registry.execute(
+        "fixture_write", {"target": "a"}, task_id="task-2",
+        on_progress=lambda event: events.append(event["stage"]), on_start=lambda: events.append("start"),
+    ))
+    cards = [card["kind"] for card in asked]
+    approvals = [stage for stage in events if stage in {"awaiting_approval", "approved", "denied"}]
+    if source == "gui":
+        assert cards == ["tool_policy"]
+        assert approvals == ["awaiting_approval", "approved", "approved"]
+        assert granted == ["once"] and events.count("start") == 1 and result["output"] == "wrote a"
+    else:
+        assert cards == ["tool_policy", "fixture_write"]
+        assert approvals == ["awaiting_approval", "approved", "awaiting_approval", "denied"]
+        assert not granted and "start" not in events
+        assert result["code"] == "approval_denied" and result["not_executed"]
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "consequential", "tool_managed"])
+def test_generic_session_decision_does_not_cover_a_changed_resource(mode):
+    registry = ToolRegistry()
+    cards, granted, executed, waiting = [], [], [], []
+    targets = iter(["first", "second", "first"])
+    answers = iter(["session", "deny", "once"])
+
+    def check(args):
+        return {"kind": "resource", "scope": next(targets), "reason": "review resource",
+                "consequential": mode == "consequential"}
+
+    async def approve(card):
+        cards.append(card["kind"])
+        return next(answers)
+
+    def progress(event):
+        if event["stage"] == "awaiting_approval":
+            waiting.append(event["message"])
+
+    registry.set_approval_handler(approve)
+    registry.register(ToolDef(
+        "inspect_resource", "inspect", {"type": "object"}, lambda: executed.append(True) or "ok",
+        approval="always", owns_session_grants=mode == "tool_managed", permission_check=check,
+        permission_grant=lambda args, request, decision: granted.append((request["scope"], decision)),
+    ))
+
+    def inspect_resource():
+        return asyncio.run(registry.execute("inspect_resource", {}, on_progress=progress))
+
+    assert inspect_resource()["output"] == "ok"
+    # Reusing the same call's decision still reports the resource approval stage.
+    assert cards == ["tool_policy"] and waiting[-1] == "review resource"
+    assert inspect_resource()["code"] == "approval_denied"
+    assert cards == ["tool_policy", "resource"] and len(executed) == 1
+    assert inspect_resource()["output"] == "ok"
+    assert cards.count("resource") == (1 if mode == "ordinary" else 2)
+    assert granted == [("first", "session" if mode == "tool_managed" else "once"), ("first", "once")]
+    assert len(executed) == 2
 
 
 def test_a_consequential_request_is_asked_every_time_and_never_broadened(tmp_path):

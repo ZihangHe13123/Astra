@@ -22,6 +22,9 @@ class RecordingHost:
         self.dispatched.append(("python", code))
         return {"output": "fixture", "error": "", "exit_code": 0}
 
+    async def persistent_context(self):
+        return "recording-host", self.workdir
+
     async def execute_persistent_bash_stream(self, command, on_output):
         self.dispatched.append(("bash", command))
         return {"output": "fixture", "error": "", "exit_code": 0}
@@ -75,7 +78,8 @@ def test_compound_ui_script_discloses_other_shell_consequences(tmp_path, tool, t
     registry = ToolRegistry()
     register_code_tools(registry, host)
     registry.yolo = True
-    command = """rm "fixture.txt"; osascript -e 'tell application "Fixture" to activate'"""
+    # The recorder has no live WSL directory. Use a named absolute guest operand.
+    command = """rm "/tmp/fixture.txt"; osascript -e 'tell application "Fixture" to activate'"""
     cards = []
     decisions = iter(["deny", "once"])
 

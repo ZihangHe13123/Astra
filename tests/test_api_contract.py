@@ -103,12 +103,6 @@ def test_api_keeps_docker_during_outage_and_closes_it(tmp_path, monkeypatch, sav
     from agent.cli.model_catalog import CatalogEntry, ModelCatalog, ModelProfile
     from agent.sandbox.docker import DockerSandbox
 
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "state"))
-    monkeypatch.delenv("ASTRA_API_KEY", raising=False)
-    monkeypatch.delenv("ASTRA_API_HOST", raising=False)
-    monkeypatch.setattr(api_server, "_sessions", {})
-    monkeypatch.setattr(api_server, "_agent_lock", asyncio.Lock())
     settings = tmp_path / "settings.json"
     settings.write_text(json.dumps({"sandbox_mode": saved} if saved else {}))
     monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))

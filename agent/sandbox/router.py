@@ -7,16 +7,18 @@ import sys
 from collections.abc import Callable
 from contextlib import suppress
 from contextvars import ContextVar
+from typing import cast
 
 from ..runtime.process_env import hidden_process_creationflags
 from .base import OutputCallback, Sandbox
+from .capabilities import LOCAL
 from .docker import DockerSandbox
 from .local import LocalSandbox
 from .native import NativeSandbox
 
 
 class SandboxRouter(Sandbox):
-    """Pin execution to the selected backend for the duration of a tool call."""
+    """Bind each tool call to its selected execution backend."""
 
     def __init__(
         self,
@@ -45,24 +47,27 @@ class SandboxRouter(Sandbox):
         self._probe: asyncio.Task[None] | None = None
         self._bound: ContextVar[Sandbox | None] = ContextVar("sandbox_for_tool_call", default=None)
         self._closed = False
+        self.selection_generation = 0
 
     @classmethod
     async def from_startup_mode(
         cls, mode: str, *, timeout: int, workdir: str, local_factory: Callable[[], LocalSandbox],
         docker_factory: Callable[[], DockerSandbox], warn: Callable[[str], None],
         native_factory: Callable[[], NativeSandbox] | None = None,
+        verify_native: bool = True,
     ) -> SandboxRouter:
         initial: Sandbox | None = None
         if mode == "native":
             native = native_factory() if native_factory else NativeSandbox(timeout=timeout, workdir=workdir)
-            try:
-                await asyncio.to_thread(native.ensure_available)
-            except ValueError as exc:
-                # A saved choice must stay selected even on an unsupported machine.
-                warn(str(exc))
+            if verify_native:
+                try:
+                    await asyncio.to_thread(native.ensure_available)
+                except ValueError as exc:
+                    warn(str(exc))
             initial = native
         elif mode == "true":
-            # Keep the chosen backend. A later call can use Docker when it recovers.
+            # Selection is independent of engine health. Keep chat usable and
+            # let each call try Docker, including after the engine comes back.
             initial = docker_factory()
             if not await _docker_available():
                 warn("Docker is unavailable. Start Docker to run code. Host fallback is disabled.")
@@ -83,7 +88,7 @@ class SandboxRouter(Sandbox):
 
     @property
     def enabled(self) -> bool:
-        return self.mode in {"docker", "native"}
+        return self.mode == "docker"
 
     @property
     def current(self) -> Sandbox:
@@ -99,22 +104,21 @@ class SandboxRouter(Sandbox):
         if self.mode == "auto":
             return "Automatic sandbox (selection pending first use)"
         if self.mode == "native":
-            return self._native().description
+            return cast(NativeSandbox, self._sandboxes["native"]).description
         if self.enabled:
-            return "DockerSandbox (ON, container required)"
+            return "DockerSandbox (ON; container required)"
         return "LocalSandbox (OFF; guarded host execution)"
-
-    def _native(self) -> NativeSandbox:
-        if "native" not in self._sandboxes:
-            self._sandboxes["native"] = self._native_factory()
-        native = self._sandboxes["native"]
-        if not isinstance(native, NativeSandbox):
-            raise ValueError("Invalid Native backend")
-        return native
 
     def _backend(self, mode: str) -> Sandbox:
         if mode not in self._sandboxes:
-            self._sandboxes[mode] = self._docker_factory() if mode == "docker" else self._local_factory()
+            if mode == "native":
+                self._sandboxes[mode] = self._native_factory()
+            elif mode == "docker":
+                self._sandboxes[mode] = self._docker_factory()
+            elif mode == "local":
+                self._sandboxes[mode] = self._local_factory()
+            else:
+                raise ValueError(f"Unknown sandbox mode: {mode}")
         return self._sandboxes[mode]
 
     async def _select_auto(self) -> None:
@@ -154,15 +158,28 @@ class SandboxRouter(Sandbox):
 
     async def bind_execution(self) -> Callable[[], None]:
         """Keep resource approval, process supervision and execution on the same backend."""
-        token = self._bound.set(await self.resolve())
-        return lambda: self._bound.reset(token)
+        active = await self.resolve()
+        release_native = await active.bind_execution() if isinstance(active, NativeSandbox) else None
+        token = self._bound.set(active)
 
-    def switch(self, mode: str, *, persist: Callable[[str], object] | None = None) -> str:
+        def release():
+            try:
+                if release_native is not None:
+                    release_native()
+            finally:
+                self._bound.reset(token)
+
+        return release
+
+    def switch(self, mode: str) -> str:
         normalized = mode.strip().lower()
         if normalized == "auto" and self._automatic:
             # An isolated conversation mode may restore a still-pending choice.
-            if self._mode == "native":
-                self._native().release_verifier()
+            if self._mode != "auto":
+                if self._mode == "native":
+                    self.close_persistent_bash()
+                    cast(NativeSandbox, self._sandboxes["native"]).release_verifier()
+                self.selection_generation += 1
             self._mode = "auto"
             return self.mode
         aliases = {
@@ -178,22 +195,22 @@ class SandboxRouter(Sandbox):
         selected = aliases.get(normalized)
         if selected is None:
             raise ValueError("Sandbox mode must be native/on/off (aliases: docker/local/host)")
-        active = self._native() if selected == "native" else self._backend(selected)
+        active = self._backend(selected)
         if isinstance(active, NativeSandbox):
             active.ensure_available()
-        if persist is not None:
-            try:
-                persist(selected)
-            except Exception:
-                if selected == "native" and self._mode != "native":
-                    self._native().release_verifier()
-                raise
-        if self._mode == "native" and selected != "native":
-            self._native().release_verifier()
+        if selected != self._mode and "native" in {self._mode, selected}:
+            self.close_persistent_bash()
+            if self._mode == "native":
+                cast(NativeSandbox, self._sandboxes["native"]).release_verifier()
+        if selected != self._mode:
+            self.selection_generation += 1
         self._mode = selected
         self.timeout = getattr(active, "timeout", self.timeout)
         self.workdir = getattr(active, "workdir", self.workdir)
         return self._mode
+
+    def is_selected(self, backend) -> bool:
+        return not self._closed and self._sandboxes.get(self.mode) is backend
 
     async def execute_python(self, code: str) -> dict:
         active = await self.resolve()
@@ -224,6 +241,23 @@ class SandboxRouter(Sandbox):
             on_output=on_output,
         )
 
+    @property
+    def capabilities(self):
+        active = self.current
+        # Until resolve() binds a backend, apply the guarded-host floor.
+        return LOCAL if active is self else active.capabilities
+
+    async def persistent_bash_backend(self) -> Sandbox:
+        """The actual host sidecar, without starting its PTY or switching the main router."""
+        if isinstance(self.current, NativeSandbox):
+            return self.current
+        async with self._sidecar_lock:
+            local = self._sandboxes.get("local")
+            if local is None:
+                local = self._local_factory()
+                self._sandboxes["local"] = local
+            return local
+
     async def execute_persistent_bash_stream(
         self,
         command: str,
@@ -237,13 +271,7 @@ class SandboxRouter(Sandbox):
         for the rest of the agent session, and repeated calls reuse the same
         owner-scoped PTY.
         """
-        if isinstance(self.current, NativeSandbox):
-            raise ValueError("Native does not support persistent Bash. Use execute_shell.")
-        async with self._sidecar_lock:
-            local = self._sandboxes.get("local")
-            if local is None:
-                local = self._local_factory()
-                self._sandboxes["local"] = local
+        local = await self.persistent_bash_backend()
         persistent_execute = getattr(local, "execute_persistent_bash_stream", None)
         legacy_persistent_execute = getattr(local, "execute_wsl_persistent_shell_stream", None)
         # A lightweight LocalSandbox double may override only the historic
@@ -284,12 +312,11 @@ class SandboxRouter(Sandbox):
         return await self.execute_persistent_bash_stream(command)
 
     def close_persistent_bash(self) -> None:
-        local = self._sandboxes.get("local")
-        close = getattr(local, "close_persistent_bash", None)
-        if close is None:
-            close = getattr(local, "close_wsl_shell", None)
-        if close is not None:
-            close()
+        for name in ("native", "local"):
+            backend = self._sandboxes.get(name)
+            close = getattr(backend, "close_persistent_bash", None) or getattr(backend, "close_wsl_shell", None)
+            if close is not None:
+                close()
 
     def close_wsl_shell(self) -> None:
         """Compatibility alias for :meth:`close_persistent_bash`."""
@@ -297,6 +324,7 @@ class SandboxRouter(Sandbox):
 
     async def close(self) -> None:
         self._closed = True
+        self.selection_generation += 1
         probe = self._probe
         if probe is not None:
             if not probe.done():

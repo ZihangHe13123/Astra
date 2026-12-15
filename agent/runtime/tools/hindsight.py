@@ -125,7 +125,6 @@ def register_hindsight_tools(
         risk="read",
         approval="never",
         idempotent=True,
-        cache_ttl=30,
         group="memory",
         max_calls_per_turn=_CALLS_PER_TURN,
         timeout=provider.reflect_timeout + 10,

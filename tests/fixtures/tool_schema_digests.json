@@ -27,7 +27,7 @@
     "sha256": [
       "fd72a1087bdea7b0"
     ],
-    "reason": "Describe page observations, navigation receipts and the next snapshot after navigation (#127)."
+    "reason": "20f473781 updated browser_click to describe page observations or navigation receipts."
   },
   "browser_close": {
     "sha256": [
@@ -253,9 +253,9 @@
   },
   "delegate_task": {
     "sha256": [
-      "d4c15e33a3d95b0b"
+      "aa6d07549258c205"
     ],
-    "reason": "2026-10-29: Agent Teams merged into delegate_*: every subagent of a conversation has a name, stays, and takes more work through delegate_send; subagents of one group may write to each other. delegate_task takes name, role and group."
+    "reason": "2026-12-12: shorten delegation guidance while keeping worker isolation, disjoint ownership, follow-ups and report collection."
   },
   "delegate_wait": {
     "sha256": [
@@ -301,16 +301,16 @@
   },
   "execute_python": {
     "sha256": [
-      "68a7db26e65b0b9f"
+      "dc9a93cbf69a1d0e"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-16. Keep this tool for inline Python: run pytest and named scripts through execute_shell with the project interpreter, create scripts with write_file, and note that computed file writes can be blocked."
   },
   "execute_shell": {
     "sha256": [
-      "870fcda05b1a2916",
-      "99269103f2569f42"
+      "822b64316d499e8a",
+      "9cd47b5f82887870"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction. Windows hosts add their own text on windows/wsl routing (99269103f2569f42, release gate windows-2025)."
+    "reason": "2026-12-16. Prefer standalone tests and concise runner output in the test guidance of both the POSIX and Windows routing descriptions."
   },
   "fetch_url": {
     "sha256": [
@@ -392,9 +392,9 @@
   },
   "jobs": {
     "sha256": [
-      "0de5a5779ea760c2"
+      "e9c42d5323a6ad4e"
     ],
-    "reason": "Describe signed webhook triggers, HTTP change monitoring with an optional JSON Pointer, and selected workspace files delivered to the owner's WeChat (2026-12-07)."
+    "reason": "2026-12-16. Pause unpublished assistance (a:...) only on an explicit request in the same turn. Ordinary conversational feedback goes to the background planner."
   },
   "load_workspace_dependencies": {
     "sha256": [
@@ -410,9 +410,9 @@
   },
   "memory": {
     "sha256": [
-      "7b7c80e5d7a83245"
+      "919e1fed9c649443"
     ],
-    "reason": "2026-12-06 skill/memory P0: steps, commands and pitfalls go to a skill (skill_manage); memory keeps the facts they depend on; wording shortened to stay under the 2,000-character Claude Code cap."
+    "reason": "2026-12-12: omit legacy plan fields where plan_update is available and condense memory guidance while preserving consent and evidence requirements."
   },
   "memory_correct": {
     "sha256": [
@@ -431,6 +431,30 @@
       "d942ea4af67accaa"
     ],
     "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+  },
+  "native_dependencies": {
+    "sha256": [
+      "91c4cf64535f7046"
+    ],
+    "reason": "2026-12-14. Plan, download approved locked packages and install offline inside Native."
+  },
+  "native_local_http": {
+    "sha256": [
+      "2c602206784d89a6"
+    ],
+    "reason": "2026-12-14. Expose one checked HTTP exchange with a loopback development service."
+  },
+  "native_preview": {
+    "sha256": [
+      "54add57ef0295a0f"
+    ],
+    "reason": "2026-12-14. Add scoped, temporary previews for built sites, with one optional JSON route."
+  },
+  "native_public_http": {
+    "sha256": [
+      "12a8870748248331"
+    ],
+    "reason": "2026-12-14. Offer one approved public HTTPS API exchange in Native without opening Shell networking."
   },
   "peer_list": {
     "sha256": [
@@ -554,9 +578,9 @@
   },
   "session_search": {
     "sha256": [
-      "6b42827474f916b7"
+      "2f1fdd64a0e80782"
     ],
-    "reason": "Record_id can page through a branch's archived tool results after compaction using the returned next_record_id (2026-12-07)."
+    "reason": "2026-12-12: keep search syntax, evidence expansion and historical trust in the summary, with scrolling and paging details in the parameter descriptions."
   },
   "skill_manage": {
     "sha256": [
@@ -590,10 +614,12 @@
   },
   "tool_search": {
     "sha256": [
-      "4e7181c9d3fbd949",
-      "d1a9cd9e736fa2c0"
+      "6a95d5b71bb67a4e",
+      "6198063cd5ad13dc",
+      "e6fff342a198a825",
+      "1dd77dbcd1fc486d"
     ],
-    "reason": "2026-12-06 skill/memory P0: skill_manage became a core tool, so the skills family names skill review and workflow approval. macOS lists computer and calendar; other platforms have neither family (d1a9cd9e736fa2c0)."
+    "reason": "2026-12-14. Add public_api to the deferred catalog with and without macOS tools and image search."
   },
   "wakeup_status": {
     "sha256": [

@@ -13,6 +13,9 @@ from test_weixin_backend_protocol import ModelHandler
 from weixin_fixture import OWNER, FakeIlink
 
 from agent.runtime.jobs.store import JobStore
+from agent.runtime.jobs.calendar import set_quiet_hours
+from agent.runtime.followups.store import FollowupStore
+from test_followup_storage import item_values
 
 
 class RecordingHandler(ModelHandler):
@@ -99,9 +102,32 @@ def test_host_pushes_a_reminder_to_wechat_and_the_desktop_and_keeps_it_in_the_ch
         assert len([e for e in seen if e.get("type") == "job_notification"]) == 1
         assert len([e for e in seen if e.get("type") == "job_result"]) == 1
 
+        # A report from the owner's chat has no channel target, even with a stale WeChat preference.
+        set_quiet_hours(home, None)
+        followups = FollowupStore(store)
+        now = time.time()
+        with store.transaction() as db:
+            personal = db.execute("SELECT * FROM personal_messages WHERE place='weixin' ORDER BY id LIMIT 1").fetchone()
+            ident = followups.add_item(db, {**item_values(now, personal["id"]), "kind": "followup", "what": "校招",
+                "question": "投哪届", "known": "", "window_from": now, "window_to": now+3600, "plan_how": "check",
+                "waiting": True, "urgent": False}, now)
+            row = db.execute("SELECT * FROM followups WHERE id=?", (ident,)).fetchone()
+            work = store.add_followup_check(db, row, now, waiting=True)
+            db.execute("""UPDATE jobs SET spec=json_set(spec,'$.targets',json('["weixin"]')),state='completed'
+                          WHERE id=?""", (work,))
+            source = db.execute("SELECT * FROM jobs WHERE id=?", (work,)).fetchone()
+            run_id = store._insert_run(db, source, now, now)
+            followups.update_item(db, ident, {"job_id": work, "state": "firing"}, now, event="check_started")
+        store.finish(run_id, "completed", output="第一组可直接投。\n\n第二组先确认毕业日期。", meta='{"answered":true}')
+        result = wait_for(lambda e: e.get("type") == "job_result" and e.get("run_id") == run_id, timeout=30)
+        notice = wait_for(lambda e: e.get("type") == "job_notification" and e.get("run_id") == run_id, timeout=30)
+        assert result["personal_result"] and notice["personal_result"] and "校招" not in str(notice)
+        assert {p["target"] for p in store.pushes(run_id)} == {"thread", "desktop"}
+        assert len(ilink.replies_to(OWNER)) == sent + 1
+
         # Asked in the thread itself, the model sees the reminder there as its own words.
         before = len(RecordingHandler.conversations)
-        send(proc, {"type": "message", "text": "刚才那条是什么？"})
+        send(proc, {"type": "message", "text": "先看第二组"})
         deadline = time.monotonic() + 30
         while len(RecordingHandler.conversations) == before and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -109,6 +135,9 @@ def test_host_pushes_a_reminder_to_wechat_and_the_desktop_and_keeps_it_in_the_ch
         assert {"role": "assistant", "content": "【提醒：喝水】\n该喝水了"}.items() <= next(
             message for message in asked if "提醒：喝水" in str(message.get("content"))).items()
         assert not any(str(message.get("content")).startswith("你好") for message in asked), "the WeChat chat stays apart"
+        assert [m["content"] for m in asked if "第二组先确认" in str(m.get("content"))] == [result["text"]]
+        assert all("provenance" not in m for m in asked)
+        assert len(ilink.replies_to(OWNER)) == sent + 1
     finally:
         _stop_protocol_backend(proc)
         model.shutdown()

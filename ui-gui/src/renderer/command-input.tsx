@@ -35,6 +35,10 @@ export function CommandInput({ inputRef, value, onChange, onSubmit, onPaste, dis
     inputRef.current?.focus();
   };
   const hint = selected?.hint || commandUsage(value, modes);
+  const argumentHelp = visible && !items.length
+    ? commands.find(root => value.startsWith(root.command + " "))?.options
+      .find(option => option.argsRequired && value.startsWith(option.completion))?.description
+    : undefined;
   return <>
     {visible && <div className="command-suggestions" ref={menu}>
       <div className="command-suggestions-heading"><Command size={13}/><span>{modes.find(item => item.mode === mode)?.label || "全部"}指令</span><small>选中后填入，发送时执行</small></div>
@@ -44,7 +48,7 @@ export function CommandInput({ inputRef, value, onChange, onSubmit, onPaste, dis
           onMouseMove={() => setActive(index)} onClick={() => choose(item)} title={item.hint || item.description}>
           <span><strong>{item.label}</strong><small>{item.description}</small></span><code>{item.value}</code>{item.more && <ChevronRight size={13}/>}
         </button>)}
-        {!items.length && <p className="muted small" role="status">没有匹配的指令；可继续输入完整命令。</p>}
+        {!items.length && <p className="muted small" role="status">{argumentHelp || "没有匹配的指令，可继续输入完整命令。"}</p>}
       </div>
       <div className="command-suggestions-foot">{hint && <span>{hint}</span>}<span>↑↓ 选择 · Tab / Enter 补全 · Esc 关闭</span></div>
     </div>}

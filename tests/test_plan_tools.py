@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from agent.runtime.memory import MemoryStore
+from agent.runtime.tools.memory import register_memory_tools
 from agent.runtime.tools.plans import register_plan_tools
 from agent.runtime.tools.registry import ToolRegistry
 
@@ -14,6 +15,24 @@ def setup_plan(tmp_path: Path):
     registry = ToolRegistry()
     register_plan_tools(registry, store, session_id=lambda: "session-a")
     return store, registry
+
+
+@pytest.mark.parametrize(("dedicated_plan", "hidden"), [(True, False), (False, False), (True, True)])
+def test_legacy_plan_schema_and_existing_calls(tmp_path, monkeypatch, dedicated_plan, hidden):
+    store = MemoryStore(tmp_path / "memory.db")
+    if hidden:
+        monkeypatch.setenv("AGENT_TOOL_HIDE", "plan_update")
+    registry = ToolRegistry()
+    if dedicated_plan:
+        register_plan_tools(registry, store, session_id=lambda: "s")
+    register_memory_tools(registry, store, session_id=lambda: "s")
+    props = registry.to_openai_tools(names={"memory"})[0]["function"]["parameters"]["properties"]
+    legacy = hidden or not dedicated_plan
+    assert ("working_plan_set" in props["action"]["enum"]) == legacy
+    assert ("step_index" in props) == legacy
+    # A previously applied schema can still send the old operation.
+    result = asyncio.run(registry.execute("memory", {"action": "working_plan_set", "steps": ["one", "two"]}))
+    assert not result["error"] and "2 steps" in result["output"]
 
 
 def test_plan_update_replaces_complete_session_plan(tmp_path: Path):

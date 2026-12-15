@@ -93,7 +93,7 @@ def test_individual_rejection_keeps_valid_sibling(store, code, operation, overri
                       for n, text in enumerate(["old", "next", "good"])]
     with store.jobs.transaction() as db:
         store.record_pass(db, started_at=NOW-500, finished_at=NOW-300, outcome="ok", through=old)
-        ident = store.add_item(db, item_values(NOW, new if code == "duplicate" else old), NOW)
+        ident = store.add_item(db, {**item_values(NOW, old), "event_at": NOW + 7200}, NOW)
         if code == "busy":
             store.update_item(db, ident, {"state": "firing"}, NOW, event="fired")
         if code == "unknown_item":
@@ -115,7 +115,7 @@ def test_open_and_per_pass_limits(store, existing, expected, code):
     with store.jobs.transaction() as db:
         for i in range(existing):
             store.add_item(db, item_values(NOW, 100+i), NOW)
-    additions = [addition(store.record_message("weixin", str(i), at=NOW-10+i)) for i in range(6)]
+    additions = [addition(store.record_message("weixin", str(i), at=NOW-10+i), what=f"提醒 {i}") for i in range(6)]
     result = run_plan(store, Script({"add": additions}))
     assert (result["added"], result["rejected"]) == (expected, {code: 6-expected})
 
@@ -530,3 +530,13 @@ def test_character_limit_keeps_whole_messages_and_bounds_copied_evidence(store):
     assert sum(len(m["text"]) for m in batch) == 12_000
     assert store.list_items(NOW)["open"][0]["evidence"][0]["text"] == "0" * 300
     assert run_plan(store, Script({}))["through"] == 11
+
+def test_one_message_can_support_distinct_commitments_and_repeat_safely(store):
+    ref = store.record_message("personal", "今天十点面试，下午三点交论文，四点还有个面试", at=NOW-800)
+    interview = addition(ref, what="面试")
+    paper = addition(ref, kind="commitment", what="交论文", event_at="2026-12-04 15:00")
+    later = addition(ref, what="面试", event_at="2026-12-04 16:00")
+    response = run_plan(store, Script({"add": [interview, paper, later, interview]}))
+    assert response["rejected"] == {"duplicate": 1}
+    assert [(r["what"], r["event_at"]) for r in store.list_items(NOW)["open"]] == [
+        ("面试", NOW+2*3600), ("交论文", NOW+7*3600), ("面试", NOW+8*3600)]

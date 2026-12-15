@@ -13,40 +13,30 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, field, replace
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from .. import approval_policy, review_sources
 from ..approval_time import TimedApprovalDecision, TimedApprovalRequest
 from ..approval_inbox import ApprovalError
 from ..bounded_artifacts import positive_int_env
 from ..hooks import HookRegistry, HookReject
 from ..metrics import runtime_metrics
 from ..tool_failure import ToolFailure
-from ..tool_execution import ExecutionFailure, ExecutionResult, PartialResult, StateChanged
+from ..tool_execution import ExecutionFailure, ExecutionResult, OutsideContentResult, PartialResult, StateChanged
 from ..tracing import trace_span
 from .consequence import draft_approval_choices, shell_may_send_credentials
 from .disclosure import CORE_TOOLS, DISPATCH_TOOLS, LATER_CORE, SEARCH_TOOL, DisclosureResult, catalog, disclosure_mode
 from .grants import DECISIONS, GrantLedger, granted_keys, request_keys, rule_key
-from .policy import VALID_RISKS, ToolPolicy, policy_call_scope
+from .policy import VALID_RISKS, ToolPolicy, evaluate_for_dispatch, legacy_ask_denied, policy_call_scope
 from .access_scope import tool_access_scope
 
 if TYPE_CHECKING:
-    from .files import FilesystemPolicy, FilesystemRoot
-
-
-@dataclass
-class _CallGrants:
-    """Shared only by one invocation and its worker threads."""
-
-    approved_upload: tuple[str, int] | None = None
-    file_grants: dict["FilesystemPolicy", dict[str, "FilesystemRoot"]] = field(default_factory=dict)
-
-
-_call_grants: contextvars.ContextVar[_CallGrants | None] = contextvars.ContextVar("tool_call_grants", default=None)
-
+    from ..native_preview import PreviewStore
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +51,27 @@ CompletionFinalizer = Callable[
     [dict[str, Any], dict[str, Any], str],
     None | Awaitable[None],
 ]
+
+class PermissionArguments(dict[str, Any]):
+    """Only backend preparation may provide a reduced, display-safe argument set."""
+
+    display_arguments: dict[str, Any] | None = None
+    host_execution: Any = None
+    native_elevation: Any = None
+    native_directory: Any = None
+    native_network: Any = None
+    read_intent: Any = None
+    shell_review: object | None = None
+    verify_execution: Callable[[], None] | None = None
+
+
+class ToolPreparationError(Exception):
+    """A validation failure discovered while preparing an exact permission request."""
+
+    def __init__(self, failure: ToolFailure):
+        super().__init__(failure.message)
+        self.failure = failure
+
 
 _APPROVAL_DESCRIPTOR_FIELDS = (
     "approval_title",
@@ -93,7 +104,8 @@ _REQUEST_LOCAL_RESULT_PLACEHOLDER = (
 )
 
 
-async def _run_sync_tool(fn: Callable[..., Any], kwargs: dict[str, Any], entered: Callable[[], None]) -> Any:
+async def _run_sync_tool(fn: Callable[..., Any], kwargs: dict[str, Any], entered: Callable[[], None],
+                         before_entry: Callable[[], ToolFailure | None] | None = None) -> Any:
     """Run a synchronous tool in a worker thread; ``entered`` fires once ``fn`` is entered.
 
     The worker thread and the loop settle under one lock whether the function
@@ -109,6 +121,8 @@ async def _run_sync_tool(fn: Callable[..., Any], kwargs: dict[str, Any], entered
         with lock:
             if state["abandoned"]:
                 return None
+            if before_entry is not None and (failure := before_entry()) is not None:
+                return failure
             state["entered"] = True
         loop.call_soon_threadsafe(entered)
         return fn(**kwargs)
@@ -122,7 +136,8 @@ async def _run_sync_tool(fn: Callable[..., Any], kwargs: dict[str, Any], entered
         if ran:
             entered()
         raise
-    entered()
+    if state["entered"]:
+        entered()
     return result
 
 
@@ -191,6 +206,7 @@ class ToolDef:
     # Whether a write tool changes the file its ``path``/``file_path`` names. A tool that only
     # reads it (sending the file elsewhere) says False, so the file is not journaled as changed.
     writes_paths: bool = True
+    # Compatibility only. Use postcondition to verify a tool's result.
     output_schema: dict | None = None
     idempotent: bool = False
     # Explicit scheduling capability; network risk alone says nothing about
@@ -200,7 +216,9 @@ class ToolDef:
     # interrupted (unknown) durable step; ``never`` requires manual recovery.
     # This is deliberately separate from same-process retry/idempotency.
     replay: str = "never"
+    # Compatibility only. ReAct uses idempotent and cache_results for same-turn reuse without a TTL.
     cache_ttl: float | None = None
+    # Compatibility only. Cancellation follows the task, and the handler owns resource cleanup.
     cancellable: bool = True
     max_calls_per_turn: int | None = None
     repeat_guard: bool = True
@@ -246,7 +264,7 @@ class ToolDef:
     permission_authoritative: bool = False
     # A backend classifier may require a fresh human answer for this exact call.
     # A None result preserves the tool's ordinary policy and resource checks.
-    manual_approval_check: Callable[[dict], dict[str, Any] | None] | None = None
+    manual_approval_check: Callable[[dict], dict[str, Any] | None | Awaitable[dict[str, Any] | None]] | None = None
     # Explicit opt-in: YOLO supplies an automatic once decision, while exact
     # preflight, grant validation, cleanup, and finalization still run.
     # A mixed-mode tool can opt in for particular backend-classified requests.
@@ -289,6 +307,19 @@ class ToolDef:
     # Resolve and bind an execution target before its permission checks.
     # The returned cleanup releases only this invocation's binding.
     bind_execution: Callable[[], Awaitable[Callable[[], None]]] | None = None
+    # Registered owners identify private file or log reads that can complete without a card.
+    private_read_check: Callable[[dict], bool] | None = None
+    policy_targets: Callable[[dict], list[tuple[str, bool]]] | None = None
+    checks_network_hops: bool | Callable[[dict], bool] = False
+    # Context-specific discovery. The handler still checks authority at execution.
+    discover_when: Callable[[], bool] | None = None
+    # A later turn of the same full-mode conversation can need this tool, e.g. a wakeup.
+    keep_in_full: bool = False
+    unexpected_argument_hints: dict[str, str] | None = None
+
+    @property
+    def discoverable(self) -> bool:
+        return self.discover_when is None or self.discover_when()
 
 
 @dataclass(frozen=True)
@@ -320,6 +351,40 @@ _PRIVATE_RESULT_SLOT: contextvars.ContextVar[_PrivateResultSlot | None] = (
 )
 
 
+async def _invoke_handler(
+    tool: ToolDef,
+    bound_args: dict[str, Any],
+    *,
+    name: str,
+    call_id: str,
+    before_entry: Callable[[], ToolFailure | None],
+    entered: Callable[[], None],
+) -> Any:
+    """Enter a prepared handler and return only its public result to around hooks."""
+    with review_sources.executing(name, call_id):
+        if asyncio.iscoroutinefunction(tool.fn):
+            if (failure := before_entry()) is not None:
+                return failure
+            entered()
+            result = await tool.fn(**bound_args)
+        else:
+            # A queued call can still be cancelled or lose its approval before a worker starts.
+            result = await _run_sync_tool(tool.fn, bound_args, entered, before_entry)
+
+    if not isinstance(result, ToolPrivateResult):
+        return result
+    slot = _PRIVATE_RESULT_SLOT.get()
+    if slot is None:
+        raise RuntimeError("Private tool result side channel is unavailable")
+    if result.failure is not None:
+        if tool.result_persistence != "request_local":
+            raise ValueError("Private diagnostic evidence requires request-local results")
+        slot.capture({**result.private, "failure_output": result.output, "failure_code": result.failure.code})
+        return result.failure
+    slot.capture(result.private)
+    return result.output
+
+
 @dataclass
 class _TimeoutFailureSlot:
     """Mutable attempt-local state shared with the task cancelled by wait_for."""
@@ -345,10 +410,26 @@ class _ApprovalTierState:
     generation: int = 0
 
 
+@dataclass(frozen=True)
+class _PermissionReuse:
+    """A current policy answer can supply a decision without an existing resource grant."""
+
+    decision: str | None = None
+    covered_by: str | None = None
+
+
+# Bound at invocation. A delayed process keeps the originating human turn's sink.
+private_output_sink: contextvars.ContextVar[Callable[[str], None] | None] = contextvars.ContextVar(
+    "private_output_sink", default=None,
+)
+
+
 class _PrivateReadState:
-    """Conversation-local text returned after automatic model approvals."""
+    """Conversation-local text returned by a potentially private, automatically admitted operation."""
 
     def __init__(self) -> None:
+        self.marked = False
+        self.revision = 0
         self._returns: deque[bytes] = deque()
         self._bytes = 0
 
@@ -356,6 +437,7 @@ class _PrivateReadState:
         tail = text.encode("utf-8", errors="replace")[-65_536:]
         if not tail:
             return
+        self.revision += 1
         self._returns.append(tail)
         self._bytes += len(tail)
         while self._bytes > 65_536:
@@ -378,7 +460,7 @@ class _PrivateReadState:
                     yield from strings(child)
 
         windows: set[str] = set()
-        for raw in self._returns:
+        for raw in tuple(self._returns):
             text = raw.decode("utf-8", errors="ignore")
             windows.update(text[i:i + 24] for i in range(len(text) - 23))
         return any(value[i:i + 24] in windows for value in strings(args) for i in range(len(value) - 23))
@@ -402,22 +484,31 @@ class ToolRegistry:
         self.policy = policy or ToolPolicy.from_env()
         self.hooks = hooks or HookRegistry()
         self.approval_handler: ApprovalHandler | None = None
+        self.interactive_guard_handler: ApprovalHandler | None = None
         self.approval_audit_handler: ApprovalAuditHandler | None = None
         self.approval_snapshot_builder: ApprovalSnapshotBuilder | None = None
         # Resolved filesystem policy of the registered file tools; runtime
         # bookkeeping uses it to resolve tool-reported paths to the stable
         # identity the capture chain records (M2 review P2).
         self.filesystem_policy: Any | None = None
+        self.safety_config_paths: set[Path] = set()
         # YOLO is a transient bypass. It must not create durable grants,
         # otherwise turning it off would not restore the approval boundary.
         self._approval_tier_state = _ApprovalTierState()
+        from agent.cli.model_preferences import model_settings_path
+        self.installation_rules = approval_policy.installation(model_settings_path().absolute())
+        self.safety_config_paths.add(self.installation_rules.path)
+        if self.installation_rules.presence is not None:
+            self.safety_config_paths.add(self.installation_rules.presence)
         self._private_reads: dict[tuple[str, str] | None, _PrivateReadState] = {}
         self._parent_approval_scope: tuple[str, str] | None = None
+        self.approval_owner = self
         # Resource-scoped session grants shared by independently registered
         # tool families (for example browser_open and fetch_url on one origin).
         self.approved_permission_scopes: set[str] = set()
         # Task, session and standing ("always") grants, per conversation (tools/grants.py).
         self.grants = GrantLedger()
+        self.native_previews: PreviewStore | None = None
         # Set by an interactive backend: whether the person approved this kind of request often enough,
         # and never refused it, for the card to offer "always".
         self.rule_advisor: Callable[[str], bool] | None = None
@@ -439,6 +530,8 @@ class ToolRegistry:
 
     def set_approval_handler(self, handler: ApprovalHandler | None) -> None:
         """Attach an interactive approval broker supplied by a frontend."""
+        if self.approval_handler is not handler:
+            self._approval_tier_state.generation += 1
         self.approval_handler = handler
 
     def set_approval_audit_handler(self, handler: ApprovalAuditHandler | None) -> None:
@@ -456,6 +549,7 @@ class ToolRegistry:
 
     def _clear_session_approvals(self, session_id: str, reason: str) -> None:
         del session_id, reason
+        self._approval_tier_state.generation += 1
         self.approved_permission_scopes.clear()
         self.grants.end_session()
 
@@ -516,10 +610,27 @@ class ToolRegistry:
     def clear_private_reads(self, scope: tuple[str, str]) -> None:
         self._private_reads.pop(scope, None)
 
+    def worker_result_sink(self) -> Callable[[str], None]:
+        scope = self._parent_approval_scope or approval_conversation_scope.get()
+        turn = self._private_reads.setdefault(scope, _PrivateReadState())
+
+        def remember(text: str) -> None:
+            if turn.marked:
+                turn.remember(text)
+        return remember
+
     def share_session_with(self, parent: "ToolRegistry", *, workspace: bool = False) -> None:
-        """Keep session ownership with the parent and workspace cleanup with the child."""
+        """Rebound tools keep the parent's policy, grants and audit sink.
+
+        The owner alone clears session approvals. Rebinding workspace tools
+        adds file cleanup and project rules, so give them a local hook list.
+        """
+        self.approval_owner = parent.approval_owner
+        self.safety_config_paths = parent.safety_config_paths
         self.policy = parent.policy
+        self.installation_rules = parent.installation_rules
         self.hooks = parent.hooks.child() if workspace else parent.hooks
+        self.interactive_guard_handler = parent.interactive_guard_handler
         self.approval_handler = parent.approval_handler
         self.approval_snapshot_builder = parent.approval_snapshot_builder
         self.approval_audit_handler = parent.approval_audit_handler
@@ -542,19 +653,36 @@ class ToolRegistry:
         tool: ToolDef,
         args: dict,
         reason: str,
+        task_id: str = "",
         agent_reason: str = "",
         request: dict[str, Any] | None = None,
         bypass_yolo: bool = True,
         choices: list[str] | None = None,
         grant_key: str = "",
+        shell_review: object | None = None,
         private_egress: bool = False,
         private_read: bool = False,
+        private_check: Callable[[], bool] | None = None,
         on_decision_source: Callable[[str], None] | None = None,
     ) -> str | ApprovalError | None:
         if self.yolo and bypass_yolo:
             return "once"
+        active_call = approval_policy.current()
         request_id = uuid.uuid4().hex
-        descriptor = self._safe_approval_descriptor(tool.approval_formatter, args)
+        guarded = bool(request and request.get("guard_summary"))
+        descriptor = {} if guarded else self._safe_approval_descriptor(tool.approval_formatter, args)
+        handler = self.approval_handler
+        if handler is None and request and request.get("human_only") and (guarded or request.get("kind") == "script_ui_control"):
+            handler = self.interactive_guard_handler
+        if (handler is None and request and request.get("kind") in {"native_directory", "native_network"}
+                and tool.name in {"execute_shell", "execute_python"}):
+            handler = self.interactive_guard_handler
+        if handler is None and request and (request.get("kind"), tool.name) in {
+            ("native_local_read", "native_local_http"), ("native_public_read", "native_public_http"),
+        }:
+            handler = self.interactive_guard_handler
+        if guarded or request and request.get("kind") == "native_network":
+            agent_reason = ""  # May quote the sensitive arguments omitted from this card.
         snapshot = None
         if self.approval_handler is not None and self.approval_snapshot_builder is not None:
             try:
@@ -562,8 +690,14 @@ class ToolRegistry:
                     "request_id": request_id, "call_id": call_id, "tool_name": tool.name, "risk": tool.risk,
                     "kind": "tool_policy", **descriptor, **(request or {}),
                     "_private_egress": private_egress,
+                    "_private_check": private_check,
+                    "_installation_check": (lambda: active_call.check(args)) if active_call is not None else None,
                     "_private_read_conversation": private_read,
                     "_review_workspace": getattr(self.filesystem_policy, "workspace", None),
+                    "_review_scope": self._parent_approval_scope or approval_conversation_scope.get(),
+                    "_review_task_id": task_id,
+                    "_shell_review": shell_review,
+                    "_readonly_intent": active_call.read_intent if active_call else None,
                 }, tool, args)
             except Exception as exc:
                 logger.warning("approval shadow snapshot failed error_type=%s", type(exc).__name__)
@@ -585,6 +719,8 @@ class ToolRegistry:
             **descriptor,
             **(request or {}),
         }
+        payload.pop("_review_floor", None)
+        payload.pop("_review_preview", None)
         # Only the hint leaves this boundary. The channel still receives the usual
         # bounded, redacted preview, even when the evidence occurs beyond its cut.
         command = args.get("command")
@@ -599,6 +735,7 @@ class ToolRegistry:
         # Validate the answer against the offer we sent, not mutable client state.
         offered = tuple(str(choice) for choice in payload.get("choices") or ("once", "session", "deny"))
         has_draft = "draft" in payload
+        requires_human = bool(payload.get("human_only"))
         # Set after request descriptors: only the registered permission boundary
         # can opt a pending request into live YOLO, never tool/model arguments.
         payload["yolo_bypass_allowed"] = bypass_yolo
@@ -619,7 +756,7 @@ class ToolRegistry:
             audit_event["agent_reason"] = agent_reason
         try:
             await self._audit_approval(audit_event)
-            if self.approval_handler is None:
+            if handler is None:
                 await self._audit_approval({
                     "type": "approval_decided",
                     "request_id": request_id,
@@ -632,22 +769,29 @@ class ToolRegistry:
             # Carry the prepared snapshot outside the card's display and persistence contracts.
             token = _approval_snapshot.set((str(payload["request_id"]), snapshot) if snapshot is not None else None)
             try:
-                answer = await self.approval_handler(payload)
+                answer = await handler(payload)
             finally:
                 _approval_snapshot.reset(token)
+            if active_call is not None:
+                active_call.check(args)
             if isinstance(request, TimedApprovalRequest) and not request.record_decision_time(answer):
                 answer = "deny"
             raw_decision = str(answer).strip().lower()
+            if (requires_human and isinstance(answer, TimedApprovalDecision)
+                    and answer.source in {"auto_model", "auto_rule", "policy", "yolo", "auto_deny", "timer"}):
+                raw_decision = "deny"
             if raw_decision in offered and raw_decision in DECISIONS:
                 if on_decision_source is not None and isinstance(answer, TimedApprovalDecision):
                     on_decision_source(answer.source)
                 decision = raw_decision
-            elif not has_draft and not payload.get("human_only") and raw_decision in {"task", "session", "always"} and "once" in offered:
+            elif not has_draft and not requires_human and raw_decision in {"task", "session", "always"} and "once" in offered:
                 # A frontend may not broaden what the card offered: the exact call at most.
                 decision = "once"
             else:
                 decision = "deny"
         except ApprovalError as exc:
+            if active_call is not None:
+                active_call.check(args)
             if exc.code != "approval_already_closed":
                 await self._audit_approval({
                     "type": "approval_decided", "request_id": request_id, "call_id": call_id, "tool_name": tool.name,
@@ -689,6 +833,8 @@ class ToolRegistry:
     async def _exact_approval(tool: ToolDef, args: dict) -> tuple[bool, dict[str, Any] | None]:
         if tool.manual_approval_check is not None:
             request = tool.manual_approval_check(args)
+            if inspect.isawaitable(request):
+                request = await request
             if request is not None:
                 # The registry, not a model argument or frontend, selects this boundary.
                 return True, {**request, "human_only": True, "choices": ["once", "deny"]}
@@ -705,6 +851,28 @@ class ToolRegistry:
             return True
         opt_in = tool.permission_yolo_auto_grant
         return opt_in(request) is True if callable(opt_in) else opt_in
+
+    def _permission_reuse(
+        self, name: str, request: dict[str, Any], task_id: str, *,
+        auto_grant: bool, consequential: bool, owns_session_grants: bool,
+        separate_decision: bool, interactive_decision: str | None, decision_source: str,
+    ) -> _PermissionReuse:
+        """Resolve an existing permission without requesting, issuing or recording a grant."""
+        if auto_grant:
+            return _PermissionReuse("once", "YOLO automatic")
+        # A model or rule approved the policy request only. Review the resource independently.
+        if decision_source in ("auto_model", "auto_rule"):
+            return _PermissionReuse()
+        if not (consequential or owns_session_grants):
+            covered = self.grants.covering(request_keys(name, request), task_id)
+            if covered:
+                return _PermissionReuse("once", covered)
+        # A same-call answer cannot replace a dedicated permission or disclose a draft.
+        if separate_decision or not interactive_decision:
+            return _PermissionReuse()
+        if consequential and interactive_decision != "deny":
+            return _PermissionReuse("once")
+        return _PermissionReuse(interactive_decision)
 
     def _approval_choices(self, tool: ToolDef, request: dict[str, Any] | None, task_id: str, *,
                           consequential: bool, rule: str, hook_ask: bool = False) -> list[str]:
@@ -945,6 +1113,72 @@ class ToolRegistry:
                 errors.append(f"{path} must be at most {maximum}")
         return errors
 
+    def _validate_arguments(
+        self,
+        name: str,
+        tool: ToolDef,
+        args: dict[str, Any],
+        params: Mapping[str, inspect.Parameter],
+    ) -> dict[str, Any] | None:
+        """Check the transformed arguments before a decision hook or approval can run."""
+
+        def invalid(message: str, **fields: Any) -> dict[str, Any]:
+            return {
+                "output": "",
+                "error": f"[ToolInputError] {name}: {message}",
+                **fields,
+                "code": "invalid_arguments",
+                "error_type": "invalid_input",
+                "recoverable": True,
+            }
+
+        public = {
+            key: param for key, param in params.items()
+            if not key.startswith("_")
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        }
+        missing = [key for key, param in public.items() if param.default is inspect.Parameter.empty and key not in args]
+        accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+        extra = [] if accepts_kwargs else [key for key in args if key not in public]
+        if missing or extra:
+            parts = []
+            if missing:
+                parts.append(f"missing required: {', '.join(missing)}")
+            if extra:
+                parts.append(f"unexpected: {', '.join(extra)}")
+            error = invalid("; ".join(parts))
+            declared_hints = tool.unexpected_argument_hints or {}
+            hints = [declared_hints[key] for key in extra if key in declared_hints]
+            if hints:
+                fields = ", ".join(tool.parameters.get("properties", {}))
+                if fields:
+                    hints.insert(0, f"Use the accepted {name} fields: {fields}.")
+                error["recovery_hint"] = " ".join(hints)
+            return error
+
+        # Approval copy was removed before hooks. Keep the model-facing schema intact.
+        schema = tool.parameters
+        if tool.approval_justification:
+            schema = {**schema, "required": [key for key in schema.get("required", []) if key != "reason"]}
+        errors = self._schema_errors(schema, args, strict=tool.strict_schema)
+        if errors:
+            return {
+                **invalid("; ".join(errors[:5])),
+                "details": {"schema_errors": errors[:20]},
+                "retryable": False,
+                "recovery_hint": (
+                    "Correct the listed fields against this tool's current schema, then call it once "
+                    "with the corrected arguments. Do not repeat the unchanged call."
+                ),
+            }
+
+        if tool.argument_validator is not None:
+            try:
+                tool.argument_validator(dict(args))
+            except (TypeError, ValueError) as exc:
+                return invalid(str(exc)[:2_000], risk=tool.risk)
+        return None
+
     @staticmethod
     def _validate_definition(tool: ToolDef) -> None:
         if type(tool.max_retries) is not int or tool.max_retries < 0:
@@ -1129,7 +1363,11 @@ class ToolRegistry:
             self._schema_revision += 1
 
     def core_names(self) -> frozenset[str]:
-        return CORE_TOOLS | self._extra_core
+        return CORE_TOOLS | frozenset(name for name in self._extra_core
+                                      if (tool := self.get(name)) is None or tool.discoverable)
+
+    def undiscoverable_names(self) -> frozenset[str]:
+        return frozenset(t.name for t in self._tools.values() if not t.discoverable)
 
     @staticmethod
     def core_for_legacy_list(sent: AbstractSet[str]) -> frozenset[str]:
@@ -1147,7 +1385,8 @@ class ToolRegistry:
         )
 
     def deferred_tools(self) -> list[ToolDef]:
-        return sorted((tool for tool in self._tools.values() if self.is_deferred(tool.name)),
+        return sorted((tool for tool in self._tools.values()
+                       if tool.discoverable and self.is_deferred(tool.name)),
                       key=lambda tool: tool.name)
 
     def get(self, name: str) -> ToolDef | None:
@@ -1157,14 +1396,17 @@ class ToolRegistry:
     def tool_names(self) -> list[str]:
         return list(self._tools.keys())
 
+    def visible_by_default(self, tool: ToolDef) -> bool:
+        return tool.expose_by_default and (tool.discoverable or (self.disclosure == "full" and tool.keep_in_full))
+
     @property
     def groups(self) -> list[str]:
-        return sorted({tool.group for tool in self._tools.values() if tool.expose_by_default})
+        return sorted({tool.group for tool in self._tools.values() if self.visible_by_default(tool)})
 
     def tool_names_for_group(self, group: str) -> list[str]:
         return [
             tool.name for tool in self._tools.values()
-            if tool.group == group and tool.expose_by_default
+            if tool.group == group and self.visible_by_default(tool)
         ]
 
     def to_openai_tools(
@@ -1182,7 +1424,7 @@ class ToolRegistry:
                 (names is not None and tool.name in names)
                 or (
                     names is None
-                    and tool.expose_by_default
+                    and self.visible_by_default(tool)
                     and (groups is None or tool.group in groups)
                     # The dispatch pair stands in for the deferred tools, and only then.
                     and (deferred if tool.name in DISPATCH_TOOLS else not self.is_deferred(tool.name))
@@ -1289,8 +1531,35 @@ class ToolRegistry:
                 "max_inline_chars": tool.max_inline_chars or self.max_inline_chars,
             }
             for tool in self._tools.values()
-            if tool.expose_by_default
+            if self.visible_by_default(tool)
         ]
+
+    def _call_policy(self, tool):
+        root = getattr(self.filesystem_policy, "workspace", None) or Path.cwd()
+        return approval_policy.CallPolicy(self.installation_rules, lambda: self.approval_tier, tool.name, tool.risk,
+                                          root, tool.policy_targets, tool.checks_network_hops)
+
+    async def audit_policy_denial(self, exc, tool, call_id):
+        await self._audit_approval({"type": "approval_policy_denied", "tool_name": tool, "call_id": call_id,
+                                    "rule_id": exc.rule_id, "cause": exc.cause, "tier": self.approval_tier})
+
+    def check_cached(self, tool, args, cached: dict, scope: tuple[str, str]) -> ToolFailure | None:
+        policy = self._call_policy(tool)
+        policy.ready = True  # A cached executable result has no fresh execution witness.
+        file_read = review_sources.is_file_read(tool.name, args)
+        with approval_policy.active(policy):
+            policy.check(args, cached_file_origin=(cached.get("_file_origin") or "") if file_read else None)
+        if (self.approval_tier == "auto" and not cached.get("error") and
+                (file_read or tool.name in approval_policy.EXECUTION or
+                 tool.private_read_check is not None and tool.private_read_check(args))):
+            # Re-delivery after a new human turn is another automatic disclosure into that turn.
+            conversation = self._parent_approval_scope or approval_conversation_scope.get() or scope
+            if not conversation[0]:
+                return ToolFailure("approval_required", "This cached read needs a conversation-bound approval.", False)
+            turn = self._private_reads.setdefault(conversation, _PrivateReadState())
+            turn.marked = True
+            turn.remember(str(cached.get("_fresh_output") or cached.get("output") or ""))
+        return None
 
     async def execute(
         self,
@@ -1391,15 +1660,23 @@ class ToolRegistry:
         # True once the tool's own function has been entered. A failure before
         # that point is a refusal: nothing the tool does can have happened.
         handler_started = False
+        guarded_args: dict[str, Any] | None = None
+        guard_ready = False
         # When the current timed attempt began, to tell this registry's own
         # deadline from a TimeoutError raised by a shorter wait inside the tool.
         timed_attempt_started: float | None = None
         conversation = self._parent_approval_scope or approval_conversation_scope.get()
+        # Hold the original turn object through approval waits and asynchronous completion.
+        # A human message detaches it from the shared parent/worker map.
+        turn = self._private_reads.setdefault(conversation, _PrivateReadState())
         private_approval: _PrivateReadState | None = None
+        approved_read = None
+        approved_file: tuple | None = None
 
         def mark_lost_reply(result: dict) -> None:
             if not handler_started or tool.risk == "read" or tool.idempotent is True:
                 return
+            # Some transports, including Code Mode RPC, keep only the error string.
             result["error"] += " The action may have taken effect. Check its state and do not replay it automatically."
             result.update(
                 outcome_unknown=True, retryable=False, recoverable=False,
@@ -1412,6 +1689,10 @@ class ToolRegistry:
             result.pop("committed_no_replay", None)
             if result.get("error") and not handler_started:
                 result["not_executed"] = True
+            if handler_started and permission_args is not None and permission_args.native_network is not None:
+                network = permission_args.native_network
+                result["_outside_content"] = "Native HTTPS proxy"
+                result["network_access"] = {"origin": network.origin, "requests": network.requests}
             if tool.completion_finalizer is not None:
                 try:
                     completion = tool.completion_finalizer(
@@ -1430,7 +1711,8 @@ class ToolRegistry:
                 self.persistence_safe_result(tool, result),
                 tool,
             )
-            if private_approval is not None:
+            if private_approval is not None and handler_started:
+                private_approval.marked = True
                 text = result.get("fresh_output") or result.get("output") or result.get("error") or ""
                 private_approval.remember(str(text))
             return result
@@ -1450,17 +1732,16 @@ class ToolRegistry:
 
         policy_reason = ""
         permission_cleanup: PermissionCleanup | None = None
-        release_execution: Callable[[], None] | None = None
-        permission_args: dict[str, Any] | None = None
+        permission_args: PermissionArguments | None = None
         permission_call_id = call_id or uuid.uuid4().hex
         # Preflight/permission checks can themselves raise TimeoutError before
         # any timed attempt has started; they have no handler-owned metadata.
         timeout_slot: _TimeoutFailureSlot | None = None
-        # Nested calls get their own grants before any hook or permission check.
-        grants = _CallGrants()
-        token = _call_grants.set(grants)
+        # Nested calls must not see the caller's temporary paths, even in hooks or cleanup.
+        call_policy = self._call_policy(tool)
+        lifetime = ExitStack()
+        lifetime.enter_context(approval_policy.active(call_policy))
         try:
-            # ── before_tool hooks ──
             try:
                 args = self.hooks.dispatch_before_tool(name, args, tool)
             except HookReject as rej:
@@ -1473,78 +1754,13 @@ class ToolRegistry:
                     "error_type": "hook_rejected",
                     "recoverable": False,
                 })
-            sig = inspect.signature(tool.fn)
-            params = sig.parameters
-            public_params = {key: value for key, value in params.items() if not key.startswith("_")}
-            required = [
-                p.name for p in public_params.values()
-                if p.default is inspect.Parameter.empty
-                and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-            ]
-            allowed = {
-                p.name for p in public_params.values()
-                if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-            }
-            accepts_var_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            missing = [key for key in required if key not in args]
-            extra = [] if accepts_var_kwargs else [key for key in args if key not in allowed]
-            if missing or extra:
-                parts = []
-                if missing:
-                    parts.append(f"missing required: {', '.join(missing)}")
-                if extra:
-                    parts.append(f"unexpected: {', '.join(extra)}")
-                message = f"[ToolInputError] {name}: {'; '.join(parts)}"
-                report("invalid_input", status="failed", message=message)
-                return await finalize({
-                    "output": "",
-                    "error": message,
-                    "code": "invalid_arguments",
-                    "error_type": "invalid_input",
-                    "recoverable": True,
-                })
-
-            # ``reason`` is optional model-facing approval metadata. It is
-            # deliberately removed before invoking the Python function; do not
-            # re-apply it in runtime schema validation after extraction.
-            runtime_schema = tool.parameters
-            if tool.approval_justification:
-                runtime_schema = {
-                    **tool.parameters,
-                    "required": [
-                        key for key in tool.parameters.get("required", [])
-                        if key != "reason"
-                    ],
-                }
-            schema_errors = self._schema_errors(runtime_schema, args, strict=tool.strict_schema)
-            if schema_errors:
-                message = f"[ToolInputError] {name}: {'; '.join(schema_errors[:5])}"
-                report("invalid_input", status="failed", message=message)
-                return await finalize({
-                    "output": "",
-                    "error": message,
-                    "code": "invalid_arguments",
-                    "error_type": "invalid_input",
-                    "recoverable": True,
-                    "details": {"schema_errors": schema_errors[:20]},
-                    "retryable": False,
-                    "recovery_hint": "Correct the listed fields against this tool's current schema, then call it once with the corrected arguments. Do not repeat the unchanged call.",
-                })
-
-            if tool.argument_validator is not None:
-                try:
-                    tool.argument_validator(dict(args))
-                except (TypeError, ValueError) as exc:
-                    message = f"[ToolInputError] {name}: {str(exc)[:2_000]}"
-                    report("invalid_input", status="failed", message=message)
-                    return await finalize({
-                        "output": "",
-                        "error": message,
-                        "risk": tool.risk,
-                        "code": "invalid_arguments",
-                        "error_type": "invalid_input",
-                        "recoverable": True,
-                    })
+            call_policy.check(args)
+            # Approval and dispatch need the same signature, including runtime-only parameters.
+            params = inspect.signature(tool.fn).parameters
+            invalid = self._validate_arguments(name, tool, args, params)
+            if invalid is not None:
+                report("invalid_input", status="failed", message=invalid["error"])
+                return await finalize(invalid)
 
             # Typed hook decisions happen after structural validation. They
             # can tighten policy (ask/deny), but an allow can never bypass it.
@@ -1562,70 +1778,141 @@ class ToolRegistry:
                 })
 
             async def authorize_validated_call() -> dict | None:
-                nonlocal permission_args, permission_cleanup, policy_reason
+                nonlocal permission_args, permission_cleanup, policy_reason, guarded_args, private_approval
+                nonlocal approved_read, approved_file
                 interactive_decision: str | None = None
                 decision_source = ""
                 approval_asked = False
-                private_read = self.approval_tier == "auto" and conversation in self._private_reads
-                permission_args = dict(args)
+                permission_args = PermissionArguments(args)
                 permission_args["__permission_call_id"] = permission_call_id
                 if execution_origin:
                     permission_args["__execution_origin"] = execution_origin
                 if agent_reason:
                     permission_args["__approval_justification"] = agent_reason
-                authoritative, exact_permission_request = await self._exact_approval(tool, permission_args)
 
                 # Authorization happens only after transform hooks and structural argument
                 # validation, so malformed/incomplete actions can never trigger an
                 # approval prompt.
                 report("authorizing")
-                private_reads = None
-                if self.approval_tier == "auto" and tool.risk == "network":
-                    private_reads = self._private_reads.get(conversation)
-                private_egress = private_reads is not None and private_reads.occurs_in(args)
+                checked_revision = -1
+                matched = False
+
+                def private_match() -> bool:
+                    nonlocal checked_revision, matched
+                    if not turn.marked or self._private_reads.get(conversation) is not turn:
+                        return False
+                    if checked_revision != turn.revision:
+                        checked_revision = turn.revision
+                        matched = turn.occurs_in(args)
+                    return matched
+
+                offered_file = None
 
                 def observe_source(source: str) -> None:
-                    nonlocal decision_source, private_approval
+                    nonlocal decision_source, private_approval, approved_read, approved_file
                     decision_source = source
-                    if tool.risk != "network" and source == "auto_model":
-                        private_approval = self._private_reads.get(conversation)
-                        if private_approval is None:
-                            private_approval = self._private_reads[conversation] = _PrivateReadState()
+                    if source == "auto_rule":
+                        approved_read = permission_args.read_intent if permission_args and "_read_intent" in params else None
+                        approved_file = offered_file
+                        call_policy.approved_file = offered_file
+                    if tool.risk != "network" and source in ("auto_model", "auto_rule"):
+                        private_approval = turn
+                        if source == "auto_model":
+                            turn.marked = True
 
                 async def ask_approval(**options: Any) -> str | ApprovalError | None:
-                    nonlocal approval_asked
+                    nonlocal approval_asked, offered_file
                     approval_asked = True
+                    if self.approval_tier == "auto":
+                        from ..auto_review import direct_file_version
+                        offered_file = direct_file_version(name, args, call_policy.root)
+                    explanation = agent_reason
+                    if permission_args is not None and (display_args := permission_args.display_arguments):
+                        # Preserve ordinary resource/policy choices for a preview. Only its
+                        # paths and effects may appear in the inbox or reviewer input.
+                        options["request"] = {**(options.get("request") or {}), "preview": "",
+                                              "arguments": display_args,
+                                              "_review_preview": True}
+                        explanation = ""
                     return await self._request_approval(
-                        call_id=call_id, tool=tool, args=args, agent_reason=agent_reason,
-                        private_egress=private_egress, private_read=private_read,
+                        call_id=call_id, tool=tool, args=args, agent_reason=explanation,
+                        task_id=task_id,
+                        shell_review=permission_args.shell_review if permission_args is not None else None,
+                        private_egress=private_check is not None and private_check(),
+                        private_read=private_read,
+                        private_check=private_check,
                         on_decision_source=observe_source, **options,
                     )
 
-                allowed_by_policy, policy_reason = self.policy.authorize(
-                    name,
-                    tool.risk,
-                    tool.approval,
-                    args=args,
-                )
-                if allowed_by_policy and hook_decision.kind == "ask":
-                    allowed_by_policy = False
+                policy_decision = evaluate_for_dispatch(self.policy, name, tool.risk, tool.approval, args=args)
+                policy_reason = policy_decision.reason
+                # A hook can require a fresh review even when policy already asks.
+                # Keep its origin for grant reuse and the choices offered below.
+                hook_ask = hook_decision.kind == "ask"
+                if policy_decision.kind == "allow" and hook_ask:
                     policy_reason = hook_decision.reason or "approval requested by tool decision hook"
-                if not allowed_by_policy:
-                    hard_denied = (
-                        policy_reason.startswith("Denied by rule:")
-                        or "is denied for this process" in policy_reason
-                    )
-                    if hard_denied:
-                        report("blocked", status="failed", message=policy_reason)
-                        return await finalize({
-                            "output": "",
-                            "error": f"[ToolDenied] {policy_reason}",
-                            "risk": tool.risk,
-                            "code": "sandbox_denied",
-                            "error_type": "policy_denied",
-                            "recoverable": False,
-                        })
-                    hook_ask = hook_decision.kind == "ask"
+                needs_approval = policy_decision.kind == "ask" or hook_ask
+                if policy_decision.kind == "deny" or (needs_approval and legacy_ask_denied(policy_reason)):
+                    report("blocked", status="failed", message=policy_reason)
+                    return await finalize({
+                        "output": "",
+                        "error": f"[ToolDenied] {policy_reason}",
+                        "risk": tool.risk,
+                        "code": "sandbox_denied",
+                        "error_type": "policy_denied",
+                        "recoverable": False,
+                    })
+                authoritative, exact_permission_request = await self._exact_approval(tool, permission_args)
+                directory = permission_args.native_directory
+                if directory and exact_permission_request is not None:
+                    # Keep all the original human-only guards and disclose the added scope on the same card.
+                    boundary = directory.request()["approval_summary"]
+                    exact_permission_request = {
+                        **exact_permission_request,
+                        "approval_boundary": f"{boundary} · {exact_permission_request.get('approval_boundary', '')}",
+                        "guard_summary": f"{boundary} · {exact_permission_request.get('guard_summary', '')}",
+                    }
+                plan = permission_args.host_execution
+                call_policy.effects = plan.findings.policy_effects if plan is not None else None
+                call_policy.read_intent = permission_args.read_intent if "_read_intent" in params else None
+                call_policy.ready = True
+                call_policy.check(args)
+                # Multiple approvals of this one call precede its return. Its own first model
+                # vote must not become evidence of an earlier read on a second card.
+                private_read = self.approval_tier == "auto" and turn.marked
+                network = permission_args.native_network
+                can_send = tool.risk == "network" or network is not None
+                private_check = private_match if can_send else None
+                if plan is not None and plan.findings.policy_effects.may_use_network():
+                    # Even when isolation prevents egress, a separately required review may send the candidate.
+                    private_check = private_match
+                    can_send = can_send or plan.context.can_reach_host_network
+                native_read = (plan is not None and bool(plan.context.native_policy) and not plan.context.host_elevation
+                               and not plan.literal_io_only())
+                if network is not None:
+                    # A process choosing its own request paths is always a human boundary.
+                    # No ordinary command grant or Auto decision can create a network lease.
+                    guarded_args = copy.deepcopy(args)
+                    private_approval = turn
+
+                    def private_url(url):
+                        return turn.marked and turn.occurs_in({"url": url})
+
+                    try:
+                        answer = await network.approve(
+                            guarded_args, ask_approval, exact_permission_request, task_id=task_id,
+                            force=needs_approval or private_match(), private=private_url,
+                        )
+                    except (OSError, ValueError) as exc:
+                        raise ToolPreparationError(ToolFailure("approval_expired", str(exc), False)) from exc
+                    if not isinstance(answer, str) or answer == "deny":
+                        return await approval_failure(answer, "Native network access requires human approval.", "")
+                    return None
+                if exact_permission_request and (exact_permission_request.get("guard_summary")
+                                                 or exact_permission_request.get("kind") == "script_ui_control"):
+                    # Keep the witness in this invocation, independent of the public call ID or reply.
+                    guarded_args = {key: copy.deepcopy(permission_args[key]) for key in args}
+                if needs_approval:
                     call_scope = policy_call_scope(name, args)
                     policy_keys = request_keys(name, None, call_scope)
                     covered = "" if hook_ask or authoritative else self.grants.covering(policy_keys, task_id)
@@ -1676,18 +1963,19 @@ class ToolRegistry:
                         yolo_eligible = self._yolo_eligible(tool, permission_request, authoritative)
                         auto_grant = self.yolo and authoritative and yolo_eligible
                         # Sending, paying, deleting, publishing: decided per call, whatever was allowed before.
-                        consequential = has_draft or bool(permission_request.get("human_only") or permission_request.get("consequential"))
-                        policy_auto_allowed = decision_source in ("auto_model", "auto_rule")
-                        covered = ""
-                        if not (auto_grant or consequential or tool.owns_session_grants or policy_auto_allowed):
-                            covered = self.grants.covering(request_keys(name, permission_request), task_id)
-                        if not auto_grant and not covered:
+                        consequential = has_draft or bool(
+                            permission_request.get("human_only") or permission_request.get("consequential")
+                        )
+                        reuse = self._permission_reuse(
+                            name, permission_request, task_id,
+                            auto_grant=auto_grant, consequential=consequential,
+                            owns_session_grants=tool.owns_session_grants, separate_decision=authoritative or has_draft,
+                            interactive_decision=interactive_decision, decision_source=decision_source,
+                        )
+                        if reuse.covered_by is None:
                             report("awaiting_approval", message=reason)
-                        if auto_grant or covered:
-                            decision = "once"
-                        elif interactive_decision and not (authoritative or has_draft or policy_auto_allowed):
-                            decision = "once" if consequential and interactive_decision != "deny" else interactive_decision
-                        else:
+                        decision = reuse.decision
+                        if decision is None:
                             approval_started = time.perf_counter()
                             permission_rule = "" if consequential or tool.owns_session_grants else \
                                 rule_key(name, permission_request)
@@ -1709,28 +1997,72 @@ class ToolRegistry:
                             raise RuntimeError(f"{name} requested approval without a permission grant handler")
                         # The handler applies this call's grant; broader ones are the ledger's, per conversation.
                         permission_cleanup = tool.permission_grant(
-                            args, permission_request, decision if tool.owns_session_grants else "once")
+                            permission_args if permission_args.native_elevation is not None else args,
+                            permission_request, decision if tool.owns_session_grants else "once")
                         if not tool.owns_session_grants and decision in {"task", "session", "always"}:
                             self.grants.remember(
                                 decision, granted_keys(name, permission_request), task_id=task_id,
                                 rule=rule_key(name, permission_request), label=self._grant_label(tool, permission_request),
                                 tool=name)
-                        source = "YOLO automatic" if auto_grant else covered or "interactive"
+                        source = reuse.covered_by or "interactive"
                         report("approved", message=f"{source} {decision} approval")
 
-                if private_reads is not None and not approval_asked and self.approval_tier == "auto":
+                if directory is not None:
+                    covered = directory.previous(task_id)
+                    if exact_permission_request is not None:
+                        covered = "once"
+                    if covered:
+                        decision = covered
+                    else:
+                        request = directory.request()
+                        reason = request["approval_summary"]
+                        report("awaiting_approval", message=reason)
+                        decision = await ask_approval(
+                            reason=reason, request=request, bypass_yolo=False,
+                            choices=["once", *(["task"] if task_id else []), "session", "deny"],
+                        )
+                        if not isinstance(decision, str) or decision == "deny":
+                            return await approval_failure(decision, reason, "")
+                    try:
+                        directory.authorize(decision, decision_source, task_id, reused=bool(covered))
+                    except (OSError, ValueError) as exc:
+                        raise ToolPreparationError(ToolFailure("approval_expired", str(exc), False)) from exc
+                owner_read = tool.private_read_check is not None and tool.private_read_check(args)
+                if (native_read or owner_read) and (not approval_asked or decision_source in ("auto_model", "auto_rule")):
+                    if conversation and conversation[0]:
+                        private_approval = turn
+                    elif (not self.yolo and (self.approval_tier == "auto" or self.approval_snapshot_builder is not None
+                                            or execution_origin)):
+                        reason = "无法将此读取的返回关联到当前对话，需单次确认。"
+                        decision = await ask_approval(reason=reason, choices=["once", "deny"], bypass_yolo=False,
+                                                      request={"kind": "unbound_private_read", "human_only": True})
+                        if not isinstance(decision, str) or decision == "deny":
+                            return await approval_failure(decision, reason, "")
+                        guarded_args = copy.deepcopy(args)
+
+                if (can_send and private_check is not None and self.approval_tier == "auto" and turn.marked
+                        and (not approval_asked or decision_source in ("auto_model", "auto_rule") and private_check())):
+                    private_read = True
                     reason = "Network operation following an automatically approved tool call"
                     report("awaiting_approval", message=reason)
                     decision = await ask_approval(reason=reason, choices=["once", "deny"])
                     if not isinstance(decision, str) or decision == "deny":
                         return await approval_failure(decision, reason, "")
                     report("approved", message="once approval")
+                if can_send and private_check is not None and self.approval_tier == "auto":
+                    if not approval_asked:
+                        call_policy.private_egress = lambda: turn.marked
+                    elif decision_source in ("auto_model", "auto_rule"):
+                        call_policy.private_egress = private_check
                 return None
 
             if tool.bind_execution is not None:
                 release_execution = await tool.bind_execution()
+                if release_execution is not None:
+                    lifetime.callback(release_execution)
             if (rejected := await authorize_validated_call()) is not None:
                 return rejected
+            guard_ready = guarded_args is not None
 
             with trace_span("agent.tool", {
                 "agent.tool.name": name,
@@ -1766,30 +2098,51 @@ class ToolRegistry:
                             if on_start is not None:
                                 on_start()
 
+                        def before_entry() -> ToolFailure | None:
+                            call_policy.check(args)
+                            if call_policy.review_current is not None and not call_policy.review_current():
+                                return ToolFailure("approval_expired", "The approval review consent or preferences changed.", False)
+                            if approved_file is not None:
+                                from ..auto_review import direct_file_version
+                                if not approved_file or direct_file_version(name, args, call_policy.root) != approved_file:
+                                    return ToolFailure("approval_expired", "The approved file read set changed.", False)
+                            if call_policy.private_egress is not None and call_policy.private_egress():
+                                return ToolFailure("approval_expired", "A private read changed this network approval.",
+                                                   False, "Submit a fresh call for the current conversation.")
+                            return None
+
                         async def invoke_tool(bound_call_args: dict[str, Any] = call_args) -> Any:
+                            nonlocal guard_ready
                             check_work_budget()
-                            if asyncio.iscoroutinefunction(tool.fn):
-                                entered()
-                                raw_result = await tool.fn(**bound_call_args)
-                            else:
-                                # Entered only once a worker thread runs it, not
-                                # while the call still waits in the pool's queue.
-                                raw_result = await _run_sync_tool(tool.fn, bound_call_args, entered)
-                            if not isinstance(raw_result, ToolPrivateResult):
-                                return raw_result
-                            slot = _PRIVATE_RESULT_SLOT.get()
-                            if slot is None:
-                                raise RuntimeError("Private tool result side channel is unavailable")
-                            if raw_result.failure is not None:
-                                if tool.result_persistence != "request_local":
-                                    raise ValueError("Private diagnostic evidence requires request-local results")
-                                slot.capture({**raw_result.private, "failure_output": raw_result.output,
-                                              "failure_code": raw_result.failure.code})
-                                return raw_result.failure
-                            slot.capture(raw_result.private)
-                            return raw_result.output
+                            if guarded_args is not None:
+                                if not guard_ready or args != guarded_args:
+                                    return ToolFailure("approval_expired", "The approved input changed or the approval was consumed.",
+                                                       False, "Submit a fresh tool call for the intended action.")
+                                guard_ready = False
+
+                            if permission_args is not None and permission_args.verify_execution:
+                                try:
+                                    await asyncio.to_thread(permission_args.verify_execution)
+                                except (OSError, ValueError) as exc:
+                                    return ToolFailure("approval_expired", str(exc), False,
+                                                       "Submit a fresh call for the current script.")
+                            if "_read_intent" in params:
+                                bound_call_args["_read_intent"] = approved_read
+                            if "_elevation" in params and permission_args is not None:
+                                bound_call_args["_elevation"] = permission_args.native_elevation
+                            if "_network_permit" in params and permission_args is not None:
+                                bound_call_args["_network_permit"] = permission_args.native_network
+                            if "_host_receipt" in params:
+                                from ..host_execution import Receipt
+                                plan = permission_args.host_execution if permission_args is not None else None
+                                bound_call_args["_host_receipt"] = Receipt(plan, guarded_args is not None) if plan else None
+                            return await _invoke_handler(
+                                tool, bound_call_args, name=name, call_id=call_id,
+                                before_entry=before_entry, entered=entered,
+                            )
 
                         private_slot = _PrivateResultSlot()
+                        sink_token = private_output_sink.set(private_approval.remember if private_approval is not None else None)
                         private_token = _PRIVATE_RESULT_SLOT.set(private_slot)
                         timeout_slot = _TimeoutFailureSlot()
                         timeout_token = _TIMEOUT_FAILURE_SLOT.set(timeout_slot)
@@ -1804,84 +2157,22 @@ class ToolRegistry:
                         finally:
                             _TIMEOUT_FAILURE_SLOT.reset(timeout_token)
                             _PRIVATE_RESULT_SLOT.reset(private_token)
+                            private_output_sink.reset(sink_token)
                         report("finalizing")
                         duration_ms = int((time.perf_counter() - start) * 1000)
                         if isinstance(result, ToolFailure):
-                            failure_result = {
-                                "output": "",
-                                "error": result.message,
-                                "code": result.code,
-                                "error_type": result.code,
-                                "recoverable": result.retryable,
-                                "retryable": result.retryable,
-                                "recovery_hint": result.recovery_hint,
-                                "partial": result.partial,
-                                "details": dict(result.details),
-                                "duration_ms": duration_ms,
-                                "risk": tool.risk,
-                            }
-                            if result.artifact_ref:
-                                failure_result["artifact_ref"] = result.artifact_ref
-                            if private_result and private_result.get("failure_code") == result.code:
-                                failure_result["fresh_output"] = private_result.pop("failure_output")
-                                private_result.pop("failure_code")
-                                failure_result["request_local_placeholder"] = True
-                                failure_result["_private_result"] = private_result
-                            failure_result.update(self._shape_error(name, result.message, tool))
+                            failure_result = self._shape_tool_failure(
+                                name, tool, result, duration_ms=duration_ms, private_result=private_result,
+                            )
                             report("failed", status="failed", message=result.message)
                             self.hooks.dispatch_tool_error(
                                 name, self.persistence_safe_args(tool, args), result.message, tool
                             )
                             return await finalize(failure_result)
-                        shaped = self._shape_output(
-                            name,
-                            str(result),
-                            tool.max_inline_chars,
-                            result_persistence=tool.result_persistence,
-                        )
-                        success_result = {**shaped, "error": "", "duration_ms": duration_ms, "risk": tool.risk}
-                        if isinstance(result, DisclosureResult):
-                            success_result["_tool_disclosures"] = list(result.names)
-                        if isinstance(result, ExecutionResult):
-                            success_result["execution"] = dict(result.execution)
-                        if isinstance(result, PartialResult):
-                            success_result["partial"] = True
-                        if isinstance(result, StateChanged):
-                            success_result["state_changed"] = True
-                        # ── postcondition verifier ──
-                        if tool.postcondition is not None:
-                            runtime_metrics.increment("postcondition_check_count")
-                            try:
-                                passed, detail = tool.postcondition(args, success_result)
-                                success_result["verified"] = passed
-                                if not passed:
-                                    runtime_metrics.increment("postcondition_failure_count")
-                                    if tool.result_persistence == "request_local":
-                                        success_result.pop("fresh_output", None)
-                                    success_result["verification_detail"] = detail
-                                    success_result["error"] = (
-                                        f"[ToolPostconditionFailed] {name}: "
-                                        f"{detail or 'postcondition returned false'}"
-                                    )
-                                    success_result["code"] = "postcondition_failed"
-                                    success_result["error_type"] = "postcondition_failed"
-                                    success_result["recoverable"] = False
-                                    logger.warning("postcondition failed name=%s detail=%s", name, detail)
-                            except Exception as exc:
-                                runtime_metrics.increment("postcondition_failure_count")
-                                if tool.result_persistence == "request_local":
-                                    success_result.pop("fresh_output", None)
-                                logger.exception("postcondition verifier crashed name=%s", name)
-                                success_result["verified"] = None
-                                success_result["verification_detail"] = f"{type(exc).__name__}: {exc}"
-                                success_result["error"] = (
-                                    f"[ToolPostconditionError] {name}: "
-                                    f"{type(exc).__name__}: {exc}"
-                                )
-                                success_result["code"] = "postcondition_failed"
-                                success_result["error_type"] = "postcondition_failed"
-                                success_result["recoverable"] = False
-                        # ── after_tool hooks ──
+
+                        success_result = self._shape_returned_value(name, tool, result, duration_ms=duration_ms)
+                        self._check_postcondition(name, tool, args, success_result)
+                        # Hooks may replace a failed verification with a tool-specific error.
                         try:
                             success_result = self.hooks.dispatch_after_tool(name, args, success_result, tool)
                         except HookReject as rej:
@@ -1925,6 +2216,20 @@ class ToolRegistry:
                         if tool.idempotent is not True:
                             raise
                 return await finalize({"output": "", "error": f"[ToolError] {name}: retry loop exhausted"})
+        except approval_policy.PolicyDenied as exc:
+            await self.audit_policy_denial(exc, name, call_id)
+            report("blocked", status="failed", message=str(exc))
+            return await finalize({"output": "", "error": str(exc), "code": "policy_denied", "error_type": "policy_denied",
+                                   "details": exc.failure().details, "recoverable": False})
+        except ToolPreparationError as exc:
+            failure = exc.failure
+            report("failed", status="failed", message=failure.message)
+            return await finalize({
+                "output": "", "error": failure.message, "code": failure.code, "error_type": failure.code,
+                "recoverable": failure.retryable, "retryable": failure.retryable, "risk": tool.risk,
+                "recovery_hint": failure.recovery_hint, "partial": failure.partial, "details": failure.details,
+                **self._shape_error(name, failure.message, tool),
+            })
         except TimeoutError as timeout_error:
             logger.warning("tool timeout name=%s timeout=%s", name, tool.timeout)
             # The event loop reads its clock in ticks (15.6 ms on Windows) and
@@ -1982,31 +2287,42 @@ class ToolRegistry:
             from ..turn_budget import TurnBudgetExceeded
             if isinstance(e, TurnBudgetExceeded):
                 raise
-            logger.exception("tool error name=%s", name)
-            report("failed", status="failed", message=f"{type(e).__name__}: {e}")
+            execution = dict(e.execution) if isinstance(e, ExecutionFailure) else None
+            shell_exit = (
+                handler_started
+                and name == "execute_shell"
+                and execution is not None
+                and execution.get("status") == "completed"
+                and (execution.get("exit_code") or 0) > 0
+            )
+            if not shell_exit:
+                logger.exception("tool error name=%s", name)
+            failure_message = str(e) if shell_exit else f"{type(e).__name__}: {e}"
+            report("failed", status="failed", message=failure_message)
             error_msg = f"[ToolError] {type(e).__name__}: {e}"
             self.hooks.dispatch_tool_error(
                 name, self.persistence_safe_args(tool, args), error_msg, tool
             )
-            failed: dict[str, Any] = {
+            result = {
                 "output": "",
                 "error": error_msg,
                 "code": "execution_failed",
-                "error_type": "execution_failed",
+                "error_type": "shell_nonzero_exit" if shell_exit else "execution_failed",
                 "recoverable": isinstance(e, (ValueError, OSError, ConnectionError)),
-                **({"execution": dict(e.execution)} if isinstance(e, ExecutionFailure) else {}),
-                # A run stopped at its time limit failed with only part of its output.
-                **(
-                    {"partial": True}
-                    if isinstance(e, ExecutionFailure) and e.execution.get("status") == "timed_out"
-                    else {}
-                ),
                 **self._shape_error(name, error_msg, tool),
             }
+            if execution is not None:
+                result["execution"] = execution
+                # A run stopped at its time limit failed with only part of its output.
+                if execution.get("status") == "timed_out":
+                    result["partial"] = True
+            if shell_exit:
+                result["recovery_hint"] = "Inspect the exit code and captured stderr before retrying the command."
             if isinstance(e, ConnectionError):
-                mark_lost_reply(failed)
-            return await finalize(failed)
+                mark_lost_reply(result)
+            return await finalize(result)
         finally:
+            guard_ready = False
             try:
                 if permission_cleanup is not None:
                     try:
@@ -2021,14 +2337,85 @@ class ToolRegistry:
                     except Exception:
                         logger.exception("permission finalizer failed name=%s", name)
             finally:
-                try:
-                    if release_execution is not None:
-                        release_execution()
-                finally:
-                    # A cancelled worker can retain a copy of this context.
-                    grants.approved_upload = None
-                    grants.file_grants.clear()
-                    _call_grants.reset(token)
+                lifetime.close()
+
+    def _shape_returned_value(
+        self, name: str, tool: ToolDef, value: Any, *, duration_ms: int,
+    ) -> dict[str, Any]:
+        """Keep the original return type's metadata alongside its display text."""
+        shaped = self._shape_output(
+            name, str(value), tool.max_inline_chars, result_persistence=tool.result_persistence,
+        )
+        result = {**shaped, "error": "", "duration_ms": duration_ms, "risk": tool.risk}
+        if isinstance(value, DisclosureResult):
+            result["_tool_disclosures"] = list(value.names)
+        if isinstance(value, ExecutionResult):
+            result["execution"] = dict(value.execution)
+        if isinstance(value, OutsideContentResult) and value.outside_content:
+            result["_outside_content"] = value.outside_content
+        if isinstance(value, (PartialResult, OutsideContentResult)) and value.partial:
+            result["partial"] = True
+        if isinstance(value, StateChanged):
+            result["state_changed"] = True
+        return result
+
+    def _shape_tool_failure(
+        self, name: str, tool: ToolDef, failure: ToolFailure, *,
+        duration_ms: int, private_result: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        result = {
+            "output": "",
+            "error": failure.message,
+            "code": failure.code,
+            "error_type": failure.code,
+            "recoverable": failure.retryable,
+            "retryable": failure.retryable,
+            "recovery_hint": failure.recovery_hint,
+            "partial": failure.partial,
+            "details": dict(failure.details),
+            "duration_ms": duration_ms,
+            "risk": tool.risk,
+        }
+        if failure.artifact_ref:
+            result["artifact_ref"] = failure.artifact_ref
+        # An around hook may have replaced the failure that supplied this evidence.
+        if private_result and private_result.get("failure_code") == failure.code:
+            result["fresh_output"] = private_result.pop("failure_output")
+            private_result.pop("failure_code")
+            result["request_local_placeholder"] = True
+            result["_private_result"] = private_result
+        result.update(self._shape_error(name, failure.message, tool))
+        return result
+
+    @staticmethod
+    def _check_postcondition(name: str, tool: ToolDef, args: dict, result: dict[str, Any]) -> None:
+        """Record verification in place. A verifier's OSError must never trigger a tool retry."""
+        if tool.postcondition is None:
+            return
+        runtime_metrics.increment("postcondition_check_count")
+        try:
+            passed, detail = tool.postcondition(args, result)
+            result["verified"] = passed
+            if passed:
+                return
+            error = f"[ToolPostconditionFailed] {name}: {detail or 'postcondition returned false'}"
+            logger.warning("postcondition failed name=%s detail=%s", name, detail)
+        except Exception as exc:
+            logger.exception("postcondition verifier crashed name=%s", name)
+            result["verified"] = None
+            detail = f"{type(exc).__name__}: {exc}"
+            error = f"[ToolPostconditionError] {name}: {detail}"
+
+        runtime_metrics.increment("postcondition_failure_count")
+        if tool.result_persistence == "request_local":
+            result.pop("fresh_output", None)
+        result.update(
+            verification_detail=detail,
+            error=error,
+            code="postcondition_failed",
+            error_type="postcondition_failed",
+            recoverable=False,
+        )
 
     def _shape_error(self, tool_name: str, error: str, tool: ToolDef) -> dict:
         """Bound a long error text like a long output, keeping the full text on disk.

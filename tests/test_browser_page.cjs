@@ -289,7 +289,7 @@ test('lexical contenteditable fills through paste while plain contenteditable ke
   };
   let s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
   const lexicalRef=s.elements.find(e=>e.name==='Lexical').ref;
-  const text='first line\nsecond line';
+  const text='hello 1214 cua\nsecond line';
   let r=await w.__astraBrowserPage('fill',{ref:lexicalRef,text});
   assert.equal(r.verified,true,JSON.stringify(r));
   assert.equal(r.value,text);

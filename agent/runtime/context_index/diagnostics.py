@@ -15,7 +15,7 @@ CHANNELS = frozenset({
     "activity-recent", "habit",
 })
 ERROR_CATEGORIES = frozenset({
-    "absent", "incompatible_schema", "deadline", "database_error", "relevance_omitted",
+    "absent", "incompatible_schema", "deadline", "database_error", "dependency_unavailable", "relevance_omitted",
     "recency_omitted", "habit_omitted", "source_timeout", "source_error", "broker_error",
 })
 _STATUSES = frozenset({"available", "absent", "error", "timeout", "disabled", "cold"})

@@ -15,7 +15,15 @@ class UnreadablePreferences(OSError):
     """The file exists but does not hold a JSON object, so a change written over it would lose what it holds."""
 
 
-def update_preferences(path: Path, change: Callable[[dict], None], *, keep_unreadable: bool = False) -> Path:
+def unique_object(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate settings key")
+    return data
+
+
+def update_preferences(path: Path, change: Callable[[dict], None], *, keep_unreadable: bool = False,
+                       check: Callable[[dict], None] | None = None) -> Path:
     """Apply ``change`` to the JSON object in ``path`` under a cross-process lock, and write it back atomically.
 
     A missing file starts as {}. One that is there but does not hold a JSON object (empty, or a syntax error
@@ -45,7 +53,10 @@ def update_preferences(path: Path, change: Callable[[dict], None], *, keep_unrea
             value = None
         else:
             try:
-                value = json.loads(text) if text.strip() else (None if keep_unreadable else {})
+                if text.strip():
+                    value = json.loads(text, object_pairs_hook=unique_object if keep_unreadable else None)
+                else:
+                    value = None if keep_unreadable else {}
             except ValueError:
                 value = None
         if not isinstance(value, dict):
@@ -53,6 +64,8 @@ def update_preferences(path: Path, change: Callable[[dict], None], *, keep_unrea
                 raise UnreadablePreferences(f"{path.name} is not a JSON object; it was left as it is")
             value = {}
         data = value
+        if check is not None:
+            check(data)
         change(data)
         fd, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:

@@ -21,6 +21,7 @@ import sys
 import time as _time
 import uuid
 import weakref
+from contextlib import nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,8 +29,9 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..core.agent import AgentBase
 from ..core.msg import ContentBlock, Msg
-from .code_mode import CODE_MODE_DIRECT_TOOLS
+from .code_mode import CODE_MODE_DIRECT_TOOLS, _tool_allowed, format_nested_tool_signature
 from .coding_contracts import append_check, new_contract
+from .native_preview import begin_preview_turn, end_preview_turn
 from .context import AgentContext
 from .context_compressor import (
     SUMMARY_PREFIX,
@@ -69,7 +71,11 @@ from .prompts import DEFAULT_SYSTEM_PROMPT, persona_generation_overrides
 from .query_profiler import PROVIDER_PHASES_KEY, QueryProfiler
 from .session_journal import SessionWriteConflict
 from .tool_failure import ToolFailure
-from .tools.disclosure import CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools
+from .tools.disclosure import (
+    CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools,
+    run_code_only_tool, tool_search_context,
+)
+from . import review_sources
 from .tools.registry import ApprovalTier, ToolRegistry, approval_conversation_scope
 from . import compacted_results
 from .tracing import TraceContext, trace_span
@@ -106,6 +112,47 @@ _REQUEST_LOCAL_IMAGE_DATA_URL_PREFIXES = (
 
 def _is_request_local_image_data_url(url: object) -> bool:
     return isinstance(url, str) and url.startswith(_REQUEST_LOCAL_IMAGE_DATA_URL_PREFIXES)
+
+
+def tool_event_image_kind(event: dict) -> tuple[str, dict] | None:
+    """Identify the image payload that a tool event offers to the model."""
+    payload = event.get("_request_local_image_attachment")
+    request_local = isinstance(payload, dict)
+    if event.get("error") and not request_local:
+        return None
+    if not request_local:
+        payload = event.get("_vision_tile_attachment")
+    if not isinstance(payload, dict):
+        raw = event.get("output", "")
+        if event.get("output_truncated") and event.get("artifact_path"):
+            # The preview can omit the attachment described by the full result.
+            try:
+                raw = Path(str(event["artifact_path"])).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return None
+        try:
+            payload = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return None
+    if not isinstance(payload, dict):
+        return None
+    image_data_urls = payload.get("image_data_urls") or []
+    if request_local and isinstance(image_data_urls, list):
+        if not image_data_urls or not all(_is_request_local_image_data_url(url) for url in image_data_urls):
+            return None
+        return "request_local", payload
+    if event.get("name") == "read_image_tiles" and isinstance(image_data_urls, list):
+        if not image_data_urls or not all(
+            isinstance(url, str) and url.startswith("data:image/png;base64,") for url in image_data_urls
+        ):
+            return None
+        return "tiles", payload
+    paths = payload.get("image_paths") or payload.get("paths") or []
+    if not isinstance(paths, list) or not paths:
+        return None
+    if payload.get("type") != "image_attachment" and event.get("name") != "read_image":
+        return None
+    return "paths", payload
 
 
 def _vision_preprocess_error_types() -> tuple[type[BaseException], ...]:
@@ -268,6 +315,12 @@ async def _cancel_and_drain_task(task: asyncio.Task[Any]) -> bool:
 
 
 class ReActAgent(AgentBase):
+    # A structured background consumer can require the same response format on a guard stop.
+    stop_response_instruction = (
+        "Give the user a concise final response using only results already present in the conversation. "
+        "State what was completed, the blocker, and a practical next step."
+    )
+
     def __init__(self, name: str, llm_client: LLMClient, tool_registry: ToolRegistry,
                  system_prompt: str = DEFAULT_SYSTEM_PROMPT, max_iterations: int = 50,
                  tool_concurrency: int = 4, task_store: "TaskStore | None" = None,
@@ -287,11 +340,9 @@ class ReActAgent(AgentBase):
         super().__init__(name)
         self.llm = llm_client
         self.tools = tool_registry
-        # Code Mode controls tool exposure: "native" hides run_code, "code"
-        # exposes run_code plus native approval fallbacks, and "both" exposes
-        # everything. Native is the safe default; code/both must be selected
-        # explicitly.
+        # This preference is used when a conversation first applies its tool list.
         self.code_mode = code_mode if code_mode in {"native", "code", "both"} else "native"
+        self.run_code_unavailable: Callable[[], str] = lambda: ""
         self.external_memory_provider: "HindsightMemoryProvider | None" = None
         builtin_memory_provider = None
         if memory_store is not None:
@@ -437,6 +488,9 @@ class ReActAgent(AgentBase):
         # outweigh stale narrative after context compression.  The provider is
         # applied only to the deep-copied LLM prompt, never to saved history.
         self.runtime_turn_context_provider: Callable[[], str] | None = None
+        # For compatibility with a conversation's already applied tool descriptions.
+        # Keep the explanation out of both message history and durable context projections.
+        self.transient_tool_guidance: Callable[[list[dict]], str] | None = None
         # Interaction modes may override sampling for their own requests
         # without mutating the selected model's normal work configuration.
         self.generation_overrides_provider: Callable[[], dict] | None = None
@@ -1246,10 +1300,14 @@ class ReActAgent(AgentBase):
         ):
             return None
         targets = ", ".join(intent["targets"])
-        message = (
-            f"[SourceMutationBlocked] `{name}` was blocked: {intent['reason']}. "
-            f"Mutation target(s): {targets}. Use read_file plus edit_file/apply_patch "
-            "so existing content and concurrent changes are checked."
+        message = f"[SourceMutationBlocked] `{name}` was blocked: {intent['reason']}. Mutation target(s): {targets}."
+        hint = (
+            "Use a concrete workspace path. For a new test or script, use write_file, then execute_shell "
+            "with the project interpreter (python -m pytest scratch/test_case.py). For existing source, "
+            "use read_file then edit_file or apply_patch."
+            if targets.startswith("<") else
+            f"For existing files, read the current version of {targets}, then use edit_file or apply_patch. "
+            "Create new files with write_file."
         )
         return {
             "type": "tool_result",
@@ -1263,11 +1321,9 @@ class ReActAgent(AgentBase):
             "duration_ms": 0,
             "error_type": "source_mutation_requires_file_tool",
             "recoverable": True,
-            "retryable": True,
-            "recovery_hint": (
-                f"Read the current version of {targets}, then use edit_file for an exact "
-                "replacement or apply_patch for a multi-hunk change."
-            ),
+            "not_executed": True,
+            "retryable": False,
+            "recovery_hint": hint,
             "details": {
                 "reason": intent["reason"],
                 "targets": list(intent["targets"]),
@@ -1470,11 +1526,33 @@ class ReActAgent(AgentBase):
 
     def _tool_application_key(self, disclosure: str | None = None) -> dict:
         key = {"allowlist": sorted(self.tool_allowlist) if self.tool_allowlist is not None else None,
-               "code_mode": self.code_mode, "vision": self._vision_tile_tool_enabled()}
+               "code_mode": self.code_mode_for(), "vision": self._vision_tile_tool_enabled()}
         if (disclosure or self.tools.disclosure) == "deferred":
             # Only then: conversations frozen before disclosure existed keep their applied list.
             key["disclosure"] = "deferred"
         return key
+
+    def _applied_code_mode(self, context: AgentContext) -> str | None:
+        applied = getattr(context, "guidance_snapshot", {}).get("tools")
+        if not isinstance(applied, dict) or "schemas" not in applied or not isinstance(applied.get("key"), dict):
+            return None
+        mode = applied["key"].get("code_mode")
+        return mode if mode in ("native", "code", "both") else None
+
+    def new_conversation_code_mode(self) -> str:
+        """Resolve the preferred tool form for a fresh conversation."""
+        if not self.tools_enabled or (self.tool_allowlist is not None and "run_code" not in self.tool_allowlist):
+            return "native"
+        if self.tool_allowlist is not None:
+            # Minimal applies a fixed tool list, including run_code.
+            return self.code_mode
+        if self.code_mode != "native" and self.run_code_unavailable():
+            return "native"
+        return self.code_mode
+
+    def code_mode_for(self, context: AgentContext | None = None) -> str:
+        applied = self._applied_code_mode(self.context if context is None else context)
+        return applied or self.new_conversation_code_mode()
 
     def _applied_disclosure(self) -> str | None:
         """The disclosure this conversation's tool list was applied with; full for one applied before
@@ -1551,7 +1629,8 @@ class ReActAgent(AgentBase):
                 tuple(self.tools.tool_names),
                 self.tools.schema_revision,
                 self.tools.disclosure,
-                self.code_mode,
+                self.tools.undiscoverable_names(),
+                self.code_mode_for(),
                 self._vision_tile_tool_enabled(),
             )
             if key != self._stable_tool_schema_key:
@@ -1617,7 +1696,7 @@ class ReActAgent(AgentBase):
         registry rather than only from the routed groups. A strict allowlist
         remains authoritative and is never widened here.
         """
-        if self.code_mode != "code" or self.tool_allowlist is not None:
+        if self.code_mode_for() != "code" or self.tool_allowlist is not None:
             return schemas
 
         existing = {
@@ -1642,17 +1721,16 @@ class ReActAgent(AgentBase):
     def _apply_code_mode(self, schemas: list[dict]) -> list[dict]:
         """Filter tool schemas by Code Mode.
 
-        ``native`` hides ``run_code``; ``code`` exposes ``run_code`` plus
-        native tools that may need an interactive approval, and injects the
-        tool-name list into its ``code`` parameter description so the program
-        knows which bindings exist; ``both`` passes everything through
-        unchanged.
+        ``native`` hides ``run_code``. ``code`` keeps the direct, approval,
+        image and disclosure tools and lists the nested bindings on
+        ``run_code``. ``both`` exposes the full native list and ``run_code``.
         """
 
         def schema_name(schema: dict) -> str:
             return str(schema.get("function", {}).get("name", ""))
 
-        if self.code_mode == "both":
+        mode = self.code_mode_for()
+        if mode == "both":
             # Minimal Mode deliberately exposes direct native tools alongside
             # PTC.  Keep the strict allowlist visible inside run_code too, so
             # the model does not have to infer the nested namespace from the
@@ -1663,6 +1741,7 @@ class ReActAgent(AgentBase):
                 name for name in self.tools.tool_names
                 if name in self.tool_allowlist
                 and name != "run_code"
+                and name not in DISPATCH_TOOLS
                 and not self._is_code_mode_direct_tool(name)
             ]
             listing = ", ".join(tool_names)
@@ -1682,12 +1761,12 @@ class ReActAgent(AgentBase):
                         )
                 prepared.append(item)
             return prepared
-        if self.code_mode == "native":
+        if mode == "native":
             return [schema for schema in schemas if schema_name(schema) != "run_code"]
 
         run_code = [schema for schema in schemas if schema_name(schema) == "run_code"]
         if not run_code:
-            return []
+            return schemas
         direct_tools = [
             schema
             for schema in schemas
@@ -1700,37 +1779,68 @@ class ReActAgent(AgentBase):
             and not self._is_code_mode_direct_tool(schema_name(schema))
             and self._is_approval_fallback(schema_name(schema))
         ]
-        # The registry also contains mode-private tools (for example the
-        # Night Bar tools).  They are intentionally registered globally so a
-        # mode can activate them, but their names must not leak into the
-        # normal PTC contract: the subprocess applies the same availability
-        # gate before dispatching a call.  Keep this list aligned with that
-        # gate instead of exposing every registered name to the model.
-        if self.tool_allowlist is not None:
-            tool_names = [
-                name for name in self.tools.tool_names
-                if name in self.tool_allowlist
-                and name != "run_code"
-                and not self._is_code_mode_direct_tool(name)
-            ]
-        else:
-            tool_names = [
-                name for name in self.tools.tool_names
-                if name != "run_code"
-                and not self._is_code_mode_direct_tool(name)
-                and (tool := self.tools.get(name)) is not None
-                and tool.expose_by_default
-            ]
         prepared = copy.deepcopy(run_code[0])
+        retained = {schema_name(schema) for schema in (prepared, *direct_tools, *approval_fallbacks)}
+        image_tools = []
+        dispatch_tools = []
+        for schema in schemas:
+            name = schema_name(schema)
+            if name in retained:
+                continue
+            tool = self.tools.get(name)
+            if tool is not None and tool.group == "image":
+                image_tools.append(schema)
+            elif name in DISPATCH_TOOLS:
+                dispatch_tools.append(schema)
+            else:
+                continue
+            retained.add(name)
+        visible = [prepared, *direct_tools, *approval_fallbacks, *image_tools, *dispatch_tools]
+
+        def nested_tool(name: str):
+            if name == "run_code" or name in DISPATCH_TOOLS or self._is_code_mode_direct_tool(name):
+                return None
+            return self.tools.get(name)
+
+        explicitly_scoped = self.tool_allowlist is not None or CALL_TOOL in retained
+        if self.tool_allowlist is not None:
+            candidates = [name for name in self.tools.tool_names if name in self.tool_allowlist]
+        elif CALL_TOOL in retained:
+            candidates = [schema_name(schema) for schema in schemas]
+        else:
+            candidates = self.tools.tool_names
+        signatures = []
+        for name in candidates:
+            if name in retained:
+                continue
+            tool = nested_tool(name)
+            if tool is not None and (explicitly_scoped or tool.expose_by_default):
+                signatures.append(format_nested_tool_signature(tool))
+        callable_native = []
+        for schema in visible:
+            name = schema_name(schema)
+            tool = self.tools.get(name)
+            if name != "run_code" and tool is not None and tool.group != "image" and _tool_allowed(self, name):
+                callable_native.append(name)
+
         properties = prepared.get("function", {}).get("parameters", {}).get("properties", {})
         code_param = properties.get("code") if isinstance(properties, dict) else None
         if isinstance(code_param, dict):
-            listing = ", ".join(tool_names)
-            existing = code_param.get("description", "")
-            code_param["description"] = (
-                f"{existing}\n\nAvailable tools (call as tools.<name>(...)): {listing}"
-            )
-        return [prepared, *direct_tools, *approval_fallbacks]
+            lines = []
+            if signatures:
+                lines.append("Available tools (call as tools.<name>(...)):")
+                lines.extend(f"- {signature}" for signature in signatures)
+            if callable_native:
+                names = ", ".join(callable_native)
+                lines.append(f"Also callable via tools.<name>(...) (full schemas in your tool list): {names}")
+            if CALL_TOOL in retained:
+                lines.append(
+                    "Deferred tools in the catalog: inspect with tool_search first, "
+                    "then call via call_tool or tools.<name>(...)."
+                )
+            if lines:
+                code_param["description"] = code_param.get("description", "") + "\n\n" + "\n".join(lines)
+        return visible
 
     def _is_code_mode_direct_tool(self, name: str) -> bool:
         """Return whether a tool must remain a first-class model call."""
@@ -2222,12 +2332,18 @@ class ReActAgent(AgentBase):
         sent = self._sent_tool_names()
         if CALL_TOOL not in sent:
             return tool_calls, {}
+
+        def _is_folded_into_run_code(name: str) -> bool:
+            return "run_code" in sent and run_code_only_tool(self.tools, name, sent) is not None
+
         loaded: set[str] | None = None
         resolved: list[dict] = []
         refused: dict[str, dict] = {}
         for tc in tool_calls:
             name = str(tc.get("name") or "")
-            direct = name != CALL_TOOL and name not in sent and self.tools.is_deferred(name)
+            direct = name != CALL_TOOL and name not in sent and (
+                self.tools.is_deferred(name) or _is_folded_into_run_code(name)
+            )
             if name != CALL_TOOL and not direct:
                 resolved.append(tc)
                 continue
@@ -2240,9 +2356,16 @@ class ReActAgent(AgentBase):
             else:
                 target, inner, problem = self._dispatch_target(tc)
             tool = self.tools.get(target) if target else None
-            if not problem and (tool is None or not tool.expose_by_default):
+            if not problem and _is_folded_into_run_code(target):
+                problem = (
+                    f"{target} is available inside run_code in this conversation; "
+                    f"call it as await tools.{target}(...) inside run_code."
+                )
+            elif not problem and (tool is None or not tool.discoverable or not tool.expose_by_default):
                 problem = (f"[ToolNotFound] {target} is not a tool you can call. "
                            f"Use {SEARCH_TOOL} to find one.")
+                if tool and tool.allow_hidden_execution and target in self._loaded_deferred_tools():
+                    problem += " " + tool.description
             call_id = str(tc.get("id") or "")
             shown = {**tc, "name": target, "arguments": json.dumps(inner or {}, ensure_ascii=False)} if tool else tc
             if problem:
@@ -2564,33 +2687,12 @@ class ReActAgent(AgentBase):
         if getattr(self._sandbox, "remote_workspace", False) is True:
             # A filename printed by a guest process is text, never a host image attachment.
             return None
-        payload = event.get("_request_local_image_attachment")
-        request_local_attachment = isinstance(payload, dict)
-        if event.get("error") and not request_local_attachment:
+        image = tool_event_image_kind(event)
+        if image is None:
             return None
-        if not request_local_attachment:
-            payload = event.get("_vision_tile_attachment")
-        if not isinstance(payload, dict):
-            raw = event.get("output", "")
-            if event.get("output_truncated") and event.get("artifact_path"):
-                # A long result reaches here as a preview; the attachment it
-                # describes is in the full text the registry saved.
-                try:
-                    raw = Path(str(event["artifact_path"])).read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError):
-                    return None
-            try:
-                payload = json.loads(raw)
-            except (TypeError, json.JSONDecodeError):
-                return None
-        if not isinstance(payload, dict):
-            return None
+        kind, payload = image
         image_data_urls = payload.get("image_data_urls") or []
-        if request_local_attachment and isinstance(image_data_urls, list):
-            if not image_data_urls or not all(
-                _is_request_local_image_data_url(url) for url in image_data_urls
-            ):
-                return None
+        if kind == "request_local":
             if not occurrence_id:
                 raise self._tool_image_preprocess_error(
                     "A request-local tool image lacked a stable call identity"
@@ -2622,12 +2724,7 @@ class ReActAgent(AgentBase):
                 )],
             )
             return source_msg.to_chat_content(), storage_msg.to_storage_content(), None
-        if event.get("name") == "read_image_tiles" and isinstance(image_data_urls, list):
-            if not image_data_urls or not all(
-                isinstance(url, str) and url.startswith("data:image/png;base64,")
-                for url in image_data_urls
-            ):
-                return None
+        if kind == "tiles":
             if not occurrence_id:
                 raise self._tool_image_preprocess_error(
                     "A tool-produced image lacked a stable call identity"
@@ -2654,10 +2751,6 @@ class ReActAgent(AgentBase):
                 None,
             )
         paths = payload.get("image_paths") or payload.get("paths") or []
-        if not isinstance(paths, list) or not paths:
-            return None
-        if payload.get("type") != "image_attachment" and event.get("name") != "read_image":
-            return None
         if not occurrence_id:
             raise self._tool_image_preprocess_error(
                 "A tool-produced image lacked a stable call identity"
@@ -2844,7 +2937,7 @@ class ReActAgent(AgentBase):
                 None,
             )
         cache_key = self._memory_turn_key or f"turn:{current_user_index}"
-        work_mode = self.tool_allowlist is None and not self.minimal_mode and not self.local_mode
+        work_mode = self.tool_allowlist is None and not self.minimal_mode
         if cache_key != self._turn_context_key:
             self._working_plan = None
             blocks = []
@@ -2925,7 +3018,7 @@ class ReActAgent(AgentBase):
                     else:
                         if index_pack.rendered:
                             blocks.append(index_pack.rendered)
-                        recalled.extend(row.description for row in index_pack.rows if row.source == "memory")
+                        recalled.extend(row.description for row in index_pack.rows if row.source == "memory" and not row.wiki_page)
                         recalled_ids.extend(row.memory_id for row in index_pack.rows if row.memory_id)
             if self.tool_allowlist is None and self.runtime_turn_context_provider is not None:
                 try:
@@ -3153,6 +3246,39 @@ class ReActAgent(AgentBase):
             return False
         return bool(cls._CONTEXT_OVERFLOW_RE.search(f"{type(exc).__name__}: {exc}"))
 
+    async def _cached_policy_failure(self, tc, tool, args, cached):
+        from .approval_policy import PolicyDenied
+        try:
+            failure = self.tools.check_cached(tool, args, cached, (self.context.session_path, self.context.branch_id))
+        except PolicyDenied as exc:
+            await self.tools.audit_policy_denial(exc, tool.name, tc["id"])
+            failure = exc.failure()
+        if failure is None:
+            return None
+        return {"type": "tool_result", "id": tc["id"], "name": tool.name, "args": {}, "output": "",
+                "error": failure.message, "tool_output": failure.message, "code": failure.code,
+                "error_type": failure.code, "details": failure.details, "not_executed": True}
+
+    def _vision_tile_unavailable_result(self, call_id: str, name: str) -> dict:
+        error = (
+            "[VisionTileSelectionUnavailable] read_image_tiles is unavailable "
+            "because the active model policy or vision-tiles preference does not authorize it."
+        )
+        return {
+            "type": "tool_result",
+            "id": call_id,
+            "name": name,
+            "args": {},
+            "output": "",
+            "error": error,
+            "code": "vision_tile_selection_unavailable",
+            "tool_output": error,
+            "duration_ms": 0,
+            "error_type": "vision_tile_selection_unavailable",
+            "recoverable": False,
+            "retryable": False,
+        }
+
     async def _execute_tool_call(
         self,
         tc: dict,
@@ -3190,6 +3316,21 @@ class ReActAgent(AgentBase):
                 "error_type": "invalid_input",
                 "recoverable": True,
             }
+        if name == "read_image_tiles" and not self._vision_tile_tool_enabled():
+            return self._vision_tile_unavailable_result(str(tc.get("id") or ""), name)
+        if name in {"execute_shell", "execute_python"} and ("unsandboxed" in args or "network_access" in args):
+            applied = self._applied_tool_schemas()
+            for option in ("unsandboxed", "network_access"):
+                if applied is None or option not in args or any(
+                    schema["function"]["name"] == name
+                    and option in schema["function"].get("parameters", {}).get("properties", {})
+                    for schema in applied
+                ):
+                    continue
+                message = f"{name}: this conversation's tool schema does not offer {option}. Start a new session to request it."
+                return {"type": "tool_result", "id": tc["id"], "name": name, "args": {}, "output": "",
+                        "error": message, "code": "invalid_arguments", "tool_output": message,
+                        "duration_ms": 0, "error_type": "invalid_input", "recoverable": True}
         tool = self.tools.get(name)
         safety_failure = self._source_mutation_failure(name, args, tool)
         if safety_failure is not None:
@@ -3275,6 +3416,8 @@ class ReActAgent(AgentBase):
                 )
                 step_id = claim.step_id
                 if claim.action == "cached" and claim.output is not None:
+                    if tool and (denied := await self._cached_policy_failure(tc, tool, args, claim.output)):
+                        return denied
                     cached = dict(claim.output)
                     cached["id"] = tc["id"]
                     cached["cached"] = True
@@ -3346,7 +3489,12 @@ class ReActAgent(AgentBase):
                 batch_entered()
 
         tool_trace_ctx = trace_ctx.with_tool_call(str(tc.get("id") or "")) if trace_ctx else None
+        search_scope = (
+            tool_search_context(frozenset(self._sent_tool_names())) if name == SEARCH_TOOL else nullcontext()
+        )
         with (trace_span("agent.react.tool", {"agent.tool.name": name}, ctx=tool_trace_ctx) as tool_span,
+              review_sources.dispatch(self.context, name, str(tc.get("id") or "")) as source,
+              search_scope,
               edit_scope(self._edit_feedback, str(tc.get("id") or "")),
               compacted_results.result_scope(self.context._session_store, self.context.messages,
                                              self.context._pending_tool_archives, self.tools.artifact_dir)):
@@ -3535,6 +3683,10 @@ class ReActAgent(AgentBase):
             "tool_output": tool_output,
             "duration_ms": result.get("duration_ms"),
         }
+        if source.fact is not None and (not error or execution.get("exit_code") is not None):
+            event["_review_source"] = source
+            if review_sources.is_file_read(name, args):
+                event["_file_origin"] = review_sources.file_origin(source.fact.target)
         if execution:
             event["tool_output"] += "\n[Execution receipt: " + json.dumps(execution, ensure_ascii=False) + "]"
         if mutation_paths:
@@ -3567,6 +3719,7 @@ class ReActAgent(AgentBase):
             "request_local_placeholder",
             "_private_result",
             "_tool_disclosures",
+            "_outside_content",
         ):
             if key in result:
                 event[key] = result[key]
@@ -3580,11 +3733,17 @@ class ReActAgent(AgentBase):
         if step_id and self.task_store is not None:
             try:
                 tool_phase("persisting_result")
+                stored = self._public_tool_event(event)
+                if "_file_origin" in event:
+                    stored["_file_origin"] = event["_file_origin"]
+                status = "failed" if error else "completed"
+                if event.get("outcome_unknown"):
+                    status = "unknown"
                 await durable_io(
                     self.task_store.finish_step,
                     step_id,
-                    status="unknown" if event.get("outcome_unknown") else ("failed" if error else "completed"),
-                    output=self._public_tool_event(event),
+                    status=status,
+                    output=stored,
                     error=error,
                 )
             except Exception:
@@ -3797,7 +3956,6 @@ class ReActAgent(AgentBase):
         the registry. ``dispatch_refusals`` are call_tool calls (or direct calls
         of deferred tools) that cannot run, with their results.
         """
-        semaphore = asyncio.Semaphore(self.tool_concurrency)
         turn_tool_cache = turn_tool_cache if turn_tool_cache is not None else {}
         # Which calls entered their tool function (after policy, approval and
         # argument checks) and which returned, so an interrupted batch can
@@ -3834,24 +3992,7 @@ class ReActAgent(AgentBase):
                 })
             name = str(tc.get("name") or "")
             if name == "read_image_tiles" and not self._vision_tile_tool_enabled():
-                error = (
-                    "[VisionTileSelectionUnavailable] read_image_tiles is unavailable "
-                    "because the active model policy or vision-tiles preference does not authorize it."
-                )
-                return {
-                    "type": "tool_result",
-                    "id": tc.get("id", ""),
-                    "name": name,
-                    "args": {},
-                    "output": "",
-                    "error": error,
-                    "code": "vision_tile_selection_unavailable",
-                    "tool_output": error,
-                    "duration_ms": 0,
-                    "error_type": "vision_tile_selection_unavailable",
-                    "recoverable": False,
-                    "retryable": False,
-                }
+                return self._vision_tile_unavailable_result(tc.get("id", ""), name)
             tool_def = self.tools.get(name)
             hidden_from_work = (
                 self.tool_allowlist is None
@@ -3896,6 +4037,10 @@ class ReActAgent(AgentBase):
             )
             cached = turn_tool_cache.get(signature) if cacheable else None
             if cached is not None:
+                if tool:
+                    cached_args = self._parse_tool_args(tc["arguments"])
+                    if denied := await self._cached_policy_failure(tc, tool, cached_args, cached):
+                        return denied
                 if progress_callback is not None:
                     progress_callback({
                         "type": "tool_progress",
@@ -3908,27 +4053,26 @@ class ReActAgent(AgentBase):
                 event["id"] = tc["id"]
                 event["cached"] = True
                 return event
-            async with semaphore:
-                check_work_budget()
-                entered = _TOOL_ENTERED.set(lambda: started.add(id(tc)))
-                try:
-                    event = await self._execute_tool_call(
-                        tc,
-                        task_id=task_id,
-                        progress_callback=progress_callback,
-                        trace_ctx=trace_ctx,
-                    )
-                finally:
-                    _TOOL_ENTERED.reset(entered)
-                if cacheable and not event.get("error"):
-                    turn_tool_cache[signature] = dict(event)
-                elif tool is None or not tool.idempotent:
-                    # Only repeatable observations are cached. Any other call
-                    # may have changed what they describe (a written file, a
-                    # commit, a started process, a delegated worker), so an
-                    # identical later observation must run again.
-                    turn_tool_cache.clear()
-                return event
+            check_work_budget()
+            entered = _TOOL_ENTERED.set(lambda: started.add(id(tc)))
+            try:
+                event = await self._execute_tool_call(
+                    tc,
+                    task_id=task_id,
+                    progress_callback=progress_callback,
+                    trace_ctx=trace_ctx,
+                )
+            finally:
+                _TOOL_ENTERED.reset(entered)
+            if cacheable and not event.get("error"):
+                turn_tool_cache[signature] = dict(event)
+            elif tool is None or not tool.idempotent:
+                # Only repeatable observations are cached. Any other call
+                # may have changed what they describe (a written file, a
+                # commit, a started process, a delegated worker), so an
+                # identical later observation must run again.
+                turn_tool_cache.clear()
+            return event
 
         profiler = current_profiler()
         queued_at = _time.perf_counter() if profiler is not None else 0.0
@@ -4005,7 +4149,8 @@ class ReActAgent(AgentBase):
                 event["_repeat_limit_reached"] = True
             self._note_failure_streak(tc, event, refusals)
             context_result = self._tool_result_context(event)
-        self.context.add_tool(tc["id"], context_result)
+        source = event.pop("_review_source", None)
+        self.context.add_tool(tc["id"], context_result, review_source=None if event.get("cached") else source)
         if tc.get("name") == "plan_update" and self.memory_store is not None:
             # Only a fresh, successful call supplies the committed checklist.
             private = {} if event.get("cached") or event.get("error") else event.get("_private_result") or {}
@@ -4022,6 +4167,8 @@ class ReActAgent(AgentBase):
         self.context.messages[-1].update(compacted_results.result_metadata(event, tool_def, self.tools.artifact_dir))
         if event.get("_tool_disclosures"):
             self.context.messages[-1]["_tool_disclosures"] = list(event["_tool_disclosures"])
+        if isinstance(event.get("_outside_content"), str) and event["_outside_content"]:
+            self.context.messages[-1]["_outside_content"] = event["_outside_content"]
         fresh_output = event.pop("_fresh_output", None)
         if fresh_output is not None:
             fresh_event = dict(event)
@@ -4167,6 +4314,13 @@ class ReActAgent(AgentBase):
                     ensure_ascii=False,
                 )
         lines = [f"[Tool result: {name} | status: {status}]"]
+        if status == "success" and execution.get("pipeline_upstream") == "unverified":
+            lines[0] = f"[Tool result: {name} | status: completed | upstream: unverified]"
+            lines.append(
+                "With pipefail disabled, exit 0 can hide a failed command or test collection. "
+                "Check the producer's exit status before claiming tests passed. For tests, "
+                "run the test command directly or keep pipefail enabled."
+            )
         if name == "computer_act" and isinstance(event.get("computer_receipt"), dict):
             from .computer_feedback import receipt_instruction, safe_action_receipt
             receipt = safe_action_receipt(event["computer_receipt"])
@@ -4444,6 +4598,15 @@ class ReActAgent(AgentBase):
         forced_tool_failures = 0
         mailbox_iteration_extension = 0
         overflow_recoveries = 0
+        tool_guidance = ""
+        if (self.transient_tool_guidance and self.tools_enabled and self.tool_allowlist is None
+                and not self.minimal_mode and not self.local_mode):
+            applied = self._applied_tool_schemas()
+            if applied:
+                try:
+                    tool_guidance = self.transient_tool_guidance(applied)
+                except Exception:
+                    logger.exception("Transient tool guidance unavailable")
         while (
             self.max_iterations == 0
             or step < self.max_iterations + mailbox_iteration_extension
@@ -4476,6 +4639,8 @@ class ReActAgent(AgentBase):
             finish_reason = ""
             estimate_tokens = getattr(self.llm, "estimate_tokens", None)
             transient_messages: list[dict] = await self._edit_feedback.feedback() if self._edit_feedback else []
+            if tool_guidance:
+                transient_messages.append({"role": "system", "content": tool_guidance})
             # Structured late answers are durable user input. Admit them only
             # between complete model/tool steps to preserve tool-call ordering.
             from agent.runtime.session_identity import session_key
@@ -5426,8 +5591,7 @@ class ReActAgent(AgentBase):
                         "content": (
                             "[SYSTEM-SUPPLIED TRANSIENT INSTRUCTION]\n"
                             "Tool execution has been stopped by a safety guard. Do not request or call any tools. "
-                            "Give the user a concise final response using only results already present in the conversation. "
-                            "State what was completed, the blocker, and a practical next step. "
+                            f"{self.stop_response_instruction} "
                             f"Stop reason: {stop_reason}\n"
                             "[END SYSTEM-SUPPLIED TRANSIENT INSTRUCTION]"
                         ),
@@ -5820,6 +5984,7 @@ class ReActAgent(AgentBase):
         """流式回复，yield 事件供 CLI 渲染"""
         turn_store, turn_scope_cm = self._begin_turn_changes(msg)
         approval_scope = approval_conversation_scope.set((self.context.session_path, self.context.branch_id))
+        preview_turn = begin_preview_turn()
         completed = False
         try:
             source = self._run_react_loop(msg, emit_events=True)
@@ -5916,7 +6081,10 @@ class ReActAgent(AgentBase):
             }
             yield {"type": "done", "request_id": msg.metadata.get("request_id") or msg.id}
         finally:
+            end_preview_turn(preview_turn, completed=completed)
             approval_conversation_scope.reset(approval_scope)
+            if task_id := msg.metadata.get("task_id"):
+                self.tools.grants.end_task(task_id)
             self._end_turn_changes(turn_store, turn_scope_cm)
 
     async def reply(self, msg: Msg) -> Optional[Msg]:
@@ -5929,11 +6097,14 @@ class ReActAgent(AgentBase):
         source = self._run_react_loop(msg, emit_events=False)
         react_events = budgeted_events(source, getattr(self, "turn_timeout_seconds", 0.0))
         approval_scope = approval_conversation_scope.set((self.context.session_path, self.context.branch_id))
+        preview_turn = begin_preview_turn()
+        completed = False
         try:
             async for event in react_events:
                 if event["type"] == "done":
                     last_text = event.get("content", "")
             await self._seal_turn_changes_async(turn_store)
+            completed = True
         except TurnBudgetExceeded as exc:
             await self._record_turn_budget_exhaustion(msg, exc)
             # Not a cancellation: seal as reply_stream does, before the
@@ -5960,7 +6131,10 @@ class ReActAgent(AgentBase):
                 finally:
                     await source.aclose()
             finally:
+                end_preview_turn(preview_turn, completed=completed)
                 approval_conversation_scope.reset(approval_scope)
+                if task_id := msg.metadata.get("task_id"):
+                    self.tools.grants.end_task(task_id)
                 self._end_turn_changes(turn_store, turn_scope_cm)
 
         return Msg(sender=self.name, role="assistant",

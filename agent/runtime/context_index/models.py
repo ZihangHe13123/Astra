@@ -18,6 +18,7 @@ class SourceLocator:
     primary: str = field(repr=False)
     secondary: int = field(default=0, repr=False)
     revision: str = field(default="", repr=False)
+    wiki_page: bool = field(default=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,7 @@ class RecommendationCandidate:
     revision: str = field(default="", repr=False)
     available_at: float = 0.0
     utility: float = 0.0
+    cited_messages: tuple[int, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -63,11 +65,12 @@ class SourceResult:
     stages: tuple[RetrievalStage, ...] = ()
     lexical: "LexicalQuery | None" = field(default=None, repr=False)
     vector_scores: dict[str, tuple[str, float]] | None = field(default=None, repr=False)
+    pages: "SourceResult | None" = field(default=None, repr=False)
 
     @property
     def all_candidates(self) -> tuple[RecommendationCandidate, ...]:
         habit = (self.habit,) if self.habit is not None else ()
-        return self.relevance + self.recency + habit
+        return self.relevance + self.recency + habit + (self.pages.relevance if self.pages is not None else ())
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,8 @@ class EvidenceResult:
     trust_label: TrustLabel
     title: str
     items: tuple[str, ...]
+    page_record_id: str = field(default="", repr=False)
+    outside_content: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -86,6 +91,12 @@ class MemoryChainNote:
     summary: str = ""
     revision: str = field(default="", repr=False)
     handle: str = ""
+
+
+@dataclass(frozen=True)
+class WikiCitationNote:
+    page: str
+    title: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -102,6 +113,7 @@ class ContextIndexRow:
     # The record id of a structured-memory row, for usage counts.
     memory_id: str = ""
     memory_chain: tuple[MemoryChainNote, ...] = ()
+    wiki_page: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,3 +160,4 @@ class ContextIndexTrace:
     retrieval_strategy: RetrievalStrategy | None = None
     memory_chains: dict[str, int] = field(default_factory=dict)
     memory_chain_dropped: list[str] = field(default_factory=list)
+    folded_by_page: int = 0

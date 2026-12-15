@@ -22,9 +22,9 @@ BASE_URL = "https://chatgpt.com/backend-api/codex"
 CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"  # Public device-flow client identifier.
 DEVICE_URL = ISSUER + "/codex/device"
 TOKEN_URL = ISSUER + "/oauth/token"
-# The account catalog omits models that need a newer client than the one reported
-# (0.155.0 hid gpt-6.1-sol). Bump when a new release is missing.
-CATALOG_CLIENT_VERSION = "0.169.0"
+# The account catalog filters models by client version. On the same account,
+# 0.169.0 omitted gpt-6.3-astra and 0.177.1 included it.
+CATALOG_CLIENT_VERSION = "0.177.1"
 
 
 class CodexAuthError(ValueError):

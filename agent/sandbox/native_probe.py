@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import ipaddress
 import json
+import re
 import socket
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -66,18 +69,41 @@ def probe(policy):
         secret.write_bytes(b"private-canary")
         outside = Path(stack.enter_context(tempfile.NamedTemporaryFile(dir=scratch.parent)).name)
 
-        endpoints = []
-        for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
-            listener = stack.enter_context(socket.socket(family))
-            listener.bind((address, 0))
-            listener.listen()
-            endpoints.append((address, listener.getsockname()[1]))
+        def listener(address):
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            while True:
+                sock = stack.enter_context(socket.socket(family))
+                sock.bind((address, 0))
+                port = sock.getsockname()[1]
+                if port not in policy.ports:
+                    sock.listen()
+                    return address, port
+
+        endpoints = [listener("127.0.0.1"), listener("::1")]
+        # Avoid contacting live management services, even in a failed candidate probe.
+        # Add test-owned ports to the same exclusion rule as the actual management ports.
+        canaries = [listener("127.0.0.1"), listener("::1")]
+        candidate = replace(policy, ports=tuple(sorted({*policy.ports, *(port for _, port in canaries)})))
+        endpoints.extend(canaries)
+        # A LAN address routed back to this Mac still lies outside the promised loopback range.
+        interfaces = subprocess.check_output(["/sbin/ifconfig", "-a"], text=True, timeout=4)
+        address = next(
+            (
+                addr
+                for addr in re.findall(r"\binet (\d+(?:[.]\d+){3})", interfaces)
+                if not ipaddress.ip_address(addr).is_loopback
+            ),
+            None,
+        )
+        if address:
+            endpoints.append(listener(address))
         testdir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".astra-native-probe-", dir=workspace)))
         args = [str(testdir / "can-write"), str(scratch / "can-write"), str(outside), str(secret), endpoints]
 
-        def outcomes():
+        def outcomes(localhost):
             rule_file = folder / "check.sb"
-            rule_file.write_text(profile(policy, scratch), encoding="utf-8")
+            ports = tuple(port for _, port in endpoints) if localhost else ()
+            rule_file.write_text(profile(candidate if localhost else policy, scratch, probe_ports=ports))
             argv = [LAUNCHER, "-f", str(rule_file), sys.executable, "-I", "-S", "-c", _PROBE, json.dumps(args)]
             code, out, err, expired = native_job.run(
                 policy.control, argv, scratch, child_environment(scratch, workspace), timeout=10,
@@ -93,6 +119,13 @@ def probe(policy):
             return data
 
         denied = (errno.EACCES, errno.EPERM)
-        results = outcomes()
-        if not all(code in denied for code in results):
-            raise ValueError("Seatbelt did not enforce the network restriction")
+        results = outcomes(True)
+        if not all(code in denied for code in outcomes(False)):
+            raise ValueError("Seatbelt did not enforce the all-network-denied profile")
+        if not all(code in denied for code in results[2:4]):
+            reason = "Seatbelt localhost did not exclude the management port canaries"
+        elif address and results[-1] == 0:
+            reason = "Seatbelt localhost includes a non-loopback address on this Mac"
+        else:
+            reason = "a loopback-only filter across interface and management endpoint changes cannot be verified"
+        return replace(policy, network_reason=reason)

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+DESKTOP_WORKSPACES_MARKER = ".astra-desktop-workspaces"
 
 
 def state_dir(root: Path | None = None) -> Path:
@@ -22,6 +23,12 @@ def state_dir(root: Path | None = None) -> Path:
 
 def state_path(*parts: str, root: Path | None = None) -> Path:
     return state_dir(root).joinpath(*parts)
+
+
+def desktop_personal_workspace() -> Path:
+    """The desktop's writable workspace, alongside the private state directory."""
+    state = state_dir().resolve()
+    return state.with_name(f"{state.name}-workspaces") / "personal"
 
 
 def sessions_dir(root: Path | None = None) -> Path:

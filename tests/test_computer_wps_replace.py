@@ -185,10 +185,11 @@ def test_wps_replace_approval_and_saved_paragraph_changes(
         assert not result["error"], result
         assert asked[-1]["arguments"]["saved_copy_readback"] is True
         assert bool(asked[-1]["arguments"].get("wps_single_replace_readback")) == (case != "no_replace_readback_grant")
-    def write_document(paragraphs):
-        body(destination, paragraphs)
+
+    def write_document(path, paragraphs):
+        body(path, paragraphs)
         if case == "header":
-            with ZipFile(destination, "a") as package:
+            with ZipFile(path, "a") as package:
                 package.writestr(
                     "word/_rels/document.xml.rels",
                     '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -201,20 +202,25 @@ def test_wps_replace_approval_and_saved_paragraph_changes(
                     '<w:p><w:r><w:t>seed in header</w:t></w:r></w:p></w:hdr>',
                 )
 
-    write_document(before)
+    write_document(destination, before)
     if case in {"extra_note_story", "pattern_extra_note_story"}:
         with ZipFile(destination, "a") as package:
             package.writestr(
                 "word/endnotes.xml",
                 '<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:endnote w:id="2"><w:p><w:r><w:t>another seed</w:t></w:r></w:p></w:endnote></w:endnotes>',
             )
+
     def save_document(paragraphs):
         snap = observe("copy.docx", "doc-id", doc("copy.docx"))
         save_act = backend.act
 
         async def save(*args, **kwargs):
             reply = await save_act(*args, **kwargs)
-            write_document(paragraphs)
+            # Publish a complete new version even for an identical-length save
+            # within the same filesystem clock tick.
+            staged = tmp_path / "saving.docx"
+            write_document(staged, paragraphs)
+            staged.replace(destination)
             return reply
 
         with monkeypatch.context() as save_fixture:

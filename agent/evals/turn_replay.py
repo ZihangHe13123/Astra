@@ -21,6 +21,7 @@ from agent.runtime.llm import LLMClient, LLMConfig, OpenAICompatibleProvider
 from agent.runtime.react import ReActAgent
 from agent.runtime.task_store import TaskStore
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
+from agent.sandbox.local import LocalSandbox
 
 DEFAULT_SUITE = Path(__file__).resolve().parents[2] / "evals/turn_faults.json"
 
@@ -217,6 +218,8 @@ async def run_case(case: TurnCase, root: Path, *, emit: Callable[[dict], None] |
                        system_prompt="Run the local fixture, verify state, then reply REPLAY VERIFIED.",
                        timing_log_enabled=False, query_profile_enabled=False, progressive_tools=False,
                        turn_timeout_seconds=case.budget_seconds)
+    # A replay owns its change ledger, even for cases with the same session name.
+    agent._sandbox = LocalSandbox(workdir=str(root.resolve()))
     session_path = root / "session.json"
     agent.context.set_session(str(session_path))
     events: list[dict] = []
@@ -270,8 +273,11 @@ async def run_case(case: TurnCase, root: Path, *, emit: Callable[[dict], None] |
         if not turn.done():
             turn.cancel()
             await asyncio.gather(turn, return_exceptions=True)
-        if browser:
-            await browser.close()
+        try:
+            agent.end_session("replay")
+        finally:
+            if browser:
+                await browser.close()
 
 
 async def stdio_case(case: TurnCase, root: Path):

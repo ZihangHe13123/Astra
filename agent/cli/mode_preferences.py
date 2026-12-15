@@ -16,7 +16,7 @@ from agent.runtime.minimax import is_minimax_endpoint
 from agent.runtime.reasoning_efforts import DEFAULT_REASONING_EFFORT, REASONING_EFFORTS
 
 _LEGACY_MODES = {"coding": "max", "chat": "high"}
-MODE_USAGE = "Usage: /mode [low|high|xhigh|max]"
+EFFORT_USAGE = "Usage: /effort [low|high|xhigh|max]"
 
 
 def _settings_path() -> Path:
@@ -45,7 +45,7 @@ def read_reasoning_effort() -> str:
 
 def _validate(effort: str) -> None:
     if effort not in REASONING_EFFORTS:
-        raise ValueError(f"Unknown reasoning effort: {effort}. {MODE_USAGE}")
+        raise ValueError(f"Unknown reasoning effort: {effort}. {EFFORT_USAGE}")
 
 
 def save_reasoning_effort(effort: str) -> Path:

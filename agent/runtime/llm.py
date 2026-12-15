@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -274,6 +274,10 @@ class LLMIdleTimeout(TimeoutError):
 
 class LLMOverallTimeout(TimeoutError):
     pass
+
+
+class LLMRequestBlocked(RuntimeError):
+    """A local check stopped a request before dispatch. Retrying cannot authorize it."""
 
 
 class LLMResponseError(ValueError):
@@ -721,9 +725,22 @@ class LLMConfig:
     auto_compact_token_limit: int | None = None
     connection_required: bool = False
     follow_redirects: bool = True
+    send_guard: Callable[[], str] | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.model = canonical_deepseek_model(self.model, self.base_url)
+
+    def install_send_guard(self, client: Any) -> None:
+        """HTTPX runs request hooks after preparation, once for each outgoing request."""
+        check = self.send_guard
+        if check is None:
+            return
+
+        async def before_send(_request):
+            if reason := check():
+                raise LLMRequestBlocked(reason)
+
+        client.event_hooks["request"].append(before_send)
 
 
 async def _close_async_stream(stream, grace: float | None = None) -> None:
@@ -821,6 +838,7 @@ class OpenAICompatibleProvider:
             if proxy_url
             else DefaultAsyncHttpxClient(trust_env=False, follow_redirects=self.config.follow_redirects)
         )
+        self.config.install_send_guard(http_client)
         return AsyncOpenAI(
             # SDK construction requires a credential even in setup-only state.
             # _create_completion rejects every request until a real model is selected.
@@ -1008,6 +1026,9 @@ class OpenAICompatibleProvider:
             except LLMOverallTimeout:
                 raise
             except retryable as e:
+                # The OpenAI SDK wraps exceptions from HTTPX request hooks as connection errors.
+                if isinstance(e.__cause__, LLMRequestBlocked):
+                    raise e.__cause__ from None
                 if attempt >= budget.max_attempts:
                     summary = summarize_provider_error(e)
                     logger.error(

@@ -1,6 +1,6 @@
 /** When to tell the person, with a system notification, that Astra needs them or has something for them. */
 
-export type AttentionNotice = { title: string; body: string; runtime?: string; /** Waiting for an answer: a phone hears it at once. */ urgent?: boolean };
+export type AttentionNotice = { title: string; body: string; runtime?: string; personalResult?: string; /** Waiting for an answer: a phone hears it at once. */ urgent?: boolean };
 type Event = { type?: string; [key: string]: unknown };
 
 /** A reply that took at least this long is worth a notification when the window is in the background. */
@@ -53,6 +53,10 @@ export class Attention {
   host(event: Event): AttentionNotice | undefined {
     if (event.type === "usage_notice") return { title: "今天的模型用量超过预算了", body: clip(event.message, "定时检查暂停到明天") };
     if (event.type !== "job_notification") return undefined;
+    if (event.personal_result) {
+      if (typeof event.run_id !== "string" || !/^[0-9a-f]{32}$/.test(event.run_id)) return undefined;
+      return { title: "个人对话有新进展", body: "打开 Astra 查看", personalResult: event.run_id };
+    }
     return { title: clip(event.title, "定时任务"), body: clip(event.body, "结果在定时任务收件箱里") };
   }
 

@@ -11,11 +11,10 @@ Windows cannot run dsh's persistent-PTY bash (``process-inspector`` only
 implements linux/darwin), so Astra's Minimal Mode keeps the DSH-facing tool
 shapes and supplies a WSL shell sidecar:
 
-- persistent bash      -> ``bash`` (a WSL Bash command surface; Docker remains
-  the active sandbox for PTC)
+- persistent bash      -> ``bash`` (a WSL Bash command surface)
 - str_replace_editor  -> ``str_replace_editor`` (the DSH-compatible
   view/create/str_replace/insert editor over Astra's guarded filesystem)
-- PTC extension        -> ``run_code`` (a Docker-isolated Python subprocess
+- PTC extension        -> ``run_code`` (a sandboxed Python subprocess
   program that can orchestrate the Minimal tool set internally)
 
 Isolation follows BarModeController: the work context is parked, a fresh
@@ -40,7 +39,7 @@ if TYPE_CHECKING:
 MINIMAL_SYSTEM_PROMPT = "You are a helpful software engineer assistant."
 
 # The first two names preserve DSH's model-facing contract. ``run_code`` is an
-# explicit Docker-only Astra extension, while the read-only web surface is kept
+# Astra extension, while the read-only web surface is kept
 # in this isolated allowlist for research tasks. Browser actions and every other
 # work-mode capability stay out of the strict allowlist.
 MINIMAL_NETWORK_TOOL_NAMES = frozenset({
@@ -51,7 +50,7 @@ MINIMAL_TOOL_NAMES = frozenset({"bash", "str_replace_editor", "run_code"}) | MIN
 
 # Status text emitted by ``/minimal status``.  It must stay in lockstep with
 # MINIMAL_TOOL_NAMES: bash and str_replace_editor are the DSH-shaped tool pair,
-# run_code is the Docker-only PTC extension, and search_web/web_extract are the
+# run_code is the PTC extension, and search_web/web_extract are the
 # read-only web tools retained inside the isolated allowlist.
 MINIMAL_STATUS_OPEN_TEMPLATE = (
     "Minimal mode: open · session {session} · PTC sandbox ON · "
@@ -91,6 +90,12 @@ class MinimalModeController:
     def session_name(self) -> str:
         path = self.agent.context.session_path if self.active else ""
         return Path(path).stem if path else ""
+
+    def status_text(self):
+        text = MINIMAL_STATUS_OPEN_TEMPLATE.format(session=self.session_name)
+        if getattr(getattr(self.agent, "_sandbox", None), "mode", None) == "native":
+            return text.replace("PTC sandbox ON", "Native sandbox ON")
+        return text
 
     def work_settings(self) -> dict[str, Any]:
         """The work agent's own value of each agent attribute Minimal has replaced; empty while it is closed.
@@ -189,12 +194,6 @@ class MinimalModeController:
         if self.active:
             return False
 
-        from agent.sandbox.native import NativeSandbox
-
-        active = getattr(self.agent, "_sandbox", None)
-        if isinstance(getattr(active, "current", active), NativeSandbox):
-            raise ValueError("Minimal mode requires persistent Bash and Docker. Select /sandbox on first.")
-
         work = self.agent.context
         work.save()
 
@@ -213,13 +212,13 @@ class MinimalModeController:
             if callable(switch_sandbox) and getattr(sandbox, "mode", None)
             else None
         )
-        if callable(switch_sandbox) and work_sandbox_mode != "docker":
+        if callable(switch_sandbox) and work_sandbox_mode not in {"docker", "native"}:
             switch_sandbox("docker")
 
         try:
             minimal = self._minimal_context(path, work)
         except Exception:
-            if callable(switch_sandbox) and work_sandbox_mode is not None and work_sandbox_mode != "docker":
+            if callable(switch_sandbox) and work_sandbox_mode is not None and work_sandbox_mode not in {"docker", "native"}:
                 switch_sandbox(work_sandbox_mode)
             raise
 

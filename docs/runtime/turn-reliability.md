@@ -13,6 +13,31 @@ a worker thread runs it, not while it waits in the thread pool's queue. The
 task store records the same outcome; a not-started step may run later as a
 first execution.
 
+## Failure and recovery boundaries
+
+A tool must declare `idempotent=True` to request automatic retries through
+`max_retries`. This setting controls attempts within a call. The separate
+`replay` setting governs recovery of durable steps. If a non-idempotent write
+loses its reply after it starts, inspect the target before doing more work.
+A consumer closing a response stream early drains the active batch and saves
+the results without sending further events to that consumer.
+
+A session save publishes the previous header with a temporary journal boundary
+before appending messages. Readers stop at that boundary. Replacing the header
+with the new metadata commits the batch, then the writer can refresh the
+snapshot. A reader of a pending batch must reopen the conversation if that
+batch has since committed. After an interrupted append, the next writer
+preserves any unpublished bytes in a private `.conflicts/*.uncommitted` file
+beside the journal before restoring the published length. These files may
+contain message content. Read-only views leave them untouched. This recovery
+covers process interruption and ordinary write errors. It provides no
+additional guarantee against power loss.
+
+A provider may reuse a tool call ID in another response. The desktop keeps
+separate display rows for those calls. Command completion alone cannot close
+another active task. When a sequence gap is repaired, the terminal status for
+the current task can still arrive after the command or turn's `done` event.
+
 ## Using a turn budget
 
 `/budget 60` sets a shared 60-second budget for subsequent turns in the current

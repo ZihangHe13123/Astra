@@ -7,7 +7,7 @@ import re
 import sqlite3
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -17,7 +17,8 @@ from agent.runtime.sqlite_wal import enable_wal
 from agent.runtime.time_utils import user_zone
 
 
-MEMORY_KINDS = ("persona", "user_fact", "preference", "episode", "observation", "task_ref")
+NON_PAGE_KINDS = ("persona", "user_fact", "preference", "episode", "observation", "task_ref")
+MEMORY_KINDS = (*NON_PAGE_KINDS, "page")
 MEMORY_STATUSES = ("active", "superseded", "expired", "forgotten")
 _MEMORY_FTS_TABLE_SQL = """
 CREATE VIRTUAL TABLE memory_records_fts USING fts5(
@@ -30,7 +31,7 @@ CREATE VIRTUAL TABLE memory_records_fts USING fts5(
 _MEMORY_FTS_TRIGGERS_SQL = """
 CREATE TRIGGER IF NOT EXISTS memory_records_ai AFTER INSERT ON memory_records BEGIN
     INSERT INTO memory_records_fts(id, content, tags)
-    VALUES (new.id, new.content, new.tags_json);
+    SELECT new.id, new.content, new.tags_json WHERE new.kind != 'page';
 END;
 CREATE TRIGGER IF NOT EXISTS memory_records_ad AFTER DELETE ON memory_records BEGIN
     DELETE FROM memory_records_fts WHERE id = old.id;
@@ -38,7 +39,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS memory_records_au AFTER UPDATE ON memory_records BEGIN
     DELETE FROM memory_records_fts WHERE id = old.id;
     INSERT INTO memory_records_fts(id, content, tags)
-    VALUES (new.id, new.content, new.tags_json);
+    SELECT new.id, new.content, new.tags_json WHERE new.kind != 'page';
 END;
 """
 _DROP_MEMORY_FTS_TRIGGERS_SQL = """
@@ -108,6 +109,23 @@ def _json_strings(raw: str) -> tuple[str, ...]:
     if not isinstance(value, list):
         return ()
     return tuple(str(item) for item in value if str(item).strip())
+
+
+def note_record_use(
+    path: Path, record_ids: Iterable[str], *, read: bool = False, now: str | None = None, timeout: float = 1.0,
+) -> None:
+    """Count usage in an existing database without initializing its schema."""
+    ids = tuple(dict.fromkeys(str(record_id) for record_id in record_ids if record_id))
+    if not ids:
+        return
+    column = "reads" if read else "recalls"
+    current = MemoryRecordRepository._timestamp(now, default=_now())
+    with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)) as db, db:
+        db.executemany(
+            f"INSERT INTO memory_usage(record_id, {column}, last_used_at) VALUES (?, 1, ?) "
+            f"ON CONFLICT(record_id) DO UPDATE SET {column} = {column} + 1, last_used_at = excluded.last_used_at",
+            [(record_id, current) for record_id in ids],
+        )
 
 
 @dataclass(frozen=True)
@@ -216,6 +234,46 @@ class MemoryRecordRepository:
                     model TEXT NOT NULL DEFAULT '',
                     decided_at TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS wiki_passes (
+                    id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT NOT NULL, model TEXT NOT NULL,
+                    digest_ids TEXT NOT NULL, operations TEXT NOT NULL, status TEXT NOT NULL,
+                    error_type TEXT NOT NULL DEFAULT '', error_code TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS wiki_digests (
+                    id INTEGER PRIMARY KEY, session_key TEXT NOT NULL, branch TEXT NOT NULL,
+                    start_offset INTEGER NOT NULL, end_offset INTEGER NOT NULL, file_identity TEXT NOT NULL,
+                    fingerprints TEXT NOT NULL, checkpoint TEXT NOT NULL DEFAULT '{}', claims TEXT NOT NULL,
+                    model TEXT NOT NULL, created_at TEXT NOT NULL, day TEXT NOT NULL, status TEXT NOT NULL,
+                    pass_id INTEGER REFERENCES wiki_passes(id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_wiki_digest_cursor ON wiki_digests(session_key, branch, id);
+                CREATE INDEX IF NOT EXISTS idx_wiki_digest_pending ON wiki_digests(status, day, id);
+                CREATE TABLE IF NOT EXISTS wiki_recovery_runs (
+                    id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, model TEXT NOT NULL, authorization TEXT NOT NULL,
+                    state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', day TEXT NOT NULL,
+                    ceiling INTEGER NOT NULL, requests INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS wiki_recovery_items (
+                    run_id INTEGER NOT NULL REFERENCES wiki_recovery_runs(id), claim_id TEXT NOT NULL,
+                    source_pass INTEGER NOT NULL, page TEXT NOT NULL, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+                    attempts INTEGER NOT NULL DEFAULT 0, pass_id INTEGER REFERENCES wiki_passes(id),
+                    PRIMARY KEY(run_id,claim_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_wiki_recovery_pass ON wiki_recovery_items(pass_id);
+                CREATE TABLE IF NOT EXISTS wiki_recovery_checks (
+                    id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES wiki_recovery_runs(id),
+                    page TEXT NOT NULL, checked_at TEXT NOT NULL, detail TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS wiki_session_work (
+                    session_key TEXT PRIMARY KEY, branch TEXT NOT NULL, stamp TEXT NOT NULL,
+                    complete INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', retry_at REAL NOT NULL DEFAULT 0,
+                    staged TEXT NOT NULL DEFAULT '', staged_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS wiki_citations (
+                    page_id TEXT NOT NULL REFERENCES memory_records(id) ON DELETE CASCADE,
+                    archive_message_id INTEGER NOT NULL, PRIMARY KEY(page_id, archive_message_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_wiki_citation_message ON wiki_citations(archive_message_id);
                 CREATE TABLE IF NOT EXISTS memory_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -281,13 +339,19 @@ class MemoryRecordRepository:
         if not self._fts_uses_trigram(db):
             self._rebuild_fts_trigram(db)
         else:
-            db.executescript(_MEMORY_FTS_TRIGGERS_SQL)
+            old = db.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='memory_records_ai'").fetchone()
+            if old and "new.kind" not in old[0]:
+                db.executescript("BEGIN IMMEDIATE;" + _DROP_MEMORY_FTS_TRIGGERS_SQL + _MEMORY_FTS_TRIGGERS_SQL
+                                 + "COMMIT;")
+            else:
+                db.executescript(_MEMORY_FTS_TRIGGERS_SQL)
             db.execute(
                 "INSERT INTO memory_records_fts(id, content, tags) "
                 "SELECT r.id, r.content, r.tags_json FROM memory_records AS r "
-                "WHERE NOT EXISTS ("
+                "WHERE r.kind != 'page' AND NOT EXISTS ("
                 "SELECT 1 FROM memory_records_fts AS f WHERE f.id = r.id)"
             )
+        db.execute("DELETE FROM memory_records_fts WHERE id IN (SELECT id FROM memory_records WHERE kind='page')")
         if not self._fts_usable(db):
             raise sqlite3.DatabaseError("memory records FTS integrity check failed")
         self.fts_enabled = True
@@ -301,7 +365,7 @@ class MemoryRecordRepository:
                 + "DROP TABLE IF EXISTS memory_records_fts;"
                 + _MEMORY_FTS_TABLE_SQL
                 + "INSERT INTO memory_records_fts(id, content, tags) "
-                "SELECT id, content, tags_json FROM memory_records;"
+                "SELECT id, content, tags_json FROM memory_records WHERE kind != 'page';"
                 + _MEMORY_FTS_TRIGGERS_SQL
                 + "COMMIT;"
             )
@@ -364,6 +428,7 @@ class MemoryRecordRepository:
         metadata: dict[str, Any] | None = None,
         supersedes_id: str = "",
         record_id: str | None = None,
+        _db: sqlite3.Connection | None = None,
     ) -> MemoryRecord:
         now = _now()
         values = {
@@ -383,7 +448,7 @@ class MemoryRecordRepository:
             "tags_json": json.dumps(self._tags(tags), ensure_ascii=False),
             "metadata_json": json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True),
         }
-        with self._lock, self._connection() as db:
+        with self._write_connection(_db) as db:
             self._insert(db, values, metadata)
             row = db.execute("SELECT * FROM memory_records WHERE id=?", (values["id"],)).fetchone()
             return self._from_row(row)
@@ -406,6 +471,18 @@ class MemoryRecordRepository:
         """Serialize core-file writes with migrations, including across backend instances."""
         with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
+
+    @contextmanager
+    def _write_connection(self, db: sqlite3.Connection | None, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        if db is None:
+            with self._lock, self._connection() as connection:
+                if immediate and not connection.in_transaction:
+                    connection.execute("BEGIN IMMEDIATE")
+                yield connection
+        else:
+            if not db.in_transaction:
+                raise ValueError("An active memory transaction is required")
             yield db
 
     def insert_core_migration(self, db: sqlite3.Connection, records: list[MemoryRecord], meta: dict[str, Any]) -> None:
@@ -432,9 +509,10 @@ class MemoryRecordRepository:
         with self._lock, self._connection() as db:
             return db.execute("SELECT 1 FROM memory_meta WHERE key=?", (key,)).fetchone() is not None
 
-    def get(self, record_id: str) -> MemoryRecord | None:
+    def get(self, record_id: str, *, include_pages: bool = False) -> MemoryRecord | None:
         with self._lock, self._connection() as db:
-            row = db.execute("SELECT * FROM memory_records WHERE id=?", (str(record_id),)).fetchone()
+            sql = "SELECT * FROM memory_records WHERE id=?" + ("" if include_pages else " AND kind != 'page'")
+            row = db.execute(sql, (str(record_id),)).fetchone()
         return self._from_row(row) if row else None
 
     @staticmethod
@@ -454,7 +532,7 @@ class MemoryRecordRepository:
         """Update an active record in place. A transform sees the latest committed metadata."""
         with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM memory_records WHERE id=? AND status='active'", (record_id,)).fetchone()
+            row = db.execute("SELECT * FROM memory_records WHERE id=? AND status='active' AND kind != 'page'", (record_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Active memory not found: {record_id}")
             record = self._from_row(row)
@@ -466,7 +544,7 @@ class MemoryRecordRepository:
                     self._save_standing_change(db, record_id, updated)
             return replace(record, metadata=updated)
 
-    def list_records(self, *, status: str = "", limit: int | None = 1000) -> list[MemoryRecord]:
+    def list_records(self, *, status: str = "", limit: int | None = 1000, include_pages: bool = False) -> list[MemoryRecord]:
         """List records without invoking FTS ranking.
 
         Core Block assembly needs a complete, deterministic view rather than a
@@ -476,10 +554,10 @@ class MemoryRecordRepository:
         clean_status = str(status).strip().lower()
         if clean_status and clean_status not in MEMORY_STATUSES:
             raise ValueError(f"Unknown memory status: {status}")
-        sql = "SELECT * FROM memory_records"
+        sql = "SELECT * FROM memory_records WHERE " + ("1" if include_pages else "kind != 'page'")
         params: list[Any] = []
         if clean_status:
-            sql += " WHERE status=?"
+            sql += " AND status=?"
             params.append(clean_status)
         sql += " ORDER BY created_at, id"
         if limit is not None:
@@ -489,12 +567,14 @@ class MemoryRecordRepository:
             rows = db.execute(sql, params).fetchall()
         return [self._from_row(row) for row in rows]
 
-    def resolve_prefix(self, record_id: str, *, active_only: bool = False) -> MemoryRecord | None:
+    def resolve_prefix(self, record_id: str, *, active_only: bool = False, include_pages: bool = False) -> MemoryRecord | None:
         """Resolve a full or abbreviated record id without guessing on ambiguity."""
         needle = str(record_id).strip().lower().lstrip("#")
         if not needle:
             return None
         clauses = ["lower(id) LIKE ?"]
+        if not include_pages:
+            clauses.append("kind != 'page'")
         params: list[Any] = [f"{needle}%"]
         if active_only:
             clauses.append("status = 'active'")
@@ -514,19 +594,20 @@ class MemoryRecordRepository:
         kinds: Iterable[str] = (),
         limit: int = 8,
         now: str | None = None,
+        include_pages: bool = False,
     ) -> list[MemoryRecord]:
         clean_kinds = tuple(self._validate_kind(kind) for kind in kinds)
         limit = max(1, min(int(limit), 50))
         current = self._timestamp(now, default=_now())
         query = " ".join(str(query).strip().split())
-        if query and self.fts_enabled:
+        if query and self.fts_enabled and not include_pages:
             try:
                 matches = self._recall_fts(query, clean_kinds, limit, current)
                 if matches:
                     return matches
             except sqlite3.OperationalError:
                 pass
-        return self._recall_like(query, clean_kinds, limit, current)
+        return self._recall_like(query, clean_kinds, limit, current, include_pages=include_pages)
 
     @staticmethod
     def _fts_query(query: str) -> str:
@@ -549,7 +630,7 @@ class MemoryRecordRepository:
                 SELECT r.* FROM memory_records_fts f
                 JOIN memory_records r ON r.id = f.id
                 WHERE memory_records_fts MATCH ?
-                  AND r.status = 'active'
+                  AND r.status = 'active' AND r.kind != 'page'
                   AND r.valid_from <= ?
                   AND memory_holds(r.valid_until, ?)
                 """ + kind_sql + " ORDER BY bm25(memory_records_fts), r.salience DESC LIMIT ?",
@@ -557,8 +638,10 @@ class MemoryRecordRepository:
             ).fetchall()
         return [self._from_row(row) for row in rows]
 
-    def _recall_like(self, query: str, kinds: tuple[str, ...], limit: int, now: str) -> list[MemoryRecord]:
+    def _recall_like(self, query: str, kinds: tuple[str, ...], limit: int, now: str, *, include_pages: bool = False) -> list[MemoryRecord]:
         clauses = ["status = 'active'", "valid_from <= ?", "memory_holds(valid_until, ?)"]
+        if not include_pages:
+            clauses.append("kind != 'page'")
         params: list[Any] = [now, instant(now)]
         if query:
             # Short trigram terms and environments without FTS still need a
@@ -599,15 +682,19 @@ class MemoryRecordRepository:
         tags: Iterable[str] | None = None,
         metadata: dict[str, Any] | None = None,
         expected_content: str | None = None,
+        include_pages: bool = False,
+        _db: sqlite3.Connection | None = None,
     ) -> MemoryRecord:
         replacement_id = uuid.uuid4().hex
         now = _now()
-        with self._lock, self._connection() as db:
+        with self._write_connection(_db, immediate=True) as db:
             # A proposal may wait while another process corrects this record.
             # Check and replace under one SQLite write lock, with no orphaned
             # replacement if validation or the old-record update fails.
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM memory_records WHERE id=? AND status='active'", (record_id,)).fetchone()
+            sql = "SELECT * FROM memory_records WHERE id=? AND status='active'"
+            if not include_pages:
+                sql += " AND kind != 'page'"
+            row = db.execute(sql, (record_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Active memory record not found: {record_id}")
             old = self._from_row(row)
@@ -630,37 +717,27 @@ class MemoryRecordRepository:
                 "UPDATE memory_records SET status='superseded', valid_until=? WHERE id=? AND status='active'",
                 (self._timestamp(previous_valid_until, default=now), old.record_id),
             )
-        replacement = self.get(replacement_id)
-        if replacement is None:
-            raise RuntimeError("Memory correction was not persisted")
-        return replacement
+            row = db.execute("SELECT * FROM memory_records WHERE id=?", (replacement_id,)).fetchone()
+            return self._from_row(row)
 
     def forget(self, record_id: str) -> bool:
         with self._lock, self._connection() as db:
             cursor = db.execute(
-                "UPDATE memory_records SET status='forgotten', valid_until=? WHERE id=? AND status='active'",
+                "UPDATE memory_records SET status='forgotten', valid_until=? WHERE id=? AND status='active' AND kind != 'page'",
                 (_now(), str(record_id)),
             )
             return cursor.rowcount > 0
 
     def note_use(self, record_ids: Iterable[str], *, read: bool = False, now: str | None = None) -> None:
         """Count a recall into a turn, or an explicit read, for each record."""
-        ids = tuple(dict.fromkeys(str(record_id) for record_id in record_ids if record_id))
-        if not ids:
-            return
-        column = "reads" if read else "recalls"
-        current = self._timestamp(now, default=_now())
-        with self._lock, self._connection() as db:
-            db.executemany(
-                f"INSERT INTO memory_usage(record_id, {column}, last_used_at) VALUES (?, 1, ?) "
-                f"ON CONFLICT(record_id) DO UPDATE SET {column} = {column} + 1, last_used_at = excluded.last_used_at",
-                [(record_id, current) for record_id in ids],
-            )
+        with self._lock:
+            note_record_use(self.path, record_ids, read=read, now=now, timeout=10.0)
 
     def usage(self) -> dict[str, tuple[int, int, str]]:
         """Recalls, reads and last use per record that has been used."""
         with self._lock, self._connection() as db:
-            rows = db.execute("SELECT record_id, recalls, reads, last_used_at FROM memory_usage").fetchall()
+            rows = db.execute("SELECT record_id, recalls, reads, last_used_at FROM memory_usage "
+                              "WHERE NOT EXISTS (SELECT 1 FROM memory_records WHERE id=record_id AND kind='page')").fetchall()
         return {str(row["record_id"]): (int(row["recalls"]), int(row["reads"]), str(row["last_used_at"]))
                 for row in rows}
 
@@ -714,7 +791,7 @@ class MemoryRecordRepository:
     def stats(self) -> dict[str, Any]:
         with self._lock, self._connection() as db:
             rows = db.execute(
-                "SELECT status, COUNT(*) AS count FROM memory_records GROUP BY status"
+                "SELECT status, COUNT(*) AS count FROM memory_records WHERE kind != 'page' GROUP BY status"
             ).fetchall()
         counts = {status: 0 for status in MEMORY_STATUSES}
         counts.update({str(row["status"]): int(row["count"]) for row in rows})

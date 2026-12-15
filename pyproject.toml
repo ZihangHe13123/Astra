@@ -15,9 +15,11 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
   "beautifulsoup4>=4.12",
+  "h11>=0.16",
   "httpx>=0.27",
   "markdownify>=0.13",
   "openai>=1.50",
+  "packaging>=24.2",
   "Pillow>=11.0",
   "python-dotenv>=1.0",
   "PyYAML>=6.0",
@@ -141,6 +143,8 @@ skip-excluded-dirs = true
 packages = ["agent"]
 
 [tool.hatch.build.targets.wheel.force-include]
+"ui-core/src/data/approval-emoji-16.json" = "agent/_data/approval-emoji-16.json"
+"ui-core/src/data/UNICODE-LICENSE.txt" = "agent/_data/UNICODE-LICENSE.txt"
 "browser-control-extension/page.js" = "agent/_data/browser-page.js"
 "config/models.yaml" = "agent/_data/models.yaml"
 

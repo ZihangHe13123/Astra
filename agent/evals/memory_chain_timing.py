@@ -33,7 +33,7 @@ SCALES = (1_000, 10_000, 50_000, 200_000)
 BUDGETS = ((6, 30), (21, 50))
 INDEX = "idx_memory_records_source_message"
 ROOT_SQL = (
-    "SELECT * FROM memory_records WHERE source_message_id <> '' "
+    "SELECT * FROM memory_records WHERE kind != 'page' AND source_message_id <> '' "
     "AND source_message_id IN (SELECT value FROM json_each(?)) ORDER BY id"
 )
 ARCHIVE_START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -98,7 +98,7 @@ def create_memory(path: Path, scale: int, users: dict[int, str], roots: list[int
             "last_confirmed_at,valid_from,confidence,salience,status) VALUES (?,'user_fact',?,?,?,?,?,?,1,0.5,'active')",
             records(),
         )
-        if tuple(db.execute("SELECT count(*),sum(source_message_id<>'') FROM memory_records").fetchone()) != (
+        if tuple(db.execute("SELECT count(*),sum(source_message_id<>'') FROM memory_records WHERE kind != 'page'").fetchone()) != (
             scale,
             linked,
         ):

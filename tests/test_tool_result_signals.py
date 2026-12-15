@@ -398,6 +398,74 @@ def test_partial_result_is_not_described_as_complete():
     assert "Result completeness: complete" in whole
 
 
+def test_partial_outside_content_keeps_both_signals_before_verification():
+    from agent.runtime.tool_execution import OutsideContentResult
+
+    registry = ToolRegistry()
+    seen = []
+
+    def verify(args, result):
+        seen.append((result["output"], result["partial"], result["_outside_content"]))
+        return True, ""
+
+    registry.register(ToolDef(
+        "read_excerpt", "read excerpt", {"type": "object"},
+        lambda: OutsideContentResult(PartialResult("first page"), "external source"),
+        postcondition=verify,
+    ))
+    result = asyncio.run(registry.execute("read_excerpt", {}))
+    assert result["verified"] is True and not result["error"]
+    assert seen == [("first page", True, "external source")]
+
+
+@pytest.mark.parametrize("replace_failure", [False, True])
+def test_retryable_private_failure_is_returned_once_without_exposing_evidence_to_hooks(replace_failure):
+    from agent.runtime.tool_failure import ToolFailure
+    from agent.runtime.tools.registry import ToolPrivateResult
+
+    registry = ToolRegistry()
+    failure = ToolFailure("blocked", "Review the observation", retryable=True)
+    returned = ToolFailure("withdrawn", "Observation withdrawn", retryable=False) if replace_failure else failure
+    events, observed = [], []
+
+    def inspect_target():
+        events.append("execute")
+        return ToolPrivateResult("private observation", {"image": "private pixels"}, failure)
+
+    async def around(name, args, tool, call_next):
+        result = await call_next()
+        events.append(("around", result))
+        return returned if replace_failure else result
+
+    def observe(name, args, result, tool):
+        events.append("result")
+        observed.append(result)
+
+    registry.hooks.on_around_tool(around)
+    registry.hooks.on_after_tool(lambda *_: pytest.fail("a structured failure skips after_tool"))
+    registry.hooks.on_tool_error(lambda name, args, message, tool: events.append(("error", message)))
+    registry.hooks.on_tool_result(observe)
+    registry.register(ToolDef(
+        "inspect_target", "inspect target", {"type": "object"}, inspect_target,
+        idempotent=True, max_retries=1, result_persistence="request_local",
+        postcondition=lambda *_: pytest.fail("a structured failure skips verification"),
+        completion_finalizer=lambda *_: events.append("complete"),
+    ))
+    result = asyncio.run(registry.execute("inspect_target", {}))
+
+    assert events == ["execute", ("around", failure), ("error", returned.message), "complete", "result"]
+    assert result["code"] == returned.code and result["retryable"] is returned.retryable
+    if replace_failure:
+        assert "fresh_output" not in result and "_private_result" not in result
+    else:
+        assert result["fresh_output"] == "private observation"
+        assert result["_private_result"] == {"image": "private pixels"}
+    public, = observed
+    assert public["code"] == returned.code
+    assert "fresh_output" not in public and "_private_result" not in public
+    assert "private observation" not in str(public) and "private pixels" not in str(public)
+
+
 def test_failure_that_left_partial_output_is_not_described_as_complete():
     from agent.runtime.tool_failure import ToolFailure
 

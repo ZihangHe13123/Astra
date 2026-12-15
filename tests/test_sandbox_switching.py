@@ -7,7 +7,6 @@ from agent.cli.sandbox_preferences import (
     execute_sandbox_command,
     load_selected_sandbox_mode,
     resolve_startup_sandbox_mode,
-    startup_sandbox,
 )
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.local import LocalSandbox
@@ -98,28 +97,6 @@ def test_sandbox_command_persists_without_overwriting_other_settings(tmp_path, m
     assert saved["sandbox_mode"] == "local"
 
 
-@pytest.mark.parametrize("setting", [" docker ", "ON", "true", "1", "yes"])
-def test_docker_aliases_keep_the_container_when_the_cli_is_missing(tmp_path, monkeypatch, setting):
-    from unittest.mock import AsyncMock
-
-    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
-    monkeypatch.setenv("SANDBOX_DOCKER", setting)
-    monkeypatch.setenv("DOCKER_REUSE_CONTAINER", "1")
-    monkeypatch.setattr("agent.sandbox.router._docker_available", AsyncMock(return_value=False))
-
-    async def exercise():
-        warnings = []
-        router = await startup_sandbox(timeout=30, workdir=str(tmp_path), warn=warnings.append)
-        try:
-            assert router.mode == "docker" and warnings
-            assert router.current.reuse_container
-            router.current.docker_cmd = str(tmp_path / "missing-docker")
-        finally:
-            await router.close()
-
-    asyncio.run(exercise())
-
-
 def test_sandbox_status_explains_host_safety_boundary():
     router = _router()
     router.switch("off")
@@ -170,8 +147,11 @@ def test_auto_idle_status_override_and_restore_do_not_launch_docker(tmp_path, mo
     async def exercise():
         router = await start()
         assert router.mode == "auto" and router.current.workdir == str(tmp_path)
+        assert not router.isolates_host_os and router.allows_network
+        assert not log
         assert execute_sandbox_command(router, ["status"])[0].startswith("Sandbox: AUTO\n")
         router.switch("on")
+        assert router.isolates_host_os and router.mounts_host_workspace
         for action in ("auto", " Auto "):
             assert execute_sandbox_command(router, [action])[1]
             assert router.mode == "docker"
@@ -300,6 +280,10 @@ def test_both_auto_fallbacks_require_approval_before_user_code(tmp_path, monkeyp
     from agent.runtime.tools.code import register_code_tools
     from agent.runtime.tools.registry import ToolRegistry
 
+    if tool == "notebook_execute":
+        import json
+        (tmp_path / args["path"]).write_text(json.dumps({"nbformat": 4, "nbformat_minor": 4, "metadata": {},
+            "cells": [{"cell_type": "code", "source": "print(7)", "metadata": {}, "outputs": [], "execution_count": None}]}))
     start, log = _auto_fixture(tmp_path, monkeypatch, reachable=up, probe_ok=probe_ok)
     async def exercise():
         router = await start()

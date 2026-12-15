@@ -1,6 +1,9 @@
 """git tools — status/log/diff/add/commit/push/pull/clone/reset/revert/checkout"""
 
 import asyncio
+from dataclasses import dataclass
+import inspect
+import shlex
 import os
 import re
 import subprocess
@@ -8,10 +11,14 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from agent.sandbox.native import NativeSandbox
+from agent.sandbox.native_git import git_executable, git_input_stamps, git_paths, path_stamp
+from .. import approval_policy
 from ..process_env import hidden_process_creationflags
 from ..tool_failure import ToolFailure
+from ..unicode_guard import guarded_excerpt
 from .approval import ScopedApprovalStore
-from .registry import ToolRegistry, ToolDef
+from .registry import PermissionArguments, ToolPreparationError, ToolRegistry, ToolDef
 
 
 _READ_ONLY_COMMANDS = {"status", "log", "diff", "show", "branch"}
@@ -215,15 +222,188 @@ def _not_an_option(**named: str) -> ToolFailure | None:
     return None
 
 
+@dataclass(frozen=True)
+class _GitCommand:
+    argv: tuple[str, ...]
+    cwd: str
+    empty: str = ""
+
+
+def _git_witness(cmd: _GitCommand):
+    """Pin the selected checkout, index, active ref, configuration and hooks during review."""
+    cwd = Path(cmd.cwd)
+    _, metadata = git_paths(cwd)
+    paths = {Path(git_executable()), cwd}
+    if metadata:
+        _, gitdir, common, *hooks = metadata
+        paths.update(git_input_stamps(metadata))
+        paths.update((gitdir / "index", gitdir / "HEAD", common / "packed-refs"))
+        with (gitdir / "HEAD").open("rb") as source:
+            head = source.read(1024)
+        if head.startswith(b"ref: refs/"):
+            ref = Path(os.fsdecode(head[5:].strip()))
+            if ".." not in ref.parts:
+                paths.add(common / ref)
+        for folder in hooks:
+            # core.hooksPath can be /dev/null. Device timestamps change with unrelated writes.
+            if not folder.is_dir():
+                continue
+            paths.add(folder)
+            paths.update(folder / name for name in (
+                "pre-commit", "commit-msg", "prepare-commit-msg", "post-commit", "pre-push", "post-checkout",
+                "pre-merge-commit", "post-merge", "pre-rebase", "post-rewrite", "reference-transaction",
+            ))
+    if cmd.argv[0] == "clone":
+        paths.add(Path(cmd.argv[-1]))
+    if "--" in cmd.argv and cmd.argv[0] in {"add", "checkout"}:
+        paths.update(cwd / p for p in cmd.argv[cmd.argv.index("--") + 1:])
+    return {path: path_stamp(path) for path in paths}
+
+
 def register_git_tools(
     registry: ToolRegistry,
     workdir: str = ".",
     *,
     allow_sibling_paths: bool = True,
+    sandbox=None,
 ):
     """注册 12 个 Git 工具，可选择是否允许工作区同级路径。"""
     root = Path(workdir).resolve()
     approvals = ScopedApprovalStore(approved_scopes=registry.approved_permission_scopes)
+
+    def _native():
+        active = getattr(sandbox, "current", sandbox)
+        return active if isinstance(active, NativeSandbox) else None
+
+    async def _bind():
+        if sandbox is not None and _native() is not None:
+            return await sandbox.bind_execution()
+        # Git on other backends has no Docker dependency. Don't resolve auto just to run Git.
+        return lambda: None
+
+    def _render(cmd: _GitCommand, *, write: bool) -> str:
+        cwd = Path(cmd.cwd)
+        relative = cwd.relative_to(root)
+        executable = git_executable()
+        if os.name == "nt" and not write:
+            # WSL starts in the mapped workspace. Never pass a drive path to guest Git.
+            return shlex.join(["/usr/bin/git", "-C", relative.as_posix(), *cmd.argv])
+        argv = [executable, "-C", str(cwd), *cmd.argv]
+        if os.name != "nt":
+            return shlex.join(argv)
+        # HostOnce uses cmd.exe on Windows. Avoid expansion or a second command.
+        if any(re.search(r'["%!&|<>^\r\n\x00]', value) for value in argv):
+            raise ValueError("Unsupported Windows host Git argument. Use a simple, single-line value.")
+        return subprocess.list2cmdline(argv)
+
+    def _git_policy(cmd, *, write):
+        # Also match a command_prefix like "git add" when Git needs a global -C option.
+        current = approval_policy.current()
+        if current is not None:
+            rules = current.tool_rules()
+            if write:
+                for rule in rules:
+                    if rule.kind == "tool" and rule.pattern == "execute_shell":
+                        raise approval_policy.PolicyDenied(rule.id)
+            effects = approval_policy.Effects()
+            effects.add("command", (git_executable(), *cmd.argv), os.name == "nt" and write)
+            effects.check(rules)
+
+    async def _read(*argv, cwd):
+        native = _native()
+        if native is None:
+            return await _run_git(*argv, cwd=cwd)
+        cmd = _GitCommand(argv, cwd)
+        _git_policy(cmd, write=False)
+        command = _render(cmd, write=False)
+        return await native.execute_shell(command)
+
+    def _manual_write(builder):
+        async def check(args: dict):
+            native = _native()
+            if native is None:
+                return None
+            shell = registry.get("execute_shell")
+            if not isinstance(args, PermissionArguments) or shell is None or shell.manual_approval_check is None:
+                raise ToolPreparationError(ToolFailure("sandbox_denied", "Native Git writes require host approval.", False))
+            try:
+                cmd = builder(**{k: v for k, v in args.items() if not k.startswith("_")})
+                if isinstance(cmd, ToolFailure):
+                    raise ToolPreparationError(cmd)
+                _git_policy(cmd, write=True)
+                policy = await asyncio.to_thread(native.execution_policy)
+                if Path(policy.workspace) != root or any(Path(cmd.cwd).is_relative_to(p) for p in policy.private):
+                    raise ValueError("The requested Git checkout is not visible in this Native workspace")
+                command = _render(cmd, write=True)
+                stamps = await asyncio.to_thread(_git_witness, cmd)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise ToolPreparationError(ToolFailure("sandbox_denied", str(exc), False)) from exc
+            # Use the Shell preflight, human-only card and authenticated single-launch gate.
+            derived = PermissionArguments(
+                command=command, unsandboxed=True, foreground_yield_ms=0,
+                __permission_call_id=args["__permission_call_id"],
+                __approval_justification=f"Git {cmd.argv[0]} 会修改仓库，可能运行 Git 钩子或联网",
+            )
+            request = shell.manual_approval_check(derived)
+            if inspect.isawaitable(request):
+                request = await request
+            if not request or request.get("kind") != "native_host_once" or derived.native_elevation is None:
+                raise ToolPreparationError(ToolFailure("sandbox_denied", "Missing Native Git host preflight.", False))
+            args.native_elevation = derived.native_elevation
+            args.host_execution = derived.host_execution
+            args.shell_review = derived.shell_review
+            preview = guarded_excerpt(shlex.join(cmd.argv[1:]), limit=220)
+            repo = guarded_excerpt(str(Path(cmd.cwd).relative_to(root)))
+            summary = f"git {cmd.argv[0]} {preview} · 仓库路径 {repo}\n{request['guard_summary']}"
+            request.update(reason=summary, approval_summary=summary, guard_summary=summary)
+
+            def verify():
+                _git_policy(cmd, write=True)
+                if derived.verify_execution is not None:
+                    derived.verify_execution()
+                try:
+                    if _git_witness(cmd) != stamps:
+                        raise ValueError("Git repository or target changed during approval")
+                except subprocess.SubprocessError as exc:
+                    raise ValueError("Cannot verify the approved Git repository") from exc
+
+            args.verify_execution = verify
+            args.native_elevation.verify_extra = verify
+            return request
+        return check
+
+    def _write_handler(builder):
+        async def run(*, _elevation=None, _host_receipt=None, **values):
+            cmd = builder(**values)
+            if isinstance(cmd, ToolFailure):
+                return cmd
+            if _native() is not None or _elevation is not None:
+                shell = registry.get("execute_shell")
+                if shell is None or _elevation is None or _host_receipt is None:
+                    return ToolFailure("sandbox_denied", "Missing one-time Native Git authorization.", False)
+                result = await shell.fn(
+                    command=_render(cmd, write=True), unsandboxed=True, foreground_yield_ms=0,
+                    _elevation=_elevation, _host_receipt=_host_receipt,
+                )
+            else:
+                _require_git_write_enabled("git_" + cmd.argv[0], values.get("path", "."))
+                result = _git_result(await _run_git(*cmd.argv, cwd=cmd.cwd), cmd.empty)
+            if isinstance(result, ToolFailure) or cmd.argv[0] != "add":
+                return result
+            return f"Staged: {values.get('files', '.')}" + (f"\n{result}" if result else "")
+        return run
+
+    def _write_validator(builder):
+        signature = inspect.signature(builder)
+
+        def validate(args):
+            signature.bind(**args)
+
+        return validate
+
+    def _finish_write(args):
+        if getattr(args, "native_elevation", None) is not None:
+            args.native_elevation.finish()
 
     def _safe_path(path: str = ".") -> str:
         p = Path(path)
@@ -233,7 +413,7 @@ def register_git_tools(
         # Always allow root descendants; ordinary registries may also allow siblings.
         if resolved == root or root in resolved.parents:
             return str(resolved)
-        if allow_sibling_paths and (
+        if allow_sibling_paths and _native() is None and (
             resolved.parent == root.parent or resolved.parent == root
         ):
             return str(resolved)
@@ -282,15 +462,19 @@ def register_git_tools(
         return check
 
     def _git_permission_grant(args: dict, request: dict, decision: str):
+        if request.get("kind") == "native_host_once":
+            if not isinstance(args, PermissionArguments) or not args.native_elevation or not request.get("human_only"):
+                raise ValueError("Unbound Native Git permission")
+            return args.native_elevation.grant(decision)
         return approvals.grant(args, request, decision)
 
     # ── 只读 ──
     async def _git_status(path: str = ".") -> str | ToolFailure:
-        r = await _run_git("status", cwd=_safe_path(path))
+        r = await _read("status", cwd=_safe_path(path))
         return _git_result(r, "(empty status)", readonly=True)
 
     async def _git_log(path: str = ".", max_count: int = 10) -> str | ToolFailure:
-        r = await _run_git("log", f"--max-count={max_count}", "--oneline", "--graph", cwd=_safe_path(path))
+        r = await _read("log", f"--max-count={max_count}", "--oneline", "--graph", cwd=_safe_path(path))
         return _git_result(r, "(no commits)", readonly=True)
 
     async def _git_diff(
@@ -303,7 +487,7 @@ def register_git_tools(
         args = ["diff", "--cached" if staged_only else target]
         if files:
             args.extend(["--", *files])
-        r = await _run_git(*args, cwd=_safe_path(path))
+        r = await _read(*args, cwd=_safe_path(path))
         return _git_result(r, "(no diff)", readonly=True)
 
     async def _git_show(commit: str = "HEAD", path: str = ".") -> str | ToolFailure:
@@ -312,57 +496,45 @@ def register_git_tools(
         refused = _not_an_option(commit=commit)
         if refused:
             return refused
-        r = await _run_git("show", "--stat", commit, cwd=_safe_path(path))
+        r = await _read("show", "--stat", commit, cwd=_safe_path(path))
         return _git_result(r, "(no output)", readonly=True)
 
     async def _git_branch(path: str = ".") -> str | ToolFailure:
-        r = await _run_git("branch", "-a", cwd=_safe_path(path))
+        r = await _read("branch", "-a", cwd=_safe_path(path))
         return _git_result(r, "(no branches)", readonly=True)
 
     # ── 写入（安全） ──
-    async def _git_add(path: str = ".", files: str = ".") -> str | ToolFailure:
-        _require_git_write_enabled("git_add", path)
+    def _git_add(path: str = ".", files: str = ".") -> _GitCommand | ToolFailure:
         tokens = _path_tokens(files)
         flags = [token for token in tokens if token in _ADD_FLAGS]
         paths = [token for token in tokens if token not in _ADD_FLAGS]
         # Everything after "--" is a path, so a name such as "-notes.txt" is staged, not parsed.
-        r = await _run_git("add", *flags, "--", *paths, cwd=_safe_path(path))
-        result = _git_result(r, "")
-        if isinstance(result, ToolFailure):
-            return result
-        return f"Staged: {files}" + (f"\n{result}" if result else "")
+        return _GitCommand(("add", *flags, "--", *paths), _safe_path(path))
 
-    async def _git_commit(path: str = ".", message: str = "") -> str | ToolFailure:
-        _require_git_write_enabled("git_commit", path)
+    def _git_commit(path: str = ".", message: str = "") -> _GitCommand | ToolFailure:
         if not message:
             return ToolFailure("invalid_arguments", "commit message is required", False)
-        r = await _run_git("commit", "-m", message, cwd=_safe_path(path))
-        return _git_result(r, "(commit done)")
+        return _GitCommand(("commit", "-m", message), _safe_path(path), "(commit done)")
 
-    async def _git_push(path: str = ".", remote: str = "origin", branch: str = "") -> str | ToolFailure:
-        _require_git_write_enabled("git_push", path)
+    def _git_push(path: str = ".", remote: str = "origin", branch: str = "") -> _GitCommand | ToolFailure:
         refused = _not_an_option(remote=remote, branch=branch)
         if refused:
             return refused
         args = ["push", remote]
         if branch:
             args.append(branch)
-        r = await _run_git(*args, cwd=_safe_path(path))
-        return _git_result(r, "(pushed)")
+        return _GitCommand(tuple(args), _safe_path(path), "(pushed)")
 
-    async def _git_pull(path: str = ".", remote: str = "origin", branch: str = "") -> str | ToolFailure:
-        _require_git_write_enabled("git_pull", path)
+    def _git_pull(path: str = ".", remote: str = "origin", branch: str = "") -> _GitCommand | ToolFailure:
         refused = _not_an_option(remote=remote, branch=branch)
         if refused:
             return refused
         args = ["pull", remote]
         if branch:
             args.append(branch)
-        r = await _run_git(*args, cwd=_safe_path(path))
-        return _git_result(r, "(pulled)")
+        return _GitCommand(tuple(args), _safe_path(path), "(pulled)")
 
-    async def _git_clone(url: str, path: str = ".", branch: str = "") -> str | ToolFailure:
-        _require_git_write_enabled("git_clone", path)
+    def _git_clone(url: str, path: str = ".", branch: str = "") -> _GitCommand | ToolFailure:
         refused = _not_an_option(url=url, branch=branch)
         if refused:
             return refused
@@ -370,13 +542,11 @@ def register_git_tools(
         if branch:
             args.extend(["-b", branch])
         args.extend(["--", url, _safe_path(path)])
-        r = await _run_git(*args, cwd=str(root))
-        return _git_result(r, f"Cloned {url}")
+        return _GitCommand(tuple(args), str(root), f"Cloned {url}")
 
     # ── 危险（改错代码时救回） ──
-    async def _git_checkout(path: str = ".", target: str = "", files: str = "") -> str | ToolFailure:
+    def _git_checkout(path: str = ".", target: str = "", files: str = "") -> _GitCommand | ToolFailure:
         """撤销文件修改或切换分支。files='.' 恢复所有文件"""
-        _require_git_write_enabled("git_checkout", path)
         refused = None if target == "--" else _not_an_option(target=target)
         if refused:
             return refused
@@ -387,23 +557,19 @@ def register_git_tools(
         if paths or target == "--":
             # Paths go after "--" so a file is never taken for a branch or an option.
             args.extend(["--", *paths])
-        r = await _run_git(*args, cwd=_safe_path(path))
-        return _git_result(r, "(checkout done)")
+        return _GitCommand(tuple(args), _safe_path(path), "(checkout done)")
 
-    async def _git_revert(path: str = ".", commit: str = "") -> str | ToolFailure:
+    def _git_revert(path: str = ".", commit: str = "") -> _GitCommand | ToolFailure:
         """安全撤销一个 commit（创建反向 commit）"""
-        _require_git_write_enabled("git_revert", path)
         if not commit:
             return ToolFailure("invalid_arguments", "commit hash is required", False)
         refused = _not_an_option(commit=commit)
         if refused:
             return refused
-        r = await _run_git("revert", "--no-edit", commit, cwd=_safe_path(path))
-        return _git_result(r, f"Reverted {commit}")
+        return _GitCommand(("revert", "--no-edit", commit), _safe_path(path), f"Reverted {commit}")
 
-    async def _git_reset(path: str = ".", target: str = "HEAD", mode: str = "mixed") -> str | ToolFailure:
+    def _git_reset(path: str = ".", target: str = "HEAD", mode: str = "mixed") -> _GitCommand | ToolFailure:
         """重置 HEAD: soft(保留修改), mixed(取消暂存), hard(丢弃修改!)"""
-        _require_git_write_enabled("git_reset", path)
         if mode not in ("soft", "mixed", "hard"):
             return ToolFailure(
                 "invalid_arguments", f"invalid mode '{mode}'. Use soft/mixed/hard", False,
@@ -411,8 +577,7 @@ def register_git_tools(
         refused = _not_an_option(target=target)
         if refused:
             return refused
-        r = await _run_git("reset", f"--{mode}", target, cwd=_safe_path(path))
-        return _git_result(r, f"Reset {mode} to {target}")
+        return _GitCommand(("reset", f"--{mode}", target), _safe_path(path), f"Reset {mode} to {target}")
 
     # 注册
     # Only arguments the function cannot default are required.
@@ -437,7 +602,12 @@ def register_git_tools(
         registry.register(ToolDef(
             name=name, description=desc,
             parameters={"type": "object", "properties": props, "required": required_args.get(name, [])},
-            fn=fn, sandboxed=False,
+            fn=fn if readonly else _write_handler(fn), sandboxed=False,
+            bind_execution=_bind,
+            argument_validator=None if readonly else _write_validator(fn),
+            private_read_check=(lambda _: _native() is not None) if readonly else None,
+            manual_approval_check=None if readonly else _manual_write(fn),
+            permission_finalizer=None if readonly else _finish_write,
             # _run_git owns the command-specific hard deadline and terminates
             # the whole process tree. Do not add a competing Registry timeout.
             timeout=None,
@@ -467,6 +637,7 @@ def register_git_tools(
             },
             "required": [],
         },
-        fn=_git_diff, sandboxed=False, timeout=None,
+        fn=_git_diff, sandboxed=False, timeout=None, bind_execution=_bind,
+        private_read_check=lambda _: _native() is not None,
         risk="read", approval="never", idempotent=True, group="git",
     ))

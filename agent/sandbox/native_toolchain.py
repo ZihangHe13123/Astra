@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 
@@ -31,6 +32,10 @@ class NativeTool:
     def verify(self) -> None:
         if _binding(Path(self.source)) != self:
             raise ValueError(f"Native toolchain changed before launch ({self.name})")
+
+    @classmethod
+    def from_record(cls, record: dict) -> NativeTool:
+        return cls(**{**record, "identity": tuple(map(tuple, record["identity"]))})
 
 
 def _trusted(info: os.stat_result) -> bool:
@@ -126,3 +131,18 @@ def discover(writable, private) -> tuple[NativeTool, ...]:
                 continue
             selected[name] = tool
     return tuple(selected.values())
+
+
+def describe(tools: tuple[NativeTool, ...], search: str) -> str:
+    """Report discoverability at the selected boundary, without running binaries."""
+    imported = {t.name for t in tools}
+    found, restricted, missing = [], [], []
+    for name in ("python", "git", *_TOOLS):
+        if name in imported or shutil.which(name, path=search):
+            found.append(name)
+        elif shutil.which(name):
+            restricted.append(name)
+        else:
+            missing.append(name)
+    rows = [("Native PATH", found), ("Host only", restricted), ("Not found", missing)]
+    return "\n".join(f"{label} · {', '.join(names)}" for label, names in rows if names)

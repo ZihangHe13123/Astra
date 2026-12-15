@@ -22,7 +22,8 @@ jobs:
     if: github.repository == 'ZihangHe13123/Astra'
     name: Release gate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    # Allow headroom for the roughly hour-long serial Windows run without changing per-test timeouts.
+    timeout-minutes: ${{ matrix.os == 'windows-2025' && 90 || 75 }}
     strategy:
       fail-fast: false
       matrix:

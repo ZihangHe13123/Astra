@@ -84,14 +84,14 @@ def _number(data: dict[str, Any], key: str, default: int, problems: list[str], p
 
 
 def _effort(data: dict[str, Any], key: str, problems: list[str], prefix: str) -> str:
-    """A reasoning effort of its own, or "" (absent, null or blank) to follow /mode. A value that is not one
+    """A reasoning effort of its own, or "" (absent, null or blank) to follow /effort. A value that is not one
     of the levels is recorded in ``problems`` and followed as ""."""
     value = data.get(key)
     effort = value.strip().lower() if isinstance(value, str) else value
     if effort is None or effort == "" or effort in REASONING_EFFORTS:
         return effort or ""
     problems.append(f"{prefix}.{key} 应为 {'、'.join(REASONING_EFFORTS)} 之一，现在是 "
-                    f"{json.dumps(value, ensure_ascii=False)}；暂按跟随 /mode 处理。")
+                    f"{json.dumps(value, ensure_ascii=False)}；暂按跟随 /effort 处理。")
     return ""
 
 
@@ -181,7 +181,7 @@ class WeixinConfig:
     # channel_send_file: on, to the person who scanned the code (or file_allow_users), from these roots.
     # A catalog model key for WeChat turns ("deepseek::deepseek-flash"); empty follows the default model.
     model: str = ""
-    # The reasoning effort of WeChat turns (low, high, xhigh, max); empty follows the one /mode saved last.
+    # The reasoning effort of WeChat turns (low, high, xhigh, max); empty follows the one /effort saved last.
     reasoning_effort: str = ""
     send_files_enabled: bool = True
     file_allow_users: tuple[str, ...] = ()

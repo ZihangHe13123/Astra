@@ -16,7 +16,55 @@ const roots = slashCommandSuggestions("/").map((item) => item.command);
 assert.deepEqual([...roots].sort(), commandCatalog.map((item) => item.command).sort());
 assert.equal(new Set(roots).size, roots.length);
 assert.equal(completeSlashCommand("/guid", 0), "/guidance ");
-assert.deepEqual(resolveSlashCommandSubmission("/guidance", 0), { kind: "submit", value: "/guidance" });
+
+// Enter on the first suggestion can complete a prefix or normalize just the command name.
+for (const [input, value] of [
+  ["/computer ", "/computer status"],
+  ["/computer se", "/computer setup"],
+  ["/persona ly", "/persona lyra"],
+  ["/pe", "/persona"],
+  ["/CANCEL selected-id", "/cancel selected-id"],
+  ["/RESUME id", "/resume id"],
+  [String.raw`/CANCEL  C:\Temp\scan.png inspect  `, String.raw`/cancel  C:\Temp\scan.png inspect  `],
+  ["/bar l", "/bar leave"],
+  ["/bar output st", "/bar output stream"],
+  ["/search ex", "/search exa"],
+  ["/search de", "/search deepseek"],
+  ["/vision-tiles of", "/vision-tiles off"],
+  ["/context-index wh", "/context-index why"],
+  ["/diagnostics con", "/diagnostics context"],
+  ["/theme gli", "/theme glitchcity"],
+  ["/theme dr", "/theme dracula"],
+  ["/memory consolidation a", "/memory consolidation auto"],
+  ["/memory con", "/memory consolidation"],
+  ["/memory prop", "/memory proposals"],
+  ["/memory sta", "/memory status"],
+  ["/learn hist", "/learn history"],
+  ["/r", "/reset"],
+  ["/mo", "/model"],
+  ["/doct", "/doctor"],
+]) {
+  assert.deepEqual(resolveSlashCommandSubmission(input, 0), { kind: "submit", value }, input);
+}
+
+for (const input of [
+  "/guidance", "/resume deadbeef", "/cancel selected-id", "/handoff next steps", "/cancel", "/handoff",
+  String.raw`/image C:\\Temp\\scan.png inspect`,
+  "/doc", "/effort", "/ptc", "/budget", "/budget 60", "/budget off",
+]) {
+  assert.deepEqual(resolveSlashCommandSubmission(input, 0), { kind: "submit", value: input }, input);
+}
+assert.deepEqual(resolveSlashCommandSubmission("/resume", 0), { kind: "blocked", message: "Usage: /resume <task-id>" });
+
+// Esc leaves no selected suggestion. Only a complete command name may be normalized.
+for (const input of ["/search", "/search ex", "/persona", "/theme", "/approval", "/memory accept 9"]) {
+  assert.deepEqual(resolveSlashCommandSubmission(input, null), { kind: "submit", value: input }, input);
+}
+for (const input of ["/r", "/srch"]) {
+  assert.deepEqual(resolveSlashCommandSubmission(input, null), { kind: "none" }, input);
+}
+assert.deepEqual(resolveSlashCommandSubmission('/SEARCH  "ExA"', null), { kind: "submit", value: '/search  "ExA"' });
+assert.deepEqual(resolveSlashCommandSubmission("/resume", null), { kind: "blocked", message: "Usage: /resume <task-id>" });
 
 assert.deepEqual(
   slashCommandSuggestions("/computer ").map((item) => item.command),
@@ -29,12 +77,10 @@ assert.deepEqual(
 assert.equal(completeSlashCommand("/weixin lo", 0), "/weixin login");
 assert.equal(completeSlashCommand("/weixin ef", 0), "/weixin effort ");
 assert.equal(completeSlashCommand("/computer se", 0), "/computer setup");
-assert.deepEqual(resolveSlashCommandSubmission("/computer ", 0), { kind: "submit", value: "/computer status" });
-assert.deepEqual(resolveSlashCommandSubmission("/computer se", 0), { kind: "submit", value: "/computer setup" });
 
 assert.deepEqual(
   slashCommandSuggestions("/mod").map((item) => item.command),
-  ["/model", "/mode"],
+  ["/model"],
 );
 
 assert.deepEqual(
@@ -55,29 +101,7 @@ assert.deepEqual(
   ["lyra"],
 );
 assert.equal(completeSlashCommand("/persona ly", 0), "/persona lyra");
-assert.deepEqual(resolveSlashCommandSubmission("/persona ly", 0), { kind: "submit", value: "/persona lyra" });
 assert.deepEqual(slashCommandSuggestions("/persona unknown"), []);
-assert.deepEqual(resolveSlashCommandSubmission("/pe", 0), { kind: "submit", value: "/persona" });
-assert.deepEqual(resolveSlashCommandSubmission("/resume deadbeef", 0), { kind: "submit", value: "/resume deadbeef" });
-assert.deepEqual(resolveSlashCommandSubmission("/cancel selected-id", 0), { kind: "submit", value: "/cancel selected-id" });
-assert.deepEqual(resolveSlashCommandSubmission("/handoff next steps", 0), { kind: "submit", value: "/handoff next steps" });
-assert.deepEqual(resolveSlashCommandSubmission("/CANCEL selected-id", 0), { kind: "submit", value: "/cancel selected-id" });
-assert.deepEqual(resolveSlashCommandSubmission("/RESUME id", 0), { kind: "submit", value: "/resume id" });
-assert.deepEqual(resolveSlashCommandSubmission(String.raw`/CANCEL  C:\Temp\scan.png inspect  `, 0), { kind: "submit", value: String.raw`/cancel  C:\Temp\scan.png inspect  ` });
-assert.deepEqual(resolveSlashCommandSubmission("/resume", 0), { kind: "blocked", message: "Usage: /resume <task-id>" });
-assert.deepEqual(resolveSlashCommandSubmission("/cancel", 0), { kind: "submit", value: "/cancel" });
-assert.deepEqual(resolveSlashCommandSubmission("/handoff", 0), { kind: "submit", value: "/handoff" });
-assert.deepEqual(resolveSlashCommandSubmission(String.raw`/image C:\\Temp\\scan.png inspect`, 0), { kind: "submit", value: String.raw`/image C:\\Temp\\scan.png inspect` });
-
-// Esc leaves no selected suggestion. Only a complete command name may be normalized.
-for (const input of ["/search", "/search ex", "/persona", "/theme", "/approval", "/memory accept 9"]) {
-  assert.deepEqual(resolveSlashCommandSubmission(input, null), { kind: "submit", value: input }, input);
-}
-for (const input of ["/r", "/srch"]) {
-  assert.deepEqual(resolveSlashCommandSubmission(input, null), { kind: "none" }, input);
-}
-assert.deepEqual(resolveSlashCommandSubmission('/SEARCH  "ExA"', null), { kind: "submit", value: '/search  "ExA"' });
-assert.deepEqual(resolveSlashCommandSubmission("/resume", null), { kind: "blocked", message: "Usage: /resume <task-id>" });
 
 // Fuzzy search still works without a prefix.
 assert.deepEqual(
@@ -100,7 +124,6 @@ assert.deepEqual(
   ["enter", "new", "sip", "leave", "status", "output", "sessions"],
 );
 assert.equal(completeSlashCommand("/bar l", 0), "/bar leave");
-assert.deepEqual(resolveSlashCommandSubmission("/bar l", 0), { kind: "submit", value: "/bar leave" });
 const barContext = {
   barSessions: [
     { name: "bar_20260717_220000", messages: 8, current: true },
@@ -118,7 +141,6 @@ assert.deepEqual(
   ["back", "atomic", "stream", "status"],
 );
 assert.equal(completeSlashCommand("/bar output ", 0), "/bar ");
-assert.deepEqual(resolveSlashCommandSubmission("/bar output st", 0), { kind: "submit", value: "/bar output stream" });
 assert.equal(completeSlashCommand("/bar", 6, [], [], barContext), "/bar sessions ");
 assert.deepEqual(resolveSlashCommandSubmission("/bar", 6, [], [], barContext), { kind: "none" });
 assert.deepEqual(
@@ -126,7 +148,10 @@ assert.deepEqual(
   ["back", "bar_20260717_220000", "bar_20260716_230000"],
 );
 assert.equal(completeSlashCommand("/bar sessions ", 0, [], [], barContext), "/bar ");
-assert.deepEqual(resolveSlashCommandSubmission("/bar sessions ", 2, [], [], barContext), { kind: "submit", value: "/bar bar_20260716_230000" });
+assert.deepEqual(
+  resolveSlashCommandSubmission("/bar sessions ", 2, [], [], barContext),
+  { kind: "submit", value: "/bar bar_20260716_230000" },
+);
 assert.deepEqual(
   slashCommandSuggestions("/bar sessions bar_20260716", [], [], barContext).map((item) => item.command),
   ["bar_20260716_230000"],
@@ -147,7 +172,10 @@ assert.deepEqual(
   slashCommandSuggestions("/minimal sessions ", [], [], minimalContext).map((item) => item.command),
   ["back", "minimal_20260815_120000", "minimal_20260814_230000"],
 );
-assert.deepEqual(resolveSlashCommandSubmission("/minimal sessions ", 2, [], [], minimalContext), { kind: "submit", value: "/minimal minimal_20260814_230000" });
+assert.deepEqual(
+  resolveSlashCommandSubmission("/minimal sessions ", 2, [], [], minimalContext),
+  { kind: "submit", value: "/minimal minimal_20260814_230000" },
+);
 
 const localContext = {
   localMode: {
@@ -169,7 +197,10 @@ for (const [input, expected] of [["n", "new"], ["u", "undo"], ["r", "retry"]]) {
 assert.deepEqual(slashCommandSuggestions("/fix", [], [], localContext).map((item) => item.command), ["/fixture"]);
 assert.deepEqual(slashCommandSuggestions("/fixture sessions ", [], [], localContext).map((item) => item.command),
   ["back", "fixture_recent", "fixture_older"]);
-assert.deepEqual(resolveSlashCommandSubmission("/fixture sessions ", 2, [], [], localContext), { kind: "submit", value: "/fixture fixture_older" });
+assert.deepEqual(
+  resolveSlashCommandSubmission("/fixture sessions ", 2, [], [], localContext),
+  { kind: "submit", value: "/fixture fixture_older" },
+);
 
 assert.deepEqual(
   slashCommandSuggestions("/search ").map((item) => item.command),
@@ -177,34 +208,44 @@ assert.deepEqual(
 );
 assert.deepEqual(slashCommandSuggestions("/search ex").map((item) => item.command), ["exa"]);
 assert.equal(completeSlashCommand("/search ex", 0), "/search exa");
-assert.deepEqual(resolveSlashCommandSubmission("/search ex", 0), { kind: "submit", value: "/search exa" });
 assert.deepEqual(slashCommandSuggestions("/search de").map((item) => item.command), ["deepseek"]);
-assert.deepEqual(resolveSlashCommandSubmission("/search de", 0), { kind: "submit", value: "/search deepseek" });
 
-assert.equal(completeSlashCommand("/sandbox nat", 0), "/sandbox native");
-assert.deepEqual(resolveSlashCommandSubmission("/sandbox native", 0), { kind: "submit", value: "/sandbox native" });
-assert.deepEqual(slashCommandSuggestions("/sandbox ").map((item) => item.command), ["native", "on", "off", "status"]);
-assert.equal(completeSlashCommand("/sandbox of", 0), "/sandbox off");
-assert.deepEqual(resolveSlashCommandSubmission("/sandbox of", 0), { kind: "submit", value: "/sandbox off" });
+for (const [prefix, action] of [["nat", "native"], ["on", "on"], ["of", "off"], ["sta", "status"], ["str", "strict"]]) {
+  assert.equal(completeSlashCommand(`/sandbox ${prefix}`, 0), `/sandbox ${action}`);
+  assert.deepEqual(
+    resolveSlashCommandSubmission(`/sandbox ${prefix}`, 0),
+    { kind: "submit", value: `/sandbox ${action}` },
+  );
+}
+assert.match(slashCommandSuggestions("/sandbox nat")[0].description, /WSL2/);
+assert.match(slashCommandSuggestions("/sandbox str")[0].description, /CLI/);
+assert.deepEqual(slashCommandSuggestions("/sandbox auto"), []);
+assert.equal(completeSlashCommand("/sandbox allow r", 0), "/sandbox allow read ");
+assert.equal(completeSlashCommand("/sandbox allow w", 0), "/sandbox allow write ");
+assert.equal(completeSlashCommand("/sandbox rev", 0), "/sandbox revoke ");
+assert.deepEqual(resolveSlashCommandSubmission("/sandbox net", 0), { kind: "submit", value: "/sandbox network" });
+assert.equal(completeSlashCommand("/sandbox revoke-n", 0), "/sandbox revoke-network ");
+assert.deepEqual(resolveSlashCommandSubmission("/sandbox allow r", 0), { kind: "none" });
+assert.deepEqual(resolveSlashCommandSubmission("/sandbox gr", 0), { kind: "submit", value: "/sandbox grants" });
+assert.deepEqual(resolveSlashCommandSubmission("/sandbox previews", 0), { kind: "submit", value: "/sandbox previews" });
+assert.equal(completeSlashCommand("/sandbox stop-p", 0), "/sandbox stop-preview ");
+assert.deepEqual(resolveSlashCommandSubmission("/sandbox stop-p", 0), { kind: "none" });
 assert.ok(slashCommandSuggestions("/").some((item) => item.command === "/vision-tiles"));
 assert.deepEqual(
   slashCommandSuggestions("/vision-tiles ").map((item) => item.command),
   ["on", "off", "status"],
 );
 assert.equal(completeSlashCommand("/vision-tiles of", 0), "/vision-tiles off");
-assert.deepEqual(resolveSlashCommandSubmission("/vision-tiles of", 0), { kind: "submit", value: "/vision-tiles off" });
 assert.ok(slashCommandSuggestions("/").some((item) => item.command === "/context-index"));
 assert.deepEqual(
   slashCommandSuggestions("/context-index ").map((item) => item.command),
   ["on", "off", "session", "all", "status", "why"],
 );
 assert.equal(completeSlashCommand("/context-index se", 0), "/context-index session");
-assert.deepEqual(resolveSlashCommandSubmission("/context-index wh", 0), { kind: "submit", value: "/context-index why" });
 assert.deepEqual(
   slashCommandSuggestions("/diagnostics ").map((item) => item.command),
   ["context", "startup", "mcp", "tasks", "json"],
 );
-assert.deepEqual(resolveSlashCommandSubmission("/diagnostics con", 0), { kind: "submit", value: "/diagnostics context" });
 assert.deepEqual(
   slashCommandSuggestions("/maintenance ").map((item) => item.command),
   ["preview", "apply", "checkpoint"],
@@ -225,9 +266,7 @@ assert.deepEqual(
   ["CHAT", "CHAT", "CHAT", "CHAT", "CHAT", "CHAT", "CHAT", "CHAT", "CHAT"],
 );
 assert.equal(completeSlashCommand("/theme gli", 0), "/theme glitchcity");
-assert.deepEqual(resolveSlashCommandSubmission("/theme gli", 0), { kind: "submit", value: "/theme glitchcity" });
 assert.equal(completeSlashCommand("/theme dr", 0), "/theme dracula");
-assert.deepEqual(resolveSlashCommandSubmission("/theme dr", 0), { kind: "submit", value: "/theme dracula" });
 const themesWithCurrent = slashCommandSuggestions("/theme ", [], [], { themeName: "classic" });
 assert.equal(themesWithCurrent.find((item) => item.command === "classic")?.current, true);
 assert.equal(themesWithCurrent.find((item) => item.command === "glitchcity")?.current, false);
@@ -237,14 +276,33 @@ assert.equal(themesWithCurrent.every((item) => item.group === "THEMES"), true);
 const memoryOptions = (commandCatalog as { command: string; options?: { command: string }[] }[])
   .find((item) => item.command === "/memory")?.options?.map((option) => option.command);
 assert.deepEqual(slashCommandSuggestions("/memory ").map((item) => item.command), memoryOptions);
-assert.deepEqual(
-  slashCommandSuggestions("/memory con").map((item) => item.command),
-  ["consolidation", "consolidation off", "consolidation review", "consolidation auto", "consolidation now"],
-);
-assert.deepEqual(resolveSlashCommandSubmission("/memory consolidation a", 0), { kind: "submit", value: "/memory consolidation auto" });
-assert.deepEqual(resolveSlashCommandSubmission("/memory con", 0), { kind: "submit", value: "/memory consolidation" });
+const reviews = slashCommandSuggestions("/memory con").map(item => item.command);
+for (const action of ["off", "review", "auto", "now", "status", "model", "reasoning off", "reasoning high", "allow", "revoke"]) {
+  assert.ok(reviews.includes("consolidation " + action), action);
+}
+assert.equal(completeSlashCommand("/memory wiki st", 0), "/memory wiki status");
+for (const action of ["--dry-run", "status", "resume", "backup"]) {
+  const value = "/memory wiki recover " + action;
+  assert.deepEqual(resolveSlashCommandSubmission(value, 0), { kind: "submit", value });
+}
+assert.equal(completeSlashCommand("/memory wiki recover rollback", 0), "/memory wiki recover rollback ");
+assert.equal(completeSlashCommand("/memory wiki recover ignore", 0), "/memory wiki recover ignore ");
+assert.deepEqual(resolveSlashCommandSubmission("/memory wiki recover rollback", 0), { kind: "none" });
+assert.deepEqual(resolveSlashCommandSubmission("/memory wiki st", 0), { kind: "submit", value: "/memory wiki status" });
+for (const action of ["pages", "history", "on", "off", "run", "revoke", "revoke digest", "revoke merge"]) {
+  const command = "/memory wiki " + action;
+  assert.equal(completeSlashCommand(command, 0), command);
+}
+for (const action of ["show", "forget", "undo", "model digest", "model merge", "allow digest", "allow merge"]) {
+  const command = "/memory wiki " + action;
+  assert.equal(completeSlashCommand(command, 0), command + " ");
+  assert.deepEqual(resolveSlashCommandSubmission(command, 0), { kind: "none" });
+}
+assert.equal(completeSlashCommand("/memory wiki history 5", 0), null);
+assert.equal(completeSlashCommand("/memory wiki model merge 'local::my model'", 0), null);
+assert.equal(completeSlashCommand("/memory consolidation standing", 0), "/memory consolidation standing-review");
+assert.equal(completeSlashCommand("/memory core res", 0), "/memory core restore");
 assert.equal(completeSlashCommand("/memory acc", 0), "/memory accept ");
-assert.deepEqual(resolveSlashCommandSubmission("/memory prop", 0), { kind: "submit", value: "/memory proposals" });
 // Waiting proposals follow /memory proposals, accept and dismiss, each by its number.
 const waiting = { proposals: [{ id: 7, action: "remember", summary: "前端项目用 pnpm" }, { id: 9, action: "forget", summary: "养了一只猫" }] };
 assert.deepEqual(
@@ -255,14 +313,19 @@ assert.deepEqual(
 assert.equal(slashCommandSuggestions("/memory proposals", [], [], waiting)[1].description, "remember · 前端项目用 pnpm");
 assert.deepEqual(slashCommandSuggestions("/memory accept", [], [], waiting).map((item) => item.command),
   ["accept", "accept P7", "accept P9", "accept all"]);
-assert.deepEqual(resolveSlashCommandSubmission("/memory accept 9", 0, [], [], waiting), { kind: "submit", value: "/memory accept 9" });
-assert.deepEqual(resolveSlashCommandSubmission("/memory dismiss p7", 0, [], [], waiting), { kind: "submit", value: "/memory dismiss 7" });
+assert.deepEqual(
+  resolveSlashCommandSubmission("/memory accept 9", 0, [], [], waiting),
+  { kind: "submit", value: "/memory accept 9" },
+);
+assert.deepEqual(
+  resolveSlashCommandSubmission("/memory dismiss p7", 0, [], [], waiting),
+  { kind: "submit", value: "/memory dismiss 7" },
+);
 // Nothing waiting: the menu shows only the commands.
 assert.deepEqual(slashCommandSuggestions("/memory proposals").map((item) => item.command), ["proposals"]);
 assert.deepEqual(slashCommandSuggestions("/memory ", [], [], waiting).map((item) => item.command), memoryOptions);
 assert.deepEqual(slashCommandSuggestions("/memory rem").map((item) => item.command), ["remember", "remember-user"]);
 assert.equal(completeSlashCommand("/memory sta", 0), "/memory status");
-assert.deepEqual(resolveSlashCommandSubmission("/memory sta", 0), { kind: "submit", value: "/memory status" });
 assert.equal(completeSlashCommand("/memory time", 0), "/memory timeline ");
 
 for (const command of ["list", "show", "create"]) {
@@ -275,7 +338,6 @@ assert.deepEqual(
   slashCommandSuggestions("/learn ").map((item) => item.command),
   ["status", "review", "migrate", "history", "undo", "mode"],
 );
-assert.deepEqual(resolveSlashCommandSubmission("/learn hist", 0), { kind: "submit", value: "/learn history" });
 assert.deepEqual(resolveSlashCommandSubmission("/learn undo", 0), { kind: "none" }); // Requires an explicit run ID.
 
 assert.deepEqual(slashCommandSuggestions("hello"), []);
@@ -293,7 +355,7 @@ assert.deepEqual(visibleGroupedSuggestionWindow(sameGroup, 5, 5), sameGroup.slic
 const grouped = [
   { command: "/minimal", group: "CHAT" },
   { command: "/model", group: "MODEL" },
-  { command: "/mode", group: "MODEL" },
+  { command: "/effort", group: "MODEL" },
   { command: "/memory", group: "TOOLS" },
   { command: "/mcp", group: "SYSTEM" },
 ];
@@ -301,7 +363,7 @@ const grouped = [
 assert.equal(groupedSuggestionRowCount(grouped), 10);
 assert.deepEqual(
   visibleGroupedSuggestionWindow(grouped, 0, 8).map((item) => item.command),
-  ["/minimal", "/model", "/mode", "/memory"],
+  ["/minimal", "/model", "/effort", "/memory"],
 );
 assert.equal(groupedSuggestionRowCount(visibleGroupedSuggestionWindow(grouped, 0, 8)), 8);
 assert.equal(visibleGroupedSuggestionWindow(grouped, 4, 5).at(-1)?.command, "/mcp");
@@ -335,13 +397,12 @@ assert.deepEqual(
   ["draft_review"],
 );
 assert.equal(completeSlashCommand("/session dr", 0, sessions), "/session draft_review");
-assert.deepEqual(resolveSlashCommandSubmission("/session dr", 0, sessions), { kind: "submit", value: "/session draft_review" });
+assert.deepEqual(
+  resolveSlashCommandSubmission("/session dr", 0, sessions),
+  { kind: "submit", value: "/session draft_review" },
+);
 assert.equal(completeSlashCommand("/session d", 0, sessions), "/session delete ");
-assert.deepEqual(resolveSlashCommandSubmission("/r", 0), { kind: "submit", value: "/reset" });
-assert.deepEqual(resolveSlashCommandSubmission("/mo", 0), { kind: "submit", value: "/model" });
 assert.equal(completeSlashCommand("/con", 0), "/connect ");
-assert.deepEqual(resolveSlashCommandSubmission("/doc", 0), { kind: "submit", value: "/doc" });
-assert.deepEqual(resolveSlashCommandSubmission("/doct", 0), { kind: "submit", value: "/doctor" });
 assert.equal(completeSlashCommand("/perm", 0), "/permissions ");
 assert.deepEqual(slashCommandSuggestions("/dct").map((item) => item.command), ["/doctor"]);
 
@@ -361,23 +422,31 @@ assert.deepEqual(
   ["deepseek-v4-pro"],
 );
 assert.equal(completeSlashCommand("/model deepseek-v4-p", 0, [], models), "/model deepseek-v4-pro");
-assert.deepEqual(resolveSlashCommandSubmission("/model deepseek-v4-p", 0, [], models), { kind: "submit", value: "/model deepseek-v4-pro" });
+assert.deepEqual(
+  resolveSlashCommandSubmission("/model deepseek-v4-p", 0, [], models),
+  { kind: "submit", value: "/model deepseek-v4-pro" },
+);
 const currentModel = slashCommandSuggestions("/model ", [], models)[0];
 assert.equal(currentModel.command, "deepseek-v4-flash");
 assert.equal(currentModel.description, "current · OMLX · 8000 · http://192.0.2.10:8000/v1");
 
-// Reasoning intensity replaces both old mode selectors.
-assert.deepEqual(slashCommandSuggestions("/mode ").map((item) => item.command), ["low", "high", "xhigh", "max"]);
+assert.deepEqual(slashCommandSuggestions("/effort ").map((item) => item.command), ["low", "high", "xhigh", "max"]);
 for (const effort of ["low", "high", "xhigh", "max"]) {
-  assert.deepEqual(resolveSlashCommandSubmission(`/mode ${effort}`, 0), { kind: "submit", value: `/mode ${effort}` });
-  assert.equal(completeSlashCommand(`/mode ${effort}`, 0), `/mode ${effort}`);
+  assert.deepEqual(
+    resolveSlashCommandSubmission(`/effort ${effort}`, 0),
+    { kind: "submit", value: `/effort ${effort}` },
+  );
+  assert.equal(completeSlashCommand(`/effort ${effort}`, 0), `/effort ${effort}`);
 }
+assert.deepEqual(slashCommandSuggestions("/effort coding"), []);
+assert.deepEqual(slashCommandSuggestions("/mode"), []);
 assert.deepEqual(slashCommandSuggestions("/mode code"), []);
-assert.deepEqual(slashCommandSuggestions("/mode chat"), []);
 
-assert.deepEqual(resolveSlashCommandSubmission("/budget", 0), { kind: "submit", value: "/budget" });
-assert.deepEqual(resolveSlashCommandSubmission("/budget 60", 0), { kind: "submit", value: "/budget 60" });
-assert.deepEqual(resolveSlashCommandSubmission("/budget off", 0), { kind: "submit", value: "/budget off" });
+assert.deepEqual(slashCommandSuggestions("/ptc ").map((item) => item.command), ["native", "code", "both"]);
+for (const mode of ["native", "code", "both"]) {
+  assert.deepEqual(resolveSlashCommandSubmission(`/ptc ${mode}`, 0), { kind: "submit", value: `/ptc ${mode}` });
+  assert.equal(completeSlashCommand(`/ptc ${mode}`, 0), `/ptc ${mode}`);
+}
 
 assert.deepEqual(slashCommandSuggestions("/browser ").map((item) => item.command), ["status", "stop"]);
 assert.equal(completeSlashCommand("/browser st", 1), "/browser stop");

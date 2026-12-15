@@ -207,8 +207,8 @@ if options.get("idle"):
     memory_proposals.IDLE_SECONDS = 0.4
 
 original_pass = memory_proposals.ConsolidationScheduler._pass
-async def observed_pass(self, forced):
-    await original_pass(self, forced)
+async def observed_pass(self, forced, **kwargs):
+    await original_pass(self, forced, **kwargs)
     backend._send({"type": "fixture_consolidation_pass", "skipped": self.last_result.skipped, "forced": forced})
 memory_proposals.ConsolidationScheduler._pass = observed_pass
 raise SystemExit(backend.run())
@@ -240,25 +240,42 @@ class RecordingModel(HeldModel):
         if response == "unavailable":
             self.reply_json(503, {"error": {"message": "Fixture temporarily unavailable"}})
             return
-        if response in {"thinking", "anthropic", "gemini"}:
+        if response in {"thinking", "anthropic", "gemini"} and len(self.server.reviews) == 1:
             messages = {
                 "thinking": "chat_template_kwargs.enable_thinking must be true",
                 "anthropic": "fallbacks and block_binding are unsupported",
                 "gemini": "thinkingLevel xhigh is unsupported",
             }
-            error = messages[response] if len(self.server.reviews) == 1 else "Fixture stops after the retry"
-            self.reply_json(400, {"error": {"message": error, "type": "invalid_request_error"}})
+            self.reply_json(400, {"error": {"message": messages[response], "type": "invalid_request_error"}})
             return
 
-        batch = json.loads(body["messages"][-1]["content"])
+        if response == "gemini":
+            batch = json.loads(body["contents"][-1]["parts"][0]["text"])
+        elif response == "anthropic":
+            batch = json.loads(body["messages"][-1]["content"][0]["text"])
+        else:
+            batch = json.loads(body["messages"][-1]["content"])
         user = next(message for message in batch["messages"] if message["role"] == "user")
         proposal = {"action": "remember", "scope": "global", "kind": "preference",
                     "summary": "Prefers quiet mornings", "content": "The user prefers quiet mornings.",
                     "evidence": [user["id"]]}
         content = "not JSON" if response == "invalid" else json.dumps({"proposals": [proposal]})
+        if response == "anthropic":
+            from test_anthropic_provider import finish, sse, start, text
+            return self.reply_sse(sse(start(body["model"]), *text(0, content), *finish("end_turn")))
+        if response == "gemini":
+            from test_gemini_provider import sse
+            return self.reply_sse(sse({"candidates": [{"content": {"role": "model", "parts": [{"text": content}]},
+                                                        "finishReason": "STOP"}]}))
         self.reply_json(200, {"id": "fixture-review", "object": "chat.completion", "created": 0, "model": body["model"],
                               "choices": [{"index": 0, "finish_reason": "stop",
                                            "message": {"role": "assistant", "content": content}}]})
+
+    def reply_sse(self, body):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(body)
 
     def reply_json(self, status, payload):
         body = json.dumps(payload).encode()
@@ -314,6 +331,7 @@ class ReviewFixture:
         self.models = root / "catalog.yaml"
         self.store = MemoryStore(root / "memory.db", core_dir=root / "state" / "core")
         self.initial_through = self.store.record_store.meta(THROUGH)
+        self.initial_last_run = self.store.record_store.meta("consolidation_last_run")
         self.configure()
         self.save()
 
@@ -405,6 +423,7 @@ class ReviewFixture:
                 assert through == str(db.execute("SELECT max(id) FROM messages").fetchone()[0])
         else:
             assert through == self.initial_through
+            assert self.store.record_store.meta("consolidation_last_run") == self.initial_last_run
         assert len(self.store.record_store.proposals()) == pending
         assert len(self.store.record_store.list_records(status="active")) == changes
 
@@ -513,26 +532,30 @@ def test_endpoint_change_invalidates_consent_for_the_same_model_key(review):
     review.effects()
 
 
+@pytest.mark.parametrize("stage", ["prepare", "dispatch"])
 @pytest.mark.parametrize(("change", "reason"), [
     ("revoke", "consent_revoked"), ("renew", "consent_revoked"), ("off", "mode_off"),
     ("model", "model_changed"),
 ])
-def test_settings_change_while_selecting_memories_prevents_sending(review, change, reason):
+def test_settings_change_before_sending_preserves_the_batch(review, change, reason, stage):
     consent = review.consent("test", review.url(review.primary))
     review.save(**{MODEL_SETTING: MODEL, EGRESS: consent})
     review.seed()
-    run = review.start(cloud=True, gate="prepare")
+    run = review.start(cloud=True, gate=stage)
     run.command("now")
-    assert run.wait_stage("fixture_consolidation_gate")["stage"] == "prepare"
+    assert run.wait_stage("fixture_consolidation_gate")["stage"] == stage
 
     other = review.start("changes", cloud=True)
     command = {"revoke": "revoke", "renew": "revoke", "off": "off", "model": f"model {OTHER_MODEL}"}[change]
     assert not other.command(command)["error"]
     if change == "renew":
         assert not other.command(f"allow {_dest_id(consent)}")["error"]
-    review.release("prepare")
+    review.release(stage)
     assert run.completed()["skipped"] == reason
     review.effects()
+    if change == "renew":
+        assert run.now()["skipped"] == ""
+        review.effects([_review_post(review.primary)], advanced=True, pending=1)
 
 
 @pytest.mark.parametrize(("key", "reason"), [("removed::formerly-present", "model_unavailable"),
@@ -705,14 +728,22 @@ def test_allow_requires_the_destination_shown_before_another_backend_changes_it(
 
 
 
-class TransportConsentGap(AssertionError):
-    """The transport sent data beyond the last consent check."""
+def test_standing_review_rechecks_consent_before_sending_saved_memories(review):
+    review.save(**{MODEL_SETTING: MODEL, EGRESS: review.consent("test", review.url(review.primary))})
+    review.store.remember(kind="user_fact", summary="Fixture for standing review")
+    run = review.start(cloud=True, gate="dispatch")
+    assert not run.command("standing-review")["error"]
+    assert run.wait_stage("fixture_consolidation_gate")["stage"] == "dispatch"
+    assert not run.command("revoke")["error"]
+    review.release("dispatch")
+    result = run.completed()
+    assert not any(server.posts for server in review.servers)
+    assert result["skipped"] == "consent_revoked"
+    review.effects(changes=1)
 
 
-@pytest.mark.xfail(strict=True, raises=TransportConsentGap,
-                   reason="The client has no consent callback at its asynchronous warmup or dispatch boundary")
 @pytest.mark.parametrize("stage", ["warmup", "dispatch"])
-def test_transport_wait_before_first_post_can_outlast_consent(review, stage):
+def test_revocation_while_waiting_prevents_the_first_post(review, stage):
     consent = review.consent("test", review.url(review.primary))
     review.save(**{MODEL_SETTING: MODEL, EGRESS: consent})
     review.seed()
@@ -722,22 +753,33 @@ def test_transport_wait_before_first_post_can_outlast_consent(review, stage):
     assert not review.primary.reviews
     assert not run.command("revoke")["error"]
     review.release(stage)
-    assert run.completed()
-    if review.primary.reviews:
-        review.effects([_review_post(review.primary)], advanced=True, pending=1)
-        raise TransportConsentGap(f"The first POST followed revocation during {stage}")
+    result = run.completed()
     review.effects()
+    assert result["skipped"] == "consent_revoked"
 
 
-@pytest.mark.xfail(strict=True, raises=TransportConsentGap,
-                   reason="Provider compatibility fallbacks dispatch again with max_retries=0 and no consent callback")
+def test_revoking_a_waiting_review_does_not_block_chat_on_the_same_model(review):
+    review.save(**{MODEL_SETTING: MODEL, EGRESS: review.consent("test", review.url(review.primary))})
+    review.seed()
+    run = review.start(cloud=True, gate="dispatch")
+    run.command("now")
+    assert run.wait_stage("fixture_consolidation_gate")["stage"] == "dispatch"
+    assert not run.command("revoke")["error"]
+    run.chat("ordinary chat during review")
+    review.release("dispatch")
+    assert run.completed()["skipped"] == "consent_revoked"
+    review.effects()
+    assert any("ordinary chat during review" in json.dumps(body) for _, body in review.primary.posts)
+
+
+@pytest.mark.parametrize("revoke", [True, False], ids=["revoked", "still-authorized"])
 @pytest.mark.parametrize(("key", "provider", "url_path", "post_path", "error"), [
     (MODEL, "openai-compatible", "/v1", "/v1/chat/completions", "thinking"),
     ("claude::claude-sonnet-5-5", "anthropic-api", "/anthropic", "/anthropic/messages", "anthropic"),
     ("gemini::gemini-4-neon", "google-gemini", "/gemini",
      "/gemini/models/gemini-4-neon:streamGenerateContent?alt=sse", "gemini"),
 ], ids=["openai-compatible", "anthropic", "gemini"])
-def test_transport_compatibility_fallback_resends_after_revocation(review, key, provider, url_path, post_path, error):
+def test_compatibility_fallback_requires_current_consent(review, key, provider, url_path, post_path, error, revoke):
     server = review.primary if key == MODEL else review.other
     consent = review.consent(key.split("::")[0], review.url(server, url_path), provider)
     review.save(**{MODEL_SETTING: key, EGRESS: consent})
@@ -748,24 +790,29 @@ def test_transport_compatibility_fallback_resends_after_revocation(review, key, 
     run.command("now")
     run.wait_stage("fixture_consolidation_sending")
     assert server.arrived.wait(8)
-    assert not run.command("revoke")["error"]
+    if revoke:
+        assert not run.command("revoke")["error"]
     server.review_release.set()
-    assert run.completed()["skipped"].startswith("failed:")
+    result = run.completed()
     first_post = _review_post(server, post_path)
-    if len(server.reviews) > 1:
-        review.effects([first_post, first_post])
-        first, second = [body for _, body in server.reviews]
-        if error == "thinking":
-            assert first["chat_template_kwargs"]["enable_thinking"] is False
-            assert "enable_thinking" not in second.get("chat_template_kwargs", {})
-        elif error == "anthropic":
-            assert first["fallbacks"] == "default" and "block_binding" in first["thinking"]
-            assert "fallbacks" not in second and "block_binding" not in second["thinking"]
-        else:
-            assert first["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "xhigh"
-            assert second["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "high"
-        raise TransportConsentGap("A compatibility fallback posted the batch again after revocation")
-    review.effects([first_post])
+    assert consent["consent"] not in json.dumps(server.reviews)
+    if revoke:
+        review.effects([first_post])
+        assert result["skipped"] == "consent_revoked"
+        return
+
+    review.effects([first_post, first_post], advanced=True, pending=1)
+    assert result["skipped"] == ""
+    first, second = [body for _, body in server.reviews]
+    if error == "thinking":
+        assert first["chat_template_kwargs"]["enable_thinking"] is False
+        assert "enable_thinking" not in second.get("chat_template_kwargs", {})
+    elif error == "anthropic":
+        assert first["fallbacks"] == "default" and "block_binding" in first["thinking"]
+        assert "fallbacks" not in second and "block_binding" not in second["thinking"]
+    else:
+        assert first["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "xhigh"
+        assert second["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "high"
 
 
 @pytest.mark.parametrize(("options", "status", "target_posts"), [

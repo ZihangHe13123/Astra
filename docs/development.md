@@ -44,6 +44,36 @@ The Python wheel contains the Agent, bundled model profiles and Session Recall.
 The Ink and Electron UIs, repository-local skills and macOS native helper require the source
 checkout and their respective setup steps.
 
+## Compare committed Python revisions
+
+Run the review command in a trusted Astra checkout with pytest installed.
+The first example checks the current commit. The second applies the same
+independent test file to two revisions.
+
+```sh
+.venv/bin/python -m agent.cli.review_tests --target HEAD tests/test_query_profiler.py
+.venv/bin/python -m agent.cli.review_tests --repo . --base HEAD^ --target HEAD --extra-test scratch/test_review.py
+```
+
+The CLI reads local Git blobs without switching branches. Each run uses its own
+temporary tree, home, temporary files and Astra state. Both revisions use the
+target's `tests/` directory. Use `--test-root` only for a dedicated test directory.
+Select files or pytest node IDs. Repeat `--extra-test` for additional files.
+`--data` copies a JSON, JSONL, CSV or TXT file beside them. The default pytest
+timeout is 180 seconds per revision. Change it with `--timeout`.
+
+Read `status`, per-revision `exit_code` and `counts`, and `comparison.transitions`
+in the JSON output. Exit 0 requires a passing target and a comparable baseline
+if supplied. A baseline with reproduced failures can qualify. Exit 1 means the
+target failed. Exit 2 covers errors or incomplete evidence, including skipped
+target tests, missing selectors and mismatched collections. Test output is
+bounded. Run a failing node directly for more detail.
+
+Use authorized code in the existing sandbox. The CLI creates no new permission
+boundary. It skips editable package hooks and third-party pytest plugin autoload,
+and rejects Git symlinks and submodules. Follow the project's usual procedure
+for tests requiring those features, live services, a writable checkout or Git history.
+
 ## Maintenance entry points
 
 Windows wrappers remain supported alongside their POSIX counterparts:

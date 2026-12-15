@@ -163,6 +163,8 @@ class BackgroundCompletions:
                 earlier = len(output) > OUTPUT_TAIL_CHARS
                 output = output[-OUTPUT_TAIL_CHARS:]
             if output.strip():
+                if sink := getattr(process, "remember_private_output", None):
+                    sink(output)
                 lines.extend((f"Output{' (end)' if earlier else ''}:", output.rstrip()))
             else:
                 lines.append("Output: (none)")

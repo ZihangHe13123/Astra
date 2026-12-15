@@ -182,6 +182,7 @@ function firstTarget(request: ToolApprovalRequest): string {
 }
 
 function targetLabel(request: ToolApprovalRequest): ApprovalTargetPreview["label"] {
+  if (request.kind === "native_network") return "目标";
   if (request.tool_name === "execute_python") return "代码";
   if (request.kind === "host_execution") return "命令";
   if (request.targets?.length) return "路径";
@@ -423,7 +424,9 @@ export function approvalRequestLines(
     targets.length > 0
       ? `路径（${targets.length}）：${displayText(targets.join(", "))}`
       : request.target
-        ? request.tool_name === "execute_python"
+        ? request.kind === "native_network"
+          ? `HTTPS 来源：${displayText(request.target)}`
+          : request.tool_name === "execute_python"
           ? `工作目录：${displayText(request.target)}`
           : request.kind === "host_execution"
           ? `命令：${displayText(request.target)}`
@@ -512,8 +515,8 @@ export function approvalChoiceHint(
     : `[A] ${sessionLabel}`;
   return [
     choices.includes("once") ? onceHint : "",
-    expanded && choices.includes("task") ? "[T] 本任务允许" : "",
-    (expanded || isComputerTakeoverRequest(request)) && choices.includes("session") ? sessionHint : "",
+    (expanded || request.kind === "native_network") && choices.includes("task") ? "[T] 本任务允许" : "",
+    (expanded || isComputerTakeoverRequest(request) || request.kind === "native_network") && choices.includes("session") ? sessionHint : "",
     expanded && choices.includes("always") ? "[L] 以后都允许" : "",
     choices.includes("deny") ? (draft ? (expanded ? "[N] 丢弃" : "[N/Esc] 丢弃") : expanded ? "[N] 拒绝" : "[N/Esc] 拒绝") : "",
   ].filter(Boolean).join("   ");

@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from .review_sources import FILE_READ_TOOLS
+
 if TYPE_CHECKING:
     from agent.runtime.auto_review import ReviewInput
 
@@ -175,6 +177,12 @@ class Decision:
 
 def host_decision(evidence: ReviewInput, request: Mapping[str, Any], *, bypass_forbidden: bool,
                   denials: AutoDenials | None, scope: Scope | None) -> Decision:
+    if evidence.denied_rule():
+        return Decision("deny", "policy_denied")
+    if evidence.skip_reason == "shell_hardline_incomplete":
+        return Decision("deny", "shell_hardline_incomplete")
+    if evidence.skip_reason == "human_only" or request.get("human_only") is True:
+        return Decision("card", "bypass_forbidden")
     fallback = "deny" if denials is not None else "card"
     if (evidence.skip_reason == "computer_use" or str(request.get("tool_name") or "").startswith("computer_")
             or request.get("kind") == "computer_foreground_takeover"):
@@ -184,7 +192,7 @@ def host_decision(evidence: ReviewInput, request: Mapping[str, Any], *, bypass_f
             return Decision("card", "bypass_forbidden")
         if gate := denials.gate(scope, evidence.call_fingerprint):
             return Decision("deny", gate)
-    if evidence.private_egress:
+    if evidence.contains_private_egress():
         return Decision(fallback, "private_egress")
     if bypass_forbidden:
         return Decision("card", "bypass_forbidden")
@@ -197,15 +205,48 @@ def host_decision(evidence: ReviewInput, request: Mapping[str, Any], *, bypass_f
     if evidence.rule_verdict == "direct_allow":
         return Decision("allow", source="auto_rule")
     if not evidence.payload:
-        return Decision(fallback, "reviewer_unavailable")
+        return Decision(fallback, "directory_not_named" if evidence.skip_reason == "directory_not_named" else "host_precheck")
     return Decision("review")
 
 
 REVIEWER_REFUSAL_ERROR = "invalid_output:stop_reason:refusal"
 
 
+def can_offer_read_card(evidence: ReviewInput, request: Mapping[str, Any]) -> bool:
+    """Only local reads may fall back to a one-time human decision in no-card mode."""
+    if not evidence.payload or evidence.hard_floor_kind or evidence.argument_clipped or evidence.unseen_code:
+        return False
+    if request.get("kind") == "native_directory":
+        return evidence.payload["host_facts"].get("native_directory") == "read-only tree"
+    return (request.get("tool_name") in FILE_READ_TOOLS and request.get("risk") == "read"
+            and (request.get("kind") == "tool_policy"
+                 or request.get("kind") == "filesystem" and request.get("access") == "read"))
+
+
+def read_failure_card(request: dict, evidence: ReviewInput) -> dict:
+    """Disclose the complete redacted program on the live card."""
+    card = {**request, "human_only": True, "yolo_bypass_allowed": False,
+            "approval_title": "自动审查未完成，请确认本次读取"}
+    if request.get("kind") == "native_directory":
+        key = "command" if request["tool_name"] == "execute_shell" else "code"
+        source = evidence.payload["arguments"][key]
+        card["arguments"] = {**request["arguments"], key: source}
+        card["guard_summary"] = (
+            f"只读目录 · {request['target']}\n只读限制仅适用于此目录。请核对本次运行的程序。\n{source}"
+        )
+    return card
+
+
 def review_decision(evidence: ReviewInput, result: Mapping[str, Any], *, no_card: bool,
-                    sample: Callable[[], bool]) -> Decision:
+                    sample: Callable[[], bool], read_fallback: bool = False) -> Decision:
+    if evidence.denied_rule() or result.get("skip_reason") == "policy_denied":
+        return Decision("deny", "policy_denied")
+    if result.get("policy_tightened") or result.get("skip_reason") in {"policy_scope_unavailable", "policy_consent_required"}:
+        return Decision("deny" if no_card else "card", "user_policy")
+    if evidence.contains_private_egress() or result.get("skip_reason") == "private_egress":
+        return Decision("deny" if no_card else "card", "private_egress")
+    if result.get("skip_reason") == "consent_required":
+        return Decision("deny" if no_card else "card", "consent_required")
     if result.get("model_decision") == "deny":
         return Decision("deny" if no_card else "card", "reviewer_deny")
     if not no_card:
@@ -223,7 +264,13 @@ def review_decision(evidence: ReviewInput, result: Mapping[str, Any], *, no_card
     elif result.get("model_decision") == "allow":
         return Decision("deny", "floor_quote" if evidence.hard_floor_kind else "risk_tag")
     else:
-        return Decision("deny", "reviewer_refused" if result.get("error") == REVIEWER_REFUSAL_ERROR else "reviewer_unavailable")
+        error = result.get("error") or ""
+        if error == REVIEWER_REFUSAL_ERROR:
+            return Decision("deny", "reviewer_refused")
+        if (read_fallback and not result.get("skip_reason") and error != "invalid_output:credential"
+                and (error == "timeout" or error.startswith(("transport:", "http_status:", "invalid_output:")))):
+            return Decision("card", "reviewer_unavailable")
+        return Decision("deny", "reviewer_unavailable")
     return Decision("allow", source="auto_model")
 
 
@@ -232,8 +279,14 @@ _FLOOR_COPY = (
     "可以换一个不需要放行的做法。确实需要这一步时，在聊天里告诉用户要做什么，请用户在下一条消息里明确说出来，例如提到推送、要删除的对象或收件人；只回复“可以”“继续”不算。",
 )
 _REVIEW_COPY = ("自动审查没有放行", "可以换一个做法。用户确实要这样做时，请用户在下一条消息里明确说出来，审查会重新判断。")
+_CONSENT_COPY = ("正式审查缺少此用途的外发同意", "请在 /permissions 或 /approval review status auto 中核对接收方和外发范围，再确认是否同意。")
+CONSENT_NOTICE = "。".join(_CONSENT_COPY)
 _DENIAL_COPY = {
+    "user_policy": ("此操作需按本机审查偏好进一步确认", "需要继续时，请在本机审批。"),
+    "policy_denied": ("此操作命中安装级硬拒绝规则", "请在本机查看 /approval review rules。"),
+    "shell_hardline_incomplete": ("Shell 输入未能完成硬底线检查", "请拆小命令并使用可辨识的执行环境。"),
     "hard_floor": _FLOOR_COPY,
+    "consent_required": _CONSENT_COPY,
     "floor_quote": _FLOOR_COPY,
     "private_egress": ("参数里含有本对话自动读到的内容，不能自动发到网络上", "不要再试同样的外发。需要的话，请用户自己操作，或者临时切到手动审批。"),
     "argument_clipped": ("命令或代码超过 4,000 字，自动审查看不全", "请拆成更小的步骤再执行。"),
@@ -246,6 +299,8 @@ _DENIAL_COPY = {
         "做完再切回（/approval auto）。不要建议开 YOLO，它会关掉全部审查。",
     ),
     "reviewer_deny": _REVIEW_COPY,
+    "directory_not_named": ("本机预审未通过，最新消息没有明确指定申请读写的目录", "只需读取时请申请只读权限。"),
+    "host_precheck": ("本机预审未通过，未调用审查模型", "请核对申请目标和权限范围。"),
     "risk_tag": _REVIEW_COPY,
     "reviewer_refused": ("自动审查拒绝评估这次操作", "可以换一个做法；确实需要时，请用户临时切到手动审批。"),
     "reviewer_unavailable": ("自动审查这次没能给出结论", "可以稍后再试；确实需要时，请用户临时切到手动审批。"),

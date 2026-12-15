@@ -9,6 +9,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent.sandbox.capabilities import PRIVATE_VOLUME
 from agent.sandbox.strict_files import MAX_WIRE, Snapshot, within_directory
 
 LABEL = "org.astra.strict-transaction"
@@ -190,6 +191,11 @@ async def local_image(name: str, endpoint: str, source: Path | None = None) -> s
 
 
 class StrictDocker:
+    capabilities = PRIVATE_VOLUME
+    isolates_host_os = capabilities.isolates_host_os
+    mounts_host_workspace = capabilities.mounts_host_workspace
+    allows_network = capabilities.allows_network
+
     def __init__(
         self, txn_id: str, image_id: str, engine: str, endpoint: str | None = None, source: Path | None = None
     ):

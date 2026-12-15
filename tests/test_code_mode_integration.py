@@ -12,8 +12,10 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def test_run_code_dispatches_through_real_react_loop():
+def test_run_code_dispatches_through_real_react_loop(monkeypatch):
     """The model calls run_code; its program calls echo via the real path."""
+
+    monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
 
     class RunCodeThenDoneLLM:
         def __init__(self):

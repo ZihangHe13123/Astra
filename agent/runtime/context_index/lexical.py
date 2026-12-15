@@ -180,7 +180,7 @@ class LexicalQuery:
         return " OR ".join(f'"{term}"' for term in self.anchors)
 
     def indexed_masks_sql(
-        self, table: str, pairs: PairIndex | None = None,
+        self, table: str, pairs: PairIndex | None = None, *, minimum: int | None = None,
     ) -> tuple[str, tuple[object, ...]]:
         """Exact term masks from a trigram index; table is an internal name.
 
@@ -213,7 +213,7 @@ class LexicalQuery:
         return (
             "query_masks AS MATERIALIZED (SELECT id, sum(bit) AS query_match_mask FROM ("
             + " UNION ALL ".join(postings) + ") GROUP BY id HAVING count(*) >= ?)",
-            (*params, self.minimum),
+            (*params, self.minimum if minimum is None else minimum),
         )
 
     def bind_anchor_sql(self, connection: sqlite3.Connection, column: str) -> str:

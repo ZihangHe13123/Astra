@@ -14,6 +14,7 @@ from agent.mail163.mime import MailProtocolError
 from agent.mail163.models import AttachmentMeta, FolderSnapshot, MailConfig, RemoteMessage
 from agent.mail163.service import MailError, MailService
 from agent.mail163.store import MailStore
+from tests.descriptor_probe import collection_paused, descriptors_open_on, requires_descriptor_listing
 
 ACCOUNT = "user@163.com"
 
@@ -381,6 +382,25 @@ def test_offline_query_uses_existing_cache_without_constructing_client(
     assert result["cache_used"] is True
     assert result["sync_status"] == "offline"
     assert fake_client_factory.calls == []
+
+
+@requires_descriptor_listing
+def test_offline_queries_leave_the_mail_cache_closed(
+    config: MailConfig,
+    seeded_store: MailStore,
+    fake_client_factory: ClientFactory,
+) -> None:
+    # A scheduled mail trigger builds a fresh service on each pass, for as long as the worker runs.
+    offline_config = replace(config, account="", auth_code="")
+    with collection_paused():
+        found = [
+            MailService(offline_config, client_factory=fake_client_factory).search("cached", folder="sent", refresh=False)
+            for _ in range(3)
+        ]
+        held = descriptors_open_on(config.database_path)
+
+    assert [[item["uid"] for item in result["items"]] for result in found] == [[8], [8], [8]]  # type: ignore[index]
+    assert held == 0
 
 
 def test_offline_first_sync_error_sentinel_is_not_usable_cache(

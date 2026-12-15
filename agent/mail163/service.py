@@ -5,6 +5,7 @@ import secrets
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -435,7 +436,7 @@ class MailService:
         self._require_cache()
         uri = f"file:{quote(str(self.config.database_path.resolve()), safe='/')}?mode=ro"
         try:
-            with sqlite3.connect(uri, uri=True) as database:
+            with closing(sqlite3.connect(uri, uri=True)) as database:
                 rows = database.execute(
                     "SELECT account FROM folders UNION SELECT account FROM messages ORDER BY account"
                 ).fetchall()

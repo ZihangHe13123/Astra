@@ -29,7 +29,7 @@ export function weixinModelOptions(view: ReturnType<typeof weixinView>, models: 
   return options;
 }
 
-/** How hard WeChat's model thinks: following the default (the composer's, /mode), or a level of its own. */
+/** How hard WeChat's model thinks: following the default (the composer's, /effort), or a level of its own. */
 export function weixinEffortOptions(view: ReturnType<typeof weixinView>) {
   const name = (value: string) => EFFORTS.find(([level]) => level === value)?.[1] ?? value;
   return [{ value: "", label: view.defaultEffort ? `跟随默认（${name(view.defaultEffort)}）` : "跟随默认" },

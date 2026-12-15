@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { win32 } from "node:path";
+import commandCatalog from "../../agent/ui/commands.json";
 import type { ProviderInfo } from "./types.js";
 import type { LocalModeDefinition } from "./types.js";
 import { THEMES, THEME_NAMES, type ThemeName } from "./theme.js";
@@ -37,6 +38,10 @@ export type CommandMenuContext = {
   proposals?: { id: number; action: string; summary: string }[];
 };
 
+const memoryCommand = commandCatalog.find(entry => entry.command === "/memory")!;
+const sandboxCommand = commandCatalog.find(entry => entry.command === "/sandbox")!;
+const ptcCommand = commandCatalog.find(entry => entry.command === "/ptc")!;
+
 const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/image", description: "attach image path with optional prompt", takesArgs: true, group: "CHAT" },
   { command: "/bar", description: "open an isolated private night shift", takesArgs: true, group: "CHAT" },
@@ -49,15 +54,16 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/changes", description: "review the change ledger of recent turns", takesArgs: true, group: "CHAT" },
   { command: "/think", description: "toggle reasoning display", group: "CHAT" },
   { command: "/model", description: "show or switch model", takesArgs: true, group: "MODEL" },
-  { command: "/mode", description: "set reasoning effort (low/high/xhigh/max)", takesArgs: true, group: "MODEL" },
+  { command: "/effort", description: "set reasoning effort (low/high/xhigh/max)", takesArgs: true, group: "MODEL" },
   { command: "/connect", description: "connect a provider and choose its model", takesArgs: true, group: "MODEL" },
   { command: "/persona", description: "show or switch prompt persona", takesArgs: true, group: "MODEL" },
+  { command: ptcCommand.command, description: ptcCommand.description, takesArgs: true, group: "TOOLS" },
   { command: "/search", description: "show or switch web search provider", takesArgs: true, group: "TOOLS" },
   { command: "/weixin", description: "WeChat channel · [status|login|on|off|logout|model|effort]", takesArgs: true, group: "TOOLS" },
   { command: "/tool", description: "open latest or numbered tool result details", takesArgs: true, group: "TOOLS" },
   { command: "/gallery", description: "open latest or numbered image search gallery", takesArgs: true, group: "TOOLS" },
   { command: "/doc", description: "view the latest or numbered document; /doc open uses the system app", takesArgs: true, group: "TOOLS" },
-  { command: "/memory", description: "inspect or update working/core memory", takesArgs: true, group: "TOOLS" },
+  { command: memoryCommand.command, description: memoryCommand.description, takesArgs: true, group: "TOOLS" },
   { command: "/skills", description: "list, inspect, or create local skills", takesArgs: true, group: "TOOLS" },
   { command: "/learn", description: "discuss skill improvements, save, and undo changes", takesArgs: true, group: "TOOLS" },
   { command: "/tools", description: "list available tools", group: "TOOLS" },
@@ -82,7 +88,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/doctor", description: "discuss diagnosis and repairs; --raw for report", takesArgs: true, group: "SYSTEM" },
   { command: "/diagnostics", description: "explain runtime state; --raw for snapshot", takesArgs: true, group: "SYSTEM" },
   { command: "/maintenance", description: "preview or apply bounded runtime cleanup", takesArgs: true, group: "SYSTEM" },
-  { command: "/sandbox", description: "show or switch the execution sandbox", takesArgs: true, group: "SYSTEM" },
+  { command: sandboxCommand.command, description: sandboxCommand.description, takesArgs: true, group: "SYSTEM" },
   { command: "/vision-tiles", description: "show or toggle DeepSeek original-pixel image tiling", takesArgs: true, group: "SYSTEM" },
   { command: "/context-index", description: "show or set proactive historical context suggestions", takesArgs: true, group: "SYSTEM" },
   { command: "/mcp", description: "show MCP server and tool status", group: "SYSTEM" },
@@ -154,31 +160,12 @@ const WEIXIN_OPTIONS: SlashCommandSuggestion[] = [
   { command: "off", description: "switch the channel off", completion: "/weixin off", submitValue: "/weixin off", kind: "command" },
   { command: "logout", description: "log out and forget the login", completion: "/weixin logout", submitValue: "/weixin logout", kind: "command" },
   { command: "model", description: "the model WeChat answers with: a /model key, or default", completion: "/weixin model ", submitValue: "/weixin model", kind: "command" },
-  { command: "effort", description: "how hard WeChat thinks: low, high, xhigh, max, or default to follow /mode", completion: "/weixin effort ", submitValue: "/weixin effort", kind: "command" },
+  { command: "effort", description: "how hard WeChat thinks: low, high, xhigh, max, or default to follow /effort", completion: "/weixin effort ", submitValue: "/weixin effort", kind: "command" },
 ];
 
-const MEMORY_SUBCOMMANDS: SlashCommandSuggestion[] = [
-  { command: "review", description: "discuss memory evidence and proposed corrections", completion: "/memory review ", submitValue: "/memory review", kind: "command" },
-  { command: "status", description: "show current working and core memory", completion: "/memory status", submitValue: "/memory status", kind: "command" },
-  { command: "remember", description: "store a stable agent or environment fact in MEMORY.md", completion: "/memory remember ", kind: "command" },
-  { command: "remember-user", description: "store a user profile or preference in USER.md", completion: "/memory remember-user ", kind: "command" },
-  { command: "working", description: "update a working-memory field", completion: "/memory working ", kind: "command" },
-  { command: "inspect", description: "inspect structured memory by query or id", completion: "/memory inspect ", kind: "command" },
-  { command: "timeline", description: "show lifecycle and supersession history", completion: "/memory timeline ", kind: "command" },
-  { command: "why", description: "show how automatic recall works and the last retention decision", completion: "/memory why", submitValue: "/memory why", kind: "command" },
-  { command: "correct", description: "supersede one active memory with a correction", completion: "/memory correct ", kind: "command" },
-  { command: "forget", description: "forget an active core or structured memory", completion: "/memory forget ", kind: "command" },
-  { command: "import-core", description: "merge external Core Markdown edits", completion: "/memory import-core", submitValue: "/memory import-core", kind: "command" },
-  { command: "proposals", description: "list memory changes the background review proposed", completion: "/memory proposals", submitValue: "/memory proposals", kind: "command" },
-  { command: "accept", description: "apply proposed memory changes · <n|all>", completion: "/memory accept ", kind: "command" },
-  { command: "dismiss", description: "drop proposed memory changes · <n|all>", completion: "/memory dismiss ", kind: "command" },
-  { command: "consolidation", description: "show the background memory review mode", completion: "/memory consolidation", submitValue: "/memory consolidation", kind: "command" },
-  { command: "consolidation off", description: "stop background memory reviews", completion: "/memory consolidation off", submitValue: "/memory consolidation off", kind: "command" },
-  { command: "consolidation review", description: "propose memory changes; you accept each one", completion: "/memory consolidation review", submitValue: "/memory consolidation review", kind: "command" },
-  { command: "consolidation auto", description: "save and revise memories directly; forgetting waits for you", completion: "/memory consolidation auto", submitValue: "/memory consolidation auto", kind: "command" },
-  { command: "consolidation now", description: "review new conversations at the next idle moment", completion: "/memory consolidation now", submitValue: "/memory consolidation now", kind: "command" },
-  { command: "clear-working", description: "clear this session's working memory", completion: "/memory clear-working", submitValue: "/memory clear-working", kind: "command" },
-];
+const MEMORY_SUBCOMMANDS: SlashCommandSuggestion[] = memoryCommand.options.map(option => ({
+  ...option, kind: option.argsRequired ? "submenu" : "command",
+}));
 
 function proposalFollowUps(proposals: { id: number; action: string; summary: string }[]): SlashCommandSuggestion[] {
   if (proposals.length === 0) return [];
@@ -260,18 +247,24 @@ const BAR_OUTPUT_OPTIONS: SlashCommandSuggestion[] = [
   { command: "status", description: "show the saved output mode", completion: "/bar output status", submitValue: "/bar output status", kind: "command" },
 ];
 
-const SANDBOX_MODES: SlashCommandSuggestion[] = [
-  { command: "native", description: "run Shell/Python offline on macOS, Linux or Windows via WSL2", completion: "/sandbox native", submitValue: "/sandbox native", kind: "command" },
-  { command: "on", description: "run Shell/Python in isolated Docker", completion: "/sandbox on", submitValue: "/sandbox on", kind: "command" },
-  { command: "off", description: "run on host with timeout and dangerous-command checks", completion: "/sandbox off", submitValue: "/sandbox off", kind: "command" },
-  { command: "status", description: "show the active execution backend", completion: "/sandbox status", submitValue: "/sandbox status", kind: "command" },
-];
+const SANDBOX_MODES: SlashCommandSuggestion[] = sandboxCommand.options.map(option => ({ ...option, kind: "command" }));
 
 const APPROVAL_OPTIONS: SlashCommandSuggestion[] = [
   ["manual", "ask for approval as needed"],
   ["auto", "enable automatic approvals in trial mode"],
   ["yolo", "bypass eligible approval prompts"],
   ["status", "show the active approval tier"],
+  ["review rules", "show installation deny rules"],
+  ["review policy auto on", "request consent for formal review preferences"],
+  ["review policy auto off", "withhold preferences from formal review"],
+  ["review policy shadow on", "request consent for shadow review preferences"],
+  ["review policy shadow off", "withhold preferences from shadow review"],
+  ["review returns none", "omit all tool returns from approval reviews"],
+  ["review returns tiered", "select verified local facts for separately consented reviews"],
+  ["review status shadow", "inspect the shadow recipient and data before granting consent"],
+  ["review status auto", "inspect the formal review recipient and data before granting consent"],
+  ["review revoke shadow", "withdraw shadow review consent"],
+  ["review revoke auto", "withdraw formal review consent"],
   ["shadow on", "enable shadow approval review"],
   ["shadow off", "disable shadow approval review"],
   ["shadow status", "show shadow approval review settings"],
@@ -279,6 +272,8 @@ const APPROVAL_OPTIONS: SlashCommandSuggestion[] = [
   command, description, completion: "/approval " + command, submitValue: "/approval " + command,
   group: "SYSTEM", kind: "command",
 }));
+APPROVAL_OPTIONS.push({ command: "review model", description: "select the review provider and model",
+  completion: "/approval review model ", argsRequired: true, usage: "/approval review model <provider::model>", kind: "command" });
 
 const VISION_TILE_OPTIONS: SlashCommandSuggestion[] = [
   { command: "on", description: "preserve large-image detail with automatic tiles", completion: "/vision-tiles on", submitValue: "/vision-tiles on", kind: "command" },
@@ -295,12 +290,14 @@ const CONTEXT_INDEX_OPTIONS: SlashCommandSuggestion[] = [
   { command: "why", description: "audit the last recommendation decision", completion: "/context-index why", submitValue: "/context-index why", kind: "command" },
 ];
 
-const MODE_OPTIONS: SlashCommandSuggestion[] = [
-  { command: "low", description: "light reasoning", completion: "/mode low", submitValue: "/mode low", kind: "command" },
-  { command: "high", description: "standard reasoning (default)", completion: "/mode high", submitValue: "/mode high", kind: "command" },
-  { command: "xhigh", description: "deeper reasoning, costs more than high", completion: "/mode xhigh", submitValue: "/mode xhigh", kind: "command" },
-  { command: "max", description: "deepest reasoning, costs the most", completion: "/mode max", submitValue: "/mode max", kind: "command" },
+const EFFORT_OPTIONS: SlashCommandSuggestion[] = [
+  { command: "low", description: "light reasoning", completion: "/effort low", submitValue: "/effort low", kind: "command" },
+  { command: "high", description: "standard reasoning (default)", completion: "/effort high", submitValue: "/effort high", kind: "command" },
+  { command: "xhigh", description: "deeper reasoning, costs more than high", completion: "/effort xhigh", submitValue: "/effort xhigh", kind: "command" },
+  { command: "max", description: "deepest reasoning, costs the most", completion: "/effort max", submitValue: "/effort max", kind: "command" },
 ];
+
+const PTC_OPTIONS: SlashCommandSuggestion[] = ptcCommand.options.map(option => ({ ...option, kind: "command" }));
 
 const DIAGNOSTIC_SECTIONS: SlashCommandSuggestion[] = [
   { command: "context", description: "token composition and prompt cache", completion: "/diagnostics context", submitValue: "/diagnostics context", kind: "command" },
@@ -393,6 +390,8 @@ export function slashCommandSuggestions(
 ): SlashCommandSuggestion[] {
   const trimmed = input.trimStart();
   if (!trimmed.startsWith("/")) return [];
+  // Let the backend return the migration hint for a retired command.
+  if (/^\/mode(?:\s|$)/i.test(trimmed)) return [];
   const diagnosticsMatch = trimmed.match(/^\/diagnostics(?:\s+([\s\S]*))?$/i);
   if (diagnosticsMatch) {
     const query = (diagnosticsMatch[1] ?? "").trim().toLowerCase();
@@ -621,10 +620,15 @@ export function slashCommandSuggestions(
     const query = (contextIndexMatch[1] ?? "").trim().toLowerCase();
     return CONTEXT_INDEX_OPTIONS.filter((item) => item.command.startsWith(query)).map((item) => ({ ...item, group: "CONTEXT INDEX" }));
   }
-  const modeMatch = trimmed.match(/^\/mode(?:\s+([\s\S]*))?$/i);
-  if (modeMatch && (trimmed.toLowerCase() === "/mode" || trimmed === "/mode " || modeMatch[1] !== undefined)) {
-    const query = (modeMatch[1] ?? "").trim().toLowerCase();
-    return MODE_OPTIONS.filter((mode) => mode.command.startsWith(query)).map((mode) => ({ ...mode, group: "MODE" }));
+  const effortMatch = trimmed.match(/^\/effort\s+([\s\S]*)$/i);
+  if (effortMatch) {
+    const query = effortMatch[1].trim().toLowerCase();
+    return EFFORT_OPTIONS.filter(option => option.command.startsWith(query)).map(option => ({ ...option, group: "EFFORT" }));
+  }
+  const ptcMatch = trimmed.match(/^\/ptc\s+([\s\S]*)$/i);
+  if (ptcMatch) {
+    const query = ptcMatch[1].trim().toLowerCase();
+    return PTC_OPTIONS.filter(option => option.command.startsWith(query)).map(option => ({ ...option, group: "PTC" }));
   }
   const themeMatch = trimmed.match(/^\/theme(?:\s+([\s\S]*))?$/i);
   if (themeMatch && (trimmed.toLowerCase() === "/theme" || trimmed === "/theme " || themeMatch[1] !== undefined)) {

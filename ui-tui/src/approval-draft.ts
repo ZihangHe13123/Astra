@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { escapeApprovalDisplayText } from "@astra/ui-core/approval-display";
-import { completeApprovalDraft, draftLabels, saveAsIntentFacts } from "@astra/ui-core/approval-choices";
+import { completeApprovalDraft, draftLabels, nativeNetworkDisclosure, saveAsIntentFacts } from "@astra/ui-core/approval-choices";
 import { wrapToolResult } from "./tool-results.js";
 
 // An oversized/malformed payload is not an approvable excerpt. Bound both render work
@@ -25,8 +25,14 @@ export function draftLogicalLines(draft: unknown): string[] | undefined {
   return lines.length <= MAX_DRAFT_ROWS ? lines : undefined;
 }
 
-/** Both disclosures use the same checked screen rows before a positive answer. */
+/** All disclosures use the same checked screen rows before a positive answer. */
 export function approvalDisclosureLines(card: object): string[] | undefined {
+  const network = nativeNetworkDisclosure(card);
+  if (network) return network.length ? network.map(inert) : undefined;
+  if ("guard_summary" in card) {
+    if (typeof card.guard_summary !== "string" || !card.guard_summary.trim()) return;
+    return card.guard_summary.split("\n").map(inert);
+  }
   const facts = saveAsIntentFacts(card);
   if (facts) {
     if (!facts.length) return;

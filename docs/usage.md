@@ -200,14 +200,14 @@ Use `current_time` when an exact current time or a different timezone is needed.
 
 ## Reasoning intensity
 
-`/mode` controls reasoning intensity independently of persona, tools and output budgets.
+`/effort` controls reasoning intensity independently of persona, tools and output budgets.
 
 ```text
-/mode
-/mode low
-/mode high
-/mode xhigh
-/mode max
+/effort
+/effort low
+/effort high
+/effort xhigh
+/effort max
 ```
 
 The default is `high`. `xhigh` reasons more deeply than `high` at a higher token
@@ -220,10 +220,39 @@ preference is not applied. Model configuration continues to own the output
 budget. `/think` controls reasoning visibility separately.
 
 Old saved `agent_mode` values migrate as `coding` → `max`, `chat` → `high`.
-The coding/chat commands and `/mode code` selector are retired. Normal sessions
-use native tools; tool exposure is no longer a user mode setting.
-The status bar retains `TOOLS NATIVE` as a read-only runtime indicator after the
-effort label, followed by the model, context usage and latest tool result.
+The old coding/chat commands are retired.
+
+## Tool form (PTC)
+
+`/ptc` selects the tool form the model receives.
+
+- `native` (default) exposes native tool calls only.
+- `code` exposes `run_code`, tools that require approval, image tools, a few
+  interaction tools, and `tool_search` and `call_tool` for deferred disclosure.
+  The model calls the other core tools from a `run_code` program.
+- `both` exposes all native tools and `run_code`.
+
+The preference is saved as `ptc_mode` in `.astra/settings.json` and applies to
+conversations that have yet to send their first request. Existing conversations,
+including restored ones, keep the form they applied. Use `/reset` or open a new
+conversation to pick up the new preference. Switching models, `/reload code`
+and `/vision-tiles` reapply the current conversation's tool list using the
+preference at that time.
+
+`run_code` supports Native (macOS Seatbelt or Linux and WSL2 bubblewrap),
+Docker, and host execution explicitly enabled with `RUN_CODE_ALLOW_HOST`.
+A failed Native launch returns an error within the selected sandbox. When
+`run_code` is unavailable, new conversations use `native`
+and `/ptc` explains why. A program calling a tool that returns an image receives
+an `[ImageResult]` error. Bar, Minimal and Writing use their fixed tool lists.
+WeChat and QQ follow the same conversation rules, and restricted QQ turns
+always use `native` because they have no `run_code`. Other open backends read the
+new preference the next time they start. The old `code_mode` setting is retired.
+`/mode` directs you to `/effort` or `/ptc`.
+
+The status bar displays the current conversation's form as `TOOLS NATIVE`,
+`TOOLS PTC` or `TOOLS BOTH` after the effort label, followed by the model,
+context usage and latest tool result.
 The model stays in the summary while tools run. `Ctrl+L` opens session and
 context details without repeating the model, reasoning indicator or latest
 tool result. Narrow windows shorten secondary labels to keep the model,

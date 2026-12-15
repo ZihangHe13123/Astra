@@ -12,6 +12,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
+from turn_fixture import wait_for_stored_turn
+
 BOT_ID = "bot-0001@im.bot"
 BOT_TOKEN = "fixture-bot-token-not-real-0000"
 OWNER = "owner-0001@im.wechat"
@@ -34,6 +36,10 @@ async def observed_offer(adapter, message, prompt, owner):
 
 WeixinAdapter.ask_approval = observed_offer
 """
+
+
+def wait_for_weixin_turn(task_db: Path, session_id: str, text: str, *, timeout: float = 15) -> None:
+    wait_for_stored_turn(task_db, "weixin", session_id, text, timeout=timeout)
 
 
 class FakeIlink:

@@ -344,11 +344,43 @@ def test_proposals_need_the_users_own_words_and_never_keep_secrets(tmp_path):
 
 def test_an_unreadable_reply_or_a_missing_key_reviews_the_same_messages_again(tmp_path):
     store, archive, _, _ = _world(tmp_path, CHAT)
-    assert _run(store, archive, ScriptedModel("I could not decide.")).skipped
     unavailable = asyncio.run(consolidate(store, archive, lambda: (None, "DEEPSEEK_API_KEY is not set")))
     assert unavailable.skipped == "DEEPSEEK_API_KEY is not set"
+    assert _run(store, archive, ScriptedModel("I could not decide.")).skipped
     retry = ScriptedModel({"proposals": []})
-    assert not _run(store, archive, retry).skipped and len(json.loads(retry.requests[0][-1]["content"])["messages"]) == 6
+    assert not _run(store, archive, retry, force=True).skipped
+    assert len(json.loads(retry.requests[0][-1]["content"])["messages"]) == 6
+
+
+@pytest.mark.parametrize("failure", ["unreadable", "transport", "missing", "wrong_type"])
+def test_four_backends_share_one_failure_wait_without_advancing(tmp_path, failure):
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    start = datetime.now(timezone.utc)
+
+    def fail(_):
+        if failure == "transport":
+            raise TimeoutError
+        if failure == "missing":
+            return {}
+        if failure == "wrong_type":
+            return {"proposals": "no changes"}
+        return "invalid reply"
+
+    model = ScriptedModel(fail)
+    for offset in (0, 30, 600, memory_proposals.INTERVAL_SECONDS - 1):
+        backend = MemoryStore(store.path, core_dir=tmp_path / "core")
+        if not offset and failure == "transport":
+            with pytest.raises(TimeoutError):
+                _run(backend, archive, model, now=start)
+        else:
+            assert _run(backend, archive, model, now=start + timedelta(seconds=offset)).skipped
+        assert not backend.record_store.meta("consolidation_through")
+        assert not backend.record_store.meta("consolidation_last_run")
+    assert len(model.requests) == 1
+    model.reply = {"proposals": []}
+    assert not _run(store, archive, model, now=start + timedelta(seconds=memory_proposals.INTERVAL_SECONDS)).skipped
+    assert len(model.requests) == 2 and model.requests[0][-1] == model.requests[1][-1]
+    assert store.record_store.meta("consolidation_through") == str(ids["u4"])
 
 
 def test_few_new_messages_wait_unless_asked_and_a_first_pass_skips_old_history(tmp_path):

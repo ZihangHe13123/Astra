@@ -1,3 +1,4 @@
+import type { PermissionRequest, PermissionReply } from "../permissions-protocol.js";
 import { ResponseOperations } from "./response-operations.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -30,7 +31,8 @@ export class Runtime {
   private restartSession = "";
   private responseOperations = new ResponseOperations(event => this.accept(event));
   private modelSelection?: { request_id: string; resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
-  private queries = new Map<string, { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private hasPermissions = false;
+  private queries = new Map<string, { reply: string; resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private submissions = new Map<string, { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   get isClosing() { return this.closing; }
   constructor(readonly root: string, readonly python: string, readonly workspace: string,
@@ -50,6 +52,7 @@ export class Runtime {
       PYTHONUNBUFFERED: "1", ...this.extraEnv };
     const child = spawn(this.python, [...(process.env.ASTRA_DESKTOP_RUNTIME === "1" ? ["-P"] : []), "-m", "agent.cli.backend"], { cwd: this.workspace, env, windowsHide: true });
     this.child = child;
+    this.hasPermissions = false;
     const logDir = process.env.AGENT_LOG_DIR || join(this.root, ".logs");
     mkdirSync(logDir, { recursive: true });
     const log = createWriteStream(join(logDir, `gui-backend-${this.id}.log`), { flags: "a", mode: 0o600 });
@@ -69,9 +72,10 @@ export class Runtime {
         child.kill();
         return;
       }
-      if (e.type === "ui_query_result") {
+      if (e.type === "backend_hello") this.hasPermissions = e.capabilities?.includes("desktop_permissions") === true;
+      if (e.type === "desktop_permissions_result" || e.type === "ui_query_result") {
         const pending = this.queries.get(e.request_id);
-        if (pending) { clearTimeout(pending.timer); this.queries.delete(e.request_id); e.error ? pending.reject(new Error(e.error)) : pending.resolve(e.result); }
+        if (pending?.reply === e.type && child === this.child && !e.replayed) { clearTimeout(pending.timer); this.queries.delete(e.request_id); e.error ? pending.reject(new Error(e.error)) : pending.resolve(e.result); }
         return;
       }
       if (e.type === "response_operation_result" && this.responseOperations.finish(e)) return;
@@ -247,12 +251,21 @@ export class Runtime {
     return written;
   }
   query(method: string, params: Record<string, unknown>): Promise<any> {
+    return this.requestReply({ type: "ui_query", method, params }, "ui_query_result", 15000);
+  }
+  permissions(request: PermissionRequest): Promise<PermissionReply> {
+    if (!this.hasPermissions || this.closing || this.state.status !== "ready")
+      return Promise.reject(new Error("当前后端尚未就绪或不支持桌面权限设置。"));
+    return this.requestReply({ type: "desktop_permissions", request }, "desktop_permissions_result", 45000);
+  }
+  private requestReply(frame: UIEvent, reply: string, timeout: number): Promise<any> {
     const request_id = randomUUID();
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.queries.delete(request_id); reject(new Error("Query timed out")); }, 15000);
-      this.queries.set(request_id, { resolve, reject, timer });
-      try { this.write({ type: "ui_query", method, params, request_id }); }
-      catch (error) { clearTimeout(timer); this.queries.delete(request_id); reject(error); }
+      const fail = (error: unknown) => { clearTimeout(timer); this.queries.delete(request_id); reject(error); };
+      const timer = setTimeout(() => fail(new Error("后端响应超时，请重新读取状态。")), timeout);
+      this.queries.set(request_id, { reply, resolve, reject, timer });
+      try { void this.write({ ...frame, request_id }).catch(fail); }
+      catch (error) { fail(error); }
     });
   }
   async close(): Promise<void> {

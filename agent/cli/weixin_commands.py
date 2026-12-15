@@ -114,7 +114,7 @@ class WeixinCommands:
             "model": config.model,
             "model_label": self._label(self._resolve(config.model), config.model) if config.model else "",
             "default_model": self._label(self._models.default() if self._models else None, ""),
-            # How hard WeChat's model thinks ("" follows /mode), and the effort /mode saved last.
+            # How hard WeChat's model thinks ("" follows /effort), and the effort /effort saved last.
             "reasoning_effort": config.reasoning_effort,
             "default_reasoning_effort": read_reasoning_effort(),
         }
@@ -145,7 +145,7 @@ class WeixinCommands:
 
     def tick(self) -> None:
         """Report a change made without a command here: the channel came online, went to standby or expired, or
-        a setting a status shows changed elsewhere (/mode or /model in another window, /weixin in another
+        a setting a status shows changed elsewhere (/effort or /model in another window, /weixin in another
         terminal, an edit of channels.json), so the desktop's settings never show an old value."""
         key = self._change_key()
         if key == self._last_key:
@@ -207,14 +207,14 @@ class WeixinCommands:
         level = level.lower()
         if level and level != "default" and level not in REASONING_EFFORTS:
             self.send_status(error=f"没有这个推理强度：{level}。可选 {'、'.join(REASONING_EFFORTS)}，"
-                                   "或 default 跟随默认（/mode）。")
+                                   "或 default 跟随默认（/effort）。")
             return
         if level:
             set_channel_setting("weixin", "reasoning_effort", "" if level == "default" else level)
         # Read back the way the channel reads it, so the answer is what the next reply uses.
         configured = (self._models.configured_effort("weixin") if self._models
                       else load_channels_config().weixin.reasoning_effort)
-        default = f"跟随默认（现在是 {read_reasoning_effort()}，用 /mode 改）"
+        default = f"跟随默认（现在是 {read_reasoning_effort()}，用 /effort 改）"
         if not level:
             text = f"微信的推理强度：{configured or default}"
         elif configured:

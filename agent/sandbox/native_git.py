@@ -17,8 +17,54 @@ _ISOLATED_GIT_ENV = {
 
 
 def git_executable():
+    if os.name == "nt":
+        for variable in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+            folder = os.environ.get(variable)
+            if folder:
+                git = Path(folder) / "Git" / "cmd" / "git.exe"
+                if git.is_file():
+                    return str(git)
+        raise FileNotFoundError("No system Git installation is available.")
     installed = Path("/Library/Developer/CommandLineTools/usr/bin/git")
     return str(installed) if sys.platform == "darwin" and installed.is_file() else "/usr/bin/git"
+
+
+def local_git_command(directory: Path):
+    """Use the system Git with local objects, no hooks and no ambient user configuration."""
+    git = git_executable()
+    command = [
+        git,
+        "-C",
+        str(directory),
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "submodule.recurse=false",
+    ]
+    env = {
+        **_ISOLATED_GIT_ENV,
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    return command, env
+
+
+def delegate_command(directory: Path):
+    """A worktree checkout must also exclude project filters."""
+    command, env = local_git_command(directory)
+    config = subprocess.run(
+        [*command, "config", "--name-only", "--get-regexp", r"^filter\..*\.(smudge|clean|process|required)$"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=5,
+    )
+    if config.returncode != 1:
+        raise ValueError("Native Delegate cannot verify Git checkout filters")
+    return command, env
 
 
 def git_paths(work: Path):

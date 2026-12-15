@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import sqlite3
@@ -18,7 +18,7 @@ from .lexical import LexicalQuery
 from .models import RecommendationCandidate, SourceResult
 from .query import QueryPlan
 from .query_embedding import encode_search_query
-from .record_source import RecordSource, _revision, searchable_record
+from .record_source import RecordSource, _revision, record_kind_sql, searchable_record
 from .retrieval_config import Fusion, RetrievalConfig, apply_retrieval_overrides
 from .selection import fuse_candidates, fusion_path, merge_source_hits, score_candidate
 from .semantic_reader import SemanticReader
@@ -49,6 +49,7 @@ def search_settings(environ: Mapping[str, str]) -> SearchSettings:
 class SearchRead:
     result: SourceResult
     latency_ms: float
+    query_vector: Sequence[float] | None = field(default=None, repr=False, compare=False)
 
     @property
     def status(self) -> str:
@@ -95,7 +96,10 @@ search_observer: ContextVar[Callable[[SearchLookup, SearchVerification], None] |
 )
 
 
-async def _read(reader: Callable[[], SourceResult], deadline: float | None) -> SearchRead:
+async def _read(
+    reader: Callable[[], SourceResult | tuple[SourceResult, Sequence[float]]],
+    deadline: float | None,
+) -> SearchRead:
     started = perf_counter()
     try:
         if deadline is None:
@@ -110,41 +114,49 @@ async def _read(reader: Callable[[], SourceResult], deadline: float | None) -> S
         result = SourceResult("absent")
     except (OSError, sqlite3.DatabaseError):
         result = SourceResult("error", error_category="database_error")
-    return SearchRead(result, (perf_counter() - started) * 1000)
+    elapsed = (perf_counter() - started) * 1000
+    if isinstance(result, tuple):
+        return SearchRead(result[0], elapsed, result[1])
+    return SearchRead(result, elapsed)
 
 
 def _vector_read(
     path: Path, query: str, plan: QueryPlan, workspace: WorkspaceIdentity, config: RetrievalConfig, deadline: float,
-) -> SourceResult:
-    backend = embedder.ready_embedder()
-    if backend is None:
-        return SourceResult("cold")
-    if embedder.uses_external_endpoint(backend):
-        return SourceResult("error", error_category="external_endpoint")
+    *, pages_only: bool = False, query_vector: Sequence[float] | None = None,
+) -> SourceResult | tuple[SourceResult, Sequence[float]]:
     reader = SemanticReader(path)
-    if not reader.vector_path.is_file():
-        return SourceResult("absent")
-    try:
-        encoded = encode_search_query(backend, query, deadline)
-    except TimeoutError:
-        raise
-    except Exception:
-        return SourceResult("error", error_category="encode_error")
+    encoded = query_vector
     if encoded is None:
-        return SourceResult("error", error_category="encode_error")
+        backend = embedder.ready_embedder()
+        if backend is None:
+            return SourceResult("cold")
+        if embedder.uses_external_endpoint(backend):
+            return SourceResult("error", error_category="external_endpoint")
+        if not reader.vector_path.is_file():
+            return SourceResult("absent")
+        try:
+            encoded = encode_search_query(backend, query, deadline)
+        except TimeoutError:
+            raise
+        except Exception:
+            return SourceResult("error", error_category="encode_error")
+        if encoded is None:
+            return SourceResult("error", error_category="encode_error")
     remaining_read_ms(deadline)
-    return reader.recommend("memory", path, plan, workspace, "", frozenset(), config,
-                            query_vector=encoded, deadline=deadline, exclude_original=False)
+    result = reader.recommend("memory", path, plan, workspace, "", frozenset(), config,
+                              query_vector=encoded, deadline=deadline, exclude_original=False, pages_only=pages_only)
+    return result, encoded
 
 
 def _rank(
     lexical: SearchRead, vector: SearchRead | None, plan: QueryPlan, config: RetrievalConfig,
+    *, pages_only: bool = False,
 ) -> tuple[tuple[RankedMemory, ...], Fusion | None]:
     words = lexical.result
     if vector is None or vector.status != "available":
         # Preserve the explicit lexical lookup's order, including its tie-breaks.
         return tuple(RankedMemory(item, -item.native_query_rank) for item in words.relevance), None
-    merged = merge_source_hits("memory", words, vector.result)
+    merged = merge_source_hits("page" if pages_only else "memory", words, vector.result)
     weighted = words.lexical or LexicalQuery.from_text(plan.query, use_switches=True)
     path = fusion_path(config, merged)
     ranked = [RankedMemory(item, *score_candidate(item, merged, weighted, config, path))
@@ -154,10 +166,11 @@ def _rank(
 
 
 async def lookup_records(
-    path: Path, query: str, plan: QueryPlan, workspace: WorkspaceIdentity, *, deadline_ms: int,
+    path: Path, query: str, plan: QueryPlan, workspace: WorkspaceIdentity, *, deadline_ms: int, pages_only: bool = False,
+    reuse_vector: SearchRead | None = None,
 ) -> SearchLookup:
     settings = search_settings(os.environ)
-    source = RecordSource(path, deadline_ms=deadline_ms)
+    source = RecordSource(path, deadline_ms=deadline_ms, pages_only=pages_only)
     deadline = perf_counter() + deadline_ms / 1000 if settings.mode == "hybrid" else None
 
     async def read_words(minimum: int | None = None) -> SearchRead:
@@ -174,23 +187,35 @@ async def lookup_records(
             return strict, await read_words(1)
         return strict, None
 
+    async def read_vector(vector_deadline: float) -> SearchRead:
+        # A single memory(search) embeds the exact query once, even when it
+        # reads two ranked populations. Errors and cold encoders also carry over.
+        if reuse_vector is not None and reuse_vector.query_vector is None:
+            state = reuse_vector.result
+            return SearchRead(SourceResult(state.availability, error_category=state.error_category), 0)
+        return await _read(
+            lambda: _vector_read(path, query, plan, workspace, settings.ranking, vector_deadline,
+                                 pages_only=pages_only, query_vector=reuse_vector.query_vector if reuse_vector else None),
+            vector_deadline,
+        )
+
     if deadline is None:
         strict, relaxed = await read_lexical()
         vector = None
     else:
         (strict, relaxed), vector = await asyncio.gather(
-            read_lexical(), _read(lambda: _vector_read(path, query, plan, workspace, settings.ranking, deadline), deadline),
+            read_lexical(), read_vector(deadline),
         )
-    ranked, fusion = _rank(relaxed or strict, vector, plan, settings.ranking)
+    ranked, fusion = _rank(relaxed or strict, vector, plan, settings.ranking, pages_only=pages_only)
     if settings.relaxation == "r2" and strict.status == "available" and not any(item.passed for item in ranked):
         relaxed = await read_words(1)
-        ranked, fusion = _rank(relaxed, vector, plan, settings.ranking)
+        ranked, fusion = _rank(relaxed, vector, plan, settings.ranking, pages_only=pages_only)
     return SearchLookup(settings, plan.include_recent, strict, relaxed, vector, ranked, fusion)
 
 
 def verify_records(
     path: Path, candidates: tuple[RecommendationCandidate, ...], workspace: WorkspaceIdentity, cutoff: float,
-    *, deadline_ms: int,
+    *, deadline_ms: int, pages_only: bool = False,
 ) -> SearchVerification:
     """Look up all selected revisions together after the external recall completes."""
     if not candidates:
@@ -199,14 +224,15 @@ def verify_records(
     try:
         with open_readonly(path, deadline_ms) as db:
             rows = db.execute(
-                "SELECT * FROM memory_records WHERE id IN (" + ",".join("?" for _ in ids) + ")", ids,
+                f"SELECT * FROM memory_records WHERE {record_kind_sql(pages_only)} AND id IN ("
+                + ",".join("?" for _ in ids) + ")", ids,
             ).fetchall()
         canonical = {str(row["id"]): row for row in rows}
         records = tuple(
             MemoryRecordRepository._from_row(row)
             for item in candidates
             if (row := canonical.get(item.locator.primary)) is not None
-            and _revision(row) == item.revision and searchable_record(row, workspace, cutoff)
+            and _revision(row) == item.revision and searchable_record(row, workspace, cutoff, pages_only=pages_only)
         )
     except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
         error = "timeout" if database_error_category(exc) == "deadline" else "error"

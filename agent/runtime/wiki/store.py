@@ -1,0 +1,847 @@
+"""Atomic digest, page, citation and undo operations on the local memory repository."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from datetime import datetime, time, timedelta, timezone
+from hashlib import sha256
+import json
+
+from ..memory_records import MemoryRecord, MemoryRecordRepository
+from .clean import Evidence
+from .common import compact, local_day
+from .model import contains_key
+from .pages import Claim, SECTIONS, Wiki, page_claims, render, sorted_claim_ids
+from .read import current_page_in, current_pages
+
+
+def iso(stamp: float) -> str:
+    return datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+
+
+@dataclass
+class Cursor:
+    row_id: int
+    offset: int
+    identity: dict
+    checkpoint: dict
+    seen: set[str]
+    archive_users: set[int]
+    seen_here: set[str]
+    retries: dict[int, set[str]]
+
+
+@dataclass
+class Snapshot:
+    wiki: Wiki
+    heads: dict[str, MemoryRecord]
+    new: list[Claim]
+    dropped: set[str] = field(default_factory=set)
+
+    def exclude_credentials(self, keys):
+        unsafe = {cid for cid, claim in self.wiki.claims.items() if contains_key(claim.wire(), keys)}
+        self.dropped = {claim.id for claim in self.new if claim.id in unsafe}
+        self.new = [claim for claim in self.new if claim.id not in unsafe]
+        for cid in unsafe:
+            del self.wiki.claims[cid]
+        # A historical page can contain a newly configured key. Leave its stored
+        # version intact and omit it and its citations from this model projection.
+        for pid, page in list(self.wiki.pages.items()):
+            if contains_key(page, keys) or unsafe.intersection(page_claims(page["versions"][-1])):
+                del self.wiki.pages[pid]
+                self.heads.pop(pid, None)
+        self.wiki.projects = {
+            name: workspace
+            for name, workspace in self.wiki.projects.items()
+            if not contains_key((name, workspace), keys)
+        }
+
+
+def _claim(raw):
+    return Claim(**{**raw, "refs": [Evidence(**item) for item in raw["refs"]]})
+
+
+def page_conflict(db, before: MemoryRecord) -> str:
+    row = db.execute("SELECT status,content,metadata_json FROM memory_records WHERE kind='page' AND id=?",
+                     (before.record_id,)).fetchone()
+    if not row or row["status"] in ("forgotten", "expired"):
+        return "page_deleted"
+    if row["status"] != "active" or row["content"] != before.content:
+        return "concurrent_change"
+    if json.loads(row["metadata_json"]) != before.metadata:
+        return "stale_snapshot"
+    return ""
+
+
+def pass_state(operations):
+    failures = [op for op in operations if "skipped" in op]
+    if not failures:
+        return "done"
+    if len(failures) < len(operations):
+        return "partial"
+    return "recoverable" if any(op.get("lost", op.get("cites")) for op in failures) else "rejected"
+
+
+def _citations(page, claims):
+    ids = dict.fromkeys(cid for section in SECTIONS for line in page[section] for cid in line.get("cites", []))
+    citations = []
+    for number, cid in enumerate(ids, 1):
+        claim = claims[cid]
+        for ref in claim.refs:
+            item = {
+                "number": number,
+                "claim": cid,
+                "ref": ref.ref,
+                "grade": ref.grade,
+                "date": local_day(ref.ts) if ref.ts is not None else claim.date,
+            }
+            if ref.ref and ref.ref.startswith("archive:"):
+                item["archive_message_id"] = int(ref.ref.removeprefix("archive:"))
+            else:
+                item["excerpt"] = ref.excerpt[:200]
+            citations.append(item)
+    return citations
+
+
+class WikiStore:
+    def __init__(self, repo: MemoryRecordRepository):
+        self.repo = repo
+
+    def cursor(self, key: str, branch: str, *, signature: str | None = None) -> Cursor | None:
+        with self.repo.core_transaction(write=False) as db:
+            last = db.execute(
+                "SELECT id,end_offset,file_identity,checkpoint FROM wiki_digests "
+                "WHERE session_key=? AND branch=? ORDER BY id DESC LIMIT 1",
+                (key, branch),
+            ).fetchone()
+            identity = json.loads(last["file_identity"]) if last else {}
+            retries = {
+                r["id"]: set(json.loads(r["fingerprints"]))
+                for r in db.execute(
+                    "SELECT id,fingerprints FROM wiki_digests WHERE session_key=? AND branch=? AND status='digest_retry'",
+                    (key, branch),
+                )
+            }
+            if signature is not None and identity.get("signature") == signature and not retries:
+                return None
+            seen, seen_here = set(), set()
+            for saved_branch, raw in db.execute(
+                "SELECT branch,fingerprints FROM wiki_digests WHERE session_key=? AND status!='retried' "
+                "AND NOT(branch=? AND status='digest_retry')",
+                (key, branch),
+            ):
+                fingerprints = json.loads(raw)
+                seen.update(fingerprints)
+                if saved_branch == branch:
+                    seen_here.update(fingerprints)
+            users = {
+                row[0]
+                for row in db.execute(
+                    "SELECT j.value FROM wiki_digests d, json_each(d.checkpoint, '$.archive_users') j "
+                    "WHERE d.id IN (SELECT max(id) FROM wiki_digests WHERE session_key=? GROUP BY branch)",
+                    (key,),
+                )
+            }
+            return Cursor(
+                last["id"] if last else 0,
+                last["end_offset"] if last else 0,
+                identity,
+                json.loads(last["checkpoint"]) if last else {},
+                seen,
+                users,
+                seen_here,
+                retries,
+            )
+
+    def observations(self):
+        with self.repo.core_transaction(write=False) as db:
+            return {
+                r["session_key"]: dict(r)
+                for r in db.execute("SELECT session_key,branch,stamp,complete,error,retry_at FROM wiki_session_work")
+            }
+
+    def observe(self, key, branch, stamp, *, appended=False):
+        with self.repo.core_transaction() as db:
+            db.execute(
+                "INSERT INTO wiki_session_work(session_key,branch,stamp) VALUES(?,?,?) "
+                "ON CONFLICT(session_key) DO UPDATE SET branch=excluded.branch,stamp=excluded.stamp,"
+                "complete=0,error='',retry_at=0,"
+                "staged=CASE WHEN ? AND staged!='' THEN json_set(staged, '$.stamp', "
+                "coalesce(json_extract(staged,'$.stamp'),stamp)) ELSE '' END,"
+                "staged_at=CASE WHEN ? THEN staged_at ELSE 0 END "
+                "WHERE stamp!=excluded.stamp OR branch!=excluded.branch",
+                (key, branch, stamp, appended, appended),
+            )
+
+    def pause_session(self, key, stamp, error, now, code=""):
+        with self.repo.core_transaction() as db:
+            db.execute(
+                "UPDATE wiki_session_work SET error=?, retry_at=? WHERE session_key=? AND stamp=?",
+                (error, now + 86400, key, stamp),
+            )
+            self._set(db, "wiki_last_error", {"error": error, "code": code})
+
+    def defer_quota(self, key, stamp, now):
+        tomorrow = datetime.fromtimestamp(now).date() + timedelta(days=1)
+        midnight = datetime.combine(tomorrow, time.min).timestamp()
+        with self.repo.core_transaction() as db:
+            db.execute(
+                "UPDATE wiki_session_work SET error='digest_daily_limit', retry_at=? WHERE session_key=? AND stamp=?",
+                (midnight, key, stamp),
+            )
+
+    def staged(self, key, stamp):
+        with self.repo.core_transaction(write=False) as db:
+            row = db.execute(
+                "SELECT staged FROM wiki_session_work WHERE session_key=? AND stamp=?", (key, stamp)
+            ).fetchone()
+            return json.loads(row[0]) if row and row[0] else {}
+
+    def save_stage(self, key, stamp, stage, still_allowed):
+        with self.repo.core_transaction() as db:
+            still_allowed()
+            db.execute(
+                "UPDATE wiki_session_work SET staged=?,staged_at=? WHERE session_key=? AND stamp=?",
+                (compact(stage), stage["created"], key, stamp),
+            )
+
+    def discard_staged(self, key=None, *, older_than=None, current_controls=None):
+        conditions = ["staged!=''"]
+        args = []
+        if key is not None:
+            conditions.append("session_key=?")
+            args.append(key)
+        if older_than is not None:
+            conditions.append("staged_at<?")
+            args.append(older_than)
+        with self.repo.core_transaction() as db:
+            if current_controls is not None:
+                # A later command may already have re-enabled work while this one waited for SQLite.
+                controls = current_controls()
+                if controls:
+                    conditions.append("coalesce(json_extract(staged,'$.controls'),'') NOT IN (?,?)")
+                    args.extend(controls)
+                else:  # A command can race a later re-enable and manual request.
+                    db.execute("DELETE FROM memory_meta WHERE key='wiki_requested'")
+            db.execute(
+                "UPDATE wiki_session_work SET staged='',staged_at=0,error='',retry_at=0 WHERE "
+                + " AND ".join(conditions),
+                args,
+            )
+
+    def validate_staged_authorization(self, access):
+        with self.repo.core_transaction() as db:
+            db.execute(
+                "UPDATE wiki_session_work SET staged=json_set(staged,'$.authorization',?,'$.controls',?) "
+                "WHERE staged!='' AND json_extract(staged,'$.authorization')=? AND json_extract(staged,'$.controls')=?",
+                (access.authorization, access.controls, access.previous_authorization, access.previous_controls),
+            )
+            db.execute(
+                "UPDATE wiki_session_work SET staged='',staged_at=0,error='',retry_at=0 WHERE staged!='' AND "
+                "(json_extract(staged,'$.authorization') IS NOT ? OR json_extract(staged,'$.controls') IS NOT ?)",
+                (access.authorization, access.controls),
+            )
+
+    @staticmethod
+    def _complete(db, key, stamp, *, complete=True):
+        db.execute(
+            "UPDATE wiki_session_work SET complete=?,staged='',staged_at=0,error='',retry_at=0 "
+            "WHERE session_key=? AND stamp=?",
+            (complete, key, stamp),
+        )
+
+    def complete_existing(self, key, stamp):
+        with self.repo.core_transaction() as db:
+            self._complete(db, key, stamp)
+
+    def save_digests(
+        self,
+        *,
+        key,
+        branch,
+        cursor,
+        start,
+        end,
+        identity,
+        checkpoint,
+        batches,
+        model,
+        stamp,
+        observed,
+        still_allowed,
+        complete=True,
+        dropped_credentials=0,
+        withdrawn_fingerprints=frozenset(),
+    ):
+        """All input parts share a read boundary. Only the last row carries the new replay checkpoint."""
+        with self.repo.core_transaction() as db:
+            latest = db.execute(
+                "SELECT max(id) FROM wiki_digests WHERE session_key=? AND branch=?", (key, branch)
+            ).fetchone()[0]
+            if (latest or 0) != cursor.row_id:
+                return False
+            for index, (claims, fingerprints, day, disposition) in enumerate(batches):
+                status = disposition or ("pending" if claims else "empty")
+                if claims and all(c.kind == "howto" for c in claims):
+                    status = "merged"
+                row = db.execute(
+                    "INSERT INTO wiki_digests(session_key,branch,start_offset,end_offset,file_identity,"
+                    "fingerprints,checkpoint,claims,model,created_at,day,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        key,
+                        branch,
+                        start,
+                        end,
+                        compact(identity),
+                        compact(sorted(fingerprints)),
+                        compact(checkpoint) if index == len(batches) - 1 else "{}",
+                        "[]",
+                        model,
+                        iso(stamp),
+                        day,
+                        status,
+                    ),
+                )
+                # Disjoint slots preserve a claim's short citation across passes and restarts.
+                if len(claims) > 40:
+                    raise ValueError("Too many claims in one digest")
+                assert row.lastrowid is not None
+                digest_id = row.lastrowid
+                items = [replace(c, id=f"c{(digest_id - 1) * 40 + n}").wire() for n, c in enumerate(claims, 1)]
+                db.execute("UPDATE wiki_digests SET claims=? WHERE id=?", (compact(items), digest_id))
+            still_allowed()
+            if cursor.retries:
+                covered = cursor.seen.union(withdrawn_fingerprints, *(fps for _, fps, _, _ in batches))
+                db.executemany(
+                    "UPDATE wiki_digests SET status='retried' WHERE id=? AND status='digest_retry'",
+                    [(rid,) for rid, fps in cursor.retries.items() if fps <= covered],
+                )
+            self._count_dropped(db, "digest", dropped_credentials)
+            self._complete(db, key, observed, complete=complete)
+        return True
+
+    def pending(self):
+        with self.repo.core_transaction(write=False) as db:
+            return [
+                dict(r)
+                for r in db.execute("SELECT id,day,claims FROM wiki_digests WHERE status='pending' ORDER BY day,id")
+            ]
+
+    def _sync_merge_model(self, db, model):
+        """Return the pinned retry blocks, including the single block stored by older writers."""
+        retry = self._meta(db, "wiki_merge_retry", {})
+        if retry and retry["model"] != model:
+            db.execute("UPDATE wiki_digests SET status='pending' WHERE status='merge_skipped'")
+            db.execute("DELETE FROM memory_meta WHERE key='wiki_merge_retry'")
+            return []
+        legacy = retry.get("ids", [])
+        return retry.get("blocks", [legacy] if legacy else [])
+
+    def _remove_merge_retry(self, db, model, ids):
+        blocks = self._sync_merge_model(db, model)
+        if ids in blocks:
+            blocks.remove(ids)
+            self._set(db, "wiki_merge_retry", {"model": model, "blocks": blocks})
+
+    def requeue_digest(self, model):
+        with self.repo.core_transaction() as db:
+            db.execute(
+                "UPDATE wiki_session_work SET complete=0,error='',retry_at=0 WHERE (session_key,branch) IN "
+                "(SELECT session_key,branch FROM wiki_digests WHERE status='skipped_invalid' AND model!=?)",
+                (model,),
+            )
+            db.execute(
+                "UPDATE wiki_digests SET status='digest_retry' WHERE status='skipped_invalid' AND model!=?", (model,)
+            )
+
+    def requeue_merge(self, model):
+        with self.repo.core_transaction() as db:
+            self._sync_merge_model(db, model)
+
+    def pending_for_merge(self, model=None):
+        with self.repo.core_transaction() as db:
+            blocks = self._sync_merge_model(db, model) if model is not None else []
+            retry = {digest_id: tuple(block) for block in blocks for digest_id in block}
+            db.execute(
+                "UPDATE wiki_digests SET status='merged' WHERE status='pending' AND NOT EXISTS ("
+                "SELECT 1 FROM json_each(claims) WHERE json_extract(value,'$.kind')!='howto')"
+            )
+            rows = [
+                {**dict(r), "retry": retry.get(r["id"], ())}
+                for r in db.execute("SELECT id,day,claims FROM wiki_digests WHERE status='pending' ORDER BY day,id")
+            ]
+            # Keep each retry block together at the position of its earliest digest.
+            if retry:
+                order = {row["id"]: index for index, row in enumerate(rows)}
+
+                def position(row):
+                    first = row["retry"][0] if row["retry"] else row["id"]
+                    return order.get(first, order[row["id"]])
+
+                rows.sort(key=position)
+            return rows
+
+    def snapshot(self, digests, *, only_page=None) -> Snapshot:
+        new = [_claim(raw) for d in digests for raw in json.loads(d["claims"]) if raw["kind"] != "howto"]
+        claims = {c.id: c for c in new}
+        heads = {}
+        projects = {}
+        with self.repo.core_transaction(write=False) as db:
+            for row in db.execute(
+                "SELECT * FROM memory_records WHERE kind='page' AND status='active' "
+                "AND (? IS NULL OR json_extract(metadata_json,'$.page.id')=?) ORDER BY created_at,id",
+                (only_page, only_page),
+            ):
+                record = self.repo._from_row(row)
+                page = record.metadata["page"]
+                heads[page["id"]] = record
+            refs = {cid for r in heads.values() for cid in page_claims(r.metadata["page"])}
+            source_ids = sorted({(int(cid[1:]) - 1) // 40 + 1 for cid in refs})
+            for row in db.execute(
+                "SELECT claims FROM wiki_digests WHERE id IN (SELECT value FROM json_each(?))", (compact(source_ids),)
+            ):
+                for raw in json.loads(row[0]):
+                    if raw["id"] in refs:
+                        claims[raw["id"]] = _claim(raw)
+            next_page = int(self._meta(db, "wiki_next_page", 1))
+        for record in heads.values():
+            page = record.metadata["page"]
+            if page["scope"] == "project":
+                projects[page["project"]] = record.metadata["workspace_key"]
+        names = {key: name for name, key in projects.items()}
+        for c in sorted(claims.values(), key=lambda c: (c.workspace, c.project, c.id)):
+            if not c.workspace:
+                continue
+            if c.workspace not in names:
+                name, n = c.project, 1
+                while name in projects:
+                    n += 1
+                    name = f"{c.project}#{n}"
+                projects[name] = c.workspace
+                names[c.workspace] = name
+            c.project = names[c.workspace]
+        wiki = Wiki(claims, projects, single_line_headings=True)
+        wiki.next_page = next_page
+        wiki.pages = {pid: {"active": True, "versions": [r.metadata["page"]]} for pid, r in heads.items()}
+        return Snapshot(wiki, heads, new)
+
+    @staticmethod
+    def _meta(db, key, default):
+        row = db.execute("SELECT value FROM memory_meta WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    @staticmethod
+    def _set(db, key, value):
+        db.execute(
+            "INSERT INTO memory_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, compact(value)),
+        )
+
+    @staticmethod
+    def _index_citations(db, record):
+        ids = {r["archive_message_id"] for r in record.metadata["citations"] if "archive_message_id" in r}
+        db.executemany(
+            "INSERT INTO wiki_citations(page_id,archive_message_id) VALUES(?,?)",
+            [(record.record_id, i) for i in sorted(ids)],
+        )
+
+    def _count_dropped(self, db, stage, count):
+        if count:
+            key = "wiki_dropped_credential_claims:" + stage
+            self._set(db, key, self._meta(db, key, 0) + count)
+
+    def _remove_unsafe_claims(self, db, snapshot, digests):
+        if snapshot.dropped:
+            for row in digests:
+                claims = [c for c in json.loads(row["claims"]) if c["id"] not in snapshot.dropped]
+                db.execute("UPDATE wiki_digests SET claims=? WHERE id=?", (compact(claims), row["id"]))
+            self._count_dropped(db, "merge", len(snapshot.dropped))
+
+    def consume_filtered(self, snapshot, digests, model, still_allowed):
+        with self.repo.core_transaction() as db:
+            ids = [d["id"] for d in digests]
+            changed = db.execute(
+                "UPDATE wiki_digests SET status='merged' WHERE status='pending' AND id IN (SELECT value FROM json_each(?))",
+                (compact(ids),),
+            )
+            if changed.rowcount != len(digests):
+                raise ValueError("Digest selection changed")
+            self._remove_unsafe_claims(db, snapshot, digests)
+            if digests[0].get("retry"):
+                self._remove_merge_retry(db, model, ids)
+            still_allowed()
+
+    def check_heads(self, snapshot, pages):
+        with self.repo.core_transaction(write=False) as db:
+            return {p: page_conflict(db, snapshot.heads[p]) for p in pages}
+
+    def apply_pass(self, snapshot, digests, operations, *, model, started, finished, still_allowed,
+                   repaired=frozenset(), diagnostics=None, recovery=None, dropped_operations=0):
+        ids = [d["id"] for d in digests]
+        heads = dict(snapshot.heads)
+        log = []
+        blocked = set()
+        with self.repo.core_transaction() as db:
+            if recovery is not None:
+                recovery.validate_in(db)
+            else:
+                count = db.execute(
+                    "SELECT count(*) FROM wiki_digests WHERE status='pending' AND id IN (SELECT value FROM json_each(?))",
+                    (compact(ids),),
+                ).fetchone()[0]
+                if not ids or count != len(ids):
+                    raise ValueError("Digest selection changed")
+            pid = db.execute(
+                "INSERT INTO wiki_passes(started_at,finished_at,model,digest_ids,operations,status) "
+                "VALUES(?,?,?,?,?,'done')",
+                (iso(started), iso(finished), model, compact(ids), "[]"),
+            ).lastrowid
+            assert pid is not None
+            edits = snapshot.wiki.apply(operations, snapshot.new, local_day(finished), pid)
+            next_page = self._meta(db, "wiki_next_page", 1)
+            for index, edit in enumerate(edits):
+                repair_mark = {"repaired": True} if index in repaired else {}
+                if diagnostics and index in diagnostics:
+                    repair_mark["version_check"] = diagnostics[index]
+                if "skipped" in edit:
+                    before = heads.get(edit.get("page"))
+                    if before and (conflict := page_conflict(db, before)):
+                        edit["cause"] = conflict
+                    log.append(
+                        {
+                            **edit,
+                            **repair_mark,
+                            "title": before.metadata["title"] if before else edit.get("title", ""),
+                            "before": before.record_id if before else None,
+                            "after": None,
+                        }
+                    )
+                    continue
+                page, action = edit["page"], edit["op"]
+                logical = page["id"]
+                before = heads.get(logical)
+                entry = {
+                    "op": action,
+                    "page": logical,
+                    "title": page["title"],
+                    "before": before.record_id if before else None,
+                    "after": None,
+                    **repair_mark,
+                }
+                log.append(entry)
+                if action == "create":
+                    conflict = "" if before is None and int(logical[1:]) >= next_page else "stale_snapshot"
+                else:
+                    conflict = page_conflict(db, before) if before else "page_deleted"
+                if logical in blocked or conflict:
+                    entry["skipped"] = "expected_content"
+                    entry["cause"] = conflict or "concurrent_change"
+                    entry["cites"] = sorted_claim_ids(page_claims(page))
+                    blocked.add(logical)
+                    continue
+                if before is not None:
+                    db.execute("DELETE FROM wiki_citations WHERE page_id=?", (before.record_id,))
+                    entry["prior_until"] = before.valid_until
+                    entry["prior_pass"] = before.metadata.get("pass_id")
+                if action == "retire":
+                    assert before is not None
+                    db.execute(
+                        "UPDATE memory_records SET status='expired',valid_until=?,metadata_json=? WHERE id=?",
+                        (iso(finished), compact({**before.metadata, "pass_id": pid}), before.record_id),
+                    )
+                    entry["written_hash"] = sha256(before.content.encode()).hexdigest()
+                    entry["reason"] = edit["reason"]
+                    heads.pop(logical)
+                    continue
+                workspace = snapshot.wiki.projects[page["project"]] if page["scope"] == "project" else ""
+                meta = {
+                    "origin": "wiki",
+                    "title": page["title"],
+                    "summary": page["summary"],
+                    "page_type": page["kind"],
+                    "scope": page["scope"],
+                    "workspace_key": workspace,
+                    "citations": _citations(page, snapshot.wiki.claims),
+                    "pass_id": pid,
+                    "page": page,
+                }
+                content = render(page, snapshot.wiki.claims)
+                if before is None:
+                    after = self.repo.add(kind="page", content=content, metadata=meta, _db=db)
+                    next_page = int(logical[1:]) + 1
+                else:
+                    after = self.repo.supersede(
+                        before.record_id,
+                        content=content,
+                        metadata=meta,
+                        expected_content=before.content,
+                        include_pages=True,
+                        _db=db,
+                    )
+                heads[logical] = after
+                entry["after"] = after.record_id
+                entry["written_hash"] = sha256(after.content.encode()).hexdigest()
+                self._index_citations(db, after)
+            if dropped_operations:
+                log.append({"op": "invalid", "skipped": "credential", "count": dropped_operations,
+                            "before": None, "after": None})
+            if any("cites" in item for item in log):
+                used = {cid for record in heads.values() for cid in page_claims(record.metadata["page"])}
+                lost = {claim.id for claim in snapshot.new} - used
+                for item in log:
+                    if "cites" in item:
+                        item["lost"] = [cid for cid in item["cites"] if cid in lost]
+            state = pass_state(log)
+            db.execute("UPDATE wiki_passes SET operations=?,status=? WHERE id=?", (compact(log), state, pid))
+            if recovery is not None:
+                recovery.finish_in(db, pid, log)
+            else:
+                self._remove_unsafe_claims(db, snapshot, digests)
+                self._set(db, "wiki_next_page", next_page)
+                if state in {"done", "partial"}:
+                    self._set(db, "wiki_last_success", local_day(finished))
+                db.execute(
+                    "UPDATE wiki_digests SET status='merged',pass_id=? WHERE id IN (SELECT value FROM json_each(?))",
+                    (pid, compact(ids)),
+                )
+                if digests[0].get("retry"):
+                    self._remove_merge_retry(db, model, ids)
+            still_allowed()
+        return pid, log
+
+    def failed_pass(
+        self, digests, model, started, finished, kind, code, *, invalid=False,
+        backoff=True, http=None, request="", still_allowed=None,
+    ):
+        ids = [d["id"] for d in digests]
+        with self.repo.core_transaction() as db:
+            db.execute(
+                "INSERT INTO wiki_passes(started_at,finished_at,model,digest_ids,operations,status,error_type,error_code) "
+                "VALUES(?,?,?,?,?,'failed',?,?)",
+                (iso(started), iso(finished), model, compact(ids), "[]", kind, code),
+            )
+            if invalid:
+                blocks = self._sync_merge_model(db, model)
+                if ids in blocks:
+                    db.execute(
+                        "UPDATE wiki_digests SET status='merge_skipped' WHERE status='pending' "
+                        "AND id IN (SELECT value FROM json_each(?))",
+                        (compact(ids),),
+                    )
+                    blocks.remove(ids)
+                else:
+                    blocks.append(ids)
+                self._set(db, "wiki_merge_retry", {"model": model, "blocks": blocks})
+            self._record_failure(db, finished, kind, code, stage="merge", backoff=backoff, http=http, request=request)
+            if still_allowed:
+                still_allowed()
+
+    def undo(self, pass_id: int, stamp: float):
+        with self.repo.core_transaction() as db:
+            if db.execute("SELECT 1 FROM wiki_recovery_items WHERE source_pass=? AND state='recovered'",
+                          (pass_id,)).fetchone():
+                raise ValueError("请先撤销该批关联的 Wiki 恢复。")
+            recovery = db.execute("SELECT 1 FROM wiki_recovery_items WHERE pass_id=?", (pass_id,)).fetchone()
+            skipped = self.undo_in(db, pass_id, stamp)
+            if recovery and skipped:
+                raise ValueError("恢复后页面有变化，不能安全撤销。")
+            return skipped
+
+    def undo_in(self, db, pass_id: int, stamp: float):
+        skipped = []
+        with self.repo._write_connection(db):
+            row = db.execute("SELECT operations,status FROM wiki_passes WHERE id=?", (pass_id,)).fetchone()
+            if not row or row["status"] not in ("done", "partial", "recoverable", "rejected"):
+                raise ValueError("This wiki pass is not available for undo.")
+            for edit in reversed(json.loads(row["operations"])):
+                if "skipped" in edit:
+                    continue
+                logical = edit["page"]
+                if logical in skipped:
+                    continue
+                action = edit["op"]
+                target = edit["before"] if action == "retire" else edit["after"]
+                current = db.execute("SELECT * FROM memory_records WHERE id=? AND kind='page'", (target,)).fetchone()
+                previous = (
+                    db.execute("SELECT * FROM memory_records WHERE id=? AND kind='page'", (edit["before"],)).fetchone()
+                    if action == "update"
+                    else None
+                )
+                if (
+                    not current
+                    or current["status"] != ("expired" if action == "retire" else "active")
+                    or json.loads(current["metadata_json"]).get("pass_id") != pass_id
+                    or sha256(current["content"].encode()).hexdigest() != edit["written_hash"]
+                    or (action == "update" and (not previous or previous["status"] != "superseded"))
+                ):
+                    skipped.append(logical)
+                    continue
+                if action != "retire":
+                    db.execute("DELETE FROM wiki_citations WHERE page_id=?", (target,))
+                    db.execute(
+                        "UPDATE memory_records SET status='expired',valid_until=? WHERE id=?", (iso(stamp), target)
+                    )
+                if action != "create":
+                    restored = current if action == "retire" else previous
+                    assert restored is not None
+                    prior = self.repo._from_row(restored)
+                    meta = {**prior.metadata, "pass_id": edit["prior_pass"]}
+                    db.execute(
+                        "UPDATE memory_records SET status='active',valid_until=?,metadata_json=? WHERE id=?",
+                        (edit["prior_until"], compact(meta), prior.record_id),
+                    )
+                    self._index_citations(db, prior)
+            db.execute("UPDATE wiki_digests SET status='undone' WHERE pass_id=?", (pass_id,))
+            db.execute("UPDATE wiki_recovery_items SET state='rolled_back',reason='undo' WHERE pass_id=?",
+                       (pass_id,))
+            db.execute("UPDATE wiki_passes SET status='undone' WHERE id=?", (pass_id,))
+        return skipped
+
+    def pages(self):
+        return current_pages(self.repo)
+
+    def forget_page(self, page_id: str, stamp: float, *, workspace_key: str | None = None) -> MemoryRecord | None:
+        with self.repo.core_transaction() as db:
+            record = current_page_in(db, page_id, workspace_key=workspace_key)
+            if record is None:
+                return None
+            db.execute(
+                "UPDATE memory_records SET status='forgotten',valid_until=? WHERE id=?",
+                (iso(stamp), record.record_id),
+            )
+            db.execute("DELETE FROM wiki_citations WHERE page_id=?", (record.record_id,))
+            return record
+
+    def history(self, limit=10):
+        with self.repo.core_transaction(write=False) as db:
+            history = []
+            for r in db.execute("SELECT * FROM wiki_passes ORDER BY id DESC LIMIT ?", (limit,)):
+                ops = json.loads(r["operations"])
+                state = pass_state(ops) if r["status"] == "done" else r["status"]
+                history.append({**dict(r), "operations": ops, "status": state})
+            return history
+
+    def summary(self, today):
+        with self.repo.core_transaction(write=False) as db:
+            totals = {
+                name: db.execute(sql).fetchone()[0]
+                for name, sql in {
+                    "pages": "SELECT count(*) FROM memory_records WHERE kind='page' AND status='active'",
+                    "pending": "SELECT count(*) FROM wiki_digests WHERE status='pending'",
+                    "merge_skipped": "SELECT count(*) FROM wiki_digests WHERE status='merge_skipped'",
+                    "digest_last": "SELECT max(created_at) FROM wiki_digests",
+                    "merge_last": "SELECT max(finished_at) FROM wiki_passes",
+                }.items()
+            }
+            for stage in ("digest", "merge"):
+                totals[stage + "_last"] = max(totals[stage + "_last"] or "", self._meta(db, "wiki_last_" + stage, ""))
+            totals["last_error"] = self._meta(db, "wiki_last_error", {})
+            totals["budget"] = self._meta(db, "wiki_budget:" + today, {})
+            legacy = self._meta(db, "wiki_backoff", {})
+            totals["backoffs"] = {
+                stage: self._meta(db, "wiki_backoff:" + stage, legacy) for stage in ("digest", "merge")
+            }
+            totals["backoff"] = max(totals["backoffs"].values(), key=lambda item: item.get("until", 0))
+            totals["deferred"] = {
+                stage: self._meta(db, "wiki_deferred:" + stage, 0) for stage in ("digest", "merge")
+            }
+            dropped = {
+                stage: self._meta(db, "wiki_dropped_credential_claims:" + stage, 0) for stage in ("digest", "merge")
+            }
+            totals["dropped_by_stage"] = dropped
+            totals["dropped_credential_claims"] = sum(dropped.values())
+            totals["last_success"] = self._meta(db, "wiki_last_success", "")
+        return totals
+
+    def note_deferred(self, stage, count):
+        key = "wiki_deferred:" + stage
+        with self.repo.core_transaction() as db:
+            if self._meta(db, key, 0) != count:
+                self._set(db, key, count)
+
+    def available(self, stage, day, limit):
+        with self.repo.core_transaction(write=False) as db:
+            return limit - self._meta(db, "wiki_budget:" + day, {}).get(stage, {}).get("requests", 0)
+
+    def reserve(self, stage, day, limit, stamp, *, held=0, recovery_id=None):
+        key = "wiki_budget:" + day
+        with self.repo.core_transaction() as db:
+            budget = self._meta(db, key, {})
+            usage = budget.setdefault(stage, {"requests": 0, "costs": {}, "unknown": 0})
+            if recovery_id is not None:
+                run = db.execute("SELECT * FROM wiki_recovery_runs WHERE id=? AND state='running'",
+                                 (recovery_id,)).fetchone()
+                if stage != "merge" or not run:
+                    return False
+                if day == run["day"]:
+                    limit = run["ceiling"]
+            if usage["requests"] + held >= limit:
+                return False
+            self._set(db, "wiki_last_" + stage, iso(stamp))
+            usage["requests"] += 1
+            if recovery_id is not None:
+                db.execute("UPDATE wiki_recovery_runs SET requests=requests+1 WHERE id=?", (recovery_id,))
+            self._set(db, key, budget)
+        return True
+
+    def unreserve(self, stage, day, *, recovery_id=None):
+        key = "wiki_budget:" + day
+        with self.repo.core_transaction() as db:
+            budget = self._meta(db, key, {})
+            budget[stage]["requests"] -= 1
+            if recovery_id is not None:
+                db.execute("UPDATE wiki_recovery_runs SET requests=requests-1 WHERE id=?", (recovery_id,))
+            self._set(db, key, budget)
+
+    def account(self, stage, day, cost, currency, unknown):
+        key = "wiki_budget:" + day
+        with self.repo.core_transaction() as db:
+            budget = self._meta(db, key, {})
+            usage = budget[stage]
+            if cost is not None:
+                costs = usage["costs"]
+                costs[currency] = costs.get(currency, 0.0) + cost
+            usage["unknown"] += int(unknown)
+            self._set(db, key, budget)
+
+    def _record_failure(self, db, stamp, error, code, *, stage, backoff, http=None, request=""):
+        self._set(db, "wiki_last_error", {"error": error, "code": code})
+        if backoff:
+            key = "wiki_backoff:" + stage if stage else "wiki_backoff"
+            prior = self._meta(db, key, self._meta(db, "wiki_backoff", {}))
+            streak = min(3, prior.get("streak", 0) + 1)
+            self._set(
+                db,
+                key,
+                {
+                    "streak": streak,
+                    "http": http,
+                    "request": request,
+                    "until": stamp + (600, 3600, 21600)[streak - 1],
+                    "error": error,
+                    "code": code,
+                },
+            )
+
+    def fail(self, stamp, error, code="", *, stage=None, backoff=True, http=None, request=""):
+        with self.repo.core_transaction() as db:
+            self._record_failure(db, stamp, error, code, stage=stage, backoff=backoff, http=http, request=request)
+
+    def success(self, stage):
+        with self.repo.core_transaction() as db:
+            # An old global cooldown has no stage information. Carry its remaining
+            # deadline to the other stage only, then use separate records thereafter.
+            legacy = self._meta(db, "wiki_backoff", {})
+            if legacy:
+                other = "merge" if stage == "digest" else "digest"
+                db.execute(
+                    "INSERT OR IGNORE INTO memory_meta(key,value) VALUES(?,?)",
+                    ("wiki_backoff:" + other, compact(legacy)),
+                )
+                db.execute("DELETE FROM memory_meta WHERE key='wiki_backoff'")
+            db.execute("DELETE FROM memory_meta WHERE key=?", ("wiki_backoff:" + stage,))
+
+    def clear_request(self, request):
+        # A manual request issued during this scan belongs to the next run.
+        with self.repo.core_transaction() as db:
+            db.execute("DELETE FROM memory_meta WHERE key='wiki_requested' AND value=?", (request,))

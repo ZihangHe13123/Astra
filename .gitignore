@@ -16,6 +16,7 @@ nul
 *.pyo
 .DS_Store
 .astra/
+.astra-workspaces/
 !.astra/
 .astra/*
 !.astra/skills/

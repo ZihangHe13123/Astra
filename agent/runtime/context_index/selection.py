@@ -114,19 +114,23 @@ def score_candidate(
     return score + 0.12 * (2 - tier) + utility, passed
 
 
-def select_rows(
+def score_pool(
     session_result: SourceResult,
     activity_result: SourceResult,
     plan: QueryPlan | None = None,
     memory_result: SourceResult | None = None,
     config: RetrievalConfig | None = None,
-) -> tuple[RecommendationCandidate, ...]:
-    """Select zero to four complementary records across all eligible sources."""
+) -> tuple[tuple[RecommendationCandidate, float], ...]:
+    """Rank the eligible candidates before truncating the shared pool."""
     if plan is not None and not plan.should_recall:
         return ()
     config = config or resolve_retrieval_config(plan, os.environ)
     lexical = LexicalQuery.from_text(plan.query, use_switches=True) if plan else None
     sources = {"session": session_result, "activity": activity_result, "memory": memory_result}
+    path = fusion_path(config, *sources.values())
+    pages = memory_result.pages if memory_result is not None else None
+    sources["page"] = pages
+    page_path = fusion_path(config, pages)
     lexicals = {name: result.lexical if result and result.lexical is not None else lexical
                 for name, result in sources.items()}
     lexicals["habit"] = lexicals["activity"]
@@ -145,7 +149,7 @@ def select_rows(
         if result is None:
             continue
         channels = [("lexical", result.relevance)]
-        if recent:
+        if recent and source_name != "page":
             channels.append(("recent", result.recency))
         for channel, values in channels:
             if lexical is not None and lexical.anchors:
@@ -155,7 +159,7 @@ def select_rows(
                 values = tuple(item for item in values if lexical.matches_anchors(
                     item.private_text or item.description, semantic=_vector_only(item)))
             for rank, item in enumerate(sorted(values, key=_order)[:40], 1):
-                if item.source != source_name:
+                if item.source != ("memory" if source_name == "page" else source_name):
                     continue
                 if not item.description.strip() or not isfinite(item.timestamp):
                     continue
@@ -181,19 +185,50 @@ def select_rows(
                 if (text_features(plan.query) & text_features(habit.description)
                         and (lexical is None or lexical.matches_anchors(habit.description))):
                     pool.append(replace(habit, channel_ranks=(("habit", 1),), reason="inferred"))
-    path = fusion_path(config, *sources.values())
-    relevance: dict[tuple[str, str, int], float] = {}
     candidates = []
     for item in fuse_candidates(tuple(pool)):
-        value, passed = score_candidate(item, sources.get(item.source), lexicals[item.source], config, path)
+        domain = "page" if item.source == "memory" and item.topic_key == "page" else item.source
+        value, passed = score_candidate(item, sources.get(domain), lexicals[domain], config,
+                                        page_path if domain == "page" else path)
         if passed:
-            relevance[_key(item)] = value
-            candidates.append(item)
-    candidates.sort(key=lambda item: (-relevance[_key(item)], _key(item)))
-    candidates = candidates[:_POOL_LIMIT]
+            candidates.append((item, value))
+    return tuple(sorted(candidates, key=lambda pair: (-pair[1], _key(pair[0]))))
+
+
+def rank_pages(result: SourceResult, plan: QueryPlan, config: RetrievalConfig) -> SourceResult:
+    """Apply the same scoring rules within the independent page channels."""
+    absent = SourceResult("absent")
+    ranked = score_pool(absent, absent, plan, SourceResult("absent", pages=result), config)
+    return replace(result, relevance=tuple(item for item, _ in ranked[:3]))
+
+
+class SelectedRows(tuple[RecommendationCandidate, ...]):
+    """Tuple of selected candidates with the fold count for this build."""
+
+    folded_by_page: int
+
+    def __new__(cls, rows: list[RecommendationCandidate], folded_by_page: int):
+        result = super().__new__(cls, rows)
+        result.folded_by_page = folded_by_page
+        return result
+
+
+def select_rows(
+    session_result: SourceResult,
+    activity_result: SourceResult,
+    plan: QueryPlan | None = None,
+    memory_result: SourceResult | None = None,
+    config: RetrievalConfig | None = None,
+) -> tuple[RecommendationCandidate, ...]:
+    """Select complementary records across all eligible sources."""
+    ranked = score_pool(session_result, activity_result, plan, memory_result, config)[:_POOL_LIMIT]
+    candidates = [item for item, _ in ranked]
+    relevance = {_key(item): value for item, value in ranked}
     features = {_key(item): text_features(item.private_text or item.description) for item in candidates}
     chosen: list[RecommendationCandidate] = []
     seen: set[str] = set()
+    cited: set[int] = set()
+    folded = 0
     limit = min(6, max(0, plan.max_items)) if plan else 4
     while candidates and len(chosen) < limit:
 
@@ -213,6 +248,11 @@ def select_rows(
             len(words & features[_key(other)]) / max(1, len(words | features[_key(other)])) >= 0.88 for other in chosen
         ):
             continue
+        if item.locator.kind == "session_message" and item.locator.secondary in cited:
+            folded += 1
+            continue
         seen.add(normalized)
+        if item.source == "memory" and item.topic_key == "page":
+            cited.update(item.cited_messages)
         chosen.append(replace(item, slot=f"R{len(chosen) + 1}"))
-    return tuple(chosen)
+    return SelectedRows(chosen, folded)

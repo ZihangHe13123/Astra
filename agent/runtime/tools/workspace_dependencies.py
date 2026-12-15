@@ -37,11 +37,14 @@ def workspace_dependencies(backend: Path | None = None) -> dict:
         return {'status': 'unavailable', 'reason': str(exc)}
 
 
-def register_workspace_dependency_tools(registry: ToolRegistry) -> None:
+def register_workspace_dependency_tools(registry: ToolRegistry, *, backend: Path | None = None) -> None:
+    root = backend or Path(__file__).resolve().parents[3]
+    if not (root / "desktop-installation.json").is_file():
+        return
     registry.register(ToolDef(
         name='load_workspace_dependencies',
         description='Read the bundled desktop Python interpreter, library directory and exact package versions for document, spreadsheet and PDF work. Returns explicit unavailable state on source installations. Does not install dependencies or modify the workspace.',
         parameters={'type': 'object', 'properties': {}, 'additionalProperties': False},
-        fn=lambda: json.dumps(workspace_dependencies(), ensure_ascii=False),
+        fn=lambda: json.dumps(workspace_dependencies(root), ensure_ascii=False),
         risk='read', approval='never', sandboxed=False, group='documents', strict_schema=True,
     ))

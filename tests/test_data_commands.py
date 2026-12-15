@@ -102,6 +102,49 @@ def present(home: Path) -> set[str]:
     return {path.relative_to(home).as_posix() for path in home.rglob("*") if path.is_file()}
 
 
+def test_desktop_personal_workspace_migrates_once_and_data_commands_cover_both_locations(tmp_path):
+    home = tmp_path / "state"
+    seed(home).close()
+    env = environment(home)
+    code, prepared = data(env, "prepare-personal")
+    workspace = Path(prepared["workspace"])
+    assert code == 0 and not workspace.is_relative_to(home.resolve())
+    note = workspace / "notes" / "plan.md"
+    upload = workspace / "uploads" / "2026-11-07" / "101500-abc123-照片.jpg"
+    assert note.read_text() == PERSONAL["personal/notes/plan.md"]
+    assert upload.read_text() == "jpg"
+    assert not (workspace / ".env").exists() and not (workspace / ".astra").exists()
+    assert not (workspace / "keys" / "server.pem").exists()
+    assert (home / "personal/notes/plan.md").read_text() == note.read_text()
+    assert (home / "personal/.env").read_text() == PERSONAL["personal/.env"]
+    note.write_text("edited")
+    assert data(env, "prepare-personal") == (0, prepared)
+    assert note.read_text() == "edited"
+
+    out = tmp_path / "export.zip"
+    assert data(env, "export", "--out", str(out))[0] == 0
+    with zipfile.ZipFile(out) as archive:
+        assert archive.read("astra-export/personal/notes/plan.md") == b"edited"
+    root = install_root(tmp_path)
+    assert data(env, "wipe", "--confirm", "清除", "--root", str(root), "--personal-files")[0] == 0
+    assert not note.exists() and not (home / "personal/notes/plan.md").exists()
+    assert not upload.exists() and not (home / "personal/uploads").exists()
+    assert (home / ".env").read_text() == KEPT[".env"]
+    assert data(env, "prepare-personal") == (0, prepared) and not note.exists()
+
+
+def test_desktop_personal_workspace_does_not_take_over_an_existing_folder(tmp_path):
+    home = tmp_path / "state"
+    home.mkdir()
+    sibling = tmp_path / "state-workspaces"
+    sibling.mkdir()
+    existing = sibling / "notes"
+    existing.write_text("existing content")
+    code, result = data(environment(home), "prepare-personal")
+    assert code == 1 and "已被占用" in result["error"]
+    assert list(sibling.iterdir()) == [existing] and existing.read_text() == "existing content"
+
+
 def test_export_holds_the_persons_data_consistently_and_no_credentials(tmp_path):
     home = tmp_path / "home"
     live = seed(home)

@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .delivery import ThreadRecord
+from .store import personal_result
 
 
 def thread_text(title: str, body: str) -> str:
@@ -25,8 +26,21 @@ def thread_recorder(agent: Any, turn_lock: asyncio.Lock, send: Callable[[dict], 
             return False
         # Held only between turns: a channel turn swaps the agent's conversation under this same lock.
         async with turn_lock:
-            agent.context.add_assistant(thread_text(title, body))
+            personal = personal_result(push.get("spec", {}))
+            text = body if personal and push["spec"].get("assistance") else thread_text(title, body)
+            key = "followup:" + push["run_id"]
+            if personal:
+                if any(m.get("provenance") == key for m in agent.context.messages):
+                    return True
+                agent.context.add_assistant_raw({"role": "assistant", "content": text, "provenance": key})
+            else:
+                agent.context.add_assistant(text)
             await agent.context.save_async()
+        if personal:
+            send({"type": "job_result", "title": title, "text": text, "personal_result": True,
+                  **({"already_read": True} if push.get("already_read") else {}),
+                  "job_id": push["job_id"], "run_id": push["run_id"], "state": push["run_state"]})
+            return True
         send({"type": "job_result", "title": title, "text": body, "job_id": push["job_id"],
               "run_id": push["run_id"], "state": push["run_state"]})
         return True

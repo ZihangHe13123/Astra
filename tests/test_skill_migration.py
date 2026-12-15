@@ -8,6 +8,7 @@ from agent.runtime.skill_learning import LearnedSkills
 from agent.runtime.skill_migration import migrate_legacy
 from agent.runtime.skills import SkillStore
 from test_skill_origins import skill
+from tests.descriptor_probe import collection_paused, descriptors_open_on, requires_descriptor_listing
 from tests.learning_fixtures import stage_legacy_proposal
 
 
@@ -47,6 +48,20 @@ def test_migration_preserves_user_files_history_and_supports_repeat_and_undo(tmp
     assert learned._state()["legacy_migrations"] == {}
     assert learned.skills.view("manual") == original and store.list() == rows
     assert migrate_legacy(store, learned)["imported"] == 2
+
+
+@requires_descriptor_listing
+def test_migration_leaves_the_learning_database_and_its_backup_closed(tmp_path):
+    # The migration runs inside the long-lived backend when the person asks for it.
+    store = LearningStore(tmp_path / "learning.db")
+    learned = LearnedSkills(SkillStore(tmp_path / "skills"))
+    stage_legacy_proposal(store, "prior", "observation", {"content": "One old machine observation"}, "History")
+    with collection_paused():
+        result = migrate_legacy(store, learned)
+        held = (descriptors_open_on(store.path), descriptors_open_on(result["backup"]))
+
+    assert (result["imported"], result["history_only"], result["remaining"]) == (0, 1, 0)
+    assert held == (0, 0)
 
 
 def test_nonmatching_patch_stays_unmigrated_and_original_is_safe(tmp_path):

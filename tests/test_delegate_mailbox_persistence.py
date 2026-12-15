@@ -6,6 +6,7 @@ from agent.runtime.tools.delegate import (
     DelegateMailbox,
     DelegateMailboxStore,
 )
+from tests.descriptor_probe import collection_paused, descriptors_open_on, requires_descriptor_listing
 
 
 class FakeManager:
@@ -54,6 +55,26 @@ def test_delegate_completion_survives_mailbox_recreation_and_delivers_once(tmp_p
         assert restarted_again.drain_for("new-owner", "session-1") == []
 
     asyncio.run(scenario())
+
+
+@requires_descriptor_listing
+def test_mailbox_store_releases_the_database_after_every_operation(tmp_path):
+    # A long-lived host keeps one store for days, so each operation must release the database itself.
+    path = tmp_path / "tasks.db"
+    with collection_paused():
+        store = DelegateMailboxStore(path)
+        for index in range(3):
+            store.upsert("owner-1", {"process_id": f"process-{index}", "session_id": "session-1", "status": "completed"})
+        store.mark_delivered("owner-1", "process-0")
+        delivered = {row["process_id"]: row["delivered"] for row in store.rows()}
+        held_while_stored = descriptors_open_on(path)
+        store.delete_owner("owner-1")
+        remaining = store.rows()
+        held_after_delete = descriptors_open_on(path)
+
+    assert delivered == {"process-0": True, "process-1": False, "process-2": False}
+    assert remaining == []
+    assert (held_while_stored, held_after_delete) == (0, 0)
 
 
 def test_delegate_concurrency_gate_preserves_capacity_for_another_owner():

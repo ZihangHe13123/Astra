@@ -64,9 +64,11 @@ test("a typed command is answered from the status the backend reports back", () 
 test("the command palette offers the review settings in the desktop's language", () => {
   const commands = describeCommands(catalog, []);
   const items = suggestCommands(commands, "/memory consolidation", [], "work");
-  assert.deepEqual(items.map(item => item.value), [
-    "/memory consolidation", "/memory consolidation off", "/memory consolidation review", "/memory consolidation auto",
-    "/memory consolidation now"]);
+  for (const action of ["off", "review", "auto", "now", "status", "model", "reasoning off", "reasoning high", "allow", "revoke"]) {
+    assert.ok(items.some(item => item.value === "/memory consolidation " + action), action);
+  }
+  assert.equal(suggestCommands(commands, "/memory consolidation standing", [], "work")[0]?.value, "/memory consolidation standing-review");
+  assert.equal(suggestCommands(commands, "/memory consolidation allow", [], "work")[0]?.more, true);
   assert.equal(items.find(item => item.value === "/memory consolidation auto")?.label, "记忆整理：自动同意");
   assert.equal(suggestCommands(commands, "/memory prop", [], "work").find(item => item.value === "/memory proposals")?.label, "待审核的建议");
 });
