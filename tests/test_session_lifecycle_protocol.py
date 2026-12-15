@@ -1,4 +1,5 @@
 import json
+from collections import deque
 
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
 
@@ -11,9 +12,9 @@ def send(proc, value):
     proc.stdin.flush()
 
 
-def start(tmp_path, *, sessions_dir=None):
+def start(tmp_path, *, sessions_dir=None, stderr_tail=None):
     return _start_question_protocol_backend(
-        tmp_path, 9, "lifecycle_session", env_overrides={
+        tmp_path, 9, "lifecycle_session", stderr_tail=stderr_tail, env_overrides={
             "ASTRA_TUI_RESTART": "1",
             "ASTRA_CHANNEL_CONFIG": str(tmp_path / "no-channels.json"),
             "ASTRA_CONTEXT_INDEX_EMBEDDING": "off",
@@ -23,7 +24,9 @@ def start(tmp_path, *, sessions_dir=None):
 
 
 def test_real_backend_exits_only_after_ready_receipt_and_saves_session(tmp_path):
-    proc, _, _, wait_for = start(tmp_path)
+    # The protocol fixture already drains stderr while the backend is running.
+    stderr_tail = deque(maxlen=64)
+    proc, _, _, wait_for = start(tmp_path, stderr_tail=stderr_tail)
     try:
         wait_for(lambda e: e.get("type") == "startup_banner", timeout=30)
         send(proc, {"type": "command", "cmd": "/restart"})
@@ -36,7 +39,7 @@ def test_real_backend_exits_only_after_ready_receipt_and_saves_session(tmp_path)
         assert rejected["state"] == "awaiting_ack"
         assert proc.poll() is None
         send(proc, {"type": "restart_ack", "request_id": ready["request_id"]})
-        assert proc.wait(timeout=15) == RESTART_EXIT_CODE, proc.stderr.read()
+        assert proc.wait(timeout=15) == RESTART_EXIT_CODE, "".join(stderr_tail)
         store = SessionStore(tmp_path / "sessions/lifecycle_session.json")
         assert store.exists
         assert store.lifecycle_events()[-1]["type"] == "session_ended"
