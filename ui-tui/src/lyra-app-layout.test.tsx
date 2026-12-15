@@ -28,6 +28,7 @@ const settingsRoot=mkdtempSync(join(tmpdir(),"lyra-layout-"));
 mkdirSync(join(settingsRoot,".astra"));
 writeFileSync(join(settingsRoot,".astra","tui-settings.json"),JSON.stringify({theme:"lyra"}));
 process.env.AGENT_PROJECT_ROOT=settingsRoot;
+process.env.ASTRA_HOME=join(settingsRoot,".astra");
 test.after(()=>rmSync(settingsRoot,{recursive:true,force:true}));
 const { default: App } = await import("./app.js");
 class Input extends PassThrough { isTTY = true; setRawMode() {} ref() { return this; } unref() { return this; } }

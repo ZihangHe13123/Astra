@@ -5,7 +5,7 @@ import { documentSummary, type DocumentLine } from "./document-view.js";
 export interface ToolResultRecord {
   id: number;
   name: string;
-  /** What the call was asked to do, when the call was seen (a restored result has none). */
+  /** What the call was asked to do, as it was sent live or saved with the conversation. */
   arguments?: string;
   output: string;
   error: string;

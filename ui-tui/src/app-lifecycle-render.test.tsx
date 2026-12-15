@@ -3,6 +3,9 @@ import test from "node:test";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import React from "react";
 
@@ -36,6 +39,9 @@ childProcess.spawn = (() => { const child = new FakeChild(); children.push(child
 childProcess.execFile = (() => { throw new Error("render tests must never execute an installed Appshot helper"); }) as unknown as typeof childProcess.execFile;
 syncBuiltinESMExports();
 process.env.TUI_STARTUP_ANIMATION = "0";
+const settingsHome = mkdtempSync(join(tmpdir(), "astra-app-lifecycle-"));
+process.env.ASTRA_HOME = settingsHome;
+test.after(() => rmSync(settingsHome, { recursive: true, force: true }));
 const localDefinition = {
   command: "/fixture", label: "Fixture", description: "local fixture",
   ui: { brand: "FIXTURE MODE", exitLabel: "leave fixture", headerTag: "PRIVATE", idle: "FIXTURE OPEN", busy: "FIXTURE…", placeholder: "local input" },
@@ -58,6 +64,24 @@ async function setup(columns = 90, rows = 30, appshotClientFactory?: (consumer:a
   return { app, stdin, stdout, child: children.at(-1)!, frame: () => stdout.chunks.filter(screenChunk).map(stripAnsi).filter((chunk) => chunk.trim()).at(-1) ?? "", async key(value: string) { stdin.write(value); await settle(); }, async submit(value: string) { stdin.write(value); await settle(); stdin.write("\r"); await settle(); } };
 }
 async function tool(h: Awaited<ReturnType<typeof setup>>) { h.child.event({ type: "tool_result", name: "read_file", output: "detail line\n".repeat(20), error: "" }); await settle(); await h.key("\x0f"); assert.match(h.frame(), /Tool #1/); }
+
+test("Escape dismisses a highlighted search provider before Enter sends the command", async () => {
+  const h = await setup();
+  try {
+    await h.key("/search");
+    await h.key("\x1b[B");
+    assert.match(h.frame(), /Esc close/);
+    await h.key("\x1b");
+    assert.doesNotMatch(h.frame(), /Esc close/);
+    await h.key("\r");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/search" });
+
+    await h.key("/search");
+    await h.key("\x1b[B");
+    await h.key("\r");
+    assert.deepEqual(h.child.commands.at(-1), { type: "command", cmd: "/search exa" });
+  } finally { h.app.unmount(); }
+});
 
 test("double Escape belongs to the idle empty composer and cancellation leaves history untouched", async () => {
   const h = await setup(110, 35);

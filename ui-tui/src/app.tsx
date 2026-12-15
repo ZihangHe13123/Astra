@@ -1296,9 +1296,11 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         generationSessionIdRef.current = event.session_id;
         clearStreamingDisplay();
         closeToolDetails();
-        const restoredTools: ToolResultRecord[] = (event.tool_results ?? []).slice(-MAX_TOOL_RESULTS).map((result) => ({
+        const savedResults = (event.tool_results ?? []).slice(-MAX_TOOL_RESULTS);
+        const restoredTools: ToolResultRecord[] = savedResults.map((result) => ({
           id: ++toolResultIdRef.current,
           name: result.name,
+          arguments: typeof result.arguments === "string" || !result.arguments ? result.arguments : JSON.stringify(result.arguments),
           output: result.output,
           error: result.error,
           durationMs: result.duration_ms,
@@ -1307,59 +1309,70 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         }));
         toolResultsRef.current = restoredTools;
         setToolResults(restoredTools);
-        const visibleMessages = event.messages.filter(
-          (m: any) =>
-            m.role === "user" || m.role === "reasoning" || m.role === "assistant" || m.role === "system",
-        );
-        timeRailCursorRef.current.reset();
-        const decoratedMessages = visibleMessages.map((m: any, index: number) => {
-          const timestamp = typeof m.timestamp === "number"
-            && Number.isFinite(m.timestamp)
-            && m.timestamp > 0
-            ? m.timestamp * 1000
-            : undefined;
-          const rail = timelineVisibleRef.current
-            ? timeRailCursorRef.current.next(
-                m.role,
-                timestamp,
-                railLayout(m.role as Role),
-              )
-            : undefined;
-          return {
-            message: {
-              role: m.role,
-              content: m.content,
-              timestamp,
-              id: index + 1,
-            } as ChatMessage,
-            rail,
-          };
+        // Unplaced results stay accessible via /tool without inventing a transcript position.
+        const toolsAfter = new Map<string, ToolResultRecord[]>();
+        savedResults.forEach(({ after_message: place }, index) => {
+          if (typeof place !== "string") return;
+          const group = toolsAfter.get(place);
+          if (group) group.push(restoredTools[index]);
+          else toolsAfter.set(place, [restoredTools[index]]);
         });
-        // A restored conversation is spaced as a live one: the rail runs through a turn, and
-        // a clear line parts one turn from the next.
+
+        timeRailCursorRef.current.reset();
         const restoredFlow = new TranscriptFlow();
-        const spaced = decoratedMessages
-          .filter(({ message }) => message.role !== "reasoning" || showReasoningRef.current)
-          .map((entry) => {
-            const notice = entry.message.role === "system";
-            const item: FlowItem = notice ? noticeItem(entry.message.content) : entry.message.role as FlowItem;
-            const rail = notice && timelineVisibleRef.current
-              ? { ...railLayout("assistant"), label: "", kind: "relative" as const }
-              : entry.rail;
-            return { ...entry, rail, item, lead: restoredFlow.before(item) };
-          });
+        const spaced: (
+          | { kind: "message"; message: ChatMessage; rail?: TimeRail; lead: FlowGap }
+          | { kind: "tool"; tool: ToolResultRecord; first: boolean; rail?: TimeRail; lead: FlowGap }
+        )[] = [];
+        const appendCalls = (place: string) => {
+          for (const tool of toolsAfter.get(place) ?? []) {
+            const first = restoredFlow.previous !== "tool";
+            const rail = timelineVisibleRef.current ? { ...railLayout("tool"), label: "", kind: "relative" as const } : undefined;
+            spaced.push({ kind: "tool", tool, first, rail, lead: restoredFlow.before("tool") });
+          }
+        };
+
+        appendCalls("");
+        event.messages.forEach(({ id, role, content, timestamp: seconds }, index) => {
+          if (role === "user" || role === "system" || role === "reasoning" || (role === "assistant" && content?.trim())) {
+            const timestamp = typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
+              ? seconds * 1000 : undefined;
+            const rail = timelineVisibleRef.current
+              ? timeRailCursorRef.current.next(role, timestamp, railLayout(role)) : undefined;
+            if (role !== "reasoning" || showReasoningRef.current) {
+              const item = role === "system" ? noticeItem(content) : role;
+              spaced.push({
+                kind: "message", message: { role, content, timestamp, id: index + 1 },
+                rail: role === "system" && timelineVisibleRef.current
+                  ? { ...railLayout("assistant"), label: "", kind: "relative" } : rail,
+                lead: restoredFlow.before(item),
+              });
+            }
+          }
+          // Calls keep their place even if a wordless or hidden message adds no lines.
+          if (id) appendCalls(id);
+        });
         const restored = restoreRecentHistory(
           spaced,
           MAX_RESTORED_RENDER_LINES,
-          ({ message, rail, lead }) => [
-            ...flowGapLines(lead, `${message.id}-lead`),
+          (piece) => piece.kind === "tool" ? [
+            ...flowGapLines(piece.lead, `tool-${piece.tool.id}-lead`),
+            ...toolResultLines(
+              { ...piece.tool, note: documentSummary(piece.tool) ?? imageSearchSummary(piece.tool) ?? undefined },
+              columns,
+              runtimeMode,
+              piece.first,
+              piece.rail,
+            ),
+          ] : [
+            ...flowGapLines(piece.lead, `${piece.message.id}-lead`),
             ...messageToLines(
-              message,
+              piece.message,
               columns,
               showReasoningRef.current,
               runtimeMode,
-              rail,
-              noticeTone(message.role, message.content),
+              piece.rail,
+              noticeTone(piece.message.role, piece.message.content),
             ),
           ],
         );
