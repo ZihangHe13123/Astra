@@ -23,8 +23,6 @@ const TOOL_NAMES: Record<string, string> = {
   doc_resolve_comment: "处理文档批注", doc_export: "导出文档", canvas: "编辑画布", canvas_look: "查看画布",
   context_inspect: "查看上下文", context_open: "打开上下文条目", checkpoint_list: "列出检查点", checkpoint_restore: "恢复检查点",
   current_time: "查看当前时间", calendar: "日历", mail: "邮件", jobs: "定时任务", channel_send_file: "发送文件",
-  comfyui_draw: "画图", comfyui_anima_draw: "画图", comfyui_result: "取回画好的图", comfyui_status: "查看画图服务",
-  comfyui_anima_status: "查看画图服务", comfyui_start: "启动画图服务", comfyui_stop: "停止画图服务",
   workflow_design_approval: "工作流设计审批", project_verifier_init: "初始化项目检查",
   browser_open: "打开网页", browser_read: "读取网页", browser_extract: "提取网页内容", browser_snapshot: "读取网页结构",
   browser_screenshot: "网页截图", browser_click: "点击网页", browser_fill: "填写网页", browser_type: "在网页输入",
@@ -37,7 +35,7 @@ const TOOL_NAMES: Record<string, string> = {
 const TOOL_FAMILIES: [RegExp, string][] = [
   [/^browser_/, "浏览器操作"], [/^computer_/, "电脑操作"], [/^git_/, "Git 操作"], [/^doc_/, "文档操作"], [/^canvas/, "画布操作"],
   [/^delegate_/, "子代理操作"], [/^team/, "小组操作"], [/^peer_/, "会话互通"], [/^schedule_/, "定时安排"], [/^process_/, "后台进程"],
-  [/^comfyui_/, "画图服务"], [/(?:^bar_|_drink$|^set_ambiance$)/, "酒吧互动"],
+  [/(?:^bar_|_drink$|^set_ambiance$)/, "酒吧互动"],
 ];
 
 /** A tool's name as an action, or undefined when it has none (a new tool; an MCP tool is named by its server). */
