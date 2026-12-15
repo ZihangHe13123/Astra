@@ -1,9 +1,20 @@
 import json
 from pathlib import Path
 
-from agent.runtime.bounded_artifacts import append_bounded_text
+from agent.runtime.bounded_artifacts import append_bounded_text, positive_int_env
 from agent.runtime.hook_config import install_project_hooks
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
+
+
+def test_positive_int_env_reads_the_current_value_or_the_callers_default(monkeypatch):
+    name = "ASTRA_TEST_LIMIT"
+    monkeypatch.delenv(name, raising=False)
+    assert positive_int_env(name, 7) == 7
+    for raw in ("", "   ", "0", "-1", "1.5", "invalid"):
+        monkeypatch.setenv(name, raw)
+        assert positive_int_env(name, 13) == 13
+    monkeypatch.setenv(name, " +1_024 ")
+    assert positive_int_env(name, 13) == 1024
 
 
 def test_bounded_append_rotates_jsonl_without_splitting_utf8(tmp_path):

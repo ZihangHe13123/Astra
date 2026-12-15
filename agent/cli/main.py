@@ -11,6 +11,7 @@ import asyncio
 import inspect
 import signal
 import shlex
+import textwrap
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -84,7 +85,8 @@ from ..runtime.tools.conclave import register_conclave_tools
 from ..runtime.prompts import get_prompt_profile, selectable_prompt_profiles
 from ..runtime.session_store import SessionStore
 from .render import render_text, render_tool_block, StreamRenderer, ReasoningRenderer, render_status_bar
-from .search_preferences import SEARCH_PROVIDERS, resolve_startup_search_provider, save_selected_search_provider
+from . import backend_commands
+from .search_preferences import SEARCH_PROVIDERS, resolve_startup_search_provider
 
 from .sessions import (
     ChannelSessionReadOnly,
@@ -357,7 +359,7 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
                 return None
             return workflow
         cmd = normalize_direct_command(cmd)
-        parts = shlex.split(cmd.strip())
+        parts = backend_commands.command_parts(cmd)
     except ValueError as e:
         print(f"  \033[33mInvalid command: {e}\033[0m\n")
         return
@@ -595,14 +597,9 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
         state = getattr(agent, "_search_provider_state", None)
         if state is None:
             print("  Search provider control is unavailable.\n")
-        elif arg:
-            if arg.lower() in SEARCH_PROVIDERS:
-                selected = state.set(arg)
-                settings_path = save_selected_search_provider(selected)
-                print(f"  Search provider switched to: {selected}")
-                print(f"  Saved as startup default in {settings_path}.\n")
-            else:
-                print(f"  Unknown search provider: {arg}. Available: {', '.join(SEARCH_PROVIDERS)}\n")
+        elif len(parts) > 1:
+            output, error = backend_commands.search(state, parts[1:])
+            print(textwrap.indent(error or output, "  ") + "\n")
         else:
             print(f"  Current search provider: {state.provider}")
             print("  Available: " + ", ".join(SEARCH_PROVIDERS) + "\n")
@@ -648,24 +645,8 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
         print()
 
     elif command == "/permissions":
-        action = arg.lower()
-        value = parts[2] if len(parts) > 2 else ""
-        try:
-            if action == "allow" and value:
-                agent.tools.policy.allow(value)
-                print(f"  Approved for this process: {value}\n")
-            elif action == "deny" and value:
-                agent.tools.policy.deny(value)
-                print(f"  Denied for this process: {value}\n")
-            elif action == "mode" and value:
-                agent.tools.policy.set_mode(value)
-                print(f"  Tool policy mode: {agent.tools.policy.mode}\n")
-            else:
-                print(f"  Tool policy: {agent.tools.policy.mode}")
-                print("  Usage: /permissions mode <permissive|safe|locked>")
-                print("         /permissions allow|deny <tool>\n")
-        except ValueError as exc:
-            print(f"  \033[33m{exc}\033[0m\n")
+        output, error = backend_commands.permissions(agent.tools.policy, parts[1:])
+        print(textwrap.indent(f"\033[33m{error}\033[0m" if error else output, "  ") + "\n")
 
     elif command == "/yolo":
         agent.tools.yolo = not agent.tools.yolo

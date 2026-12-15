@@ -48,6 +48,7 @@ class FakeImap:
         self,
         *,
         structure: bytes = MIXED_STRUCTURE,
+        subject: bytes = b"=?UTF-8?Q?Status_=E2=9C=93?=",
         bodies: dict[str, bytes] | None = None,
         search_status: str = "OK",
         id_error: Exception | None = None,
@@ -57,6 +58,7 @@ class FakeImap:
     ) -> None:
         self.commands: list[tuple[object, ...]] = []
         self.structure = structure
+        self.subject = subject
         self.bodies = {"1": b"Hello=20world", "2": b"UERGIGJ5dGVz"} if bodies is None else bodies
         self.search_status = search_status
         self.id_error = id_error
@@ -118,14 +120,14 @@ class FakeImap:
                 b"From: =?UTF-8?Q?Alice_=E2=9C=93?= <alice@example.com>\r\n"
                 b"To: user@163.com\r\n"
                 b"Cc: team@example.com\r\n"
-                b"Subject: =?UTF-8?Q?Status_=E2=9C=93?=\r\n"
+                b"Subject: " + self.subject + b"\r\n"
                 b"Date: Thu, 21 Aug 2026 10:00:00 +0800\r\n\r\n"
             )
             metadata = (
                 b'2 (UID 41 INTERNALDATE "21-Aug-2026 10:00:00 +0800" '
                 b"RFC822.SIZE 520 FLAGS () BODYSTRUCTURE "
                 + self.structure
-                + b" BODY[HEADER.FIELDS (MESSAGE-ID FROM TO CC SUBJECT DATE)] {205}"
+                + f" BODY[{HEADER_SECTION}] {{{len(headers)}}}".encode()
             )
             return "OK", [(metadata, headers), b")"]
         if uid == "41" and query == "(UID BODYSTRUCTURE)":
@@ -578,6 +580,18 @@ def test_html_only_message_is_converted_to_text(config: MailConfig) -> None:
         snapshot = client.snapshot("INBOX")
         message = client.fetch_messages("INBOX", snapshot, {41})[0]
 
+    assert message.body_text == "Hello world"
+
+
+def test_subject_and_attachment_share_decoding_but_only_filename_drops_path(config: MailConfig) -> None:
+    encoded = b"=?UTF-8?Q?folder=2F?= =?X-UNKNOWN?B?" + base64.b64encode("报告.pdf".encode()) + b"?="
+    fake = FakeImap(subject=encoded, structure=MIXED_STRUCTURE.replace(b"report.pdf", encoded))
+    with Imap163Client(config, connection_factory=lambda host, port: fake) as client:
+        message = client.fetch_messages("INBOX", client.snapshot("INBOX"), {41})[0]
+
+    assert message.subject == "folder/报告.pdf"
+    assert message.attachments[0].filename == "报告.pdf"
+    assert message.warnings == ("MIME header used an unknown charset",)
     assert message.body_text == "Hello world"
 
 

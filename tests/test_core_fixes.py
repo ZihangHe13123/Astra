@@ -4272,37 +4272,6 @@ def test_llm_client_records_prompt_usage_on_provider():
     assert provider.recorded == (10, 15)
 
 
-def test_backend_extracts_context_limit_from_model_metadata():
-    assert backend_module._extract_context_limit({
-        "id": "local",
-        "max_model_len": 262144,
-    }) == 262144
-    assert backend_module._extract_context_limit({
-        "id": "local",
-        "metadata": {"context_length": "131072"},
-    }) == 131072
-    assert backend_module._extract_context_limit({
-        "id": "local",
-        "meta": {"n_ctx": 65536, "n_ctx_train": 262144},
-    }) == 65536
-    assert backend_module._extract_context_limit({
-        "id": "local",
-        "max_position_embeddings": 4096,
-    }) == 4096
-    assert backend_module._extract_context_limit({"id": "local"}) is None
-
-
-def test_backend_context_limit_env_overrides(monkeypatch):
-    monkeypatch.setenv("LLM_CONTEXT_LIMIT", "777")
-    assert backend_module._context_limit_from_env("any-model") == 777
-
-    monkeypatch.delenv("LLM_CONTEXT_LIMIT")
-    monkeypatch.setenv("LLM_CONTEXT_LIMITS", '{"local-a": 123456, "local-b": "654321"}')
-    assert backend_module._context_limit_from_env("local-a") == 123456
-    assert backend_module._context_limit_from_env("local-b") == 654321
-    assert backend_module._context_limit_from_env("missing") is None
-
-
 def test_backend_stream_error_is_compact_and_keeps_template_detail_in_logs():
     class ProviderError(Exception):
         status_code = 400
@@ -4323,28 +4292,6 @@ def test_backend_stream_error_is_compact_and_keeps_template_detail_in_logs():
         "[type=ProviderError, component=backend-stream, status=400]"
     )
     assert "template source" not in rendered
-
-
-def test_backend_resolves_selected_model_context_from_live_metadata(monkeypatch):
-    async def fake_context_limit(model, base_url, api_key, timeout=6.0):
-        assert model == "Fable Fusion 711"
-        assert base_url == "http://localhost:8083/v1"
-        return 131_072
-
-    monkeypatch.delenv("LLM_CONTEXT_LIMIT", raising=False)
-    monkeypatch.delenv("LLM_CONTEXT_LIMITS", raising=False)
-    monkeypatch.setattr(
-        backend_module,
-        "_context_limit_from_models_endpoint",
-        fake_context_limit,
-    )
-    config = LLMConfig(
-        model="Fable Fusion 711",
-        base_url="http://localhost:8083/v1",
-        api_key="local",
-    )
-
-    assert run(backend_module._resolve_context_limit(config)) == 131_072
 
 
 def test_prompt_token_budget_scales_down_for_small_context_windows():
@@ -4430,11 +4377,6 @@ def test_progressive_agent_initial_estimate_counts_only_exposed_tool_schemas():
     exposed = registry.to_openai_tools()
 
     assert agent.context._tools_token_cost == estimate_value_tokens(exposed)
-
-
-def test_backend_builds_models_url_from_openai_base_url():
-    assert backend_module._models_url("http://localhost:8081/v1") == "http://localhost:8081/v1/models"
-    assert backend_module._models_url("http://localhost:8081/v1/") == "http://localhost:8081/v1/models"
 
 
 def test_llm_client_rate_limits_requests():

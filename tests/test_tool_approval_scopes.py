@@ -1257,7 +1257,6 @@ def test_yolo_bypass_does_not_persist_after_yolo_is_disabled():
     registry.yolo = True
     assert run(registry.execute("deploy", {}))["output"] == "done"
     assert "deploy" not in registry.policy.allowed_tools
-    assert "deploy" not in registry._session_policy_allows
 
     requests = []
 

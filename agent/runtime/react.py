@@ -5774,13 +5774,6 @@ class ReActAgent(AgentBase):
         self._turn_changes_ready = None
         return payload
 
-    def _degraded_turn_changes_payload(self, *, cancelled: bool) -> dict | None:
-        """Seal (idempotent) after an aborted turn, then take its payload."""
-        store = getattr(self, "_turn_change_store", None)
-        if store is not None:
-            self._seal_turn_changes(store, cancelled=(lambda: True) if cancelled else None)
-        return self._take_turn_changes_payload()
-
     async def _degraded_turn_changes_payload_async(self, *, cancelled: bool) -> dict | None:
         """Aborted-turn seal (idempotent) that yields to the loop while sealing (F4)."""
         store = getattr(self, "_turn_change_store", None)

@@ -360,24 +360,6 @@ def _chat_input(body: dict, session_id: str | None) -> str | ChatInput:
     return latest if isinstance(latest, str) and len(clean) == 1 else ChatInput(text, blocks, clean[:-1])
 
 
-def _extract_user_text(messages: list[dict]) -> str:
-    """Extract the latest user message text from OpenAI-format messages."""
-    # Use the last user message
-    for msg in reversed(messages):
-        if msg.get("role") == "user":
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                # Handle content array (text + image blocks)
-                texts = [
-                    block.get("text", "")
-                    for block in content
-                    if isinstance(block, dict) and block.get("type") == "text"
-                ]
-                return "\n".join(texts)
-            return str(content)
-    return ""
-
-
 def _validate_chat_body(body: Any) -> dict[str, Any]:
     """Validate consumed fields while allowing ordinary OpenAI history fields."""
     if not isinstance(body, dict):

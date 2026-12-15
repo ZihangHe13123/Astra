@@ -240,14 +240,6 @@ def register_browser_tools(
         except (OSError, ValueError, RuntimeError) as exc:
             return _connection_failure("browser_upload", exc)
 
-    def _get_or_create_session() -> str:
-        session_id = active.get("session_id", "")
-        if session_id and manager.get_session(session_id) is not None:
-            return session_id
-        session = manager.create_session()
-        active["session_id"] = session.session_id
-        return session.session_id
-
     def _resolve_tab(tab_id: str = "") -> tuple[Any, str]:
         """Resolve a tab, defaulting to the current tab of the active session.
 

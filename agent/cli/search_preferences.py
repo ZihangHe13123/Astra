@@ -38,4 +38,5 @@ def save_selected_search_provider(provider: str) -> Path:
     if provider not in SEARCH_PROVIDERS:
         raise ValueError(f"Unknown search provider: {provider}")
 
-    return update_preferences(model_settings_path(), lambda data: data.update(search_provider=provider))
+    return update_preferences(model_settings_path(), lambda data: data.update(search_provider=provider),
+                              keep_unreadable=True)

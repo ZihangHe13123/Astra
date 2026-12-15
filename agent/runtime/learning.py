@@ -31,14 +31,6 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _positive_int_env(name: str, default: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return value if value > 0 else default
-
-
 def default_learning_path() -> Path:
     override = os.getenv("AGENT_LEARNING_PATH", "").strip()
     if override:

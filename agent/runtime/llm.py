@@ -726,12 +726,6 @@ class LLMConfig:
         self.model = canonical_deepseek_model(self.model, self.base_url)
 
 
-class _null_context:
-    """No-op async context manager — used when timeout is disabled (0)."""
-    async def __aenter__(self): return self
-    async def __aexit__(self, *args): return False
-
-
 async def _close_async_stream(stream, grace: float | None = None) -> None:
     """Close an owned sync/async provider stream before its parent returns.
 

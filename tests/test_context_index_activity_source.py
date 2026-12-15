@@ -293,6 +293,29 @@ def test_cache_freshness_uses_newest_successful_timestamp(
     assert all(item.cache_state == expected for item in result.all_candidates)
 
 
+@pytest.mark.parametrize(("stored", "expected", "cache_state"), [
+    ("2026-08-31T15:30:00.1234567+08:00", "2026-08-31T07:30:00.123456+00:00", "cached"),
+    ("2026-08-30T07:59:59Z", "2026-08-30T07:59:59+00:00", "stale-cache"),
+    ("2026-08-31T07:30:00", "", "stale-cache"),  # No timezone.
+    ("0001-01-01T00:00:00+01:00", "", "stale-cache"),  # UTC conversion would precede year 1.
+    ("invalid", "", "stale-cache"),
+])
+def test_cached_activity_time_controls_freshness_and_evidence(
+    activity_db: Path, stored: str, expected: str, cache_state: str
+) -> None:
+    connection = sqlite3.connect(activity_db)
+    connection.execute("UPDATE sync_files SET last_success_at = ?", (stored,))
+    connection.execute("UPDATE activity_events SET occurred_at = ?", (stored,))
+    connection.commit()
+    connection.close()
+
+    reader = ActivityRecommendationReader(activity_db)
+    result = reader.recommend("Astra", WORKSPACE, NOW)
+    assert result.cache_state == cache_state
+    event = reader.open(SourceLocator("activity_event", "segment-a", 7), window=0)
+    assert json.loads(event.items[0])["occurred_at"] == expected
+
+
 def test_missing_sync_files_table_is_stale_metadata_not_source_error(tmp_path: Path) -> None:
     path = tmp_path / "legacy-cache.sqlite3"
     connection = _create_activity_database(path, include_sync_files=False)

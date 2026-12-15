@@ -16,6 +16,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .bounded_artifacts import positive_int_env
+
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -45,18 +47,10 @@ class FileCheckpointStore:
     def __init__(self, workspace: str | Path):
         self.workspace = Path(workspace).expanduser().resolve()
         self.root = self.workspace / ".astra" / "checkpoints"
-        self.max_checkpoints = self._positive_env("AGENT_CHECKPOINT_MAX_COUNT", 50)
-        self.max_file_bytes = self._positive_env("AGENT_CHECKPOINT_MAX_FILE_BYTES", 20 * 1024 * 1024)
-        self.max_total_bytes = self._positive_env("AGENT_CHECKPOINT_MAX_TOTAL_BYTES", 100 * 1024 * 1024)
+        self.max_checkpoints = positive_int_env("AGENT_CHECKPOINT_MAX_COUNT", 50)
+        self.max_file_bytes = positive_int_env("AGENT_CHECKPOINT_MAX_FILE_BYTES", 20 * 1024 * 1024)
+        self.max_total_bytes = positive_int_env("AGENT_CHECKPOINT_MAX_TOTAL_BYTES", 100 * 1024 * 1024)
         self._lock = threading.RLock()
-
-    @staticmethod
-    def _positive_env(name: str, default: int) -> int:
-        try:
-            value = int(os.getenv(name, str(default)))
-        except ValueError:
-            return default
-        return value if value > 0 else default
 
     def _resolve(self, path: str | Path) -> Path:
         candidate = Path(path)

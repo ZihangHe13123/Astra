@@ -21,7 +21,7 @@ from typing import Any
 from agent.runtime.activity_store import _bounded_payload, _redact_text, sanitize_url
 
 from . import embedder as _embedder
-from .habits import HabitAggregator, _database_identity
+from .habits import HabitAggregator, _database_identity, _parse_timestamp
 from . import vector_index as _vector_index
 from .models import (
     EvidenceResult,
@@ -119,19 +119,6 @@ def _workspace_tier(workspace: WorkspaceIdentity, *values: Any) -> int:
                 return 1
             position = match.start() + 1
     return 2
-
-
-def _parse_timestamp(value: Any) -> datetime | None:
-    try:
-        parsed = datetime.fromisoformat(str(value or "").strip())
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if parsed.tzinfo is None:
-        return None
-    try:
-        return parsed.astimezone(UTC)
-    except (OSError, OverflowError, ValueError):
-        return None
 
 
 def _timestamp_epoch(value: Any) -> float:

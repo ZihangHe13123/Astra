@@ -30,6 +30,7 @@ import traceback
 from typing import Any, Callable
 import uuid
 
+from agent.runtime.bounded_artifacts import positive_int_env
 from agent.runtime.process_env import hidden_process_creationflags
 from agent.runtime.tool_failure import ToolFailure
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
@@ -110,16 +111,8 @@ def _run_tool_failure(failure: RunFailure) -> ToolFailure:
 CODE_MODE_DIRECT_TOOLS = frozenset({"ask_user_question", "computer_apps", "plan_update"})
 
 
-def _positive_env(name: str, default: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return value if value > 0 else default
-
-
 def _max_tool_calls() -> int:
-    return _positive_env("RUN_CODE_MAX_TOOL_CALLS", 100)
+    return positive_int_env("RUN_CODE_MAX_TOOL_CALLS", 100)
 
 
 def _program_tool_signature(name: str, args: dict[str, Any]) -> str:
@@ -128,7 +121,7 @@ def _program_tool_signature(name: str, args: dict[str, Any]) -> str:
 
 
 def _max_output_chars() -> int:
-    return _positive_env("RUN_CODE_MAX_OUTPUT_CHARS", 32_000)
+    return positive_int_env("RUN_CODE_MAX_OUTPUT_CHARS", 32_000)
 
 
 def _render_success(logs: str, result: Any, returned: bool) -> str:
@@ -462,7 +455,7 @@ async def execute_run_code(
     if not description.strip():
         return RunFailure("invalid_description", "[run_code] invalid description: expected a non-empty string")
 
-    effective_timeout = timeout if timeout is not None else _positive_env(
+    effective_timeout = timeout if timeout is not None else positive_int_env(
         "RUN_CODE_TIMEOUT_SECONDS", 120
     )
     proc: asyncio.subprocess.Process | None = None
@@ -603,7 +596,7 @@ def register_run_code_tool(registry: ToolRegistry, agent_getter: Callable[[], An
             return _run_tool_failure(text)
         return text
 
-    program_seconds = min(120, _positive_env("RUN_CODE_TIMEOUT_SECONDS", 120))
+    program_seconds = min(120, positive_int_env("RUN_CODE_TIMEOUT_SECONDS", 120))
 
     registry.register(ToolDef(
         name="run_code",
@@ -654,7 +647,7 @@ def register_run_code_tool(registry: ToolRegistry, agent_getter: Callable[[], An
         approval="on_risk",
         group="code",
         timeout=120.0,
-        max_calls_per_turn=_positive_env("RUN_CODE_MAX_CALLS_PER_TURN", 32),
+        max_calls_per_turn=positive_int_env("RUN_CODE_MAX_CALLS_PER_TURN", 32),
         repeat_guard=True,
         cancellable=True,
     ))

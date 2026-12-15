@@ -79,6 +79,17 @@ def test_read_image_tool_returns_attachable_image_payload(tmp_path):
     run(scenario())
 
 
+def test_read_image_applies_the_current_size_limit_without_reregistering(tmp_path, monkeypatch):
+    image = tmp_path / "sample.png"
+    _write_png(image)
+    registry = ToolRegistry()
+    register_image_tools(registry, workdir=str(tmp_path))
+    monkeypatch.setenv("MAX_IMAGE_UPLOAD_BYTES", str(image.stat().st_size - 1))
+    assert "Image is too large" in run(registry.execute("read_image", {"path": image.name}))["error"]
+    monkeypatch.setenv("MAX_IMAGE_UPLOAD_BYTES", "0")
+    assert not run(registry.execute("read_image", {"path": image.name}))["error"]
+
+
 def _read_image_schema(registry):
     return next(
         tool["function"] for tool in registry.to_openai_tools()

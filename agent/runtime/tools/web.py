@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ...sandbox.windows_job import WindowsJob
+from ..bounded_artifacts import positive_int_env
 from ..process_env import hidden_process_creationflags
 
 try:
@@ -622,25 +623,25 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
     firecrawl_configured = bool(firecrawl_api_key or configured_firecrawl_url)
     browser_extract_fn = create_browser_extract_fn()
     browser_status_fn = create_browser_status_fn()
-    search_cache_ttl = _positive_int_env("WEB_SEARCH_CACHE_TTL", 600)
-    url_cache_ttl = _positive_int_env("WEB_URL_CACHE_TTL", 1800)
-    search_timeout = _positive_int_env("WEB_SEARCH_TIMEOUT", 8)
-    url_timeout = _positive_int_env("WEB_URL_TIMEOUT", 12)
-    cache_max_entries = _positive_int_env("WEB_CACHE_MAX_ENTRIES", 256)
-    inline_fetch_timeout_ms = _positive_int_env("WEB_INLINE_FETCH_TIMEOUT", 3000)
-    firecrawl_timeout = _positive_int_env("FIRECRAWL_TIMEOUT", 60)
+    search_cache_ttl = positive_int_env("WEB_SEARCH_CACHE_TTL", 600)
+    url_cache_ttl = positive_int_env("WEB_URL_CACHE_TTL", 1800)
+    search_timeout = positive_int_env("WEB_SEARCH_TIMEOUT", 8)
+    url_timeout = positive_int_env("WEB_URL_TIMEOUT", 12)
+    cache_max_entries = positive_int_env("WEB_CACHE_MAX_ENTRIES", 256)
+    inline_fetch_timeout_ms = positive_int_env("WEB_INLINE_FETCH_TIMEOUT", 3000)
+    firecrawl_timeout = positive_int_env("FIRECRAWL_TIMEOUT", 60)
     exa_api_url = os.getenv("EXA_API_URL", "https://api.exa.ai").rstrip("/")
-    exa_timeout = _positive_int_env("EXA_SEARCH_TIMEOUT", 15)
+    exa_timeout = positive_int_env("EXA_SEARCH_TIMEOUT", 15)
     tavily_api_url = os.getenv("TAVILY_API_URL", "https://api.tavily.com").rstrip("/")
     parallel_api_url = os.getenv("PARALLEL_API_URL", "https://api.parallel.ai").rstrip("/")
-    extract_api_timeout = _positive_int_env("WEB_EXTRACT_API_TIMEOUT", 30)
+    extract_api_timeout = positive_int_env("WEB_EXTRACT_API_TIMEOUT", 30)
     configured_extract_provider = os.getenv("WEB_EXTRACT_PROVIDER", "auto").strip().lower() or "auto"
     extract_cache_dir = Path(os.getenv("WEB_EXTRACT_CACHE_DIR", ".astra/cache/web")).expanduser()
     configured_provider = default_provider or os.getenv("WEB_SEARCH_PROVIDER", "auto")
     search_provider_state = SearchProviderState(configured_provider)
     exa_search_type = os.getenv("EXA_SEARCH_TYPE", "auto").strip().lower() or "auto"
     deepseek_tools_url = os.getenv("DEEPSEEK_TOOLS_URL", "").strip().rstrip("/") or _DEEPSEEK_TOOLS_URL
-    deepseek_search_timeout = _positive_int_env("DEEPSEEK_SEARCH_TIMEOUT", 15)
+    deepseek_search_timeout = positive_int_env("DEEPSEEK_SEARCH_TIMEOUT", 15)
 
     search_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
     url_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
@@ -2584,14 +2585,6 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
     ))
 
     return search_provider_state
-
-
-def _positive_int_env(name: str, default: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return value if value > 0 else default
 
 
 async def _close_httpx_clients(clients: dict) -> None:
