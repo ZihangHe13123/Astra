@@ -166,9 +166,8 @@ def test_private_dynamic_management_descriptors_are_reserved(monkeypatch, tmp_pa
     from agent.runtime.context_index import embedding_runtime
 
     monkeypatch.setattr(browser_control_transport, "default_endpoint_dir", lambda: tmp_path)
-    browser = tmp_path / "endpoint.json"
-    browser.write_text('{"port":39271}')
-    browser.chmod(0o600)
+    # Written as the browser host writes it; Windows reads only a file created with a private ACL.
+    browser_control_transport._write_private_json(tmp_path / "endpoint.json", {"port": 39271})
     with pytest.raises(ValueError, match="browser"):
         address("http://localhost:39271/")
     monkeypatch.setattr(embedding_runtime, "read_state", lambda _: {"port": 39272})

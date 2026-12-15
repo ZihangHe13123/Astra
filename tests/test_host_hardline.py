@@ -610,6 +610,8 @@ def test_no_card_auto_cannot_release_a_protected_host_write(tmp_path):
         assert not (run.project / "AGENTS.md").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="cmd and PowerShell do not share POSIX quoting, so a list-form "
+                    "child command is recorded as an unknown effect instead of being read as one command")
 def test_nested_python_script_refusal_suggests_a_direct_call(tmp_path, monkeypatch, blocked_dispatches):
     registry, _, root, _ = install(tmp_path, monkeypatch)
     (root / "check.py").write_text("print('ok')")
