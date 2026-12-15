@@ -1,7 +1,7 @@
 """Rebuildable, disk-backed read projection of the existing session formats.
 
-Sources stay untouched. An unchanged page reads only stat metadata and SQLite
-rows; rebuilding streams one message at a time, including giant replace records.
+Sources stay untouched. Stable pages read only stat metadata and SQLite rows.
+Rebuilding streams one message at a time, including giant replace records.
 Owned appends can extend a verified byte prefix. Other changes replay the sources.
 """
 
@@ -13,12 +13,13 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, NamedTuple, TextIO
 
 from agent.cli.images import message_display_text
-from agent.runtime import history_receipts as receipts
+from agent.runtime import file_change_time, history_receipts as receipts
 from agent.runtime.conversation_branches import BranchConflict, ConversationBranches, checked_branch_id
 from agent.runtime.session_store import SessionStore
 from agent.ui.reasoning import legacy_reasoning_text, reasoning_display_fields
@@ -224,6 +225,56 @@ def _signature(store: SessionStore) -> str:
     return receipts.sources(store).signature()
 
 
+def _source_digest(path: Path) -> str:
+    # Never block on a special file substituted between stat and open.
+    flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags)) as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise OSError("History source is not a regular file")
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _check_sources(
+    store: SessionStore, db: sqlite3.Connection, sources: receipts.Sources, previous: str | None,
+) -> tuple[bool, str, dict[Path, str]]:
+    """Track only files that could still change without a new stat signature."""
+    signature = sources.signature()
+    revision = hashlib.sha256(signature.encode()).hexdigest()
+    tick = file_change_time.linux_coarse_time_ns()
+    if tick is None:
+        return False, revision, {}
+
+    # Keep the check in the same transaction as the index. A different process
+    # may serve the next page long after the ambiguous tick has ended.
+    saved = db.execute("SELECT pending, revision FROM validation WHERE id=1").fetchone()
+    if saved and saved[0] == "{}" and previous == signature:
+        return False, saved[1], {}
+    prior = json.loads(saved[0]) if saved and previous else {}
+    if saved and signature == previous:
+        revision = saved[1]
+    # A pre-upgrade index has no evidence for its first page.
+    changed = previous is not None and not saved
+    pending: dict[str, str] = {}
+    reading: dict[Path, str] = {}
+    paths = (store.legacy_path, store.snapshot_path, store.jsonl_path, store.header_path)
+    for i, (path, stamp) in enumerate(zip(paths, sources)):
+        if stamp is None or (i == 0 and sources.snapshot is not None):
+            continue
+        key = f"{i}:{stamp}"
+        if stamp[-1] < tick and key not in prior:
+            continue
+        digest = _source_digest(path)
+        if key in prior and prior[key] != digest:
+            changed = True
+            revision = hashlib.sha256((revision + digest).encode()).hexdigest()
+        if stamp[-1] >= tick:
+            pending[key] = digest
+            reading[path] = digest
+    if not saved or prior != pending or revision != saved[1]:
+        db.execute("INSERT OR REPLACE INTO validation VALUES (1,?,?)", (json.dumps(pending), revision))
+    return changed, revision, reading
+
+
 class _IndexState(NamedTuple):
     total: int
     raw_count: int
@@ -361,6 +412,7 @@ def _database(path: Path) -> Iterator[sqlite3.Connection]:
         db.execute("""CREATE TABLE IF NOT EXISTS metadata (
             id INTEGER PRIMARY KEY, signature TEXT, total INTEGER, raw_count INTEGER, hidden INTEGER,
             indexed_offset INTEGER, prefix_sha256 TEXT, header_has_messages INTEGER)""")
+        db.execute("CREATE TABLE IF NOT EXISTS validation (id INTEGER PRIMARY KEY, pending TEXT, revision TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS messages (position INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS staged (position INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
         for table in ("messages", "staged"):
@@ -401,7 +453,8 @@ def _discard_index(path: Path) -> None:
     try:
         with _database(path) as db:
             db.execute("BEGIN IMMEDIATE")
-            for table in ("messages", "staged", "raw_messages", "raw_staged", "calls_messages", "calls_staged", "metadata"):
+            for table in ("messages", "staged", "raw_messages", "raw_staged", "calls_messages", "calls_staged",
+                          "metadata", "validation"):
                 db.execute(f"DELETE FROM {table}")
             db.commit()
             # Shrink any pages previously used by an older cached generation too.
@@ -538,18 +591,19 @@ def _read_page(store: SessionStore, path: Path, *, before: int | None, limit: in
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT signature,total,raw_count,hidden,indexed_offset,prefix_sha256,header_has_messages "
                              "FROM metadata WHERE id=1").fetchone()
-            if not row or row[0] != signature:
-                try:
-                    state = _refresh(store, db, row, sources)
-                except (FileNotFoundError, _JournalChanged):
-                    # A snapshot/legacy baseline may remain after the journal
-                    # disappeared. Recompute the entire source generation.
-                    db.rollback()
-                    continue
-                total = state.total
-                db.execute("INSERT OR REPLACE INTO metadata VALUES (1,?,?,?,?,?,?,?)", (signature, *state))
-            else:
-                total = row[1]
+            try:
+                changed, revision, reading = _check_sources(store, db, sources, row[0] if row else None)
+                if changed or not row or row[0] != signature:
+                    state = _refresh(store, db, None if changed else row, sources)
+                    total = state.total
+                    db.execute("INSERT OR REPLACE INTO metadata VALUES (1,?,?,?,?,?,?,?)", (signature, *state))
+                else:
+                    total = row[1]
+            except (FileNotFoundError, _JournalChanged):
+                # A snapshot/legacy baseline may remain after the journal
+                # disappeared. Recompute the entire source generation.
+                db.rollback()
+                continue
             target = {}
             if source_ref is not None:
                 from agent.ui.session_log import chat_source, resolve_source
@@ -569,10 +623,14 @@ def _read_page(store: SessionStore, path: Path, *, before: int | None, limit: in
                 (start, end))]
             if source_ref is not None and target["target_status"] != "found":
                 messages = []
-            if signature != _signature(store):
+            try:
+                stale = signature != _signature(store) or any(_source_digest(p) != d for p, d in reading.items())
+            except FileNotFoundError:
+                stale = True
+            if stale:
                 db.rollback()
                 continue
             db.commit()
             return {"messages": messages, "before": start, "has_more": start > 0, "total": total,
-                    "revision": hashlib.sha256(signature.encode()).hexdigest(), **target}
+                    "revision": revision, **target}
     raise OSError("Session changed while loading history; retry the page")

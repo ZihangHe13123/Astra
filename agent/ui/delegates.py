@@ -7,6 +7,7 @@ history does not recover, resume, cancel or otherwise mutate a worker.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -14,8 +15,9 @@ import stat
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, NamedTuple, TypeGuard
 
+from agent.runtime import file_change_time
 from agent.runtime.session_store import SessionStore
 
 _TERMINAL = frozenset({"completed", "failed", "cancelled", "timed_out", "partial", "interrupted"})
@@ -32,7 +34,15 @@ _MAX_HISTORY_BYTES = 2 * 1024 * 1024
 _MAX_LINE_BYTES = 256 * 1024
 _MAX_WORKERS = 200
 _CACHE_SIZE = 8
-_CACHE: OrderedDict[str, tuple[tuple[int, ...], list[dict[str, Any]]]] = OrderedDict()
+
+
+class _CachedHistory(NamedTuple):
+    signature: tuple[int, ...]
+    events: list[dict[str, Any]]
+    pending_digest: bytes | None
+
+
+_CACHE: OrderedDict[str, _CachedHistory] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 
 
@@ -80,8 +90,7 @@ def sanitize_delegate_event(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _signature(info: os.stat_result) -> tuple[int, ...]:
-    # Inode + ctime also invalidate same-size atomic replacement and rewrites
-    # whose mtime was restored. Nothing is cached on disk beside the source.
+    # For a rewrite within one Linux clock tick, also check the bounded tail.
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
@@ -234,14 +243,23 @@ def delegate_history(store: SessionStore) -> list[dict[str, Any]]:
         signature, cache_key = _signature(info), str(path.absolute())
         with _CACHE_LOCK:
             cached = _CACHE.get(cache_key)
-            if cached is not None and cached[0] == signature:
+            if cached is not None and cached.signature == signature and cached.pending_digest is None:
                 _CACHE.move_to_end(cache_key)
-                return [dict(item) for item in cached[1]]
+                return [dict(item) for item in cached.events]
+        tick = file_change_time.linux_coarse_time_ns()
         raw, truncated, read_signature = _tail(path)
-        result = _reduce(raw, store.legacy_path.stem, truncated)
+        # A delayed first hit still needs to check bytes sampled during the
+        # original tick. Never retain the raw, potentially private transcript.
+        pending = read_signature is not None and tick is not None and read_signature[-1] >= tick
+        verify = cached is not None and cached.signature == read_signature and cached.pending_digest is not None
+        digest = hashlib.sha256(raw).digest() if pending or verify else None
+        if verify and cached is not None and digest == cached.pending_digest:
+            result = cached.events
+        else:
+            result = _reduce(raw, store.legacy_path.stem, truncated)
         if read_signature is not None and _signature(path.stat()) == read_signature:
             with _CACHE_LOCK:
-                _CACHE[cache_key] = (read_signature, result)
+                _CACHE[cache_key] = _CachedHistory(read_signature, result, digest if pending else None)
                 _CACHE.move_to_end(cache_key)
                 while len(_CACHE) > _CACHE_SIZE:
                     _CACHE.popitem(last=False)

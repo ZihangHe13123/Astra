@@ -5,6 +5,7 @@ import os
 
 import pytest
 
+from agent.runtime import file_change_time
 from agent.runtime.session_store import SessionStore
 from agent.ui import delegates
 
@@ -191,6 +192,8 @@ def test_only_most_recent_200_workers_but_complete_metadata_for_them(tmp_path):
 
 
 def test_cache_reuses_unchanged_file_but_append_and_atomic_replacement_refresh(tmp_path, monkeypatch):
+    # Stable files need no additional reads, even on a fast test machine.
+    monkeypatch.setattr(file_change_time, "linux_coarse_time_ns", lambda: 2**63)
     store = SessionStore(tmp_path / "test.json")
     _write(store, _record(recorded_at=1))
     original_tail = delegates._tail
@@ -215,6 +218,26 @@ def test_cache_reuses_unchanged_file_but_append_and_atomic_replacement_refresh(t
     os.replace(replacement, store.subagent_path)
     assert delegates.delegate_history(store)[0]["result"] == "new"
     assert len(reads) == 3
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_delegate_same_tick_rewrite_rechecked_until_stable(tmp_path, monkeypatch, delayed):
+    store = SessionStore(tmp_path / "demo.json")
+    _write(store, _record("terminal", status="completed", result="old"))
+    original = delegates._signature(store.subagent_path.stat())
+    monkeypatch.setattr(delegates, "_signature", lambda info: original)
+    tick = original[-1]
+    monkeypatch.setattr(file_change_time, "linux_coarse_time_ns", lambda: tick)
+    assert delegates.delegate_history(store)[0]["result"] == "old"
+    assert delegates.delegate_history(store)[0]["result"] == "old"
+    _write(store, _record("terminal", status="completed", result="new"))
+    if delayed:
+        tick += 1
+    assert delegates.delegate_history(store)[0]["result"] == "new"
+    tick += 1
+    assert delegates.delegate_history(store)[0]["result"] == "new"
+    monkeypatch.setattr(delegates, "_tail", lambda _: pytest.fail("stable tail read again"))
+    assert delegates.delegate_history(store)[0]["result"] == "new"
 
 
 @pytest.mark.skipif(
