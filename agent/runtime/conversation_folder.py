@@ -7,8 +7,10 @@ import logging
 import os
 import sqlite3
 import threading
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -119,11 +121,31 @@ def _read_recall_folders(path: Path) -> dict[str, str]:
         return {}
 
 
+def _listing_recall_folders() -> dict[str, str]:
+    with _CACHE_LOCK:
+        path = _recall_path()
+        db_stamp = _file_stamp(path)
+        if db_stamp[0] is None:
+            _RECALL_CACHE.pop(path, None)
+            return {}
+        stamp = (db_stamp, _file_stamp(Path(f"{path}-wal")))
+        cached = _RECALL_CACHE.get(path)
+        if cached is None or cached[0] != stamp:
+            cached = (stamp, _read_recall_folders(path))
+            _RECALL_CACHE[path] = cached
+        return cached[1]
+
+
 def listing_folder(store: SessionStore) -> _Folder:
     return listing_folder_at(store.header_path, store.logical_path.stem)
 
 
-def listing_folder_at(header_path: Path, session_key: str) -> _Folder:
+def listing_folder_at(
+    header_path: Path,
+    session_key: str,
+    *,
+    recall_folders: Callable[[], dict[str, str]] = _listing_recall_folders,
+) -> _Folder:
     """`listing_folder` for a conversation given by its header path and recall key (logical stem)."""
     header_key = (str(header_path), *_file_stamp(header_path))
     with _CACHE_LOCK:
@@ -133,21 +155,15 @@ def listing_folder_at(header_path: Path, session_key: str) -> _Folder:
             _HEADER_CACHE[header_key] = result
             if len(_HEADER_CACHE) > 4096:
                 _HEADER_CACHE.clear()
-        if result[0]:
-            return result
+    if result[0]:
+        return result
+    folder = recall_folders().get(session_key, "")
+    return (folder, "recall") if folder else ("", "")
 
-        path = _recall_path()
-        db_stamp = _file_stamp(path)
-        if db_stamp[0] is None:
-            _RECALL_CACHE.pop(path, None)
-            return "", ""
-        stamp = (db_stamp, _file_stamp(Path(f"{path}-wal")))
-        cached = _RECALL_CACHE.get(path)
-        if cached is None or cached[0] != stamp:
-            cached = (stamp, _read_recall_folders(path))
-            _RECALL_CACHE[path] = cached
-        folder = cached[1].get(session_key, "")
-        return (folder, "recall") if folder else ("", "")
+
+def listing_folder_lookup() -> Callable[[Path, str], _Folder]:
+    """Share one lazy recall snapshot across the rows of a session list."""
+    return partial(listing_folder_at, recall_folders=lru_cache(maxsize=1)(_listing_recall_folders))
 
 
 def clear_caches() -> None:

@@ -195,6 +195,8 @@ def test_session_list_limits_to_the_current_folder_unless_all_is_requested(proje
 
 
 def test_listing_infers_legacy_folders_without_writing_sessions(tmp_path, monkeypatch):
+    from agent.runtime import conversation_folder
+
     project = tmp_path / "A"
     project.mkdir()
     sessions = tmp_path / "sessions"
@@ -228,12 +230,32 @@ def test_listing_infers_legacy_folders_without_writing_sessions(tmp_path, monkey
         return stamps
 
     before = file_stamps()
+    lookups = []
+    recall_path = conversation_folder._recall_path
+
+    def counted_recall_path():
+        path = recall_path()
+        lookups.append(path)
+        return path
+
+    monkeypatch.setattr(conversation_folder, "_recall_path", counted_recall_path)
     result = {item["name"]: (item["workspace"], item["workspace_source"]) for item in queries.list_sessions()}
     assert result == {
         "legacy-guidance": (str(project), "guidance"),
         "legacy-recall": (str(project), "recall"),
         "legacy-none": (None, ""),
     }
+    assert len(lookups) == 1
+    # A second listing must see an updated index, even with unchanged session files.
+    recall = SessionRecall()
+    try:
+        recall.init_db()
+        recall.get_or_create_session("legacy-none", workspace_root=str(project))
+    finally:
+        recall.close()
+    refreshed = {item["name"]: (item["workspace"], item["workspace_source"]) for item in queries.list_sessions()}
+    assert refreshed == {**result, "legacy-none": (str(project), "recall")}
+    assert lookups == [lookups[0], lookups[0]]
     assert file_stamps() == before
 
 

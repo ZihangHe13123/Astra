@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import difflib
 from dataclasses import asdict
-from functools import lru_cache
+from functools import cache, lru_cache, partial
 from pathlib import Path
 
 from agent.cli import sessions
 from agent.runtime.conversation_branches import branch_state_absent
-from agent.runtime.conversation_folder import listing_folder, listing_folder_at
+from agent.runtime.conversation_folder import listing_folder_lookup
 from agent.runtime.session_store import SessionStore
 from agent.ui.history_index import check_query_branch, history_page
 from agent.ui.delegates import delegate_history
@@ -29,24 +29,31 @@ def _session_path(name: str, mode: str = "work") -> Path:
     return resolver(name)
 
 
-def _listing_folder(name: str, path_resolver, stores: dict[str, SessionStore]) -> tuple[str, str]:
+def _listing_folder(name: str, path_resolver, stores: dict[str, SessionStore], find_folder) -> tuple[str, str]:
     store = stores.get(name)
     if store is None:
         path = path_resolver(name)
         if branch_state_absent(path):
             # SessionStore would open the main head, the logical path itself.
-            return listing_folder_at(SessionStore.header_path_for(path), path.stem)
+            return find_folder(SessionStore.header_path_for(path), path.stem)
         store = SessionStore(path)
-    return listing_folder(store)
+    return find_folder(store.header_path, store.logical_path.stem)
 
 
 def list_sessions() -> list[dict]:
     result = []
-    for mode, root, path_resolver in (
-        ("work", sessions.SESSION_DIR, sessions.session_path),
-        ("bar", sessions.SESSION_DIR / "bar", sessions.bar_session_path),
-        ("minimal", sessions.SESSION_DIR / "minimal", sessions.minimal_session_path),
+    resolve_root = cache(Path.resolve)
+    find_folder = listing_folder_lookup()
+
+    def session_file(name: str, *, root: Path) -> Path:
+        return sessions._session_file(resolve_root(root), sessions.validate_session_name(name))
+
+    for mode, root in (
+        ("work", sessions.SESSION_DIR),
+        ("bar", sessions.SESSION_DIR / "bar"),
+        ("minimal", sessions.SESSION_DIR / "minimal"),
     ):
+        path_resolver = partial(session_file, root=root)
         stores: dict[str, SessionStore] = {}
         mtimes = sessions._scan_session_mtimes(
             root,
@@ -56,12 +63,12 @@ def list_sessions() -> list[dict]:
             stores=stores,
         )
         if mode == "work" and "default" not in mtimes and sessions.SESSION_DEFAULT.exists():
-            store = stores["default"] = SessionStore(sessions.session_path("default"))
+            store = stores["default"] = SessionStore(path_resolver("default"))
             files = [p for p in (store.jsonl_path, store.legacy_path, store.snapshot_path) if p.exists()]
             mtimes["default"] = max((p.stat().st_mtime for p in files), default=0.0)
         for name, modified in mtimes.items():
             try:
-                folder, source = _listing_folder(name, path_resolver, stores)
+                folder, source = _listing_folder(name, path_resolver, stores, find_folder)
             except (OSError, ValueError):
                 folder, source = "", ""
             result.append({"name": name, "mode": mode, "modified": modified,
