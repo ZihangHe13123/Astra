@@ -1,4 +1,6 @@
 import asyncio
+import json
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
@@ -160,3 +162,233 @@ def test_call_to_a_disconnected_server_reports_its_state(tmp_path):
     # No tool lists tools again, and nothing reconnects when no lifecycle task runs.
     assert "rediscover" not in result["recovery_hint"]
     assert "Nothing is reconnecting" in result["recovery_hint"]
+
+
+# Real MCP stdio sessions backed by local subprocesses.
+@pytest.mark.parametrize("order", ["healthy-only", "slow-first", "slow-last"])
+def test_mcp_timeout_keeps_other_stdio_server_callable(tmp_path, monkeypatch, order):
+    monkeypatch.setenv("AGENT_LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MCP_RECONNECT_INTERVAL", "60")
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    monkeypatch.chdir(tmp_path)
+
+    # Accept stdin but never respond to initialize. Exit when stdin closes.
+    slow = {
+        "command": sys.executable,
+        "args": ["-I", "-c", "import sys; sys.stdin.buffer.read()"],
+        "startup_timeout": 3,
+    }
+    healthy = {"command": sys.executable, "args": ["-I", "-c", _PEER, str(tmp_path / "healthy")],
+               "startup_timeout": 20}
+    servers = {"healthy": healthy}
+    if order == "slow-first":
+        servers = {"slow": slow, **servers}
+    elif order == "slow-last":
+        servers["slow"] = slow
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"servers": servers}), encoding="utf-8")
+
+    async def scenario():
+        manager = MCPManager(config, startup_concurrency=2)
+        lifecycle = manager.start_background(ToolRegistry())
+        try:
+            async with asyncio.timeout(28):
+                while not lifecycle.done():
+                    current = {s.name: s for s in manager.statuses}
+                    if set(current) == set(servers) and all(
+                        s.state != "connecting" for s in current.values()
+                    ):
+                        break
+                    await asyncio.sleep(0.05)
+            statuses = {s.name: s for s in manager.statuses}
+            if "slow" in servers:
+                assert statuses["slow"].state == "error"
+                assert "timed out" in statuses["slow"].error
+            assert statuses["healthy"].state == "ready"
+            # A cached ready state alone does not prove the transport survived.
+            session = manager._sessions.get("healthy")
+            assert session is not None, "The healthy server disappeared"
+            tools = await asyncio.wait_for(session.list_tools(), timeout=5)
+            assert "ping" in {tool.name for tool in tools.tools}
+            assert not lifecycle.done(), "The background reconnect loop exited"
+            if "slow" in servers:
+                assert "cleanup warning" not in statuses["slow"].error
+        finally:
+            await asyncio.wait_for(manager.close(), timeout=10)
+
+    asyncio.run(scenario())
+
+
+# A real stdio peer with observable process lifetimes. Each child records its
+# PID on receiving initialize, so cancellation never depends on a startup sleep.
+_PEER = """
+import json, os, sys, time
+from pathlib import Path
+
+path = Path(sys.argv[1])
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    reply = {"jsonrpc": "2.0", "id": request["id"]}
+    if request["method"] == "initialize":
+        path.with_suffix(f".{os.getpid()}.pid").touch()
+        if path.with_suffix(".hang").exists():
+            continue
+        if path.with_suffix(".fail").exists():
+            reply["error"] = {"code": -32603, "message": "fixture initialization failed"}
+        else:
+            reply["result"] = {"protocolVersion": request["params"]["protocolVersion"],
+                               "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "1"}}
+    elif request["method"] == "tools/list":
+        reply["result"] = {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]}
+    elif request["method"] == "tools/call":
+        with path.with_suffix(".writes").open("a") as output:
+            print("committed", file=output)
+        sys.exit(0)  # The write happened, but no reply reached the client.
+    print(json.dumps(reply), flush=True)
+if path.with_suffix(".hold").exists():
+    path.with_suffix(".closing").touch()
+    deadline = time.monotonic() + 5
+    while path.with_suffix(".hold").exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+"""
+
+
+@pytest.fixture
+def peers(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("MCP_RECONNECT_INTERVAL", "60")
+    config = tmp_path / "mcp.json"
+    servers = {name: {"command": sys.executable, "args": ["-I", "-c", _PEER, str(tmp_path / name)],
+                      "risk": "write", "timeout": 3}
+               for name in ("first", "second")}
+    config.write_text(json.dumps({"servers": servers}), encoding="utf-8")
+    return MCPManager(config, startup_concurrency=2)
+
+
+async def _until(condition):
+    async with asyncio.timeout(10):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+def _pids(tmp_path, name="*"):
+    return {int(p.stem.split(".")[-1]) for p in tmp_path.glob(f"{name}.*.pid")}
+
+
+def _assert_reaped(tmp_path):
+    from agent.runtime.process_env import pid_alive
+
+    pids = _pids(tmp_path)
+    assert len(pids) >= 2
+    assert not {pid for pid in pids if pid_alive(pid)}
+
+
+@pytest.mark.parametrize("cause", ["requested", "initialization-error", "lost-write-reply"])
+def test_reconnect_first_stdio_server_preserves_live_peer(peers, tmp_path, cause):
+    async def approve(request):
+        return "once"
+
+    async def scenario():
+        fail_first = cause == "initialization-error"
+        fail = tmp_path / "first.fail"
+        if fail_first:
+            fail.touch()
+        registry = ToolRegistry(artifact_dir=tmp_path / "artifacts")
+        registry.set_approval_handler(approve)
+        lifecycle = peers.start_background(registry)
+        try:
+            await _until(lambda: len(peers.statuses) == 2 and all(s.state != "connecting" for s in peers.statuses))
+            assert [s.state for s in peers.statuses] == ["error" if fail_first else "ready", "ready"]
+            if fail_first:
+                assert "fixture initialization failed" in peers.statuses[0].error
+                fail.unlink()
+            second = peers._sessions["second"]
+            assert (await asyncio.wait_for(second.list_tools(), 5)).tools[0].name == "ping"
+            first = peers._sessions.get("first")
+            if cause == "lost-write-reply":
+                result = await registry.execute("mcp__first__ping", {})
+                assert result["code"] == "mcp_unknown_outcome" and not result["retryable"]
+            else:
+                peers.request_reconnect("first")
+            await _until(lambda: all(s.state == "ready" for s in peers.statuses) or lifecycle.done())
+            assert not lifecycle.done()
+            assert peers._sessions["first"] is not first
+            assert peers._sessions["second"] is second
+            for session in (peers._sessions["first"], second):
+                assert (await asyncio.wait_for(session.list_tools(), 5)).tools[0].name == "ping"
+            assert len(_pids(tmp_path, "first")) == 2
+            assert len(_pids(tmp_path, "second")) == 1
+            if cause == "lost-write-reply":
+                assert (tmp_path / "first.writes").read_text().splitlines() == ["committed"]
+        finally:
+            await asyncio.wait_for(peers.close(), 10)
+        assert lifecycle.done() and not peers._sessions
+        _assert_reaped(tmp_path)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_cancel_stdio_startup_reaps_both_processes(peers, tmp_path, background):
+    async def scenario():
+        (tmp_path / "first.hang").touch()
+        registry = ToolRegistry()
+        task = peers.start_background(registry) if background else asyncio.create_task(peers.load(registry))
+        try:
+            await _until(lambda: len(_pids(tmp_path)) == 2)
+            if not background:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 10)
+        finally:
+            await asyncio.wait_for(peers.close(), 10)
+        assert task.done() and not peers._sessions
+        _assert_reaped(tmp_path)
+
+    asyncio.run(scenario())
+
+
+def test_cancelling_close_while_stdio_peer_exits_still_reaps_children(peers, tmp_path):
+    async def scenario():
+        hold = tmp_path / "second.hold"
+        hold.touch()
+        lifecycle = peers.start_background(ToolRegistry())
+        try:
+            await _until(lambda: len(peers.statuses) == 2 and all(s.state == "ready" for s in peers.statuses))
+            closing = asyncio.create_task(peers.close())
+            await _until((tmp_path / "second.closing").exists)
+            closing.cancel()
+            hold.unlink()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, 10)
+            assert lifecycle.done() and not peers._sessions
+            _assert_reaped(tmp_path)
+        finally:
+            hold.unlink(missing_ok=True)
+            await peers.close()
+
+    asyncio.run(scenario())
+
+
+def test_reloading_stdio_connections_reaps_original_children(peers, tmp_path):
+    from agent.runtime.process_env import pid_alive
+
+    async def scenario():
+        registry = ToolRegistry()
+        try:
+            await peers.load(registry)
+            old = _pids(tmp_path)
+            assert len(old) == 2
+            await peers.load(registry)
+            assert not any(pid_alive(pid) for pid in old)
+            assert set(peers._sessions) == {"first", "second"}
+            for session in peers._sessions.values():
+                assert (await asyncio.wait_for(session.list_tools(), 5)).tools[0].name == "ping"
+        finally:
+            await asyncio.wait_for(peers.close(), 10)
+        _assert_reaped(tmp_path)
+
+    asyncio.run(scenario())

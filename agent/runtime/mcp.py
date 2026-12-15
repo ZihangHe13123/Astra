@@ -13,7 +13,7 @@ import re
 from types import SimpleNamespace
 import uuid
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -206,14 +206,26 @@ class MCPServerStatus:
 
 
 @dataclass
-class _MCPStartupResult:
-    state: str
-    stack: AsyncExitStack | None = None
+class _MCPConnection:
+    """One task owns all SDK contexts from transport entry through shutdown."""
+
+    startup_done: asyncio.Event = field(default_factory=asyncio.Event)
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task[None] = field(init=False)
     session: Any = None
-    deadline: float = 0.0
-    timeout: float = 0.0
-    response: Any = None
+    tools: list[Any] = field(default_factory=list)
     error: str = ""
+    cleanup_warning: str = ""
+
+
+async def _wait_for_shutdown(tasks: list[asyncio.Task]) -> None:
+    """Drain cancelled children without forwarding a caller's cancellation into cleanup."""
+    joined = asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        await asyncio.shield(joined)
+    except asyncio.CancelledError:
+        await asyncio.shield(joined)
+        raise
 
 
 class MCPManager:
@@ -280,8 +292,7 @@ class MCPManager:
         )
         self.statuses: list[MCPServerStatus] = []
         self.config_warnings: list[str] = []
-        self._stacks: list[AsyncExitStack] = []
-        self._server_stacks: dict[str, AsyncExitStack] = {}
+        self._connections: dict[str, _MCPConnection] = {}
         self._sessions: dict[str, Any] = {}
         self._server_configs: dict[str, dict] = {}
         self._tool_names: dict[str, frozenset[str]] = {}
@@ -333,6 +344,11 @@ class MCPManager:
         return ""
 
     async def load(self, registry: ToolRegistry) -> None:
+        # A repeated load must release even the names missing from the new
+        # config before replacing their task handles.
+        await self._stop_servers(list(self._connections))
+        self._server_configs.clear()
+        self._tool_refresh_servers.clear()
         self._registry = registry
         self.config_warnings = []
         if not self._project_config_allowed:
@@ -369,7 +385,6 @@ class MCPManager:
             ])
             return
 
-        self._server_configs.clear()
         initial_statuses = []
         for name, raw in servers.items():
             if not isinstance(raw, dict):
@@ -394,151 +409,98 @@ class MCPManager:
             active_servers.append((server_name, expanded))
 
         if active_servers:
-            connections: list[tuple[str, dict, _MCPStartupResult]] = []
-            tasks: list[asyncio.Task] = []
-            try:
-                # AsyncExitStack/anyio context ownership stays in this
-                # lifecycle task; only the server handshakes below fan out.
-                for name, raw in active_servers:
-                    result = await self._open_one(name, raw)
-                    if result.state != "connected":
-                        state = "auth_required" if self._auth_failure(result.error) else "error"
-                        self._set_status(name, state, error=result.error)
-                        continue
-                    assert result.stack is not None
-                    self._stacks.append(result.stack)
-                    self._server_stacks[name] = result.stack
-                    self._sessions[name] = result.session
-                    connections.append((name, raw, result))
-
-                semaphore = asyncio.Semaphore(self.startup_concurrency)
-                tasks = [
-                    asyncio.create_task(
-                        self._initialize_one(result, semaphore),
-                        name=f"astra-mcp-startup:{name}",
-                    )
-                    for name, raw, result in connections
-                ]
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-            except asyncio.CancelledError:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                # A background lifecycle task retains ownership of accepted
-                # stacks and closes them in _run_background's finally block.
-                # Direct callers have no such owner, so close on cancellation.
-                if self._background_task is not asyncio.current_task():
-                    await self._close_stacks(context="cancelled MCP startup")
-                raise
-            for (name, raw, connection), result in zip(connections, results):
-                if isinstance(result, asyncio.CancelledError):
-                    for task in tasks:
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    raise result
-                if isinstance(result, BaseException):
-                    error = f"{type(result).__name__}: {result}"
-                    state = "auth_required" if self._auth_failure(error) else "error"
-                    await self._discard_server(name, context=f"{name} startup failure")
-                    self._set_status(name, state, error=error)
-                    continue
-                if result.state == "ready":
-                    try:
-                        tools = list(getattr(result.response, "tools", []) or [])
-                        registered = self._register_tools(
-                            registry,
-                            name,
-                            connection.session,
-                            tools,
-                            raw,
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        cleanup_warning = await self._discard_server(
-                            name,
-                            context=f"{name} startup registration failure",
-                        )
-                        error = f"{type(exc).__name__}: {exc}"
-                        if cleanup_warning:
-                            error += f"; cleanup warning: {cleanup_warning}"
-                        state = "auth_required" if self._auth_failure(error) else "error"
-                        self._set_status(name, state, error=error)
-                        continue
-                    self._set_status(name, "ready", tools=registered)
-                    continue
-                cleanup_warning = await self._discard_server(
-                    name,
-                    context=f"{name} startup {result.state}",
-                )
-                error = result.error
-                if cleanup_warning:
-                    error += f"; cleanup warning: {cleanup_warning}"
-                state = "auth_required" if self._auth_failure(error) else "error"
-                self._set_status(name, state, error=error)
+            await self._connect_servers(registry, active_servers)
         if not self.statuses:
             self._replace_statuses([MCPServerStatus("config", "ready", tools=0)])
 
-    async def _open_one(self, name: str, raw: dict) -> _MCPStartupResult:
+    async def _run_connection(
+        self, name: str, raw: dict, connection: _MCPConnection, slots: asyncio.Semaphore,
+    ) -> None:
+        # SDK contexts enter nested AnyIO cancel scopes. A different server may
+        # be closed first, so no two servers can share the same owning task.
         stack = AsyncExitStack()
-        server_timeout = self.startup_timeout
+        timeout = self.startup_timeout
         try:
-            server_timeout = max(
-                1.0,
-                float(raw.get("startup_timeout", self.startup_timeout)),
-            )
-            deadline = asyncio.get_running_loop().time() + server_timeout
-            async with asyncio.timeout_at(deadline):
-                session = await self._enter_server_session(name, raw, stack)
-            return _MCPStartupResult(
-                "connected",
-                stack=stack,
-                session=session,
-                deadline=deadline,
-                timeout=server_timeout,
-            )
+            async with slots:
+                timeout = max(1.0, float(raw.get("startup_timeout", timeout)))
+                async with asyncio.timeout(timeout):
+                    connection.session = await self._enter_server_session(name, raw, stack)
+                    await connection.session.initialize()
+                    connection.tools = (await self._list_all_tools(connection.session)).tools
+            connection.startup_done.set()
+            await connection.stop.wait()
         except asyncio.CancelledError:
-            await self._safe_aclose(stack, context=f"{name} cancelled startup")
+            if not connection.stop.is_set():
+                connection.error = "MCP connection cancelled"
             raise
         except TimeoutError:
-            cleanup_warning = await self._safe_aclose(stack, context=f"{name} startup timeout")
-            error = f"startup timed out after {server_timeout:g}s"
-            if cleanup_warning:
-                error += f"; cleanup warning: {cleanup_warning}"
-            return _MCPStartupResult("timeout", error=error)
+            connection.error = f"startup timed out after {timeout:g}s"
         except Exception as exc:
-            cleanup_warning = await self._safe_aclose(stack, context=f"{name} startup failure")
-            error = f"{type(exc).__name__}: {exc}"
-            if cleanup_warning:
-                error += f"; cleanup warning: {cleanup_warning}"
-            return _MCPStartupResult("error", error=error)
+            connection.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            # A transport worker may cancel its own scope after initialization.
+            # Never revoke a newer connection that has already replaced this one.
+            if (connection.error and connection.session is not None
+                    and self._sessions.get(name) is connection.session):
+                self._sessions.pop(name)
+                self._set_status(name, "error", error=connection.error)
+                self._reconnect_event.set()
+            connection.startup_done.set()
+            connection.cleanup_warning = await self._safe_aclose(stack, context=f"{name} shutdown")
 
-    async def _initialize_one(
-        self,
-        connection: _MCPStartupResult,
-        semaphore: asyncio.Semaphore,
-    ) -> _MCPStartupResult:
-        """Initialize one opened server under the startup concurrency bound."""
-        async with semaphore:
-            try:
-                remaining = connection.deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise TimeoutError
-                async with asyncio.timeout(remaining):
-                    await connection.session.initialize()
-                    response = await self._list_all_tools(connection.session)
-                return _MCPStartupResult("ready", response=response)
-            except asyncio.CancelledError:
-                raise
-            except TimeoutError:
-                return _MCPStartupResult(
-                    "timeout",
-                    error=f"startup timed out after {connection.timeout:g}s",
-                )
-            except Exception as exc:
-                return _MCPStartupResult("error", error=f"{type(exc).__name__}: {exc}")
+    async def _connect_servers(self, registry: ToolRegistry, servers: list[tuple[str, dict]]) -> None:
+        slots = asyncio.Semaphore(self.startup_concurrency)
+        pending = []
+        for name, raw in servers:
+            connection = _MCPConnection()
+            connection.task = asyncio.create_task(
+                self._run_connection(name, raw, connection, slots), name=f"astra-mcp-connection:{name}",
+            )
+            self._connections[name] = connection
+            pending.append((name, raw, connection))
+
+        try:
+            # Concurrent handshakes, deterministic tool names and status order.
+            for name, raw, connection in pending:
+                await connection.startup_done.wait()
+                if connection.stop.is_set():
+                    continue
+                if not connection.error:
+                    try:
+                        registered = self._register_tools(registry, name, connection.session, connection.tools, raw)
+                    except Exception as exc:
+                        connection.error = f"{type(exc).__name__}: {exc}"
+                    else:
+                        self._set_status(name, "ready", tools=registered)
+                        continue
+                    finally:
+                        connection.tools.clear()
+                await self._stop_servers([name])
+                error = connection.error
+                if connection.cleanup_warning:
+                    error += f"; cleanup warning: {connection.cleanup_warning}"
+                state = "auth_required" if self._auth_failure(error) else "error"
+                self._set_status(name, state, error=error)
+        except BaseException:
+            # Direct load() callers have no background lifecycle to clean up.
+            await self._stop_servers([name for name, _, _ in pending])
+            raise
+
+    async def _stop_servers(self, names: list[str]) -> None:
+        tasks = []
+        for name in names:
+            self._sessions.pop(name, None)
+            connection = self._connections.pop(name, None)
+            if connection is None:
+                continue
+            connection.stop.set()
+            if not connection.startup_done.is_set():
+                # Interrupt a pending handshake, never an owner's stack.aclose().
+                connection.task.cancel()
+                connection.startup_done.set()
+            tasks.append(connection.task)
+        if tasks:
+            await _wait_for_shutdown(tasks)
 
     def start_background(self, registry: ToolRegistry) -> asyncio.Task:
         """Begin optional MCP initialization without delaying agent readiness."""
@@ -598,15 +560,8 @@ class MCPManager:
         except Exception:
             logger.exception("MCP background lifecycle failed")
         finally:
-            # AsyncExitStack/anyio cancel scopes must be exited by the same
-            # lifecycle task that entered them.
-            await self._close_stacks(context="background lifecycle shutdown")
-            self._server_stacks.clear()
+            await self._stop_servers(list(self._connections))
             self._sessions.clear()
-
-    async def _close_stacks(self, *, context: str) -> None:
-        while self._stacks:
-            await self._safe_aclose(self._stacks.pop(), context=context)
 
     def request_reconnect(self, server: str | None = None) -> None:
         """Wake the lifecycle after login/config recovery or a failed tool call."""
@@ -633,12 +588,16 @@ class MCPManager:
         try:
             async with asyncio.timeout(max(1.0, float(raw.get("startup_timeout", self.startup_timeout)))):
                 response = await self._list_all_tools(session)
+            if self._sessions.get(name) is not session:
+                return
             tools = list(getattr(response, "tools", []) or [])
             registered = self._register_tools(registry, name, session, tools, raw)
             self._set_status(name, "ready", tools=registered)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if self._sessions.get(name) is not session:
+                return
             error = f"{type(exc).__name__}: {exc}"
             # A failed listing must not tear down a working connection or
             # remove its last validated tool generation. Invocation failures
@@ -663,23 +622,16 @@ class MCPManager:
     def _auth_failure(error: str) -> bool:
         return bool(re.search(r"\b401\b|unauthori[sz]ed|oauth|authentication", error, re.IGNORECASE))
 
-    async def _discard_server(self, name: str, *, context: str) -> str:
-        self._sessions.pop(name, None)
-        stack = self._server_stacks.pop(name, None)
-        if stack is None:
-            return ""
-        if stack in self._stacks:
-            self._stacks.remove(stack)
-        return await self._safe_aclose(stack, context=context)
-
     async def _reconnect_server(self, name: str) -> None:
         registry = self._registry
         raw = self._server_configs.get(name)
         if registry is None or raw is None or self._closed:
             return
-        await self._discard_server(name, context=f"{name} reconnect")
+        await self._stop_servers([name])
+        if self._closed:
+            return
         self._set_status(name, "connecting")
-        await self._connect_one(registry, name, raw)
+        await self._connect_servers(registry, [(name, raw)])
 
     async def _enter_server_session(
         self,
@@ -726,41 +678,6 @@ class MCPManager:
             message_handler=self._message_handler(name),
         ))
 
-    async def _connect_one(self, registry: ToolRegistry, name: str, raw: dict) -> None:
-        """Connect one parsed server while keeping its registered tool names stable."""
-        try:
-            import mcp  # noqa: F401 - availability check
-        except ModuleNotFoundError:
-            self._set_status(name, "unavailable", error="install with: pip install -e .[mcp]")
-            return
-        stack = AsyncExitStack()
-        server_timeout = max(1.0, float(raw.get("startup_timeout", self.startup_timeout)))
-        try:
-            async with asyncio.timeout(server_timeout):
-                session = await self._enter_server_session(name, raw, stack)
-                await session.initialize()
-                response = await self._list_all_tools(session)
-            tools = list(getattr(response, "tools", []) or [])
-            registered = self._register_tools(registry, name, session, tools, raw)
-            self._sessions[name] = session
-            self._server_stacks[name] = stack
-            self._stacks.append(stack)
-            self._set_status(name, "ready", tools=registered)
-        except asyncio.CancelledError:
-            await self._safe_aclose(stack, context=f"{name} cancelled reconnect")
-            raise
-        except TimeoutError:
-            cleanup_warning = await self._safe_aclose(stack, context=f"{name} startup timeout")
-            error = f"startup timed out after {server_timeout:g}s"
-            if cleanup_warning:
-                error += f"; cleanup warning: {cleanup_warning}"
-            self._set_status(name, "error", error=error)
-        except Exception as exc:
-            await self._safe_aclose(stack, context=f"{name} reconnect failure")
-            error = f"{type(exc).__name__}: {exc}"
-            state = "auth_required" if self._auth_failure(error) else "error"
-            self._set_status(name, state, error=error)
-
     @staticmethod
     def _validate_config(payload: Any) -> list[str]:
         if not isinstance(payload, dict):
@@ -784,13 +701,13 @@ class MCPManager:
                 warnings.append(f"missing required field: {prefix}.command")
             if transport in {"http", "streamable-http"} and not raw.get("url"):
                 warnings.append(f"missing required field: {prefix}.url")
-            for field in ("include_tools", "exclude_tools"):
-                value = raw.get(field)
+            for key in ("include_tools", "exclude_tools"):
+                value = raw.get(key)
                 if value is not None and (
                     not isinstance(value, list)
                     or any(not isinstance(item, str) or not item.strip() for item in value)
                 ):
-                    warnings.append(f"{prefix}.{field} must be a list of non-empty tool names")
+                    warnings.append(f"{prefix}.{key} must be a list of non-empty tool names")
         return warnings
 
     def _register_tools(
@@ -1268,18 +1185,15 @@ class MCPManager:
         self._closed = True
         self._reconnect_event.set()
         task = self._background_task
-        self._background_task = None
-        had_background_task = task is not None
-        if task is not None and task is not asyncio.current_task() and not task.done():
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        if not had_background_task:
-            while self._stacks:
-                await self._safe_aclose(self._stacks.pop(), context="manager shutdown")
-        self._server_stacks.clear()
+        try:
+            if task is not None and task is not asyncio.current_task() and not task.done():
+                if not task.cancelling():
+                    task.cancel()
+                await _wait_for_shutdown([task])
+        finally:
+            if self._background_task is task:
+                self._background_task = None
+        await self._stop_servers(list(self._connections))
         self._sessions.clear()
 
 

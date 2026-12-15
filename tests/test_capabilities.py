@@ -252,62 +252,41 @@ def test_mcp_startup_is_bounded_and_server_failure_isolated(tmp_path):
     assert statuses["failed"].error == "RuntimeError: server failed"
 
 
-def test_mcp_background_startup_cancellation_closes_stacks_in_lifecycle_task(tmp_path):
-    import agent.runtime.mcp as mcp_runtime
-
-    class RecordingStack:
-        def __init__(self):
-            self.closed = 0
-            self.closed_by = None
-
-        async def aclose(self):
-            self.closed += 1
-            self.closed_by = asyncio.current_task().get_name()
+def test_mcp_startup_cancellation_closes_each_stack_once_in_its_own_task(tmp_path):
+    opened = {}
+    closed = []
+    initializing = set()
 
     class BlockingManager(MCPManager):
-        def __init__(self):
-            super().__init__(tmp_path / "mcp.json", startup_concurrency=2)
-            self.entered = asyncio.Event()
-            self.stack = RecordingStack()
-            self.block = asyncio.Event()
-
-        async def _open_one(self, name, raw):
-            del name, raw
-            manager = self
+        async def _enter_server_session(self, name, raw, stack):
+            opened[name] = asyncio.current_task()
+            stack.callback(lambda: closed.append((name, asyncio.current_task())))
 
             class Session:
                 async def initialize(self):
-                    manager.entered.set()
-                    await manager.block.wait()
+                    initializing.add(name)
+                    if len(initializing) == 2:
+                        entered.set()
+                    await asyncio.Event().wait()
 
-                async def list_tools(self):
-                    return SimpleNamespace(tools=[])
-
-            return mcp_runtime._MCPStartupResult(
-                "connected",
-                stack=self.stack,
-                session=Session(),
-                deadline=asyncio.get_running_loop().time() + 30,
-                timeout=30,
-            )
+            return Session()
 
     config = tmp_path / "mcp.json"
-    config.write_text(
-        '{"servers":{"blocking":{"command":"demo"}}}',
-        encoding="utf-8",
-    )
+    config.write_text(json.dumps({"servers": {name: {"command": "demo"} for name in ("a", "b")}}))
 
     async def scenario():
-        manager = BlockingManager()
+        manager = BlockingManager(config, startup_concurrency=2)
         lifecycle = manager.start_background(ToolRegistry())
-        await asyncio.wait_for(manager.entered.wait(), timeout=1)
-
-        await manager.close()
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+        finally:
+            await manager.close()
 
         assert lifecycle.done()
-        assert manager.stack.closed == 1
-        assert manager.stack.closed_by == "astra-mcp-lifecycle"
+        assert len(set(opened.values())) == 2
+        assert sorted(closed) == sorted(opened.items())
 
+    entered = asyncio.Event()
     asyncio.run(scenario())
 
 
