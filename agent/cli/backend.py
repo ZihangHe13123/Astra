@@ -167,9 +167,6 @@ from agent.runtime.session_handoff import generate_handoff, save_handoff
 from agent.runtime.session_store import SessionStore, SessionWriteConflict
 from agent.runtime.conversation_branches import ConversationBranches, branch_scope
 from agent.cli.response_versions import ResponseVersions
-from agent.sandbox.local import LocalSandbox
-from agent.sandbox.docker import DockerSandbox
-from agent.sandbox.router import SandboxRouter
 from agent.cli.images import build_image_message_content, build_user_message_content, message_display_text
 from agent.cli.models import ModelProfile, context_limit_for_model, prompt_token_budget
 from agent.cli.model_catalog import (
@@ -202,7 +199,7 @@ from agent.speech.service import SpeechService
 from agent.cli.search_preferences import (
     resolve_startup_search_provider,
 )
-from agent.cli.sandbox_preferences import execute_sandbox_command, resolve_startup_sandbox_mode
+from agent.cli.sandbox_preferences import execute_sandbox_command, startup_sandbox
 from agent.cli.vision_tile_preferences import (
     execute_vision_tiles_command,
     load_vision_tiles_enabled,
@@ -565,10 +562,6 @@ async def _handle_conclave(c: str, _send, agent) -> None:
     _send({"type":"tool_result","name":"conclave","output":"\n".join(usage),"error":"","code":""})
 
 
-def _truthy_env(name: str, default: str = "false") -> bool:
-    return os.getenv(name, default).lower() in ("true", "1", "yes")
-
-
 def _int_env(name: str, default: int) -> int:
     try:
         return int(os.getenv(name, str(default)))
@@ -581,26 +574,6 @@ def _float_env(name: str, default: float) -> float:
         return float(os.getenv(name, str(default)))
     except ValueError:
         return default
-
-
-def _optional_int_env(name: str) -> int | None:
-    value = os.getenv(name, "").strip()
-    if not value:
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return None
-
-
-def _local_sandbox(timeout: int, workdir: str) -> LocalSandbox:
-    return LocalSandbox(
-        timeout=timeout,
-        workdir=workdir,
-        max_output_bytes=_int_env("LOCAL_SANDBOX_MAX_OUTPUT_BYTES", 200_000),
-        max_memory_mb=_optional_int_env("LOCAL_SANDBOX_MAX_MEMORY_MB"),
-        max_cpu_seconds=_optional_int_env("LOCAL_SANDBOX_MAX_CPU_SECONDS"),
-    )
 
 
 def _run_memory_consolidation(memory_store: MemoryStore) -> dict[str, int]:
@@ -773,17 +746,9 @@ async def _main(startup_started: float, lifetime: ExitStack):
     bus = MessageBus()
     sandbox_timeout = int(os.getenv("SANDBOX_TIMEOUT", "30"))
     sandbox_workdir = os.getenv("SANDBOX_WORKDIR", os.getcwd())
-    sandbox = await SandboxRouter.from_startup_mode(
-        resolve_startup_sandbox_mode(os.getenv("SANDBOX_DOCKER", "auto").lower()),
+    sandbox = await startup_sandbox(
         timeout=sandbox_timeout, workdir=sandbox_workdir,
         warn=lambda message: print(f"[backend] {message}", file=sys.stderr, flush=True),
-        local_factory=lambda: _local_sandbox(sandbox_timeout, sandbox_workdir),
-        docker_factory=lambda: DockerSandbox(
-            timeout=sandbox_timeout,
-            workdir=sandbox_workdir,
-            network=_truthy_env("DOCKER_NETWORK"),
-            reuse_container=_truthy_env("DOCKER_REUSE_CONTAINER"),
-        ),
     )
     startup_profiler.mark("sandbox")
     tools = ToolRegistry()

@@ -156,12 +156,22 @@ Reconciliation observes each path and its recovery slots. An unresolved or mixed
 
 ### Ordinary chat execution
 
-Python and shell execution use Docker isolation by default. Use `/sandbox` to
-inspect the active backend, `/sandbox off` for guarded host execution (needed
-for commands such as `wsl.exe`), and `/sandbox on` to return to Docker. The
-choice is applied immediately and saved in `.astra/settings.json`.
-Host execution still keeps the local timeout, output limit, and dangerous-command
-checks; it is not equivalent to unrestricted shell access. The
+Use `/sandbox` to check where Python and shell commands run. Use `/sandbox on` to
+require Docker or `/sandbox off` for guarded host execution. The choice takes
+effect immediately and is saved in `.astra/settings.json`. It takes precedence
+over `SANDBOX_DOCKER` at startup.
+
+With Docker selected, chat remains available during a Docker outage. Code execution
+fails without switching to the host. After Docker recovers, submit a new request.
+Failed calls are never replayed automatically by the sandbox.
+
+Without a saved choice, set `SANDBOX_DOCKER=true` for Docker or `false` for the
+host. In the default `auto` mode, interactive clients use the host on Windows.
+On macOS and Linux they try Docker first and may select the host if the probe
+fails. The [API](integrations.md#optional-openai-compatible-api) requires Docker
+in automatic mode on all platforms.
+
+Host execution keeps the local timeout, output limit and dangerous-command checks. The
 `read_file`, `search_files`, `write_file`, and `edit_file` tools instead use an
 explicit host-filesystem policy, so approved Windows drives and WSL UNC paths
 can be accessed without exposing them to arbitrary sandboxed commands.

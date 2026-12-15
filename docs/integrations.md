@@ -22,6 +22,13 @@ Binding to a non-loopback address requires this key; startup rejects an
 unauthenticated public binding. Requests carrying a browser `Origin` header
 also require configured bearer authentication, even on loopback.
 
+At startup the API reads the same [execution setting](execution.md#ordinary-chat-execution)
+as the interactive clients. Check the saved selection before exposing the API.
+A saved `/sandbox off` permits host execution even when `SANDBOX_DOCKER=true`.
+The API has no interactive approval prompt. In automatic mode it requires Docker
+on every platform. If Docker is unavailable, chat still works but Python and
+shell calls fail. Restart the API after changing the saved selection.
+
 `POST /v1/chat/completions` supports streaming and non-streaming responses.
 Malformed consumed fields, including a missing `messages`, return HTTP 400
 with an OpenAI-style `error` object before session or Agent work. An image

@@ -93,3 +93,74 @@ def test_stream_usage_matches_nonstream_usage(api):
     chunks = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith("data: ") and line != "data: [DONE]"]
     usages = [chunk["usage"] for chunk in chunks if "usage" in chunk]
     assert usages == [{"prompt_tokens": 12, "completion_tokens": 7, "total_tokens": 19}]
+
+
+@pytest.mark.parametrize("saved,env_mode", [("docker", "false"), (None, " TRUE "), (None, "auto")])
+def test_api_keeps_docker_during_outage_and_closes_it(tmp_path, monkeypatch, saved, env_mode):
+    from unittest.mock import AsyncMock
+
+    from agent.cli import backend
+    from agent.cli.model_catalog import CatalogEntry, ModelCatalog, ModelProfile
+    from agent.sandbox.docker import DockerSandbox
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "state"))
+    monkeypatch.delenv("ASTRA_API_KEY", raising=False)
+    monkeypatch.delenv("ASTRA_API_HOST", raising=False)
+    monkeypatch.setattr(api_server, "_sessions", {})
+    monkeypatch.setattr(api_server, "_agent_lock", asyncio.Lock())
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"sandbox_mode": saved} if saved else {}))
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
+    monkeypatch.setenv("SANDBOX_DOCKER", env_mode)
+    monkeypatch.setenv("ASTRA_DOCKER_IMAGE", "offline-fixture")
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path / "docker"))
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setattr(backend, "load_project_env", lambda root: None)
+    profile = ModelProfile("http://127.0.0.1:1/v1", 8192, api_key_env="")
+    entry = CatalogEntry("test", "test", "test", "Test", profile.base_url, profile)
+    monkeypatch.setattr(backend, "configured_model_catalog", lambda: ModelCatalog((entry,), {}))
+    monkeypatch.setattr("agent.sandbox.router._docker_available", AsyncMock(return_value=False))
+    launch = AsyncMock(side_effect=RuntimeError("Docker fixture unavailable"))
+    monkeypatch.setattr(DockerSandbox, "_ensure_image", launch)
+    close = AsyncMock()
+    monkeypatch.setattr(DockerSandbox, "close", close)
+    monkeypatch.setattr(api_server, "_agent", None)
+
+    async def run():
+        async with api_server.lifespan(api_server.app):
+            agent = api_server._agent
+            assert agent is not None
+            agent.llm = Model()
+            response = await api_server.chat_completions(Request({"messages": [{"role": "user", "content": "go"}]}))
+            assert response.status_code == 200 and not launch.await_count
+            args = {"code": "print('fixture')", "foreground_yield_ms": 0}
+            failed = await agent.tools.execute("execute_python", args)
+            assert "Docker fixture unavailable" in failed["error"], failed
+            assert agent.sandbox_mode == "docker"
+            assert agent._sandbox.current.image == "offline-fixture"
+            launch.assert_awaited_once()
+        close.assert_awaited_once()
+        assert api_server._agent is None
+
+    asyncio.run(run())
+
+
+def test_api_allows_explicit_local_and_preserves_host_limits(tmp_path, monkeypatch):
+    from agent.sandbox.local import LocalSandbox
+
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"sandbox_mode": "local"}))
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
+    monkeypatch.setenv("SANDBOX_DOCKER", "true")
+    monkeypatch.setenv("LOCAL_SANDBOX_MAX_OUTPUT_BYTES", "7777")
+    async def run():
+        router = await api_server._execution_sandbox(str(tmp_path))
+        try:
+            assert type(router.current) is LocalSandbox
+            assert router.current.max_output_bytes == 7777
+        finally:
+            await router.close()
+
+    asyncio.run(run())

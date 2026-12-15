@@ -7,6 +7,7 @@ from agent.cli.sandbox_preferences import (
     execute_sandbox_command,
     load_selected_sandbox_mode,
     resolve_startup_sandbox_mode,
+    startup_sandbox,
 )
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.local import LocalSandbox
@@ -95,6 +96,28 @@ def test_sandbox_command_persists_without_overwriting_other_settings(tmp_path, m
     saved = json.loads(settings.read_text(encoding="utf-8"))
     assert saved["selected_model"] == "deepseek-v4-flash"
     assert saved["sandbox_mode"] == "local"
+
+
+@pytest.mark.parametrize("setting", [" docker ", "ON", "true", "1", "yes"])
+def test_docker_aliases_keep_the_container_when_the_cli_is_missing(tmp_path, monkeypatch, setting):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setenv("SANDBOX_DOCKER", setting)
+    monkeypatch.setenv("DOCKER_REUSE_CONTAINER", "1")
+    monkeypatch.setattr("agent.sandbox.router._docker_available", AsyncMock(return_value=False))
+
+    async def exercise():
+        warnings = []
+        router = await startup_sandbox(timeout=30, workdir=str(tmp_path), warn=warnings.append)
+        try:
+            assert router.mode == "docker" and warnings
+            assert router.current.reuse_container
+            router.current.docker_cmd = str(tmp_path / "missing-docker")
+        finally:
+            await router.close()
+
+    asyncio.run(exercise())
 
 
 def test_sandbox_status_explains_host_safety_boundary():
@@ -256,9 +279,10 @@ def test_new_request_can_select_after_previous_loop_cancelled_the_probe(tmp_path
 
 @pytest.mark.parametrize("mode,platform,up,expected,checks", [
     ("false", "darwin", True, "local", []), ("auto", "win32", True, "local", []),
-    ("true", "darwin", False, "local", ["docker ps"]), ("true", "win32", True, "docker", ["docker ps"]),
+    ("true", "darwin", False, "docker", ["docker ps"]), ("true", "win32", True, "docker", ["docker ps"]),
+    ("true", "win32", False, "docker", ["docker ps"]),
 ])
-def test_explicit_and_windows_startup_keep_existing_rules(tmp_path, monkeypatch, mode, platform, up, expected, checks):
+def test_explicit_choices_are_pinned_and_windows_auto_remains_local(tmp_path, monkeypatch, mode, platform, up, expected, checks):
     start, log = _auto_fixture(tmp_path, monkeypatch, reachable=up, platform=platform)
     async def exercise():
         router = await start(mode)

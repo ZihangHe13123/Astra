@@ -70,8 +70,9 @@ runs the desktop's own interface. Models, tools and memory stay on the Mac. See
 - Browser control uses a CDP backend with structured page observations, or an
   extension connected through Native Messaging for your existing Edge. See
   [browser interaction](browser-interaction.md).
-- Code runs in a Docker sandbox by default; host execution follows the tool
-  policy and the configured file roots. See [tool execution](execution.md).
+- The CLI, desktop backend and API share the saved execution setting. An explicit
+  Docker selection stays in effect during an outage. Host file tools follow their
+  own path policy. See [tool execution](execution.md#ordinary-chat-execution).
 - The optional embedding worker is one local process per runtime directory and
   model, reached over authenticated loopback IPC and stopped when idle. It uses
   MLX on macOS and a llama.cpp server on Windows and Linux. See

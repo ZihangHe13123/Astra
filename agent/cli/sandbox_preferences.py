@@ -1,13 +1,14 @@
 """Persist and apply the runtime sandbox selection."""
 
-from agent.runtime.paths import state_path
-
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 from agent.runtime.json_preferences import update_preferences
-
+from agent.runtime.paths import state_path
+from agent.sandbox.docker import DockerSandbox
+from agent.sandbox.local import LocalSandbox
 from agent.sandbox.router import SandboxRouter
 
 
@@ -30,14 +31,55 @@ def load_selected_sandbox_mode() -> str | None:
 
 
 def resolve_startup_sandbox_mode(env_mode: str) -> str:
-    if env_mode.strip().lower() in {"strict", "isolated", "transactional"}:
+    env_mode = env_mode.strip().lower()
+    if env_mode in {"strict", "isolated", "transactional"}:
         raise ValueError("Strict tasks require explicit input files. Use 'astra sandbox start FILE ...'.")
     selected = load_selected_sandbox_mode()
     if selected == "docker":
         return "true"
     if selected == "local":
         return "false"
-    return env_mode
+    if env_mode in {"true", "docker", "on", "1", "yes"}:
+        return "true"
+    if env_mode in {"false", "local", "off", "0", "no"}:
+        return "false"
+    return "auto"
+
+
+def _local_sandbox(timeout: int, workdir: str) -> LocalSandbox:
+    def limit(name, default=None):
+        try:
+            return int(os.environ[name])
+        except (KeyError, ValueError):
+            return default
+
+    return LocalSandbox(
+        timeout=timeout, workdir=workdir,
+        max_output_bytes=limit("LOCAL_SANDBOX_MAX_OUTPUT_BYTES", 200_000),
+        max_memory_mb=limit("LOCAL_SANDBOX_MAX_MEMORY_MB"),
+        max_cpu_seconds=limit("LOCAL_SANDBOX_MAX_CPU_SECONDS"),
+    )
+
+
+async def startup_sandbox(
+    *, timeout: int, workdir: str, warn: Callable[[str], None], allow_automatic_host: bool = True,
+) -> SandboxRouter:
+    """Apply the installation's saved choice and execution limits at every entry point."""
+    mode = resolve_startup_sandbox_mode(os.getenv("SANDBOX_DOCKER", "auto"))
+    if mode == "auto" and not allow_automatic_host:
+        mode = "true"
+
+    def enabled(name: str) -> bool:
+        return os.getenv(name, "").lower() in {"true", "1", "yes"}
+
+    return await SandboxRouter.from_startup_mode(
+        mode, timeout=timeout, workdir=workdir, warn=warn,
+        local_factory=lambda: _local_sandbox(timeout, workdir),
+        docker_factory=lambda: DockerSandbox(
+            timeout=timeout, workdir=workdir, network=enabled("DOCKER_NETWORK"),
+            reuse_container=enabled("DOCKER_REUSE_CONTAINER"),
+        ),
+    )
 
 
 def save_selected_sandbox_mode(mode: str) -> Path:
@@ -70,7 +112,7 @@ def execute_sandbox_command(router: SandboxRouter, args: list[str]) -> tuple[str
     except (OSError, ValueError) as exc:
         return "", str(exc)
     warning = (
-        "Shell/Python now run in an isolated Docker container."
+        "Shell/Python now require Docker. If it is unavailable, execution will fail."
         if mode == "docker"
         else "Shell/Python now run on the host with timeout and dangerous-command checks still enabled."
     )

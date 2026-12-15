@@ -968,6 +968,7 @@ def _start_question_protocol_backend(
     env_overrides: dict | None = None,
     bootstrap_code: str | None = None,
     workdir: Path | None = None,
+    stderr_tail: deque[str] | None = None,
 ):
     settings = tmp_path / "settings.json"
     settings_payload = {"selected_model": "Qwen3.6-35B-A3B"}
@@ -1042,7 +1043,8 @@ def _start_question_protocol_backend(
     assert proc.stdout is not None
     events: Queue[dict] = Queue()
     seen: list[dict] = []
-    stderr_tail: deque[str] = deque(maxlen=64)
+    if stderr_tail is None:
+        stderr_tail = deque(maxlen=64)
 
     def read_stderr():
         assert proc.stderr is not None
