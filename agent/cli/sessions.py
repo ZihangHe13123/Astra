@@ -260,13 +260,17 @@ def startup_session_path() -> Path:
     return session_path(f"session_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}")
 
 
-def session_path(name: str) -> Path:
-    safe = validate_session_name(name)
-    root = SESSION_DIR.resolve()
+def _session_file(root: Path, safe: str, error: str = "Session path escapes session directory") -> Path:
+    """Resolve a validated name under a resolved mode root."""
     path = (root / f"{safe}.json").resolve()
     if path.parent != root:
-        raise SessionNameError("Session path escapes session directory")
+        raise SessionNameError(error)
     return path
+
+
+def session_path(name: str) -> Path:
+    safe = validate_session_name(name)
+    return _session_file(SESSION_DIR.resolve(), safe)
 
 
 def writable_session_path(name: str, resolve_name: Callable[[str], Path] = session_path) -> Path:
@@ -296,10 +300,7 @@ def create_bar_session_name() -> str:
 def bar_session_path(name: str) -> Path:
     safe = validate_session_name(name)
     root = (SESSION_DIR / "bar").resolve()
-    path = (root / f"{safe}.json").resolve()
-    if path.parent != root:
-        raise SessionNameError("Bar session path escapes bar session directory")
-    return path
+    return _session_file(root, safe, "Bar session path escapes bar session directory")
 
 
 def list_bar_sessions() -> list[str]:
@@ -340,10 +341,7 @@ def minimal_session_path(name: str = "minimal") -> Path:
     """Return a validated path in the isolated Minimal session directory."""
     root = (SESSION_DIR / "minimal").resolve()
     safe = validate_session_name(name)
-    path = (root / f"{safe}.json").resolve()
-    if path.parent != root:
-        raise SessionNameError("Minimal session path escapes minimal session directory")
-    return path
+    return _session_file(root, safe, "Minimal session path escapes minimal session directory")
 
 
 def list_minimal_sessions() -> list[str]:

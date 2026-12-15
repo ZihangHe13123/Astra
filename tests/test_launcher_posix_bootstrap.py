@@ -53,7 +53,7 @@ def bootstrap(tmp_path):
 
 
 def fake_python(path, label, supported):
-    script(path, f'if [[ "${{1:-}}" == -c ]]; then exit {0 if supported else 1}; fi\n'
+    script(path, f'if [[ "${{1:-}}" == -c ]]; then echo "{label}" >> probes; exit {0 if supported else 1}; fi\n'
            f'printf "%s\\n" "selected:{label}" "$PWD" "$@"\nexit 23\n')
 
 
@@ -82,6 +82,7 @@ def test_unsupported_path_python_falls_back_to_supported_venv(bootstrap, old_can
     # Python runs in the caller's directory, spelled as that Bash spells it.
     assert lines[1] == caller_pwd(bash, root.parent)
     assert lines[3:] == ["version", "two words", "中文", "literal!bang", "a & b"]
+    assert (root.parent / "probes").read_text().splitlines() == ["old", "venv"]
 
 
 def test_old_exact_candidate_does_not_hide_supported_python3(bootstrap):
@@ -91,6 +92,16 @@ def test_old_exact_candidate_does_not_hide_supported_python3(bootstrap):
     result = invoke(bootstrap)
     assert result.returncode == 23, result.stderr
     assert result.stdout.startswith("selected:new\n")
+
+
+def test_explicit_python_is_checked_once_without_trying_other_candidates(bootstrap):
+    _, root, binaries = bootstrap
+    fake_python(binaries / "python3.11", "automatic", True)
+    explicit = root / "explicit Python"
+    fake_python(explicit, "explicit", True)
+    result = invoke(bootstrap, explicit)
+    assert result.returncode == 23 and result.stdout.startswith("selected:explicit\n")
+    assert (root.parent / "probes").read_text().splitlines() == ["explicit"]
 
 
 def test_explicit_unsupported_python_is_not_silently_replaced(bootstrap):

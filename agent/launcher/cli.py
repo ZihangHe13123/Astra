@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from . import dependencies
+from . import dependencies, startup_health
 from .common import LauncherError
 from .installation import Installation, discover, runtime_environment
 from .locking import RuntimeLease, active_instances
@@ -113,7 +113,10 @@ def launch(install: Installation, *, cli: bool = False, activity: list[str] | No
     if install.kind == "source":
         if not dependencies.is_ready(install):
             raise LauncherError("Run astra setup once to prepare/verify this checkout's locked dependencies.")
-        dependencies.python_health(install)
+        if sys.platform == "darwin" and activity is None:
+            startup_health.check_python_health(install)
+        else:
+            dependencies.python_health(install)
     workspace = Path.cwd()
     env = runtime_environment(install, workspace)
     env["ASTRA_LAUNCHER_PID"] = str(os.getpid())
