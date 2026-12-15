@@ -11,6 +11,15 @@ from pathlib import Path
 
 @lru_cache(maxsize=1)
 def control_directory() -> Path:
+    if sys.platform == "win32":
+        root = Path(os.environ.get("LOCALAPPDATA", ""))
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError("Cannot identify Windows local application data")
+        directory = root / "AstraNative" / "control"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if directory.resolve() != directory or directory.stat().st_file_attributes & 0x400:
+            raise ValueError("Unsafe Windows Native control directory")
+        return directory
     if sys.platform == "darwin":
         path = subprocess.check_output(["/usr/bin/getconf", "DARWIN_USER_DIR"], text=True, timeout=3).strip()
         root = Path(path).resolve(strict=True)

@@ -108,7 +108,7 @@ most of the code:
   database is involved. See [native memory](docs/native-memory-recommendation.md).
 - **Consequential actions wait for approval.** Use `/sandbox` to check where code
   runs. `/sandbox native` runs project code offline with macOS Seatbelt
-  or Linux bubblewrap. Use `/sandbox on` to require Docker. File access follows explicit
+  or bubblewrap on Linux and Windows (WSL2). Use `/sandbox on` to require Docker. File access follows explicit
   path rules. Under on-demand approval,
   paying, sending, deleting and publishing are asked every time, and no earlier
   approval covers them. Scheduled checks run read-only. See

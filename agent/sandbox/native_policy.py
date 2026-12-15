@@ -250,49 +250,83 @@ def _git_read_once(query, watched):
 _FILE, _DIR, _LINK = 1, 2, 5  # Darwin vtype, also used by the portable reader
 
 
-def _entries(folder, batch):
+def _directories(pending, omitted, visited, watched):
+    if sys.platform == "darwin":
+        from .native_darwin import directory_batches
+
+        yield from directory_batches(pending, omitted, visited, watched, _INVENTORY_LIMIT)
+        return
+    while pending:
+        item = pending.pop()
+        if item[0] not in visited and item[0] not in omitted:
+            visited.add(item[0])
+            yield item, None, None
+
+
+def _entries(folder, batch, monitored, windows_files):
     if batch is not None:
         for name, kind in batch:
-            yield name, kind
+            yield name, kind, False
         return
     with os.scandir(folder) as entries:
         for entry in entries:
+            reparse = monitored and sys.platform == "win32" and bool(
+                entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            )
             if entry.is_symlink():
                 kind = _LINK
             elif entry.is_dir(follow_symlinks=False):
                 kind = _DIR
-            elif entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_nlink == 1:
+            elif entry.is_file(follow_symlinks=False) and not (
+                windows_files.multiple_links(entry.path) if windows_files else entry.stat(follow_symlinks=False).st_nlink > 1
+            ):
                 kind = _FILE
             else:
                 kind = 0
-            yield entry.name, kind
+            yield entry.name, kind, reparse
 
 
-def _directories(pending, omitted, watched):
-    if sys.platform == "darwin":
-        from .native_darwin import directory_batches
-
-        yield from directory_batches(pending, omitted, set(), watched, _INVENTORY_LIMIT)
-        return
-    while pending:
-        item = pending.pop()
-        if item[0] not in omitted:
-            yield item, path_stamp(item[0]), None
-
-
-def _project_boundaries(roots, omitted, git_paths, workspace, watched):
-    """Inventory links, nested repositories and protected paths before launch."""
+def _project_boundaries(roots: set[Path], omitted: set[Path], git_paths, workspace: Path, watched=None, inventory=None):
+    """Account for links, protected parents and nested repositories in every writable root."""
     protected, private_aliases = set(), set()
     config_paths = PROJECT_CONFIG_FILES | PROJECT_RULE_DIRS
-    pending = [(root, None) for root in roots]
+    pending: list[tuple[Path, Path | None, bool]] = [
+        (root, None, inventory is not None) for root in sorted(roots, reverse=True)
+    ]
+    visited = set()
     inspected = 0
     counts: Counter[Path] = Counter()
-    for (folder, group), stamp, batch in _directories(pending, omitted, watched):
-        watched[folder] = stamp
+    leaves = getattr(watched, "leaves", None)
+    windows_files = None
+    if os.name == "nt":
+        from .native_windows_inventory import FileMetadata
+
+        windows_files = FileMetadata(watched)
+    active_branch = active_group = None
+    for (folder, group, monitored), stamp, batch in _directories(pending, omitted, visited, watched):
+        if inventory is not None and monitored and group is not None and active_group != group:
+            active_group = group
+            active_branch = inventory.branch(group)
+        branch = active_branch if monitored else None
+        listing = branch.lookup(folder, windows_files) if branch is not None else None
+        if group is not None and listing is not None and inspected + len(listing) <= _INVENTORY_LIMIT:
+            inspected += len(listing)
+            counts[group] += len(listing)
+            pending.extend((child, group, True) for child in listing.children)
+            if watched is not None:
+                watched[folder] = listing.stamp
+            if leaves is not None and not listing.children:
+                leaves[folder] = listing
+            continue
+        if batch is None and (watched is not None or branch is not None):
+            stamp = path_stamp(folder)
+        if watched is not None:
+            watched[folder] = stamp
+        record = branch.capture(folder, stamp, windows_files) if branch is not None else None
         root_level = group is None and folder == workspace
         default_bucket = group if group is not None else folder
         owner_name = folder.name.casefold()
-        for filename, kind in _entries(folder, batch):
+        for filename, kind, reparse in _entries(folder, batch, monitored, windows_files):
             is_directory = kind == _DIR
             bucket = folder / filename if root_level and is_directory else default_bucket
             counts[bucket] += 1
@@ -307,12 +341,17 @@ def _project_boundaries(roots, omitted, git_paths, workspace, watched):
                     "in the installation settings"
                 )
             name = filename.casefold()
+            # A junction's descendants may live outside the monitored tree.
+            if reparse:
+                record = None
             if name == ".git":
+                record = None
                 path = folder / filename
                 _, metadata = _git_boundary(folder, workspace, git_paths, marker=path)
                 protected.update((path, *metadata))
                 continue
             if kind == _LINK:
+                record = None
                 path = folder / filename
                 # Also bind protected descendants when the configuration directory is itself a link.
                 for owner, leaf in config_paths:
@@ -322,13 +361,28 @@ def _project_boundaries(roots, omitted, git_paths, workspace, watched):
                     protected.add(path.resolve())
             elif is_directory:
                 child = folder / filename
-                pending.append((child, bucket))
+                pending.append((child, bucket, monitored and not reparse))
+                if record is not None:
+                    record.children.append(child)
             elif kind != _FILE:
                 # The other name can be a private file outside every permitted read root.
                 private_aliases.add(folder / filename)
+                record = None
+            elif record is not None:
+                record.files.append(str(folder / filename))
             if name in INSTRUCTION_NAMES or (owner_name, name) in config_paths:
+                record = None
                 path = folder / filename
                 protected.update((path, path.resolve()))
+        if branch is not None and record is not None:
+            branch.listings[folder] = record
+            if leaves is not None and not record.children:
+                leaves[folder] = record
+    if inventory is not None and not inventory.finish(visited):
+        inventory.clear()
+        if leaves is not None:
+            leaves.clear()
+        return _project_boundaries(roots, omitted, git_paths, workspace, watched)
     return protected, private_aliases
 
 
@@ -348,6 +402,8 @@ class NativeSandboxPolicy:
     input_digest: str = ""
     toolchain: tuple[NativeTool, ...] = ()
     launch_identity: str = ""
+    distro: str = ""
+    guest_workspace: str = ""
 
     @property
     def digest(self):
@@ -391,7 +447,7 @@ class NativeSandboxPolicy:
             raise ValueError("Native policy inputs changed before launch")
 
     @classmethod
-    def build(cls, workdir, control: Path, watched):
+    def build(cls, workdir, control: Path, watched, *, distro="", inventory=None, controller=None):
         if sys.platform == "darwin":
             from .native_seatbelt import LAUNCHER, SYSTEM_READ
 
@@ -400,8 +456,13 @@ class NativeSandboxPolicy:
             system_dirs = SYSTEM_READ
         elif sys.platform == "linux":
             system_dirs = ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/dev", "/etc", "/sys", "/proc", "/run")
+        elif sys.platform == "win32" and distro:
+            from .native_linux import _windows_directory, validate_windows_root
+
+            validate_windows_root(workdir, distro)
+            system_dirs = (str(_windows_directory()),)
         else:
-            raise ValueError("Native requires macOS or Linux")
+            raise ValueError("Native requires macOS, Linux or a verified WSL2 distribution")
         root = Path(workdir).resolve(strict=True)
         settings, native_settings = _settings()
         workspace = directory_identity(root)[0]
@@ -416,7 +477,33 @@ class NativeSandboxPolicy:
         private = _private_inputs(root, control)
         inputs = _input_digest(settings, native_settings, _paths(private))
         runtime = {Path(sys.prefix), Path(sys.base_prefix), Path(__file__).resolve().parents[1]}
-        from .native_git import git_paths as read_git, git_worktrees as list_worktrees
+        if distro:
+            from .native_linux import wsl_git_inventory, wsl_git_paths, wsl_git_worktrees
+
+            registered_by_checkout = {}
+
+            def read_git(work):
+                if work == workspace:
+                    def query():
+                        return wsl_git_inventory(work, distro, roots, controller=controller)
+
+                    reads, paths, registered = (
+                        inventory.during_git(workspace, roots, (distro, inputs), watched, query)
+                        if inventory is not None else query()
+                    )
+                    if paths:
+                        registered_by_checkout[str(paths[0].parent)] = registered
+                    return reads, paths
+                return wsl_git_paths(work, distro, controller=controller)
+
+            def list_worktrees(work):
+                registered = registered_by_checkout.get(str(work))
+                if registered is not None:
+                    return registered
+                return wsl_git_worktrees(work, distro, roots, controller=controller)
+        else:
+            from .native_git import git_paths as read_git
+            from .native_git import git_worktrees as list_worktrees
         checked_git = _git_read_once(read_git, watched)
         hidden = _configured_hidden(native_settings, roots, workspace)
         marker = workspace / ".git"
@@ -437,7 +524,9 @@ class NativeSandboxPolicy:
         if any(r.is_relative_to(Path(p)) for r in roots for p in private_names):
             raise ValueError("A Native workspace is inside a private credential or control directory")
         omitted = {Path(p).resolve() for p in (*runtime, *git, *private)}
-        protected, aliases = _project_boundaries(roots, omitted, checked_git, workspace, watched)
+        if inventory is not None and not inventory.begin(workspace, roots, omitted, (distro, inputs)):
+            inventory = None
+        protected, aliases = _project_boundaries(roots, omitted, checked_git, workspace, watched, inventory)
         private_names = _paths((*private, *aliases))
         fixed = set()
         readonly = _paths((*runtime, *git, *protected))
@@ -456,11 +545,12 @@ class NativeSandboxPolicy:
             str(workspace),
             tuple(identities),
             _paths(roots),
-            tuple(sorted(set(_paths((*runtime, *roots))) | set(git_reads))),
+            tuple(sorted(set(_paths((*(runtime if not distro else ()), *roots))) | set(git_reads))),
             private_names,
             readonly,
             _paths(fixed),
             str(control),
+            distro=distro,
             hidden_directories=tuple((str(p), *hidden[p]) for p in sorted(hidden)),
             input_digest=inputs,
             toolchain=discover(roots, private_names) if sys.platform == "darwin" else (),

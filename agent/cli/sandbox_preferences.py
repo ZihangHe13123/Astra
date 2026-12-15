@@ -105,7 +105,7 @@ def execute_sandbox_command(router: SandboxRouter, args: list[str]) -> tuple[str
         return (
             f"Sandbox: {state}\n"
             f"Execution backend: {router.description}\n"
-            "Use /sandbox native for macOS Seatbelt or Linux bubblewrap, /sandbox on for Docker, "
+            "Use /sandbox native for macOS Seatbelt or bubblewrap on Linux or Windows via WSL2, /sandbox on for Docker, "
             "or /sandbox off for guarded host execution. "
             "Use /sandbox strict for the isolated task CLI.",
             "",

@@ -939,7 +939,7 @@
     "options": [
       {
         "command": "native",
-        "description": "run Shell/Python offline on macOS or Linux",
+        "description": "run Shell/Python offline on macOS, Linux or Windows via WSL2",
         "completion": "/sandbox native",
         "submitValue": "/sandbox native"
       },
