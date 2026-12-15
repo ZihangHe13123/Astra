@@ -44,7 +44,7 @@ from ..tool_failure import ToolFailure
 from ..browser_lifecycle import BrowserLifecycle
 from .approval import ScopedApprovalStore, normalized_origin
 from .consequence import label_category
-from .registry import ToolDef, ToolRegistry, _set_tool_timeout_failure
+from .registry import ToolDef, ToolRegistry, _call_grants, _set_tool_timeout_failure
 
 logger = logging.getLogger(__name__)
 
@@ -176,8 +176,8 @@ def register_browser_tools(
     from .files import FilesystemPolicy
     from ..browser_upload import inspect_files
     file_access = filesystem_policy or FilesystemPolicy.load(workdir)
-    # A generic per-origin write grant must never authorize arbitrary local files.
-    upload_approvals = ScopedApprovalStore(approved_scopes=registry.approved_permission_scopes)
+    # Only build upload requests here. Even identical, overlapping uploads need separate decisions.
+    upload_approvals = ScopedApprovalStore()
 
     def _upload_context(args):
         if not args.get("tab_id") or not str(args.get("selector", "")).startswith("ref:"):
@@ -210,11 +210,19 @@ def register_browser_tools(
                 (r := file_access.permission_request(str(f.path), write=False, operation="Upload file"))]
         return request
 
+    def _grant_upload(_args, request, _decision):
+        call = _call_grants.get()
+        if call is None:
+            raise RuntimeError("Upload approval requires an active tool call")
+        call.approved_upload = (request["scope"], registry.approval_generation)
+
     async def _browser_upload(tab_id: str, selector: str, paths: list[str], frame_ref: str = ""):
         try:
             tab, files, scope = _upload_context({"tab_id": tab_id, "selector": selector, "paths": paths, "frame_ref": frame_ref})
-            if scope not in upload_approvals.approved_scopes:
+            call = _call_grants.get()
+            if call is None or call.approved_upload != (scope, registry.approval_generation):
                 return _failure("Exact upload authorization is missing or the file/target changed", "approval_required")
+            call.approved_upload = None
             method = getattr(manager.backend, "interactive_upload", None)
             if not callable(method):
                 from ..browser_control_transport import BrowserUnsupportedOperation
@@ -222,18 +230,13 @@ def register_browser_tools(
             error = _interactive_guard(tab)
             if error:
                 return _failure(error)
-            # Combined approval includes the listed local reads. Grants are exact
-            # paths and revoked in finally, independently of session origin grants.
-            grants = [file_access.grant(str(file.path), "ro") for file in files]
-            try:
+            # The combined approval includes only these local reads for this upload.
+            with file_access.grant_paths_for_call((str(file.path) for file in files), "ro"):
                 for file in files:
                     if file_access.resolve(str(file.original)) != file.path:
                         raise ValueError("Upload path changed after authorization")
                 result = await _await_backend_result(method(selector, files, tab_id=tab_id, url=tab.url, frame_ref=frame_ref))
                 return await _finish_action(tab_id, str(result))
-            finally:
-                for grant in reversed(grants):
-                    file_access.revoke(grant)
         except (OSError, ValueError, RuntimeError) as exc:
             return _connection_failure("browser_upload", exc)
 
@@ -1330,7 +1333,7 @@ def register_browser_tools(
             "paths": {"type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1}},
             "frame_ref": {"type": "string", "default": ""}}, "required": ["tab_id", "selector", "paths"]},
         fn=_browser_upload, risk="write", approval="on_risk", idempotent=False,
-        permission_check=_upload_permission_check, permission_grant=upload_approvals.grant,
+        permission_check=_upload_permission_check, permission_grant=_grant_upload,
         permission_authoritative=True, permission_yolo_auto_grant=True,
         trace_context=_browser_trace_context, group="browser",
     ))

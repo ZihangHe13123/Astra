@@ -16,16 +16,20 @@ from .hooks import HookReject
 
 
 def install_project_hooks(registry, workdir: str | Path) -> int:
-    path = Path(workdir) / ".astra" / "hooks.json"
+    root = Path(workdir)
+    path = root / ".astra" / "hooks.json"
     if not path.is_file():
         return 0
     try:
+        info = root.stat()
+        # resolve() alone does not fold case aliases on a case-insensitive volume.
+        identity = (info.st_dev, info.st_ino) if info.st_ino else root.resolve()
         raw = json.loads(path.read_text(encoding="utf-8"))
         rules = raw.get("rules", []) if isinstance(raw, dict) else []
     except (OSError, ValueError, json.JSONDecodeError):
         return 0
     valid = [item for item in rules if isinstance(item, dict) and isinstance(item.get("event"), str)]
-    if not valid:
+    if not valid or not registry.hooks.register_project(identity):
         return 0
     audit_path = path.parent / "hook-events.jsonl"
 

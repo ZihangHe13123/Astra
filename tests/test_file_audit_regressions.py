@@ -80,6 +80,42 @@ def test_explicit_outside_search_approval_does_not_authorize_a_further_symlink(t
     assert 'escape.txt' not in result['output']
 
 
+def test_partial_patch_grant_rolls_back_before_retry(tmp_path, monkeypatch):
+    paths = [tmp_path / name for name in ('first.txt', 'second.txt', 'third.txt')]
+    for path in paths:
+        path.write_text('unchanged')
+    policy = FilesystemPolicy(tmp_path, [FilesystemRoot(paths[0], 'ro')])
+    roots = policy.roots.copy()
+    registry = ToolRegistry()
+    register_file_tools(registry, str(tmp_path), policy=policy)
+    decisions = iter(['session', 'deny'])
+    registry.set_approval_handler(lambda request: asyncio.sleep(0, result=next(decisions)))
+    grant, revoke = policy.grant, policy.revoke
+    revoked = []
+
+    def fail_third(path, mode):
+        if Path(path) == paths[2].resolve():
+            raise OSError('third grant failed')
+        return grant(path, mode)
+
+    def record_revoke(item):
+        revoked.append(Path(item.key))
+        revoke(item)
+
+    monkeypatch.setattr(policy, 'grant', fail_third)
+    monkeypatch.setattr(policy, 'revoke', record_revoke)
+    deletes = [f'*** Delete File: {path.name}' for path in paths]
+    args = {'patch': '\n'.join(['*** Begin Patch', *deletes, '*** End Patch'])}
+    started = asyncio.Event()
+    result = run(registry.execute('apply_patch', args, on_start=started.set))
+    assert 'third grant failed' in result['error']
+    assert not started.is_set()
+    assert revoked == [paths[1].resolve(), paths[0].resolve()]
+    assert policy.roots == roots
+    assert run(registry.execute('apply_patch', args))['error_type'] == 'approval_denied'
+    assert all(path.read_text() == 'unchanged' for path in paths)
+
+
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX permission modes')
 @pytest.mark.parametrize('mode', [0o755, 0o640, 0o600])
 @pytest.mark.parametrize('operation', ['edit_file', 'apply_patch', 'write_file'])

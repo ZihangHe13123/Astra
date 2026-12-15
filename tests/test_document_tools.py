@@ -311,6 +311,34 @@ def test_paths_outside_the_workspace_need_approval(tmp_path):
     assert "ToolApprovalRequired" in result["error"]
 
 
+def test_file_and_document_reads_share_session_decisions_but_not_open_paths(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target = tmp_path / "notes.md"
+    target.write_text("# Notes\n")
+    policy = FilesystemPolicy(workspace)
+    roots = policy.roots.copy()
+    registry = make_registry(workspace, policy)
+    decisions = iter(["once", "session", "deny"])
+    asked = []
+
+    async def approve(request):
+        asked.append(request["target"])
+        return next(decisions)
+
+    registry.set_approval_handler(approve)
+    args = {"path": str(target)}
+    for tool in ("read_file", "doc_outline", "read_file", "doc_outline"):
+        result = run(registry.execute(tool, args))
+        assert not result["error"] and "Notes" in result["output"]
+        assert policy.roots == roots
+    assert asked == [str(target.resolve())] * 2
+
+    registry.hooks.dispatch_session_end("first", "session_switch")
+    assert run(registry.execute("doc_outline", args))["error_type"] == "approval_denied"
+    assert policy.roots == roots
+
+
 def test_read_only_roots_need_approval_before_document_writes(tmp_path):
     workspace = tmp_path / "ws"
     shared = tmp_path / "shared"

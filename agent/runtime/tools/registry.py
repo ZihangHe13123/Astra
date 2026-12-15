@@ -15,9 +15,9 @@ import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..approval_time import TimedApprovalDecision, TimedApprovalRequest
 from ..approval_inbox import ApprovalError
@@ -31,6 +31,21 @@ from .disclosure import CORE_TOOLS, DISPATCH_TOOLS, LATER_CORE, SEARCH_TOOL, Dis
 from .grants import DECISIONS, GrantLedger, granted_keys, request_keys, rule_key
 from .policy import VALID_RISKS, ToolPolicy, policy_call_scope
 from .access_scope import tool_access_scope
+
+if TYPE_CHECKING:
+    from .files import FilesystemPolicy, FilesystemRoot
+
+
+@dataclass
+class _CallGrants:
+    """Shared only by one invocation and its worker threads."""
+
+    approved_upload: tuple[str, int] | None = None
+    file_grants: dict["FilesystemPolicy", dict[str, "FilesystemRoot"]] = field(default_factory=dict)
+
+
+_call_grants: contextvars.ContextVar[_CallGrants | None] = contextvars.ContextVar("tool_call_grants", default=None)
+
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +182,7 @@ class ToolDef:
     fn: Callable
     sandboxed: bool = False
     timeout: float | None = 30.0
+    # Automatic retries within one invocation require explicit idempotency.
     max_retries: int = 0
     retry_delay: float = 0.2
     risk: str = "read"
@@ -504,15 +520,10 @@ class ToolRegistry:
     def clear_private_reads(self, scope: tuple[str, str]) -> None:
         self._private_reads.pop(scope, None)
 
-    def share_session_with(self, parent: "ToolRegistry") -> None:
-        """Rebound tools keep the parent's policy, hooks, grants and audit sink.
-
-        Session cleanup stays owned by the parent; do not register a callback
-        that would retain every short-lived child registry until session end.
-        Tool definitions and filesystem roots remain local to this registry.
-        """
+    def share_session_with(self, parent: "ToolRegistry", *, workspace: bool = False) -> None:
+        """Keep session ownership with the parent and workspace cleanup with the child."""
         self.policy = parent.policy
-        self.hooks = parent.hooks
+        self.hooks = parent.hooks.child() if workspace else parent.hooks
         self.approval_handler = parent.approval_handler
         self.approval_snapshot_builder = parent.approval_snapshot_builder
         self.approval_audit_handler = parent.approval_audit_handler
@@ -949,6 +960,10 @@ class ToolRegistry:
 
     @staticmethod
     def _validate_definition(tool: ToolDef) -> None:
+        if type(tool.max_retries) is not int or tool.max_retries < 0:
+            raise ValueError(f"max_retries must be a non-negative integer for tool '{tool.name}'")
+        if tool.max_retries and tool.idempotent is not True:
+            raise ValueError(f"max_retries requires an explicitly idempotent tool: '{tool.name}'")
         if tool.parallel_safe and (not tool.idempotent or tool.risk not in {"read", "network"}):
             raise ValueError("parallel_safe requires an idempotent read/network tool")
         if tool.risk not in VALID_RISKS:
@@ -1019,6 +1034,7 @@ class ToolRegistry:
             "recoverable",
             "retryable",
             "recovery_hint",
+            "outcome_unknown",
             "partial",
             "duration_ms",
             "risk",
@@ -1394,6 +1410,15 @@ class ToolRegistry:
         conversation = self._parent_approval_scope or approval_conversation_scope.get()
         private_approval: _PrivateReadState | None = None
 
+        def mark_lost_reply(result: dict) -> None:
+            if not handler_started or tool.risk == "read" or tool.idempotent is True:
+                return
+            result["error"] += " The action may have taken effect. Check its state and do not replay it automatically."
+            result.update(
+                outcome_unknown=True, retryable=False, recoverable=False,
+                recovery_hint="Look for evidence of completion before deciding on another action.",
+            )
+
         async def finalize(result: dict) -> dict:
             # Only the tool's registered completion finalizer can attest that this
             # invocation committed work whose identical signature must not be replayed.
@@ -1444,20 +1469,23 @@ class ToolRegistry:
         # Preflight/permission checks can themselves raise TimeoutError before
         # any timed attempt has started; they have no handler-owned metadata.
         timeout_slot: _TimeoutFailureSlot | None = None
-        # ── before_tool hooks ──
+        # Nested calls get their own grants before any hook or permission check.
+        grants = _CallGrants()
+        token = _call_grants.set(grants)
         try:
-            args = self.hooks.dispatch_before_tool(name, args, tool)
-        except HookReject as rej:
-            report("blocked", status="failed", message=f"Hook rejected: {rej.reason}")
-            return await finalize({
-                "output": "",
-                "error": f"[HookReject] {rej.reason}",
-                "risk": tool.risk,
-                "code": "sandbox_denied",
-                "error_type": "hook_rejected",
-                "recoverable": False,
-            })
-        try:
+            # ── before_tool hooks ──
+            try:
+                args = self.hooks.dispatch_before_tool(name, args, tool)
+            except HookReject as rej:
+                report("blocked", status="failed", message=f"Hook rejected: {rej.reason}")
+                return await finalize({
+                    "output": "",
+                    "error": f"[HookReject] {rej.reason}",
+                    "risk": tool.risk,
+                    "code": "sandbox_denied",
+                    "error_type": "hook_rejected",
+                    "recoverable": False,
+                })
             sig = inspect.signature(tool.fn)
             params = sig.parameters
             public_params = {key: value for key, value in params.items() if not key.startswith("_")}
@@ -1723,10 +1751,11 @@ class ToolRegistry:
                 "agent.tool.policy": self.policy.mode,
                 "agent.tool.policy_reason": policy_reason,
             }):
-                retryable = (TimeoutError, OSError, ConnectionError)
                 start = time.perf_counter()
-                total_attempts = tool.max_retries + 1
-                for attempt in range(tool.max_retries + 1):
+                # Extensions can edit a ToolDef after registration. Never let
+                # an invocation gain retries or repeat a non-idempotent handler.
+                total_attempts = tool.max_retries + 1 if tool.idempotent is True else 1
+                for attempt in range(total_attempts):
                     from ..turn_budget import check_work_budget
                     check_work_budget()
                     try:
@@ -1899,17 +1928,15 @@ class ToolRegistry:
                         if private_result is not None and not finalized.get("error"):
                             finalized["_private_result"] = private_result
                         return finalized
-                    except TimeoutError:
-                        if attempt >= tool.max_retries:
+                    except OSError as exc:
+                        if attempt + 1 >= total_attempts or tool.idempotent is not True:
                             raise
-                        report("retrying", current=attempt + 2, total=total_attempts, message="timeout")
-                        logger.warning("tool timeout retry name=%s attempt=%s", name, attempt + 1)
-                    except retryable:
-                        if attempt >= tool.max_retries:
+                        reason = "timeout" if isinstance(exc, TimeoutError) else "transient error"
+                        report("retrying", current=attempt + 2, total=total_attempts, message=reason)
+                        logger.warning("tool retry name=%s attempt=%s reason=%s", name, attempt + 1, reason)
+                        await asyncio.sleep(tool.retry_delay)
+                        if tool.idempotent is not True:
                             raise
-                        report("retrying", current=attempt + 2, total=total_attempts, message="transient error")
-                        logger.warning("tool retry name=%s attempt=%s", name, attempt + 1)
-                    await asyncio.sleep(tool.retry_delay)
                 return await finalize({"output": "", "error": f"[ToolError] {name}: retry loop exhausted"})
         except TimeoutError as timeout_error:
             logger.warning("tool timeout name=%s timeout=%s", name, tool.timeout)
@@ -1961,6 +1988,8 @@ class ToolRegistry:
                     "details": copy.deepcopy(timeout_failure.details),
                     "recovery_hint": timeout_failure.recovery_hint or timeout_result["recovery_hint"],
                 })
+            else:
+                mark_lost_reply(timeout_result)
             return await finalize(timeout_result)
         except Exception as e:
             from ..turn_budget import TurnBudgetExceeded
@@ -1972,7 +2001,7 @@ class ToolRegistry:
             self.hooks.dispatch_tool_error(
                 name, self.persistence_safe_args(tool, args), error_msg, tool
             )
-            return await finalize({
+            failed: dict[str, Any] = {
                 "output": "",
                 "error": error_msg,
                 "code": "execution_failed",
@@ -1986,7 +2015,10 @@ class ToolRegistry:
                     else {}
                 ),
                 **self._shape_error(name, error_msg, tool),
-            })
+            }
+            if isinstance(e, ConnectionError):
+                mark_lost_reply(failed)
+            return await finalize(failed)
         finally:
             try:
                 if permission_cleanup is not None:
@@ -2002,8 +2034,14 @@ class ToolRegistry:
                     except Exception:
                         logger.exception("permission finalizer failed name=%s", name)
             finally:
-                if release_execution is not None:
-                    release_execution()
+                try:
+                    if release_execution is not None:
+                        release_execution()
+                finally:
+                    # A cancelled worker can retain a copy of this context.
+                    grants.approved_upload = None
+                    grants.file_grants.clear()
+                    _call_grants.reset(token)
 
     def _shape_error(self, tool_name: str, error: str, tool: ToolDef) -> dict:
         """Bound a long error text like a long output, keeping the full text on disk.

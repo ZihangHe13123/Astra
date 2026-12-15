@@ -3558,6 +3558,7 @@ class ReActAgent(AgentBase):
             "partial",
             "state_changed",
             "committed_no_replay",
+            "outcome_unknown",
             "not_executed",
             "details",
             "artifact_ref",
@@ -3582,7 +3583,7 @@ class ReActAgent(AgentBase):
                 await durable_io(
                     self.task_store.finish_step,
                     step_id,
-                    status="failed" if error else "completed",
+                    status="unknown" if event.get("outcome_unknown") else ("failed" if error else "completed"),
                     output=self._public_tool_event(event),
                     error=error,
                 )
@@ -5569,9 +5570,13 @@ class ReActAgent(AgentBase):
         if completed_normally and not stop_reason:
             await self.sync_external_session(reason="turn")
 
-    async def _record_turn_budget_exhaustion(self, msg: Msg, exc: TurnBudgetExceeded) -> None:
+    async def _save_interrupted_turn(self) -> None:
+        """Persist only after the tool scheduler has drained the interrupted batch."""
         self.context.sanitize_tool_history()
         await self.context.save_async()
+
+    async def _record_turn_budget_exhaustion(self, msg: Msg, exc: TurnBudgetExceeded) -> None:
+        await self._save_interrupted_turn()
         task_id = msg.metadata.get("task_id")
         if task_id and self.task_store is not None:
             task = (await durable_io(self.task_store.get_task, task_id)) or {}
@@ -5822,12 +5827,14 @@ class ReActAgent(AgentBase):
         """流式回复，yield 事件供 CLI 渲染"""
         turn_store, turn_scope_cm = self._begin_turn_changes(msg)
         approval_scope = approval_conversation_scope.set((self.context.session_path, self.context.branch_id))
+        completed = False
         try:
             source = self._run_react_loop(msg, emit_events=True)
             react_events = budgeted_events(source, getattr(self, "turn_timeout_seconds", 0.0))
             try:
                 async for event in react_events:
                     if event["type"] == "done":
+                        completed = True
                         await self._seal_turn_changes_async(turn_store)
                         payload = self._take_turn_changes_payload()
                         if payload is not None:
@@ -5840,6 +5847,13 @@ class ReActAgent(AgentBase):
                     await react_events.aclose()
                 finally:
                     await source.aclose()
+        except GeneratorExit:
+            # A consumer can close the stream at a yield instead of cancelling
+            # the turn task. The two aclose calls above have settled all results.
+            # Never yield a terminal event to a consumer that has already left.
+            if not completed:
+                await self._save_interrupted_turn()
+            raise
         except TurnBudgetExceeded as exc:
             await self._record_turn_budget_exhaustion(msg, exc)
             payload = await self._degraded_turn_changes_payload_async(cancelled=False)
@@ -5853,8 +5867,7 @@ class ReActAgent(AgentBase):
             yield {"type": "done", "request_id": msg.metadata.get("request_id") or msg.id}
         except asyncio.CancelledError:
             logger.warning("react stream cancelled request_id=%s", msg.metadata.get("request_id") or msg.id)
-            self.context.sanitize_tool_history()
-            await self.context.save_async()
+            await self._save_interrupted_turn()
             payload = await self._degraded_turn_changes_payload_async(cancelled=True)
             if payload is not None:
                 yield payload
@@ -5869,8 +5882,7 @@ class ReActAgent(AgentBase):
             }
             yield {"type": "done", "request_id": msg.metadata.get("request_id") or msg.id}
         except LLMResponseError as exc:
-            self.context.sanitize_tool_history()
-            await self.context.save_async()
+            await self._save_interrupted_turn()
             payload = await self._degraded_turn_changes_payload_async(cancelled=False)
             if payload is not None:
                 yield payload
@@ -5882,8 +5894,7 @@ class ReActAgent(AgentBase):
             yield {"type": "done", "request_id": msg.metadata.get("request_id") or msg.id}
         except LLMIdleTimeout as exc:
             logger.warning("react stream idle timeout request_id=%s", msg.metadata.get("request_id") or msg.id)
-            self.context.sanitize_tool_history()
-            await self.context.save_async()
+            await self._save_interrupted_turn()
             payload = await self._degraded_turn_changes_payload_async(cancelled=False)
             if payload is not None:
                 yield payload
@@ -5898,8 +5909,7 @@ class ReActAgent(AgentBase):
             yield {"type": "done", "request_id": msg.metadata.get("request_id") or msg.id}
         except LLMOverallTimeout as exc:
             logger.warning("react stream overall timeout request_id=%s", msg.metadata.get("request_id") or msg.id)
-            self.context.sanitize_tool_history()
-            await self.context.save_async()
+            await self._save_interrupted_turn()
             payload = await self._degraded_turn_changes_payload_async(cancelled=False)
             if payload is not None:
                 yield payload
@@ -5941,15 +5951,13 @@ class ReActAgent(AgentBase):
             # Persist what the turn recorded before stopping, as reply_stream
             # does: completed results and unknown outcomes reach the session.
             logger.warning("react reply cancelled request_id=%s", msg.metadata.get("request_id") or msg.id)
-            self.context.sanitize_tool_history()
-            await self.context.save_async()
+            await self._save_interrupted_turn()
             raise
         except (LLMResponseError, LLMIdleTimeout, LLMOverallTimeout):
             # A model error or timeout ends the turn after any completed
             # calls; keep their results on disk and seal the turn as
             # reply_stream does.
-            self.context.sanitize_tool_history()
-            await self.context.save_async()
+            await self._save_interrupted_turn()
             await self._degraded_turn_changes_payload_async(cancelled=False)
             raise
         finally:

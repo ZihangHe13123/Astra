@@ -138,7 +138,7 @@ async def run_check(store: JobStore, run: dict) -> None:
     register_time_tools(source)
     names = {"current_time"}
     if not research:
-        register_file_tools(source, workdir=spec["workdir"], sandbox=sandbox)
+        register_file_tools(source, workdir=spec["workdir"], sandbox=sandbox, recover_abandoned_writes=False)
         names.update(READ_TOOLS)
     if not research and spec.get("mail"):
         from agent.runtime.tools.mail import register_mail_tool

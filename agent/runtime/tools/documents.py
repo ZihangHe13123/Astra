@@ -34,7 +34,7 @@ from typing import Any
 
 from ..file_checkpoints import FileCheckpointStore, PendingCheckpoint
 from ..tool_failure import ToolFailure
-from .files import FilesystemGrant, FilesystemPolicy, _note_turn_capture
+from .files import FilesystemPolicy, _note_turn_capture
 from .registry import ToolDef, ToolRegistry, approval_justification_schema
 
 logger = logging.getLogger(__name__)
@@ -743,29 +743,11 @@ def register_document_tools(
     if not isinstance(access, FilesystemPolicy):
         raise TypeError("Document tools need a FilesystemPolicy")
     checkpoints = FileCheckpointStore(access.workspace)
-    session_grants: list[FilesystemGrant] = []
 
     def permission_check(operation: str, *, write: bool) -> Callable[[dict], dict | None]:
         def check(args: dict) -> dict | None:
             return access.permission_request(str(args.get("path") or ""), write=write, operation=operation)
         return check
-
-    def permission_grant(args: dict, request: dict, decision: str):
-        del args
-        mode = "rw" if request.get("access") == "write" else "ro"
-        grant = access.grant(str(request["target"]), mode)
-        if decision == "once":
-            return lambda: access.revoke(grant)
-        session_grants.append(grant)
-        return None
-
-    def cleanup_session_grants(session_id: str, reason: str) -> None:
-        del session_id, reason
-        for grant in reversed(session_grants):
-            access.revoke(grant)
-        session_grants.clear()
-
-    registry.hooks.on_session_end(cleanup_session_grants)
 
     def failure(code: str, message: str, hint: str = "", *, retryable: bool = True, **details: Any) -> ToolFailure:
         return ToolFailure(code=code, message=message, retryable=retryable, recovery_hint=hint, details=details)
@@ -1141,7 +1123,7 @@ def register_document_tools(
         "sandboxed": False,
         "strict_schema": True,
         "approval_justification": True,
-        "permission_grant": permission_grant,
+        "permission_grant": lambda _args, request, _decision: access.grant_for_call(request),
     }
 
     def _doc_check(path: str) -> str | ToolFailure:
