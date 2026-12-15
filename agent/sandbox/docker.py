@@ -135,7 +135,7 @@ class DockerSandbox(Sandbox):
         return b"".join(chunks)
 
     async def _remove_container(self, name: str) -> None:
-        """Remove a container whose client was stopped, and with it everything it runs."""
+        """Best-effort cleanup for interrupted runs and reusable containers."""
         try:
             cleanup = await asyncio.create_subprocess_exec(
                 self.docker_cmd, "rm", "-f", name,
@@ -288,4 +288,4 @@ class DockerSandbox(Sandbox):
     async def close(self):
         if not self.reuse_container:
             return
-        await self._exec_args([self.docker_cmd, "rm", "-f", self.container_name])
+        await self._remove_container(self.container_name)

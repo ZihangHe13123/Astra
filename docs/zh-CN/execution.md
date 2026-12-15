@@ -53,7 +53,11 @@ Minimal Mode 的 `bash` 工具保留一个持久交互式 Shell，工作目录�
 
 ## 主机文件访问
 
-Python 和 Shell 默认使用 Docker 隔离。`/sandbox` 查看当前后端，`/sandbox off` 切到受保护的主机执行（如运行 `wsl.exe`），`/sandbox on` 切回 Docker。设置立即生效并保存到 `.astra/settings.json`。主机执行仍有超时、输出限额和危险命令检查。
+用 `/sandbox` 查看 Python 和 Shell 在哪里运行。`/sandbox on` 要求使用 Docker，`/sandbox off` 选择受保护的主机执行。设置立即生效并保存到 `.astra/settings.json`，启动时优先于 `SANDBOX_DOCKER`。
+
+指定 Docker 后，即使 Docker 不可用，仍可正常聊天。代码执行会报错，沙箱不会改在本机运行，也不会自动重放失败的请求。Docker 恢复后可重新发起请求。
+
+没有已保存的选择时，`SANDBOX_DOCKER=true` 指定 Docker，`false` 指定本机。默认的 `auto` 模式下，交互端在 Windows 使用本机，在 macOS 和 Linux 先探测 Docker，探测失败时可能选择本机。[API](integrations.md#optional-openai-compatible-api) 的自动模式在所有平台上均要求 Docker。主机执行仍有超时、输出限额和危险命令检查。
 
 `read_file`、`search_files`、`write_file`、`edit_file` 使用单独的主机文件策略，可访问明确允许的 Windows 盘符和 WSL UNC 路径，无需将这些路径暴露给任意沙箱命令。
 

@@ -50,11 +50,10 @@ class SandboxRouter(Sandbox):
     ) -> SandboxRouter:
         initial: Sandbox | None = None
         if mode == "true":
-            if await _docker_available():
-                initial = docker_factory()
-            else:
-                warn("Docker requested but not available. Using local sandbox.")
-                initial = local_factory()
+            # Keep the chosen backend. A later call can use Docker when it recovers.
+            initial = docker_factory()
+            if not await _docker_available():
+                warn("Docker is unavailable. Start Docker to run code. Host fallback is disabled.")
         elif mode == "false" or sys.platform == "win32":
             initial = local_factory()
         return cls(initial, local_factory=local_factory, docker_factory=docker_factory,
@@ -86,7 +85,7 @@ class SandboxRouter(Sandbox):
         if self.mode == "auto":
             return "Automatic sandbox (selection pending first use)"
         if self.enabled:
-            return "DockerSandbox (ON; isolated container)"
+            return "DockerSandbox (ON, container required)"
         return "LocalSandbox (OFF; guarded host execution)"
 
     def _backend(self, mode: str) -> Sandbox:

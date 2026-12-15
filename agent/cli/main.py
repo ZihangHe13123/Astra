@@ -46,8 +46,6 @@ from ..runtime.tools.activity import register_activity_tools
 from ..runtime.context_index import create_context_index_broker
 from ..runtime.tools.context_index import register_context_index_tools
 from ..runtime.learning import LearningStore
-from ..sandbox.local import LocalSandbox
-from ..sandbox.docker import DockerSandbox
 from ..sandbox.router import SandboxRouter
 from .images import build_image_message_content, build_user_message_content
 from .models import context_limit_for_model, model_profiles, prompt_token_budget
@@ -65,7 +63,7 @@ from .connections import create_probe_and_switch, is_local_url, switch_to_profil
 from .diagnostics import build_doctor_report
 from .environment import enter_workspace, load_project_env
 from .persona_preferences import save_selected_persona, startup_persona
-from .sandbox_preferences import execute_sandbox_command, resolve_startup_sandbox_mode
+from .sandbox_preferences import execute_sandbox_command, startup_sandbox
 from .vision_tile_preferences import (
     execute_vision_tiles_command,
     load_vision_tiles_enabled,
@@ -109,10 +107,6 @@ def _resolve_context_limit_simple(model: str, configured_limit: int | None = Non
     return configured_limit or context_limit_for_model(model)
 
 
-def _truthy_env(name: str, default: str = "false") -> bool:
-    return os.getenv(name, default).lower() in ("true", "1", "yes")
-
-
 def _int_env(name: str, default: int) -> int:
     try:
         return int(os.getenv(name, str(default)))
@@ -125,27 +119,6 @@ def _float_env(name: str, default: float) -> float:
         return float(os.getenv(name, str(default)))
     except ValueError:
         return default
-
-
-def _optional_int_env(name: str) -> int | None:
-    value = os.getenv(name, "").strip()
-    if not value:
-        return None
-    try:
-        return int(value)
-    except ValueError:
-        return None
-
-
-
-def _local_sandbox(timeout: int, workdir: str) -> LocalSandbox:
-    return LocalSandbox(
-        timeout=timeout,
-        workdir=workdir,
-        max_output_bytes=_int_env("LOCAL_SANDBOX_MAX_OUTPUT_BYTES", 200_000),
-        max_memory_mb=_optional_int_env("LOCAL_SANDBOX_MAX_MEMORY_MB"),
-        max_cpu_seconds=_optional_int_env("LOCAL_SANDBOX_MAX_CPU_SECONDS"),
-    )
 
 
 # ── CLI ────────────────────────────────────────────────────────────
@@ -820,18 +793,9 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
 
 async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str):
     bus = MessageBus()
-    use_docker = resolve_startup_sandbox_mode(os.getenv("SANDBOX_DOCKER", "auto").lower())
-    sandbox = await SandboxRouter.from_startup_mode(
-        use_docker,
+    sandbox = await startup_sandbox(
         timeout=sandbox_timeout, workdir=workdir,
         warn=lambda message: print(f"  \033[33m[{message}]\033[0m"),
-        local_factory=lambda: _local_sandbox(sandbox_timeout, workdir),
-        docker_factory=lambda: DockerSandbox(
-            timeout=sandbox_timeout,
-            workdir=workdir,
-            network=_truthy_env("DOCKER_NETWORK"),
-            reuse_container=_truthy_env("DOCKER_REUSE_CONTAINER"),
-        ),
     )
     # Classic uses process-local tool policy and presents an already selected
     # sandbox at its first prompt. Only the brokered protocol backend defers it.

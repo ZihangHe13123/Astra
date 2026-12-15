@@ -156,6 +156,15 @@ def _api_session_recall():
 # ---------------------------------------------------------------------------
 # Bootstrap — mirrors backend.py initialization
 # ---------------------------------------------------------------------------
+async def _execution_sandbox(workdir: str):
+    from agent.cli.sandbox_preferences import startup_sandbox
+
+    # The API has no interactive approval broker for automatic host execution.
+    return await startup_sandbox(
+        timeout=30, workdir=workdir, warn=logger.warning, allow_automatic_host=False,
+    )
+
+
 async def _bootstrap_agent():
     """Initialize the ReAct agent with full tool stack."""
     from agent.cli.backend import (
@@ -211,16 +220,17 @@ async def _bootstrap_agent():
     )
     context_index_broker.start_background(memory_store.path)
 
-    # Register core tools (lighter than full backend — no sandbox/docker)
+    # The API exposes a subset of the interactive tool families.
     from agent.runtime.tools.image import register_image_tools, select_vision_tiles_from_holder
     from agent.runtime.tools.memory import register_memory_tools
     from agent.runtime.tools.session_recall import register_session_recall_tools
     from agent.runtime.tools.skills import register_skill_tools
     from agent.runtime.tools.web import register_web_tools
     from agent.runtime.tools.workspace import register_workspace_tools
-    from agent.sandbox.local import LocalSandbox
 
-    sandbox = LocalSandbox(timeout=30, workdir=os.getcwd())
+    router = await _execution_sandbox(os.getcwd())
+    # API sessions have a fixed backend and no interactive mode switches.
+    sandbox = router.current
     agent_holder = {}
     register_workspace_tools(tools, sandbox, workdir=os.getcwd())
     register_memory_tools(tools, memory_store, session_id=_current_memory_session,
@@ -253,6 +263,7 @@ async def _bootstrap_agent():
         skill_store=skill_store,
         context_index_broker=context_index_broker,
     )
+    agent._sandbox = router
     agent.set_vision_tiles_enabled(load_vision_tiles_enabled())
     agent_holder["agent"] = agent
 
@@ -868,9 +879,15 @@ async def lifespan(app: Starlette):
     load_project_env(PROJECT_ROOT)
     _validate_bind_host(os.getenv("ASTRA_API_HOST", "127.0.0.1"))
     logger.info("Bootstrapping Astra agent...")
-    _agent = await _bootstrap_agent()
-    logger.info("Astra API server ready.")
-    yield
+    agent = await _bootstrap_agent()
+    _agent = agent
+    try:
+        logger.info("Astra API server ready.")
+        yield
+    finally:
+        _agent = None
+        if agent._sandbox is not None:
+            await agent._sandbox.close()
 
 
 app = Starlette(routes=routes, lifespan=lifespan)

@@ -106,6 +106,41 @@ def test_real_backend_with_controlled_docker_failure(tmp_path, route, decision):
     check_session(tmp_path, route=route, decision=decision)
 
 
+def test_saved_docker_keeps_chat_but_never_runs_locally_during_outage(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    marker = workspace / "execution-receipt.txt"
+    binary = tmp_path / "docker"
+    binary.write_text("#!/bin/sh\necho 'Docker offline fixture' >&2\nexit 1\n", encoding="utf-8")
+    binary.chmod(0o700)
+    with model_server() as model:
+        proc, _, events, wait = _start_question_protocol_backend(
+            tmp_path, model.server_port, "pending", workdir=workspace,
+            settings_overrides={"sandbox_mode": "docker"},
+            env_overrides={"ASTRA_UI_SURFACE": "gui", "ASTRA_GUI_DISABLE_APPSHOT": "1",
+                           "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"]},
+        )
+        try:
+            wait(lambda e: e.get("type") == "gui_ready")
+            send(proc, {"type": "message", "text": "Just say hello."})
+            wait(lambda e: e.get("type") == "done")
+            model.call = ("execute_python", {"code": TOOL_CODE})
+            send(proc, {"type": "message", "text": "Run the fixture program once."})
+            outcome = wait(lambda e: e.get("type") == "tool_approval_request" or
+                           (e.get("type") == "tool_result" and e.get("name") == "execute_python"))
+            assert outcome["type"] == "tool_result", outcome
+            # The supervisor delivers Python failures as stderr in the result text.
+            failure = outcome["output"] + outcome["error"]
+            assert "Docker" in failure and "[ExecutionFailed]" in failure, outcome
+            wait(lambda e: e.get("type") == "done")
+            send(proc, {"type": "command", "cmd": "/sandbox status"})
+            status = wait(lambda e: e.get("type") == "tool_result" and e.get("name") == "sandbox")
+            assert "DockerSandbox" in status["output"]
+            assert not marker.exists() and not any(e.get("type") == "tool_approval_request" for e in events)
+        finally:
+            _stop_protocol_backend(proc)
+
+
 @pytest.mark.skipif(not os.getenv("ASTRA_RUN_DEFERRED_DOCKER_CASE"), reason="requires the specified real Docker state")
 @pytest.mark.parametrize("decision", ["once", "deny"])
 def test_live_docker_boundary(tmp_path, decision):
