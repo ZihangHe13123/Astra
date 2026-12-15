@@ -25,9 +25,9 @@
   },
   "browser_click": {
     "sha256": [
-      "a6e7634c17545347"
+      "fd72a1087bdea7b0"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "Describe page observations, navigation receipts and the next snapshot after navigation (#127)."
   },
   "browser_close": {
     "sha256": [
@@ -452,9 +452,9 @@
   },
   "plan_update": {
     "sha256": [
-      "e4493f46581bad88"
+      "9787d62e67f9c69a"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "Explain how to clear only the plan on cancellation or a task switch and retain it on pause (#129)."
   },
   "process_cancel": {
     "sha256": [
@@ -560,9 +560,9 @@
   },
   "skill_manage": {
     "sha256": [
-      "303500cf1d6d77c2"
+      "82ae09e587ab3ec6"
     ],
-    "reason": "Allow flag with a note for a skill revision. Creating or editing a skill still requires its origin (2026-12-07)."
+    "reason": "Clarify in-place skill updates, provenance, references and read-only built-ins (#128)."
   },
   "skill_review_apply": {
     "sha256": [
