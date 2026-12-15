@@ -86,6 +86,9 @@ class Archive:
             2000,
             SessionRecommendationSource(self.archive.db_path),
             ActivityRecommendationReader(self.paths.home / "absent.db"),
+            # These tests check what a build returns, not how fast: a pause in a long test process can outlast
+            # the production 200 ms per-source wait, and the session row would be dropped as late.
+            source_deadline_seconds=5,
         )
         pack = asyncio.run(
             broker.build(
