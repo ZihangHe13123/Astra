@@ -276,8 +276,9 @@ def invocation(req) -> Iterator[tuple[list[str], list[int], str]]:
             BWRAP,
             "--unshare-user",
             "--disable-userns",
+            # Keep bubblewrap's own init as PID 1. Its parent-death signal
+            # survives changes to the program's security profile on exec.
             "--unshare-pid",
-            "--as-pid-1",
             "--die-with-parent",
             "--new-session",
             "--cap-drop",
@@ -382,7 +383,7 @@ for path in config['secret']:
     try: data=Path(path).read_bytes()
     except (OSError,ValueError): continue
     if data: raise RuntimeError('private sentinel visible')
-if os.getpid()!=1 or any(os.readlink('/proc/self/ns/'+n)==val for n,val in config['ns'].items()):
+if os.getppid()!=1 or any(os.readlink('/proc/self/ns/'+n)==val for n,val in config['ns'].items()):
     raise RuntimeError('kernel namespaces were not isolated')
 if os.path.isdir('/sys/class/net') and os.listdir('/sys/class/net'):
     raise RuntimeError('host sysfs is visible')

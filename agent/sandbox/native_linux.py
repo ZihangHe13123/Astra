@@ -83,37 +83,26 @@ async def run(executor, policy, kind, source, on_output, authorize):
             on_output(channel, piece)
         return bytes(data)
 
-    readers = asyncio.gather(output(process.stdout, "stdout"), output(process.stderr, "stderr"))
-
-    async def stop():
-        # Closing the owner pipe also covers abrupt caller exit. The controller
-        # waits for the namespace leader to exit before acknowledging shutdown.
-        control.close()
-        try:
-            await asyncio.wait_for(process.wait(), 8)
-        except TimeoutError:
-            if process.returncode is None:
-                process.kill()
-            await process.wait()
-            raise RuntimeError("The Linux controller failed to confirm cleanup")
-
-    expired = False
+    wait = asyncio.create_task(process.wait())
+    stdout = asyncio.create_task(output(process.stdout, "stdout"))
+    stderr = asyncio.create_task(output(process.stderr, "stderr"))
+    tasks = (wait, stdout, stderr)
     try:
         await asyncio.to_thread(authorize)
         control.write(data)
         await control.drain()
-        try:
-            await asyncio.wait_for(process.wait(), timeout=executor.timeout)
-        except TimeoutError:
-            expired = True
-            await stop()
-    except BaseException:
-        try:
-            await stop()
-        finally:
-            await asyncio.gather(readers, return_exceptions=True)
-        raise
+        _, pending = await asyncio.wait(tasks, timeout=executor.timeout)
     finally:
+        # EOF also covers abrupt caller exit. Require both the controller and
+        # its output pipes to close, even on cancellation or launch failure.
         control.close()
-    stdout, stderr = await readers
-    return process.returncode, stdout, stderr, expired
+        _, stuck = await asyncio.wait(tasks, timeout=8)
+        if stuck:
+            if process.returncode is None:
+                process.kill()
+            for task in stuck:
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if stuck:
+            raise RuntimeError("The Linux controller failed to confirm cleanup")
+    return wait.result(), stdout.result(), stderr.result(), bool(pending)
