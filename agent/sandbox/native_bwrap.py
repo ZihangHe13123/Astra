@@ -407,12 +407,25 @@ print('astra-private-probe-ok')
 """
 
 
+def open_pidfd(pid: int) -> int:
+    # Portable Python builds may omit the wrapper even on a capable host.
+    if (opener := getattr(os, "pidfd_open", None)) is not None:
+        return opener(pid)
+    try:
+        libc_open = ctypes.CDLL(None, use_errno=True).pidfd_open
+    except AttributeError as exc:
+        raise ValueError("Linux Native requires pidfd_open in Python or libc") from exc
+    libc_open.argtypes = [ctypes.c_int, ctypes.c_uint]
+    fd = libc_open(pid, 0)
+    if fd < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return fd
+
+
 def probe(req):
     # The owner must be able to monitor the namespace leader before we admit jobs.
-    pidfd_open = getattr(os, "pidfd_open", None)
-    if pidfd_open is None:
-        raise ValueError("Linux Native requires pidfd support")
-    os.close(pidfd_open(os.getpid()))
+    os.close(open_pidfd(os.getpid()))
     work, _, python, identity = layout(req)
     with contextlib.ExitStack() as stack:
         testdir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".astra-native-probe-", dir=work)))
@@ -497,7 +510,7 @@ def run(req):
                 preexec_fn=lambda: apply_limits(req),
             )
             try:
-                leader = getattr(os, "pidfd_open")(child.pid)
+                leader = open_pidfd(child.pid)
                 stack.callback(os.close, leader)
                 watch = select.poll()
                 watch.register(leader, select.POLLIN)

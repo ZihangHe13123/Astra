@@ -16,6 +16,7 @@ from agent.runtime.tools.code import register_code_tools
 from agent.runtime.tools.registry import ToolRegistry
 from agent.sandbox.local import LocalSandbox
 from agent.sandbox.native import NativeSandbox
+from agent.sandbox.native_bwrap import open_pidfd
 from agent.sandbox.router import SandboxRouter
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="real Linux kernel and bubblewrap required")
@@ -287,7 +288,7 @@ def test_namespace_reaps_reparented_descendants(native, end):
                 except (OSError, RuntimeError):
                     pass
             (pid,) = candidates
-            witness = getattr(os, "pidfd_open")(pid)
+            witness = open_pidfd(pid)
             try:
                 assert os.getsid(pid) == pid and pid != other.pid
                 if job:
@@ -379,7 +380,7 @@ asyncio.run(main())"""
             for path in Path("/proc").glob("[0-9]*"):
                 try:
                     if (path / "cwd").resolve() == root and (path / "cmdline").read_bytes().endswith(b"\0orphan.py\0"):
-                        witness = getattr(os, "pidfd_open")(int(path.name))
+                        witness = open_pidfd(int(path.name))
                         break
                 except (OSError, RuntimeError):
                     pass
