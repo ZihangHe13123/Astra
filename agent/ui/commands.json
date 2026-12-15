@@ -939,7 +939,7 @@
     "options": [
       {
         "command": "native",
-        "description": "run Shell/Python offline in macOS Seatbelt",
+        "description": "run Shell/Python offline on macOS or Linux",
         "completion": "/sandbox native",
         "submitValue": "/sandbox native"
       },

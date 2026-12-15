@@ -1,4 +1,4 @@
-"""Guarded host toolchain with mandatory macOS Seatbelt process isolation."""
+"""Opt-in local execution under macOS Seatbelt or verified Linux namespaces."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 from .local import LocalSandbox, _TimeLimitExceeded
@@ -48,10 +49,13 @@ class NativeSandbox(LocalSandbox):
         }
 
     def _inventory(self):
-        if sys.platform != "darwin":
-            raise ValueError("Native requires macOS and /usr/bin/sandbox-exec")
         watched = {}
         policy = NativeSandboxPolicy.build(self.workdir, control_directory(), watched)
+        if sys.platform == "linux":
+            from . import native_bwrap, native_linux
+
+            identity = native_bwrap.layout(native_linux.request_for(policy))[-1]
+            policy = replace(policy, launch_identity=identity)
         if self._expected_policy is not None and policy.digest != self._expected_policy:
             raise ValueError("Native policy changed before supervised execution")
         identity = directory_identity(Path(policy.workspace))
@@ -64,7 +68,12 @@ class NativeSandbox(LocalSandbox):
             try:
                 policy, watched, identity = self._inventory()
                 if self._verified != policy:
-                    probe(policy)
+                    if sys.platform == "linux":
+                        from . import native_linux
+
+                        native_linux.probe(policy)
+                    else:
+                        probe(policy)
                     # The canary itself changes directory timestamps. Rebuild
                     # after removing it and reject any change to the policy.
                     current, watched, _ = self._inventory()
@@ -86,6 +95,8 @@ class NativeSandbox(LocalSandbox):
     def description(self):
         if self._verified is None:
             return "NativeSandbox unavailable: " + (self.unavailable_reason or "verification pending")
+        if sys.platform == "linux":
+            return "NativeSandbox (Linux bubblewrap, workspace writes, private loopback only)"
         return "NativeSandbox (macOS Seatbelt, workspace writes, network blocked)"
 
     async def execute_persistent_bash_stream(self, command, on_output=None):
@@ -105,7 +116,7 @@ class NativeSandbox(LocalSandbox):
         policy, watched = await asyncio.to_thread(self._prepare)
 
         def authorize():
-            # The launchd owner waits for the final check before it receives
+            # The execution owner waits for the final check before it receives
             # the program. No permission to run survives a changed workspace.
             policy.verify_launch_inputs()
             if any(path_stamp(path) != stamp for path, stamp in watched.items()):
@@ -113,6 +124,18 @@ class NativeSandbox(LocalSandbox):
                 if current != policy:
                     raise ValueError("Native workspace changed before launch")
 
+        if sys.platform == "linux":
+            from . import native_linux
+
+            result = await native_linux.run(self, policy, kind, source, on_output, authorize)
+        else:
+            result = await self._run_seatbelt(policy, kind, source, on_output, authorize)
+        exit_code, stdout, stderr, expired = result
+        if expired:
+            return self._time_limit_result(_TimeLimitExceeded(stdout, stderr))
+        return self._native_result(exit_code, stdout, stderr)
+
+    async def _run_seatbelt(self, policy, kind, source, on_output, authorize):
         args = (
             [sys.executable, "-"]
             if kind == "python"
@@ -148,13 +171,13 @@ class NativeSandbox(LocalSandbox):
                 )
             )
             try:
-                exit_code, stdout, stderr, expired = await asyncio.shield(execution)
+                return await asyncio.shield(execution)
             except asyncio.CancelledError:
                 stop.set()
                 await asyncio.gather(execution, return_exceptions=True)
                 raise
-            if expired:
-                return self._time_limit_result(_TimeLimitExceeded(stdout, stderr))
+
+    def _native_result(self, exit_code, stdout, stderr):
         output, error = self._decode_limited(stdout, stderr)
         if exit_code and ("Operation not permitted" in error or "Permission denied" in error):
             error += "\nNative may have denied this operation. Check the effects before retrying."

@@ -1,4 +1,4 @@
-"""Build a macOS execution policy from the current workspace and installation."""
+"""Build a Native execution policy from the current workspace and installation."""
 
 from __future__ import annotations
 
@@ -268,16 +268,26 @@ def _entries(folder, batch):
             yield entry.name, kind
 
 
+def _directories(pending, omitted, watched):
+    if sys.platform == "darwin":
+        from .native_darwin import directory_batches
+
+        yield from directory_batches(pending, omitted, set(), watched, _INVENTORY_LIMIT)
+        return
+    while pending:
+        item = pending.pop()
+        if item[0] not in omitted:
+            yield item, path_stamp(item[0]), None
+
+
 def _project_boundaries(roots, omitted, git_paths, workspace, watched):
     """Inventory links, nested repositories and protected paths before launch."""
-    from .native_darwin import directory_batches
-
     protected, private_aliases = set(), set()
     config_paths = PROJECT_CONFIG_FILES | PROJECT_RULE_DIRS
     pending = [(root, None) for root in roots]
     inspected = 0
     counts: Counter[Path] = Counter()
-    for (folder, group), stamp, batch in directory_batches(pending, omitted, set(), watched, _INVENTORY_LIMIT):
+    for (folder, group), stamp, batch in _directories(pending, omitted, watched):
         watched[folder] = stamp
         root_level = group is None and folder == workspace
         default_bucket = group if group is not None else folder
@@ -337,6 +347,7 @@ class NativeSandboxPolicy:
     hidden_directories: tuple[tuple[str, int, int], ...] = ()
     input_digest: str = ""
     toolchain: tuple[NativeTool, ...] = ()
+    launch_identity: str = ""
 
     @property
     def digest(self):
@@ -381,10 +392,16 @@ class NativeSandboxPolicy:
 
     @classmethod
     def build(cls, workdir, control: Path, watched):
-        from .native_seatbelt import LAUNCHER, SYSTEM_READ
+        if sys.platform == "darwin":
+            from .native_seatbelt import LAUNCHER, SYSTEM_READ
 
-        if sys.platform != "darwin" or not os.access(LAUNCHER, os.X_OK):
-            raise ValueError("Native requires macOS and /usr/bin/sandbox-exec")
+            if not os.access(LAUNCHER, os.X_OK):
+                raise ValueError("Native requires macOS and /usr/bin/sandbox-exec")
+            system_dirs = SYSTEM_READ
+        elif sys.platform == "linux":
+            system_dirs = ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/dev", "/etc", "/sys", "/proc", "/run")
+        else:
+            raise ValueError("Native requires macOS or Linux")
         root = Path(workdir).resolve(strict=True)
         settings, native_settings = _settings()
         workspace = directory_identity(root)[0]
@@ -394,7 +411,7 @@ class NativeSandboxPolicy:
         if home.is_relative_to(workspace):
             raise ValueError("Choose a project directory instead of the home directory or its parent")
         if any(path.is_relative_to(workspace) or workspace.is_relative_to(path)
-               for path in (control, *map(Path, SYSTEM_READ))):
+               for path in (control, *map(Path, system_dirs))):
             raise ValueError("Native workspace overlaps a host system or control directory")
         private = _private_inputs(root, control)
         inputs = _input_digest(settings, native_settings, _paths(private))
@@ -446,7 +463,7 @@ class NativeSandboxPolicy:
             str(control),
             hidden_directories=tuple((str(p), *hidden[p]) for p in sorted(hidden)),
             input_digest=inputs,
-            toolchain=discover(roots, private_names),
+            toolchain=discover(roots, private_names) if sys.platform == "darwin" else (),
         )
         policy.verify_hidden_directories()
         return policy

@@ -149,7 +149,7 @@ def register_code_tools(
         task_store=task_store,
         on_event=on_process_event,
     )
-    if isinstance(initial, NativeSandbox) and sys.platform == "darwin":
+    if isinstance(initial, NativeSandbox) and sys.platform in {"darwin", "linux"}:
         try:
             processes.load_directory(initial.process_directory())
         except (ValueError, OSError, subprocess.SubprocessError):
