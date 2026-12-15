@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import contextvars
 import json
 import os
 import time
@@ -253,7 +254,9 @@ def test_window_launcher_sets_and_restores_provenance_for_each_turn(store, tmp_p
               _response_regenerating=False, _task_tracking_enabled=lambda: False, _send=Mock(), agent=Mock(),
               agent_holder={}, task_store=None, question_broker=Mock(queued_request_ids=[]), question_followups=set(),
               work_turn={}, bar_mode=mode, minimal_mode=mode, local_mode=mode, _settle_steering=Mock(),
-              _start_waiting_input=Mock())
+              _start_waiting_input=Mock(),
+              # _main's own per-turn flag: whether the person started this turn.
+              interactive_turn=contextvars.ContextVar("interactive_turn", default=False))
     start, task = window_launcher(ns)
     async def run():
         # A synthetic turn scheduled from a human turn must not inherit that turn's privilege.
