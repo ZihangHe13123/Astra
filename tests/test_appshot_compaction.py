@@ -64,7 +64,11 @@ def appshot(text="Inspect this new window"):
 
 
 def test_budget_recovery_stages_history_without_accepting_or_saving(agent):
-    agent.context.get_prompt(runtime_context="original work snapshot")
+    agent.context.get_prompt(runtime_context="original work snapshot", working_plan={
+        "goal": "inspect window", "steps": [{"text": "read", "status": "in_progress"},
+                                            {"text": "verify", "status": "pending"}],
+    })
+    plan_before = copy.deepcopy(agent.context.plan_projection.state)
     agent.runtime_turn_context_provider = lambda: "new preview-only runtime state"
     projection_before = copy.deepcopy(agent.context.runtime_projection.state)
     before = copy.deepcopy(agent.context.messages)
@@ -77,6 +81,8 @@ def test_budget_recovery_stages_history_without_accepting_or_saving(agent):
     assert prepared is not None
     assert agent.context.messages == before
     assert agent.context.runtime_projection.state == projection_before
+    assert agent.context.plan_projection.state == plan_before
+    assert prepared.candidate.session_scope == agent.context.session_scope
     assert agent.context.compressor is compressor
     assert compressor.compression_count == 0
     assert compressor._previous_summary is None

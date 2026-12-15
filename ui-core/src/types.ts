@@ -379,8 +379,8 @@ export type PyEvent =
       sessions: { name: string; messages: number; current: boolean; workspace?: string | null; workspace_source?: string }[];
       workspace?: string;
     }
-  | { type: "history"; messages: { role: string; content: string; reasoning_content?: string; timestamp?: number }[]; session_id?: string; mode?: RuntimeMode; branch_id?: string; replaces_tail?: boolean; delegates?: import("./delegates.js").DelegateView[]; tool_results?: { name: string; output: string; error: string; duration_ms?: number; artifact_path?: string; output_truncated?: boolean }[] }
-  | { type: "working_memory"; session_id: string; memory: WorkingMemory }
+  | { type: "history"; messages: { id?: string; role: string; content: string; reasoning_content?: string; timestamp?: number }[]; session_id?: string; mode?: RuntimeMode; branch_id?: string; replaces_tail?: boolean; delegates?: import("./delegates.js").DelegateView[]; tool_results?: { name: string; output: string; error: string; duration_ms?: number; artifact_path?: string; output_truncated?: boolean; call_id?: string; arguments?: string | Record<string, unknown>; after_message?: string; batch_id?: string }[] }
+  | { type: "working_memory"; session_id: string; session_name?: string; branch_id?: string; memory: WorkingMemory }
   | ({ type: "generation_stats" } & GenerationStats)
   | ({ type: "generation_progress" } & GenerationProgress)
   | {

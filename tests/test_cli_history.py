@@ -88,6 +88,61 @@ def test_history_repeated_call_ids_keep_their_own_results_and_are_bounded():
     assert [r["duration_ms"] for r in history_tool_results(messages, [first, second], limit=1)] == [9]
 
 
+def _asked(*calls, content=""):
+    return {"role": "assistant", "content": content, "tool_calls": [
+        {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}} for call_id, name, arguments in calls]}
+
+
+def test_history_results_carry_the_arguments_their_call_was_saved_with():
+    read, edit = _event("read", "read_file"), _event("edit", "edit_file")
+    first = _event("same", "read_file", duration=5)
+    second = _event("same", "read_file", duration=9)
+    messages = [
+        {"role": "user", "content": "改一下"},
+        _asked(("read", "read_file", '{"path": "a.md"}'), ("edit", "edit_file", '{"path": "a.md", "old_string": "x"}')),
+        _message(read), _message(edit),
+        _asked(("same", "read_file", '{"path": "first.md"}')), _message(first),
+        _asked(("same", "read_file", '{"path": "second.md"}')), _message(second),
+    ]
+    restored = history_tool_results(messages, [read, edit, first, second])
+    assert [(r["call_id"], r["arguments"]) for r in restored] == [
+        ("read", '{"path": "a.md"}'), ("edit", '{"path": "a.md", "old_string": "x"}'),
+        # A repeated id is answered by its own call, the latest one before the result.
+        ("same", '{"path": "first.md"}'), ("same", '{"path": "second.md"}'),
+    ]
+    # A result whose call is not in the conversation has no arguments to show.
+    assert "arguments" not in history_tool_results([_message(read)], [read])[0]
+
+
+def test_history_results_go_after_the_message_shown_before_them():
+    reads = [_event(f"r{i}", "read_file") for i in range(5)]
+    question = {"role": "user", "content": "看看 docs"}
+    said = _asked(("r0", "read_file", "{}"), content="我先看一下。")
+    wordless = _asked(("r1", "read_file", "{}"), ("r2", "read_file", "{}"))
+    thought = _asked(("r3", "read_file", "{}"))
+    answer = {"role": "assistant", "content": "看完了。"}
+    early = _asked(("r4", "read_file", "{}"))
+    messages = [early, _message(reads[4]), question, said, _message(reads[0]), wordless, _message(reads[1]),
+                _message(reads[2]), thought, _message(reads[3]), answer]
+    # The restored conversation shows the question, the replies with words, and one with only its reasoning.
+    shown = {id(question): "u", id(said): "a1", id(thought): "a2", id(answer): "a3"}
+    restored = history_tool_results(messages, [], shown=shown)
+    assert [(r["call_id"], r["after_message"]) for r in restored] == [
+        # Before anything is shown, a result goes first.
+        ("r4", ""),
+        ("r0", "a1"),
+        # A reply without words is not shown: its calls stay with what came before, as they did live.
+        ("r1", "a1"), ("r2", "a1"),
+        ("r3", "a2"),
+    ]
+    # Without the shown messages there is no place to give.
+    assert all("after_message" not in r for r in history_tool_results(messages, []))
+    gui = history_tool_results(messages, [], shown=shown, include_batches=True)
+    by_call = {r["call_id"]: r for r in gui}
+    assert by_call["r0"]["after_message"] == by_call["r1"]["after_message"]
+    assert by_call["r0"]["batch_id"] != by_call["r1"]["batch_id"] == by_call["r2"]["batch_id"]
+
+
 def test_history_last_tool_follows_parallel_completion_order():
     slow = _event("first", "read_file", duration=90)
     fast = _event("second", "context_open", duration=18)

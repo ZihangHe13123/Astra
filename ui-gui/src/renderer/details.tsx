@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { FileDiff, Terminal, Layers, Users, X, FolderOpen, FileText } from "lucide-react";
+import { FileDiff, Terminal, Layers, Users, X, FolderOpen, FileText, ListChecks, ChevronDown } from "lucide-react";
+import { workingProgress } from "@astra/ui-core/working-memory";
+import type { WorkingMemory } from "@astra/ui-core/types";
 import type { SessionState, UIEvent } from "@astra/ui-core/session-state";
 import { SubagentPanel } from "./delegates.js";
 import { subagentGroups } from "./subagents.js";
@@ -74,7 +76,7 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
         <ToolPreparation preparation={state.preparation}/>
         <h3>工具与进程 <span className="count">{state.tools.length}</span></h3>
         {!state.tools.length && <p className="muted">工具运行后，结果会显示在这里。</p>}
-        {[...state.tools].sort((a, b) => Number(toolStatus(b) === "running") - Number(toolStatus(a) === "running")).map((tool, i) => <details className="tool-detail" data-result-index={tool.result_index} key={`${tool.result_index || i}:${tool.call_id || "tool"}`} open={toolExpanded(tool)}><summary><span className={`status-dot ${toolStatus(tool)}`}/><strong>{tool.result_index ? `${tool.result_index}. ` : ""}{tool.name}</strong><span className="muted small">{statusLabel(toolStatus(tool))}{tool.duration_ms != null ? ` · ${tool.duration_ms >= 1000 ? `${(tool.duration_ms / 1000).toFixed(1)} 秒` : `${tool.duration_ms} ms`}` : ""}</span></summary>
+        {[...state.tools].sort((a, b) => Number(toolStatus(b) === "running") - Number(toolStatus(a) === "running")).map((tool, i) => <details className="tool-detail" data-result-index={tool.result_index} key={tool.row_id ?? `${i}:${tool.call_id || "tool"}`} open={toolExpanded(tool)}><summary><span className={`status-dot ${toolStatus(tool)}`}/><strong>{tool.result_index ? `${tool.result_index}. ` : ""}{tool.name}</strong><span className="muted small">{statusLabel(toolStatus(tool))}{tool.duration_ms != null ? ` · ${tool.duration_ms >= 1000 ? `${(tool.duration_ms / 1000).toFixed(1)} 秒` : `${tool.duration_ms} ms`}` : ""}</span></summary>
           {tool.call_id && openLog && <button className="small" onClick={() => openLog(tool.call_id)}>查看会话记录</button>}
           {toolInput(tool) && <details className="tool-input"><summary>参数</summary><pre>{toolInput(tool)}</pre></details>}
           {tool.progress && toolStatus(tool) === "running" && <p>{tool.progress.message || tool.progress.stage}</p>}
@@ -109,7 +111,7 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
       </> : <>
         <h3>当前上下文</h3><dl><dt>工作区</dt><dd>{state.workspace}</dd><dt>会话</dt><dd>{state.session}</dd><dt>模式</dt><dd>{state.mode}</dd><dt>模型</dt><dd>{state.info.model_info?.model || "未连接"}{state.info.model_info?.served_model ? `（实际：${state.info.model_info.served_model}）` : ""}</dd><dt>上下文</dt><dd>{state.info.model_info?.context_used?.toLocaleString() || 0} / {state.info.model_info?.context_limit?.toLocaleString() || "—"}</dd></dl>
         {Number(state.info.model_info?.context_limit) > 0 && <div className="context-meter"><progress aria-label="上下文使用量" value={Number(state.info.model_info.context_used || 0)} max={Number(state.info.model_info.context_limit)}/><small className="muted">按当前模型的上下文预算显示</small></div>}
-        {state.info.working_memory && <><h4>当前计划</h4><PlanSummary memory={state.info.working_memory.memory}/></>}
+        <PlanSummary memory={state.info.working_memory?.memory}/>
         {state.info.wakeup_status?.plan && <section className="summary-card"><h4>定时提醒 · {statusLabel(state.info.wakeup_status.plan.state)}</h4><p>{state.info.wakeup_status.message || state.info.wakeup_status.plan.prompt || "等待下一次唤醒"}</p></section>}
         <RequestTimeline key={`${state.id}:${state.mode}:${state.session}`} state={state}/>
         <h4 className="diagnostics-title">原始诊断</h4>
@@ -120,8 +122,35 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
 }
 
 const eventLabels: Record<string, string> = { task_status: "任务状态", generation_progress: "生成进度", working_memory: "工作计划", yolo_status: "工具权限", computer_status: "电脑控制", gui_appshot: "窗口捕获", wakeup_status: "定时提醒", peer_message: "会话互通", turn_changes: "文件改动", usage: "用量", gui_model_result: "模型切换结果" };
-function PlanSummary({ memory }: { memory?: UIEvent }) {
-  if (!memory) return null;
+export function PlanProgress({ memory }: { memory: WorkingMemory }) {
+  const [expanded, setExpanded] = useState(false);
+  const { completed, total, current } = workingProgress(memory);
+  const finished = completed === total;
+  useEffect(() => setExpanded(false), [finished, memory.goal]);
+  if (!total) return null;
+  return <section className="plan-progress" aria-label="工作计划">
+    <button type="button" aria-expanded={expanded} onClick={() => setExpanded(open => !open)}>
+      <ListChecks size={16} aria-hidden="true"/>
+      <span>已完成 {completed}/{total}</span>
+      <span aria-hidden="true">·</span>
+      <span className="plan-current">{current || memory.goal || "工作计划"}</span>
+      <ChevronDown size={15} aria-hidden="true"/>
+    </button>
+    {expanded && <div className="plan-body"><PlanSteps memory={memory}/></div>}
+  </section>;
+}
+
+function PlanSteps({ memory }: { memory: WorkingMemory }) {
   const steps = Array.isArray(memory.plan) ? memory.plan : Array.isArray(memory.steps) ? memory.steps : [];
-  return <section className="summary-card">{memory.goal && <p>{String(memory.goal)}</p>}{typeof memory.plan === "string" && <p>{memory.plan}</p>}{steps.map((step: any, i: number) => <p key={i} className="small">{typeof step === "string" ? step : `${statusLabel(step.status)} · ${step.text || step.description || step.title || step.step || ""}`}</p>)}<RawDetails label="完整计划数据" value={memory}/></section>;
+  return <>{memory.goal && <p>{memory.goal}</p>}{typeof memory.plan === "string" && <p>{memory.plan}</p>}
+    <ol className="plan-steps">{steps.map((step, i) => <li key={i} data-status={step.status}>
+      {typeof step === "string" ? step : <><span>{statusLabel(step.status)}</span>{step.text || step.description || step.title || step.step}</>}
+    </li>)}</ol></>;
+}
+
+function PlanSummary({ memory }: { memory?: WorkingMemory }) {
+  if (!memory?.steps?.length && !memory?.goal && !memory?.plan) return null;
+  return <><h4>当前计划</h4><section className="summary-card">
+    <PlanSteps memory={memory}/><RawDetails label="完整计划数据" value={memory}/>
+  </section></>;
 }

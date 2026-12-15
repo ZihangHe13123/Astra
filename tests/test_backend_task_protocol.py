@@ -265,6 +265,11 @@ def test_backend_history_preserves_message_timestamps_and_tool_activity(tmp_path
                 {"id": "saved-call", "type": "function", "function": {"name": "context_open", "arguments": "{}"}},
             ]},
             {"role": "tool", "tool_call_id": "saved-call", "content": "[Tool result: context_open | status: success]\nsaved context"},
+            # A reply that only made a call: it shows nothing of its own.
+            {"role": "assistant", "content": "", "timestamp": 1_750_000_070.0, "tool_calls": [
+                {"id": "later-call", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "notes.md"}'}},
+            ]},
+            {"role": "tool", "tool_call_id": "later-call", "content": "[Tool result: read_file | status: success]\nnotes"},
         ],
     })
     task_store = TaskStore(tmp_path / "tasks.db")
@@ -311,16 +316,28 @@ def test_backend_history_preserves_message_timestamps_and_tool_activity(tmp_path
     assert [{key: item[key] for key in ("role", "content", "timestamp")} for item in history["messages"]] == [
         {"role": "user", "content": "old question", "timestamp": 1_750_000_000.0},
         {"role": "assistant", "content": "old answer", "timestamp": 1_750_000_060.0},
+        {"role": "assistant", "content": "", "timestamp": 1_750_000_070.0},
     ]
-    assert [item["id"] for item in history["messages"]] == ["work:timestamp_history:0", "work:timestamp_history:1"]
-    assert [item["source_ref"]["index"] for item in history["messages"]] == [0, 1]
+    assert [item["id"] for item in history["messages"]] == ["work:timestamp_history:0", "work:timestamp_history:1", "work:timestamp_history:3"]
+    assert [item["source_ref"]["index"] for item in history["messages"]] == [0, 1, 3]
     assert all(len(item["source_ref"]["digest"]) == 64 for item in history["messages"])
     assert history["branch_id"] == "main"
     if surface == "gui":
         assert history["messages"][1]["reasoning_content"] == "Saved thinking"
     else:
         assert "reasoning_content" not in history["messages"][1]
-    assert history["tool_results"] == [{"name": "context_open", "output": "saved context", "error": "", "duration_ms": 18, "call_id": "saved-call"}]
+    # Each result goes after the message shown before it, with its call's arguments; the reply
+    # without words shows nothing, so its call stays with the answer before it.
+    answer = history["messages"][1]["id"]
+    if surface == "gui":
+        first, later = (result.pop("batch_id") for result in history["tool_results"])
+        assert first != later
+    assert history["tool_results"] == [
+        {"name": "context_open", "output": "saved context", "error": "", "duration_ms": 18, "call_id": "saved-call",
+         "arguments": "{}", "after_message": answer},
+        {"name": "read_file", "output": "notes", "error": "", "call_id": "later-call",
+         "arguments": '{"path": "notes.md"}', "after_message": answer},
+    ]
     assert history["session_id"] == "timestamp_history"
 
 
@@ -2315,6 +2332,35 @@ def test_reset_expires_timed_question_even_when_session_path_is_unchanged(tmp_pa
         proc.stdin.flush()
         wait_for(lambda e:e.get("type")=="history")
         assert any(e.get("type")=="user_question_resolved" and e.get("request_id")==request["request_id"] and e.get("state")=="expired" for e in seen)
+    finally:
+        _stop_protocol_backend(proc)
+        server.shutdown()
+        server.server_close()
+
+
+def test_cancel_other_task_does_not_end_active_turn(tmp_path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowOpenAIHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    proc, _, seen, wait = _start_question_protocol_backend(tmp_path, server.server_port, "side_cancel")
+
+    def send(frame):
+        proc.stdin.write(json.dumps(frame) + "\n")
+        proc.stdin.flush()
+
+    try:
+        wait(lambda e: e.get("type") == "startup_banner")
+        send({"type": "message", "text": "slow fixture"})
+        started = wait(lambda e: e.get("type") == "task_started")
+        wait(lambda e: e.get("type") == "chunk")
+        send({"type": "command", "cmd": "/cancel nonexistent"})
+        rejected = wait(lambda e: e.get("type") == "tool_result" and e.get("name") == "cancel")
+        assert "Unknown task" in rejected["error"]
+        first = len(seen)
+        send({"type": "command", "cmd": "/cancel"})
+        wait(lambda e: e.get("type") == "tool_result" and e.get("name") == "cancel")
+        assert not any(e["type"] == "done" for e in seen[first:])
+        status = wait(lambda e: e.get("type") == "task_status" and e["task"]["status"] == "cancelled")
+        assert status["task"]["id"] == started["task"]["id"]
     finally:
         _stop_protocol_backend(proc)
         server.shutdown()

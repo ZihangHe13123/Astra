@@ -2,10 +2,12 @@ import React from "react";
 import { describeTool } from "@astra/ui-core/tool-activity";
 import stringWidth from "string-width";
 import { Box, Text } from "ink";
-import type { GenerationStats, ToolCallInfo, ToolProgressInfo, WorkingMemory } from "../types.js";
+import type { GenerationProgress, GenerationStats, ToolCallInfo, ToolProgressInfo, WorkingMemory } from "../types.js";
+import { generationProgressLabel } from "../generation-progress.js";
 import type { ToolResultRecord } from "../tool-results.js";
 import { useTheme } from "../theme-context.js";
-import { WorkingMemoryPanel, workingProgress } from "./working-memory.js";
+import { WorkingMemoryPanel } from "./working-memory.js";
+import { workingProgress } from "@astra/ui-core/working-memory";
 import { buildStatusParts, computerIndicator, truncateDisplayText, type ComputerUiState } from "./status-bar.js";
 import { responsiveMode } from "./app-header.js";
 import type { AgentTeamView } from "../agent-team-state.js";
@@ -31,7 +33,7 @@ export function filterQueuedApprovalTools(
 }
 
 export type ActivitySummaryInput = {
-  status: string;
+  status: string | GenerationProgress;
   tools: ActiveTool[];
   now: number;
   memory: WorkingMemory;
@@ -94,7 +96,8 @@ export function formatToolProgress(progress?: ToolProgressInfo): string {
   return parts.join(" · ");
 }
 
-export function activityVisualState(status: string, toolCount: number, hasPendingApproval = false): ActivityVisualState {
+export function activityVisualState(status: ActivitySummaryInput["status"], toolCount: number, hasPendingApproval = false): ActivityVisualState {
+  if (typeof status !== "string") return status.phase === "finished" ? "idle" : "busy";
   const normalized = status.trim().toLowerCase();
   if (normalized === "disconnected" || /\b(?:failed|error)\b/.test(normalized)) return "error";
   if (hasPendingApproval || toolCount > 0 || normalized === COMPACTION_LABEL || normalized === "thinking" || normalized.startsWith("task ")
@@ -106,88 +109,89 @@ function shorten(value: string, max: number): string {
   return truncateDisplayText(value, max);
 }
 
-export function buildActivitySummary(input: ActivitySummaryInput): string[] {
-  const { completed, total } = workingProgress(input.memory);
+type SummaryKind = "computer" | "alert" | "status" | "progress" | "effort" | "tools" | "model"
+  | "plan" | "secondary" | "context" | "reasoning" | "speed";
+type SummaryPart = { kind: SummaryKind; text: string; short?: string };
+
+export function buildActivitySummary(input: ActivitySummaryInput): SummaryPart[] {
   const mode = responsiveMode(input.columns);
-  const segments: string[] = [];
+  const compact = mode === "compact", wide = mode === "wide";
+  const parts: SummaryPart[] = [];
+  const add = (kind: SummaryKind, text: string, short?: string) => parts.push({ kind, text, short });
+  const { status, pendingApproval, reasoningEffort, codeMode, model, teams, tokensPerSecond } = input;
   const active = input.tools[0];
-  const pendingApproval = input.pendingApproval;
-  const reasoningEffort = ["low", "high", "xhigh", "max"].includes(input.reasoningEffort ?? "")
-    ? input.reasoningEffort
-    : undefined;
-  const codeMode = input.codeMode && CODE_MODE_LABEL[input.codeMode];
-  const rawComputerLabel = computerIndicator(input.computer).label;
-  const computerLabel = rawComputerLabel
-    ? truncateDisplayText(
-      rawComputerLabel,
-      mode === "compact" ? Math.max(15, Math.floor(input.columns * 0.55)) : 48,
-    )
-    : "";
-
-  if (mode === "compact") {
-    if (computerLabel) segments.push(computerLabel);
-    if (pendingApproval) {
-      segments.push(`APPROVAL ${pendingApproval.queueIndex}/${pendingApproval.queueTotal} · ${pendingApproval.toolName} · ${pendingApproval.status.toUpperCase()}`);
-    } else if (active && input.status !== COMPACTION_LABEL) {
-      segments.push(`RUN ${shorten(formatToolName(active.name), 10)} ${formatToolElapsed(active.startedAt, input.now)}`);
-      const stage = active.progress?.stage.replace(/_/g, " ").toUpperCase();
-      if (stage) segments.push(shorten(stage, 7));
-    } else {
-      segments.push(shorten(input.status.toUpperCase(), 18));
-    }
-    if (reasoningEffort) segments.push(reasoningEffort.toUpperCase());
-    if (codeMode) segments.push(codeMode);
-    if (input.model) segments.push(shorten(input.model, 16));
-    if (total > 0) segments.push(`P${completed}/${total}`);
-    if (input.teams?.length) segments.push(`T${input.teams.length}`);
-    segments.push(`C${input.contextPct.toFixed(0)}%`);
-    if (input.showReasoning) segments.push("R");
-    if (input.tokensPerSecond !== undefined) segments.push(`${input.tokensPerSecond.toFixed(0)}t/s`);
-    return segments;
+  const computer = computerIndicator(input.computer).label;
+  if (input.computer && computer) {
+    add("computer", shorten(computer, compact ? Math.max(15, Math.floor(input.columns * 0.55)) : 48),
+      computerIndicator({ ...input.computer, application: "" }).label);
   }
-
-  if (computerLabel) segments.push(computerLabel);
   if (pendingApproval) {
-    segments.push(`APPROVAL ${pendingApproval.queueIndex}/${pendingApproval.queueTotal} · ${pendingApproval.toolName} · ${pendingApproval.status.toUpperCase()}`);
-  } else if (active && input.status !== COMPACTION_LABEL) {
-    const extra = input.tools.length > 1 ? ` +${input.tools.length - 1}` : "";
-    const stage = active.progress?.stage.replace(/_/g, " ").toUpperCase() ?? "";
-    const measured = typeof active.progress?.percent === "number"
-      ? ` ${Math.round(active.progress.percent)}%`
-      : typeof active.progress?.current === "number" && typeof active.progress?.total === "number" && active.progress.unit !== "s"
-        ? ` ${active.progress.current}/${active.progress.total}`
-        : "";
-    const progressText = stage ? ` · ${stage}${measured}` : "";
-    segments.push(`RUN ${shorten(formatToolName(active.name), 24)}${progressText} · ${formatToolElapsed(active.startedAt, input.now)}${extra}`);
+    const { queueIndex, queueTotal, toolName, status } = pendingApproval;
+    add("alert", `APPROVAL ${queueIndex}/${queueTotal} · ${toolName} · ${status.toUpperCase()}`, "APPROVAL");
+  } else if (typeof status === "string" && activityVisualState(status, 0) === "error") {
+    add("alert", status.toUpperCase(), "ERROR");
+  } else if (active && status !== COMPACTION_LABEL) {
+    const name = shorten(formatToolName(active.name), compact ? 10 : 24);
+    const elapsed = formatToolElapsed(active.startedAt, input.now);
+    const progress = active.progress;
+    const stage = progress?.stage.replace(/_/g, " ").toUpperCase();
+    if (compact) {
+      add("status", `RUN ${name} ${elapsed}`);
+      if (stage) add("status", shorten(stage, 7));
+    } else {
+      const extra = input.tools.length > 1 ? ` +${input.tools.length - 1}` : "";
+      const measured = typeof progress?.percent === "number"
+        ? ` ${Math.round(progress.percent)}%`
+        : typeof progress?.current === "number" && typeof progress.total === "number" && progress.unit !== "s"
+          ? ` ${progress.current}/${progress.total}` : "";
+      const detail = stage ? ` · ${stage}${measured}` : "";
+      add("status", `RUN ${name}${detail} · ${elapsed}${extra}`);
+    }
+  } else if (typeof status !== "string") {
+    const label = generationProgressLabel(status);
+    if (label) add("progress", label.toUpperCase(), generationProgressLabel(status, true)?.toUpperCase());
   } else {
-    segments.push(input.status.toUpperCase());
+    add("status", compact ? shorten(status.toUpperCase(), 18) : status.toUpperCase());
   }
+
   if (reasoningEffort) {
-    segments.push(mode === "wide" ? `EFFORT ${reasoningEffort.toUpperCase()}` : reasoningEffort.toUpperCase());
+    const effort = reasoningEffort.toUpperCase();
+    add("effort", wide ? `EFFORT ${effort}` : effort, effort);
   }
-  if (codeMode) segments.push(mode === "wide" ? `TOOLS ${codeMode}` : codeMode);
-  if (input.model) segments.push(shorten(input.model, mode === "wide" ? 28 : 20));
-  if (total > 0) segments.push(`PLAN ${completed}/${total}`);
-  if (input.teams?.length) {
-    // A conversation's named subagents (a crew) are subagents, not a Team: SUB counts them, TEAM the Teams.
-    const crews = input.teams.filter((team) => team.kind === "crew");
-    const older = input.teams.filter((team) => team.kind !== "crew");
-    const named = crews.flatMap((team) => team.agents.filter((agent) => agent.id !== team.leadAgentId));
-    if (named.length) segments.push(`SUB ${named.filter((agent) => ["starting", "running"].includes(agent.status)).length}/${named.length}`);
-    const running = older.flatMap((team) => team.agents).filter((agent) =>
+  if (codeMode) {
+    const tools = CODE_MODE_LABEL[codeMode];
+    add("tools", wide ? `TOOLS ${tools}` : tools, tools);
+  }
+  if (model) add("model", shorten(model, compact ? 16 : wide ? 28 : 20));
+  const { completed, total, current } = workingProgress(input.memory);
+  if (total) {
+    const count = `${compact ? "P" : "PLAN "}${completed}/${total}`;
+    if (current && !input.expanded) add("plan", count + " · " + shorten(current.replace(/\s+/g, " "), compact ? 18 : 38));
+    else add("secondary", count);
+  }
+  if (teams?.length && compact) add("secondary", `T${teams.length}`);
+  else if (teams?.length) {
+    const named = teams.filter(team => team.kind === "crew").flatMap(team => team.agents.filter(agent => agent.id !== team.leadAgentId));
+    const older = teams.filter(team => team.kind !== "crew");
+    if (named.length) add("secondary", `SUB ${named.filter(agent => ["starting", "running"].includes(agent.status)).length}/${named.length}`);
+    const running = older.flatMap(team => team.agents).filter(agent =>
       ["starting", "running", "idle", "waiting"].includes(agent.status),
     ).length;
-    if (older.length) segments.push(`TEAM ${older.length}/${running}`);
+    if (older.length) add("secondary", `TEAM ${older.length}/${running}`);
   }
-  segments.push(`CTX ${input.contextPct.toFixed(0)}%`);
-  segments.push(input.showReasoning ? "R" : "r");
-  if (input.tokensPerSecond !== undefined) segments.push(`${input.tokensPerSecond.toFixed(1)} tok/s`);
-  if (mode === "wide" && input.lastTool && !input.expanded) {
+  const pct = `${input.contextPct.toFixed(0)}%`;
+  add("context", (compact ? "C" : "CTX ") + pct, "C" + pct);
+  if (!compact || input.showReasoning) add("reasoning", input.showReasoning ? "R" : "r");
+  if (tokensPerSecond !== undefined) {
+    const rate = tokensPerSecond.toFixed(compact ? 0 : 1);
+    add("speed", rate + (compact ? "t/s" : " tok/s"), rate + "t/s");
+  }
+  if (wide && input.lastTool && !input.expanded) {
     const icon = input.lastTool.error ? "✕" : "✓";
     const duration = input.lastTool.durationMs ? ` ${input.lastTool.durationMs}ms` : "";
-    segments.push(`LAST ${icon} ${shorten(formatToolName(input.lastTool.name), 18)}${duration}`);
+    add("secondary", `LAST ${icon} ${shorten(formatToolName(input.lastTool.name), 18)}${duration}`);
   }
-  return segments;
+  return parts;
 }
 
 const CONTEXT_BAR_WIDTH = 8;
@@ -200,64 +204,52 @@ export function contextBar(percent: number, width = CONTEXT_BAR_WIDTH): { used: 
 }
 
 // Budget the shortcut and important fields before Ink truncates the row.
-export function fitActivitySummary(segments: string[], columns: number, model: string, separator: string, hint: string): string[] {
+function fitActivitySummary(parts: SummaryPart[], columns: number, separator: string, hint: string): SummaryPart[] {
   const available = Math.max(1, columns - 6 - stringWidth(hint));
-  let parts = segments.map((text) => ({ text, kind:
-    text === model || (text.endsWith("…") && model.startsWith(text.slice(0, -1))) ? "model"
-      : /^(?:CTX |C)\d+%$/.test(text) ? "context"
-      : /(?:tok\/s|t\/s)$/.test(text) ? "speed"
-      : /^(?:TOOLS )?(?:NATIVE|PTC|BOTH)$/.test(text) ? "tools"
-      : /^(?:EFFORT )?(?:LOW|HIGH|MAX)$/.test(text) ? "effort"
-      : /^(?:USER CONTROL|COMPUTER |COOP|TAKEOVER)/.test(text) ? "computer"
-      : /^(?:MODEL WAIT|GENERATING|NO OUTPUT)\b/.test(text) ? "progress"
-      : /^[Rr]$/.test(text) ? "reasoning"
-      : /^(?:LAST |PLAN |P\d|TEAM |T\d)/.test(text) ? "secondary" : "status",
-  }));
-  const width = () => stringWidth(parts.map((part) => part.text).join(separator));
-  const trim = (kind: string, max: number) => {
-    for (const part of parts) if (width() > available && part.kind === kind) part.text = shorten(part.text, max);
+  const width = () => stringWidth(parts.map(part => part.text).join(separator));
+  const has = (kind: SummaryKind) => parts.some(part => part.kind === kind);
+  const abbreviate = (...kinds: SummaryKind[]) => {
+    if (width() <= available) return;
+    for (const part of parts) if (part.short && kinds.includes(part.kind)) part.text = part.short;
   };
-  const drop = (kind: string) => {
-    if (width() > available) parts = parts.filter((part) => part.kind !== kind);
-  };
-  if (width() <= available) return parts.map((part) => part.text);
-  for (const part of parts) {
-    if (part.kind === "effort") part.text = part.text.replace("EFFORT ", "");
-    if (part.kind === "tools") part.text = part.text.replace("TOOLS ", "");
-    if (part.kind === "speed") part.text = part.text.replace(" tok/s", "t/s");
-  }
-  drop("secondary");
-  if (width() > available) {
-    for (const part of parts) if (part.kind === "computer") {
-      part.text = part.text.match(/^(?:USER CONTROL|COMPUTER [^ ·]+|COOP|TAKEOVER)/)?.[0] ?? part.text;
+  const trim = (kind: SummaryKind, max?: number) => {
+    for (const part of parts) {
+      if (part.kind !== kind) continue;
+      const excess = width() - available;
+      if (excess <= 0) return;
+      part.text = shorten(part.text, max ?? Math.max(1, stringWidth(part.text) - excess));
     }
-  }
+  };
+  const drop = (...kinds: SummaryKind[]) => {
+    for (const kind of kinds) {
+      if (width() <= available) break;
+      parts = parts.filter(part => part.kind !== kind);
+    }
+  };
+  if (width() <= available) return parts;
+  abbreviate("effort", "tools", "speed");
+  drop("secondary");
+  trim("alert", 16);
+  abbreviate("computer");
   trim("status", 16);
-  drop("tools");
-  drop("reasoning");
+  if (has("plan")) drop("model");
+  drop("tools", "reasoning");
   trim("status", 8);
   trim("model", 12);
-  if (width() > available) {
-    for (const part of parts) if (part.kind === "context") part.text = part.text.replace("CTX ", "C");
-  }
+  abbreviate("context");
   trim("model", 8);
-  drop("effort");
-  drop("status");
-  drop("speed");
-  if (width() > available) {
-    for (const part of parts) if (part.kind === "progress") {
-      part.text = part.text.replace(/^(?:MODEL WAIT|NO OUTPUT)/, "WAIT").replace(/^GENERATING/, "GEN");
-    }
+  drop("effort", "status", "speed");
+  if (has("plan") || has("alert")) {
+    drop("model", "context", "progress");
+    abbreviate("alert");
+    trim("plan");
+    if (has("alert") || has("computer")) drop("plan");
   }
+  abbreviate("progress");
   trim("model", Math.max(1, available - 8));
-  if (parts.some((part) => part.kind === "computer")) drop("model");
-  if (width() > available) {
-    for (const part of parts) if (part.kind === "computer") {
-      part.text = part.text.replace("COMPUTER ", "");
-      part.text = shorten(part.text, Math.max(1, available - (width() - stringWidth(part.text))));
-    }
-  }
-  return parts.map((part) => part.text);
+  if (has("computer")) drop("model");
+  trim("computer");
+  return parts;
 }
 
 function requestDuration(seconds: number): string {
@@ -306,7 +298,7 @@ export function ActivityDock({
   contextUsed?: number;
   contextPct: number;
   contextLimit?: number;
-  status: string;
+  status: ActivitySummaryInput["status"];
   showReasoning: boolean;
   reasoningEffort?: "low" | "high" | "xhigh" | "max";
   codeMode?: "native" | "code" | "both";
@@ -338,12 +330,13 @@ export function ActivityDock({
   const summary = fitActivitySummary(buildActivitySummary({
     status, tools: visibleTools, now, memory, contextPct, lastTool, columns, model, showReasoning, reasoningEffort, codeMode, teams, pendingApproval, computer,
     expanded, tokensPerSecond: generationStats?.tokens_per_second,
-  }), columns - leadWidth + (merged ? 2 : 0), model, separator, `${" ".repeat(gap)}${keys}`);
+  }), columns - leadWidth + (merged ? 2 : 0), separator, `${" ".repeat(gap)}${keys}`);
   // The keys sit at the right edge of a header line, and straight after the summary otherwise.
-  const used = leadWidth + 2 + stringWidth(summary.join(separator));
+  const used = leadWidth + 2 + stringWidth(summary.map(part => part.text).join(separator));
   // Where the line has room to spare, the context share is drawn as well as told.
   const spare = merged ? columns - 2 - used - stringWidth(keys) - gap : 0;
-  const bar = spare > CONTEXT_BAR_WIDTH && summary.some((item) => /^CTX \d+%$/.test(item)) ? contextBar(contextPct) : null;
+  const bar = spare > CONTEXT_BAR_WIDTH && mode !== "compact" && summary.some(item => item.kind === "context")
+    ? contextBar(contextPct) : null;
   const barWidth = bar ? CONTEXT_BAR_WIDTH + 1 : 0;
   const hint = `${" ".repeat(merged ? Math.max(gap, columns - 2 - used - barWidth - stringWidth(keys)) : gap)}${keys}`;
   const statusParts = buildStatusParts({
@@ -390,16 +383,16 @@ export function ActivityDock({
         <Text wrap="truncate-end">
           {lead && <><Text bold={theme.prefixBold} color={theme.name === "classic" ? theme.header : theme.accent}>{lead}</Text><Text color={theme.subtle}>{separator}</Text></>}
           <Text bold color={indicatorColor}>{indicator} </Text>
-          {summary.map((item, index) => (
-            <React.Fragment key={item}>
+          {summary.map(({ kind, text }, index) => (
+            <React.Fragment key={`${kind}-${index}`}>
               {index > 0 && <Text color={theme.subtle}>{chrome?.separator ?? " · "}</Text>}
-              {bar && /^CTX \d+%$/.test(item) ? (
+              {bar && kind === "context" ? (
                 <Text color={theme.muted}>
-                  {item} <Text color={contextPct >= 95 ? theme.danger : contextPct >= 80 ? theme.warning : theme.accentAlt}>{bar.used}</Text>
+                  {text} <Text color={contextPct >= 95 ? theme.danger : contextPct >= 80 ? theme.warning : theme.accentAlt}>{bar.used}</Text>
                   <Text color={theme.subtle}>{bar.free}</Text>
                 </Text>
               ) : (
-                <Text color={index === 0 ? theme.accent : index === 1 ? theme.accentAlt : theme.muted}>{item}</Text>
+                <Text color={index === 0 ? theme.accent : index === 1 ? theme.accentAlt : theme.muted}>{text}</Text>
               )}
             </React.Fragment>
           ))}

@@ -1,19 +1,22 @@
 import { memoryNoticeText, memoryRecallText } from "./memory-notices.js";
-import { compactionNotice } from "./context-compaction.js";
+import { acceptsWorkingMemory } from "./working-memory.js";
+import { compactionNotice, compactionOverTarget } from "./context-compaction.js";
 import { reduceAgentTeamEvent, type AgentTeamView } from "./agent-team-state.js";
 import type { ResponseVersions, ResponseOperation, ResponseRegeneration } from "./response-versions.js";
-import type { ApprovalTier, PyEvent } from "./types.js";
+import type { ApprovalTier, ContextCompactionEvent, PyEvent } from "./types.js";
 import { approvalTierFromStatus } from "./approval-tier.js";
 import { delegateActive, reduceDelegateEvent, type DelegateView } from "./delegates.js";
 import { reduceToolPreparation, type ToolPreparation } from "./tool-preparation.js";
 import type { TurnChangesEventData } from "./turn-changes.js";
-import { earlierTaskEvent, taskStartOf, type TaskStart } from "./backend-protocol.js";
+import { earlierTaskEvent, taskStartOf, terminalTaskStatus, unscopedDoneDuringTask, type TaskStart } from "./backend-protocol.js";
 
 /** Platform-independent projection. The backend remains the execution authority. */
 export type UIEvent = { type: string; [key: string]: any };
 export type Message = {
   id: string; role: string; content: string; timestamp?: number; pending?: boolean;
   reasoning_content?: string;
+  /** A routine compaction receipt can be shown with tool activity. Warnings stay visible. */
+  completedCompaction?: boolean;
   stream_id?: string; source_ref?: { index: number; digest: string };
   submissionState?: "pending" | "accepted" | "rejected" | "unknown"; submissionError?: string;
 };
@@ -32,11 +35,11 @@ export type SessionState = {
   branchId?: string;
   /** The current task's start in the event journal, for telling an earlier task's late replay apart. */
   taskStart?: TaskStart;
+  /** Earlier calls cannot receive a new turn's progress or results, even if the provider reuses an id. */
+  turnToolStart?: number;
   /** The personal thread: the desktop background host's own conversation (specs/personal-thread.md). */
   personal?: boolean;
 };
-/** A task run that has ended (agent.runtime.task_store); a blocked or scheduled task has not. */
-const finalTaskStatuses = ["completed", "failed", "cancelled", "interrupted", "done_verified"];
 export function initialSession(id: string, workspace = ""): SessionState {
   return { id, workspace, session: "", mode: "work", status: "connecting", busy: false, isDraft: false,
     messages: [], tools: [], approvals: [], questions: [], processes: {}, delegates: {}, teams: {},
@@ -50,12 +53,20 @@ export function textContent(value: unknown): string {
 export function plainText(text: string): string {
   return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "");
 }
+/** A provider id identifies a call within a batch, not across the conversation. */
+function latestTool(state: SessionState, callId?: string): number {
+  if (!callId) return -1;
+  for (let i = state.tools.length - 1; i >= (state.turnToolStart ?? 0); i--) {
+    if (state.tools[i].call_id === callId && !state.tools[i].historical) return i;
+  }
+  return -1;
+}
 export function projectEvent(previous: SessionState, event: UIEvent): SessionState {
   const state: SessionState = { ...previous, revision: previous.revision + 1 };
   // An earlier task's late replay leaves the current task, its turn and its preview alone.
   const earlierTask = earlierTaskEvent(previous.taskStart, event);
-  // Unscoped side-command completion must not erase another running turn's preview.
-  if (!earlierTask && !(event.type === "done" && !event.request_id && ["pending", "running", "cancelling"].includes(previous.info.task_status?.task?.status))) {
+  if (unscopedDoneDuringTask(event, previous.info.task_status?.task)) return state;
+  if (!earlierTask) {
     state.preparation = reduceToolPreparation(previous.preparation, event);
   }
   // Configuration and diagnostics do not turn a blank page into a conversation.
@@ -66,6 +77,7 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
     state.serial++;
     state.messages = [...state.messages, { id: id || `${state.id}:${state.serial}`, role, content,
       timestamp: typeof event.timestamp === "number" ? event.timestamp : Date.now() / 1000,
+      ...(event.type === "context_compaction" && event.status === "completed" && !compactionOverTarget(event as ContextCompactionEvent) ? { completedCompaction: true } : {}),
       ...(event.stream_id ? { stream_id: event.stream_id } : {}) }];
   };
   const notice = () => { state.notices = [...state.notices, event].slice(-200); };
@@ -145,7 +157,13 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       if (event.error) notice(); break;
     case "session_info":
       if (state.session !== event.name) { state.preparation = undefined; state.responseVersions = undefined; state.branchId = undefined; state.regeneration = undefined; }
+      if (event.branch_id) state.branchId = event.branch_id;
       state.session = event.name; state.info = { ...state.info, session_info: event }; break;
+    case "working_memory":
+      if (state.mode === "work" && acceptsWorkingMemory(event, state.session, state.branchId, state.info.working_memory ?? state.info.session_info)) {
+        state.info = { ...state.info, working_memory: event };
+      }
+      break;
     case "mode_info":
       if (event.mode !== state.mode) { state.isDraft = false; state.preparation = undefined; state.responseVersions = undefined; state.branchId = undefined; state.regeneration = undefined; }
       state.mode = event.mode;
@@ -160,22 +178,28 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
         ...(m.role === "assistant" && typeof m.reasoning_content === "string" && m.reasoning_content.trim()
           ? { reasoning_content: m.reasoning_content } : {}),
       }));
-      state.tools = (event.tool_results || []).map((r: UIEvent, i: number) => ({ ...r, type: "tool_result", status: r.error ? "failed" : "completed", historical: true, result_index: i + 1, call_id: r.call_id || `history-tool:${i}` }));
+      // A restored result keeps the place the backend gives it: after the message shown before it.
+      state.tools = (event.tool_results || []).map((r: UIEvent, i: number) => ({ ...r, type: "tool_result", status: r.error ? "failed" : "completed", historical: true, row_id: `${state.revision}:${i}`, result_index: i + 1, call_id: r.call_id || `history-tool:${i}` }));
+      state.turnToolStart = state.tools.length;
       state.delegates = (event.delegates || []).reduce(reduceDelegateEvent, {});
       state.turnChanges = [];
       state.session = event.session_id || state.session; state.stream = ""; break;
     case "task_started":
       if (earlierTask) break;
+      if (!event.replayed) state.turnToolStart = state.tools.length;
       state.busy = true; state.stream = ""; state.info = { ...state.info, task_status: event }; state.taskStart = taskStartOf(event); break;
     case "task_status":
       if (!earlierTask) {
         state.info = { ...state.info, task_status: event };
         state.busy = ["pending", "running", "cancelling"].includes(event.task?.status);
-        if (!state.busy && event.task?.id === previous.info.task_status?.task?.id) state.preparation = undefined;
+        if (!state.busy && event.task?.id === previous.info.task_status?.task?.id) {
+          state.preparation = undefined;
+          state.stream = "";
+        }
       }
       // A finished task cannot be waiting for its own approvals or questions, even if their resolution
       // never arrived. A timed question it left pending stays answerable until the backend expires it.
-      if (finalTaskStatuses.includes(event.task?.status) && event.task?.id) {
+      if (terminalTaskStatus(event.task?.status) && event.task?.id) {
         state.approvals = state.approvals.filter(a => a.owner_task !== event.task.id);
         state.questions = state.questions.filter(q => q.task_id !== event.task.id || q.state === "pending");
       }
@@ -200,17 +224,25 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
     }
     case "tool_calls":
       state.stream = "";
-      state.tools = [...state.tools, ...(event.calls || []).map((c: UIEvent) => ({ ...c, type: "tool_calls", call_id: c.id, status: "running",
-        after_message: place(), started_at: Date.now() / 1000 }))];
+      // Consecutive batches can share a placement when the model emits no text between them.
+      state.tools = [...state.tools, ...(event.calls || []).map((c: UIEvent, i: number) => ({ ...c, type: "tool_calls",
+        row_id: `${state.revision}:${i}`, batch_id: `live:${state.revision}`, call_id: c.id, status: "running", after_message: place(), started_at: Date.now() / 1000 }))];
       state.busy = true; break;
-    case "tool_progress":
-      state.tools = state.tools.map(t => t.call_id === event.call_id ? { ...t, progress: event } : t); break;
+    case "tool_progress": {
+      const index = latestTool(state, event.call_id);
+      if (index < 0 || state.tools[index].status !== "running") break;
+      state.tools = state.tools.slice();
+      state.tools[index] = { ...state.tools[index], progress: event };
+      break;
+    }
     case "tool_result": {
-      const match = event.call_id && state.tools.some(t => t.call_id === event.call_id);
-      const existing = event.call_id ? state.tools.find(t => t.call_id === event.call_id) : undefined;
-      const result_index = existing?.result_index || state.tools.reduce((max, t) => Math.max(max, Number(t.result_index) || 0), 0) + 1;
+      const index = latestTool(state, event.call_id);
+      if (index >= 0 && state.tools[index].status !== "running") break; // duplicate receipt
+      const result_index = state.tools.reduce((max, t) => Math.max(max, Number(t.result_index) || 0), 0) + 1;
       const result = { ...event, result_index, status: event.error ? "failed" : "completed" };
-      state.tools = match ? state.tools.map(t => t.call_id === event.call_id ? { ...t, ...result } : t) : [...state.tools, { ...result, after_message: place() }];
+      state.tools = state.tools.slice();
+      if (index >= 0) state.tools[index] = { ...state.tools[index], ...result };
+      else state.tools.push({ ...result, row_id: `${state.revision}:0`, after_message: place() });
       state.stream = "";
       if (!event.call_id) append(event.error ? "error" : "tool", plainText(event.error || event.output || ""));
       break;
@@ -220,7 +252,7 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       // conversation's tool list and may outlive the turn, so it is ended only by its own resolution.
       const task = state.info.task_status?.task;
       const owned = ["pending", "running", "cancelling"].includes(task?.status) && event.call_id
-        && state.tools.some(t => t.call_id === event.call_id && !t.historical);
+        && state.tools[latestTool(state, event.call_id)]?.status === "running";
       state.approvals = [...state.approvals.filter(a => a.request_id !== event.request_id), owned ? { ...event, owner_task: task.id } : event];
       break;
     }
@@ -272,7 +304,7 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
     // While it runs, a client shows it from info; its result stays in the conversation as a notice.
     case "context_compaction": {
       state.info = { ...state.info, context_compaction: event };
-      const text = event.status === "started" ? null : compactionNotice(event as never);
+      const text = event.status === "started" ? null : compactionNotice(event as ContextCompactionEvent);
       if (text) append("system", text);
       break;
     }
@@ -293,6 +325,11 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       state.info = { ...state.info, yolo_status: event };
       break;
     default: state.info = { ...state.info, [event.type]: event }; break;
+  }
+  if (state.info.working_memory && (previous.session !== state.session || previous.mode !== state.mode
+      || (previous.branchId ?? "main") !== (state.branchId ?? "main") || event.type === "backend_hello")) {
+    const { working_memory: _plan, ...info } = state.info;
+    state.info = info;
   }
   return state;
 }

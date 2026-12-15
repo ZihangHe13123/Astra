@@ -59,6 +59,10 @@ test("a window shows compaction while it runs and keeps its result in the conver
   assert.equal(state.info.context_compaction?.status, "completed");
   assert.deepEqual(state.messages.map(message => [message.role, message.content]),
     [["system", "上下文历史压缩完成：估算 90,000 → 20,000 tokens，释放 77.8%；消息 40 → 12。"]]);
+  assert.equal(state.messages.at(-1)?.completedCompaction, true);
+  state = projectEvent(state, { ...started, status: "completed", tokens_before: 90000, tokens_after: 20000, target_tokens: 10000 });
+  assert.ok(!state.messages.at(-1)?.completedCompaction);
   state = projectEvent(state, { ...started, status: "failed" } as never);
   assert.equal(state.messages.at(-1)?.content, "上下文压缩未完成。");
+  assert.ok(!state.messages.at(-1)?.completedCompaction);
 });

@@ -1,6 +1,8 @@
 /** The personal thread read as a chat (specs/personal-thread.md D4): the same rows, laid out for talking. */
-import type { SessionState, UIEvent } from "@astra/ui-core/session-state";
-import type { Row } from "./activity-state.js";
+import type { Message, SessionState, TurnChangeNote, UIEvent } from "@astra/ui-core/session-state";
+import { groupActivity, withActivity, type Row } from "./activity-state.js";
+import { expandRestoredReasoning } from "./restored-reasoning.js";
+import { toolStatus } from "./tool-status.js";
 import { PERSONAL_PEER_NAME } from "../bridge.js";
 
 /** A pause this long between two messages starts a new time heading. */
@@ -44,12 +46,25 @@ export function jobResult(content: string): { title: string; body: string } | un
   return match ? { title: match[1], body: match[2] } : undefined;
 }
 
-/** One line for the tool calls of a step: how many, and whether any is still running or failed. */
-export function activitySummary(tools: UIEvent[]): string {
-  const running = tools.filter(tool => tool.status === "running").length;
-  const failed = tools.filter(tool => tool.status === "failed" || tool.error).length;
-  if (running) return `正在使用工具（${tools.length - running}/${tools.length}）`;
-  return `用了 ${tools.length} 个工具${failed ? `，${failed} 个出错` : ""}`;
+/** Place calls before hiding reasoning, since a live thought can be a call's anchor. */
+export function conversationRows(messages: Message[], tools: UIEvent[] | undefined, changes: TurnChangeNote[] | undefined,
+  chat: boolean, reasoning: boolean) {
+  const placed = withActivity(expandRestoredReasoning(messages, reasoning), tools, changes);
+  const visible = reasoning ? placed.rows : placed.rows.filter(row => row.role !== "reasoning");
+  const ordered = chat ? chatRows(visible) : visible;
+  const rows = tools?.length ? groupActivity(ordered, chat) : ordered;
+  return { ...placed, rows, total: messages.length };
+}
+
+/** Count invocations, including repeated uses of the same tool. */
+export function activitySummary(tools: UIEvent[]) {
+  let failed = 0, interrupted = 0;
+  for (const tool of tools) {
+    const status = toolStatus(tool);
+    if (status === "failed") failed++;
+    if (status === "interrupted") interrupted++;
+  }
+  return { total: tools.length, failed, interrupted };
 }
 
 /** An open task between sessions, as the backend reports them (agent/runtime/peer_link.py tasks()). */

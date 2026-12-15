@@ -1,7 +1,9 @@
 import type { GenerationProgress } from "./types.js";
 
-export function generationProgressLabel(progress: GenerationProgress | null): string | undefined {
+export function generationProgressLabel(progress: GenerationProgress | null, compact = false): string | undefined {
   if (!progress || progress.phase === "finished") return undefined;
-  if (progress.phase === "waiting") return `NO OUTPUT ${Math.floor(progress.idle_seconds)}s`;
-  return `${progress.phase === "requesting" ? "MODEL WAIT" : "GENERATING"} ${Math.floor(progress.elapsed_seconds)}s`;
+  const { phase } = progress;
+  const label = compact ? (phase === "streaming" ? "GEN" : "WAIT")
+    : phase === "waiting" ? "NO OUTPUT" : phase === "requesting" ? "MODEL WAIT" : "GENERATING";
+  return `${label} ${Math.floor(phase === "waiting" ? progress.idle_seconds : progress.elapsed_seconds)}s`;
 }

@@ -114,6 +114,20 @@ for (const columns of [20, 28, 32]) {
   if (columns >= 28) assert.match(frame, /USER CONTROL/);
 }
 
+for (const columns of [32, 40]) {
+  for (const text of ["核对 tok/s", "核对 t/s"]) {
+    const frame = await capture(columns, false, {
+      reasoningEffort: "high", codeMode: "native",
+      memory: { steps: [{ text: "检查", status: "completed" }, { text, status: "in_progress" },
+        { text: "复核", status: "pending" }] },
+      generationStats: { completion_tokens: 240, elapsed_seconds: 6, tokens_per_second: 40 },
+    });
+    assert.ok(frame.includes("P1/3 · " + text), frame);
+    assert.match(frame, /\^L/);
+    assert.ok(frame.split(/\r?\n/).every(line => stringWidth(line) <= columns));
+  }
+}
+
 const fastRequest = await capture(130, false, {
   expanded: true, memory: {}, generationStats: { completion_tokens: 2, elapsed_seconds: 0.01, tokens_per_second: 200 },
 });

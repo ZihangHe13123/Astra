@@ -10,7 +10,7 @@ import "./response-versions.css";
 import { modelDisplayName } from "@astra/ui-core/model-label";
 import { channelSessionLabel, type CommandDescription, type CreateSessionOptions, type Preferences, type SessionEntry } from "../bridge.js";
 import { Approval, CommandPalette, Modal, ModelPicker, ModelSettings, Question } from "./controls.js";
-import { Details, type Panel } from "./details.js";
+import { Details, PlanProgress, type Panel } from "./details.js";
 import { docPathFromTool, latestDoc } from "./doc-preview.js";
 import { modelConnection } from "./model-connection.js";
 import { SessionMenu, SessionActionDialog, type SessionAction } from "./session-actions.js";
@@ -20,14 +20,13 @@ import { migrateBlankDraft } from "./drafts.js";
 import { ToolPreparation } from "./tool-preparation.js";
 import { SessionLogPanel, sameSource, recordChatSource, supportsSessionLog, type LogTarget, type SessionLogRecord, type SourceRef } from "./session-log.js";
 import { MessageList, type OpenPanel } from "./messages.js";
-import { withActivity } from "./activity-state.js";
 import { DelegateHistory, DelegateSummary } from "./delegates.js";
 import { CommandInput } from "./command-input.js";
 import { commandNames, describeCommands, modeSessionTarget, type CommandMode } from "./command-help.js";
 import { VoiceSettings } from "./voice.js";
 import { MemoryReviewSettings, reviewAnswer, withProposalOptions } from "./memory-review.js";
 import { PhoneNotifications, PhoneSettings } from "./phone-settings.js";
-import { managedBy } from "./chat-view.js";
+import { conversationRows, managedBy } from "./chat-view.js";
 import { WeixinSettings } from "./weixin-settings.js";
 import { EFFORTS } from "./efforts.js";
 import { JobsPanel } from "./jobs-page.js";
@@ -538,14 +537,12 @@ function App() {
     });
   };
   const messages: Message[] = useMemo(() => preview ? preview.messages.map((m: Message) => ({ ...m, content: textContent(m.content) })) : state?.messages || [], [preview?.messages, state?.messages]);
-  // Tool results the conversation cannot place (a restored history has only a list) keep their one-line summary.
   // From a row in the conversation the tools panel opens at that row's call, as `/tool <n>` does.
   const openPanelAt = useCallback<OpenPanel>((name, resultIndex, source) => {
     if (name === "tools" && resultIndex) setSelection(old => ({ index: resultIndex, serial: old.serial + 1 }));
     if (name === "changes") setChangeTarget(old => source ? { source, serial: (old?.serial || 0) + 1 } : undefined);
     setPanel(name);
   }, []);
-  const unplacedTools = useMemo(() => preview || !state ? [] : withActivity(messages, state.tools).unplaced, [preview, messages, state?.tools]);
   const openLog = (target: { source_ref?: SourceRef; call_id?: string } = {}) => {
     if (!logSession) return;
     logNavigation.current++; leaveDoc(); setLogTarget(old => ({ ...target, serial: old.serial + 1 })); setPanel("logs");
@@ -599,6 +596,13 @@ function App() {
     : c.command === "/voice" ? withVoiceOptions(c, voiceStatus) : c.command === "/memory" ? withProposalOptions(c, reviewStatus) : c), commandModes), [catalog, model?.personas, commandModes, localDefinition, voiceStatus?.voice, voiceStatus?.voices?.join("\n"), reviewStatus]);
   const voiceLine = voiceNotice(voiceStatus);
   const voiceControl = voiceButton(voiceStatus);
+  const reasoning = model?.show_reasoning !== false;
+  const transcript = useMemo(() => conversationRows(messages, preview ? undefined : state?.tools, preview ? undefined : state?.turnChanges, chat, reasoning),
+    [messages, !!preview, state?.tools, state?.turnChanges, chat, reasoning]);
+  const unplacedTools = transcript.unplaced;
+  const status = state?.busy && !preview && <div className="generating" role="status"><span className="pulse"/>Astra 正在工作<span>{state.info.generation_progress?.phase === "waiting" ? "等待模型响应" : ""}</span></div>;
+  const inlineStatus = transcript.rows.at(-1)?.role === "activity-summary" && !unplacedTools.length &&
+    !state?.approvals.length && !state?.questions.length && !state?.preparation;
   useEffect(() => {
     // The personal thread is always there; the window reopens the last ordinary session.
     if (state?.status !== "ready" || !state.session || state.isDraft || state.personal || preview) return;
@@ -719,7 +723,7 @@ function App() {
             : <Welcome info={preview ? undefined : state?.info.startup_banner} openModels={() => { void openModels(); }} showCommands={showCommands} run={value => { void command(value).catch(fail); }}/>)}
           <EarlierResponseVersions messages={messages} controls={responseControls}/>
           {preview?.has_more && <button className="load-more" disabled={olderLoading} onClick={() => { void loadOlder(); }}>{olderLoading ? "加载中…" : "加载更早历史"}</button>}
-          <MessageList key={preview ? `preview:${preview.mode}:${preview.session_id}` : active || "blank"} messages={messages} runtime={preview ? undefined : state?.id} timeline={prefs.timeline} reasoning={model?.show_reasoning !== false} scroller={scroller} scrolledTop={scrolledTop} follow={follow} responses={responseControls} fail={fail} openLog={logSession ? source_ref => openLog({ source_ref }) : undefined} locate={chatLocation} tools={preview ? undefined : state?.tools} changes={preview ? undefined : state?.turnChanges} openPanel={preview ? undefined : openPanelAt} chat={chat}/>
+          <MessageList key={preview ? `preview:${preview.mode}:${preview.session_id}` : active || "blank"} transcript={transcript} activityStatus={inlineStatus ? status : undefined} runtime={preview ? undefined : state?.id} timeline={prefs.timeline} reasoning={reasoning} scroller={scroller} scrolledTop={scrolledTop} follow={follow} setFollow={setFollow} responses={responseControls} fail={fail} openLog={logSession ? source_ref => openLog({ source_ref }) : undefined} locate={chatLocation} openPanel={preview ? undefined : openPanelAt} chat={chat}/>
           {preview?.delegates?.length > 0 && <DelegateHistory key={`${preview.mode}:${preview.session_id}`} delegates={preview.delegates} fail={fail}/>}
           {state && !preview && <><ToolPreparation preparation={state.preparation}/>{unplacedTools.length > 0 && <button className="execution-summary" onClick={() => setPanel("tools")}><Terminal size={15}/>{unplacedTools.some(t => t.status === "running") ? "工具正在执行" : `${unplacedTools.length} 项工具结果`}<ChevronRight size={15}/></button>}
             <DelegateSummary delegates={state.delegates} teams={state.teams} open={() => setPanel("subagents")}/>
@@ -731,7 +735,7 @@ function App() {
               {s.approvals.map(e => <Approval key={e.request_id} event={e} send={value => window.astra.send(s.id, value)}/>)}
               {s.questions.map(e => <Question key={e.request_id} event={e} send={value => window.astra.send(s.id, value)}/>)}
             </div>)}
-            {state.busy && <div className="generating"><span className="pulse"/>Astra 正在工作<span>{state.info.generation_progress?.phase === "waiting" ? "等待模型响应" : ""}</span></div>}
+            {!inlineStatus && status}
             {state.status === "disconnected" && <div className="disconnected"><p>后端已断开，已显示的内容仍保留。</p><button onClick={() => command("/reconnect")}>重新连接</button></div>}
           </>}
         </div></div>
@@ -743,6 +747,8 @@ function App() {
           {!preview && currentConnection.configured === false && <div className="connection-status" role="status"><span>当前模型尚未连接，请先登录或配置 API Key。</span><button onClick={() => configureModels(model?.model_key)}>连接模型</button></div>}
           {!preview && voiceLine && <div className="connection-status" role="status"><span>{voiceLine.text}</span>{voiceLine.action === "stop" ? <button onClick={() => { void send({ type: "command", cmd: "/voice stop" }); }}>停止朗读</button> : <button onClick={() => { void openVoice(); }}>语音设置</button>}</div>}
           {!preview && appshotUnavailable && <div className="connection-status" role="status"><span>窗口捕获暂不可用，不影响对话。</span><button onClick={() => { void window.astra.appshot(active, "command", "/appshot status").catch(fail); }}>检查连接</button></div>}
+          {!preview && state?.info.working_memory?.memory?.steps?.length > 0 &&
+            <PlanProgress key={state.id + "/" + state.session + "/" + state.branchId} memory={state.info.working_memory.memory}/>}
           {preview ? <div className="history-banner">
             {previewChannel ? <span>这是{previewChannel}对话，回复请在{previewChannel === "渠道" ? "对应渠道" : previewChannel}里发。</span> : <>
             <span>{missingPreview ? `原文件夹 ${missingPreview.folder} 不在了。` : <>{preview.locatedFromLog ? "只读定位窗口，显示该记录附近的消息。" : "只读浏览历史，不会启动模型。"}{preview.response_versions?.groups?.some((group: ResponseGroup) => group.versions.filter(v => v.status === "completed").length > 1) && " 有已保存的回复版本，继续会话后可切换。"}</>}</span>

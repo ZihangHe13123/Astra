@@ -7,6 +7,7 @@ from agent.core.msg import ContentBlock, Msg
 from agent.runtime.context import AgentContext
 from agent.runtime.context_compressor import COMPRESSION_RECAP_PREFIX
 from agent.runtime.llm import _usage_dict
+from agent.runtime.memory import MemoryStore
 from agent.runtime.react import ReActAgent
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
@@ -52,9 +53,10 @@ def test_stable_system_suffix_survives_legacy_session_restore(tmp_path: Path):
     )
 
 
-def test_react_freezes_turn_context_and_system_prefix_across_tool_iterations():
+def test_react_freezes_turn_context_and_system_prefix_across_tool_iterations(tmp_path):
     class FakePack:
         core = ""
+        working_plan = {}
 
         def __init__(self, marker: str):
             self.marker = marker
@@ -110,7 +112,7 @@ def test_react_freezes_turn_context_and_system_prefix_across_tool_iterations():
         registry,
         system_prompt="stable-system",
         max_iterations=2,
-        memory_store=object(),  # type: ignore[arg-type]
+        memory_store=MemoryStore(tmp_path / "memory.db"),
         memory_router=router,  # type: ignore[arg-type]
         memory_retainer=SimpleNamespace(hooks=None),  # type: ignore[arg-type]
         progressive_tools=True,
@@ -146,9 +148,10 @@ def test_react_freezes_turn_context_and_system_prefix_across_tool_iterations():
     assert third_tools == first_tools
 
 
-def test_context_index_coexists_with_memory_router_in_one_frozen_snapshot():
+def test_context_index_coexists_with_memory_router_in_one_frozen_snapshot(tmp_path):
     class Pack:
         core = ""
+        working_plan = {}
 
         def render(self, include_core: bool = True):
             return "<agent-memory>remembered</agent-memory>"
@@ -182,7 +185,7 @@ def test_context_index_coexists_with_memory_router_in_one_frozen_snapshot():
         "agent",
         llm,  # type: ignore[arg-type]
         ToolRegistry(),
-        memory_store=object(),  # type: ignore[arg-type]
+        memory_store=MemoryStore(tmp_path / "memory.db"),
         memory_router=Router(),  # type: ignore[arg-type]
         memory_retainer=SimpleNamespace(hooks=None),  # type: ignore[arg-type]
         context_index_broker=Broker(),  # type: ignore[arg-type]

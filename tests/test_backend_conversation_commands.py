@@ -11,11 +11,13 @@ import pytest
 
 from agent.cli import backend
 from agent.runtime.context import AgentContext
+from agent.runtime.memory import MemoryStore
 from agent.runtime.session_store import SessionStore
 from agent.runtime.task_store import TaskStore
 from test_backend_task_protocol import (
     ThreadingHTTPServer,
     _ApprovalOpenAIHandler,
+    _QuestionOpenAIHandler,
     _SlowOpenAIHandler,
     _start_question_protocol_backend,
     _stop_protocol_backend,
@@ -178,6 +180,76 @@ def test_empty_retry_finishes_without_starting_a_turn(protocol, command):
     turn = protocol.seen[boundary:]
     assert any(e.get("error") == "No request to retry." for e in turn)
     assert not any(e["type"] == "task_started" for e in turn)
+
+
+def test_cancel_retires_only_the_work_plan(protocol, tmp_path):
+    working = protocol.wait(lambda e: e.get("type") == "working_memory")
+    scope = working["session_id"]
+    assert working["session_name"] == scope and working["branch_id"] == "main"
+    store = MemoryStore(tmp_path / "memory.db")
+    store.update_working(scope, "notes", "keep")
+    store.set_working_plan(scope, ["collect", "verify"], goal="cancel this")
+    protocol.server.RequestHandlerClass = _SlowOpenAIHandler
+    protocol.send({"type": "message", "text": "continue"})
+    protocol.wait(lambda e: e.get("type") == "chunk")
+    protocol.send({"type": "command", "cmd": "/cancel"})
+    cleared = protocol.wait(lambda e: e.get("type") == "working_memory")
+    assert cleared["session_id"] == scope
+    assert cleared["memory"] == store.get_working(scope) == {"notes": "keep"}
+
+
+@pytest.mark.parametrize("command", ["/resume", "continue"])
+def test_resume_recovers_interrupted_plan_in_actual_model_request(protocol, tmp_path, command):
+    scope = protocol.wait(lambda e: e.get("type") == "working_memory")["session_id"]
+    tasks = TaskStore(tmp_path / "tasks.db")
+    run = tasks.start_run("resume-checklist", "finish work", session_id=scope)
+    tasks.checkpoint(run["id"], {"resume_kind": "iteration_budget", "phase": "after_tools"})
+    tasks.finish_run(run["id"], "interrupted")
+    store = MemoryStore(tmp_path / "memory.db")
+    expected = store.set_working_plan(scope, ["inspect inputs", "check outputs"], goal="resume goal")
+    protocol.server.RequestHandlerClass = _QuestionOpenAIHandler
+    protocol.server.requests = [{}]  # Use the fixture's plain follow-up response.
+    if command == "/resume":
+        protocol.send({"type": "command", "cmd": f"/resume {run['id']}"})
+    else:
+        protocol.send({"type": "message", "text": command})
+    assert _completed_turn(protocol) == run["id"]
+    messages = protocol.server.requests[-1]["messages"]
+    snapshots = [m["content"] for m in messages if str(m.get("content")).startswith("[SESSION PLAN —")]
+    assert len(snapshots) == 1
+    assert json.loads(snapshots[0].splitlines()[1]) == expected
+    assert store.get_working(scope) == expected
+
+
+def test_cancel_stored_run_leaves_a_newer_plan_alone(protocol, tmp_path):
+    scope = protocol.wait(lambda e: e.get("type") == "working_memory")["session_id"]
+    tasks = TaskStore(tmp_path / "tasks.db")
+    store = MemoryStore(tmp_path / "memory.db")
+    old = tasks.start_run("old", "old task", session_id=scope)
+    tasks.finish_run(old["id"], "interrupted")
+    current = tasks.start_run("current", "current task", session_id=scope)
+    tasks.finish_run(current["id"], "interrupted")
+    plan = store.set_working_plan(scope, ["check", "verify"], goal="current task")
+    _command(protocol, f"/cancel {old['id']}")
+    assert store.get_working(scope) == plan
+    _command(protocol, f"/cancel {current['id']}")
+    assert not store.get_working(scope)
+
+
+def test_explicit_resume_of_another_run_does_not_adopt_a_newer_plan(protocol, tmp_path):
+    scope = protocol.wait(lambda e: e.get("type") == "working_memory")["session_id"]
+    tasks = TaskStore(tmp_path / "tasks.db")
+    old = tasks.start_run("old", "earlier job", session_id=scope)
+    tasks.finish_run(old["id"], "interrupted")
+    tasks.start_run("new", "newer job", session_id=scope)
+    store = MemoryStore(tmp_path / "memory.db")
+    store.set_working_plan(scope, ["unrelated step", "verify"], goal="newer job")
+    protocol.server.RequestHandlerClass = _QuestionOpenAIHandler
+    protocol.server.requests = [{}]
+    protocol.send({"type": "command", "cmd": f"/resume {old['id']}"})
+    assert _completed_turn(protocol) == old["id"]
+    assert "unrelated step" not in str(protocol.server.requests[-1]["messages"])
+    assert not store.active_working_plan(scope)
 
 
 def test_fixture_stream_is_cancellable_without_durable_task(protocol, tmp_path):

@@ -1,27 +1,32 @@
 import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "./theme-context.js";
 import { RotateCcw, FileText, AlarmClock, ChevronRight, Sparkles, Wrench } from "lucide-react";
-import type { Message, TurnChangeNote, UIEvent } from "@astra/ui-core/session-state";
-import { withActivity, type Row } from "./activity-state.js";
+import type { UIEvent } from "@astra/ui-core/session-state";
+import type { Row } from "./activity-state.js";
 import { Activity, TurnChanges } from "./activity.js";
-import { expandRestoredReasoning } from "./restored-reasoning.js";
 import { windowRange, messageOffsets } from "./message-window.js";
 import type { SourceRef } from "./session-log.js";
 import { CopyButton } from "./copy-button.js";
 import { changeSource, type ChangeSource } from "./change-navigation.js";
 import { responseForMessage, ResponseVersionNav, type ResponseControls } from "./response-versions.js";
 import { Markdown } from "./markdown.js";
-import { activitySummary, chatRows, jobResult } from "./chat-view.js";
+import { activitySummary, type conversationRows, jobResult } from "./chat-view.js";
 
 /** Open a side panel from the conversation; for the tools panel, at the call with this result number. */
 export type OpenPanel = (panel: "tools" | "changes", resultIndex?: number, source?: ChangeSource) => void;
 export { Markdown } from "./markdown.js";
 
-/** In the chat, a step's tool calls are one line; it opens to the usual list. */
-function ChatActivity({ tools, open, toggle, openDetails }: { tools: UIEvent[]; open: boolean; toggle: () => void; openDetails?: (tool: UIEvent) => void }) {
+/** A run's heading stays in place as new calls and results arrive. */
+export function ActivitySummary({ tools, open, toggle, status }: { tools: UIEvent[]; open: boolean; toggle: () => void; status?: React.ReactNode }) {
+  const { total, failed, interrupted } = activitySummary(tools);
   return <div className="chat-activity">
-    <button type="button" className="chat-activity-line" aria-expanded={open} onClick={toggle}><Wrench size={13}/>{activitySummary(tools)}<ChevronRight size={13} className={open ? "turned" : ""}/></button>
-    {open && <Activity tools={tools} openDetails={openDetails}/>}
+    <button type="button" className="chat-activity-line" aria-expanded={open} onClick={toggle}>
+      <Wrench size={13} aria-hidden="true"/><span>工具调用 {total} 次</span>
+      {failed > 0 && <span className="error-text">· {failed} 次出错</span>}
+      {interrupted > 0 && <span>· {interrupted} 次中断</span>}
+      <ChevronRight size={13} className={open ? "turned" : ""} aria-hidden="true"/>
+    </button>
+    {status}
   </div>;
 }
 
@@ -45,7 +50,7 @@ export const MessageRow = memo(function MessageRow({ message: m, runtime, timeli
   const { roles } = useTheme().wording;
   const openTool = openPanel && ((tool: UIEvent) => openPanel("tools", Number(tool.result_index) || undefined));
   if (m.role === "time") return <div className="chat-time" role="separator">{m.content}</div>;
-  if (m.role === "activity") return chat ? <ChatActivity tools={m.tools || []} open={open} toggle={flip} openDetails={openTool}/> : <Activity tools={m.tools || []} openDetails={openTool}/>;
+  if (m.role === "activity") return <Activity tools={m.tools || []} openDetails={openTool}/>;
   const job = chat && m.role === "assistant" ? jobResult(response.content) : undefined;
   if (job) return <article data-message-id={m.id} className="message assistant job-card">
     <span className="chat-avatar" aria-hidden="true"><Sparkles size={14}/></span>
@@ -66,15 +71,30 @@ export const MessageRow = memo(function MessageRow({ message: m, runtime, timeli
 
 /** Measured window: all loaded messages remain reachable; only viewport + overscan mount.
  * Heights are kept by message id, so prepending a page preserves the visible anchor. */
-export const MessageList = memo(function MessageList({ messages: sourceMessages, runtime, timeline, reasoning, scroller, scrolledTop, follow, responses, fail, openLog, locate, tools, changes, openPanel, chat }: {
-  messages: Message[]; tools?: UIEvent[]; changes?: TurnChangeNote[]; openPanel?: OpenPanel; runtime?: string; timeline: boolean; reasoning: boolean; scroller: React.RefObject<HTMLDivElement>; scrolledTop: React.MutableRefObject<number>; follow: boolean; responses?: ResponseControls; fail: (e: unknown) => void; openLog?: (source: SourceRef) => void; locate?: { id: string; serial: number };
+export const MessageList = memo(function MessageList({ transcript, activityStatus, runtime, timeline, reasoning, scroller, scrolledTop, follow, setFollow, responses, fail, openLog, locate, openPanel, chat }: {
+  setFollow: (follow: boolean) => void;
+  transcript: ReturnType<typeof conversationRows>; activityStatus?: React.ReactNode; openPanel?: OpenPanel; runtime?: string; timeline: boolean; reasoning: boolean; scroller: React.RefObject<HTMLDivElement>; scrolledTop: React.MutableRefObject<number>; follow: boolean; responses?: ResponseControls; fail: (e: unknown) => void; openLog?: (source: SourceRef) => void; locate?: { id: string; serial: number };
   /** The personal thread: bubbles, time headings, steps folded to a line, job results as cards. */
   chat?: boolean;
 }) {
-  const messages = useMemo(() => {
-    const rows = withActivity(expandRestoredReasoning(sourceMessages, reasoning), tools, changes).rows;
-    return chat ? chatRows(rows) : rows;
-  }, [sourceMessages, reasoning, tools, changes, chat]);
+  const { rows, standIns } = transcript;
+  const [openGroups, setOpenGroups] = useState(() => new Set<string>());
+  const toggled = useRef<string>();
+  const toggleGroup = (id: string) => {
+    toggled.current = id;
+    setOpenGroups(previous => {
+      const next = new Set(previous);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+  // Expanded rows retain their own ids, measurements and navigation targets in the virtual list.
+  const messages = useMemo(() => openGroups.size
+    ? rows.flatMap(row => row.details && openGroups.has(row.id) ? [row, ...row.details] : row)
+    : rows, [rows, openGroups]);
+  // A located reply without a row of its own is shown at the row that stands in for it.
+  const located = locate && (standIns.get(locate.id) ?? locate.id);
+  const newest = messages.at(-1)?.id;
   const list = useRef<HTMLDivElement>(null);
   const sizes = useRef(new Map<string, number>());
   const expanded = useRef(new Map<string, boolean>());
@@ -98,7 +118,20 @@ export const MessageList = memo(function MessageList({ messages: sourceMessages,
     // is not put back over it. Record our moves for the follow handler too, since a pin and a user's
     // scroll can share an event.
     const moved = lastTop.current !== undefined && Math.abs(el.scrollTop - lastTop.current) > 1;
-    if (follow) {
+    // Opening a long run should reveal its first steps without scrolling the button offscreen.
+    const id = toggled.current;
+    toggled.current = undefined;
+    let pin = follow;
+    if (id) {
+      const bottom = el.scrollHeight - el.clientHeight;
+      const i = messages.findIndex(row => row.id === id);
+      if (follow && openGroups.has(id) && i >= 0 && bottom > Math.max(0, rootTop() + offsets[i] - 16)) {
+        anchor.current = { id, offset: -16 };
+        pin = false;
+      } else if (!openGroups.has(id) && bottom - el.scrollTop <= 2) pin = true;
+      if (pin !== follow) setFollow(pin);
+    }
+    if (pin) {
       if (!moved || el.scrollTop > lastTop.current! && el.scrollHeight - el.scrollTop - el.clientHeight < 120) {
         el.scrollTop = el.scrollHeight;
         restoredScroll.current = lastTop.current = el.scrollTop;
@@ -119,15 +152,19 @@ export const MessageList = memo(function MessageList({ messages: sourceMessages,
       setViewport(old => old.top === top && old.height === el.clientHeight ? old : { top, height: el.clientHeight });
     };
     update();
-  }, [offsets, follow]);
+  }, [offsets, follow, setFollow]);
   const locateInViewport = useRef<() => void>(() => {});
   locateInViewport.current = () => {
     const el = scroller.current;
-    if (!el || !el.clientHeight || !locate || locatedSerial.current === locate.serial) return;
-    const index = messages.findIndex(message => message.id === locate.id);
-    if (index < 0) return;
+    if (!el || !el.clientHeight || !locate || !located || locatedSerial.current === locate.serial) return;
+    const index = messages.findIndex(message => message.id === located);
+    if (index < 0) {
+      const group = rows.find(row => row.details?.some(child => child.id === located));
+      if (group) setOpenGroups(previous => new Set(previous).add(group.id));
+      return;
+    }
     locatedSerial.current = locate.serial;
-    anchor.current = { id: locate.id, offset: -16 };
+    anchor.current = { id: located, offset: -16 };
     el.scrollTop = Math.max(0, rootTop() + offsets[index] - 16);
     restoredScroll.current = lastTop.current = el.scrollTop;
     scrolledTop.current = lastTop.current;
@@ -178,11 +215,15 @@ export const MessageList = memo(function MessageList({ messages: sourceMessages,
     for (const row of list.current.querySelectorAll<HTMLElement>("[data-row-id]")) observer.observe(row);
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   }, [range.start, range.end, messages]);
-  return <div className="message-window" ref={list} data-total-messages={sourceMessages.length}>
+  return <div className="message-window" ref={list} data-total-messages={transcript.total}>
     <div aria-hidden="true" style={{ height: offsets[range.start] }}/>
-    {messages.slice(range.start, range.end).map(m => <div className="measured-message" data-row-id={m.id} key={m.id}>
-      <MessageRow message={m} openPanel={openPanel} openLog={openLog} located={m.id === locate?.id} runtime={runtime} timeline={timeline && !chat} reasoning={reasoning} expanded={expanded.current} responses={responses} fail={fail} chat={chat}/>
+    {messages.slice(range.start, range.end).map((m, i) => <div className="measured-message" data-row-id={m.id} key={m.id}
+      data-before-activity={m.role === "assistant" && messages[range.start + i + 1]?.role === "activity-summary" || undefined}>
+      {m.role === "activity-summary"
+        ? <ActivitySummary tools={m.tools ?? []} open={openGroups.has(m.id)} toggle={() => toggleGroup(m.id)} status={m.id === newest ? activityStatus : undefined}/>
+        : <MessageRow message={m} openPanel={openPanel} openLog={openLog} located={m.id === located} runtime={runtime} timeline={timeline && !chat} reasoning={reasoning} expanded={expanded.current} responses={responses} fail={fail} chat={chat}/>}
     </div>)}
     <div aria-hidden="true" style={{ height: offsets[messages.length] - offsets[range.end] }}/>
+    {newest !== rows.at(-1)?.id && activityStatus}
   </div>;
 });

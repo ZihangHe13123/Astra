@@ -37,6 +37,7 @@ class ContextPack:
     core: str
     working: str
     task: str
+    working_plan: dict[str, Any]
 
     def render(self, *, include_core: bool = True) -> str:
         # Work mode sends core memory as its own standing-memory stream instead.
@@ -153,9 +154,11 @@ class MemoryRouter:
         goal_block = self._goal_prompt(session_id)
         if goal_block:
             task_block = f"{task_block}\n\n{goal_block}" if task_block else goal_block
+        working, plan = self.store.working_context(session_id)
         return ContextPack(
             session_id=session_id,
             core=self.store.format_core_prompt(workspace_key),
-            working=self.store.format_working_prompt(session_id),
+            working=working,
+            working_plan=plan,
             task=task_block,
         )

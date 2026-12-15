@@ -1,9 +1,9 @@
 {
   "source_commit": "ab72bfd4d1df1baabcc70897d11318215d369bd4",
-  "core_sha256": "d26f4e6e7dbadd57c442af48e4308ba9a443252ab3b5ba11b6f2f88787cbeabf",
+  "core_sha256": "d67e987597516ba7b56d37bfb8a42d619403bc120ff403003b0270bc702901fb",
   "profile_sha256": {
-    "lyra": "0e8f22140ddcb4ca4bf91857ab0ea346f4ce52e5560041173ffaa8cb6b9b1311",
-    "lyra-weixin": "90695887a0b760a6e38812b0badce981429ec5c877a1ac53ee7d1aadba4587db"
+    "lyra": "d14ac8a7127b0a4bec0fb791bfcd96194619abd7c9f74edc5879254965022ee0",
+    "lyra-weixin": "f84ace31f322836e96cef8121c24a4e0807eb5b6ba47d7aa0bc97964663a51ec"
   },
   "learning_contract_update": "2026-09-13: direct skill saving and manual review; persona text unchanged",
   "history_retrieval_update": "2026-09-13: model-initiated local history lookup; persona text unchanged",
@@ -13,5 +13,6 @@
   "skill_catalog_update": "2026-09-28: check existing skills against <available-skills> instead of skills_list; persona text unchanged",
   "skill_memory_update": "2026-12-06: skills and memory section (where lessons go, a check before the final answer, update before create, a revision when a skill cannot be changed, say which skill changed); persona text unchanged",
   "persona_last_update": "2026-12-07: core [Identity] before <persona-stable>; the guidance suffix goes between them; persona versions +1; persona text unchanged",
-  "progress_and_learning_update": "2026-12-15. Share progress at meaningful steps and keep skill updates evidence-based. Public persona text unchanged."
+  "progress_and_learning_update": "2026-12-15. Share progress at meaningful steps and keep skill updates evidence-based. Public persona text unchanged.",
+  "plan_progress_update": "2026-12-15. Keep plans current for longer tasks. Public persona text unchanged."
 }

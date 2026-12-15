@@ -988,6 +988,17 @@ class TaskStore:
         results = [_loads(row["output_json"], {}) for row in reversed(rows)]
         return [result for result in results if isinstance(result, dict) and result.get("type") == "tool_result"]
 
+    def last_started_task_id(self, session_id: str) -> str | None:
+        """Cancellation also touches updated_at. Only starts and resumes select work."""
+        with self._lock, self._connection() as db:
+            row = db.execute(
+                """SELECT e.run_id FROM task_events e JOIN task_runs t ON t.id=e.run_id
+                   WHERE t.session_id=? AND e.type IN ('task_started', 'task_resumed')
+                   ORDER BY e.id DESC LIMIT 1""",
+                (session_id,),
+            ).fetchone()
+        return row["run_id"] if row else None
+
     def latest_task_for_session(
         self,
         session_id: str,
