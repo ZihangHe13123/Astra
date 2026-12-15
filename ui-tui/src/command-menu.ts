@@ -261,7 +261,7 @@ const BAR_OUTPUT_OPTIONS: SlashCommandSuggestion[] = [
 ];
 
 const SANDBOX_MODES: SlashCommandSuggestion[] = [
-  { command: "native", description: "run Shell/Python offline in macOS Seatbelt", completion: "/sandbox native", submitValue: "/sandbox native", kind: "command" },
+  { command: "native", description: "run Shell/Python offline on macOS or Linux", completion: "/sandbox native", submitValue: "/sandbox native", kind: "command" },
   { command: "on", description: "run Shell/Python in isolated Docker", completion: "/sandbox on", submitValue: "/sandbox on", kind: "command" },
   { command: "off", description: "run on host with timeout and dangerous-command checks", completion: "/sandbox off", submitValue: "/sandbox off", kind: "command" },
   { command: "status", description: "show the active execution backend", completion: "/sandbox status", submitValue: "/sandbox status", kind: "command" },

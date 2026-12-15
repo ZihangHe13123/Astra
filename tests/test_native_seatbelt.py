@@ -377,9 +377,10 @@ def test_unavailable_native_does_not_run_locally_or_change_other_selections(tmp_
     settings.write_text('{"sandbox_mode":"local"}')
     monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
     monkeypatch.setattr("agent.sandbox.native_seatbelt.LAUNCHER", str(tmp_path / "absent"))
+    monkeypatch.setattr("agent.sandbox.native_bwrap.BWRAP", str(tmp_path / "absent"))
     router = SandboxRouter(LocalSandbox(workdir=str(tmp_path)), local_factory=LocalSandbox, docker_factory=DockerSandbox)
     _, error = execute_sandbox_command(router, ["native"])
-    assert "macOS" in error and router.mode == "local"
+    assert "Native unavailable" in error and router.mode == "local"
     assert resolve_startup_sandbox_mode("native") == "false"
     settings.unlink()
     assert resolve_startup_sandbox_mode(" Native ") == "native"
@@ -470,7 +471,10 @@ def test_replaced_workspace_is_not_silently_authorized(native):
     assert not (root / "marker").exists()
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt backend")
+@pytest.mark.skipif(
+    sys.platform != "darwin" and not (sys.platform == "linux" and os.getenv("ASTRA_REQUIRE_BWRAP_TESTS") == "1"),
+    reason="requires a Native execution host",
+)
 def test_real_backend_selects_native_and_executes_offline(tmp_path):
     from test_backend_deferred_sandbox import model_server
     from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
@@ -488,7 +492,8 @@ def test_real_backend_selects_native_and_executes_offline(tmp_path):
             wait(lambda e: e.get("type") == "gui_ready", timeout=30)
             send(proc, {"type": "command", "cmd": "/sandbox native"})
             switched = wait(lambda e: e.get("type") == "tool_result" and e.get("name") == "sandbox")
-            assert "Seatbelt" in switched["output"] and not switched["error"], switched
+            engine = "Seatbelt" if sys.platform == "darwin" else "bubblewrap"
+            assert engine in switched["output"] and not switched["error"], switched
             wait(lambda e: e.get("type") == "done")
             model.call = ("execute_python", {
                 "code": "import os; assert 'ASTRA_FIXTURE_SECRET' not in os.environ; "

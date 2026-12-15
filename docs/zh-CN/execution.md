@@ -53,14 +53,16 @@ Minimal Mode 的 `bash` 工具保留一个持久交互式 Shell，工作目录�
 
 ## 主机文件访问
 
-用 `/sandbox` 查看 Python 和 Shell 在哪里运行。macOS 可用 `/sandbox native` 选择 Seatbelt，`/sandbox on` 要求使用 Docker，`/sandbox off` 选择受保护的主机执行。设置立即生效并保存到 `.astra/settings.json`，启动时优先于 `SANDBOX_DOCKER`。
+用 `/sandbox` 查看 Python 和 Shell 在哪里运行。macOS 可用 `/sandbox native` 选择 Seatbelt，Linux 可用同一命令选择 bubblewrap。`/sandbox on` 要求使用 Docker，`/sandbox off` 选择受保护的主机执行。设置立即生效并保存到 `.astra/settings.json`，启动时优先于 `SANDBOX_DOCKER`。
 
-**macOS Native 离线执行**
+**macOS 和 Linux 的 Native 离线执行**
 
-在项目目录运行 `/sandbox native`。Astra 会检查工作区，通过 `/usr/bin/sandbox-exec` 验证隔离规则，并在交付代码前核对 launchd 任务归属。切换失败时保持原选择。已保存的 Native 无法通过检查时，聊天仍可用，代码执行会报错。用 `/sandbox status` 确认状态。没有已保存的选择时也可设置 `SANDBOX_DOCKER=native`，自动模式不会主动选择 Native。
+在项目目录运行 `/sandbox native`。Astra 会检查工作区，并在执行代码前验证隔离规则。切换失败时保持原选择。已保存的 Native 无法通过检查时，聊天仍可用，代码执行会报错。用 `/sandbox status` 确认状态。没有已保存的选择时也可设置 `SANDBOX_DOCKER=native`，自动模式不会主动选择 Native。
 
-- Python 和 Shell 直接使用项目目录，普通项目文件的改动立即保留。子进程使用临时主目录、缓存和受限的工具搜索路径，禁止直接联网，包括本机回环连接。
-- 请选择 Astra 私有数据目录之外的项目。用户主目录、系统目录和 `ASTRA_HOME` 内的个人对话工作区不能作为 Native 项目。Astra 状态、项目根目录的 `.env`、Git 元数据和指令文件受额外保护。普通项目文件仍可读取，请将无关密钥放在项目之外。
+- macOS 通过 `/usr/bin/sandbox-exec` 验证 Seatbelt，并核对 launchd 任务归属。禁止直接联网，包括本机回环连接。
+- Linux 需要普通用户账户、允许用户命名空间的系统、支持 pidfd 的内核、`libseccomp.so.2` 和系统管理的 `/usr/bin/bwrap`。后者需支持 `--bind-fd`、`--ro-bind-fd` 和 `--disable-userns`。Debian 对应的软件包是 `bubblewrap` 和 `libseccomp2`。每次调用都有独立的回环接口，同一次调用内的进程可以互连，无法访问宿主机监听端口或外网。暂不支持 WSL。验证失败时可根据报错排查或选择 Docker。
+- Python 和 Shell 直接使用项目目录，普通项目文件的改动立即保留。子进程使用临时主目录、缓存和受限的工具搜索路径。
+- 请选择 Astra 私有数据目录之外的项目。用户主目录、系统目录和 `ASTRA_HOME` 内的个人对话工作区不能作为 Native 项目。现有的 Astra 状态、项目根目录的 `.env`、Git 元数据和指令文件受额外保护。普通项目文件仍可读取，请将无关密钥放在项目之外。
 - 后台任务也受执行超时限制，输出和监督记录保存在项目外的私有目录。切换模式不改变已启动任务的执行环境，停止任务会回收它的子进程。
 - 请使用 `execute_python` 或 `execute_shell`。持久 Bash、极简模式、`run_code` 和独立工作树委派需要切换执行方式。文件工具、浏览器和其他集成沿用各自的规则。
 

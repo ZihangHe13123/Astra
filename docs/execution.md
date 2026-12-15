@@ -157,25 +157,33 @@ Reconciliation observes each path and its recovery slots. An unresolved or mixed
 ### Ordinary chat execution
 
 Use `/sandbox status` to check where Python and shell commands run. Select
-`/sandbox native` for macOS Seatbelt, `/sandbox on` for Docker or `/sandbox off`
+`/sandbox native` for macOS Seatbelt or Linux bubblewrap, `/sandbox on` for Docker or `/sandbox off`
 for guarded host execution. The saved choice in `.astra/settings.json` takes
 precedence over `SANDBOX_DOCKER` at startup. Without a saved choice,
 `SANDBOX_DOCKER=native` selects Native. Automatic mode never selects it.
 
-#### Native on macOS
+#### Native on macOS and Linux
 
-Open a project and run `/sandbox native`. Astra checks the workspace, runs a
-Seatbelt probe with `/usr/bin/sandbox-exec` and verifies ownership of the
-launchd job before passing it code. A failed switch leaves the previous choice
+Open a project and run `/sandbox native`. Astra checks the workspace and tests
+isolation before running your code. A failed switch leaves the previous choice
 in effect. A saved Native choice that cannot be verified blocks execution
 and leaves chat available. Check `/sandbox status` before continuing.
 
+- On macOS, Astra probes Seatbelt with `/usr/bin/sandbox-exec` and verifies
+  the launchd job owner. Network access, including loopback, is blocked.
+- On Linux, use a regular account with user namespaces enabled, a kernel with
+  pidfd support, `libseccomp.so.2` and a system-owned `/usr/bin/bwrap` with
+  `--bind-fd`, `--ro-bind-fd` and `--disable-userns` support. On Debian, the
+  packages are `bubblewrap` and `libseccomp2`. Each invocation gets its own
+  loopback interface. Processes in that invocation can talk to each other,
+  with no access to host listeners or external networks. WSL is unsupported.
+  If the probe fails, check the error or use Docker.
 - Python and shell programs use the project directly. Writes to ordinary
-  project files persist immediately. The child gets a temporary home and cache,
-  a limited tool search path and no direct network access, including loopback.
+  project files persist immediately. The child gets a temporary home, a temporary
+  cache and a limited tool search path.
 - Use a project directory outside Astra's private state. The home directory,
   the personal workspace inside `ASTRA_HOME`, and system directories cannot
-  serve as Native projects. Astra state, the project `.env`, Git metadata
+  serve as Native projects. Existing Astra state, the project `.env`, Git metadata
   and instruction files have additional restrictions. Keep unrelated secrets
   outside the project. This mode does not hide all project files.
 - The execution timeout also applies to background jobs. Output and supervisor

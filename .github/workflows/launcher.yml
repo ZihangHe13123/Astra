@@ -19,6 +19,7 @@ on:
       - 'agent/sandbox/native*.py'
       - 'agent/cli/sandbox_preferences.py'
       - 'tests/test_native_seatbelt.py'
+      - 'tests/test_native_bwrap.py'
       - 'tests/test_backend_deferred_sandbox.py'
       - 'tests/test_sandbox_switching.py'
       - 'agent/cli/models.py'
@@ -124,6 +125,7 @@ on:
       - 'agent/sandbox/native*.py'
       - 'agent/cli/sandbox_preferences.py'
       - 'tests/test_native_seatbelt.py'
+      - 'tests/test_native_bwrap.py'
       - 'tests/test_backend_deferred_sandbox.py'
       - 'tests/test_sandbox_switching.py'
       - 'agent/cli/models.py'
@@ -253,6 +255,15 @@ jobs:
           node-version: '22.23.1'
       - name: Install locked test dependencies
         run: uv sync --locked --extra dev --extra mcp --extra tracing --extra server --extra notebook
+      - name: Exercise Linux Native with real user namespaces
+        if: runner.os == 'Linux'
+        env:
+          ASTRA_REQUIRE_BWRAP_TESTS: '1'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap libseccomp2
+          uv run --locked --no-sync python -m pytest -q tests/test_native_bwrap.py \
+            tests/test_native_seatbelt.py::test_real_backend_selects_native_and_executes_offline
       - name: Exercise native launchers and update/recovery contracts
         # Keep database fixtures on the runner's scratch volume, outside the
         # checkout. Windows' user-profile temp volume can stall durable writes.
