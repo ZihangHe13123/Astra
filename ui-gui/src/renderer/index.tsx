@@ -141,7 +141,10 @@ function App() {
     setPanel(old => old === "logs" ? undefined : old);
     setPreview((old: any) => old?.locatedFromRuntime === active ? undefined : old);
   }, [active, state?.branchId, responseVersions?.revision]);
-  const localDefinition = state?.info.local_mode_info?.definition;
+  // The local mode belongs to the installation, so every live backend reports the same one. A page
+  // without its own backend (a blank draft or a history preview) can still offer it.
+  const localDefinition = state?.info.local_mode_info?.definition
+    ?? Object.values(states).find(s => s?.info.local_mode_info?.definition)?.info.local_mode_info?.definition;
   const commandModes = useMemo(() => [...builtinCommandModes, ...(localDefinition ? [{ mode: "local", ...localDefinition }] : [])], [localDefinition]);
   useEffect(() => { setChangeTarget(undefined); }, [active, state?.mode, state?.session, state?.branchId]);
   // Open the Files panel on the document or page the agent is writing. Once the user closes or
