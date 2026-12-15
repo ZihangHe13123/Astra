@@ -4,8 +4,21 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import time
 from functools import lru_cache
 from pathlib import Path
+
+
+def linux_coarse_time_ns() -> int | None:
+    """Lower bound for the ctime of a new write on a Linux coarse-clock filesystem."""
+    if sys.platform != "linux":
+        return None
+    # Linux UAPI CLOCK_REALTIME_COARSE (not exposed by Python on all builds).
+    # Sample before reading a version. Two writes can share this entire tick.
+    try:
+        return time.clock_gettime_ns(5)
+    except (OSError, ValueError):
+        return time.time_ns() - 1_000_000_000
 
 
 class _FileBasicInfo(ctypes.Structure):

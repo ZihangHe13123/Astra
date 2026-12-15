@@ -419,9 +419,9 @@ def test_p0_2_interleaved_writer_during_load_does_not_drop_saved_message(tmp_pat
     orig_replay = writer_a._replay_jsonl_with_lifecycle
     interleaved = False
 
-    def replay_then_b_commits(data, *, track_lifecycle=False):
+    def replay_then_b_commits(data, **kwargs):
         nonlocal interleaved
-        result = orig_replay(data, track_lifecycle=track_lifecycle)
+        result = orig_replay(data, **kwargs)
         if not interleaved:
             interleaved = True
             b_data = writer_b.load(readonly=True)

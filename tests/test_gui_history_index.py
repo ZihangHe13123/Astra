@@ -13,6 +13,7 @@ import pytest
 
 from agent.cli import sessions
 from agent.cli.images import message_display_text
+from agent.runtime import file_change_time, history_receipts
 from agent.runtime.session_store import SessionStore
 from agent.runtime.session_wakeup import visible_wakeup_history
 from agent.ui import history_index, queries
@@ -127,6 +128,39 @@ def test_append_compaction_shrink_and_same_size_rewrite_invalidate_cache(store):
     store.snapshot_path.unlink()
     store.jsonl_path.unlink()
     assert _same(store)["messages"][0]["content"] == "first"
+
+
+@pytest.mark.parametrize("source", ["legacy", "snapshot", "journal", "header"])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_history_rechecks_equal_stamps_and_preserves_log_revision(store, monkeypatch, source, delayed):
+    def write(text):
+        if source == "journal":
+            _events(store, [{"type": "message", "index": 0, "message": _message(text)}])
+        else:
+            _write(getattr(store, source + "_path"), {"messages": [_message(text)]})
+
+    if source == "header":
+        _write(store.legacy_path, {"messages": []})
+    write("old")
+    original = history_receipts.sources(store)
+    monkeypatch.setattr(history_receipts, "sources", lambda _: original)
+    tick = max(stamp[-1] for stamp in original if stamp is not None)
+    monkeypatch.setattr(file_change_time, "linux_coarse_time_ns", lambda: tick)
+    first = queries.history("demo")
+    assert first["messages"][0]["content"] == "old"
+    assert queries.history("demo") == first
+    write("new")
+    if delayed:
+        tick += 1
+    page = queries.history("demo")
+    assert page["messages"][0]["content"] == "new"
+    assert first["revision"] != page["revision"]
+    tick += 1
+    log = queries.query({"method": "session_log", "params": {"name": "demo"}})
+    assert log["revision"] == page["revision"]
+    assert json.loads(log["records"][0]["raw"])["content"] == "new"
+    monkeypatch.setattr(history_index, "_source_digest", lambda _: pytest.fail("stable source hashed again"))
+    assert queries.history("demo") == page
 
 
 def test_real_session_store_save_and_snapshot_are_compatible(store):

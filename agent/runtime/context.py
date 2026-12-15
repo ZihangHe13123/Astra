@@ -347,6 +347,7 @@ class AgentContext:
     _session_branch_id: str = field(default="main", init=False, repr=False)
     _pending_tool_archives: dict[str, dict] = field(default_factory=dict, init=False, repr=False)
     _saved_message_count: int = field(default=0, init=False, repr=False)
+    _edit_revision: int = field(default=0, init=False, repr=False)
     _save_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _message_token_costs: list[int] = field(default_factory=list, init=False, repr=False)
     _system_token_cost: int = field(default=0, init=False, repr=False)
@@ -583,6 +584,7 @@ class AgentContext:
                 return
             snapshot = copy.deepcopy(data)
             append_from = self._saved_message_count
+            edit_revision = self._edit_revision
             lease = self._session_lease
             saved = False
 
@@ -596,7 +598,9 @@ class AgentContext:
             finally:
                 # durable_io drains cancellation, so this flag is settled.
                 if saved and self._session_store is store:
-                    self._saved_message_count = len(snapshot["messages"])
+                    # An edit made after the snapshot still needs a rewrite.
+                    if self._edit_revision == edit_revision:
+                        self._saved_message_count = len(snapshot["messages"])
                     self._forget_saved_archives(snapshot)
 
     def _forget_saved_archives(self, data: dict) -> None:
@@ -816,6 +820,8 @@ class AgentContext:
         if index < 0 or index >= len(self.messages):
             return
         self.messages[index]["content"] = content
+        self._edit_revision += 1
+        self._saved_message_count = min(self._saved_message_count, index)
         # The sidecar is byte-exact for the old content. Replaying it after a
         # rewrite would silently resurrect content the caller intentionally
         # replaced (for example stripped image data).
@@ -838,6 +844,7 @@ class AgentContext:
         removed = self.messages.pop()
         if len(self._message_token_costs) == len(self.messages) + 1:
             self._message_token_costs.pop()
+        self._edit_revision += 1
         self._saved_message_count = min(self._saved_message_count, len(self.messages))
         return removed
 

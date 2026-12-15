@@ -70,7 +70,8 @@ def session_log(store: SessionStore, *, before: int | None = None, limit: int = 
         with _database(_cache_path(store)) as db:
             db.execute("BEGIN")
             signature = _signature(store)
-            metadata = db.execute("SELECT signature FROM metadata WHERE id=1").fetchone()
+            metadata = db.execute("SELECT signature,revision FROM metadata LEFT JOIN validation USING(id) "
+                                  "WHERE id=1").fetchone()
             if not metadata or metadata[0] != signature or not store.exists:
                 continue
             total = db.execute("SELECT COALESCE(MAX(position)+1,0) FROM raw_messages").fetchone()[0]
@@ -105,6 +106,6 @@ def session_log(store: SessionStore, *, before: int | None = None, limit: int = 
                 continue
             check_query_branch(store, branch_id)
             return {"records": records, "before": start, "has_more": start > 0,
-                    "total": total, "revision": hashlib.sha256(signature.encode()).hexdigest(),
+                    "total": total, "revision": metadata[1] or hashlib.sha256(signature.encode()).hexdigest(),
                     "target_status": target_status, "target_index": target_index, "branch_id": store.branch_id}
     raise OSError("Session changed while reading logs; retry the page")
