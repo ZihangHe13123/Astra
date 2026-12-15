@@ -90,3 +90,31 @@ handoff.stdin.write("\r");
 await settle();
 assert.deepEqual(handoff.submitted(), ["/handoff Keep Windows behavior"]);
 handoff.instance.unmount();
+
+const menu = await captureInputBar();
+async function press(...keys: string[]) {
+  for (const key of keys) {
+    menu.stdin.write(key);
+    await settle();
+  }
+}
+
+try {
+  await press("/search ex", "\x1b", "\r");
+  await press("/theme", "\x1b", "\r");
+  await press("/r", "\x1b", "\r");
+
+  await press("/resume", "\x1b", "\r");
+  assert.deepEqual(menu.submitted(), ["/search ex", "/theme", "/r"]);
+  assert.match(menu.stdout.chunks.at(-1) ?? "", /Usage: \/resume <task-id>/);
+  await press(" task-id", "\r");
+  assert.equal(menu.submitted().at(-1), "/resume task-id");
+
+  // Editing reopens the menu. Enter and Tab can select visible suggestions again.
+  await press("/search", "\x1b", " ", "\x1b[B", "\r");
+  assert.equal(menu.submitted().at(-1), "/search exa");
+  await press("/search de", "\t", "\x1b", "\r");
+  assert.equal(menu.submitted().at(-1), "/search deepseek");
+} finally {
+  menu.instance.unmount();
+}

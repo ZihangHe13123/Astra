@@ -1,28 +1,6 @@
-import React from "react";
-import { Text, Box } from "ink";
 import stringWidth from "string-width";
 import { THEMES, type UiTheme } from "../theme.js";
-import { useTheme } from "../theme-context.js";
 import type { ComputerControl, ComputerStateEvent } from "../types.js";
-
-interface Props {
-  model: string;
-  totalTokens: number;
-  promptTokens: number;
-  completionTokens: number;
-  cacheHitTokens?: number;
-  cacheMissTokens?: number;
-  contextUsed?: number;
-  contextPct: number;
-  contextLimit?: number;
-  status: string;
-  scrollOffset?: number;
-  maxScrollOffset?: number;
-  showReasoning?: boolean;
-  sessionName?: string;
-  columns?: number;
-  computer?: ComputerUiState;
-}
 
 type Segment = { text: string; color?: string };
 
@@ -256,75 +234,4 @@ export function buildStatusParts({
     return [{ text: context, color: ctxColor(contextPct, theme) }];
   }
   return [{ text: shorten(model, innerWidth), color: theme.accent }];
-}
-
-export function StatusBar({
-  model,
-  totalTokens,
-  promptTokens,
-  completionTokens,
-  cacheHitTokens = 0,
-  cacheMissTokens = 0,
-  contextUsed,
-  contextPct,
-  contextLimit,
-  status,
-  scrollOffset = 0,
-  maxScrollOffset = 0,
-  showReasoning = false,
-  sessionName = "",
-  columns = process.stdout.columns || 100,
-  computer,
-}: Props) {
-  const theme = useTheme();
-  const chrome = theme.chrome;
-  const taskRunning = status.startsWith("task ");
-  const reviewRunning = status.startsWith("review ");
-  const statusIcon = status === "thinking" || taskRunning || reviewRunning ? "◉" : status === "disconnected" ? "✕" : "●";
-  const statusColor =
-    status === "thinking" || taskRunning || reviewRunning ? theme.warning : status === "disconnected" ? theme.danger : theme.success;
-
-  const scrollText =
-    maxScrollOffset > 0
-      ? scrollOffset > 0
-        ? `↑${scrollOffset}/${maxScrollOffset}`
-        : "▼"
-      : "";
-
-  const segments = buildStatusParts({
-    columns,
-    model,
-    sessionName,
-    contextUsed,
-    promptTokens,
-    totalTokens,
-    cacheHitTokens,
-    cacheMissTokens,
-    contextPct,
-    contextLimit,
-    showReasoning,
-    scrollText,
-    computer,
-    theme,
-  });
-
-  return (
-    <Box borderStyle={chrome?.frameStyle ?? "single"} borderColor={theme.border} paddingX={1} height={3} overflow="hidden">
-      {chrome?.statusPrefix && (
-        <>
-          <Text bold color={theme.accent} backgroundColor={theme.statusBackground}>{chrome.statusPrefix}</Text>
-          <Text color={theme.subtle} backgroundColor={theme.statusBackground}>{chrome.separator ?? " · "}</Text>
-        </>
-      )}
-      <Text color={statusColor} backgroundColor={theme.statusBackground}>
-        {statusIcon} {status}
-      </Text>
-      <Text color={theme.subtle} backgroundColor={theme.statusBackground}>{chrome?.separator ?? " · "}</Text>
-      {segments.map((seg, i) => (
-        <Text key={i} color={seg.color} backgroundColor={theme.statusBackground}>
-          {seg.text}
-        </Text>
-      ))}
-    </Box>
-  );
 }

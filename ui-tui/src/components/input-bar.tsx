@@ -521,7 +521,7 @@ export const InputBar = forwardRef<AppshotInputHandle, Props>(function InputBar(
     const expanded = resolvePastedTextSubmitText(withImages, pastedTextRef.current);
     const decision = resolveSlashCommandSubmission(
       expanded,
-      normalizedSelectedCommandIndex,
+      menuDismissed ? null : normalizedSelectedCommandIndex,
       sessionList,
       modelList,
       commandContext,

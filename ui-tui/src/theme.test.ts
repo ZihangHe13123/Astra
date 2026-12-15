@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import test from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -78,6 +79,8 @@ for (const name of THEME_NAMES) {
 }
 
 const projectRoot = mkdtempSync(join(tmpdir(), "agent-theme-"));
+test.after(() => rmSync(projectRoot, { recursive: true, force: true }));
+delete process.env.ASTRA_HOME;
 process.env.AGENT_PROJECT_ROOT = projectRoot;
 assert.equal(loadThemeName(), "hermes");
 saveThemeName("dracula");

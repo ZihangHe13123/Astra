@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as commandMenu from "./command-menu.js";
 
-const { completeSlashCommand, slashCommandSuggestions, submitSlashCommand } = commandMenu;
+const { completeSlashCommand, resolveSlashCommandSubmission, slashCommandSuggestions } = commandMenu;
 
 const sessions = [
   { name: "in-b", messages: 2, workspace: "/w/B" },
@@ -52,12 +52,14 @@ for (const { missing, items, sessionFolder } of [
 
 for (const input of ["/session", "/session --all"]) {
   test(`Enter on ${input} leaves the command text for the backend`, () => {
-    assert.equal(submitSlashCommand(input, 0, sessions, [], context), null);
+    assert.deepEqual(resolveSlashCommandSubmission(input, 0, sessions, [], context), { kind: "none" });
   });
 }
 
 test("Enter on an all-folders search result submits the session name", () => {
-  assert.equal(submitSlashCommand("/session --all in-a", 0, sessions, [], context), "/session in-a");
+  assert.deepEqual(resolveSlashCommandSubmission("/session --all in-a", 0, sessions, [], context), {
+    kind: "submit", value: "/session in-a",
+  });
 });
 
 test("Tab on the all-folders action completes the submenu", () => {

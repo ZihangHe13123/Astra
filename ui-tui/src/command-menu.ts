@@ -771,15 +771,6 @@ export function normalizeSelectedCommandIndex(index: number, count: number): num
   return ((index % count) + count) % count;
 }
 
-export function visibleSuggestionWindow<T>(items: T[], selectedIndex: number, maxRows: number): T[] {
-  const rows = Math.max(1, Math.floor(maxRows));
-  if (items.length <= rows) return items;
-  const selected = normalizeSelectedCommandIndex(selectedIndex, items.length);
-  const half = Math.floor(rows / 2);
-  const start = Math.max(0, Math.min(selected - half, items.length - rows));
-  return items.slice(start, start + rows);
-}
-
 type GroupedSuggestion = { group?: string };
 
 export function groupedSuggestionRowCount(items: GroupedSuggestion[]): number {
@@ -844,16 +835,23 @@ export function completeSlashCommand(
 
 export function resolveSlashCommandSubmission(
   input: string,
-  selectedIndex: number,
+  selectedIndex: number | null,
   sessions: SessionMenuItem[] = [],
   models: ModelMenuItem[] = [],
   context: CommandMenuContext = {},
 ): SlashCommandSubmission {
-  const suggestions = slashCommandSuggestions(input, sessions, models, context);
-  if (suggestions.length === 0) return { kind: "none" };
-  const selected = suggestions[normalizeSelectedCommandIndex(selectedIndex, suggestions.length)];
   const commandInput = input.trimStart();
+  if (!commandInput.startsWith("/")) return { kind: "none" };
   const firstToken = commandInput.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
+  let selected: SlashCommandSuggestion | undefined;
+  if (selectedIndex === null) {
+    // Esc dismisses completions, but exact commands still need argument validation.
+    selected = SLASH_COMMANDS.find(item => item.command === firstToken);
+  } else {
+    const suggestions = slashCommandSuggestions(input, sessions, models, context);
+    selected = suggestions[normalizeSelectedCommandIndex(selectedIndex, suggestions.length)];
+  }
+  if (!selected) return { kind: "none" };
   const isExactRoot = selected.command.startsWith("/")
     && firstToken === selected.command.toLowerCase();
   if (isExactRoot) {
@@ -866,15 +864,4 @@ export function resolveSlashCommandSubmission(
   }
   const value = selected.submitValue ?? null;
   return value ? { kind: "submit", value } : { kind: "none" };
-}
-
-export function submitSlashCommand(
-  input: string,
-  selectedIndex: number,
-  sessions: SessionMenuItem[] = [],
-  models: ModelMenuItem[] = [],
-  context: CommandMenuContext = {},
-): string | null {
-  const result = resolveSlashCommandSubmission(input, selectedIndex, sessions, models, context);
-  return result.kind === "submit" ? result.value : null;
 }
