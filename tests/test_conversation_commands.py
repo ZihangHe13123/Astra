@@ -14,7 +14,9 @@ from agent.runtime.memory import MemoryStore
 from agent.runtime.react import ReActAgent
 from agent.runtime.skill_learning import LearnedSkills
 from agent.runtime.skills import SkillStore
+from agent.runtime.tools.policy import ToolPolicy
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
+from agent.runtime.tools.web import SearchProviderState
 
 
 @pytest.mark.parametrize("command,kind", [
@@ -41,6 +43,57 @@ def test_frontends_share_expansion_and_preserve_arguments(command, kind):
 ])
 def test_exact_commands_do_not_start_model_work(command):
     assert workflow_message(command) is None
+
+
+@pytest.fixture
+def cli_command(capsys):
+    def command(agent, text):
+        assert asyncio.run(handle_slash(text, agent)) is None
+        return capsys.readouterr().out
+    return command
+
+
+def test_cli_permissions_changes_only_the_exact_requested_tool(cli_command):
+    policy = ToolPolicy()
+    agent = SimpleNamespace(tools=ToolRegistry(policy=policy))
+    assert "Tool policy: permissive" in cli_command(agent, "/permissions")
+    cli_command(agent, '/PERMISSIONS\tMode "LOCKED"')
+    assert policy.mode == "locked"
+    cli_command(agent, '/permissions allow "My Tool"')
+    assert policy.allowed_tools == {"My Tool"}
+    for invalid in ('deny', 'deny ""', 'deny "  "', 'allow extra ignored', 'mode safe extra',
+                    'mode "safe', 'mode invalid', 'unknown valid'):
+        assert cli_command(agent, "/permissions " + invalid).strip()
+        assert policy.mode == "locked" and policy.allowed_tools == {"My Tool"} and not policy.denied_tools
+    for name in ("/permissionsXYZ", '/permiss"ions"', "/permissions\u3000oops"):
+        cli_command(agent, name + " mode permissive")
+        assert policy.mode == "locked"
+    cli_command(agent, "/permissions deny 'My Tool'")
+    assert not policy.allowed_tools and policy.denied_tools == {"My Tool"}
+
+
+def test_cli_search_only_switches_after_a_valid_saved_selection(tmp_path, monkeypatch, cli_command):
+    path = tmp_path / "settings.json"
+    path.write_text('{"selected_model":"keep"}', encoding="utf-8")
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(path))
+    state = SearchProviderState("auto")
+    agent = SimpleNamespace(_search_provider_state=state)
+
+    assert "unavailable" in cli_command(SimpleNamespace(), "/search")
+    assert "Current search provider: auto" in cli_command(agent, "/search")
+    assert "Search provider switched to: exa" in cli_command(agent, '/SEARCH "EXA"')
+    saved = path.read_bytes()
+    assert json.loads(saved) == {"selected_model": "keep", "search_provider": "exa"}
+    for invalid in ('/search auto extra', '/search "auto', '/search ""', '/search bogus',
+                    '/searching auto', '/search\u3000oops auto'):
+        assert cli_command(agent, invalid).strip()
+        assert state.provider == "exa" and path.read_bytes() == saved
+    # An incomplete edit of the shared preferences must not be silently overwritten.
+    unfinished = b'{"selected_model":'
+    path.write_bytes(unfinished)
+    assert "Could not save" in cli_command(agent, "/search auto")
+    assert "Current search provider: exa" in cli_command(agent, "/search")
+    assert path.read_bytes() == unfinished
 
 
 def test_direct_escape_hatches_are_narrow():

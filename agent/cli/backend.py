@@ -55,8 +55,6 @@ import logging
 import re
 import shlex
 import uuid
-import urllib.error
-import urllib.request
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
@@ -275,94 +273,6 @@ def _positive_int(value) -> int | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed > 0 else None
-
-
-def _context_limit_from_env(model: str) -> int | None:
-    direct = _positive_int(os.getenv("LLM_CONTEXT_LIMIT"))
-    if direct:
-        return direct
-
-    raw_map = os.getenv("LLM_CONTEXT_LIMITS", "").strip()
-    if not raw_map:
-        return None
-    try:
-        mapping = json.loads(raw_map)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(mapping, dict):
-        return None
-    return _positive_int(mapping.get(model))
-
-
-def _extract_context_limit(model_info: dict) -> int | None:
-    keys = (
-        "context_length",
-        "max_context_length",
-        "max_model_len",
-        "max_sequence_length",
-        "max_position_embeddings",
-        "n_ctx",
-    )
-    stack = [model_info]
-    while stack:
-        current = stack.pop()
-        if not isinstance(current, dict):
-            continue
-        for key in keys:
-            value = _positive_int(current.get(key))
-            if value:
-                return value
-        for nested_key in ("metadata", "meta", "config", "parameters", "model_config", "details"):
-            nested = current.get(nested_key)
-            if isinstance(nested, dict):
-                stack.append(nested)
-    return None
-
-
-def _models_url(base_url: str) -> str:
-    return base_url.rstrip("/") + "/models"
-
-
-async def _context_limit_from_models_endpoint(model: str, base_url: str, api_key: str, timeout: float = 6.0) -> int | None:
-    url = _models_url(base_url)
-
-    def fetch() -> int | None:
-        req = urllib.request.Request(url)
-        if api_key:
-            req.add_header("Authorization", f"Bearer {api_key}")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-        except (OSError, urllib.error.URLError, json.JSONDecodeError):
-            return None
-
-        data = payload.get("data", payload) if isinstance(payload, dict) else payload
-        if not isinstance(data, list):
-            return None
-        fallback = None
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            limit = _extract_context_limit(item)
-            if limit and fallback is None:
-                fallback = limit
-            if item.get("id") == model or item.get("name") == model:
-                return limit
-        return fallback
-
-    return await asyncio.to_thread(fetch)
-
-
-async def _live_context_limit(config: LLMConfig) -> int | None:
-    """Resolve context metadata from explicit configuration or the live model."""
-    return (
-        _context_limit_from_env(config.model)
-        or await _context_limit_from_models_endpoint(config.model, config.base_url, config.api_key)
-    )
-
-
-async def _resolve_context_limit(config: LLMConfig) -> int:
-    return await _live_context_limit(config) or _get_context_limit(config.model)
 
 
 def _sync_current_context_budget(agent, catalog: ModelCatalog, current_model_key: str) -> bool:
@@ -5024,15 +4934,16 @@ async def _main(startup_started: float, lifetime: ExitStack):
         _finish_command("mode", output, error)
 
     argument_commands = {
+        "/permissions": lambda args: backend_commands.permissions(agent.tools.policy, args),
+        "/search": functools.partial(backend_commands.search, search_provider_state),
         "/sandbox": functools.partial(execute_sandbox_command, sandbox),
         "/vision-tiles": functools.partial(execute_vision_tiles_command, agent),
         "/context-index": functools.partial(execute_context_index_command, agent),
     }
 
-    async def _run_slash_command(c: str, cmd: dict) -> None:
-        # These names accept a literal space before arguments. Keep the older
-        # raw-prefix routes below separate so their accepted spellings stay intact.
-        name = c.partition(" ")[0]
+    async def _run_slash_command(c: str, cmd: dict, head: str) -> None:
+        # Only these two commands use the CLI's case and whitespace rules.
+        name = head if head in backend_commands.EXACT_COMMANDS else c.partition(" ")[0]
         if name == "/changes":
             await _changes_command(c)
         elif name == "/undo" or c == "/retry":
@@ -5101,16 +5012,15 @@ async def _main(startup_started: float, lifetime: ExitStack):
             _finish_command("budget", *execute_budget_command(agent, c[len("/budget"):].strip()))
         elif c == "/mcp":
             _finish_command("mcp", mcp_manager.report())
-        elif c.startswith("/permissions"):
-            _finish_command("permissions", *backend_commands.permissions(c, agent.tools.policy))
+        elif head.startswith(backend_commands.EXACT_COMMANDS):
+            # Previously these prefixes also accepted misspellings. Always finish the request.
+            _finish_command(head[1:], "", f"Unknown command: {head}")
         elif c.startswith("/connect"):
             await _connect_command(c)
         elif c.startswith("/model"):
             await _model_command(c, cmd)
         elif name == "/mode":
             await _mode_command(c)
-        elif c.startswith("/search"):
-            _finish_command("search", *backend_commands.search(c, search_provider_state))
         elif c.startswith("/persona"):
             _finish_command("persona", *backend_commands.persona(c, _window().context))
             await _send_model_info()
@@ -5218,7 +5128,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
             mode_name = "bar" if bar_mode.active else ("minimal" if minimal_mode.active else local_mode.tool_name)
             _finish_command(mode_name, "", f"This command belongs to the work context. Use /{mode_name} leave first.")
         else:
-            await _run_slash_command(c, cmd)
+            await _run_slash_command(c, cmd, head)
 
     async def _handle_message_frame(cmd: dict) -> None:
         nonlocal latest_user_request

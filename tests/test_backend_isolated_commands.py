@@ -59,6 +59,7 @@ def test_work_context_commands_are_blocked_in_isolated_modes() -> None:
         "/mode high",
         "/session work",
         "/permissions mode safe",
+        "/search exa",
         "/sandbox local",
         "/persona lyra",
     ):

@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from ..bounded_artifacts import positive_int_env
 from ..page_snapshot import MAX_PAGE_BYTES, PageSnapshot, PageSnapshotError, is_page_path
 from ..process_env import hidden_process_creationflags
 from ..tool_failure import ToolFailure
@@ -23,14 +24,6 @@ from .registry import ToolDef, ToolPrivateResult, ToolRegistry
 
 SUPPORTED_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
-
-
-def _positive_int_env(name: str, default: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return value if value > 0 else default
 
 
 def _resolve_image_path(path: str, root: Path) -> Path:
@@ -423,7 +416,7 @@ def register_image_tools(
 
     async def _read_image(path: str, question: str = "", detail: str = "auto") -> str | ToolFailure:
         """Attach a local image, or a picture of a page as the desktop shows it, to the next multimodal model call."""
-        max_bytes = _positive_int_env("MAX_IMAGE_UPLOAD_BYTES", 10 * 1024 * 1024)
+        max_bytes = positive_int_env("MAX_IMAGE_UPLOAD_BYTES", 10 * 1024 * 1024)
         payload: dict[str, Any] = {"success": True, "type": "image_attachment"}
         if is_page_path(path):
             # Only the client that shows pages can draw one; without it there is nothing to look at.
@@ -473,7 +466,7 @@ def register_image_tools(
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
     def _inspect_metadata(path: str, include_raw: bool = False) -> str:
-        max_bytes = _positive_int_env("MAX_IMAGE_METADATA_BYTES", 100 * 1024 * 1024)
+        max_bytes = positive_int_env("MAX_IMAGE_METADATA_BYTES", 100 * 1024 * 1024)
         image_path = _prepare_image_path(path, root, max_bytes)
         return json.dumps(
             _inspect_image_metadata(image_path, include_raw=include_raw),

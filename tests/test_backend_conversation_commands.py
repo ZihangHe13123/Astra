@@ -91,6 +91,51 @@ def _command(protocol, command):
     protocol.wait(lambda e: e.get("type") == "done")
 
 
+def _command_output(protocol, command, *, error=False):
+    boundary = len(protocol.seen)
+    _command(protocol, command)
+    events = [e for e in protocol.seen[boundary:] if e["type"] in {"tool_result", "done", "error"}]
+    assert [e["type"] for e in events] == ["tool_result", "done"], command
+    result = events[0]
+    assert bool(result["error"]) is error, (command, result)
+    if not error:
+        assert result["name"] == command.split()[0][1:].lower()
+    return result["output"]
+
+
+def test_permissions_command_keeps_policy_on_invalid_input(protocol):
+    _command_output(protocol, '/permissions\tMODE "Locked"')
+    assert _command_output(protocol, '/PERMISSIONS allow "MyTool"').endswith("MyTool")
+    assert _command_output(protocol, "/permissions DENY 'MyTool'").endswith("MyTool")
+    for command in (
+        "/permissionsXYZ mode safe", "/permissions\u3000oops mode safe", "/permissions mode safe extra",
+        '/permissions mode "safe',
+        "/permissions mode bogus", "/permissions unknown MyTool", "/permissions allow", '/permissions deny ""',
+    ):
+        _command_output(protocol, command, error=True)
+    assert "locked" in _command_output(protocol, "/permissions").splitlines()[0]
+
+
+def test_search_command_keeps_provider_on_invalid_input_or_save_failure(protocol, tmp_path):
+    settings = tmp_path / "settings.json"
+    original = json.loads(settings.read_text(encoding="utf-8"))
+    _command_output(protocol, '/search\t"EXA"')
+    saved = settings.read_bytes()
+    assert json.loads(saved) == {**original, "search_provider": "exa"}
+    for command in ("/searching auto", "/search\u3000oops auto", "/search auto extra",
+                    '/search "auto', "/search bogus", '/search ""'):
+        _command_output(protocol, command, error=True)
+    assert "exa" in _command_output(protocol, "/SEARCH").splitlines()[0]
+
+    lock = tmp_path / "settings.json.lock"
+    lock.unlink(missing_ok=True)
+    lock.mkdir()  # Cause an I/O error even when the tests run as a privileged user.
+    _command_output(protocol, "/search auto", error=True)
+    lock.rmdir()
+    assert "exa" in _command_output(protocol, "/search").splitlines()[0]
+    assert settings.read_bytes() == saved
+
+
 def _completed_turn(protocol):
     start = protocol.wait(lambda e: e.get("type") == "task_started")
     protocol.wait(lambda e: e.get("type") == "done")

@@ -131,6 +131,39 @@ def test_offline_cache_and_empty_live_list_are_distinct(endpoint, monkeypatch):
     assert "secret" not in result.errors[endpoint.id]
 
 
+@pytest.mark.parametrize("metadata, expected", [
+    ({"max_model_len": 262144}, 262144),
+    ({"metadata": {"context_length": "131072"}}, 131072),
+    ({"meta": {"n_ctx": 65536, "n_ctx_train": 262144}}, 65536),
+    ({"max_position_embeddings": 4096}, 4096),
+    ({}, None),
+])
+def test_normalize_model_context_length(metadata, expected):
+    item, = model_catalog.normalize_model_items({"data": [{"id": "local", **metadata}]})
+    assert item.get("context_length") == expected
+
+
+@pytest.mark.parametrize("suffix", ["", "/"])
+def test_discovery_uses_each_models_own_context_limit(endpoint, monkeypatch, suffix):
+    base = endpoint.profile.base_url
+    endpoint = replace(endpoint, profile=replace(endpoint.profile, base_url=base + suffix))
+
+    def handler(request):
+        assert str(request.url) == base + "/models"
+        return httpx.Response(200, json={"data": [
+            {"id": "first", "context_length": 8192},
+            {"id": "sample model with spaces", "metadata": {"context_length": "131072"}},
+            {"id": "unspecified"},
+        ]})
+
+    mock_http(monkeypatch, handler)
+    catalog = asyncio.run(model_catalog.discover_endpoint(endpoint, force=True))
+    selected = catalog.resolve("sample::sample model with spaces")
+    fallback = catalog.resolve("sample::unspecified")
+    assert selected and selected.profile.context_limit == 131072
+    assert fallback and fallback.profile.context_limit == endpoint.profile.context_limit
+
+
 def test_discovery_does_not_copy_other_models_generation_settings(endpoint, monkeypatch):
     known = replace(endpoint.profile, model_id="known", temperature=.6, top_p=.7,
                     context_limit=1_000_000, max_tokens=384000,

@@ -11,6 +11,7 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
+from .bounded_artifacts import positive_int_env
 from .project_trust import ProjectTrust
 
 _EXCLUDED = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", "build"}
@@ -51,7 +52,7 @@ class ProjectInstructions:
     ):
         self.workdir = Path(workdir).expanduser().resolve()
         self.root = self._project_root(self.workdir)
-        self.max_bytes = max_bytes or self._positive_env("PROJECT_INSTRUCTIONS_MAX_BYTES", 32 * 1024)
+        self.max_bytes = max_bytes or positive_int_env("PROJECT_INSTRUCTIONS_MAX_BYTES", 32 * 1024)
         decision = ProjectTrust.for_path(self.workdir)
         self.trusted = decision.trusted if trusted is None else bool(trusted)
         self._trust_override = trusted
@@ -66,14 +67,6 @@ class ProjectInstructions:
         self._used_bytes = 0
         if not self._restore(snapshot):
             self.reload()
-
-    @staticmethod
-    def _positive_env(name: str, default: int) -> int:
-        try:
-            value = int(os.getenv(name, str(default)))
-        except ValueError:
-            return default
-        return value if value > 0 else default
 
     @staticmethod
     def _project_root(workdir: Path) -> Path:

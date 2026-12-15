@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import TypeVar
 
+from ..bounded_artifacts import positive_int_env
 from ..paths import state_path
 from ..tool_execution import PartialResult
 from ..tool_failure import ToolFailure
@@ -926,14 +927,7 @@ def register_file_tools(
     transactions: dict[str, FileWriteTransaction] = {}
     transaction_dir = access.workspace / ".astra" / "file-transactions"
 
-    def positive_env(name: str, default: int) -> int:
-        try:
-            value = int(os.getenv(name, str(default)))
-        except ValueError:
-            return default
-        return value if value > 0 else default
-
-    chunk_char_limit = positive_env("TOOL_FILE_CHUNK_CHARS", 6_000)
+    chunk_char_limit = positive_int_env("TOOL_FILE_CHUNK_CHARS", 6_000)
 
     def read_file_limits() -> tuple[int, int, int]:
         """Return read_file's page byte cap, line byte cap and default line limit."""

@@ -9,11 +9,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .bounded_artifacts import positive_int_env
 from .token_estimator import estimate_value_tokens
 
 _ARTIFACT_RE = re.compile(
@@ -38,14 +38,6 @@ class MicroCompactStats:
     @property
     def saved_tokens(self) -> int:
         return max(0, self.shadowed_tokens - self.replacement_tokens)
-
-
-def _positive_env(name: str, default: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return value if value > 0 else default
 
 
 def _process_payload(content: str, tool_name: str) -> dict | None:
@@ -144,9 +136,9 @@ def micro_compact_tool_results(
     Nothing after that request counts, so what is cleared stays the same from
     one model request to the next while a turn adds results.
     """
-    budget = char_budget or _positive_env("TOOL_RESULT_PROMPT_BUDGET_CHARS", 24_000)
-    keep = keep_recent or _positive_env("TOOL_RESULT_KEEP_RECENT", 5)
-    batch = clear_batch or _positive_env("TOOL_RESULT_CLEAR_BATCH", 10)
+    budget = char_budget or positive_int_env("TOOL_RESULT_PROMPT_BUDGET_CHARS", 24_000)
+    keep = keep_recent or positive_int_env("TOOL_RESULT_KEEP_RECENT", 5)
+    batch = clear_batch or positive_int_env("TOOL_RESULT_CLEAR_BATCH", 10)
     if budget <= 0 or len(messages) < 3:
         return messages, MicroCompactStats()
 

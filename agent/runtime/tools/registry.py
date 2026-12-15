@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..approval_time import TimedApprovalDecision, TimedApprovalRequest
 from ..approval_inbox import ApprovalError
+from ..bounded_artifacts import positive_int_env
 from ..hooks import HookRegistry, HookReject
 from ..metrics import runtime_metrics
 from ..tool_failure import ToolFailure
@@ -415,17 +416,14 @@ class ToolRegistry:
         # Resource-scoped session grants shared by independently registered
         # tool families (for example browser_open and fetch_url on one origin).
         self.approved_permission_scopes: set[str] = set()
-        # Policy approvals accepted through the interactive broker are also
-        # session-scoped. Explicit /permissions overrides remain process-local.
-        self._session_policy_allows: set[str] = set()
         # Task, session and standing ("always") grants, per conversation (tools/grants.py).
         self.grants = GrantLedger()
         # Set by an interactive backend: whether the person approved this kind of request often enough,
         # and never refused it, for the card to offer "always".
         self.rule_advisor: Callable[[str], bool] | None = None
         self.hooks.on_session_end(self._clear_session_approvals)
-        self.max_inline_chars = max_inline_chars or self._positive_int_env("TOOL_MAX_INLINE_CHARS", 12_000)
-        self.max_fresh_chars = self._positive_int_env("TOOL_MAX_FRESH_RESULT_CHARS", 100_000)
+        self.max_inline_chars = max_inline_chars or positive_int_env("TOOL_MAX_INLINE_CHARS", 12_000)
+        self.max_fresh_chars = positive_int_env("TOOL_MAX_FRESH_RESULT_CHARS", 100_000)
         configured_dir = os.getenv("TOOL_RESULT_DIR", "").strip()
         self.artifact_dir = Path(artifact_dir or configured_dir or ".astra/tool-results").expanduser().resolve()
         # Every default schema is sent on every request, so the manifest is
@@ -459,8 +457,6 @@ class ToolRegistry:
     def _clear_session_approvals(self, session_id: str, reason: str) -> None:
         del session_id, reason
         self.approved_permission_scopes.clear()
-        self.policy.clear_allowed_calls(self._session_policy_allows)
-        self._session_policy_allows.clear()
         self.grants.end_session()
 
     @staticmethod
@@ -533,7 +529,6 @@ class ToolRegistry:
         # Keep the spawning conversation when the delegate runs with its own transcript.
         self._parent_approval_scope = parent._parent_approval_scope or approval_conversation_scope.get()
         self.approved_permission_scopes = parent.approved_permission_scopes
-        self._session_policy_allows = parent._session_policy_allows
         self.grants = parent.grants
         self.rule_advisor = parent.rule_advisor
         self.artifact_dir = parent.artifact_dir
@@ -735,14 +730,6 @@ class ToolRegistry:
             except Exception:
                 logger.exception("approval rule advisor failed")
         return [*choices, "deny"]
-
-    @staticmethod
-    def _positive_int_env(name: str, default: int) -> int:
-        try:
-            value = int(os.getenv(name, str(default)))
-        except ValueError:
-            return default
-        return value if value > 0 else default
 
     @staticmethod
     def _tool_names_env(name: str) -> frozenset[str]:

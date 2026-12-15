@@ -5,12 +5,17 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from email import policy
-from email.header import decode_header
 from email.parser import BytesHeaderParser
 from typing import Any, Self
 
 from .config import decode_mailbox_name, encode_mailbox_name
-from .mime import MailProtocolError, _decode_text_part_with_warnings, _decode_transfer, parse_bodystructure
+from .mime import (
+    MailProtocolError,
+    _decode_mime_header,
+    _decode_text_part_with_warnings,
+    _decode_transfer,
+    parse_bodystructure,
+)
 from .models import AttachmentMeta, BodyPart, FolderSnapshot, MailConfig, RemoteMessage
 
 imaplib.Commands["ID"] = ("NONAUTH", "AUTH", "SELECTED")
@@ -719,7 +724,7 @@ class Imap163Client:
         result: dict[str, str] = {}
         warnings: list[str] = []
         for name in ("message-id", "from", "to", "cc", "subject", "date"):
-            value, value_warnings = cls._decode_header_value(str(parsed.get(name, "")))
+            value, value_warnings = _decode_mime_header(str(parsed.get(name, "")))
             result[name] = value
             warnings.extend(value_warnings)
         return result, tuple(warnings)
@@ -743,26 +748,6 @@ class Imap163Client:
             if not separator or not name or any(byte < 33 or byte > 126 or byte == ord(":") for byte in name):
                 raise _MessageDataError("IMAP message header response was malformed")
             saw_field = True
-
-    @staticmethod
-    def _decode_header_value(value: str) -> tuple[str, tuple[str, ...]]:
-        fragments: list[str] = []
-        warnings: list[str] = []
-        try:
-            decoded = decode_header(value)
-        except (LookupError, ValueError):
-            return value, ("MIME header could not be decoded",)
-        for fragment, charset in decoded:
-            if isinstance(fragment, str):
-                fragments.append(fragment)
-                continue
-            codec = charset or "ascii"
-            try:
-                fragments.append(fragment.decode(codec, errors="replace"))
-            except LookupError:
-                fragments.append(fragment.decode("utf-8", errors="replace"))
-                warnings.append("MIME header used an unknown charset")
-        return "".join(fragments), tuple(warnings)
 
     @staticmethod
     def _preferred_body_part(parts: Sequence[BodyPart]) -> BodyPart | None:
