@@ -10,7 +10,7 @@ import "./response-versions.css";
 import { modelDisplayName } from "@astra/ui-core/model-label";
 import { channelSessionLabel, type CommandDescription, type CreateSessionOptions, type Preferences, type SessionEntry } from "../bridge.js";
 import { Approval, CommandPalette, Modal, ModelPicker, ModelSettings, Question } from "./controls.js";
-import { Details, type Panel } from "./details.js";
+import { Details, PlanProgress, type Panel } from "./details.js";
 import { docPathFromTool, latestDoc } from "./doc-preview.js";
 import { modelConnection } from "./model-connection.js";
 import { SessionMenu, SessionActionDialog, type SessionAction } from "./session-actions.js";
@@ -747,6 +747,8 @@ function App() {
           {!preview && currentConnection.configured === false && <div className="connection-status" role="status"><span>当前模型尚未连接，请先登录或配置 API Key。</span><button onClick={() => configureModels(model?.model_key)}>连接模型</button></div>}
           {!preview && voiceLine && <div className="connection-status" role="status"><span>{voiceLine.text}</span>{voiceLine.action === "stop" ? <button onClick={() => { void send({ type: "command", cmd: "/voice stop" }); }}>停止朗读</button> : <button onClick={() => { void openVoice(); }}>语音设置</button>}</div>}
           {!preview && appshotUnavailable && <div className="connection-status" role="status"><span>窗口捕获暂不可用，不影响对话。</span><button onClick={() => { void window.astra.appshot(active, "command", "/appshot status").catch(fail); }}>检查连接</button></div>}
+          {!preview && state?.info.working_memory?.memory?.steps?.length > 0 &&
+            <PlanProgress key={state.id + "/" + state.session + "/" + state.branchId} memory={state.info.working_memory.memory}/>}
           {preview ? <div className="history-banner">
             {previewChannel ? <span>这是{previewChannel}对话，回复请在{previewChannel === "渠道" ? "对应渠道" : previewChannel}里发。</span> : <>
             <span>{missingPreview ? `原文件夹 ${missingPreview.folder} 不在了。` : <>{preview.locatedFromLog ? "只读定位窗口，显示该记录附近的消息。" : "只读浏览历史，不会启动模型。"}{preview.response_versions?.groups?.some((group: ResponseGroup) => group.versions.filter(v => v.status === "completed").length > 1) && " 有已保存的回复版本，继续会话后可切换。"}</>}</span>

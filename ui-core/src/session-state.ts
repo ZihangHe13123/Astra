@@ -1,4 +1,5 @@
 import { memoryNoticeText, memoryRecallText } from "./memory-notices.js";
+import { acceptsWorkingMemory } from "./working-memory.js";
 import { compactionNotice, compactionOverTarget } from "./context-compaction.js";
 import { reduceAgentTeamEvent, type AgentTeamView } from "./agent-team-state.js";
 import type { ResponseVersions, ResponseOperation, ResponseRegeneration } from "./response-versions.js";
@@ -156,7 +157,13 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       if (event.error) notice(); break;
     case "session_info":
       if (state.session !== event.name) { state.preparation = undefined; state.responseVersions = undefined; state.branchId = undefined; state.regeneration = undefined; }
+      if (event.branch_id) state.branchId = event.branch_id;
       state.session = event.name; state.info = { ...state.info, session_info: event }; break;
+    case "working_memory":
+      if (state.mode === "work" && acceptsWorkingMemory(event, state.session, state.branchId, state.info.working_memory ?? state.info.session_info)) {
+        state.info = { ...state.info, working_memory: event };
+      }
+      break;
     case "mode_info":
       if (event.mode !== state.mode) { state.isDraft = false; state.preparation = undefined; state.responseVersions = undefined; state.branchId = undefined; state.regeneration = undefined; }
       state.mode = event.mode;
@@ -318,6 +325,11 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       state.info = { ...state.info, yolo_status: event };
       break;
     default: state.info = { ...state.info, [event.type]: event }; break;
+  }
+  if (state.info.working_memory && (previous.session !== state.session || previous.mode !== state.mode
+      || (previous.branchId ?? "main") !== (state.branchId ?? "main") || event.type === "backend_hello")) {
+    const { working_memory: _plan, ...info } = state.info;
+    state.info = info;
   }
   return state;
 }

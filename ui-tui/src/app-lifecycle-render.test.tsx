@@ -1504,6 +1504,35 @@ test("the startup folder notice appears after the restored conversation", async 
   } finally { h.app.unmount(); }
 });
 
+test("Ctrl+L expands the scoped plan, completion collapses it and stale frames stay hidden", async () => {
+  const h = await setup(120, 32);
+  try {
+    const steps = [{ text: "检查输入", status: "completed" }, { text: "修改逻辑", status: "in_progress" },
+      { text: "运行测试", status: "pending" }];
+    const plan = { type: "working_memory", session_id: "A", memory: { steps }, generation: "g", sequence: 2 };
+    h.child.event({ type: "session_info", name: "A", messages: 1, generation: "g", sequence: 1 });
+    h.child.event(plan);
+    await settle();
+    assert.match(h.frame(), /1\/3 · 修改逻辑/);
+    assert.doesNotMatch(h.frame(), /运行测试/);
+    await h.key("\x0c");
+    assert.match(h.frame(), /运行测试/);
+    h.child.event({ ...plan, memory: { steps: steps.map(s => ({ ...s, status: "completed" })) }, sequence: 3 });
+    await settle();
+    assert.match(h.frame(), /3\/3/);
+    assert.doesNotMatch(h.frame(), /运行测试/);
+    h.child.event({ ...plan, memory: {}, sequence: 4 });
+    h.child.event(plan);
+    await settle();
+    assert.doesNotMatch(h.frame(), /修改逻辑|PLAN /);
+    h.child.event({ ...plan, sequence: 5 });
+    h.child.event({ type: "history", session_id: "A", branch_id: "new", messages: [] });
+    h.child.event({ ...plan, sequence: 6 });
+    await settle();
+    assert.doesNotMatch(h.frame(), /修改逻辑/);
+  } finally { h.app.unmount(); }
+});
+
 test("Ctrl+L opens status details with no tool activity after startup", async () => {
   const h = await setup(150, 32);
   try {

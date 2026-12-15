@@ -2,14 +2,7 @@ import React from "react";
 import { Box, Text } from "ink";
 import type { WorkingMemory, WorkingStepStatus } from "../types.js";
 import { useTheme } from "../theme-context.js";
-
-export function workingProgress(memory: WorkingMemory): { completed: number; total: number } {
-  const steps = memory.steps ?? [];
-  return {
-    completed: steps.filter((step) => step.status === "completed").length,
-    total: steps.length,
-  };
-}
+import { workingProgress } from "@astra/ui-core/working-memory";
 
 function displayWidth(value: string): number {
   return [...value].reduce((width, char) => width + (char.charCodeAt(0) > 255 ? 2 : 1), 0);

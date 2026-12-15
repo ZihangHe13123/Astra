@@ -2,6 +2,30 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { initialSession, projectEvent } from "../src/session-state.js";
 import { createBackendEventReceiver, EventDeliveryState } from "../src/backend-protocol.js";
+import { workingProgress } from "../src/working-memory.js";
+
+test("plans follow the selected session and branch, including delayed updates and clearing", () => {
+  const memory = { steps: [{ text: "读", status: "completed" }, { text: "改", status: "in_progress" }] };
+  const plan = { type: "working_memory", session_id: "A", memory, generation: "one", sequence: 2 };
+  const select = { type: "session_info", name: "A", branch_id: "main", generation: "one", sequence: 1 };
+  let state = projectEvent(projectEvent(initialSession("p"), select), plan);
+  assert.deepEqual(workingProgress(state.info.working_memory.memory), { total: 2, completed: 1, current: "改" });
+  state = projectEvent(state, { ...select, name: "B", sequence: 3 });
+  assert.equal(projectEvent(state, plan).info.working_memory, undefined);
+  state = projectEvent(state, { ...select, sequence: 4 });
+  assert.equal(projectEvent(state, plan).info.working_memory, undefined);
+  state = projectEvent(state, { ...plan, sequence: 5 });
+  assert.deepEqual(state.info.working_memory.memory, memory);
+  state = projectEvent(state, { type: "history", session_id: "A", branch_id: "fork", messages: [] });
+  assert.equal(projectEvent(state, { ...plan, sequence: 6 }).info.working_memory, undefined);
+  const fork = { ...plan, session_id: "branch_opaque", session_name: "A", branch_id: "fork", sequence: 7 };
+  state = projectEvent(state, fork);
+  assert.deepEqual(state.info.working_memory.memory, memory);
+  state = projectEvent(state, { ...fork, sequence: 8, memory: {} });
+  assert.equal(workingProgress(projectEvent(state, fork).info.working_memory.memory).total, 0);
+  state = projectEvent(state, { type: "mode_info", mode: "minimal" });
+  assert.equal(projectEvent(state, fork).info.working_memory, undefined);
+});
 
 test("partial output survives an error; history replaces instead of appending", () => {
   let state = initialSession("a");

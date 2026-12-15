@@ -62,7 +62,13 @@ const server = createServer(async (req, res) => {
   // A document is written in two tool steps; the Files panel must follow it. The document tools are
   // loaded first and run through call_tool, as the backend sends them by default.
   const docStep = !delegateGoal && text.includes('写文档') ? payload.messages.slice(lastUser + 1).filter(m => m.role === 'tool').length : -1;
-  const call = docStep === 0 ? ['tool_search', { family: 'documents' }]
+  const planSteps = ['检查输入', '修改逻辑', '运行测试'];
+  const planStep = ['建立测试计划', '更新测试计划', '完成测试计划', '清空测试计划'].findIndex(label => text.includes(label));
+  const call = !answered && planStep >= 0 ? ['plan_update', planStep === 3 ? { goal: '', steps: [] } : {
+    goal: '验证计划展示', steps: planSteps.map((text, index) => ({
+      text, status: index < planStep + 1 ? 'completed' : index === planStep + 1 ? 'in_progress' : 'pending',
+    })),
+  }] : docStep === 0 ? ['tool_search', { family: 'documents' }]
     : docStep === 1 ? ['call_tool', { name: 'doc_create', arguments: { path: report, title: '评测报告', lead: '规则在侧对时准确率下降。',
       sections: [{ heading: '结果', intent: '各朝向的准确率' }, { heading: '方法', intent: '对比的模型' }] } }]
     : docStep === 2 ? ['call_tool', { name: 'doc_edit', arguments: { path: report, action: 'write', section_id: '结果',
@@ -329,6 +335,45 @@ try {
  passed('earlier change card and file snapshot retain exact turn identity after a newer write');
  await submit('请追问格式'); await page.getByRole('radio',{name:'Markdown 便于阅读'}).check();
  await page.getByRole('button',{name:'发送答复',exact:true}).click(); await idle(); passed('structured question and same-turn continuation');
+ const plan = page.getByRole('region', {name:'工作计划'});
+ await expect(plan).toHaveCount(0);
+ const toggle = plan.getByRole('button');
+ const changePlan = async (message, before) => {
+   await submit(message);
+   const allow = page.locator('.approval').filter({hasText:'plan_update'}).getByRole('button',{name:'允许一次',exact:true});
+   await allow.waitFor({timeout:15000});
+   if (before) await expect(toggle).toContainText(before);
+   else await expect(plan).toHaveCount(0);
+   await allow.click();
+ };
+ await changePlan('建立测试计划', '');
+ await expect(toggle).toContainText('已完成 1/3');
+ await expect(toggle).toContainText('修改逻辑');
+ await idle();
+ await page.locator('.composer-wrap').screenshot({path:join(output, 'working-plan-collapsed.png')});
+ await toggle.click();
+ await expect(plan.getByRole('listitem')).toHaveText(['已完成检查输入', '进行中修改逻辑', '等待中运行测试']);
+ const planBounds = await app.evaluate(({BrowserWindow}) => {
+   const window = BrowserWindow.getAllWindows()[0], bounds = window.getBounds();
+   window.setContentSize(920, 680); return bounds;
+ });
+ await expect.poll(() => plan.evaluate(el => el.scrollWidth <= el.clientWidth &&
+   el.getBoundingClientRect().bottom <= document.querySelector('.composer').getBoundingClientRect().top)).toBe(true);
+ await page.locator('.composer-wrap').screenshot({path:join(output, 'working-plan.png')});
+ await app.evaluate(({BrowserWindow}, bounds) => BrowserWindow.getAllWindows()[0].setBounds(bounds), planBounds);
+ await changePlan('更新测试计划', '1/3');
+ await expect(toggle).toContainText('已完成 2/3');
+ await expect(toggle).toContainText('运行测试');
+ await expect(toggle).toHaveAttribute('aria-expanded','true');
+ await idle();
+ await changePlan('完成测试计划', '2/3');
+ await expect(toggle).toContainText('已完成 3/3');
+ await expect(toggle).toHaveAttribute('aria-expanded','false');
+ await idle();
+ await changePlan('清空测试计划', '3/3');
+ await expect(plan).toHaveCount(0);
+ await idle();
+ passed('live session plan expands, follows updates, collapses when complete and disappears when cleared');
  // Three real children read the approved file and then pause at the HTTP
  // fixture. Their progress and terminal events must retain distinct identity.
  await page.evaluate(()=>{

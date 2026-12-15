@@ -18,6 +18,7 @@ import { TurnChangesRenderGate } from "./turn-changes.js";
 import { turnChangesCard } from "./turn-changes-card.js";
 import { describeTool } from "@astra/ui-core/tool-activity";
 import { memoryNoticeText, memoryRecallText } from "@astra/ui-core/memory-notices";
+import { acceptsWorkingMemory, workingProgress } from "@astra/ui-core/working-memory";
 import { maskSecrets } from "@astra/ui-core/secret-mask";
 import { processRowCells, toolRowCells } from "./tool-row.js";
 import { gapLine, noticeItem, TranscriptFlow, type FlowGap, type FlowItem } from "./transcript-flow.js";
@@ -771,6 +772,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
   // Ctrl+C reads these outside React's render cycle.
   const voiceRef = useRef({ speaking: false, error: "" });
   const [workingMemory, setWorkingMemory] = useState<WorkingMemory>({});
+  const memoryFrame = useRef<PyEvent>();
   const workspaceLocation = useMemo(() => workspaceLabel(), []);
   const [toolResults, setToolResults] = useState<ToolResultRecord[]>([]);
   const [generationStats, setGenerationStats] = useState<GenerationStats | null>(null);
@@ -792,6 +794,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
   const [toolClock, setToolClock] = useState(Date.now());
   const previousApprovalCountRef = useRef(0);
   const [activityExpanded, setActivityExpanded] = useState(false);
+  const { completed, total } = workingProgress(workingMemory);
+  const planFinished = total > 0 && completed === total;
+  useEffect(() => { if (planFinished) setActivityExpanded(false); }, [planFinished]);
   const [commandMenuVisible, setCommandMenuVisible] = useState(false);
   const [approvalQueue] = useState(() => new ApprovalQueue());
   const [approvalRequests, setApprovalRequests] = useState(approvalQueue.requests);
@@ -1216,6 +1221,10 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         break;
       }
       case "session_info":
+        if (rewindCurrent.current?.session_id !== event.name || rewindCurrent.current?.branch_id !== (event.branch_id ?? "main")) {
+          setWorkingMemory({});
+        }
+        memoryFrame.current = event;
         rewindCurrent.current = {session_id: event.name, branch_id: event.branch_id ?? "main", mode: "work"};
         setRewindScope(rewindCurrent.current);
         if (generationSessionIdRef.current !== event.name) setGenerationStats(null);
@@ -1235,6 +1244,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
           setBarNotice("");
         }
         if (event.mode !== "work") {
+          memoryFrame.current = undefined;
           setWorkingMemory({});
           setLearningReviewStatus(null);
           updateActiveTask(null);
@@ -1274,6 +1284,10 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
           stdout.write("\x1b[2J\x1b[H");
         }
         if (event.session_id) {
+          if (rewindCurrent.current?.session_id !== event.session_id || rewindCurrent.current?.branch_id !== (event.branch_id ?? "main")) {
+            setWorkingMemory({});
+            memoryFrame.current = event;
+          }
           rewindCurrent.current = {session_id: event.session_id, branch_id: event.branch_id ?? "main", mode: event.mode ?? runtimeMode};
           setRewindScope(rewindCurrent.current);
         }
@@ -1379,9 +1393,14 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         addMessage("system", notice);
         break;
       }
-      case "working_memory":
+      case "working_memory": {
+        const scope = rewindCurrent.current;
+        if (!memoryFrame.current || scope?.mode !== "work" ||
+          !acceptsWorkingMemory(event, scope.session_id, scope.branch_id, memoryFrame.current)) break;
+        memoryFrame.current = event;
         setWorkingMemory(event.memory);
         break;
+      }
       case "memory_retention": {
         flushStreamRole("assistant");
         assistantStartedRef.current = false;
@@ -1915,6 +1934,8 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         setRewindOpen(undefined);
         setRewindScope(undefined);
         rewindCurrent.current = undefined;
+        memoryFrame.current = undefined;
+        setWorkingMemory({});
         setApprovalTier("manual");
         setVoice({ voices: [] });
         setProposals([]);
@@ -2637,7 +2658,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
             ? "disconnected"
             : compacting ? COMPACTION_LABEL : activeTools.length || activeProcesses.length
               ? `tool ${(activeTools[0] ?? activeProcesses[0]).name} · ${formatToolElapsed((activeTools[0] ?? activeProcesses[0]).startedAt, toolClock)}`
-              : preparationLabel(preparation) ?? generationProgressLabel(generationProgress) ?? (activeTask
+              : preparationLabel(preparation) ?? generationProgress ?? (activeTask
                 ? `task ${activeTask.id.slice(0, 6)} · ${activeTask.status}`
                 : busy
                   ? "thinking"

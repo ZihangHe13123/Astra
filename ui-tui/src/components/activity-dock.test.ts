@@ -6,7 +6,9 @@ import stripAnsi from "strip-ansi";
 import stringWidth from "string-width";
 import { THEMES } from "../theme.js";
 import { ThemeProvider } from "../theme-context.js";
-import { ActivityDock, activityVisualState, buildActivitySummary, contextBar, formatToolElapsed, formatToolName, formatToolProgress } from "./activity-dock.js";
+import { ActivityDock, activityVisualState, buildActivitySummary, contextBar, formatToolElapsed, formatToolName, formatToolProgress, type ActivitySummaryInput } from "./activity-dock.js";
+
+const summaryText = (input: ActivitySummaryInput) => buildActivitySummary(input).map(part => part.text);
 
 // --- helpers (unchanged) ---
 
@@ -142,7 +144,23 @@ const unsupportedComputer = await renderActivityDock({
 });
 assert.match(unsupportedComputer, /COMPUTER UNSUPPORTED/);
 
-// --- existing baseline (no mode, unchanged) ---
+const plan = { steps: [
+  { text: "检查输入", status: "completed" as const },
+  { text: "修改逻辑并核对边界情况".repeat(5), status: "in_progress" as const },
+  { text: "跑验证", status: "pending" as const },
+] };
+const narrowPlan = await renderActivityDock({ columns: 32, memory: plan });
+assert.match(narrowPlan, /P1\/3 · 修改逻辑/);
+assert.match(narrowPlan, /\^L/);
+assert.doesNotMatch(narrowPlan, /跑验证/);
+const narrowError = await renderActivityDock({ columns: 32, memory: plan, status: "task abc · failed" });
+assert.match(narrowError, /ERROR/);
+const narrowApproval = await renderActivityDock({ columns: 32, memory: plan,
+  pendingApproval: { queueIndex: 1, queueTotal: 2, toolName: "execute_shell", status: "awaiting" } });
+assert.match(narrowApproval, /APPROVAL/);
+for (const output of [narrowPlan, narrowError, narrowApproval]) {
+  assert.ok(output.split(/\r?\n/).every(line => stringWidth(line) <= 32));
+}
 
 const base = {
   status: "ready",
@@ -158,28 +176,28 @@ const base = {
   showReasoning: true,
 };
 
-assert.deepEqual(buildActivitySummary(base), ["READY", "Qwen3.6-35B-A3B", "PLAN 1/2", "CTX 38%", "R"]);
-assert.deepEqual(buildActivitySummary({
+assert.deepEqual(summaryText(base), ["READY", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "CTX 38%", "R"]);
+assert.deepEqual(summaryText({
   ...base,
   columns: 60,
   tools: [{ id: "1", name: "very_long_shell_command_name", startedAt: 1_000 }],
-}), ["RUN very_long… 1.2s", "Qwen3.6-35B-A3B", "P1/2", "C38%", "R"]);
-assert.deepEqual(buildActivitySummary({
+}), ["RUN very_long… 1.2s", "Qwen3.6-35B-A3B", "P1/2 · Implement", "C38%", "R"]);
+assert.deepEqual(summaryText({
   ...base,
   columns: 130,
   lastTool: { id: 3, name: "read_file", output: "ok", error: "", durationMs: 42 },
-}), ["READY", "Qwen3.6-35B-A3B", "PLAN 1/2", "CTX 38%", "R", "LAST ✓ READ 42ms"]);
+}), ["READY", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "CTX 38%", "R", "LAST ✓ READ 42ms"]);
 // A conversation's named subagents count as subagents, working ones first; an Agent Team of earlier versions as a Team.
 const crewTeam = { id: "c", kind: "crew" as const, name: "subagents", status: "active", leadAgentId: "p", tasks: [], messageCount: 0,
   agents: [{ id: "p", name: "lead", status: "running", unread: 0 }, { id: "a", name: "parser", status: "running", unread: 0 },
     { id: "b", name: "tester", status: "completed", unread: 0 }] };
 const olderTeam = { id: "t", name: "reviewers", status: "active", leadAgentId: "l", tasks: [], messageCount: 0,
   agents: [{ id: "l", name: "lead", status: "running", unread: 0 }, { id: "r", name: "reviewer", status: "idle", unread: 0 }] };
-assert.deepEqual(buildActivitySummary({ ...base, teams: [crewTeam] }), ["READY", "Qwen3.6-35B-A3B", "PLAN 1/2", "SUB 1/2", "CTX 38%", "R"]);
-assert.deepEqual(buildActivitySummary({ ...base, teams: [crewTeam, olderTeam] }),
-  ["READY", "Qwen3.6-35B-A3B", "PLAN 1/2", "SUB 1/2", "TEAM 1/2", "CTX 38%", "R"]);
+assert.deepEqual(summaryText({ ...base, teams: [crewTeam] }), ["READY", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "SUB 1/2", "CTX 38%", "R"]);
+assert.deepEqual(summaryText({ ...base, teams: [crewTeam, olderTeam] }),
+  ["READY", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "SUB 1/2", "TEAM 1/2", "CTX 38%", "R"]);
 
-assert.deepEqual(buildActivitySummary({
+assert.deepEqual(summaryText({
   ...base,
   pendingApproval: {
     queueIndex: 1,
@@ -187,54 +205,54 @@ assert.deepEqual(buildActivitySummary({
     toolName: "execute_shell",
     status: "awaiting",
   },
-}), ["APPROVAL 1/2 · execute_shell · AWAITING", "Qwen3.6-35B-A3B", "PLAN 1/2", "CTX 38%", "R"]);
+}), ["APPROVAL 1/2 · execute_shell · AWAITING", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "CTX 38%", "R"]);
 
 // --- reasoningEffort display (idle) ---
 
 const baseWithMode = { ...base, reasoningEffort: "max" as const };
 
 // Wide: EFFORT MAX
-assert.deepEqual(buildActivitySummary({ ...baseWithMode, columns: 130 }),
-  ["READY", "EFFORT MAX", "Qwen3.6-35B-A3B", "PLAN 1/2", "CTX 38%", "R"]);
-assert.deepEqual(buildActivitySummary({ ...baseWithMode, columns: 130, reasoningEffort: "high" }),
-  ["READY", "EFFORT HIGH", "Qwen3.6-35B-A3B", "PLAN 1/2", "CTX 38%", "R"]);
-assert.deepEqual(buildActivitySummary({ ...baseWithMode, columns: 130, reasoningEffort: "xhigh" }),
-  ["READY", "EFFORT XHIGH", "Qwen3.6-35B-A3B", "PLAN 1/2", "CTX 38%", "R"]);
+assert.deepEqual(summaryText({ ...baseWithMode, columns: 130 }),
+  ["READY", "EFFORT MAX", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "CTX 38%", "R"]);
+assert.deepEqual(summaryText({ ...baseWithMode, columns: 130, reasoningEffort: "high" }),
+  ["READY", "EFFORT HIGH", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "CTX 38%", "R"]);
+assert.deepEqual(summaryText({ ...baseWithMode, columns: 130, reasoningEffort: "xhigh" }),
+  ["READY", "EFFORT XHIGH", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "CTX 38%", "R"]);
 
 // Standard: MAX / HIGH
-assert.deepEqual(buildActivitySummary({ ...baseWithMode, columns: 90 }),
-  ["READY", "MAX", "Qwen3.6-35B-A3B", "PLAN 1/2", "CTX 38%", "R"]);
-assert.deepEqual(buildActivitySummary({ ...baseWithMode, columns: 90, reasoningEffort: "high" }),
-  ["READY", "HIGH", "Qwen3.6-35B-A3B", "PLAN 1/2", "CTX 38%", "R"]);
+assert.deepEqual(summaryText({ ...baseWithMode, columns: 90 }),
+  ["READY", "MAX", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "CTX 38%", "R"]);
+assert.deepEqual(summaryText({ ...baseWithMode, columns: 90, reasoningEffort: "high" }),
+  ["READY", "HIGH", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "CTX 38%", "R"]);
 
 // Compact (60 cols): CODE / HIGH, model shortened to fit
-assert.deepEqual(buildActivitySummary({ ...baseWithMode, columns: 60 }),
-  ["READY", "MAX", "Qwen3.6-35B-A3B", "P1/2", "C38%", "R"]);
-assert.deepEqual(buildActivitySummary({ ...baseWithMode, columns: 60, reasoningEffort: "high" }),
-  ["READY", "HIGH", "Qwen3.6-35B-A3B", "P1/2", "C38%", "R"]);
-assert.deepEqual(buildActivitySummary({ ...baseWithMode, columns: 60, reasoningEffort: "xhigh" }),
-  ["READY", "XHIGH", "Qwen3.6-35B-A3B", "P1/2", "C38%", "R"]);
+assert.deepEqual(summaryText({ ...baseWithMode, columns: 60 }),
+  ["READY", "MAX", "Qwen3.6-35B-A3B", "P1/2 · Implement", "C38%", "R"]);
+assert.deepEqual(summaryText({ ...baseWithMode, columns: 60, reasoningEffort: "high" }),
+  ["READY", "HIGH", "Qwen3.6-35B-A3B", "P1/2 · Implement", "C38%", "R"]);
+assert.deepEqual(summaryText({ ...baseWithMode, columns: 60, reasoningEffort: "xhigh" }),
+  ["READY", "XHIGH", "Qwen3.6-35B-A3B", "P1/2 · Implement", "C38%", "R"]);
 
 // --- reasoningEffort display during active tool ---
 
 const activeTool = { id: "1", name: "read_file", startedAt: 1_000 };
 const baseActive = { ...baseWithMode, columns: 90, tools: [activeTool] };
 
-assert.deepEqual(buildActivitySummary(baseActive),
-  ["RUN READ · 1.2s", "MAX", "Qwen3.6-35B-A3B", "PLAN 1/2", "CTX 38%", "R"]);
-assert.deepEqual(buildActivitySummary({ ...baseActive, columns: 130 }),
-  ["RUN READ · 1.2s", "EFFORT MAX", "Qwen3.6-35B-A3B", "PLAN 1/2", "CTX 38%", "R"]);
-assert.deepEqual(buildActivitySummary({ ...baseActive, columns: 60 }),
-  ["RUN READ 1.2s", "MAX", "Qwen3.6-35B-A3B", "P1/2", "C38%", "R"]);
+assert.deepEqual(summaryText(baseActive),
+  ["RUN READ · 1.2s", "MAX", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "CTX 38%", "R"]);
+assert.deepEqual(summaryText({ ...baseActive, columns: 130 }),
+  ["RUN READ · 1.2s", "EFFORT MAX", "Qwen3.6-35B-A3B", "PLAN 1/2 · Implement", "CTX 38%", "R"]);
+assert.deepEqual(summaryText({ ...baseActive, columns: 60 }),
+  ["RUN READ 1.2s", "MAX", "Qwen3.6-35B-A3B", "P1/2 · Implement", "C38%", "R"]);
 
 // Undefined reasoningEffort: no mode tag inserted at any width
 function assertNoModeTag(segments: string[]) {
   const nonTrivial = segments.filter(s => s === "MAX" || s === "HIGH" || s === "EFFORT MAX" || s === "EFFORT HIGH" || s === "MAX");
   assert.equal(nonTrivial.length, 0, `unexpected mode tag: ${JSON.stringify(segments)}`);
 }
-assertNoModeTag(buildActivitySummary({ ...base, columns: 130, reasoningEffort: undefined }));
-assertNoModeTag(buildActivitySummary({ ...base, columns: 90, reasoningEffort: undefined }));
-assertNoModeTag(buildActivitySummary({ ...base, columns: 60, reasoningEffort: undefined }));
+assertNoModeTag(summaryText({ ...base, columns: 130, reasoningEffort: undefined }));
+assertNoModeTag(summaryText({ ...base, columns: 90, reasoningEffort: undefined }));
+assertNoModeTag(summaryText({ ...base, columns: 60, reasoningEffort: undefined }));
 
 // The context share as a line: the heavy part is what is used. Anything in use shows at least
 // one cell, a full context fills the line, and a figure that is no number draws nothing.
