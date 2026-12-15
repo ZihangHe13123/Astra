@@ -71,7 +71,8 @@ test("double Escape belongs to the idle empty composer and cancellation leaves h
     await h.key("\x7f");
     h.child.event({type:"task_started", task:{id:"busy", status:"running"}}); await settle();
     await pair(); assert.equal(operations().length, 0);
-    h.child.event({type:"done"}); await settle();
+    h.child.event({type:"done"});
+    h.child.event({type:"task_status", task:{id:"busy", status:"completed"}}); await settle();
     await h.key("\x1b"); assert.equal(operations().length, 0);
     await new Promise(r => setTimeout(r, 480));
     await h.key("\x1b"); assert.equal(operations().length, 0);
@@ -285,6 +286,7 @@ for (const command of ["/retry", "/fixture retry"]) {
       await h.submit("keep the answer short");
       assert.deepEqual(h.child.commands.at(-1), { type: "message", text: "keep the answer short" });
       h.child.event({ type: "done" });
+      h.child.event({ type: "task_status", task: { id: "retry-task", status: "completed" } });
       await settle();
       await h.submit("/reset");
       assert.equal(h.child.commands.at(-1)?.cmd, "/reset");
@@ -381,7 +383,7 @@ test("an earlier turn's replayed done does not end the turn that started after i
     h.child.event({ type: "event_replay_complete", after_cursor: 8, next_cursor: 10, has_more: false });
     await settle();
     assert.match(h.frame(), /TASK BBBBBB.*RUNNING/);
-    live(5, { type: "done" });
+    live(5, { type: "done", request_id: "bbbbbb-task" });
     await settle();
     assert.doesNotMatch(h.frame(), /TASK.*RUNNING/);
   } finally { h.app.unmount(); }
@@ -1644,7 +1646,7 @@ test(`${endEvent} rendering failures are visible and cannot retain busy state`, 
     await settle();
     StreamingMarkdownCoordinator.prototype.finish = function () { throw new RangeError("SENSITIVE_SENTINEL"); };
     assert.doesNotThrow(() => endEvent === "exit" ? h.child.emit("exit", 1)
-      : h.child.event({ type: endEvent, message: "Request failed" }));
+      : h.child.event({ type: endEvent, request_id: "failed-render", message: "Request failed" }));
     StreamingMarkdownCoordinator.prototype.finish = finish;
     await settle();
     assert.doesNotMatch(h.frame(), /TASK.*RUNNING/);
@@ -1811,4 +1813,24 @@ test("the first Ctrl+C silences a reply still being spoken instead of leaving th
     await h.key("\x03");
     assert.equal(exits, 1);
   } finally { process.exit = originalExit; h.app.unmount(); }
+});
+
+test("a side-command done keeps the active task's composer locked until its own terminal receipt", async () => {
+  const h = await setup(130, 32);
+  try {
+    h.child.event({ type: "task_started", task: { id: "bbbbbb-task", status: "running" } });
+    await settle();
+    await h.submit("/cancel other-task");
+    assert.equal(h.child.commands.at(-1)?.cmd, "/cancel other-task");
+    h.child.event({ type: "tool_result", name: "cancel", output: "", error: "Unknown task: other-task" });
+    h.child.event({ type: "done" });
+    await settle();
+    assert.match(h.frame(), /TASK BBBBBB.*RUNNING/);
+    await h.submit("/reset");
+    assert.ok(!h.child.commands.some(c => c.cmd === "/reset"));
+    h.child.event({ type: "task_status", task: { id: "bbbbbb-task", status: "completed" } });
+    await settle();
+    await h.submit("/reset");
+    assert.equal(h.child.commands.at(-1)?.cmd, "/reset");
+  } finally { h.app.unmount(); }
 });

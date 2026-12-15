@@ -6,6 +6,10 @@ function validCount(count: unknown): count is number {
   return typeof count === "number" && Number.isSafeInteger(count) && count >= 0;
 }
 
+export function compactionOverTarget(event: ContextCompactionEvent): boolean {
+  return validCount(event.target_tokens) && event.target_tokens > 0 && validCount(event.tokens_after) && event.tokens_after > event.target_tokens;
+}
+
 function completionNotice(event: ContextCompactionEvent): string {
   const before = event.tokens_before;
   const after = event.tokens_after;
@@ -18,7 +22,7 @@ function completionNotice(event: ContextCompactionEvent): string {
   const format = (value: number) => value.toLocaleString("en-US");
   const percent = (100 * Math.abs(before - after) / before).toFixed(1);
   const savings = after < before ? `释放 ${percent}%` : after > before ? `增加 ${percent}%` : "未减少";
-  const overTarget = validCount(event.target_tokens) && event.target_tokens > 0 && after > event.target_tokens;
+  const overTarget = compactionOverTarget(event);
   const result = overTarget ? "结束" : "完成";
   const target = overTarget ? `仍高于目标 ${format(event.target_tokens!)} tokens。` : "";
   return `上下文${method}${result}：估算 ${format(before)} → ${format(after)} tokens，${savings}；消息 ${event.messages_before} → ${event.messages_after}。${target}`;

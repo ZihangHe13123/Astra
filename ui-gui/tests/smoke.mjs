@@ -72,6 +72,7 @@ const server = createServer(async (req, res) => {
       goal, ...(goal === delegateGoals[0] ? {mode: 'worker', isolation: 'worktree'} : {mode: 'explorer'}),
       fork_turns: 'none', tools: ['read_file'],
     })) }]
+    : !answered && text.includes('重启恢复测试') ? ['read_file', { path: target }]
     : !answered && text.includes('第二个测试文件') ? ['write_file', { path: laterTarget, content: 'LATER_TURN_ONLY\n' }]
     : !answered && text.includes('测试文件') ? ['write_file', { path: target, content: 'apple\norange\ngrape\n' }]
     : !answered && text.includes('追问') ? ['ask_user_question', { questions: [{ id: 'choice', question: '使用哪种格式？', multi_select: false,
@@ -102,7 +103,8 @@ const server = createServer(async (req, res) => {
     else if (text.includes('慢速A')) { chunk({ content: '会话 A 正在运行。' }); await new Promise(r=>setTimeout(r, 2500)); chunk({ content: '\n\n会话 A 已完成。' }); }
     else if (text.includes('REASONING_VISIBLE_PROBE')) chunk({ content: 'VISIBLE_REASONING_PROBE_DONE' });
     else if (text.includes('REASONING_HIDDEN_PROBE')) chunk({ content: 'HIDDEN_REASONING_PROBE_DONE' });
-    else chunk({ content: answered ? '操作完成，结果已核验。' : '你好，Astra 桌面连接成功。\n\n| 项目 | 状态 |\n| --- | --- |\n| 后端 | 已连接 |\n\n```python\nprint("hello")\n```' });
+    // The conversation restored after a relaunch reads a file first, then greets as the others do.
+    else chunk({ content: answered && !text.includes('重启恢复测试') ? '操作完成，结果已核验。' : '你好，Astra 桌面连接成功。\n\n| 项目 | 状态 |\n| --- | --- |\n| 后端 | 已连接 |\n\n```python\nprint("hello")\n```' });
     chunk({}, 'stop');
   }
   res.end('data: [DONE]\n\n');
@@ -883,6 +885,25 @@ try {
  await page.getByRole('button',{name:'源码',exact:false}).click(); await page.locator('pre.file-preview').filter({hasText:'astra:section'}).waitFor();
  await page.getByRole('button',{name:'关闭详情',exact:true}).click();
  passed('document tools write section by section and the Files panel follows the document');
+ // All three calls shared a placement. The thought leading into the reply opens with them.
+ const docRun = page.getByRole('button',{name:'工具调用 3 次',exact:true});
+ const docSteps = page.locator('.message-window .activity .step-row');
+ const docReasoning = page.locator('details.reasoning').filter({hasText:savedReasoning});
+ const beforeInspect = requests.length;
+ await expect(docRun).toHaveAttribute('aria-expanded','false');
+ await expect(docSteps).toHaveCount(0);
+ await expect(docReasoning).toHaveCount(0);
+ await docRun.click();
+ await expect(docSteps).toHaveCount(3);
+ await expect(docReasoning).toHaveCount(1);
+ await docReasoning.locator('summary').click();
+ await expect(docReasoning).toHaveAttribute('open','');
+ await docRun.click();
+ await expect(docSteps).toHaveCount(0);
+ await docRun.click();
+ await expect(docReasoning).toHaveAttribute('open','');
+ assert.equal(requests.length,beforeInspect);
+ passed('multiple batches share a summary and preserve expanded reasoning without another model request');
  // Full host shutdown/relaunch restores the last session and the final keystroke,
  // without invoking the model. This is separate from a renderer-only reload.
  await page.getByRole('button',{name:'新对话',exact:false}).click();
@@ -905,12 +926,27 @@ try {
    if(!(await details.evaluate(el=>el.open))) await details.locator('summary').click();
    await expect(details.getByText(savedReasoning,{exact:true})).toBeVisible();
  };
+ // A reply that only made a call has no row of its own, in saved history read or continued.
+ const noWordlessReplies=async()=>assert.equal(await restored.locator('.message.assistant').evaluateAll(rows=>rows.filter(row=>!row.querySelector('.message-body')?.textContent.trim()).length),0);
+ // The file read in that turn is drawn where it happened, after the request and before the reply,
+ // with what it read; nothing is left to a summary of tool results.
+ const restoredActivity=async()=>{
+   const step=restored.locator('.activity .step-row').filter({has:restored.locator('.step-target',{hasText:/receipt\.txt$/})});
+   await step.waitFor();
+   const top=row=>row.evaluate(el=>el.getBoundingClientRect().top);
+   const ask=await top(restored.locator('.message.user').filter({hasText:'重启恢复测试'})), read=await top(step);
+   const reply=await top(restored.locator('.message.assistant').filter({hasText:'你好，Astra 桌面连接成功。'}));
+   assert.ok(ask<read&&read<reply,`the read sits between the request and the reply (${ask}, ${read}, ${reply})`);
+   assert.equal(await restored.locator('.execution-summary').count(),0);
+   await noWordlessReplies();
+ };
  await expect.poll(async()=>{const current=await restoredState();return current?.session===last&&current.status==='ready';},{timeout:30000}).toBe(true);
  assert.equal(await restored.getByRole('textbox',{name:'消息'}).inputValue(),'退出前的草稿');
  await restored.getByText('你好，Astra 桌面连接成功。',{exact:true}).waitFor();
  await expandSavedReasoning();
+ await restoredActivity();
  await restored.screenshot({path:join(output,'reasoning-restored-relaunch.png')});
- assert.equal(requests.length,beforeRelaunch); passed('full desktop relaunch restores history, saved reasoning and draft without requesting a model');
+ assert.equal(requests.length,beforeRelaunch); passed('full desktop relaunch restores history, saved reasoning, tool calls in place and draft without requesting a model');
  await restored.getByRole('button',{name:delegateSession.title,exact:true}).first().click();
  await restored.getByText('只读浏览历史，不会启动模型。',{exact:true}).waitFor();
  await restored.locator('.delegate-history > summary').click();
@@ -940,6 +976,7 @@ try {
  await restored.getByText('你好，Astra 桌面连接成功。',{exact:true}).waitFor();
  assert.equal(await restored.getByText('你好，Astra 桌面连接成功。',{exact:true}).count(),1);
  await expandSavedReasoning();
+ await restoredActivity();
  await restored.screenshot({path:join(output,'reasoning-restored-backend-restart.png')});
  assert.equal(requests.length,beforeRelaunch); passed('controlled backend restart preserves history and saved reasoning without resending the model request');
  const closedReasoningRuntime=(await restoredState()).id;
@@ -952,9 +989,11 @@ try {
  await restored.getByTitle(last,{exact:true}).click();
  await restored.getByText('只读浏览历史，不会启动模型。',{exact:true}).waitFor();
  await expandSavedReasoning();
+ await noWordlessReplies();
  assert.equal(requests.length,beforeRelaunch);
  await restored.getByRole('button',{name:'继续此会话',exact:true}).click();
  await restoredIdle(); await expandSavedReasoning();
+ await restoredActivity();
  assert.notEqual((await restoredState()).id,closedReasoningRuntime);
  assert.equal((await restoredState()).session,last);
  assert.equal((await restoredState()).messages.filter(message=>message.role==='reasoning').length,0,'saved reasoning is derived for display, not added as a canonical state row');
@@ -1003,7 +1042,8 @@ try {
  assert.ok([...visiblePayload.messages,...hiddenPayload.messages].every(m=>m.role!=='reasoning'));
  const canonicalPrefix=visiblePayload.messages.filter(m=>m.role!=='system'&&m.role!=='developer').slice(0,-1);
  assert.deepEqual(hiddenPayload.messages.filter(m=>m.role!=='system'&&m.role!=='developer').slice(0,canonicalPrefix.length),canonicalPrefix);
- const savedReply=canonicalPrefix.find(m=>m.role==='assistant');
+ // The saved answer, after the reply that only made the turn's file read.
+ const savedReply=canonicalPrefix.find(m=>m.role==='assistant'&&String(m.content||'').startsWith('你好，Astra 桌面连接成功。'));
  assert.ok(savedReply,'the previously saved answer is replayed exactly once');
  assert.equal(savedReply.reasoning_content,savedReasoning,'provider reasoning already in the canonical assistant remains unchanged');
  assert.equal(hiddenPayload.messages.filter(m=>m.role==='assistant'&&m.content===savedReply.content).length,1);

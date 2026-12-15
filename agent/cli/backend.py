@@ -2696,6 +2696,8 @@ async def _main(startup_started: float, lifetime: ExitStack):
         source_positions = {id(message): index for index, message in enumerate(context.messages)}
         history_mode = "bar" if bar_mode.active else "minimal" if minimal_mode.active else "local" if local_mode.active else "work"
         history_session = Path(context.session_path).stem if context.session_path else ""
+        # The messages a client shows, by id(): a tool result goes after the last one before it.
+        shown: dict[int, str] = {}
         for position, message in enumerate(visible_wakeup_history(context.messages)):
             if message.get("role") not in ("user", "assistant"):
                 continue
@@ -2719,13 +2721,15 @@ async def _main(startup_started: float, lifetime: ExitStack):
             if timestamp is not None:
                 item["timestamp"] = timestamp
             hist.append(item)
+            if item["content"].strip() or item.get("reasoning_content"):
+                shown[id(message)] = item["id"]
         saved_results = []
         if _task_tracking_enabled() and task_store is not None and context.session_path:
             try:
                 saved_results = await durable_io(task_store.recent_tool_results, context.session_scope)
             except Exception:
                 logger.exception("could not restore saved tool details")
-        results = history_tool_results(context.messages, saved_results)
+        results = history_tool_results(context.messages, saved_results, shown=shown, include_batches=gui_history)
         if bar_mode.active:
             results = [result for result in results if result["name"] not in BAR_SCENE_TOOL_NAMES or result["error"]]
         delegates = {}
@@ -4306,7 +4310,8 @@ async def _main(startup_started: float, lifetime: ExitStack):
                 await durable_io(task_store.finish_run, target_id, "cancelled", "Cancelled while not active")
                 output, error = f"Task {target_id} marked cancelled.", ""
         _send({"type": "tool_result", "name": "cancel", "output": output, "error": error, "code": ""})
-        if not (active_task is not None and not active_task.done() and target_id == active_task_id):
+        # A side command cannot finish a different, still-streaming task.
+        if active_task is None or active_task.done() or _reply_done:
             _send({"type": "done"})
 
 

@@ -23,6 +23,48 @@ test("work appears after the message it followed, and nowhere when it has no pla
   assert.deepEqual(withActivity(rows, [{ call_id: "first", name: "read_file", after_message: "" }]).rows.map(row => row.id).slice(0, 2), ["activity:", "u1"]);
 });
 
+test("each layout keeps its own ordered groups without changing the source events", () => {
+  const rows = [{ id: "u1", role: "user", content: "改" }];
+  const tool = (row_id: string, after_message = "u1") => ({ type: "tool_result", call_id: "reused", row_id, after_message });
+  const note = (turn_seq: number, after_message = "u1") => ({
+    session_id: "s", request_id: "r", turn_seq, files: [], unknown_count: 0, totals: {}, after_message,
+  });
+  const tools = [tool("first"), tool("opening", ""), tool("second")];
+  const changes = [note(1), note(2, "outside"), note(3)];
+  for (const input of [rows, tools, changes]) {
+    input.forEach(Object.freeze);
+    Object.freeze(input);
+  }
+
+  const first = withActivity(rows, tools, changes).rows;
+  const next = withActivity(rows, [...tools, tool("third")], changes).rows;
+  assert.deepEqual(first.map(row => row.id), ["activity:", "u1", "activity:u1", "changes:r:1", "changes:r:3"]);
+  assert.deepEqual(first[0].tools, [tools[1]]);
+  assert.deepEqual(first[2].tools, [tools[0], tools[2]]);
+  assert.equal(first[3].changes, changes[0]);
+  assert.equal(first[4].changes, changes[2]);
+  assert.notEqual(next[0].tools, first[0].tools);
+  assert.deepEqual(next[2].tools?.map(item => item.row_id), ["first", "second", "third"]);
+});
+
+test("a reply without words has no row, and the work placed after it shows where it was", () => {
+  // Saved replies that only made calls come back with no text; a reasoning row of their own stays.
+  const rows = [{ id: "u1", role: "user", content: "改" }, { id: "reasoning:a1", role: "reasoning", content: "先看文件" },
+    { id: "a1", role: "assistant", content: "" }, { id: "a2", role: "assistant", content: " \n" }, { id: "a3", role: "assistant", content: "好了" }];
+  const { rows: placed, unplaced } = withActivity(rows, [{ call_id: "c1", name: "read_file", after_message: "a1" }, { call_id: "c2", name: "edit_file", after_message: "a2" }]);
+  assert.deepEqual(placed.map(row => row.id), ["u1", "reasoning:a1", "activity:a1", "activity:a2", "a3"]);
+  assert.deepEqual(unplaced, []);
+  // With nothing to place they still have no row; a list without them comes back as it was.
+  assert.deepEqual(withActivity(rows).rows.map(row => row.id), ["u1", "reasoning:a1", "a3"]);
+  const plain = rows.filter(row => row.content.trim());
+  assert.equal(withActivity(plain).rows, plain);
+  // Located from the session log, one is found at the message before it, or the next when none is before.
+  assert.deepEqual([...withActivity(rows).standIns], [["a1", "reasoning:a1"], ["a2", "reasoning:a1"]]);
+  const opening = [{ id: "a0", role: "assistant", content: "" }, { id: "u1", role: "user", content: "改" }];
+  assert.deepEqual([...withActivity(opening, [{ call_id: "c0", name: "read_file", after_message: "a0" }]).standIns], [["a0", "u1"]]);
+  assert.equal(withActivity(plain).standIns.size, 0);
+});
+
 test("a call's arguments are laid out to be read, whatever shape they came in", () => {
   // One argument to a line; the backend sends them as JSON text.
   assert.equal(toolInput({ arguments: JSON.stringify({ path: "notes/a.md", limit: 40, follow: true, encoding: null }) }),

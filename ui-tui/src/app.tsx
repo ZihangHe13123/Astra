@@ -22,7 +22,8 @@ import { maskSecrets } from "@astra/ui-core/secret-mask";
 import { processRowCells, toolRowCells } from "./tool-row.js";
 import { gapLine, noticeItem, TranscriptFlow, type FlowGap, type FlowItem } from "./transcript-flow.js";
 import {
-  createBackendEventReceiver, earlierTaskEvent, EventDeliveryState, taskStartOf, writeProtocolDiagnostic, type TaskStart,
+  createBackendEventReceiver, earlierTaskEvent, EventDeliveryState, taskStartOf, terminalTaskStatus,
+  unscopedDoneDuringTask, writeProtocolDiagnostic, type TaskStart,
 } from "./backend-protocol.js";
 import { RuntimeTiming } from "./runtime-timing.js";
 import { ControlledBackendRestart } from "./controlled-restart.js";
@@ -1468,7 +1469,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         break;
       case "task_status":
         if (earlierTaskEvent(taskStartRef.current, envelope)) break;
-        if (event.task && !["completed", "failed", "cancelled", "done_verified", "interrupted"].includes(event.task.status)) {
+        if (event.task && !terminalTaskStatus(event.task.status)) {
           if (!activeTaskRef.current || activeTaskRef.current.id === event.task.id) updateActiveTask(event.task);
         } else if (event.task && activeTaskRef.current?.id === event.task.id) {
           finishTurn();
@@ -1712,6 +1713,7 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       case "done":
         // An earlier turn's done replayed after this task began cannot end it.
         if (earlierTaskEvent(taskStartRef.current, envelope)) break;
+        if (busyRef.current && unscopedDoneDuringTask(envelope, activeTaskRef.current)) break;
         finishTurn();
         break;
       case "error":
@@ -1897,6 +1899,9 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         if (disposed || lifecycle?.closing) return;
         if (questionRequestRef.current) addMessageRef.current("system", "Unanswered question expired after backend disconnect. Please ask again if needed.");
         setQuestionProtocol({ request: null, rejection: null });
+        // A disconnect ends ownership. The local done drains text and releases the composer
+        // even if the backend could not send the task's final status.
+        updateActiveTask(null);
         receiveEvent('{"type":"done"}');
         clearStreamingDisplayRef.current();
         const pendingAppshot=appshotInputRef.current?.snapshot().pending;

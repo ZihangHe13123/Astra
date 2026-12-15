@@ -46,7 +46,7 @@ export function Activity({ tools, openDetails }: { tools: UIEvent[]; openDetails
     <header><span className="activity-title">{running.length > 0 && <i className="activity-dot" aria-hidden="true"/>}{running.length ? wording.liveTools : wording.archive}<b>{tools.length}</b></span>
       <span className="activity-time">{running.length ? span(Math.max(0, now - started)) : spent ? span(spent) : ""}</span></header>
     {tools.map((tool, index) => {
-      const key = String(tool.call_id || tool.result_index || index), step = describeTool(tool), expanded = open === key;
+      const key = String(tool.row_id ?? index), step = describeTool(tool), expanded = open === key;
       const time = step.tone === "live" ? span(Math.max(0, now - (Number(tool.started_at) || now))) : typeof tool.duration_ms === "number" ? span(tool.duration_ms / 1000) : "";
       return <div className={`step ${step.tone}`} key={key}>
         <button type="button" className="step-row" aria-expanded={expanded} onClick={() => setOpen(expanded ? undefined : key)}>

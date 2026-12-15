@@ -218,6 +218,8 @@ test("tool calls and a turn's file changes remember where in the conversation th
   state = projectEvent(state, { type: "tool_calls", calls: [{ id: "c3", name: "execute_shell" }] });
   state = projectEvent(state, { type: "tool_result", call_id: "c3", output: "ok", error: "" });
   assert.deepEqual(state.tools.map(t => [t.call_id, t.after_message]), [["c1", "u1"], ["c2", "u1"], ["c3", answer]]);
+  assert.equal(state.tools[0].batch_id, state.tools[1].batch_id);
+  assert.notEqual(state.tools[1].batch_id, state.tools[2].batch_id);
   assert.ok(state.tools.every(t => typeof t.started_at === "number"));
   // A result keeps the place its call had.
   assert.equal(state.tools[2].status, "completed");
@@ -231,10 +233,18 @@ test("tool calls and a turn's file changes remember where in the conversation th
   assert.deepEqual(state.turnChanges.map(note => [note.request_id, note.after_message]), [["r1", answer], ["r2", "u2"]]);
   assert.equal(state.info.turn_changes.request_id, "r2");
 
-  // A restored history has no places to give: its tool results are listed, its turn reports are not.
-  state = projectEvent(state, { type: "history", session_id: "s", messages: [{ role: "user", content: "改一下" }], tool_results: [{ name: "read_file", output: "x", error: "" }] });
+  // A restored result keeps the place the backend gives it, with its call's arguments; one given
+  // no place has none. A restored history has no turn reports.
+  state = projectEvent(state, { type: "history", session_id: "s", messages: [{ id: "work:s:0", role: "user", content: "改一下" }], tool_results: [
+    { name: "read_file", output: "x", error: "", call_id: "c1", arguments: '{"path":"a.md"}', after_message: "work:s:0" },
+    { name: "read_file", output: "y", error: "" },
+  ] });
   assert.deepEqual(state.turnChanges, []);
-  assert.equal(state.tools[0].after_message, undefined);
+  assert.deepEqual(state.tools.map(tool => [tool.call_id, tool.after_message, tool.arguments, tool.historical]),
+    [["c1", "work:s:0", '{"path":"a.md"}', true], ["history-tool:1", undefined, undefined, true]]);
+  // The next turn's calls follow the restored messages as live ones do.
+  state = projectEvent(state, { type: "tool_calls", calls: [{ id: "c2", name: "read_file", arguments: "{}" }] });
+  assert.equal(state.tools.at(-1)?.after_message, "work:s:0");
 });
 
 test("a job's result joins the personal thread as Astra's message, the way history keeps it", () => {
@@ -432,4 +442,96 @@ test("unavailable approval storage is visible without consuming an approval or e
   assert.equal(state.busy, true);
   assert.equal(state.messages.at(-1)?.content, message);
   assert.equal(state.messages.at(-1)?.role, "system");
+});
+
+test("reused provider ids keep each invocation's arguments, progress, output and display identity", () => {
+  const c = connection();
+  c.live(0, { type: "history", session_id: "s", messages: [], tool_results: [
+    { call_id: "shared", name: "read_file", arguments: { path: "history" }, output: "old" },
+  ] }, { replayable: false });
+  const calls = (path: string) => ({ type: "tool_calls", calls: [{ id: "shared", name: "read_file", arguments: { path } }] });
+  const result = (output: string) => ({ type: "tool_result", call_id: "shared", name: "read_file", output });
+  c.live(1, { type: "task_started", task: { id: "one", status: "running" } });
+  c.live(2, calls("a"));
+  c.live(2, result("A"), { replayable: false });
+  c.live(3, { type: "task_status", task: { id: "one", status: "completed" } });
+  const [history, first] = c.state.tools;
+  c.live(4, { type: "task_started", task: { id: "two", status: "running" } });
+  c.live(5, calls("b"));
+  const opened = c.state.tools.at(-1)?.row_id;
+  c.live(6, { type: "tool_progress", call_id: "shared", message: "reading b" });
+  assert.deepEqual(c.state.tools.map(t => t.progress?.message), [undefined, undefined, "reading b"]);
+  c.live(6, result("B"), { replayable: false });
+  assert.equal(c.state.tools.at(-1)?.row_id, opened);
+  // A different batch in the same turn can reuse the same id too.
+  c.live(7, calls("c"));
+  c.live(7, result("C"), { replayable: false });
+  assert.deepEqual(c.state.tools.map(t => [t.result_index, t.arguments.path, t.output]),
+    [[1, "history", "old"], [2, "a", "A"], [3, "b", "B"], [4, "c", "C"]]);
+  assert.equal(new Set(c.state.tools.map(t => t.row_id)).size, c.state.tools.length);
+  assert.equal(c.state.tools[2].after_message, c.state.tools[3].after_message);
+  assert.notEqual(c.state.tools[2].batch_id, c.state.tools[3].batch_id);
+  assert.equal(c.state.tools[0], history);
+  assert.equal(c.state.tools[1], first);
+});
+
+test("a lost opening leaves the new result separate and older progress cannot reach the next invocation", () => {
+  const c = connection();
+  const batch = { type: "tool_calls", calls: [{ id: "same", name: "read_file" }] };
+  const oldProgress = { type: "tool_progress", call_id: "same", message: "old" };
+  c.live(1, { type: "task_started", task: { id: "a", status: "running" } });
+  c.live(2, batch);
+  c.live(3, oldProgress, { lost: true });
+  c.live(3, { type: "tool_result", call_id: "same", output: "first" }, { replayable: false });
+  c.live(4, { type: "task_started", task: { id: "b", status: "running" } });
+  c.live(5, batch, { lost: true });
+  c.live(5, { type: "tool_result", call_id: "same", output: "second" }, { replayable: false });
+  c.live(6, batch);
+  c.replay(3, 3, oldProgress);
+  c.replay(5, 6, batch);
+  assert.deepEqual(c.state.tools.map(t => [t.status, t.output, t.progress?.message]),
+    [["completed", "first", undefined], ["completed", "second", undefined], ["running", undefined, undefined]]);
+});
+
+test("a task cancelled before model execution ends even if its terminal status is recovered after done", () => {
+  const c = connection();
+  const end = { type: "task_status", task: { id: "a", status: "cancelled" } };
+  c.live(1, { type: "task_started", task: { id: "a", status: "running" } });
+  c.live(2, end, { lost: true });
+  c.live(2, { type: "error", message: "Cancelled before model execution." }, { replayable: false });
+  c.live(3, { type: "done" });
+  assert.deepEqual(c.gaps, [1]);
+  assert.equal(c.state.busy, true);
+  c.replay(2, 2, end);
+  c.replay(3, 4, { type: "done" });
+  c.receive(JSON.stringify({ type: "event_replay_complete", after_cursor: 1, next_cursor: 3, has_more: false }));
+  assert.equal(c.state.busy, false);
+  assert.equal(c.state.info.task_status.task.status, "cancelled");
+  assert.equal(c.handled.filter(e => e.startsWith("task_status")).length, 1);
+});
+
+test("a missed end followed by done cannot terminate a later resume of the same task", () => {
+  const c = connection();
+  const start = { type: "task_started", task: { id: "a", status: "running" } };
+  const end = { type: "task_status", task: { id: "a", status: "interrupted" } };
+  c.live(1, start);
+  c.live(2, end, { lost: true });
+  c.live(3, { type: "done" });
+  c.live(4, start);
+  c.replay(2, 2, end);
+  assert.equal(c.state.busy, true);
+  assert.equal(c.state.info.task_status.task.status, "running");
+  assert.equal(c.handled.some(e => e.startsWith("task_status")), false);
+});
+
+test("a side-command done leaves a live answer intact until its task ends", () => {
+  const c = connection();
+  c.live(1, { type: "task_started", task: { id: "one", status: "running" } });
+  c.live(1, { type: "chunk", content: "first " }, { replayable: false });
+  c.live(2, { type: "done" });
+  c.live(2, { type: "chunk", content: "second" }, { replayable: false });
+  assert.deepEqual(c.state.messages.map(m => m.content), ["first second"]);
+  c.live(3, { type: "task_status", task: { id: "one", status: "completed" } });
+  assert.equal(c.state.busy, false);
+  assert.equal(c.state.stream, "");
 });
