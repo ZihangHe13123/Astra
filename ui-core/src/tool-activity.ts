@@ -15,6 +15,25 @@ export type Step = {
   tone: "ok" | "bad" | "live" | "plain";
 };
 
+/** How a client words what a step says beyond the call's own text. Left out, a step reads as a console prints it. */
+export type StepWords = {
+  /** A word for each kind of work, by its console word; a kind not listed keeps that word. */
+  verbs?: Readonly<Record<string, string>>;
+  lines?: (count: number) => string;
+  partial?: string;
+  failed?: string;
+  /** A status or progress stage the backend names in its own word. */
+  status?: (status: string) => string;
+  /** A tool's name, where a step has nothing else to show for it. */
+  tool?: (name: string) => string;
+  /** What stands between a search's pattern and the place searched. */
+  within?: string;
+  /** A path, as the row has room to show it. */
+  path?: (path: string) => string;
+  /** A failure in the tool's own words, as the row shows it. */
+  error?: (message: string) => string;
+};
+
 const VERBS: [RegExp, string][] = [
   [/^browser_/, "BROWSE"], [/^computer_/, "SCREEN"], [/^git_/, "GIT"],
   [/^(search_web|search_images|fetch_url|extract_url|web_)/, "WEB"],
@@ -39,10 +58,10 @@ const oneLine = (text: string, limit: number) => {
   return line.length > limit ? line.slice(0, limit - 1) + "…" : line;
 };
 
-const counted = (output: string) => {
+const counted = (output: string, words: StepWords) => {
   if (!output) return "";
   const lines = output.split(/\r?\n/).length;
-  return `${lines} ${lines === 1 ? "line" : "lines"}`;
+  return words.lines ? words.lines(lines) : `${lines} ${lines === 1 ? "line" : "lines"}`;
 };
 
 /** A command or script on one line: its lines joined by a mark, so three heredocs do not read alike. */
@@ -51,9 +70,11 @@ const flat = (text: string, limit: number) => {
   return line.length > limit ? line.slice(0, limit - 1) + "…" : line;
 };
 
-export function describeTool(tool: ToolLike): Step {
+export function describeTool(tool: ToolLike, words: StepWords = {}): Step {
   const name = String(tool.name || "tool");
   const verb = VERBS.find(([pattern]) => pattern.test(name))?.[1] ?? "TOOL";
+  const shown = words.verbs?.[verb] ?? verb;
+  const state = (value: unknown) => typeof value === "string" && value ? words.status?.(value) ?? value : "";
   const args = argumentsOf(tool);
   let target = "";
   if (name === "apply_patch" && typeof args.patch === "string") {
@@ -62,27 +83,32 @@ export function describeTool(tool: ToolLike): Step {
   }
   // A search is known by what it looks for, and only then by where.
   const keys = verb === "SEARCH" || verb === "WEB" ? ["pattern", "query", "url", ...TARGETS] : TARGETS;
+  const place = (path: string) => words.path?.(path) ?? path;
+  let from = "";
   for (const key of keys) {
     if (target) break;
-    if (typeof args[key] === "string" && args[key]) target = key === "command" || key === "code" ? flat(args[key] as string, 160) : oneLine(args[key] as string, 160);
+    const value = args[key];
+    if (typeof value !== "string" || !value) continue;
+    from = key;
+    target = key === "command" || key === "code" ? flat(value, 160) : oneLine(key === "path" || key === "file_path" ? place(value) : value, 160);
   }
-  if (verb === "SEARCH" && typeof args.path === "string" && args.path && target !== args.path) target += `  in ${args.path}`;
+  if (verb === "SEARCH" && typeof args.path === "string" && args.path && from !== "path") target += `  ${words.within ?? "in"} ${place(args.path)}`;
   if (verb === "MCP") target = [name.split("__").slice(1).join(" · "), target].filter(Boolean).join("  ");
-  else if (verb === "TOOL" || !target) target = [name, target].filter(Boolean).join("  ");
+  else if (verb === "TOOL" || !target) target = [words.tool?.(name) ?? name, target].filter(Boolean).join("  ");
   const status = toolStatus(tool);
   if (status === "running") {
     const progress = tool.progress;
     const percent = typeof progress?.percent === "number" ? `${Math.round(progress.percent)}%` : "";
-    return { verb, target, result: [progress?.message || progress?.stage || "", percent].filter(Boolean).join(" · "), tone: "live" };
+    return { verb: shown, target, result: [progress?.message || state(progress?.stage), percent].filter(Boolean).join(" · "), tone: "live" };
   }
-  if (tool.error || status === "failed") return { verb, target, result: oneLine(String(tool.error || "failed"), 72), tone: "bad" };
-  if (status !== "completed") return { verb, target, result: status, tone: "plain" };
+  if (tool.error || status === "failed") return { verb: shown, target, result: oneLine(tool.error ? words.error?.(String(tool.error)) ?? String(tool.error) : words.failed || "failed", 72), tone: "bad" };
+  if (status !== "completed") return { verb: shown, target, result: state(status), tone: "plain" };
   const output = typeof tool.output === "string" ? tool.output.trimEnd() : "";
   // A run usually ends on its own summary line ("158 passed in 4.2s"); other output is better counted than quoted.
   const last = output.split(/\r?\n/).filter(line => line.trim()).pop()?.trim() || "";
-  const result = tool.partial ? "partial" : verb === "RUN" && last && last.length <= 48 ? last
-    : verb === "READ" || verb === "SEARCH" ? counted(output) : "";
-  return { verb, target, result, tone: "ok" };
+  const result = tool.partial ? words.partial ?? "partial" : verb === "RUN" && last && last.length <= 48 ? last
+    : verb === "READ" || verb === "SEARCH" ? counted(output, words) : "";
+  return { verb: shown, target, result, tone: "ok" };
 }
 
 /** 0.1s, 4.2s, 1:05, 1:02:03. */

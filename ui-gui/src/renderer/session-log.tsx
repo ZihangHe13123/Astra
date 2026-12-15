@@ -81,7 +81,7 @@ export function SessionLogPanel({ session, mode, branchId, responseRevision, tar
     finally { if (generation === serial.current && requestScope === scopeRef.current) setLocating(false); }
   };
   return <aside className="details-panel session-log-panel" style={{ width }} aria-label="原始会话记录面板">
-    <div className="panel-tabs"><strong>原始会话记录</strong><button className="icon" disabled={busy} aria-label="刷新会话记录" onClick={() => { void request({}, [undefined]); }}><RefreshCw size={15}/></button><button className="icon" onClick={close} aria-label="关闭会话记录"><X size={15}/></button></div>
+    <div className="panel-head"><strong>原始会话记录</strong><button className="icon" disabled={busy} aria-label="刷新会话记录" onClick={() => { void request({}, [undefined]); }}><RefreshCw size={15}/></button><button className="icon" onClick={close} aria-label="关闭会话记录"><X size={15}/></button></div>
     <div className="panel-content" ref={content} aria-busy={busy || locating}>
       <p className="small muted">只读查看已保存的消息与工具调用记录。这里不包含完整的提供商网络事件。</p>
       {error && <p className="error-text" role="alert">{error}</p>}{notice && <p className="notice" role="status">{notice}</p>}

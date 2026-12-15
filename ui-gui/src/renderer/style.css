@@ -21,6 +21,20 @@ button:disabled { opacity: .4; cursor: default; }
 button:active:not(:disabled) { transform: translateY(1px); }
 input,textarea,select { background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-2); padding: 8px 11px; min-width: 0; }
 textarea { resize: vertical; }
+/* Controls are drawn by the theme, not by the system: a select's arrow, a check, a radio dot, a fold's arrow, a text box's grip. */
+select { appearance: none; -webkit-appearance: none; padding-right: 30px; cursor: pointer; text-overflow: ellipsis; background-repeat: no-repeat; background-size: 5px 5px; background-position: right 15px top 50%, right 10px top 50%; background-image: linear-gradient(to top right, transparent calc(50% - .8px), var(--muted) calc(50% - .8px) calc(50% + .8px), transparent calc(50% + .8px)), linear-gradient(to top left, transparent calc(50% - .8px), var(--muted) calc(50% - .8px) calc(50% + .8px), transparent calc(50% + .8px)); }
+select:disabled { cursor: default; opacity: .5; }
+:root input:is([type=checkbox],[type=radio]) { appearance: none; -webkit-appearance: none; flex: none; display: inline-grid; place-content: center; width: 16px; min-width: 16px; height: 16px; margin: 0; padding: 0; border: 1px solid var(--muted); border-radius: 4px; background: var(--bg); cursor: pointer; vertical-align: -3px; transition: background-color var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease); }
+:root input[type=radio] { border-radius: 50%; }
+:root input:is([type=checkbox],[type=radio])::before { content: ""; transform: scale(0); transition: transform var(--dur-1) var(--ease); }
+:root input[type=checkbox]::before { width: 10px; height: 10px; background: var(--on-accent); clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0, 43% 62%); }
+:root input[type=radio]::before { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+:root input[type=checkbox]:checked { background: var(--accent); border-color: var(--accent); }
+:root input[type=radio]:checked { border-color: var(--accent); }
+:root input:is([type=checkbox],[type=radio]):checked::before { transform: scale(1); }
+:root input:is([type=checkbox],[type=radio]):disabled { opacity: .45; cursor: default; }
+input::-webkit-calendar-picker-indicator { opacity: .55; cursor: pointer; }
+textarea::-webkit-resizer { background: linear-gradient(135deg, transparent calc(50% + 1.5px), var(--muted) calc(50% + 1.5px) calc(50% + 2.5px), transparent calc(50% + 2.5px) calc(50% + 4.5px), var(--muted) calc(50% + 4.5px) calc(50% + 5.5px), transparent calc(50% + 5.5px)); }
 :focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
 button,input,textarea,select,a { -webkit-app-region: no-drag; }
 a { color: var(--accent-2); text-decoration: none; }
@@ -134,14 +148,51 @@ kbd { font: inherit; font-family: var(--font-chrome); color: var(--muted); font-
 :root[data-console=true] .message.error .message-head { color: var(--error); }
 .message.error { color: var(--error); border-left: 2px solid var(--error); padding-left: 14px; }
 .message.system { color: var(--muted); font-size: var(--fs-small); }
-.message-actions { display: flex; color: var(--muted); margin-top: 9px; opacity: .5; }
-.message:hover .message-actions { opacity: 1; }
+/* A message's actions wait at its top right until the pointer or the keyboard reaches it, so no row changes height. The reply that ends a turn keeps them in sight under its text. */
+.message-actions { position: absolute; top: -5px; right: 0; display: flex; color: var(--muted); border-radius: var(--r-1); background: var(--bg); opacity: 0; transition: opacity var(--dur-1) var(--ease); }
+.message:hover .message-actions,.message-actions:focus-within { opacity: 1; }
+.message.keeps-actions .message-actions { position: static; margin-top: 9px; background: none; opacity: .55; }
+.message.keeps-actions:hover .message-actions,.message.keeps-actions .message-actions:focus-within { opacity: 1; }
 .message.user .message-actions { display: none; }
+/* Where nothing hovers, they stay in sight under the message. */
+@media (hover: none) { .message-actions { position: static; margin-top: 6px; background: none; opacity: .55; } }
+/* The reply being written ends in a caret; its last line of text carries it. */
+.message.streaming .message-body>:is(p,h1,h2,h3,h4,h5,h6):last-child::after,.message.streaming .message-body>:is(ul,ol):last-child>li:last-child::after { content: ""; display: inline-block; width: .5em; height: 1.05em; margin-left: 3px; vertical-align: -.18em; background: var(--accent-2); animation: astra-blink 1.1s steps(1) infinite; }
+/* A failed request: what happened, what to do, and the backend's own line folded away. */
+.error-body { color: var(--text); }
+.error-body .error-title { margin: 0 0 4px; font-weight: 600; color: var(--error); }
+.error-body .error-advice { margin: 0; color: var(--muted); font-size: var(--fs-base); line-height: 1.7; }
+.error-body .actions { margin-top: 12px; }
+.error-raw { margin-top: 12px; color: var(--muted); font-size: var(--fs-small); }
+.error-raw pre { margin: 8px 0 0; padding: 10px 12px; border-radius: var(--r-1); background: var(--soft); color: var(--muted); font-size: var(--fs-small); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .message img { max-width: 100%; max-height: 600px; border-radius: var(--r-2); }
+/* A reply's text. Four heading sizes step down to the body, each with air above it, so a long answer shows its outline. */
+.message-body :is(h1,h2,h3,h4,h5,h6) { margin: 1.55em 0 .6em; font-weight: 650; line-height: 1.4; letter-spacing: 0; }
+.message-body h1 { font-size: var(--fs-heading); }
+.message-body h2 { font-size: calc(var(--fs-title) + 1px); }
+.message-body h3 { font-size: calc(var(--fs-body) + 1px); }
+.message-body :is(h4,h5,h6) { font-size: var(--fs-body); }
+.message-body>:first-child { margin-top: 0; }
+.message-body hr { margin: 22px 0; }
 .message ul,.message ol { padding-left: 23px; }
-.message table { display: block; border-collapse: collapse; overflow-x: auto; max-width: 100%; margin: 18px 0; font-size: var(--fs-ui); }
-.message td,.message th { text-align: left; padding: 9px 13px; border-bottom: 1px solid var(--line); }
-.message code:not(pre code) { background: var(--soft); color: var(--code); border-radius: var(--r-1); padding: 2px 5px; }
+.message-body li { margin: 3px 0; }
+.message-body li>:is(ul,ol) { margin: 3px 0 6px; }
+.message-body li>p { margin-bottom: 6px; }
+/* A task list is a column of boxes: no bullet beside the box, and a done task reads as done. */
+.message-body .contains-task-list { padding-left: 2px; list-style: none; }
+.message-body .task-list-item>input { margin: 0 9px 0 0; }
+:root .message-body .task-list-item>input:disabled { opacity: 1; cursor: default; }
+.message-body blockquote { margin: 14px 0; padding: 1px 0 1px 15px; border-left: 3px solid var(--line); color: var(--muted); }
+.message-body blockquote>:last-child { margin-bottom: 0; }
+/* A table is as wide as its columns and scrolls inside the reply when they do not fit. */
+.message table { display: block; width: fit-content; max-width: 100%; margin: 18px 0; border: 1px solid var(--line); border-radius: var(--r-2); border-collapse: collapse; overflow-x: auto; font-size: var(--fs-ui); line-height: 1.6; }
+.message td,.message th { text-align: left; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.message th { background: var(--soft); color: var(--muted); font-size: var(--fs-small); font-weight: 600; white-space: nowrap; }
+.message tbody tr:last-child td { border-bottom: 0; }
+.message code:not(pre code) { background: var(--soft); color: var(--code); border-radius: var(--r-1); padding: 2px 5px; font-size: .88em; }
+/* What runs past the right or left edge of a block fades there, so a long line is seen to continue. */
+@supports (animation-timeline: scroll()) { .code-block pre,.mermaid-block pre,.message table { animation: astra-overflow linear both; animation-timeline: scroll(self inline); } }
+@keyframes astra-overflow { 0% { mask-image: linear-gradient(90deg, #000 calc(100% - 40px), transparent); } 1%,99% { mask-image: linear-gradient(90deg, transparent, #000 40px, #000 calc(100% - 40px), transparent); } 100% { mask-image: linear-gradient(90deg, transparent, #000 40px); } }
 /* A credential in a sent message, drawn masked; monospace, so showing it leaves the text around it in place. */
 .secret-value { font-family: var(--font-mono); font-size: .92em; cursor: pointer; border-radius: 3px; text-decoration: underline dotted; text-underline-offset: 3px; overflow-wrap: anywhere; }
 .secret-value:hover { background: var(--line); }
@@ -151,56 +202,68 @@ pre .secret-value,code .secret-value { font-size: inherit; }
 .code-block pre { margin: 0; padding: 16px; overflow-x: auto; white-space: pre; font-size: var(--fs-small); line-height: 1.7; }
 .copy-code { position: absolute; right: 7px; top: 7px; padding: 4px; border: 0; color: var(--muted); background: var(--soft); }
 .reasoning,.command-result { color: var(--muted); font-size: var(--fs-ui); }
-summary { cursor: pointer; }
-.reasoning>summary,.command-result>summary { display: inline-flex; align-items: center; gap: 7px; padding: 4px 0; list-style: none; font-family: var(--font-chrome); font-size: var(--fs-small); letter-spacing: var(--label-track); border-radius: var(--r-1); transition: color var(--dur-1) var(--ease); }
-.reasoning>summary::-webkit-details-marker,.command-result>summary::-webkit-details-marker { display: none; }
-.reasoning>summary::before,.command-result>summary::before { content: ""; width: 5px; height: 5px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--dur-1) var(--ease); }
-.reasoning[open]>summary::before,.command-result[open]>summary::before { transform: rotate(45deg); }
+/* Every fold has the same arrow, in the colour of its own text. */
+summary { cursor: pointer; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+summary::before { content: ""; display: inline-block; flex: none; width: 5px; height: 5px; margin: 0 9px 2px 2px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; opacity: .75; transform: rotate(-45deg); transition: transform var(--dur-1) var(--ease); }
+details[open]>summary::before { transform: rotate(45deg); }
+.reasoning>summary,.command-result>summary { display: inline-flex; align-items: center; gap: 7px; padding: 4px 0; font-family: var(--font-chrome); font-size: var(--fs-small); letter-spacing: var(--label-track); border-radius: var(--r-1); transition: color var(--dur-1) var(--ease); }
+.reasoning>summary::before,.command-result>summary::before { margin: 0 0 0 2px; opacity: 1; }
 .reasoning>summary:hover,.command-result>summary:hover { color: var(--text); }
 .reasoning[open]>:not(summary),.command-result[open]>:not(summary) { margin-top: 6px; padding-left: 13px; border-left: 1px solid var(--line); }
 .message.reasoning,.message.tool { margin-bottom: 14px; }
 .load-more { display: flex; margin: 0 auto 25px; font-size: var(--fs-small); color: var(--muted); }
 .execution-summary { color: var(--muted); font-size: var(--fs-small); background: none; border: 0; padding-left: 0; }
-/* The agent's work, shown where it happened: one line per tool call, and the files a turn changed. */ .activity { margin: 0 0 26px; border: 1px solid var(--line); border-radius: var(--r-2); background: var(--panel); overflow: hidden; font-family: var(--font-mono); }
-.activity.live { border-color: var(--accent-2); }
-.activity>header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 14px; font-size: var(--fs-micro); letter-spacing: var(--label-track); text-transform: var(--label-case); color: var(--muted); }
-.activity-title { display: inline-flex; align-items: center; gap: 8px; }
-.activity-title b,.turn-changes-title b { font-weight: 500; color: var(--muted); }
-.activity.live .activity-title { color: var(--accent-2); font-weight: 600; }
-.activity-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent-2); animation: astra-pulse 1.2s ease-in-out infinite; }
-.activity-time,.step-time { color: var(--muted); font-variant-numeric: tabular-nums; }
-.activity.live .activity-time,.step.live .step-time,.step.live .step-verb { color: var(--value); }
+/* The agent's work, shown where it happened. Every card of it is built the same way: a label row, content rows, and
+   an action row, in one border and one label face. Colour alone tells a card's state: running, waiting for the person, failed. */
+.work-card { display: block; width: 100%; margin: 0 0 26px; padding: 0; border: 1px solid var(--line); border-radius: var(--r-2); background: var(--panel); overflow: hidden; font-family: var(--font-ui); font-size: var(--fs-ui); line-height: 1.6; text-align: left; color: var(--text); }
+.work-card>header,.work-card>.card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 34px; padding: 0 14px; font-family: var(--font-chrome); font-size: var(--fs-micro); letter-spacing: var(--label-track); text-transform: var(--label-case); color: var(--muted); }
+.work-card svg { flex-shrink: 0; }
+button.work-card { cursor: pointer; transition: border-color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease); }
+button.work-card:hover { background: var(--panel); border-color: var(--muted); }
+button.work-card:active:not(:disabled) { transform: none; }
+.card-title { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.card-title b { font-weight: 500; font-variant-numeric: tabular-nums; }
+.card-note { display: inline-flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.card-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: astra-pulse 1.2s ease-in-out infinite; }
+.work-card.live { border-color: var(--accent-2); }
+.work-card.live .card-title { color: var(--accent-2); font-weight: 600; }
+.work-card.asking { border-color: var(--warn); }
+.work-card.asking .card-title { color: var(--warn); font-weight: 600; }
+.work-card.live .card-note { color: var(--value); }
+.card-row { display: grid; align-items: center; gap: 12px; width: 100%; min-height: 36px; padding: 0 14px; border-top: 1px solid var(--line); font-size: var(--fs-ui); }
+.work-card>footer { display: flex; align-items: center; gap: 12px; min-height: 36px; padding: 0 14px; border-top: 1px solid var(--line); }
+.work-card>footer button { font-size: var(--fs-small); }
+.work-card>p { margin: 0; padding: 8px 14px; border-top: 1px solid var(--line); }
+.step-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.step.live .step-time,.step.live .step-verb { color: var(--value); }
 .step { border-top: 1px solid var(--line); }
-.step-row { display: grid; grid-template-columns: 16px 62px minmax(0,1fr) auto 52px; gap: 12px; align-items: center; justify-content: stretch; width: 100%; min-height: 38px; padding: 0 14px; border: 0; border-radius: 0; background: transparent; text-align: left; font-size: var(--fs-ui); }
+.step-row { grid-template-columns: 16px 62px minmax(0,1fr) auto 52px; justify-content: stretch; border: 0; border-radius: 0; background: transparent; text-align: left; }
 .step-row:hover { background: var(--hover); }
 .step-state { display: grid; place-items: center; color: var(--muted); }
 .step.ok .step-state { color: var(--ok); }
 .step.bad .step-state,.step.bad .step-verb,.step.bad .step-result { color: var(--error); }
 .step.live .step-state i { width: 7px; height: 7px; background: var(--value); animation: astra-blink 1s steps(1) infinite; }
-.step-verb { font-size: var(--fs-micro); font-weight: 600; letter-spacing: .08em; color: var(--accent-2); }
-.step-target,.turn-change-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step.asking .step-state,.step.asking .step-verb,.step.asking .step-result { color: var(--warn); }
+.step.asking .step-state i { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); animation: astra-pulse 1.6s ease-in-out infinite; }
+.step-verb { font-family: var(--font-chrome); font-size: var(--fs-micro); font-weight: 600; letter-spacing: var(--label-track); color: var(--accent-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.step-target,.turn-change-path { font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step-result { font-size: var(--fs-small); color: var(--muted); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step-time { font-size: var(--fs-small); text-align: right; }
 .step-sweep { display: block; position: relative; height: 2px; background: var(--line); overflow: hidden; }
 .step-sweep::after { content: ""; position: absolute; inset: 0 auto 0 0; width: 25%; background: var(--accent-2); animation: astra-sweep 1.8s linear infinite; }
 .step-detail { margin: 0 14px 12px 42px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; animation: astra-rise var(--dur-2) var(--ease) both; }
 .step-detail pre { align-self: stretch; margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-1); background: var(--sidebar); font-size: var(--fs-small); line-height: 1.6; max-height: 280px; overflow: auto; }
-.step-detail p { margin: 0; font-family: var(--font-ui); }
-.step-label { margin: 4px 0 -2px; font-size: var(--fs-micro); font-weight: 500; letter-spacing: var(--label-track); text-transform: var(--label-case); color: var(--muted); }
+.step-detail p { margin: 0; }
+.step-label { margin: 4px 0 -2px; font-family: var(--font-chrome); font-size: var(--fs-micro); font-weight: 500; letter-spacing: var(--label-track); text-transform: var(--label-case); color: var(--muted); }
 .step-detail .step-input { max-height: 200px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.turn-changes { margin: 0 0 26px; border: 1px solid var(--frame); border-radius: var(--r-2); overflow: hidden; font-family: var(--font-mono); }
-.turn-changes>header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 11px 16px; font-size: var(--fs-small); letter-spacing: var(--label-track); }
-.turn-changes-title { display: inline-flex; gap: 8px; color: var(--accent); font-weight: 600; text-transform: var(--label-case); }
 .turn-changes ins { color: var(--ok); text-decoration: none; }
 .turn-changes del { color: var(--error); text-decoration: none; }
-.turn-change { display: grid; grid-template-columns: minmax(0,1fr) 96px 78px; gap: 14px; align-items: center; min-height: 38px; padding: 0 16px; border-top: 1px solid var(--line); font-size: var(--fs-ui); }
+.turn-change { grid-template-columns: minmax(0,1fr) 96px 78px; }
 .turn-change-bar { display: flex; height: 6px; border-radius: 2px; overflow: hidden; background: var(--line); }
 .turn-change-bar i { background: var(--ok); }
 .turn-change-bar b { background: var(--error); }
-.turn-change-count { font-size: var(--fs-small); text-align: right; font-variant-numeric: tabular-nums; }
-.turn-changes>p { margin: 0; padding: 9px 16px; border-top: 1px solid var(--line); font-family: var(--font-ui); }
-.turn-changes>footer { display: flex; gap: 10px; padding: 11px 16px; border-top: 1px solid var(--line); }
-.turn-changes>footer button { font-family: var(--font-ui); font-size: var(--fs-small); }
+.turn-change-count { font-family: var(--font-mono); font-size: var(--fs-small); text-align: right; font-variant-numeric: tabular-nums; }
 @keyframes astra-pulse { 50% { opacity: .3; } }
 @keyframes astra-blink { 50% { opacity: 0; } }
 @keyframes astra-sweep { from { transform: translateX(-100%); } to { transform: translateX(400%); } }
@@ -212,10 +275,14 @@ summary { cursor: pointer; }
 .modal { animation: astra-pop var(--dur-2) var(--ease) both; }
 .toast,.command-suggestions,.session-popover { animation: astra-rise var(--dur-2) var(--ease) both; }
 .details-panel { animation: astra-slide var(--dur-2) var(--ease) both; }
+/* What the conversation is doing now. Work that runs breathes; work that waits for the person takes the warning colour. */
 .generating { display: flex; align-items: center; gap: 8px; font-size: var(--fs-small); color: var(--muted); margin-top: 20px; }
-.generating>span:last-child { margin-left: auto; }
+.generating:is([data-work=approval],[data-work=question]) { color: var(--warn); }
+.generating:is([data-work=approval],[data-work=question]) .pulse { background: var(--warn); }
 .pulse,.status-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0; background: var(--muted); }
 .status-dot.running,.pulse { background: var(--ok); }
+.pulse,.status-dot.running { animation: astra-breathe 1.6s var(--ease) infinite; }
+@keyframes astra-breathe { 50% { opacity: .35; transform: scale(.8); } }
 .status-dot.waiting { background: var(--warn); }
 .status-dot.failed { background: var(--error); }
 .spin { animation: spin 1.5s linear infinite; }
@@ -279,10 +346,14 @@ summary { cursor: pointer; }
 .attachment-list>span { display: inline-flex; align-items: center; gap: 6px; background: var(--soft); border-radius: var(--r-1); font-size: var(--fs-micro); padding: 5px 7px; max-width: 300px; overflow: hidden; }
 .history-banner { border: 1px solid var(--line); border-radius: var(--r-3); padding: 14px; display: flex; justify-content: space-between; gap: 15px; align-items: center; font-size: var(--fs-small); color: var(--muted); }
 .details-panel { width: 420px; min-width: 360px; max-width: 48%; background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; }
-.panel-tabs { display: flex; padding: 9px 10px; border-bottom: 1px solid var(--line); gap: 1px; align-items: center; }
-.panel-tabs>button { border: 0; background: transparent; padding: 7px 7px; gap: 5px; font-family: var(--font-chrome); font-size: var(--fs-micro); color: var(--muted); text-transform: var(--label-case); letter-spacing: var(--label-track); }
+/* The panel's head: tabs keep to one row and scroll when the panel is narrow; closing stays at the top right. */
+.panel-head { display: flex; align-items: center; gap: 4px; padding: 9px 10px; border-bottom: 1px solid var(--line); }
+.panel-head>.icon { flex: none; }
+.panel-head>strong { margin-right: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-base); }
+.panel-tabs { display: flex; flex: 1; min-width: 0; gap: 1px; align-items: center; overflow-x: auto; scrollbar-width: none; -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 14px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 14px), transparent); }
+.panel-tabs::-webkit-scrollbar { display: none; }
+.panel-tabs>button { flex: none; white-space: nowrap; border: 0; background: transparent; padding: 7px 6px; gap: 4px; font-family: var(--font-chrome); font-size: var(--fs-micro); color: var(--muted); text-transform: var(--label-case); letter-spacing: var(--label-track); }
 .panel-tabs [aria-selected=true] { background: var(--hover); color: var(--text); }
-.panel-tabs>.icon { margin-left: auto; }
 .panel-content { padding: 22px 18px; overflow: auto; min-height: 0; flex: 1; }
 .panel-content pre { font-size: var(--fs-micro); background: var(--soft); border-radius: var(--r-1); padding: 10px; max-height: 460px; overflow: auto; }
 .panel-content dd { margin: 0 0 15px; overflow-wrap: anywhere; font-size: var(--fs-small); }
@@ -290,7 +361,10 @@ summary { cursor: pointer; }
 .count { color: var(--muted); font-size: var(--fs-small); font-weight: 400; margin-left: 6px; }
 .tool-detail { border-bottom: 1px solid var(--line); padding: 11px 0; }
 .tool-detail>summary { font-size: var(--fs-small); display: flex; align-items: center; gap: 7px; overflow-wrap: anywhere; }
+.tool-detail>summary::before { margin: 0 2px; }
 .tool-detail>summary .muted { margin-left: auto; white-space: nowrap; }
+/* The tool's own name, beside the name people read. */
+.raw-name { color: var(--muted); font-size: var(--fs-micro); }
 .tool-detail>p { margin: 10px 0 0; font-size: var(--fs-small); }
 .file-row { display: flex; width: 100%; border: 0; background: none; padding: 9px 4px; text-align: left; }
 .file-row>span { flex: 1; overflow-wrap: anywhere; font-size: var(--fs-small); }
@@ -333,6 +407,23 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
 .provider button { font-size: var(--fs-micro); }
 .auth-card { padding: 13px; background: var(--soft); border-radius: var(--r-2); display: flex; flex-direction: column; gap: 10px; }
 .auth-code { font-family: var(--font-mono); font-size: var(--fs-heading); letter-spacing: 2px; text-align: center; }
+/* Settings: the categories on the left, the chosen one on the right; the dialog keeps one size whatever is chosen. */
+.modal:has(>.settings) { width: 780px; height: min(620px, 80vh); display: flex; flex-direction: column; overflow: hidden; }
+.settings { display: grid; grid-template-columns: 176px minmax(0, 1fr); flex: 1; min-height: 0; }
+.settings-nav { display: flex; flex-direction: column; gap: 2px; padding: 12px 10px; border-right: 1px solid var(--line); background: var(--sidebar); overflow-y: auto; }
+.settings-nav>button { flex: none; justify-content: flex-start; gap: 9px; border: 0; background: none; padding: 7px 10px; font-size: var(--fs-ui); color: var(--muted); white-space: nowrap; }
+.settings-nav>button:hover { background: var(--hover); color: var(--text); }
+.settings-nav>[aria-selected=true],.settings-nav>[aria-selected=true]:hover { background: var(--selected); color: var(--text); }
+.settings-body { min-width: 0; overflow-y: auto; }
+.settings-body>[hidden] { display: none; }
+.settings-body h3:not(:first-child) { margin-top: 12px; }
+.settings-links { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--r-2); overflow: hidden; }
+.settings-link { justify-content: space-between; gap: 14px; border: 0; border-radius: 0; background: none; padding: 11px 14px; text-align: left; }
+.settings-link+.settings-link { border-top: 1px solid var(--line); }
+.settings-link>span { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: var(--fs-ui); }
+.settings-link small { color: var(--muted); font-size: var(--fs-small); overflow-wrap: anywhere; }
+.settings-link>svg { flex: none; color: var(--muted); }
+.settings-link.caution:hover,.settings-link.caution:hover>svg { color: var(--error); }
 .theme-choices { display: flex; gap: 9px; }
 .theme-choices button { flex: 1; padding: 14px 8px; font-size: var(--fs-small); flex-direction: column; }
 .theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 9px; }
@@ -340,12 +431,23 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
 .theme-grid [aria-pressed=true] { border-color: var(--accent); }
 .theme-swatch { display: inline-flex; gap: 3px; padding: 5px; border: 1px solid; border-radius: var(--r-1); flex-shrink: 0; }
 .theme-swatch i { width: 7px; height: 14px; border-radius: 1px; }
-.interactive-card { border: 1px solid var(--line); padding: 22px; border-radius: var(--r-3); margin: 20px 0; background: var(--panel); }
-.eyebrow { color: var(--value); font-family: var(--font-chrome); font-size: var(--fs-micro); display: block; margin-bottom: 10px; text-transform: var(--label-case); letter-spacing: var(--label-track); }
+/* A card that waits for the person is the same card, in the colour of waiting. */
+.interactive-card { border: 1px solid var(--warn); padding: 16px 18px 18px; border-radius: var(--r-2); margin: 20px 0; background: var(--panel); }
+.interactive-card.deferred { border-color: var(--line); }
+.eyebrow { color: var(--warn); font-family: var(--font-chrome); font-size: var(--fs-micro); font-weight: 600; display: block; margin-bottom: 10px; text-transform: var(--label-case); letter-spacing: var(--label-track); }
+.interactive-card.deferred .eyebrow { color: var(--muted); }
+.interactive-card h3 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; margin-bottom: 8px; }
+/* What the call acts on, beside what it does. */
+.approval-subject { font-size: var(--fs-base); font-weight: 400; color: var(--value); overflow-wrap: anywhere; }
+.approval-label { margin: 14px 0 6px; }
+.approval .actions { margin-top: 14px; }
+/* Allowing once is the answer in reach; refusing stays a quiet button beside the others. */
+.approval .actions .deny { border-color: transparent; background: none; color: var(--muted); }
+.approval .actions .deny:hover { background: var(--hover); color: var(--error); }
 .interactive-card fieldset { padding: 0; border: 0; margin: 18px 0; }
 .interactive-card legend { font-size: var(--fs-base); font-weight: 550; margin-bottom: 12px; }
 .option { flex-direction: row; gap: 10px; align-items: flex-start; margin: 9px 0; font-size: var(--fs-ui); }
-.option>input { width: auto!important; margin: 4px 0 0; accent-color: var(--accent-2); }
+:root .option>input { margin-top: 2px; }
 .option small { color: var(--muted); font-size: var(--fs-small); margin-top: 3px; }
 .interactive-card textarea { width: 100%; margin-top: 10px; }
 .interactive-card pre { padding: 12px; border-radius: var(--r-2); background: var(--soft); max-height: 200px; overflow-y: auto; }
@@ -389,7 +491,8 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
 .permission.voice.on { color:var(--text); }
 .voice-actions { display:flex; align-items:center; gap:10px; }
 .approval:focus-within { border-color:var(--muted); box-shadow:0 0 0 2px var(--soft); }
-.approval-keys { margin:12px 0 0; }
+.approval-keys { margin:12px 0 0; line-height:2; }
+.approval-keys kbd { display:inline-block; min-width:20px; padding:0 5px; border:1px solid var(--line); border-radius:var(--r-1); background:var(--bg); color:var(--text); line-height:17px; text-align:center; }
 .model-feedback { margin-top:14px; }
 .live-session-row { display:flex; align-items:center; position:relative; }
 .live-session-row .open-session { min-width:0; flex:1; }
@@ -423,7 +526,11 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
 .messages-scroll { overflow-anchor: none; }
 .conversation { position: relative; }
 .composer-wrap { position: relative; }
-.jump-latest { position: absolute; bottom: calc(100% + 8px); left: 50%; transform: translateX(-50%); border-radius: var(--r-3); font-size: var(--fs-small); padding: 6px 12px; box-shadow: 0 3px 12px var(--shade-1); z-index: 2; }
+/* Back to the newest message: a small round button over the composer's right end, clear of the text and of the cards above it. */
+.jump-latest { position: absolute; bottom: calc(100% + 10px); right: 28px; width: 32px; height: 32px; padding: 0; justify-content: center; border-radius: 50%; color: var(--muted); background: var(--panel); box-shadow: 0 3px 12px var(--shade-1); z-index: 2; }
+.jump-latest:hover { color: var(--text); border-color: var(--frame); background: var(--panel); }
+@media(max-width:1100px) { .jump-latest { right: 20px; } }
+@media(max-width:700px) { .jump-latest { right: 10px; } }
 .session-status { display: flex!important; align-items: center; gap: 5px; }
 .session-status i { width: 5px; height: 5px; }
 .session-project { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -435,7 +542,6 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
 .details-panel { position: relative; flex-shrink: 0; min-width: 260px; max-width: 55%; }
 .panel-resizer { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; z-index: 2; touch-action: none; }
 .panel-resizer:hover,.panel-resizer:focus-visible { background: var(--selected); }
-.panel-tabs { flex-wrap: wrap; }
 .summary-card { padding: 12px; background: var(--soft); border-radius: var(--r-2); margin: 16px 0; overflow-wrap: anywhere; font-size: var(--fs-small); }
 .summary-card p:last-child { margin-bottom: 0; }
 .context-meter { margin: 15px 0 24px; }
@@ -453,13 +559,13 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
 .model-picker>p { padding: 10px 20px 0; }
 .model-picker .models>p { padding: 12px; }
 .connection-progress { display: flex; margin: 10px 20px; font-size: var(--fs-small); }
-/* Delegated work stays distinct from the parent's tool receipts. */ .delegate-summary { display: block; width: 100%; border: 1px solid var(--line); border-radius: var(--r-3); padding: 12px 14px; margin: 16px 0; background: transparent; text-align: left; color: var(--text); }
+/* Delegated work, in the same card as the parent's own: a row for each subagent, and the whole card opens their page. */
 .delegate-heading { display: flex; align-items: center; gap: 8px; font-size: var(--fs-small); min-width: 0; }
 .delegate-heading > :last-child { margin-left: auto; flex-shrink: 0; }
 .delegate-heading strong { font-weight: 550; }
-.delegate-brief { display: grid; grid-template-columns: 6px minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: var(--fs-small); margin-top: 10px; }
+.delegate-brief { grid-template-columns: 6px minmax(0, 1fr) auto; gap: 10px; padding-block: 6px; }
 .delegate-brief > span:nth-child(2) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.delegate-brief small { color: var(--muted); font-size: var(--fs-micro); overflow-wrap: anywhere; max-width: 200px; }
+.delegate-brief small { color: var(--muted); font-size: var(--fs-small); overflow-wrap: anywhere; max-width: 220px; }
 /* The subagent page: a team's members under its name, one-off delegations after. */
 .subagents { margin-bottom: 24px; }
 .panel-tabs .tab-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); margin-left: -2px; align-self: flex-start; margin-top: 2px; }
@@ -506,11 +612,12 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
 .request-metrics dl { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px 12px; }
 .request-metrics dt { overflow-wrap:anywhere; }
 .request-metrics dd { margin:0; }
-/* Tool preparation is intentionally outside the executed tool result list. */ .tool-preparation { margin: 16px 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-2); background: var(--panel); }
-.preparing-call { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; margin-top: 8px; }
-.preparing-call p { flex-basis: 100%; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 7em; overflow: auto; font-size: var(--fs-ui); }
+/* Tool preparation is intentionally outside the executed tool result list. */ .tool-preparation { margin: 16px 0; }
+.preparing-call { grid-template-columns: auto minmax(0,1fr) auto; }
+.preparing-call strong { font-weight: 500; white-space: nowrap; }
+.preparing-summary { font-family: var(--font-mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.panel-content .work-card { background: var(--bg); }
 .message.located-message { outline: 2px solid var(--accent); outline-offset: 5px; border-radius: var(--r-2); }
-.session-log-panel .panel-tabs strong { margin-right: auto; font-size: var(--fs-base); }
 .session-log-record { padding: 10px 0; border-bottom: 1px solid var(--line); }
 .session-log-record.selected { border-left: 2px solid var(--accent); padding-left: 10px; }
 .session-log-heading { display: flex; width: 100%; gap: 8px; text-align: left; justify-content: space-between; align-items: baseline; }
@@ -518,7 +625,8 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
 .session-log-record p { overflow-wrap: anywhere; }
 .session-log-raw { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 55vh; overflow: auto; font-size: var(--fs-small); padding: 10px; background: var(--bg); border-radius: var(--r-1); }
 .session-log-pagination { justify-content: space-between; padding-top: 14px; flex-wrap: wrap; }
-.message.user.has-source .message-actions { display: flex; justify-content: flex-end; }
+.message.user.has-source .message-actions { display: flex; justify-content: flex-end; top: 7px; right: 10px; background: none; }
+:root[data-console=true] .message.user.has-source .message-actions { top: -5px; right: 0; background: var(--bg); }
 
 .approval.consequential { border-color:var(--error); }
 .approval-consequence { color:var(--error); margin:0; }
@@ -559,9 +667,13 @@ label { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sma
   .details-panel { position: fixed; inset: 0; z-index: 25; width: 100% !important; max-width: none; min-width: 0;
     padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
   .panel-resizer { display: none; }
-  .scrim { padding: calc(env(safe-area-inset-top) + 8px) 8px 8px; }
+  .scrim { z-index: 40; padding: calc(env(safe-area-inset-top) + 8px) 8px 8px; }
   .modal { width: 100%; max-height: calc(100dvh - env(safe-area-inset-top) - 16px); }
   .modal.wide { width: 100%; }
+  .modal:has(>.settings) { width: 100%; height: calc(100dvh - env(safe-area-inset-top) - 16px); }
+  .settings { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .settings-nav { flex-direction: row; padding: 8px; border-right: 0; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; mask-image: linear-gradient(90deg, #000 calc(100% - 14px), transparent); }
+  .settings-nav::-webkit-scrollbar { display: none; }
   .toast { left: 10px; right: 10px; top: calc(env(safe-area-inset-top) + 56px); max-width: none; }
 }
 
@@ -576,7 +688,7 @@ html[data-remote=phone] :is(.messages-scroll, .details-panel, .modal, .sidebar) 
 html[data-remote=phone] :is(input, textarea, select), html[data-remote=phone] .composer textarea { font-size: 16px; }
 html[data-remote=phone] .icon { min-width: 40px; min-height: 40px; }
 html[data-remote=phone] .composer-bottom .icon { min-width: var(--tool); min-height: var(--tool); }
-html[data-remote=phone] :is(.sidebar, .topbar, .composer-bottom, .panel-tabs, .session-row, button) { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+html[data-remote=phone] :is(.sidebar, .topbar, .composer-bottom, .panel-head, .session-row, button) { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 html[data-remote=phone] button:hover { background: inherit; }
 html[data-remote=phone] button:active:not(:disabled) { transform: none; opacity: .55; }
 /* iOS leaves :hover on a button after a tap; the send button keeps its look through it. */
@@ -642,7 +754,7 @@ html[data-remote=phone] :is(.composer-foot, .approval-keys, .nav-button kbd, .ne
 .usage-price input { width:72px; }
 
 /* The personal thread as a chat (specs/personal-thread.md D4): bubbles, time headings, steps on one line. */
-.chat-avatar { width: 26px; height: 26px; border-radius: 50%; flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; background: var(--soft); color: var(--accent-2); }
+.chat-avatar { width: 26px; height: 26px; border-radius: var(--r-pill); flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; background: var(--soft); color: var(--accent-2); }
 .topbar .chat-avatar svg { color: var(--accent-2); }
 .chat-view .topbar .workspace { display: none; }
 .chat-model { white-space: nowrap; }
@@ -650,14 +762,15 @@ html[data-remote=phone] :is(.composer-foot, .approval-keys, .nav-button kbd, .ne
 .chat-view .message { margin: 0 0 14px; }
 .chat-view .message-head { display: none; }
 .chat-view .message-body { line-height: 1.7; font-size: var(--fs-base); }
-/* Stronger than a theme's own message rules (a console theme drops the user bubble), so the chat stays a chat. */
-:root .main.chat-view .message.user { margin-left: auto; width: fit-content; max-width: 78%; padding: 9px 14px; border-radius: 18px 18px 6px 18px; background: var(--accent); color: var(--on-accent); }
+/* Stronger than a theme's own message rules (a console theme drops the user bubble), so the chat stays a chat.
+   Its shapes and colours are still the theme's: the radius tokens, and the selection colour for what is yours. */
+:root .main.chat-view .message.user { margin-left: auto; width: fit-content; max-width: 78%; padding: 9px 14px; border-radius: var(--r-3) var(--r-3) var(--r-1) var(--r-3); background: var(--selected); color: var(--text); }
 :root .main.chat-view .message.user .message-body { font-size: var(--fs-base); }
 :root .main.chat-view .message.user .message-actions, .chat-view .message.reasoning .message-actions { display: none; }
 .chat-view .message.user a, .chat-view .message.user code:not(pre code) { color: inherit; }
 .chat-view .message.assistant, .chat-view .message.job-card { display: grid; grid-template-columns: 26px minmax(0, 1fr); column-gap: 10px; align-items: start; }
 .chat-view .message.assistant > :not(.chat-avatar) { grid-column: 2; }
-.chat-view .message.assistant .message-body { width: fit-content; max-width: 100%; padding: 9px 14px; border-radius: 6px 18px 18px 18px; background: var(--panel); border: 1px solid var(--line); }
+.chat-view .message.assistant .message-body { width: fit-content; max-width: 100%; padding: 9px 14px; border-radius: var(--r-1) var(--r-3) var(--r-3) var(--r-3); background: var(--panel); border: 1px solid var(--line); }
 .chat-view .message-actions { position: static; margin-top: 4px; background: none; opacity: 0; }
 .chat-view .message:hover .message-actions, .chat-view .message-actions:focus-within, html[data-remote=phone] .chat-view .message-actions { opacity: .6; }
 /* A desktop bubble can share the next line with its summary. Keep the actions on the right. */
@@ -675,18 +788,15 @@ html[data-remote=phone] :is(.composer-foot, .approval-keys, .nav-button kbd, .ne
 .chat-activity-line .turned { transform: rotate(90deg); }
 .chat-view .measured-message > .activity { margin: 0 0 8px 36px; width: calc(100% - 36px); }
 html[data-remote=phone] .chat-activity-line { min-height: 36px; }
-.job-card-body { width: fit-content; max-width: 100%; padding: 10px 14px; border-radius: 6px 18px 18px 18px; background: var(--panel); border: 1px solid var(--line); }
+.job-card-body { width: fit-content; max-width: 100%; padding: 10px 14px; border-radius: var(--r-1) var(--r-3) var(--r-3) var(--r-3); background: var(--panel); border: 1px solid var(--line); }
 .chat-view .message.job-card .message-body { width: auto; padding: 0; border: 0; border-radius: 0; background: none; }
 .job-card-title { display: flex; align-items: center; gap: 6px; font-size: var(--fs-small); color: var(--muted); margin-bottom: 6px; }
 .job-card-body .message-body.clamped { max-height: 9.5em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
 .chat-view .interactive-card { margin: 10px 0 14px 36px; padding: 14px 16px; }
 .chat-view .generating { margin: 8px 0 0 36px; }
 .chat-activity .generating { margin: 0; }
-/* The chat's composer is a card on the page in the reading face, whatever the theme draws around a console's prompt. */
-.main.chat-view { --r-pill: 999px; }
-:root .main.chat-view .composer { --font-chrome: var(--font-ui); border: 1px solid var(--line); border-radius: 24px; padding: 8px 8px 8px 10px; background: var(--panel); box-shadow: 0 1px 2px var(--shade-1), 0 8px 28px var(--shade-1); }
-:root .main.chat-view .composer:focus-within { border-color: var(--frame); }
-:root .main.chat-view .composer textarea { font-family: var(--font-ui); padding: 6px 8px; }
+/* The chat's composer is the theme's own composer, typed in the reading face the bubbles are read in: no console prompt, no key hints. */
+:root .main.chat-view .composer textarea { font-family: var(--font-ui); }
 .chat-view .composer-prompt { display: none; }
 .chat-view .composer-foot { display: none; }
 .chat-welcome { display: flex; gap: 12px; align-items: flex-start; color: var(--muted); max-width: 520px; margin: 40px auto; }

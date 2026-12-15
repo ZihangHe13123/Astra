@@ -2,10 +2,18 @@ import React, { useEffect, useState } from "react";
 import { ChevronRight, Users } from "lucide-react";
 import { delegateActive, delegateStatusLabel, orderedDelegates, type DelegateView } from "@astra/ui-core/delegates";
 import { escapeApprovalDisplayText } from "@astra/ui-core/approval-display";
+import { toolDisplayName, toolLabel } from "@astra/ui-core/display-names";
+import { useTheme } from "./theme-context.js";
 import { Markdown } from "./messages.js";
 import type { AgentTeamAgentView, AgentTeamView } from "@astra/ui-core/agent-team-state";
 import { byGroup, subagentGroups, type SubagentMember } from "./subagents.js";
 import { RawDetails, statusLabel } from "./raw-details.js";
+
+/** "正在读取文件" for a tool with a name of its own; one without is named as the backend has it. */
+function doing(tool: string): string {
+  const name = toolDisplayName(tool);
+  return name && /^\p{Script=Han}/u.test(name) ? `正在${name}` : `正在调用 ${name ?? tool}`;
+}
 
 export function DelegateSummary({ delegates, teams, open }: { delegates: Record<string, DelegateView>; teams?: Record<string, AgentTeamView>; open: () => void }) {
   const items = orderedDelegates(delegates);
@@ -14,10 +22,12 @@ export function DelegateSummary({ delegates, teams, open }: { delegates: Record<
   const visible = (active.length ? active : items).slice(0, 3);
   // The count is the subagent page's: a team member still starting is going on too.
   const going = subagentGroups(delegates, teams || {}).active;
-  return <button className="delegate-summary" data-testid="delegate-summary" onClick={open}>
-    <span className="delegate-heading"><Users size={15}/><strong>子代理</strong><span className="muted">{going ? `${going} 项进行中` : "最近委派"}</span><ChevronRight size={15}/></span>
-    {visible.map(d => <span className="delegate-brief" key={d.process_id}><span className={`status-dot ${d.status}`}/><span title={d.goal}>{d.goal}</span><small>{delegateStatusLabel(d.status)}{d.status === "running" && d.current_tool ? ` · ${d.current_tool}` : ""}</small></span>)}
-    {going > visible.filter(delegateActive).length && <small className="muted">另有 {going - visible.filter(delegateActive).length} 项进行中</small>}
+  const { wording } = useTheme();
+  return <button className={`work-card delegate-summary${going ? " live" : ""}`} data-testid="delegate-summary" onClick={open}>
+    <span className="card-head"><span className="card-title">{going > 0 && <i className="card-dot" aria-hidden="true"/>}{wording.subagents}<b>{items.length}</b></span>
+      <span className="card-note">{going ? `${going} 项进行中` : "最近委派"}<ChevronRight size={13}/></span></span>
+    {visible.map(d => <span className="card-row delegate-brief" key={d.process_id}><span className={`status-dot ${d.status}`}/><span title={d.goal}>{d.goal}</span><small>{delegateStatusLabel(d.status)}{d.status === "running" && d.current_tool ? ` · ${toolLabel(d.current_tool)}` : ""}</small></span>)}
+    {going > visible.filter(delegateActive).length && <span className="card-row muted small">另有 {going - visible.filter(delegateActive).length} 项进行中</span>}
   </button>;
 }
 
@@ -84,7 +94,7 @@ function DelegateCard({ item: d, member, now, runtime, fail, openFile }: { item:
       {d.worktree_ref && <div>恢复引用 <code>{escapeApprovalDisplayText(d.worktree_ref)}</code></div>}
       {d.worktree_cleanup_error && <div className="error-text">回收未完成 · {escapeApprovalDisplayText(d.worktree_cleanup_error)}</div>}
     </div>}
-    {d.status === "running" && <p className="delegate-activity">{d.current_tool ? `正在调用 ${d.current_tool}` : "正在处理任务"}</p>}
+    {d.status === "running" && <p className="delegate-activity">{d.current_tool ? doing(d.current_tool) : "正在处理任务"}</p>}
     {d.status === "queued" && <p className="delegate-activity">等待执行名额</p>}
     {d.status === "idle" && <p className="delegate-activity">等待新消息</p>}
     {d.status === "interrupted" && <p className="delegate-activity">连接或进程已中断，未确认最终结果。</p>}

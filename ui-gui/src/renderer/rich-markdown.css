@@ -15,9 +15,11 @@
 .katex-display > .katex { white-space:nowrap; }
 .math-fallback,.katex-error { color:var(--muted) !important; font-family:var(--font-mono); overflow-wrap:anywhere; }
 .mermaid-block { margin:16px 0; border:1px solid var(--line); border-radius:var(--r-2); overflow:hidden; background:var(--soft); }
-.mermaid-toolbar { display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:6px; padding:6px 9px; border-bottom:1px solid var(--line); }
-.mermaid-toolbar button { font-size:var(--fs-micro); padding:4px 7px; }
-.mermaid-toolbar > span { margin-right:auto; color:var(--muted); font-size:var(--fs-micro); }
+/* The same bar as a code block's: what it is on the left, icon buttons on the right. */
+.mermaid-toolbar { display:flex; align-items:center; justify-content:flex-end; min-height:32px; padding:3px 9px 3px 15px; border-bottom:1px solid var(--line); gap:2px; }
+.mermaid-toolbar > span { margin-right:auto; color:var(--muted); font-size:var(--fs-micro); font-family:var(--font-mono); }
+.mermaid-toolbar .icon,.code-toolbar .icon { color:var(--muted); }
+.mermaid-toolbar .icon:hover,.code-toolbar .icon:hover { color:var(--text); }
 .mermaid-block > p { margin:0; padding:8px 14px; }
 .mermaid-block pre { margin:0; padding:15px; max-width:100%; overflow-x:auto; white-space:pre; font-size:var(--fs-small); line-height:1.7; }
 .mermaid-block img { display:block; max-width:100%; width:auto; height:auto; max-height:none; margin:0 auto; border-radius:0; }

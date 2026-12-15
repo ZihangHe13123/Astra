@@ -30,7 +30,7 @@ def test_v41_profile_uses_shared_deepseek_connection(MODEL, profiles, monkeypatc
 
 @pytest.mark.parametrize("MODEL", MODELS)
 def test_v41_catalog_is_selectable_offline(MODEL, profiles, monkeypatch):
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: ())
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: ())
     monkeypatch.setattr(model_catalog, "model_profiles", lambda: profiles)
     catalog = model_catalog.configured_model_catalog()
     entry = catalog.resolve(MODEL)

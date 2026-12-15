@@ -1,5 +1,6 @@
 import React from "react";
 import { groupByDay, sourceLabel, timeLabel, toolLabel, type ActivityEntry } from "./jobs-view.js";
+import { statusLabel } from "@astra/ui-core/display-names";
 import { UsagePanel, type UsageDay } from "./usage-panel.js";
 
 const DECISIONS: Record<string, string> = { once: "已批准", task: "已批准（本任务）", session: "已批准（本会话）", always: "已批准（以后都允许）",
@@ -28,9 +29,9 @@ export function ActivityPanel({ fail, openSession }: { fail: (error: unknown) =>
       <ul>{group.entries.map(entry => <li key={`${entry.kind}:${entry.id}`} className="activity-row" data-kind={entry.kind}>
         <div className="activity-head"><span className="activity-source">{sourceLabel(entry.source)}</span><strong>{entry.title || "（无文字）"}</strong>
           <span className="muted small">{timeLabel(entry.time)}</span></div>
-        {entry.kind === "job" && <p className="small">{entry.status === "completed" ? entry.quiet ? "没有新内容" : entry.summary : entry.status === "skipped" ? entry.summary : `没能完成：${entry.summary || entry.status}`}</p>}
+        {entry.kind === "job" && <p className="small">{entry.status === "completed" ? entry.quiet ? "没有新内容" : entry.summary : entry.status === "skipped" ? entry.summary : `没能完成：${entry.summary || statusLabel(entry.status)}`}</p>}
         {!!entry.effects?.length && <ul className="activity-effects small">{entry.effects.map((effect, index) =>
-          <li key={index}><span>{toolLabel(effect.name)}</span>{effect.summary && <code>{effect.summary}</code>}{effect.status !== "completed" && <span className="muted">（{effect.status}）</span>}</li>)}</ul>}
+          <li key={index}><span>{toolLabel(effect.name)}</span>{effect.summary && <code>{effect.summary}</code>}{effect.status !== "completed" && <span className="muted">（{statusLabel(effect.status)}）</span>}</li>)}</ul>}
         {!!entry.approvals?.length && <ul className="activity-approvals small">{entry.approvals.map((approval, index) =>
           <li key={index}>{DECISIONS[approval.decision] || approval.decision}：{approval.title}</li>)}</ul>}
         {entry.session && <button className="link small" onClick={() => openSession(entry.session!)}>打开这次对话</button>}

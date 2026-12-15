@@ -13,7 +13,6 @@ test("the renderer never uses the web clipboard, which this window's permissions
 });
 
 test("the copy button writes through the desktop bridge", () => {
-  for (const name of ["copy-button.tsx", "mermaid-block.tsx"]) {
-    assert.match(readFileSync(new URL(`../src/renderer/${name}`, import.meta.url), "utf8"), /window\.astra\.copyText\(/);
-  }
+  // A diagram's source is copied by this same button now; the Markdown smoke reads the clipboard after pressing it.
+  assert.match(readFileSync(new URL("../src/renderer/copy-button.tsx", import.meta.url), "utf8"), /window\.astra\.copyText\(/);
 });

@@ -213,7 +213,7 @@ def test_local_omlx_discovery_authenticates_and_redacts_catalog_event(
     assert spec is not None
     endpoint = ProviderEndpoint(spec.provider_id, spec.label, spec.profile)
     monkeypatch.delenv("OMLX_API_KEY", raising=False)
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: (endpoint,))
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: (endpoint,))
     monkeypatch.setattr(
         model_catalog,
         "model_profiles",
@@ -269,7 +269,7 @@ def test_local_omlx_offline_fallback_preserves_settings_key_resolver(
     assert spec is not None
     endpoint = ProviderEndpoint(spec.provider_id, spec.label, spec.profile)
     monkeypatch.delenv("OMLX_API_KEY", raising=False)
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: (endpoint,))
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: (endpoint,))
     monkeypatch.setattr(
         model_catalog,
         "model_profiles",

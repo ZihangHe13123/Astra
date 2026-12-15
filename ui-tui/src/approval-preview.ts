@@ -1,5 +1,6 @@
 import stringWidth from "string-width";
 import { approvalChoiceLabel, approvalChoices, saveAsIntentFacts, type ApprovalChoice } from "@astra/ui-core/approval-choices";
+import { toolDisplayName } from "@astra/ui-core/display-names";
 import type { ToolApprovalRequest } from "./types.js";
 import { summarizeToolResult, wrapToolResult } from "./tool-results.js";
 
@@ -12,16 +13,6 @@ const RISK_LABELS: Record<string, string> = {
   execute: "执行",
   network: "网络访问",
   destructive: "高风险操作",
-};
-
-const TOOL_LABELS: Record<string, string> = {
-  workflow_design_approval: "工作流设计审批",
-  execute_shell: "执行 Shell 命令",
-  execute_python: "执行 Python",
-  read_file: "读取文件",
-  write_file: "写入文件",
-  edit_file: "编辑文件",
-  apply_patch: "应用补丁",
 };
 
 const ARGUMENT_LABELS: Record<string, string> = {
@@ -168,8 +159,9 @@ function riskLabel(risk: string): string {
   return RISK_LABELS[risk.toLowerCase()] ?? displayText(risk);
 }
 
+/** The tool as an action, in the words every Astra client uses for it; a name without one is shown as it is. */
 function toolLabel(toolName: string): string {
-  return TOOL_LABELS[toolName] ?? displayText(toolName);
+  return displayText(toolDisplayName(toolName) ?? toolName);
 }
 
 function firstTarget(request: ToolApprovalRequest): string {

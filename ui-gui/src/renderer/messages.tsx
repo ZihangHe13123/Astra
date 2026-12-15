@@ -1,9 +1,11 @@
 import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTheme } from "./theme-context.js";
+import { foldLabel } from "./theme.js";
 import { RotateCcw, FileText, AlarmClock, ChevronRight, Sparkles, Wrench } from "lucide-react";
 import type { UIEvent } from "@astra/ui-core/session-state";
 import type { Row } from "./activity-state.js";
-import { Activity, TurnChanges } from "./activity.js";
+import { Activity, TurnChanges, type Asking } from "./activity.js";
+import { errorDisplay } from "./error-display.js";
 import { windowRange, messageOffsets } from "./message-window.js";
 import type { SourceRef } from "./session-log.js";
 import { CopyButton } from "./copy-button.js";
@@ -40,8 +42,32 @@ function JobCard({ title, body, open, toggle, runtime, fail }: { title: string; 
   </div>;
 }
 
-export const MessageRow = memo(function MessageRow({ message: m, runtime, timeline, reasoning, expanded, responses, fail, openLog, located, openPanel, chat }: {
+/** What the person can do about a failed request, offered on the newest failure only. */
+export type Recovery = { retry: () => void; models: () => void; account: () => void };
+
+/** A failed request: what went wrong in plain words, what to do next, and the backend's line folded under it. */
+function ErrorBody({ text, recovery, runtime, fail }: { text: string; recovery?: Recovery; runtime?: string; fail: (e: unknown) => void }) {
+  const shown = useMemo(() => errorDisplay(text), [text]);
+  if (!shown.raw) return <div className="message-body"><Markdown text={shown.title} runtime={runtime} fail={fail}/></div>;
+  return <div className="message-body error-body">
+    <p className="error-title">{shown.title}</p>
+    {shown.advice && <p className="error-advice">{shown.advice}</p>}
+    {recovery && (shown.retry || shown.models || shown.account) && <div className="actions">
+      {shown.retry && <button type="button" onClick={recovery.retry} title="发一条“继续”，让 Astra 接着刚才的请求做下去"><RotateCcw size={13}/>重试</button>}
+      {shown.account && <button type="button" onClick={recovery.account}>检查账号</button>}
+      {shown.models && <button type="button" onClick={recovery.models}>换模型</button>}
+    </div>}
+    <details className="error-raw"><summary>查看详情</summary><pre>{shown.raw}</pre></details>
+  </div>;
+}
+
+export const MessageRow = memo(function MessageRow({ message: m, runtime, timeline, reasoning, expanded, responses, fail, openLog, located, openPanel, chat, streaming, turnEnd, asking, recovery }: {
   message: Row; openPanel?: OpenPanel; runtime?: string; timeline: boolean; reasoning: boolean; expanded: Map<string, boolean>; responses?: ResponseControls; fail: (e: unknown) => void; openLog?: (source: SourceRef) => void; located?: boolean; chat?: boolean;
+  /** This reply is being written now: it ends in a caret and has no actions yet. */
+  streaming?: boolean;
+  /** The last reply of a turn keeps its actions in sight; the others show theirs under the pointer. */
+  turnEnd?: boolean;
+  asking?: Asking; recovery?: Recovery;
 }) {
   const response = responseForMessage(m, responses);
   const [open, setOpen] = useState(() => expanded.get(m.id) || false);
@@ -50,32 +76,55 @@ export const MessageRow = memo(function MessageRow({ message: m, runtime, timeli
   const { roles } = useTheme().wording;
   const openTool = openPanel && ((tool: UIEvent) => openPanel("tools", Number(tool.result_index) || undefined));
   if (m.role === "time") return <div className="chat-time" role="separator">{m.content}</div>;
-  if (m.role === "activity") return <Activity tools={m.tools || []} openDetails={openTool}/>;
+  if (m.role === "activity") return <Activity tools={m.tools || []} openDetails={openTool} asking={asking}/>;
   const job = chat && m.role === "assistant" ? jobResult(response.content) : undefined;
   if (job) return <article data-message-id={m.id} className="message assistant job-card">
     <span className="chat-avatar" aria-hidden="true"><Sparkles size={14}/></span>
     <JobCard title={job.title} body={job.body} open={open} toggle={flip} runtime={runtime} fail={fail}/>
   </article>;
   if (m.role === "changes") return m.changes ? <TurnChanges note={m.changes} open={openPanel && (() => openPanel("changes", undefined, changeSource(m.changes!)))}/> : null;
-  return <article data-message-id={m.id} data-response-group-id={response.group?.id} data-response-pending={response.pending || undefined} className={`message ${m.role}${m.source_ref && openLog ? " has-source" : ""}${located ? " located-message" : ""}`}>
-    {chat && m.role === "assistant" && <span className="chat-avatar" aria-hidden="true"><Sparkles size={14}/></span>}
-    {m.role === "reasoning" ? reasoning && <details className="reasoning" open={open} onToggle={toggle}><summary>{roles.reasoning}</summary><Markdown text={m.content} runtime={runtime} fail={fail}/></details> : m.role === "tool" ? <details className="command-result" open={open} onToggle={toggle}><summary>操作结果</summary><Markdown text={m.content} runtime={runtime} fail={fail}/></details> : <>
-      <div className="message-head"><span>{roles[m.role === "user" || m.role === "assistant" || m.role === "error" ? m.role : "system"]}</span>{timeline && m.timestamp && <time>{new Date(m.timestamp * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>}</div>
-      <div className="message-body">{response.pending && !response.content ? <p className="response-pending-label" role="status"><span className="pulse"/>正在重新生成回复…</p> : <Markdown text={response.content} runtime={runtime} fail={fail} maskSecrets={m.role === "user"}/>}</div>
+  // A reply the person stopped is told as a note, not as a failure.
+  const stopped = m.role === "error" && errorDisplay(m.content).quiet;
+  const role = stopped ? "system" : m.role;
+  const log = !response.pending && openLog && m.source_ref && <button className="icon" aria-label="查看消息记录" title="查看已保存的会话记录" onClick={() => openLog(m.source_ref!)}><FileText size={14}/></button>;
+  return <article data-message-id={m.id} data-response-group-id={response.group?.id} data-response-pending={response.pending || undefined} className={`message ${role}${m.source_ref && openLog ? " has-source" : ""}${located ? " located-message" : ""}${streaming ? " streaming" : ""}${!chat && (turnEnd || response.group || response.target) ? " keeps-actions" : ""}`}>
+    {chat && role === "assistant" && <span className="chat-avatar" aria-hidden="true"><Sparkles size={14}/></span>}
+    {role === "reasoning" ? reasoning && <details className="reasoning" open={open} onToggle={toggle}><summary>{foldLabel(roles.reasoning)}</summary><Markdown text={m.content} runtime={runtime} fail={fail}/></details> : role === "tool" ? <details className="command-result" open={open} onToggle={toggle}><summary>操作结果</summary><Markdown text={m.content} runtime={runtime} fail={fail}/></details> : <>
+      <div className="message-head"><span>{roles[role === "user" || role === "assistant" || role === "error" ? role : "system"]}</span>{timeline && m.timestamp && <time>{new Date(m.timestamp * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>}</div>
+      {stopped ? <div className="message-body"><p>{errorDisplay(m.content).title}</p></div>
+        : role === "error" ? <ErrorBody text={response.content} recovery={recovery} runtime={runtime} fail={fail}/>
+        : <div className="message-body">{response.pending && !response.content ? <p className="response-pending-label" role="status"><span className="pulse"/>正在重新生成回复…</p> : <Markdown text={response.content} runtime={runtime} fail={fail} maskSecrets={role === "user"}/>}</div>}
       {m.submissionState === "rejected" ? <p className="small error-text" role="status">未发送：{m.submissionError || "后端拒收；可检查并重新发送草稿。"}</p> : m.submissionState === "unknown" ? <p className="small muted" role="status">接收状态未知，请先确认后端状态，避免重复发送。</p> : m.pending && <span className="muted small">正在等待接收确认…</span>}
-      <div className="message-actions"><CopyButton text={response.content} fail={fail}/>{!response.pending && openLog && m.source_ref && <button className="icon" aria-label="查看消息记录" title="查看已保存的会话记录" onClick={() => openLog(m.source_ref!)}><FileText size={14}/></button>}{response.target && responses && <button className="icon" aria-label="重新生成回复" title="重新生成这条回复；保留已有版本" disabled={responses.busy} onClick={() => responses.regenerate(response.target!.source_ref)}><RotateCcw size={14}/></button>}{response.group && responses && <ResponseVersionNav group={response.group} busy={responses.busy} select={responses.select}/>}</div>
+      {!streaming && !stopped && <div className="message-actions"><CopyButton text={response.content} fail={fail}/>{log}{response.target && responses && <button className="icon" aria-label="重新生成回复" title="重新生成这条回复；保留已有版本" disabled={responses.busy} onClick={() => responses.regenerate(response.target!.source_ref)}><RotateCcw size={14}/></button>}{response.group && responses && <ResponseVersionNav group={response.group} busy={responses.busy} select={responses.select}/>}</div>}
     </>}
-    {openLog && m.source_ref && (m.role === "reasoning" && reasoning || m.role === "tool") && <div className="message-actions"><button className="icon" aria-label="查看消息记录" title="查看已保存的会话记录" onClick={() => openLog(m.source_ref!)}><FileText size={14}/></button></div>}
+    {openLog && m.source_ref && (role === "reasoning" && reasoning || role === "tool") && <div className="message-actions">{log}</div>}
   </article>;
 });
 
+/** The replies that end a turn: each is followed by the person's next message, or by nothing while no turn runs. */
+export function turnEnds(rows: readonly Row[], busy: boolean): Set<string> {
+  const ends = new Set<string>();
+  rows.forEach((row, index) => {
+    if (row.role !== "assistant") return;
+    let next = index + 1;
+    while (next < rows.length && ["changes", "time", "system"].includes(rows[next].role)) next++;
+    if (next < rows.length ? rows[next].role === "user" : !busy) ends.add(row.id);
+  });
+  return ends;
+}
+
 /** Measured window: all loaded messages remain reachable; only viewport + overscan mount.
  * Heights are kept by message id, so prepending a page preserves the visible anchor. */
-export const MessageList = memo(function MessageList({ transcript, activityStatus, runtime, timeline, reasoning, scroller, scrolledTop, follow, setFollow, responses, fail, openLog, locate, openPanel, chat }: {
+export const MessageList = memo(function MessageList({ transcript, activityStatus, runtime, timeline, reasoning, scroller, scrolledTop, follow, setFollow, responses, fail, openLog, locate, openPanel, chat, busy = false, streamId, asking, recovery }: {
   setFollow: (follow: boolean) => void;
   transcript: ReturnType<typeof conversationRows>; activityStatus?: React.ReactNode; openPanel?: OpenPanel; runtime?: string; timeline: boolean; reasoning: boolean; scroller: React.RefObject<HTMLDivElement>; scrolledTop: React.MutableRefObject<number>; follow: boolean; responses?: ResponseControls; fail: (e: unknown) => void; openLog?: (source: SourceRef) => void; locate?: { id: string; serial: number };
   /** The personal thread: bubbles, time headings, steps folded to a line, job results as cards. */
   chat?: boolean;
+  /** A turn is running, and the message it is writing now. */
+  busy?: boolean; streamId?: string;
+  asking?: Asking;
+  /** What to offer on the newest failed request, while nothing runs. */
+  recovery?: Recovery;
 }) {
   const { rows, standIns } = transcript;
   const [openGroups, setOpenGroups] = useState(() => new Set<string>());
@@ -94,6 +143,7 @@ export const MessageList = memo(function MessageList({ transcript, activityStatu
     : rows, [rows, openGroups]);
   // A located reply without a row of its own is shown at the row that stands in for it.
   const located = locate && (standIns.get(locate.id) ?? locate.id);
+  const ends = useMemo(() => turnEnds(messages, busy), [messages, busy]);
   const newest = messages.at(-1)?.id;
   const list = useRef<HTMLDivElement>(null);
   const sizes = useRef(new Map<string, number>());
@@ -221,7 +271,8 @@ export const MessageList = memo(function MessageList({ transcript, activityStatu
       data-before-activity={m.role === "assistant" && messages[range.start + i + 1]?.role === "activity-summary" || undefined}>
       {m.role === "activity-summary"
         ? <ActivitySummary tools={m.tools ?? []} open={openGroups.has(m.id)} toggle={() => toggleGroup(m.id)} status={m.id === newest ? activityStatus : undefined}/>
-        : <MessageRow message={m} openPanel={openPanel} openLog={openLog} located={m.id === located} runtime={runtime} timeline={timeline && !chat} reasoning={reasoning} expanded={expanded.current} responses={responses} fail={fail} chat={chat}/>}
+        : <MessageRow message={m} openPanel={openPanel} openLog={openLog} located={!!located && m.id === located} runtime={runtime} timeline={timeline && !chat} reasoning={reasoning} expanded={expanded.current} responses={responses} fail={fail} chat={chat}
+            streaming={busy && !!streamId && m.id === streamId} turnEnd={ends.has(m.id)} asking={m.role === "activity" ? asking : undefined} recovery={!busy && m.role === "error" && m.id === newest ? recovery : undefined}/>}
     </div>)}
     <div aria-hidden="true" style={{ height: offsets[messages.length] - offsets[range.end] }}/>
     {newest !== rows.at(-1)?.id && activityStatus}

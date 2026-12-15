@@ -1,7 +1,7 @@
 import "./file-preview.css";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ArrowUp, Square, Plus, Search, PanelLeft, PanelRight, ChevronDown, Folder, Settings, Paperclip, X, Copy, RotateCcw, ChevronRight, Command, Pin, Moon, Sun, Monitor, ArrowLeft, LoaderCircle, SlidersHorizontal, FileDiff, Terminal, Check, FileText, AlarmClock, History, Brain, MessageCircle, Sparkles, ShieldCheck, ShieldAlert, Volume2, VolumeX } from "lucide-react";
+import { Palette, Drama, Smartphone, MessagesSquare, Wrench, Power, ArrowDown, ArrowUp, Square, Plus, Search, PanelLeft, PanelRight, ChevronDown, Folder, Settings, Paperclip, X, Copy, RotateCcw, ChevronRight, Command, Pin, Moon, Sun, Monitor, ArrowLeft, LoaderCircle, SlidersHorizontal, FileDiff, Terminal, Check, FileText, AlarmClock, History, Brain, MessageCircle, Sparkles, ShieldCheck, ShieldAlert, Volume2, VolumeX } from "lucide-react";
 import { projectEvent, textContent, type SessionState, type UIEvent, type Message } from "@astra/ui-core/session-state";
 import { COMPACTION_LABEL } from "@astra/ui-core/context-compaction";
 import { responseControlsBusy, responseOperationActive, type ResponseSource, type ResponseGroup } from "@astra/ui-core/response-versions";
@@ -19,7 +19,11 @@ import type { ChangeTarget } from "./change-navigation.js";
 import { migrateBlankDraft } from "./drafts.js";
 import { ToolPreparation } from "./tool-preparation.js";
 import { SessionLogPanel, sameSource, recordChatSource, supportsSessionLog, type LogTarget, type SessionLogRecord, type SourceRef } from "./session-log.js";
-import { MessageList, type OpenPanel } from "./messages.js";
+import { modeLabel } from "@astra/ui-core/display-names";
+import { askingOf, workState } from "./work-state.js";
+import { WorkspaceContext } from "./activity.js";
+import { SettingsLayout, SettingsLink } from "./settings-layout.js";
+import { MessageList, type OpenPanel, type Recovery } from "./messages.js";
 import { DelegateHistory, DelegateSummary } from "./delegates.js";
 import { CommandInput } from "./command-input.js";
 import { commandNames, describeCommands, modeSessionTarget, type CommandMode } from "./command-help.js";
@@ -75,6 +79,7 @@ function App() {
   const narrow = useNarrow();
   const [side, setSide] = useState(() => !narrowScreen());
   const [panel, setPanel] = useState<Panel>();
+  const [settingsSection, setSettingsSection] = useState("appearance");
   const [modal, setModal] = useState<"commands" | "models" | "model-picker" | "settings" | "permissions" | "sessions" | "persona" | "voice" | "jobs" | "activity" | "memory">();
   const [sessionMode, setSessionMode] = useState<string>();
   const [commandQuery, setCommandQuery] = useState("");
@@ -136,6 +141,7 @@ function App() {
     setPreview((old: any) => old?.locatedFromRuntime === active ? undefined : old);
   }, [active, state?.branchId, responseVersions?.revision]);
   const localDefinition = state?.info.local_mode_info?.definition;
+  const displayedMode = state?.mode === "local" && localDefinition?.label ? localDefinition.label : modeLabel(state?.mode || "work");
   const commandModes = useMemo(() => [...builtinCommandModes, ...(localDefinition ? [{ mode: "local", ...localDefinition }] : [])], [localDefinition]);
   useEffect(() => { setChangeTarget(undefined); }, [active, state?.mode, state?.session, state?.branchId]);
   // Open the Files panel on the document or page the agent is writing. Once the user closes or
@@ -376,7 +382,7 @@ function App() {
     if (value === "/permissions") { await openSessionSettings("permissions"); return; }
     if (value === "/persona") { await openSessionSettings("persona"); return; }
     if (/^\/voice(?:\s+(?:status|list))?$/i.test(value)) { await openVoice(target); return; }
-    if (/^\/memory\s+consolidation(?:\s+status)?$/i.test(value)) { setModal("settings"); return; }
+    if (/^\/memory\s+consolidation(?:\s+status)?$/i.test(value)) { setSettingsSection("memory"); setModal("settings"); return; }
     if (value === "/help") { showCommands(); return; }
     if (/^\/(tool|gallery)(?:\s+\d+)?$/.test(value)) {
       const [name, number] = value.split(/\s+/);
@@ -398,7 +404,7 @@ function App() {
     if (value.startsWith("/theme")) { const t = value.split(/\s+/)[1]; if (t) {
       if (!isDesktopThemeName(t)) { fail("未知主题，请使用命令面板选择主题。"); return false; }
       savePrefs({ theme: t });
-    } else setModal("settings"); return; }
+    } else { setSettingsSection("appearance"); setModal("settings"); } return; }
     if (/^\/timeline(?:\s|$)/.test(value)) {
       const option = value.split(/\s+/)[1];
       if (option && !["on", "off"].includes(option)) { fail("用法：/timeline [on|off]"); return false; }
@@ -600,9 +606,19 @@ function App() {
   const transcript = useMemo(() => conversationRows(messages, preview ? undefined : state?.tools, preview ? undefined : state?.turnChanges, chat, reasoning),
     [messages, !!preview, state?.tools, state?.turnChanges, chat, reasoning]);
   const unplacedTools = transcript.unplaced;
-  const status = state?.busy && !preview && <div className="generating" role="status"><span className="pulse"/>Astra 正在工作<span>{state.info.generation_progress?.phase === "waiting" ? "等待模型响应" : ""}</span></div>;
+  const work = state && !preview ? workState(state) : undefined;
+  const status = work?.label && <div className="generating" data-work={work.kind} role="status"><span className="pulse"/>{work.label}</div>;
   const inlineStatus = transcript.rows.at(-1)?.role === "activity-summary" && !unplacedTools.length &&
-    !state?.approvals.length && !state?.questions.length && !state?.preparation;
+    work && ["tools", "thinking", "waiting", "working"].includes(work.kind);
+  const asking = useMemo(() => state && !preview ? askingOf(state) : undefined, [!!preview, state?.approvals, state?.questions]);
+  // On the newest failed request: ask again with an ordinary message, or go and fix the model.
+  const recover = useRef<Recovery>();
+  recover.current = {
+    retry: () => { if (!state || preview) return; setFollow(true); void window.astra.send(state.id, { type: "message", text: "继续", submission_id: crypto.randomUUID() }).catch(fail); },
+    models: () => { void openModels(); },
+    account: () => configureModels(model?.model_key),
+  };
+  const recovery = useMemo<Recovery>(() => ({ retry: () => recover.current?.retry(), models: () => recover.current?.models(), account: () => recover.current?.account() }), []);
   useEffect(() => {
     // The personal thread is always there; the window reopens the last ordinary session.
     if (state?.status !== "ready" || !state.session || state.isDraft || state.personal || preview) return;
@@ -713,9 +729,9 @@ function App() {
         </div>}
         {!historyFiltered.length && <p className="sidebar-empty">{search ? "没有匹配的会话。" : "你的对话会保存在这里。"}</p>}
       </div>
-      <button className="account" onClick={() => setModal("settings")}><span className="account-icon">A</span><span>Astra 本地工作区<small>{model?.model && model.model !== "none" ? modelDisplayName(model.model, model.served_model) : "连接你的模型"}</small></span><Settings size={17}/></button>
+      <button className="account" onClick={() => { setSettingsSection("appearance"); setModal("settings"); }}><span className="account-icon">A</span><span>Astra 本地工作区<small>{model?.model && model.model !== "none" ? modelDisplayName(model.model, model.served_model) : "连接你的模型"}</small></span><Settings size={17}/></button>
     </aside>
-    <main className={`main${chat ? " chat-view" : ""}`}><header className="topbar"><div>{!side && <button className="icon" aria-label="显示侧栏" onClick={() => setSide(true)}><PanelLeft size={18}/></button>}{chat ? <span className="chat-avatar" aria-hidden="true"><Sparkles size={15}/></span> : <Folder size={17}/>}<span className="title" title={currentTitle}>{currentTitle}</span>{chat && model?.model && model.model !== "none" && <span className="chat-model muted small">{modelDisplayName(model.model, model.served_model)}</span>}{theme.console && theme.wording.tag && <span className="topbar-tag">{theme.wording.tag}</span>}<span className="mode-badge">{preview ? "只读历史" : state?.mode && state.mode !== "work" ? state.mode : ""}</span></div>
+    <main className={`main${chat ? " chat-view" : ""}`}><header className="topbar"><div>{!side && <button className="icon" aria-label="显示侧栏" onClick={() => setSide(true)}><PanelLeft size={18}/></button>}{chat ? <span className="chat-avatar" aria-hidden="true"><Sparkles size={15}/></span> : <Folder size={17}/>}<span className="title" title={currentTitle}>{currentTitle}</span>{chat && model?.model && model.model !== "none" && <span className="chat-model muted small">{modelDisplayName(model.model, model.served_model)}</span>}{theme.console && theme.wording.tag && <span className="topbar-tag">{theme.wording.tag}</span>}<span className="mode-badge">{preview ? "只读历史" : state?.mode && state.mode !== "work" ? displayedMode : ""}</span></div>
       <div>{logSession && <button className="icon" aria-label="查看会话记录" onClick={() => openLog()}><FileText size={17}/></button>}<span className="workspace" title={state?.workspace || workspace}>{(state?.workspace || workspace).split(/[\\/]/).pop()}</span>{historyLoading || state?.status === "connecting" || state?.status === "loading" ? <LoaderCircle size={16} className="spin"/> : null}<button className="icon" aria-label="执行详情" onClick={() => { if (panel) leaveDoc(); setPanel(panel ? undefined : "tools"); }}><PanelRight size={18}/></button></div></header>
       <div className={`body ${(panel === "logs" && logSession || panel && panel !== "logs" && state && !preview) ? "with-details" : ""}${detailsWide && panel === "files" && state && !preview ? " details-wide" : ""}`}><div className="conversation"><div className="messages-scroll" aria-busy={historyLoading} data-history-request={preview?.request || 0} ref={scroller} onScroll={followScroll} onWheel={followWheel}>
         <div className="messages">
@@ -723,7 +739,8 @@ function App() {
             : <Welcome info={preview ? undefined : state?.info.startup_banner} openModels={() => { void openModels(); }} showCommands={showCommands} run={value => { void command(value).catch(fail); }}/>)}
           <EarlierResponseVersions messages={messages} controls={responseControls}/>
           {preview?.has_more && <button className="load-more" disabled={olderLoading} onClick={() => { void loadOlder(); }}>{olderLoading ? "加载中…" : "加载更早历史"}</button>}
-          <MessageList key={preview ? `preview:${preview.mode}:${preview.session_id}` : active || "blank"} transcript={transcript} activityStatus={inlineStatus ? status : undefined} runtime={preview ? undefined : state?.id} timeline={prefs.timeline} reasoning={reasoning} scroller={scroller} scrolledTop={scrolledTop} follow={follow} setFollow={setFollow} responses={responseControls} fail={fail} openLog={logSession ? source_ref => openLog({ source_ref }) : undefined} locate={chatLocation} openPanel={preview ? undefined : openPanelAt} chat={chat}/>
+          <WorkspaceContext.Provider value={preview ? "" : state?.workspace || ""}><MessageList key={preview ? `preview:${preview.mode}:${preview.session_id}` : active || "blank"} transcript={transcript} activityStatus={inlineStatus ? status : undefined} runtime={preview ? undefined : state?.id} timeline={prefs.timeline} reasoning={reasoning} scroller={scroller} scrolledTop={scrolledTop} follow={follow} setFollow={setFollow} responses={responseControls} fail={fail} openLog={logSession ? source_ref => openLog({ source_ref }) : undefined} locate={chatLocation} openPanel={preview ? undefined : openPanelAt} chat={chat}
+            busy={!preview && !!state?.busy} streamId={preview ? undefined : state?.stream} asking={asking} recovery={preview || !state || state.status !== "ready" ? undefined : recovery}/></WorkspaceContext.Provider>
           {preview?.delegates?.length > 0 && <DelegateHistory key={`${preview.mode}:${preview.session_id}`} delegates={preview.delegates} fail={fail}/>}
           {state && !preview && <><ToolPreparation preparation={state.preparation}/>{unplacedTools.length > 0 && <button className="execution-summary" onClick={() => setPanel("tools")}><Terminal size={15}/>{unplacedTools.some(t => t.status === "running") ? "工具正在执行" : `${unplacedTools.length} 项工具结果`}<ChevronRight size={15}/></button>}
             <DelegateSummary delegates={state.delegates} teams={state.teams} open={() => setPanel("subagents")}/>
@@ -783,7 +800,7 @@ function App() {
                 {(responsePending || state?.busy && !draft.trim() && !files.length && !hasAppshot) ? <button className="send" aria-label="停止" onClick={() => command("/cancel")}><Square size={16} fill="currentColor"/></button> : <button className="send" aria-label="发送" disabled={sending || opening || responsePending || (!draft.trim() && !files.length && !hasAppshot)} onClick={() => { void submit(); }}><ArrowUp size={19}/></button>}
               </div></div>
           </div>}
-          <div className="composer-foot"><span>{state?.status === "ready" ? state.info.context_compaction?.status === "started" ? COMPACTION_LABEL : state.busy ? "运行中" : "就绪" : state ? state.status === "disconnected" ? "后端已断开" : "连接后端中…" : "本地运行 · 模型自主选择工具"}</span><span>Enter 发送 · Shift Enter 换行</span></div>
+          <div className="composer-foot"><span>{state?.status === "ready" ? state.info.context_compaction?.status === "started" ? COMPACTION_LABEL : work?.foot ?? (state.busy ? "运行中" : "就绪") : state ? state.status === "disconnected" ? "后端已断开" : "连接后端中…" : "本地运行 · 模型自主选择工具"}</span><span>Enter 发送 · Shift Enter 换行</span></div>
         </div>
       </div>{panel === "logs" && logSession ? <SessionLogPanel key={logScope} session={logSession.name} mode={logSession.mode} branchId={logBranch} responseRevision={logResponseRevision} target={logTarget} width={prefs.detailWidth || 420} close={() => { logNavigation.current++; setPanel(undefined); }} locate={locateLog}/> : panel && panel !== "logs" && state && !preview && <Details key={`${state.id}:${state.mode}:${state.session}:${state.branchId || ""}`} changeTarget={changeTarget} state={state} panel={panel} setPanel={next => { if (next === "logs") { openLog(); return; } if (next !== "files") leaveDoc(); setPanel(next); }} selection={selection} width={prefs.detailWidth || 420} onWidth={detailWidth => savePrefs({ detailWidth })} close={() => { leaveDoc(); setPanel(undefined); }} fail={fail} doc={docTarget && leftDoc.current !== docTarget.path ? docTarget : undefined} onDocDismiss={leaveDoc} openLog={logSession ? call_id => openLog({ call_id }) : undefined} wide={detailsWide} onWide={setDetailsWide} onAttach={attach}/>}</div>
     </main>
@@ -814,23 +831,37 @@ function App() {
       {state?.mode && state.mode !== "work" && <p className="muted small">先返回通用模式，再选择其他模式。</p>}
       <button className="text-button" onClick={() => showCommands(commandModes.find(mode => mode.mode === state?.mode)?.command || "")}>查看{commandModes.find(mode => mode.mode === state?.mode)?.label || "全部"}模式指令 <ChevronRight size={14}/></button>
     </div></Modal>}
-    {modal === "settings" && <Modal title="设置" close={() => setModal(undefined)}><div className="form"><h3>外观</h3><div className="theme-choices">{[{ name: "system", label: "跟随系统", icon: Monitor }, { name: "light", label: "浅色", icon: Sun }, { name: "dark", label: "深色", icon: Moon }].map(t => <button key={t.name} className={prefs.theme === t.name ? "selected" : ""} onClick={() => savePrefs({ theme: t.name })}><t.icon size={18}/>{t.label}</button>)}</div><div className="theme-grid">{DESKTOP_THEME_NAMES.filter(name => !(PLAIN_THEMES as readonly string[]).includes(name)).map(name => { const theme = desktopTheme(name); return <button key={name} aria-pressed={prefs.theme === name} className={prefs.theme === name ? "selected" : ""} onClick={() => savePrefs({ theme: name })}><span className="theme-swatch" aria-hidden="true" style={{ background: theme.colors["--bg"], borderColor: theme.colors["--frame"] }}>{["--accent", "--accent-2", "--value"].map(key => <i key={key} style={{ background: theme.colors[key] }}/>)}</span><span>{theme.label}</span></button>; })}</div>
-      <label className="option"><input type="checkbox" checked={prefs.timeline} onChange={e => savePrefs({ timeline: e.target.checked })}/>显示消息时间</label>
-      <MemoryReviewSettings status={reviewStatus} ready={sessionReady} models={state?.info.model_info?.models} run={cmd => { void send({ type: "command", cmd }); }} review={() => { setModal(undefined); void command("/memory proposals"); }}/>
-      <WeixinSettings status={state?.info.weixin_status} ready={sessionReady} models={state?.info.model_info?.models} run={cmd => { void send({ type: "command", cmd }); }}/>
-      {window.astra.remote ? <><h3>手机</h3><p className="muted small">这台手机已配对，正在远程使用 Mac 上的 Astra。在 Mac 的“设置 → 手机”里可以移除它。</p>
+    {modal === "settings" && <Modal title="设置" close={() => setModal(undefined)}><SettingsLayout narrow={narrow} initial={settingsSection} sections={[
+      { id: "appearance", label: "外观", icon: Palette, content: <><h3>主题</h3><div className="theme-choices">{[{ name: "system", label: "跟随系统", icon: Monitor }, { name: "light", label: "浅色", icon: Sun }, { name: "dark", label: "深色", icon: Moon }].map(t => <button key={t.name} className={prefs.theme === t.name ? "selected" : ""} onClick={() => savePrefs({ theme: t.name })}><t.icon size={18}/>{t.label}</button>)}</div><div className="theme-grid">{DESKTOP_THEME_NAMES.filter(name => !(PLAIN_THEMES as readonly string[]).includes(name)).map(name => { const theme = desktopTheme(name); return <button key={name} aria-pressed={prefs.theme === name} className={prefs.theme === name ? "selected" : ""} onClick={() => savePrefs({ theme: name })}><span className="theme-swatch" aria-hidden="true" style={{ background: theme.colors["--bg"], borderColor: theme.colors["--frame"] }}>{["--accent", "--accent-2", "--value"].map(key => <i key={key} style={{ background: theme.colors[key] }}/>)}</span><span>{theme.label}</span></button>; })}</div>
+        <h3>对话</h3><label className="option"><input type="checkbox" checked={prefs.timeline} onChange={e => savePrefs({ timeline: e.target.checked })}/>显示消息时间</label></> },
+      { id: "models", label: "模型与权限", icon: SlidersHorizontal, content: <><h3>模型与权限</h3><div className="settings-links">
+        <SettingsLink label="模型与账号" hint={model?.model && model.model !== "none" ? `当前模型：${modelDisplayName(model.model, model.served_model)}` : "还没有连接模型"} icon={<ChevronRight size={15}/>} onClick={() => configureModels()}/>
+        <SettingsLink label="权限与对话模式" hint={`${approvalLabel} · ${displayedMode}`} icon={<ChevronRight size={15}/>} onClick={() => { void openSessionSettings("permissions"); }}/>
+      </div></> },
+      { id: "persona", label: "人格与语音", icon: Drama, content: <><h3>人格与语音</h3><div className="settings-links">
+        <SettingsLink label="人格设置" hint="选择当前会话使用的人格" icon={<ChevronRight size={15}/>} onClick={() => { void command("/persona"); }}/>
+        <SettingsLink label="语音朗读" hint={voiceControl?.label ?? "还没有配置语音服务"} icon={<ChevronRight size={15}/>} onClick={() => { void command("/voice"); }}/>
+      </div></> },
+      { id: "memory", label: "记忆", icon: Brain, content: <MemoryReviewSettings status={reviewStatus} ready={sessionReady} models={state?.info.model_info?.models} run={cmd => { void send({ type: "command", cmd }); }} review={() => { setModal(undefined); void command("/memory proposals"); }}/> },
+      { id: "weixin", label: "微信", icon: MessageCircle, content: <WeixinSettings status={state?.info.weixin_status} ready={sessionReady} models={state?.info.model_info?.models} run={cmd => { void send({ type: "command", cmd }); }}/> },
+      { id: "phone", label: "手机", icon: Smartphone, content: <>{window.astra.remote ? <><h3>手机</h3><p className="muted small">这台手机已配对，正在远程使用 Mac 上的 Astra。在 Mac 的“设置 → 手机”里可以移除它。</p>
         {window.astra.notifications && <PhoneNotifications notifications={action => window.astra.notifications!(action)}/>}</>
-        : <PhoneSettings phone={window.astra.phone}/>}<hr/>
-      <button onClick={() => configureModels()}>模型与账号 <ChevronRight size={15}/></button>
-      <button onClick={() => { void openSessionSettings("permissions"); }}>权限与对话模式 <ChevronRight size={15}/></button>
-      <button onClick={() => showSessions()}>管理会话 <ChevronRight size={15}/></button>
-      <button onClick={() => { void command("/persona"); }}>人格设置 <ChevronRight size={15}/></button>
-      <button onClick={() => { void command("/voice"); }}>语音朗读 <ChevronRight size={15}/></button>
-      <button onClick={() => { setModal(undefined); void command("/diagnostics"); }}>查看诊断 <ChevronRight size={15}/></button>
-      <button onClick={() => { setModal(undefined); void command("/restart"); }}>重启当前后端 <RotateCcw size={15}/></button>
-      <button onClick={() => showCommands()}>全部功能与设置 <ChevronRight size={15}/></button>
-      {state && <><label>会话显示名称<input value={prefs.titles[`${state.mode}:${state.session}`] || ""} onChange={e => savePrefs({ titles: { ...prefs.titles, [`${state.mode}:${state.session}`]: e.target.value } })} placeholder={state.session}/></label><button onClick={() => { void window.astra.close(active).catch(fail); setModal(undefined); }}>关闭当前会话后端</button></>}
-      <p className="muted small">界面设置保存在当前 Astra 数据目录。会话、账号和工具使用现有后端。</p></div></Modal>}
+        : <PhoneSettings phone={window.astra.phone}/>}</> },
+      { id: "session", label: "会话", icon: MessagesSquare, content: <>{state && <><h3>当前会话</h3>
+        <label>显示名称<input value={prefs.titles[`${state.mode}:${state.session}`] || ""} onChange={e => savePrefs({ titles: { ...prefs.titles, [`${state.mode}:${state.session}`]: e.target.value } })} placeholder={currentTitle}/></label>
+        <div className="settings-links">
+          <SettingsLink label="重启当前后端" hint="当前工作交付后，重新启动这个会话的后端" icon={<RotateCcw size={15}/>} onClick={() => { setModal(undefined); void command("/restart"); }}/>
+          <SettingsLink label="关闭当前会话后端" hint="停止这个会话的后端进程，对话记录保留" icon={<Power size={15}/>} caution onClick={() => { void window.astra.close(active).catch(fail); setModal(undefined); }}/>
+        </div></>}
+        <h3>全部会话</h3><div className="settings-links">
+          <SettingsLink label="管理会话" hint="搜索、重命名、置顶、导出或删除会话" icon={<ChevronRight size={15}/>} onClick={() => showSessions()}/>
+        </div></> },
+      { id: "advanced", label: "高级", icon: Wrench, content: <><h3>高级</h3><div className="settings-links">
+        <SettingsLink label="查看诊断" hint="解释后端当前的运行状态" icon={<ChevronRight size={15}/>} onClick={() => { setModal(undefined); void command("/diagnostics"); }}/>
+        <SettingsLink label="全部功能与设置" hint="打开命令面板，列出全部命令" icon={<ChevronRight size={15}/>} onClick={() => showCommands()}/>
+      </div>
+      <p className="muted small">界面设置保存在当前 Astra 数据目录。会话、账号和工具使用现有后端。</p></> },
+    ]}/></Modal>}
   </div>;
 }
 

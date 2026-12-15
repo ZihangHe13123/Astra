@@ -133,7 +133,8 @@ try {
   await page.getByRole('button', { name: '关闭会话记录' }).click();
   // The call's row in the conversation opens to what it was asked and what came back, and its
   // link opens the details at that call, shown whole.
-  const step = page.locator('.activity .step-row').filter({ hasText: 'READ' }).first();
+  // The row is found by the file it names; what it did is worded by the theme.
+  const step = page.locator('.activity .step-row').filter({ has: page.locator('.step-target', { hasText: /receipt\.txt$/ }) }).first();
   await step.scrollIntoViewIfNeeded();
   await step.click();
   const stepDetail = page.locator('.activity .step-detail').first();

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import logging
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -206,17 +207,22 @@ class ModelCatalog:
         )
 
 
-def configured_model_catalog() -> ModelCatalog:
+def configured_model_catalog(
+    *,
+    profiles: Mapping[str, ModelProfile] | None = None,
+    endpoints: tuple[ProviderEndpoint, ...] | None = None,
+) -> ModelCatalog:
     """Build a startup-safe catalog without probing provider endpoints.
 
     Live discovery remains available for an explicit model-menu refresh.  The
     persisted selection can also rebuild a dynamic entry through
     ``resolve_persisted`` when its provider is still configured.
     """
-    endpoints = provider_endpoints()
+    profiles = model_profiles() if profiles is None else profiles
+    endpoints = provider_endpoints(profiles=profiles) if endpoints is None else endpoints
     entries: dict[str, CatalogEntry] = {}
 
-    for name, configured_profile in model_profiles().items():
+    for name, configured_profile in profiles.items():
         model_id = configured_profile.model_id or name
         endpoint = next(
             (
@@ -262,7 +268,7 @@ def configured_model_catalog() -> ModelCatalog:
     for endpoint in endpoints:
         cached = model_cache.read_cache(endpoint)
         if cached:
-            for entry in entries_from_items(endpoint, cached[0], source="cache", fetched_at=cached[1]):
+            for entry in entries_from_items(endpoint, cached[0], source="cache", fetched_at=cached[1], profiles=profiles):
                 # Keep explicit local windows and compaction settings while
                 # restoring the account's discovered reasoning metadata.
                 if entry.key not in entries or entry.profile.context_window is not None:
@@ -293,7 +299,7 @@ def _configured_paths() -> tuple[Path, Path]:
     return configured, user
 
 
-def provider_endpoints() -> tuple[ProviderEndpoint, ...]:
+def provider_endpoints(*, profiles: Mapping[str, ModelProfile] | None = None) -> tuple[ProviderEndpoint, ...]:
     raw_providers: dict[str, dict[str, Any]] = {}
     configured, user = _configured_paths()
     for path in (configured, user):
@@ -329,7 +335,8 @@ def provider_endpoints() -> tuple[ProviderEndpoint, ...]:
         ))
     # Existing cloud profiles become discoverable when their credential is present.
     # Keep explicit providers (including disabled ones) authoritative.
-    for profile in model_profiles().values():
+    profiles = model_profiles() if profiles is None else profiles
+    for profile in profiles.values():
         provider_id = profile.catalog_provider
         if provider_id in {"configured", "local"} or provider_id in raw_providers:
             continue
@@ -434,9 +441,15 @@ def _model_items(payload: Any) -> list[dict[str, Any]]:
     return [item for item in (data or []) if isinstance(item, dict)]
 
 
-def entries_from_items(endpoint: ProviderEndpoint, items: list[dict], *, source: str,
-                       fetched_at: float | None = None) -> list[CatalogEntry]:
-    static = model_profiles()
+def entries_from_items(
+    endpoint: ProviderEndpoint,
+    items: list[dict],
+    *,
+    source: str,
+    fetched_at: float | None = None,
+    profiles: Mapping[str, ModelProfile] | None = None,
+) -> list[CatalogEntry]:
+    static = model_profiles() if profiles is None else profiles
     entries = {}
     minimax = is_minimax_endpoint(endpoint.profile.base_url)
     for item in items:

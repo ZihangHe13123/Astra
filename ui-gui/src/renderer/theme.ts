@@ -19,12 +19,25 @@ export type DesktopWording = {
   promptLabel: string;
   promptPlaceholder: string;
   marker: string;
-  /** Headings of the work shown in the conversation: tools running, tools finished, files changed. */
+  /** Headings of the work shown in the conversation: tools running, tools finished, files changed,
+   * arguments still being written, and the subagents at work. */
   liveTools: string;
   archive: string;
   changes: string;
+  preparing: string;
+  subagents: string;
+  /** Tool calls that are held until the person approves or answers. */
+  awaiting: string;
+  /** A word for each kind of tool call, by its console word (READ, RUN…); a console theme keeps those. */
+  verbs: Readonly<Record<string, string>>;
   roles: { user: string; assistant: string; reasoning: string; tool: string; error: string; system: string };
 };
+
+/** A role's name as the label of a fold. The mark a console theme ends its role names with (›, ⇢, ::)
+ * is left out there, because a fold draws its own arrow. */
+export function foldLabel(role: string): string {
+  return role.replace(/[^\p{L}\p{N}\s]+$/u, "").trim() || role;
+}
 export type DesktopTheme = {
   name: DesktopThemeName;
   label: string;
@@ -128,7 +141,9 @@ function build(name: DesktopThemeName, label: string, source: {
 
 const PLAIN_WORDING: DesktopWording = {
   brand: "Astra", tag: "", promptLabel: "", promptPlaceholder: "", marker: "",
-  liveTools: "正在执行", archive: "操作记录", changes: "本回合改动",
+  liveTools: "正在执行", archive: "操作记录", changes: "本回合改动", preparing: "正在准备参数", subagents: "子代理", awaiting: "等你处理",
+  verbs: { READ: "读取", EDIT: "编辑", RUN: "运行", SEARCH: "搜索", WEB: "网页", BROWSE: "浏览器", SCREEN: "电脑", GIT: "Git",
+    DELEGATE: "委派", NOTE: "记录", ASK: "提问", MCP: "MCP", TOOL: "工具" },
   roles: { user: "你", assistant: "Astra", reasoning: "推理 / 摘要", tool: "工具", error: "请求未完成", system: "提示" },
 };
 const PLAIN_SHAPE = { console: false, frame: "round", inputFrame: "round", wording: PLAIN_WORDING } as const;
@@ -161,6 +176,7 @@ function fromShared(theme: UiTheme): DesktopTheme {
       brand: chrome.brand ?? "ASTRA", tag: chrome.headerTag ?? "", promptLabel: chrome.promptLabel ?? "",
       promptPlaceholder: chrome.promptPlaceholder ?? "", marker: chrome.menuMarker ?? "",
       liveTools: chrome.activeToolsTitle ?? "LIVE TOOLS", archive: chrome.detailTitle ?? "TOOL RESULT", changes: "CHANGES THIS TURN",
+      preparing: "PREPARING", subagents: "SUBAGENTS", awaiting: "AWAITING YOU", verbs: {},
       roles: { user: role("user"), assistant: role("assistant"), reasoning: role("reasoning"), tool: role("tool"), error: role("error"), system: role("system") },
     },
   });
