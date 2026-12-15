@@ -829,12 +829,16 @@ def _mcp_listing(tmp_path, server, tools, *, manager=None, registry=None, config
 
 
 def _reached(registry, session, names=None):
+    return run(_reached_async(registry, session, names))
+
+
+async def _reached_async(registry, session, names=None):
     """The registered name of each remote tool, found by calling every registered tool."""
     reached = {}
     for local in names if names is not None else registry.tool_names:
         before = len(session.calls)
         field = "body" if "body" in registry.get(local).parameters.get("properties", {}) else "query"
-        result = run(registry.execute(local, {field: "hello"}))
+        result = await registry.execute(local, {field: "hello"})
         assert result["error"] == "" and len(session.calls) == before + 1, result
         reached[session.calls[-1]] = local
     return reached
@@ -1113,29 +1117,35 @@ def test_mcp_startup_and_reconnect_keep_a_server_with_flawed_tool_names(tmp_path
     manager = FakeServers(config)
     registry = _approved_mcp_registry(ToolPolicy(mode="permissive"), artifact_dir=tmp_path)
 
-    run(manager.load(registry))
+    async def scenario():
+        try:
+            await manager.load(registry)
 
-    # The colliding pair or the nameless tool alone used to leave "odd" in the error
-    # state with no tools, to be started again every reconnect interval.
-    assert [(status.name, status.state, status.tools, status.error) for status in manager.statuses] == [
-        ("plain", "ready", 1, ""), ("odd", "ready", 3, ""),
-    ]
-    assert _reached(registry, sessions["plain"], ["mcp__plain__read"]) == {"read": "mcp__plain__read"}
-    odd_names = [name for name in registry.tool_names if name != "mcp__plain__read"]
-    reached = _reached(registry, sessions["odd"], odd_names)
-    assert set(reached) == {"get.user", "get_user", _LONG_REMOTE_TOOL}
-    assert all(_VALID_TOOL_NAME.fullmatch(name) for name in registry.tool_names)
-    report = manager.report()
-    assert "  odd: ready (3 tools)" in report and "a tool was skipped: its name is empty" in report
-    assert f'"get.user" is registered as {reached["get.user"]}' in report
+            # The colliding pair or the nameless tool alone used to leave "odd" in the error
+            # state with no tools, to be started again every reconnect interval.
+            assert [(status.name, status.state, status.tools, status.error) for status in manager.statuses] == [
+                ("plain", "ready", 1, ""), ("odd", "ready", 3, ""),
+            ]
+            assert await _reached_async(registry, sessions["plain"], ["mcp__plain__read"]) == {"read": "mcp__plain__read"}
+            odd_names = [name for name in registry.tool_names if name != "mcp__plain__read"]
+            reached = await _reached_async(registry, sessions["odd"], odd_names)
+            assert set(reached) == {"get.user", "get_user", _LONG_REMOTE_TOOL}
+            assert all(_VALID_TOOL_NAME.fullmatch(name) for name in registry.tool_names)
+            report = manager.report()
+            assert "  odd: ready (3 tools)" in report and "a tool was skipped: its name is empty" in report
+            assert f'"get.user" is registered as {reached["get.user"]}' in report
 
-    # A reconnection gives every tool the name it had, on the new connection.
-    before = sessions["odd"]
-    run(manager._reconnect_server("odd"))
-    assert sessions["odd"] is not before
-    assert _reached(registry, sessions["odd"], odd_names) == reached
-    assert sorted(registry.tool_names) == sorted(["mcp__plain__read", *odd_names])
-    assert manager.report() == report
+            # A reconnection gives every tool the name it had, on the new connection.
+            before = sessions["odd"]
+            await manager._reconnect_server("odd")
+            assert sessions["odd"] is not before
+            assert await _reached_async(registry, sessions["odd"], odd_names) == reached
+            assert sorted(registry.tool_names) == sorted(["mcp__plain__read", *odd_names])
+            assert manager.report() == report
+        finally:
+            await manager.close()
+
+    run(scenario())
 
 
 def _tool_with_schema(name, schema):

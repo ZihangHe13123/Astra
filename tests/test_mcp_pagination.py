@@ -79,3 +79,35 @@ def test_one_flawed_tool_does_not_fail_the_refresh(tmp_path, pages, usable, reas
     assert status.tools == len(usable)
     assert any(reason in note for note in status.notes)
     assert reason in manager.report()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_late_refresh_cannot_replace_reconnected_session_or_status(tmp_path, fail):
+    async def scenario():
+        manager = MCPManager(tmp_path / "mcp.json")
+        registry = ToolRegistry()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class OldSession:
+            async def list_tools(self):
+                started.set()
+                await release.wait()
+                if fail:
+                    raise ConnectionError("old connection closed")
+                return page("obsolete")
+
+        manager._registry = registry
+        manager._server_configs["server"] = {}
+        manager._sessions["server"] = OldSession()
+        refresh = asyncio.create_task(manager._refresh_server_tools("server"))
+        await asyncio.wait_for(started.wait(), 1)
+        replacement = Session()
+        manager._register_tools(registry, "server", replacement, page("fresh").tools, {})
+        manager._set_status("server", "ready", tools=1)
+        release.set()
+        await asyncio.wait_for(refresh, 1)
+        assert manager._sessions["server"] is replacement
+        assert registry.tool_names == ["mcp__server__fresh"]
+        assert manager.statuses == [MCPServerStatus("server", "ready", tools=1)]
+
+    asyncio.run(scenario())

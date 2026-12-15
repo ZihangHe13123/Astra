@@ -162,7 +162,11 @@ CodeMirror、Ace、子 frame 和 CDP 后端使用粘贴。派发后凡未由完�
 
 > An earlier paste into this editor has not been confirmed and may still apply, for example after a browser permission prompt is answered. Ask the user to answer or dismiss the prompt and check the editor. Writing to this editor stays blocked until it shows that paste, or until the user reloads the page or allows the tab again.
 
-原生输入 setter 派发 input/change。普通 contenteditable 使用目标所属文档的 selection 和原生编辑命令，插入转义后的纯文本及明确换行；不使用 TinyMCE.activeEditor、全局粘贴、系统按键、浏览器激活或调试器焦点模拟。标签页和 Edge 在后台时，页面仍可能需要内部元素焦点。
+原生输入 setter 派发 input/change。普通 contenteditable 使用目标所属文档的 selection 和原生编辑命令，插入转义后的纯文本及明确换行。
+
+对于 Lexical 编辑器（`data-lexical-editor="true"`），助手通过文档全选命令选中编辑器的内容。如果最后一个文本节点以换行结尾，助手会改用 `Range.selectNodeContents`，将末尾换行也选入。页面取消 `selectstart` 事件时，助手会在写入前返回 `stale_snapshot`。等 Lexical 同步选区后，助手会重新检查控制版本、目标、焦点、选区归属和端点，以及编辑器是否可写。助手通过粘贴事件传递纯文本以保留换行，读回时会排除 Lexical 生成的末尾占位符。
+
+两种路径都不使用 TinyMCE.activeEditor、全局粘贴、系统按键、浏览器激活或调试器焦点模拟。标签页和 Edge 在后台时，页面仍可能需要内部元素焦点。
 
 `verified` 表示写入后目标值匹配，不代表服务器已经保存。应另外确认应用保存状态或响应。未知派发、过期/歧义目标和验证失败都是结构化错误，不自动重放。跨来源和不透明 sandbox frame 仍排除在外，未新增扩展权限。
 

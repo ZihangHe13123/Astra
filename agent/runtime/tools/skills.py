@@ -40,11 +40,9 @@ def register_skill_tools(
         except Exception:  # noqa: BLE001
             changeable = False
         if changeable:
-            line = (f"[技能 {normalized} · 模型维护] 发现错漏，在任务收尾前用 skill_manage（origin=auto）修改它；"
-                    "改不了（手上没有这个工具，或写入被拒绝）时，在回复或报告里给出修订建议。")
+            line = f"[技能 {normalized} · 模型维护] 可用 skill_manage（origin=auto）修正已确认的错漏。"
         else:
-            line = (f"[技能 {normalized} · 用户维护] 发现错漏就在回复或报告里给出修订建议：哪一段、改成什么、依据和怎么验证。"
-                    "不要自己改，也不要另建一个技能代替它。")
+            line = f"[技能 {normalized} · 用户维护] 未经用户授权不可修改，可提出修订建议。"
         return f"{line}\n{body}"
 
     def _manage(
@@ -248,14 +246,12 @@ def register_skill_tools(
     registry.register(ToolDef(
         name="skill_manage",
         description=(
-            "Save how to do a kind of task as a skill: steps, decision points, pitfalls with their reason, how to verify. "
-            "The user's facts and the machine's current state (installed versions, paths, defaults) go to memory instead. "
-            "Prefer patching a skill you read in this task, then the skill for the same kind of task, then its "
-            "references/<topic>.md; create a skill only when none fits, named for the kind of task. "
-            "origin=auto for your own lessons; origin=user only for a skill the user supplies or asks you to change. "
-            "If the right skill cannot be changed now, give the user a concrete revision instead of creating another skill. "
-            "Pass the origin the catalog shows; built-in skills cannot be changed. "
-            "In your final reply, tell the user which skill you saved or changed and what changed."
+            "Save reusable steps, decision points, pitfalls and verification methods. Keep user facts and machine "
+            "state in memory. Patch the relevant skill or its references in place. If blocked, suggest a specific fix "
+            "and avoid duplicates. Create a skill only when none fits. Name it for the task, note relevant versions "
+            "and aim for at most 6,000 characters in SKILL.md, with details in references/. "
+            "Use origin=auto for learned skills and origin=user only for skills the user supplies or asks you to manage. "
+            "Preserve the existing origin on edits. Built-in skills are read-only."
         ),
         parameters={
             "type": "object",

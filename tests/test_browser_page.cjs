@@ -245,6 +245,357 @@ test('four independent rich editors stay isolated over twenty rounds',async()=>{
   w.close();
 });
 
+test('lexical contenteditable fills through paste while plain contenteditable keeps insertHTML',async()=>{
+  const w=fixture('<div contenteditable="true" data-lexical-editor="true" role="textbox" aria-label="Lexical"></div>'+
+    '<div contenteditable="true" role="textbox" aria-label="Plain"></div>');
+  const lexical=w.document.querySelector('[data-lexical-editor]');
+  const plain=w.document.querySelector('[aria-label="Plain"]');
+  class TestDataTransfer {
+    constructor(){this.data=new Map();}
+    setData(type,value){this.data.set(type,String(value));}
+    getData(type){return this.data.get(type)||'';}
+  }
+  class TestClipboardEvent extends w.Event {
+    constructor(type,init={}){super(type,init);this.clipboardData=init.clipboardData??null;}
+  }
+  w.DataTransfer=TestDataTransfer;
+  w.ClipboardEvent=TestClipboardEvent;
+  const commands=[],pastes=[];
+  // Lexical ignores beforeinput insertHTML through execCommand; its paste
+  // handling reads clipboardData and replaces the selected document contents.
+  lexical.addEventListener('paste',(event)=>{
+    event.preventDefault();
+    const text=event.clipboardData.getData('text/plain');
+    pastes.push(text);
+    if(text) lexical.textContent=text;
+  });
+  w.document.execCommand=(command,_ui,value)=>{
+    commands.push(command);
+    const el=w.document.activeElement;
+    if(command==='selectAll') {
+      const range=w.document.createRange(); range.selectNodeContents(el);
+      const selection=w.document.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      return true;
+    }
+    if(el.hasAttribute('data-lexical-editor')) {
+      // Chromium's insertText command drops embedded newlines on this path.
+      if(command==='insertText') el.textContent=value.replace(/\n/g,'');
+      return true;
+    }
+    if(command==='delete') el.textContent='';
+    else if(command==='insertHTML') el.textContent=value.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').replace(/<br>/g,'\n');
+    else if(command==='insertText') el.textContent=value;
+    return true;
+  };
+  let s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+  const lexicalRef=s.elements.find(e=>e.name==='Lexical').ref;
+  const text='first line\nsecond line';
+  let r=await w.__astraBrowserPage('fill',{ref:lexicalRef,text});
+  assert.equal(r.verified,true,JSON.stringify(r));
+  assert.equal(r.value,text);
+  assert.equal(lexical.textContent,text);
+  assert.deepEqual(pastes,[text]);
+  assert.deepEqual(commands,['selectAll']);
+  const plainRef=r.after.elements.find(e=>e.name==='Plain').ref;
+  r=await w.__astraBrowserPage('fill',{ref:plainRef,text:'plain text'});
+  assert.equal(r.verified,true,JSON.stringify(r));
+  assert.equal(plain.textContent,'plain text');
+  assert.deepEqual(commands,['selectAll','insertHTML']);
+  // Clearing an emptied Lexical root reads back as empty, not as one newline.
+  s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+  const lexicalAgain=s.elements.find(e=>e.name==='Lexical').ref;
+  r=await w.__astraBrowserPage('fill',{ref:lexicalAgain,text:''});
+  assert.equal(r.verified,true,JSON.stringify(r));
+  assert.equal(r.value,'');
+  assert.equal(lexical.textContent,'');
+  assert.deepEqual(commands,['selectAll','insertHTML','selectAll','insertText']);
+  assert.deepEqual(pastes,[text]);
+  w.close();
+});
+
+function lexicalFixture(extra='') {
+  const w=fixture('<div contenteditable="true" data-lexical-editor="true" id="lexical" role="textbox" aria-label="Lexical"></div>'+extra);
+  class TestDataTransfer {
+    constructor(){this.data=new Map();}
+    setData(type,value){this.data.set(type,String(value));}
+    getData(type){return this.data.get(type)||'';}
+  }
+  class TestClipboardEvent extends w.Event {
+    constructor(type,init={}){super(type,init);this.clipboardData=init.clipboardData??null;}
+  }
+  w.DataTransfer=TestDataTransfer;
+  w.ClipboardEvent=TestClipboardEvent;
+  const selectAll=()=>{
+    const range=w.document.createRange();range.selectNodeContents(w.document.activeElement);
+    const selection=w.document.getSelection();selection.removeAllRanges();selection.addRange(range);
+    return true;
+  };
+  return {w,lexical:w.document.querySelector('#lexical'),selectAll};
+}
+function waitDuringNextTask(w,hook) {
+  let pending=hook;
+  w.MessageChannel=class {
+    constructor() {
+      this.port1={onmessage:null,close(){}};
+      this.port2={close(){},postMessage:()=>{
+        w.setTimeout(()=>{
+          if(pending){const run=pending;pending=null;run();}
+          this.port1.onmessage?.();
+        },0);
+      }};
+    }
+  };
+}
+
+test('lexical selection sync stops when focus leaves the editor before dispatch',async()=>{
+  const {w,lexical,selectAll}=lexicalFixture('<input id="other" value="keep">');
+  lexical.textContent='old';
+  const other=w.document.querySelector('#other');
+  waitDuringNextTask(w,()=>{other.focus();});
+  w.document.execCommand=(command,_ui,value)=>{
+    if(command==='selectAll') return selectAll();
+    if(command==='insertText') {
+      const el=w.document.activeElement;
+      if(el===lexical) lexical.textContent=value;
+      else if(el && el.tagName==='INPUT') el.value=value;
+      else if(el) el.textContent=value;
+      return true;
+    }
+    return true;
+  };
+  const s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+  const r=await w.__astraBrowserPage('fill',{ref:s.elements.find(e=>e.name==='Lexical').ref,text:''});
+  assert.equal(r.status,'stale_snapshot');
+  assert.equal(other.value,'keep');
+  assert.equal(lexical.textContent,'old');
+  w.close();
+});
+
+test('lexical selection sync stops for invalidate even with a css selector',async()=>{
+  const {w,lexical,selectAll}=lexicalFixture();
+  lexical.textContent='old';
+  waitDuringNextTask(w,()=>{w.__astraBrowserPage('invalidate',{});});
+  w.document.execCommand=(command,_ui,value)=>{
+    if(command==='selectAll') return selectAll();
+    if(command==='insertText') {lexical.textContent=value;return true;}
+    return true;
+  };
+  lexical.addEventListener('paste',(event)=>{
+    event.preventDefault();lexical.textContent=event.clipboardData.getData('text/plain');
+  });
+  const r=await w.__astraBrowserPage('fill',{selector:'#lexical',text:'new'});
+  assert.equal(r.status,'stale_snapshot');
+  assert.equal(lexical.textContent,'old');
+  w.close();
+});
+
+test('lexical selection sync rechecks writability after waiting',async()=>{
+  const {w,lexical,selectAll}=lexicalFixture();
+  lexical.textContent='old';
+  waitDuringNextTask(w,()=>{lexical.setAttribute('aria-readonly','true');});
+  w.document.execCommand=(command,_ui,value)=>{
+    if(command==='selectAll') return selectAll();
+    if(command==='insertText') {lexical.textContent=value;return true;}
+    return true;
+  };
+  lexical.addEventListener('paste',(event)=>{
+    event.preventDefault();lexical.textContent=event.clipboardData.getData('text/plain');
+  });
+  const r=await w.__astraBrowserPage('fill',{selector:'#lexical',text:'new'});
+  assert.equal(r.status,'error');
+  assert.match(r.message,/readonly/);
+  assert.equal(lexical.textContent,'old');
+  w.close();
+});
+
+test('lexical trailing line break reads back and is replaced completely',async()=>{
+  const {w,lexical,selectAll}=lexicalFixture();
+  let inner='',content='';
+  Object.defineProperty(lexical,'innerText',{configurable:true,get(){return inner;}});
+  const render=text=>{
+    content=text;
+    inner=text===''?'\n':text.endsWith('\n')?text+'\n':text;
+    const block=w.document.createElement('p');
+    const parts=text.split('\n');
+    for(const [index,part] of parts.entries()) {
+      if(index>0) block.append(w.document.createElement('br'));
+      if(part!=='') {
+        const span=w.document.createElement('span');
+        span.setAttribute('data-lexical-text','true');span.textContent=part;block.append(span);
+      }
+    }
+    if(text==='' || text.endsWith('\n')) {
+      const br=w.document.createElement('br');br.setAttribute('data-lexical-managed-linebreak','true');block.append(br);
+    }
+    lexical.replaceChildren(block);
+  };
+  render('');
+  const commands=[];
+  w.document.execCommand=(command,_ui,value)=>{
+    commands.push(command);
+    if(command==='selectAll') return selectAll();
+    if(command==='insertText') {render(value);return true;}
+    if(command==='insertHTML') {render(String(value));return true;}
+    return true;
+  };
+  lexical.addEventListener('paste',(event)=>{
+    event.preventDefault();render(event.clipboardData.getData('text/plain'));
+  });
+  let s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+  let r=await w.__astraBrowserPage('fill',{ref:s.elements[0].ref,text:'a\nb\n'});
+  assert.equal(r.verified,true,JSON.stringify(r));
+  assert.equal(r.value,'a\nb\n');
+  assert.equal(content,'a\nb\n');
+  assert.deepEqual(commands,['selectAll']);
+  s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+  r=await w.__astraBrowserPage('fill',{ref:s.elements[0].ref,text:'replacement'});
+  assert.equal(r.verified,true,JSON.stringify(r));
+  assert.equal(r.value,'replacement');
+  assert.equal(content,'replacement');
+  assert.deepEqual(commands,['selectAll','selectAll']);
+  w.close();
+});
+
+test('text node trailing newline uses range selection for replace and clear',async()=>{
+  const {w,lexical}=lexicalFixture();
+  const block=w.document.createElement('p');
+  const span=w.document.createElement('span');
+  span.setAttribute('data-lexical-text','true');
+  const textNode=w.document.createTextNode('a\nb\n');
+  span.append(textNode);block.append(span);lexical.replaceChildren(block);
+  const commands=[];
+  const bounds=()=>{
+    const selection=w.document.getSelection();
+    const range=selection && selection.rangeCount?selection.getRangeAt(0):null;
+    if(range && range.startContainer===textNode) return [range.startOffset,range.endOffset];
+    return [0,textNode.data.length];
+  };
+  w.document.execCommand=(command,_ui,value)=>{
+    commands.push(command);
+    const el=w.document.activeElement;
+    const selection=w.document.getSelection();
+    if(command==='selectAll') {
+      const range=w.document.createRange();
+      if(el===lexical && textNode.data.endsWith('\n')) {
+        // Chromium select-all stops before a trailing newline stored in text.
+        range.setStart(textNode,0);range.setEnd(textNode,textNode.data.length-1);
+      } else range.selectNodeContents(el);
+      selection.removeAllRanges();selection.addRange(range);
+      return true;
+    }
+    if(command==='insertText' && el===lexical) {
+      const [start,end]=bounds();
+      textNode.data=textNode.data.slice(0,start)+value+textNode.data.slice(end);
+      return true;
+    }
+    return true;
+  };
+  lexical.addEventListener('paste',(event)=>{
+    event.preventDefault();
+    const text=event.clipboardData.getData('text/plain');
+    const [start,end]=bounds();
+    textNode.data=textNode.data.slice(0,start)+text+textNode.data.slice(end);
+  });
+  let s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+  let r=await w.__astraBrowserPage('fill',{ref:s.elements[0].ref,text:'replacement'});
+  assert.equal(r.verified,true,JSON.stringify(r));
+  assert.equal(r.value,'replacement');
+  assert.equal(textNode.data,'replacement');
+  assert.deepEqual(commands,[]);
+  textNode.data='xyz\n';
+  s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+  r=await w.__astraBrowserPage('fill',{ref:s.elements[0].ref,text:''});
+  assert.equal(r.verified,true,JSON.stringify(r));
+  assert.equal(r.value,'');
+  assert.equal(textNode.data,'');
+  assert.deepEqual(commands,['insertText']);
+  textNode.data='plain';
+  s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+  r=await w.__astraBrowserPage('fill',{ref:s.elements[0].ref,text:'next'});
+  assert.equal(r.verified,true,JSON.stringify(r));
+  assert.equal(r.value,'next');
+  assert.equal(textNode.data,'next');
+  assert.deepEqual(commands,['insertText','selectAll']);
+  w.close();
+});
+
+test('lexical selection sync stops if the selection shrinks during the wait',async()=>{
+  const {w,lexical,selectAll}=lexicalFixture();
+  lexical.textContent='original';
+  waitDuringNextTask(w,()=>{
+    const range=w.document.createRange();
+    range.setStart(lexical.firstChild,0);range.setEnd(lexical.firstChild,3);
+    const selection=w.document.getSelection();
+    selection.removeAllRanges();selection.addRange(range);
+  });
+  w.document.execCommand=(command,_ui,value)=>{
+    const el=w.document.activeElement;
+    if(command==='selectAll') return selectAll();
+    if(command==='insertText' && el===lexical) {
+      const selection=w.document.getSelection();
+      const range=selection.rangeCount?selection.getRangeAt(0):null;
+      if(range && range.startContainer.nodeType===3) {
+        const node=range.startContainer;
+        node.data=node.data.slice(0,range.startOffset)+value+node.data.slice(range.endOffset);
+      } else lexical.textContent=value;
+      return true;
+    }
+    return true;
+  };
+  const s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+  const r=await w.__astraBrowserPage('fill',{ref:s.elements[0].ref,text:''});
+  assert.equal(r.status,'stale_snapshot');
+  assert.equal(lexical.textContent,'original');
+  w.close();
+});
+
+test('lexical selection stops when the page cancels selectstart',async()=>{
+  for(const action of ['clear','replace']) {
+    const {w,lexical}=lexicalFixture();
+    lexical.textContent='original';
+    w.document.addEventListener('selectstart',event=>{event.preventDefault();},true);
+    w.document.execCommand=(command,_ui,value)=>{
+      const el=w.document.activeElement;
+      const selection=w.document.getSelection();
+      if(command==='selectAll') {
+        const range=w.document.createRange();
+        range.setStart(lexical.firstChild,0);range.setEnd(lexical.firstChild,3);
+        selection.removeAllRanges();selection.addRange(range);
+        const start=new w.Event('selectstart',{bubbles:true,cancelable:true});
+        lexical.dispatchEvent(start);
+        // Chromium still reports true even when a page canceled selectstart.
+        if(start.defaultPrevented) return true;
+        range.selectNodeContents(el);
+        selection.removeAllRanges();selection.addRange(range);
+        return true;
+      }
+      if(command==='insertText' && el===lexical) {
+        const range=selection.rangeCount?selection.getRangeAt(0):null;
+        if(range && range.startContainer.nodeType===3) {
+          const node=range.startContainer;
+          node.data=node.data.slice(0,range.startOffset)+value+node.data.slice(range.endOffset);
+        } else lexical.textContent=value;
+        return true;
+      }
+      return true;
+    };
+    lexical.addEventListener('paste',event=>{
+      event.preventDefault();
+      const text=event.clipboardData.getData('text/plain');
+      const selection=w.document.getSelection();
+      const range=selection.rangeCount?selection.getRangeAt(0):null;
+      if(range && range.startContainer.nodeType===3) {
+        const node=range.startContainer;
+        node.data=node.data.slice(0,range.startOffset)+text+node.data.slice(range.endOffset);
+      } else lexical.textContent=text;
+    });
+    const r=await w.__astraBrowserPage('fill',{selector:'#lexical',text:action==='clear'?'':'NEW'});
+    assert.equal(r.status,'stale_snapshot');
+    assert.equal(lexical.textContent,'original');
+    w.close();
+  }
+});
+
 test('concurrent helper fills serialize and revoke queued refs',async()=>{
   const w=fixture('<input id=a><input id=b>');
   const s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
@@ -876,7 +1227,24 @@ test('snapshot advertises code editor and pointer click support',async t=>{
   const w=fixture('');t.after(()=>w.close());
   const {capabilities}=await w.__astraBrowserPage('snapshot');
   assert.deepEqual([capabilities.codeEditor,capabilities.pointerClick],[true,true]);
-  assert.ok(capabilities.pageVersion>=16);
+  assert.ok(capabilities.pageVersion>=19);
+});
+
+test('page helper replaces a version 18 script in the same document',async()=>{
+  const w=fixture('<input id="a">');
+  w.__astraBrowserPageVersion=18;
+  let invalidated=false;
+  const previous=w.__astraBrowserPage;
+  w.__astraBrowserPage=(operation,args)=>{
+    if(operation==='invalidate') invalidated=true;
+    return previous(operation,args);
+  };
+  const source=path.join(__dirname,'../browser-control-extension/page.js');
+  w.eval(fs.readFileSync(source,'utf8'));
+  assert.equal(invalidated,true);
+  const s=await w.__astraBrowserPage('snapshot',{scope:'editable'});
+  assert.ok(s.capabilities.pageVersion>=19);
+  w.close();
 });
 
 test('pointer hit uses the target shadow root and follows hosts for inside hits',async t=>{

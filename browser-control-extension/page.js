@@ -1,7 +1,7 @@
 /* Inject only into an isolated world. No page-supplied code is evaluated. */
 (() => {
   'use strict';
-  const VERSION = 16;
+  const VERSION = 19;
   if (globalThis.__astraBrowserPageVersion === VERSION) return;
   globalThis.__astraBrowserPage?.('invalidate', {});
   globalThis.__astraBrowserPageVersion = VERSION;
@@ -82,7 +82,17 @@
       // TinyMCE represents an empty editor with a single bogus BR in a block.
       const placeholder=el.querySelector('br[data-mce-bogus]');
       if(placeholder && !el.textContent && el.querySelectorAll('br').length===1 && el.children.length===1) return '';
-      return (el.innerText ?? el.textContent).replace(/\r\n?/g,'\n');
+      let text=(el.innerText ?? el.textContent).replace(/\r\n?/g,'\n');
+      if(el.getAttribute('data-lexical-editor')==='true') {
+        // Lexical appends a managed line-break placeholder inside the last block
+        // for caret placement; innerText reports it as one extra trailing newline.
+        const block=el.lastElementChild;
+        let node=block?block.lastChild:el.lastChild;
+        while(node && node.nodeType===3 && node.textContent==='') node=node.previousSibling;
+        if(node && node.nodeType===1 && node.matches('br[data-lexical-managed-linebreak="true"]') && text.endsWith('\n'))
+          text=text.slice(0,-1);
+      }
+      return text;
     }
     return (el.value ?? el.innerText ?? el.textContent ?? '').replace(/\r\n?/g,'\n');
   }
@@ -458,6 +468,43 @@
       port2.postMessage(null);
     });
   }
+  function selectEditableContents(el) {
+    // Selection belongs to this exact Document. This does not activate the tab,
+    // browser window or system clipboard, unlike OS keyboard/paste fallbacks.
+    el.focus({preventScroll:true});
+    if(el.getRootNode().activeElement!==el) throw new Error('Editor refused internal focus');
+    const selection=el.ownerDocument.getSelection(), range=el.ownerDocument.createRange();
+    range.selectNodeContents(el);selection.removeAllRanges();selection.addRange(range);
+  }
+  function selectLexicalContents(el) {
+    // Some editors store newlines inside text nodes. Chromium's select-all stops
+    // before such a trailing newline. Standard Lexical uses line-break elements
+    // plus a trailing managed placeholder, where select-all is the complete
+    // selection and Range.selectNodeContents resolves short.
+    const doc=el.ownerDocument;
+    const walker=doc.createTreeWalker?.(el,4);
+    let lastText=null,node;
+    if(walker) while((node=walker.nextNode())) if(node.nodeValue) lastText=node;
+    let selectStart=null;
+    const captureSelectStart=event=>{selectStart=event;};
+    doc.addEventListener('selectstart',captureSelectStart,true);
+    try {
+      if(lastText && lastText.nodeValue.endsWith('\n')) {
+        selectEditableContents(el);
+      } else {
+        el.focus({preventScroll:true});
+        if(el.getRootNode().activeElement!==el) throw new Error('Editor refused internal focus');
+        if(typeof doc.execCommand!=='function') throw new Error('Native contenteditable selection unavailable');
+        doc.execCommand('selectAll');
+      }
+    } finally {
+      doc.removeEventListener('selectstart',captureSelectStart,true);
+    }
+    // Chromium can report a successful command even when the page canceled
+    // selectstart and left an earlier local selection in place.
+    if(selectStart?.defaultPrevented)
+      throw failure('stale_snapshot','The page canceled editor selection; observe again and do not write');
+  }
   function pasteEditor({root,proxy},text) {
     const view=proxy.ownerDocument.defaultView;
     const mac=/Mac|iPhone|iPad|iPod/.test(view.navigator.platform);
@@ -748,6 +795,36 @@
           throw failure('stale_snapshot','Click target changed since observation; request a fresh snapshot');
         pointer=clickPoint(el);
       }
+      const lexicalContentEditable=filling && !editor && contentEditable(el) &&
+        el.getAttribute('data-lexical-editor')==='true';
+      if(lexicalContentEditable) {
+        // Lexical reconciles its model from the DOM selection on selectionchange.
+        // Let that task run, then recheck control, target, writability, focus and
+        // selection before dispatching any input into the editor.
+        selectLexicalContents(el);
+        const selected=el.ownerDocument.getSelection();
+        const selectedAnchor=selected?.anchorNode,selectedAnchorOffset=selected?.anchorOffset;
+        const selectedFocus=selected?.focusNode,selectedFocusOffset=selected?.focusOffset;
+        await nextTask();
+        if(generation!==writeGeneration)
+          throw failure('stale_snapshot','Control changed while selecting editor contents; observe again');
+        if(!validTarget(target) || (ref && refs.get(ref)!==target))
+          throw failure('stale_snapshot','Target changed while selecting editor contents; observe again');
+        if(disabled(el)) throw new Error('Target is disabled');
+        if(!visible(el)) throw new Error('Target is not visible');
+        if(el.readOnly || el.getAttribute('aria-readonly')==='true') throw new Error('Target is readonly');
+        if(!editable(el)) throw new Error('Target is not editable');
+        if(el.getRootNode().activeElement!==el)
+          throw failure('stale_snapshot','Focus left the editor while waiting for selection sync; observe again');
+        const selection=el.ownerDocument.getSelection();
+        if(!selection || selection.rangeCount!==1 || !el.contains(selection.anchorNode) || !el.contains(selection.focusNode))
+          throw failure('stale_snapshot','Selection left the editor while waiting for selection sync; observe again');
+        if(selection.anchorNode!==selectedAnchor || selection.anchorOffset!==selectedAnchorOffset ||
+           selection.focusNode!==selectedFocus || selection.focusOffset!==selectedFocusOffset)
+          throw failure('stale_snapshot','Selection changed while waiting for selection sync; observe again');
+        if(value(el)!=='' && selection.isCollapsed)
+          throw failure('stale_snapshot','Editor selection was lost while waiting for selection sync; observe again');
+      }
       // No replay is safe after this boundary, including event-handler exceptions.
       dispatched=true;
       if(pointer) dispatchClick(target,pointer);
@@ -756,18 +833,28 @@
         pasteEditor(editor,expected);
       }
       else if(filling && contentEditable(el)) {
-        // Selection belongs to this exact Document. This does not activate the tab,
-        // browser window or system clipboard, unlike OS keyboard/paste fallbacks.
-        el.focus({preventScroll:true});
-        if(el.getRootNode().activeElement!==el) throw new Error('Editor refused internal focus');
-        const selection=el.ownerDocument.getSelection(), range=el.ownerDocument.createRange();
-        range.selectNodeContents(el);selection.removeAllRanges();selection.addRange(range);
-        if(typeof el.ownerDocument.execCommand!=='function') throw new Error('Native contenteditable insertion unavailable');
-        // insertText turns newlines into separate paragraphs in TinyMCE. Encode
-        // plain text as HTML with explicit line breaks, never accept raw markup.
-        const text=args.text.replace(/\r\n?/g,'\n');
-        const html=text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\n/g,'<br>');
-        el.ownerDocument.execCommand(text ? 'insertHTML' : 'delete',false,html+(text.endsWith('\n')?'<br>':''));
+        if(lexicalContentEditable) {
+          // Lexical cancels beforeinput insertHTML and drops newlines from a
+          // native insertText command. Route plain text through its own paste
+          // handling after the selection has synced above.
+          if(expected) {
+            if(typeof view.ClipboardEvent!=='function' || typeof view.DataTransfer!=='function')
+              throw new Error('Lexical paste requires ClipboardEvent and DataTransfer');
+            const data=new view.DataTransfer();
+            data.setData('text/plain',expected);
+            el.dispatchEvent(new view.ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true,composed:true}));
+          } else {
+            if(typeof el.ownerDocument.execCommand!=='function') throw new Error('Native contenteditable insertion unavailable');
+            el.ownerDocument.execCommand('insertText',false,'');
+          }
+        } else {
+          selectEditableContents(el);
+          if(typeof el.ownerDocument.execCommand!=='function') throw new Error('Native contenteditable insertion unavailable');
+          // insertText turns newlines into separate paragraphs in TinyMCE. Encode
+          // plain text as HTML with explicit line breaks, never accept raw markup.
+          const html=expected.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\n/g,'<br>');
+          el.ownerDocument.execCommand(expected ? 'insertHTML' : 'delete',false,html+(expected.endsWith('\n')?'<br>':''));
+        }
         el.dispatchEvent(new view.Event('change',{bubbles:true,composed:true}));
         el.blur();
       } else {

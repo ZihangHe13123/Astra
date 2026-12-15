@@ -390,8 +390,19 @@ The refusal reads:
 
 Native input setters dispatch input/change. Ordinary contenteditable insertion uses the
 selected element's own document selection and native editing command with escaped
-plain text and explicit line breaks; it does not use TinyMCE.activeEditor, global
-paste, OS keyboard input, browser activation or debugger focus emulation. The
+plain text and explicit line breaks.
+
+For Lexical editors (`data-lexical-editor="true"`), the helper selects the editor
+contents with the document's select-all command. If the last text node ends in a
+newline, it uses `Range.selectNodeContents` to include that newline. If the page
+cancels `selectstart`, the helper returns `stale_snapshot` before writing.
+After Lexical synchronizes its selection, the helper rechecks control generation,
+the target, focus, selection ownership and endpoints, and whether the editor
+is writable. It sends plain text in a paste event to preserve line breaks.
+When reading back the value, it excludes Lexical's trailing placeholder.
+
+Neither path uses TinyMCE.activeEditor, global paste, OS keyboard
+input, browser activation or debugger focus emulation. The
 page can require internal element focus even when the tab and Edge are background.
 A successful `verified` result means the target value matched after the write,
 not that a server saved it. Always check the app's save state or response separately.
