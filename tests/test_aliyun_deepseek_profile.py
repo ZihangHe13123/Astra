@@ -20,7 +20,7 @@ def endpoint(monkeypatch, tmp_path):
             32_768, api_key_env="QWEN38_API_KEY", capabilities=frozenset({"streaming"}),
         ), inferred=True,
     )
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: (endpoint,))
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: (endpoint,))
     return endpoint
 
 

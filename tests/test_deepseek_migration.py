@@ -19,7 +19,7 @@ def isolated_config(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_MODELS_FILE", str(models.DEFAULT_MODELS_PATH))
     monkeypatch.setenv("AGENT_USER_MODELS_FILE", str(tmp_path / "models.yaml"))
     monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: ())
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: ())
 
 
 def test_bundled_deepseek_profiles():
@@ -132,7 +132,7 @@ def test_discovery_deduplicates_retired_official_models_and_keeps_pro(monkeypatc
     endpoint = model_catalog.ProviderEndpoint(
         "deepseek", "DeepSeek", models.model_profiles()["deepseek-flash"],
     )
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: (endpoint,))
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: (endpoint,))
 
     class Client:
         def __init__(self, **kwargs): pass

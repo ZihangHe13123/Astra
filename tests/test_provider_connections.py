@@ -18,7 +18,7 @@ def endpoint(monkeypatch):
     profile = ModelProfile("https://provider.example/v1", 32768, api_key_env="",
                            api_key_resolver=lambda: "secret-one", capabilities=frozenset({"streaming"}))
     endpoint = ProviderEndpoint("sample", "Sample", profile, inferred=True)
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: (endpoint,))
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: (endpoint,))
     monkeypatch.setattr(model_catalog, "model_profiles", lambda: {})
     return endpoint
 
@@ -159,7 +159,7 @@ def test_rich_metadata_filters_non_chat_and_preserves_tools_vision(endpoint):
 
 def test_provider_only_refresh_and_offline_startup(endpoint, monkeypatch):
     other = replace(endpoint, id="other", profile=replace(endpoint.profile, base_url="https://other.example/v1"))
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: (endpoint, other))
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: (endpoint, other))
     requests = []
     def handler(request):
         requests.append(str(request.url))

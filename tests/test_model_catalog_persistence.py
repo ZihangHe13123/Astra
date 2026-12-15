@@ -30,7 +30,7 @@ def test_rebuilds_persisted_dynamic_model_from_configured_provider(monkeypatch):
             capabilities=frozenset({"tools", "vision", "streaming"}),
         ),
     )
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: (endpoint,))
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: (endpoint,))
     monkeypatch.setattr(model_catalog, "model_profiles", lambda: {})
 
     entry = ModelCatalog((), {}).resolve_persisted("omlx::last-live-model")
@@ -55,7 +55,7 @@ def test_rebuilds_persisted_local_omlx_model_without_live_discovery(monkeypatch)
         ),
     )
     monkeypatch.delenv("OMLX_API_KEY", raising=False)
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: (endpoint,))
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: (endpoint,))
     monkeypatch.setattr(
         model_catalog,
         "model_profiles",
@@ -89,7 +89,7 @@ def test_configured_local_omlx_model_preserves_settings_key_resolver(monkeypatch
         ),
     )
     monkeypatch.delenv("OMLX_API_KEY", raising=False)
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: (endpoint,))
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: (endpoint,))
     monkeypatch.setattr(
         model_catalog,
         "model_profiles",
@@ -108,7 +108,7 @@ def test_configured_local_omlx_model_preserves_settings_key_resolver(monkeypatch
 
 
 def test_rejects_persisted_dynamic_model_when_provider_was_removed(monkeypatch):
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: ())
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: ())
 
     assert ModelCatalog((), {}).resolve_persisted("removed::old-model") is None
 
@@ -121,7 +121,7 @@ def test_migrates_legacy_configured_selection_to_provider_specific_source(monkey
         catalog_provider="qwen38",
         provider_label="Qwen 3.8 API",
     )
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: ())
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: ())
     monkeypatch.setattr(
         model_catalog,
         "model_profiles",
@@ -162,14 +162,22 @@ def test_configured_catalog_never_requires_live_provider_discovery(monkeypatch):
         context_limit=131_072,
         model_id="saved-model",
     )
-    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda: (endpoint,))
-    monkeypatch.setattr(model_catalog, "model_profiles", lambda: {"saved-model": profile})
+    monkeypatch.setattr(model_catalog, "provider_endpoints", lambda **_: (endpoint,))
+    reads = []
+
+    def profiles():
+        reads.append(None)
+        return {"saved-model": profile}
+
+    monkeypatch.setattr(model_catalog, "model_profiles", profiles)
+    monkeypatch.setattr(model_catalog.model_cache, "read_cache", lambda endpoint: ([{"id": "cached-model"}], 1.0))
 
     catalog = configured_model_catalog()
 
     assert catalog.errors == {}
-    assert [entry.key for entry in catalog.entries] == ["local::saved-model"]
+    assert [entry.key for entry in catalog.entries] == ["local::saved-model", "local::cached-model"]
     assert catalog.entries[0].profile.context_limit == 131_072
+    assert len(reads) == 1
 
 
 def test_configured_deepseek_vision_selection_resolves_offline(monkeypatch, tmp_path):
