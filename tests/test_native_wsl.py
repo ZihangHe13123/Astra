@@ -227,6 +227,59 @@ def test_wsl_list_failure_preserves_the_active_backend_and_saved_choice(tmp_path
         asyncio.run(router.close())
 
 
+def test_real_wsl_switch_releases_only_the_inactive_verifier(windows_native):
+    from agent.sandbox.local import LocalSandbox
+    from agent.sandbox.router import SandboxRouter
+
+    root, bind = windows_native
+    for index in range(10):
+        (root / "src" / str(index)).mkdir(parents=True)
+    local = LocalSandbox(workdir=str(root))
+    with bind(root) as (native, _):
+        router = SandboxRouter(
+            local, local_factory=lambda: local, native_factory=lambda: native,
+            docker_factory=lambda: pytest.fail("Unexpected Docker fallback"),
+        )
+
+        def cannot_save(_):
+            raise OSError("fixture settings are read-only")
+
+        first = native._wsl_verifier
+        with pytest.raises(OSError, match="read-only"):
+            router.switch("native", persist=cannot_save)
+        assert first.process.poll() is not None and router.current is local
+        router.switch("native")
+        active = native._wsl_verifier
+        assert native._windows_inventory.branches
+        with pytest.raises(OSError, match="read-only"):
+            router.switch("off", persist=cannot_save)
+        assert router.current is native and active.process.poll() is None
+        router.switch("off")
+        assert router.current is local and active.process.poll() is not None
+        assert not native._windows_inventory.branches
+
+
+def test_real_wsl_pending_supervisor_rejects_new_protected_file(windows_native):
+    from agent.runtime.process_supervisor import _sandbox_from_spec
+
+    root, bind = windows_native
+    for index in range(10):
+        (root / "src" / str(index)).mkdir(parents=True)
+    with bind(root) as (native, _):
+        pending = _sandbox_from_spec({"sandbox": native.supervisor_spec()})
+        rules = root / "src/9/AGENTS.md"
+        rules.write_text("keep rules", encoding="utf-8")
+        try:
+            with pytest.raises(ValueError, match="policy changed"):
+                asyncio.run(pending.execute_shell("touch stale"))
+            assert not (root / "stale").exists()
+            assert str(rules) in native.ensure_available().readonly
+            denied = asyncio.run(native.execute_python("open('src/9/AGENTS.md', 'w').write('changed')"))
+            assert denied["exit_code"] != 0 and rules.read_text(encoding="utf-8") == "keep rules", denied
+        finally:
+            asyncio.run(pending.close())
+
+
 def test_real_windows_drive_workspace_python_and_supervisor(windows_native):
     root, bind = windows_native
     with bind(root) as (native, reg):

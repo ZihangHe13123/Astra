@@ -62,10 +62,10 @@ def wsl_binary():
 def selected_distro():
     if sys.platform != "win32":
         return ""
-    from agent.runtime.usage import default_settings_path
+    from agent.cli.sandbox_preferences import sandbox_settings_path
 
     try:
-        preferences = json.loads(default_settings_path().read_text(encoding="utf-8-sig"))
+        preferences = json.loads(sandbox_settings_path().read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         preferences = {}
     configured = preferences.get("native_wsl_distro") if isinstance(preferences, dict) else None

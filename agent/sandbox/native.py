@@ -66,13 +66,16 @@ class NativeSandbox(LocalSandbox):
             self._windows_inventory.clear()
         self._verified = None
 
-    async def close(self):
-        def release():
+    def release_verifier(self):
+        # Running jobs have independent controllers. Only the read-only
+        # verifier and the NTFS watches belong to the selected mode.
+        if self._windows_inventory is not None:
             with self._probe_lock:
                 self._release_verifier()
 
+    async def close(self):
         if self._windows_inventory is not None:
-            await asyncio.to_thread(release)
+            await asyncio.to_thread(self.release_verifier)
         await super().close()
 
     @staticmethod
