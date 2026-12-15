@@ -96,15 +96,8 @@ export function sourceLabel(source: string) {
   return SOURCES[source] || "对话";
 }
 
-const TOOLS: Record<string, string> = {
-  execute_shell: "执行命令", execute_python: "运行 Python", write_file: "写文件", edit_file: "改文件", apply_patch: "改文件",
-  computer_act: "操作电脑", computer_focus: "切换应用", browser_click: "点击网页", browser_fill: "填写网页", browser_type: "网页输入",
-  channel_send_file: "发送文件", memory: "改记忆", jobs: "定时任务", doc_edit: "编辑文档", skill_manage: "改技能",
-};
-
-export function toolLabel(name: string) {
-  return TOOLS[name] || name;
-}
+/** A tool by the name the whole app gives it. */
+export { toolLabel } from "@astra/ui-core/display-names";
 
 /** Entries grouped by day, newest first, as the activity page lists them. */
 export function groupByDay<T extends { time: number }>(entries: T[], now = Date.now()) {

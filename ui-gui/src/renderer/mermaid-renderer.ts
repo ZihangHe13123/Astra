@@ -8,6 +8,15 @@ const MAX_PENDING = 16;
 const MAX_CACHE_ENTRIES = 16;
 const MAX_CACHE_CHARS = 2_000_000;
 export type MermaidTheme = "light" | "dark";
+/** The app theme's own colours for a diagram: what it stands on, its nodes, its text, its lines and its node borders. */
+export type MermaidColors = { background: string; node: string; text: string; line: string; border: string };
+const COLOR_FIELDS = ["background", "node", "text", "line", "border"] as const;
+const HEX_COLOR = /^#[0-9a-f]{6}$/iu;
+/** Colours reach Mermaid's stylesheet, so only a whole set of plain hex colours is taken; anything else draws in a stock theme. */
+export function checkedMermaidColors(colors: Partial<MermaidColors> | undefined): MermaidColors | undefined {
+  if (!colors || !COLOR_FIELDS.every(field => typeof colors[field] === "string" && HEX_COLOR.test(colors[field]!))) return undefined;
+  return Object.fromEntries(COLOR_FIELDS.map(field => [field, colors[field]!.toLowerCase()])) as MermaidColors;
+}
 class MermaidRenderError extends Error {}
 export function mermaidErrorMessage(error: unknown): string {
   return error instanceof MermaidRenderError ? error.message : "图表暂时无法显示，请检查源码后重试。";
@@ -31,10 +40,20 @@ export function checkedMermaidSource(source: string): string {
   return source;
 }
 
-export function mermaidConfig(theme: MermaidTheme): MermaidConfig {
+export function mermaidConfig(theme: MermaidTheme, colors?: Partial<MermaidColors>): MermaidConfig {
+  const own = checkedMermaidColors(colors);
   return {
     startOnLoad: false, securityLevel: "strict", suppressErrorRendering: true,
-    theme: theme === "dark" ? "dark" : "default", layout: "dagre",
+    theme: own ? "base" : theme === "dark" ? "dark" : "default", layout: "dagre",
+    // Drawn in the app's theme: nodes on the page colour with the theme's border, quiet lines, and labels that read on the block.
+    ...(own ? { themeVariables: {
+      darkMode: theme === "dark", background: own.background, fontSize: "14px",
+      primaryColor: own.node, primaryTextColor: own.text, primaryBorderColor: own.border,
+      secondaryColor: own.background, secondaryTextColor: own.text, secondaryBorderColor: own.line,
+      tertiaryColor: own.background, tertiaryTextColor: own.text, tertiaryBorderColor: own.line,
+      lineColor: own.line, textColor: own.text, titleColor: own.text, edgeLabelBackground: own.background,
+      noteBkgColor: own.node, noteTextColor: own.text, noteBorderColor: own.line,
+    } } : {}),
     htmlLabels: false, maxTextSize: MAX_MERMAID_SOURCE, maxEdges: 300,
     fontFamily: "sans-serif", flowchart: { htmlLabels: false },
     secure: ["secure", "securityLevel", "startOnLoad", "maxTextSize", "maxEdges",
@@ -120,9 +139,10 @@ export function createMermaidRenderer(dependencies: RendererDependencies) {
   let cacheChars = 0;
   const cache = new Map<string, string>();
   const pending = new Map<string, Promise<string>>();
-  return (source: string, theme: MermaidTheme): Promise<string> => {
+  return (source: string, theme: MermaidTheme, colors?: Partial<MermaidColors>): Promise<string> => {
     try { checkedMermaidSource(source); } catch (error) { return Promise.reject(error); }
-    const key = `${theme}\n${source}`;
+    const own = checkedMermaidColors(colors);
+    const key = `${theme}${own ? ` ${COLOR_FIELDS.map(field => own[field]).join(" ")}` : ""}\n${source}`;
     const hit = cache.get(key);
     if (hit !== undefined) { cache.delete(key); cache.set(key, hit); return Promise.resolve(hit); }
     const running = pending.get(key);
@@ -130,7 +150,7 @@ export function createMermaidRenderer(dependencies: RendererDependencies) {
     if (pending.size >= MAX_PENDING) return Promise.reject(new MermaidRenderError("图表较多，请稍后重新绘制。"));
     const work = queue.then(async () => {
       const engine = await dependencies.load();
-      engine.initialize(mermaidConfig(theme));
+      engine.initialize(mermaidConfig(theme, own));
       const { svg } = await engine.render(`astra-mermaid-${++sequence}`, source);
       if (svg.length > MAX_MERMAID_SVG) throw new MermaidRenderError("图表较大，请查看源码。");
       const clean = await dependencies.sanitize(svg);

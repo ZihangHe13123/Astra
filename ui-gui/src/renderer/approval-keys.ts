@@ -33,15 +33,23 @@ export function approvalDecision(press: ApprovalKeyPress, place: ApprovalKeyPlac
   return decision && choices.includes(decision) ? decision : undefined;
 }
 
-/** The line under the buttons. Only the oldest pending approval answers the window-wide keys. */
-export function approvalKeyHint(choices: readonly string[], windowKeys: boolean, mac: boolean, card: Record<string, unknown> = {}): string {
+/** The keys that answer a card: the window-wide chords with what each decides, the letters of the focused card, and a note. */
+export type ApprovalKeys = { chords: { keys: string; label: string }[]; letters: string[]; note: string };
+
+/** Only the oldest pending approval answers the window-wide chords. */
+export function approvalKeys(choices: readonly string[], windowKeys: boolean, mac: boolean, card: Record<string, unknown> = {}): ApprovalKeys {
   const command = mac ? "⌘" : "Ctrl";
-  const combined = [["once", `${command} Enter`], ["session", `${command} Shift Enter`], ["deny", `${command} ${mac ? "⌫" : "Backspace"}`]]
-    .filter(([decision]) => choices.includes(decision)).map(([decision, keys]) => `${keys} ${approvalChoiceLabel(decision, card)}`);
+  const chords = !windowKeys ? [] : [["once", `${command} Enter`], ["session", `${command} Shift Enter`], ["deny", `${command} ${mac ? "⌫" : "Backspace"}`]]
+    .filter(([decision]) => choices.includes(decision)).map(([decision, keys]) => ({ keys, label: approvalChoiceLabel(decision, card) }));
   const letters = [["once", "Y"], ["task", "T"], ["session", "A"], ["deny", "N"]].filter(([decision]) => choices.includes(decision)).map(([, letter]) => letter);
-  const release = card.kind === "computer_foreground_takeover" && choices.some(choice => choice !== "deny")
-    ? ["键盘允许须松开按键；若未响应，请点击按钮"] : [];
-  return [...(windowKeys ? combined : []), ...(letters.length ? [`点选卡片后可按 ${letters.join(" / ")}`] : []), ...release].join(" · ");
+  const note = card.kind === "computer_foreground_takeover" && choices.some(choice => choice !== "deny") ? "键盘允许须松开按键；若未响应，请点击按钮" : "";
+  return { chords, letters, note };
+}
+
+/** The line under the buttons, as one sentence. */
+export function approvalKeyHint(choices: readonly string[], windowKeys: boolean, mac: boolean, card: Record<string, unknown> = {}): string {
+  const { chords, letters, note } = approvalKeys(choices, windowKeys, mac, card);
+  return [...chords.map(chord => `${chord.keys} ${chord.label}`), ...(letters.length ? [`点选卡片后可按 ${letters.join(" / ")}`] : []), ...(note ? [note] : [])].join(" · ");
 }
 
 /** Whether the focus is in a field whose text the user would lose or send with the same keys. */

@@ -2,7 +2,7 @@ import { connectionFlow, filterCommands, moveSelection, opensCommandInterface } 
 import { modelConnection } from "./model-connection.js";
 import { names } from "./command-help.js";
 import { approvalPreview, approvalText, MAX_PREVIEW } from "./approval-preview.js";
-import { approvalKeyHint } from "./approval-keys.js";
+import { approvalKeys } from "./approval-keys.js";
 import { bindApprovalKeyboard } from "./approval-keyboard.js";
 import { approvalChoiceLabel, approvalChoices, completeApprovalDraft, consequenceNote, draftLabels } from "@astra/ui-core/approval-choices";
 import { escapeApprovalDisplayText } from "@astra/ui-core/approval-display";
@@ -242,9 +242,11 @@ export function Approval({ event, send, windowKeys = false }: { event: UIEvent; 
     detach.current = card ? bindApprovalKeyboard(card, () => latest.current) : undefined;
   }, [event.request_id, event.kind, globalKeys]);
   const mac = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
+  const keys = approvalKeys(choices, globalKeys, mac, event);
+  const caps = (text: string) => text.split(" ").map((key, index) => <React.Fragment key={index}>{index > 0 && " "}<kbd>{key}</kbd></React.Fragment>);
   // Escape controls *and* literal backslashes distinctly; preserve body line breaks and whitespace.
   const fieldText = (s: string) => escapeApprovalDisplayText(s.replaceAll("\\", "\\\\")).replaceAll("\u2028", "\\u{2028}").replaceAll("\u2029", "\\u{2029}");
-  return <section ref={bind} className={`approval interactive-card${note ? " consequential" : ""}`} tabIndex={0} aria-label={`需要你的许可：${preview.title}`}><span className="eyebrow">{hasDraft ? "要发出去的内容" : "需要你的许可"}{event.channel ? `：来自${CHANNEL_NAMES[event.channel] ?? event.channel}的对话` : ""}</span><h3>{preview.title}</h3>
+  return <section ref={bind} className={`approval interactive-card${note ? " consequential" : ""}`} tabIndex={0} aria-label={`需要你的许可：${preview.title}`}><span className="eyebrow">{hasDraft ? "要发出去的内容" : "需要你的许可"}{event.channel ? `：来自${CHANNEL_NAMES[event.channel] ?? event.channel}的对话` : ""}</span><h3>{preview.title}{preview.subject && <code className="approval-subject">{preview.subject}</code>}</h3>
     {note && <p className="approval-consequence" role="note">{note}</p>}
     {event.kind === "computer_foreground_takeover" && event.arguments?.present_result === true &&
       <p>仅限本次操作：成功后将结果窗口保留在前台。</p>}
@@ -255,14 +257,19 @@ export function Approval({ event, send, windowKeys = false }: { event: UIEvent; 
         <p key={k}><strong>{draftLabels[k]}：</strong>{fieldText(draft[k])}</p>)}
       <pre className="draft-text">{draft.text.split("\n").map(fieldText).join("\n")}</pre>
     </div>}
-    <p>{preview.explanationLabel}：{preview.explanation}</p>
+    {preview.explanation && <p>{preview.explanationLabel}：{preview.explanation}</p>}
     {preview.summary && <p>{preview.summary}</p>}
-    <p className="small muted">{preview.targetLabel}</p><pre>{preview.target}</pre>
+    {preview.target && <><p className="small muted approval-label">{preview.targetLabel}</p><pre>{preview.target}</pre></>}
     <dl className="approval-facts">{preview.facts.map(fact => <React.Fragment key={fact.label}><dt>{fact.label}</dt><dd>{fact.value}</dd></React.Fragment>)}</dl>
-    <details><summary>查看后端提供的审批详情</summary><pre>{preview.details}</pre></details>
-    <div className="actions">{choices.map((decision: string) => <button key={decision} data-approval-choice={decision} disabled={pending} className={decision === "once" ? "primary" : ""} onClick={() => decide(decision)}>{approvalChoiceLabel(decision, event)}</button>)}</div>
+    <details><summary>查看原始审批数据</summary><pre>{preview.details}</pre></details>
+    <div className="actions">{choices.map((decision: string) => <button key={decision} data-approval-choice={decision} disabled={pending} className={decision === "once" ? "primary" : decision === "deny" ? "deny" : ""} onClick={() => decide(decision)}>{approvalChoiceLabel(decision, event)}</button>)}</div>
     {choices.includes("always") && <p className="small muted">「以后都允许」：你已多次批准这类操作，点了之后同类请求不再问，可以在审批设置里随时删除。</p>}
-    <p className="approval-keys small muted">{approvalKeyHint(choices, globalKeys, mac, event)}</p>
+    {/* The same sentence as before, its keys drawn as key caps. */}
+    <p className="approval-keys small muted">{[
+      ...keys.chords.map(chord => <React.Fragment key={chord.keys}>{caps(chord.keys)} {chord.label}</React.Fragment>),
+      ...(keys.letters.length ? [<React.Fragment key="letters">点选卡片后可按 {keys.letters.map((letter, index) => <React.Fragment key={letter}>{index > 0 && " / "}<kbd>{letter}</kbd></React.Fragment>)}</React.Fragment>] : []),
+      ...(keys.note ? [<React.Fragment key="note">{keys.note}</React.Fragment>] : []),
+    ].map((part, index) => <React.Fragment key={index}>{index > 0 && " · "}{part}</React.Fragment>)}</p>
   </section>;
 }
 export function Question({ event, send }: { event: UIEvent; send: (c: UIEvent) => Promise<void> }) {
@@ -282,7 +289,7 @@ export function Question({ event, send }: { event: UIEvent; send: (c: UIEvent) =
       if (editing) void sendRef.current({ type: "user_question_editing", request_id: event.request_id, editing: false }).catch(() => {});
     };
   }, [editing, event.request_id, event.mode]);
-  return <form className="interactive-card" onFocusCapture={() => setEditing(true)}
+  return <form className={`interactive-card${event.state === "pending" ? " deferred" : ""}`} onFocusCapture={() => setEditing(true)}
     onBlurCapture={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setEditing(false); }}
     onSubmit={e => { e.preventDefault(); if (pending) return; setPending(true); setEditing(false);
       void send({ type: "user_question_response", request_id: event.request_id,

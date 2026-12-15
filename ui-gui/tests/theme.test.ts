@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { THEME_NAMES } from "@astra/ui-core/themes";
-import { DESKTOP_THEME_NAMES, applyTheme, contrast, desktopTheme, isDesktopThemeName, mix, readable } from "../src/renderer/theme.js";
+import { DESKTOP_THEME_NAMES, applyTheme, contrast, desktopTheme, foldLabel, isDesktopThemeName, mix, readable } from "../src/renderer/theme.js";
 
 const TEXT_ON = ["--bg", "--sidebar", "--panel", "--soft"];
 const TEXT_COLOURS = ["--text", "--muted", "--accent", "--accent-2", "--value", "--ok", "--warn", "--error", "--code"];
@@ -45,6 +45,19 @@ test("system follows the system, and an unknown name falls back to it", () => {
   assert.equal(isDesktopThemeName("glitchcity"), true);
   assert.equal(isDesktopThemeName("no-such-theme"), false);
   assert.equal(desktopTheme("light").console, false);
+});
+
+test("a fold is labelled by the role's name, without the mark a console theme ends that name with", () => {
+  // A fold draws its own arrow: "THINK›" beside it would read as two.
+  for (const name of DESKTOP_THEME_NAMES) {
+    const label = foldLabel(desktopTheme(name).wording.roles.reasoning);
+    assert.ok(label && /[\p{L}\p{N}]$/u.test(label), `${name}: ${label}`);
+  }
+  assert.equal(foldLabel("THINK›"), "THINK");
+  assert.equal(foldLabel("think ⇢"), "think");
+  assert.equal(foldLabel("推理 / 摘要"), "推理 / 摘要");
+  // A name that is nothing but marks is left as it is.
+  assert.equal(foldLabel("::"), "::");
 });
 
 test("a colour is moved only as far as readability needs", () => {

@@ -3,6 +3,8 @@ import { FileDiff, Terminal, Layers, Users, X, FolderOpen, FileText, ListChecks,
 import { workingProgress } from "@astra/ui-core/working-memory";
 import type { WorkingMemory } from "@astra/ui-core/types";
 import type { SessionState, UIEvent } from "@astra/ui-core/session-state";
+import { modeLabel, shortPath, snapshotStateLabel, toolLabel } from "@astra/ui-core/display-names";
+import { modelDisplayName } from "@astra/ui-core/model-label";
 import { SubagentPanel } from "./delegates.js";
 import { subagentGroups } from "./subagents.js";
 import { RawDetails, statusLabel } from "./raw-details.js";
@@ -21,6 +23,9 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
   const previewRequest = useRef(0);
   const locatedSelection = useRef("");
   const panelRef = useRef<HTMLElement>(null);
+  // The tabs scroll in their row when the panel is narrow; the chosen one is brought into view.
+  const tabList = useRef<HTMLDivElement>(null);
+  useEffect(() => { tabList.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [panel]);
   const drag = useRef<{ x: number; width: number }>();
   const [changes, setChanges] = useState<any>();
   const [chosenChange, setChosenChange] = useState<{ serial?: number; source: ChangeSource }>();
@@ -70,13 +75,13 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
       onPointerMove={e => { if (drag.current && panelRef.current) panelRef.current.style.width = `${Math.max(260, Math.min(720, drag.current.width + drag.current.x - e.clientX))}px`; }}
       onPointerUp={e => { if (drag.current) { onWidth(Math.max(260, Math.min(720, drag.current.width + drag.current.x - e.clientX))); drag.current = undefined; e.currentTarget.releasePointerCapture(e.pointerId); } }}
       onPointerCancel={() => { drag.current = undefined; if (panelRef.current) panelRef.current.style.width = `${width}px`; }}/>
-    <div className="panel-tabs" role="tablist">{tabs.filter(t => t.id !== "logs" || openLog).map(t => <button key={t.id} role="tab" aria-selected={panel === t.id} onClick={() => { previewRequest.current++; setPreview(undefined); setPanel(t.id); }}><t.icon size={15}/>{t.label}{t.id === "subagents" && activeSubagents > 0 && <span className="tab-dot" title={`${activeSubagents} 个子代理进行中`}/>}</button>)}<button className="icon" onClick={close} aria-label="关闭详情"><X size={15}/></button></div>
+    <div className="panel-head"><div className="panel-tabs" role="tablist" ref={tabList}>{tabs.map(t => <button key={t.id} role="tab" aria-selected={panel === t.id} onClick={() => { previewRequest.current++; setPreview(undefined); setPanel(t.id); }}><t.icon size={15}/>{t.label}{t.id === "subagents" && activeSubagents > 0 && <span className="tab-dot" title={`${activeSubagents} 个子代理进行中`}/>}</button>)}</div><button className="icon" onClick={close} aria-label="关闭详情"><X size={15}/></button></div>
     <div className="panel-content" ref={content}>
       {preview ? <FilePreviewPanel runtime={state.id} path={preview.path} serial={preview.serial} fail={fail} wide={wide} onWide={onWide} onAttach={onAttach} dismiss={() => { if (doc && preview.path === doc.path) onDocDismiss?.(); onWide?.(false); setPreview(undefined); }}/> : panel === "tools" ? <>
         <ToolPreparation preparation={state.preparation}/>
         <h3>工具与进程 <span className="count">{state.tools.length}</span></h3>
         {!state.tools.length && <p className="muted">工具运行后，结果会显示在这里。</p>}
-        {[...state.tools].sort((a, b) => Number(toolStatus(b) === "running") - Number(toolStatus(a) === "running")).map((tool, i) => <details className="tool-detail" data-result-index={tool.result_index} key={tool.row_id ?? `${i}:${tool.call_id || "tool"}`} open={toolExpanded(tool)}><summary><span className={`status-dot ${toolStatus(tool)}`}/><strong>{tool.result_index ? `${tool.result_index}. ` : ""}{tool.name}</strong><span className="muted small">{statusLabel(toolStatus(tool))}{tool.duration_ms != null ? ` · ${tool.duration_ms >= 1000 ? `${(tool.duration_ms / 1000).toFixed(1)} 秒` : `${tool.duration_ms} ms`}` : ""}</span></summary>
+        {[...state.tools].sort((a, b) => Number(toolStatus(b) === "running") - Number(toolStatus(a) === "running")).map((tool, i) => <details className="tool-detail" data-result-index={tool.result_index} key={tool.row_id ?? `${i}:${tool.call_id || "tool"}`} open={toolExpanded(tool)}><summary><span className={`status-dot ${toolStatus(tool)}`}/><strong>{tool.result_index ? `${tool.result_index}. ` : ""}{toolLabel(String(tool.name || ""))}</strong>{toolLabel(String(tool.name || "")) !== tool.name && <code className="raw-name">{tool.name}</code>}<span className="muted small">{statusLabel(toolStatus(tool))}{tool.duration_ms != null ? ` · ${tool.duration_ms >= 1000 ? `${(tool.duration_ms / 1000).toFixed(1)} 秒` : `${tool.duration_ms} ms`}` : ""}</span></summary>
           {tool.call_id && openLog && <button className="small" onClick={() => openLog(tool.call_id)}>查看会话记录</button>}
           {toolInput(tool) && <details className="tool-input"><summary>参数</summary><pre>{toolInput(tool)}</pre></details>}
           {tool.progress && toolStatus(tool) === "running" && <p>{tool.progress.message || tool.progress.stage}</p>}
@@ -97,7 +102,7 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
         {changes?.files?.map((f: UIEvent, i: number) => <button className={`file-row ${file === i ? "selected" : ""}`} key={i} onClick={() => { setChosenChange({ serial: changeTarget?.serial, source: changes.source }); setFile(i); }}><FileDiff size={16}/><span>{f.display || f.path}{!f.confirmed && <small>未能确认 · {f.reason}</small>}</span><small>+{f.added ?? "?"} −{f.removed ?? "?"}</small></button>)}
         {changes?.sides && <><p className="small muted">{changes.files[file!]?.reason || changes.files[file!]?.compare}</p><div className="diff">
           {changes.sides.binary ? <p>二进制内容不做文本比较。</p> : changes.sides.unified != null ? <pre className="unified">{changes.sides.unified.split('\n').map((line: string, i: number) => <span key={i} className={line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : line.startsWith('@@') ? 'hunk' : ''}>{line}{'\n'}</span>)}</pre> : <>
-          <section><h4>修改前 · {changes.sides.before_state}</h4><pre>{changes.sides.before ?? (changes.sides.before_state === "absent" ? "文件不存在" : "无可用快照")}</pre></section><section><h4>修改后 · {changes.sides.after_state}</h4><pre>{changes.sides.after ?? (changes.sides.after_state === "absent" ? "文件不存在" : "无可用快照")}</pre></section></>}
+          <section><h4>修改前 · {snapshotStateLabel(changes.sides.before_state)}</h4><pre>{changes.sides.before ?? (changes.sides.before_state === "absent" ? "文件不存在" : "无可用快照")}</pre></section><section><h4>修改后 · {snapshotStateLabel(changes.sides.after_state)}</h4><pre>{changes.sides.after ?? (changes.sides.after_state === "absent" ? "文件不存在" : "无可用快照")}</pre></section></>}
           {changes.sides.truncated && <p className="muted small">较大快照仅显示开头；增减行数仍取自原始账本。</p>}</div></>}
       </> : panel === "files" ? <>
         <h3>文件与图片</h3>{!window.astra.remote && <div className="actions"><button onClick={() => { void window.astra.choose("files").then(paths => { if (paths[0]) openFile(paths[0]); }).catch(fail); }}>选择文件预览</button></div>}
@@ -109,12 +114,13 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
       </> : panel === "subagents" ? <>
         <SubagentPanel delegates={state.delegates} teams={state.teams} runtime={state.id} fail={fail} openFile={openFile}/>
       </> : <>
-        <h3>当前上下文</h3><dl><dt>工作区</dt><dd>{state.workspace}</dd><dt>会话</dt><dd>{state.session}</dd><dt>模式</dt><dd>{state.mode}</dd><dt>模型</dt><dd>{state.info.model_info?.model || "未连接"}{state.info.model_info?.served_model ? `（实际：${state.info.model_info.served_model}）` : ""}</dd><dt>上下文</dt><dd>{state.info.model_info?.context_used?.toLocaleString() || 0} / {state.info.model_info?.context_limit?.toLocaleString() || "—"}</dd></dl>
+        <h3>当前上下文</h3><dl><dt>工作区</dt><dd title={state.workspace}>{shortPath(state.workspace) || "未选择"}</dd><dt>模式</dt><dd>{state.mode === "local" && state.info.local_mode_info?.definition?.label || modeLabel(state.mode)}</dd><dt>模型</dt><dd title={state.info.model_info?.served_model ? `${state.info.model_info.model}（实际：${state.info.model_info.served_model}）` : undefined}>{state.info.model_info?.model ? modelDisplayName(state.info.model_info.model, state.info.model_info.served_model) : "未连接"}</dd><dt>上下文</dt><dd>{state.info.model_info?.context_used?.toLocaleString() || 0} / {state.info.model_info?.context_limit?.toLocaleString() || "—"}</dd></dl>
         {Number(state.info.model_info?.context_limit) > 0 && <div className="context-meter"><progress aria-label="上下文使用量" value={Number(state.info.model_info.context_used || 0)} max={Number(state.info.model_info.context_limit)}/><small className="muted">按当前模型的上下文预算显示</small></div>}
         <PlanSummary memory={state.info.working_memory?.memory}/>
         {state.info.wakeup_status?.plan && <section className="summary-card"><h4>定时提醒 · {statusLabel(state.info.wakeup_status.plan.state)}</h4><p>{state.info.wakeup_status.message || state.info.wakeup_status.plan.prompt || "等待下一次唤醒"}</p></section>}
         <RequestTimeline key={`${state.id}:${state.mode}:${state.session}`} state={state}/>
         <h4 className="diagnostics-title">原始诊断</h4>
+        <RawDetails label="会话标识与路径" value={{ session: state.session, mode: state.mode, workspace: state.workspace }}/>
         {Object.entries(state.info).filter(([key]) => !["history", "model_info", "session_list", "backend_hello", "connection_auth", "connection_pending"].includes(key)).map(([key, event]) => <RawDetails key={key} label={eventLabels[key] || key} value={event}/>)}
       </>}
     </div>

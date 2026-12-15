@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Approval } from "../src/renderer/controls.js";
-import { approvalDecision, approvalKeyHint, typingIn, type ApprovalKeyPlace, type ApprovalKeyPress } from "../src/renderer/approval-keys.js";
+import { approvalDecision, approvalKeyHint, approvalKeys, typingIn, type ApprovalKeyPlace, type ApprovalKeyPress } from "../src/renderer/approval-keys.js";
 
 const all = ["once", "session", "deny"];
 const card: ApprovalKeyPlace = { in: "card", onButton: false };
@@ -11,6 +11,8 @@ const button: ApprovalKeyPlace = { in: "card", onButton: true };
 const idle: ApprovalKeyPlace = { in: "window", typing: false };
 const typing: ApprovalKeyPlace = { in: "window", typing: true };
 const decide = (press: ApprovalKeyPress, place: ApprovalKeyPlace, choices = all) => approvalDecision(press, place, choices);
+/** The line of keys under a card's buttons, as it reads: the key caps are markup around the same words. */
+const keysLine = (markup: string) => (/<p class="approval-keys[^"]*">(.*?)<\/p>/s.exec(markup)?.[1] ?? "").replace(/<[^>]+>/g, "");
 
 test("text typed outside the card never answers an approval", () => {
   for (const key of ["y", "Y", "a", "n", "Enter", "Escape", "Backspace", " "]) {
@@ -87,8 +89,28 @@ test("the card can take the focus and shows its keys; a later card does not clai
   const event = { type: "tool_approval_request", request_id: "r1", tool_name: "write_file", reason: "写入文件", target: "/tmp/a.txt" };
   const render = (windowKeys: boolean) => renderToStaticMarkup(React.createElement(Approval, { event, send: async () => {}, windowKeys }));
   assert.match(render(true), /<section[^>]*tabindex="0"/);
-  assert.match(render(true), /Enter 允许一次 · .*Shift Enter 本会话允许 · .*拒绝 · 点选卡片后可按 Y \/ A \/ N/);
-  assert.match(render(false), /<p class="approval-keys[^"]*">点选卡片后可按 Y \/ A \/ N<\/p>/);
+  assert.match(keysLine(render(true)), /^\S+ Enter 允许一次 · \S+ Shift Enter 本会话允许 · \S+ \S+ 拒绝 · 点选卡片后可按 Y \/ A \/ N$/);
+  assert.equal(keysLine(render(false)), "点选卡片后可按 Y / A / N");
+});
+
+test("each key is drawn as a key cap, and the line still reads as the hint", () => {
+  assert.deepEqual(approvalKeys(all, true, true), {
+    chords: [{ keys: "⌘ Enter", label: "允许一次" }, { keys: "⌘ Shift Enter", label: "本会话允许" }, { keys: "⌘ ⌫", label: "拒绝" }],
+    letters: ["Y", "A", "N"], note: "" });
+  assert.deepEqual(approvalKeys(["once", "deny"], false, false), { chords: [], letters: ["Y", "N"], note: "" });
+  // A card with nothing to allow has no letters to offer but the refusal.
+  assert.deepEqual(approvalKeys(["deny"], true, false), { chords: [{ keys: "Ctrl Backspace", label: "拒绝" }], letters: ["N"], note: "" });
+  const event = { type: "tool_approval_request", request_id: "r1", tool_name: "write_file", arguments: { path: "a.txt" } };
+  const markup = renderToStaticMarkup(React.createElement(Approval, { event, send: async () => {}, windowKeys: true }));
+  const line = /<p class="approval-keys[^"]*">(.*?)<\/p>/s.exec(markup)?.[1] ?? "";
+  // Every key of a chord is its own cap: ⌘ and Enter are two keys, not one label.
+  const caps = [...line.matchAll(/<kbd>([^<]+)<\/kbd>/g)].map(match => match[1]);
+  assert.deepEqual(caps.slice(-3), ["Y", "A", "N"]);
+  assert.deepEqual(caps.slice(1, 2), ["Enter"]);
+  assert.equal(caps.length, 2 + 3 + 2 + 3);
+  assert.ok(caps.every(cap => !cap.includes(" ")));
+  const mac = caps[0] === "⌘";
+  assert.equal(keysLine(markup), approvalKeyHint(all, true, mac));
 });
 
 test("the foreground loan shortcut describes the same window and time limit as its button", () => {
@@ -99,7 +121,7 @@ test("the foreground loan shortcut describes the same window and time limit as i
   assert.ok(buttonLabel);
   assert.match(markup, /data-approval-choice="session"[^>]*>借用此窗口/);
   assert.match(markup, /松开按键.*点击按钮/);
-  assert.ok(markup.includes(`Shift Enter ${buttonLabel}`));
+  assert.ok(keysLine(markup).includes(`Shift Enter ${buttonLabel}`));
   assert.doesNotMatch(markup, /本会话允许/);
 });
 
@@ -134,7 +156,7 @@ test("a draft reads as send or discard, and a consequential card ignores the win
   assert.match(markup, /<strong>密送：<\/strong>blind@example.invalid/);
   assert.match(markup, /<pre class="draft-text">明天见<\/pre>/);
   assert.match(markup, />发送<\/button><button[^>]*>丢弃<\/button>/);
-  assert.match(markup, /<p class="approval-keys[^"]*">点选卡片后可按 Y \/ N<\/p>/);
+  assert.equal(keysLine(markup), "点选卡片后可按 Y / N");
 });
 
 test("the GUI discloses the exact reply destination separately from the tool and body", () => {

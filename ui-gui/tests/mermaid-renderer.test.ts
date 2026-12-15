@@ -3,7 +3,7 @@ import { test } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MermaidBlock } from "../src/renderer/mermaid-block.js";
-import { checkedMermaidSource, createMermaidRenderer, localSvgReferences, mermaidConfig, mermaidErrorMessage, mermaidViewBox, MAX_MERMAID_SOURCE, MAX_MERMAID_SVG } from "../src/renderer/mermaid-renderer.js";
+import { checkedMermaidColors, checkedMermaidSource, createMermaidRenderer, localSvgReferences, mermaidConfig, mermaidErrorMessage, mermaidViewBox, MAX_MERMAID_SOURCE, MAX_MERMAID_SVG } from "../src/renderer/mermaid-renderer.js";
 
 test("ordinary Mermaid arrows and Chinese labels are preserved; unsafe extensions remain source", () => {
   const source = "flowchart LR\n 开始[输入] --> 判断{完成？}\n 判断 <-->|是| 结束";
@@ -26,6 +26,48 @@ test("app-owned Mermaid config locks security and uses bounded local rendering",
   assert.equal(config.theme, "dark"); assert.equal(mermaidConfig("light").theme, "default");
   assert.equal(config.maxTextSize, MAX_MERMAID_SOURCE); assert.equal(config.maxEdges, 300);
   for (const key of ["secure", "securityLevel", "startOnLoad", "maxTextSize", "maxEdges", "dompurifyConfig", "htmlLabels", "themeCSS"]) assert.ok(config.secure!.includes(key));
+});
+
+const teal = { background: "#1b2030", node: "#141827", text: "#e8e6f0", line: "#8f93a8", border: "#42d9c8" };
+
+test("a diagram takes the app theme's colours only as a whole set of plain hex colours", () => {
+  assert.deepEqual(checkedMermaidColors({ ...teal, background: "#1B2030" }), teal);
+  const config = mermaidConfig("dark", teal);
+  assert.equal(config.theme, "base");
+  const drawn = config.themeVariables!;
+  assert.deepEqual([drawn.background, drawn.primaryColor, drawn.primaryTextColor, drawn.lineColor, drawn.primaryBorderColor, drawn.darkMode],
+    [teal.background, teal.node, teal.text, teal.line, teal.border, true]);
+  // A label on a line stands on the block's own colour, so it reads in every theme.
+  assert.equal(drawn.edgeLabelBackground, teal.background);
+  assert.equal(mermaidConfig("light", teal).themeVariables!.darkMode, false);
+  // The colours are the app's to set and stay out of a diagram's own reach.
+  assert.equal(config.securityLevel, "strict");
+  assert.ok(config.secure!.includes("themeVariables"));
+  // One colour missing or written any other way, and the stock theme draws: only hex digits reach Mermaid's stylesheet.
+  for (const bad of [undefined, {}, { ...teal, line: undefined }, { ...teal, node: "red" }, { ...teal, text: "#fff" },
+    { ...teal, line: "#8f93a8ff" }, { ...teal, background: "var(--bg)" }, { ...teal, border: "#42d9c8;} *{fill:url(https://example.test/x)" }]) {
+    assert.equal(checkedMermaidColors(bad as never), undefined, JSON.stringify(bad));
+    const stock = mermaidConfig("dark", bad as never);
+    assert.equal(stock.theme, "dark"); assert.equal(stock.themeVariables, undefined);
+  }
+});
+
+test("the same source in other colours is another drawing, and in the same colours it is kept", async () => {
+  const drawn: unknown[] = [];
+  const render = createMermaidRenderer({
+    load: async () => ({ initialize(config) { drawn.push([config.theme, config.themeVariables?.primaryBorderColor]); }, async render(_id, source) { return { svg: source }; } }),
+    sanitize: async svg => `safe:${svg}`,
+  });
+  const source = "flowchart LR\nA-->B";
+  await render(source, "dark", teal);
+  await render(source, "dark", { ...teal, border: "#FF4FA3" });
+  // Kept: the same colours, however they are written.
+  await render(source, "dark", teal);
+  await render(source, "dark", { ...teal, border: "#42D9C8" });
+  // The stock theme is a drawing of its own, and colours that cannot be used draw it too.
+  await render(source, "dark");
+  await render(source, "dark", { ...teal, node: "red" });
+  assert.deepEqual(drawn, [["base", "#42d9c8"], ["base", "#ff4fa3"], ["dark", undefined]]);
 });
 
 test("SVG markers remain usable but resource URLs and escaped CSS cannot survive", () => {
@@ -92,6 +134,8 @@ test("cache evicts old diagrams instead of retaining unbounded conversation text
 
 test("incomplete fences show escaped source and keep copying tied to original text", () => {
   const html = renderToStaticMarkup(React.createElement(MermaidBlock, { source: '<svg onload="bad()">', complete: false, fail() {} }));
-  assert.match(html, /&lt;svg onload=/); assert.doesNotMatch(html, /<img|<svg/);
+  assert.match(html, /&lt;svg onload=/);
+  // Nothing of the source is drawn: the only graphics in the block are the toolbar's own icons.
+  assert.doesNotMatch(html.replace(/<svg[^>]*class="lucide[^"]*"[^>]*>.*?<\/svg>/gs, ""), /<img|<svg/);
   assert.match(html, /图表输入中/); assert.match(html, /复制 Mermaid 源码/);
 });

@@ -100,3 +100,50 @@ test("permission grants show the manual boundary and exactly the once/deny butto
       .map(match => [match[1], match[2]]), [["once", "允许一次"], ["deny", "拒绝"]]);
   }
 });
+
+// A tool with no card of its own: the request carries a name, a risk, the policy's sentence and the arguments.
+const plain = (event: object) => renderToStaticMarkup(React.createElement(Approval, {
+  event: { type: "tool_approval_request", request_id: "plain", risk: "write", choices: ["once", "session", "deny"], ...event }, send: async () => {} }));
+
+test("a call with no card of its own reads as an action, its target, and its contents on their own lines", () => {
+  const write = plain({ tool_name: "write_file", reason: "Tool 'write_file' (write) requires approval under manual policy",
+    arguments: { path: "plan.md", content: "# 周计划\n\n- 周一：整理" } });
+  assert.match(write, /aria-label="需要你的许可：写入文件"/);
+  assert.match(write, /<h3>写入文件<code class="approval-subject">plan\.md<\/code><\/h3>/);
+  // What will be written is read as text before any JSON is.
+  assert.match(write, /参数预览<\/p><pre>path: plan\.md\ncontent:\n  # 周计划\n  \n  - 周一：整理<\/pre>/);
+  assert.ok(write.indexOf("  # 周计划\n") < write.indexOf("查看原始审批数据"));
+  // The policy's stock sentence says nothing the card does not: it is left out.
+  assert.doesNotMatch(write, /系统说明|requires approval/);
+  // Allowing is the plain answer, refusing the quiet one.
+  assert.deepEqual([...write.matchAll(/data-approval-choice="([^"]+)" class="([^"]*)"/g)].map(match => [match[1], match[2]]),
+    [["once", "primary"], ["session", ""], ["deny", "deny"]]);
+});
+
+test("a reason that tells something is kept, and names nobody has given stay as they came", () => {
+  const unknown = plain({ tool_name: "frobnicate", reason: "写入工作区之外的文件", arguments: { level: 3 } });
+  assert.match(unknown, /<h3>frobnicate<\/h3>/);
+  assert.match(unknown, /<p>系统说明：写入工作区之外的文件<\/p>/);
+  assert.match(unknown, /参数预览<\/p><pre>level: 3<\/pre>/);
+  // The stock sentence about another tool is not this card's own: it is shown.
+  assert.match(plain({ tool_name: "write_file", reason: "Tool 'execute_shell' requires approval", arguments: { path: "a.md" } }),
+    /系统说明：Tool &#x27;execute_shell&#x27; requires approval/);
+  // A card the backend titled keeps that title and names no second subject; a command is its own preview.
+  assert.match(plain({ tool_name: "write_file", approval_title: "保存周计划", arguments: { path: "plan.md" } }), /<h3>保存周计划<\/h3>/);
+  const shell = plain({ tool_name: "execute_shell", risk: "execute", arguments: { command: "make test\nmake lint" } });
+  assert.match(shell, /<h3>执行 Shell 命令<\/h3>/);
+  assert.match(shell, /命令预览<\/p><pre>make test\nmake lint<\/pre>/);
+  // With nothing to preview, the card has no empty box.
+  assert.doesNotMatch(plain({ tool_name: "current_time", risk: "read", arguments: {} }), /approval-label/);
+});
+
+test("no argument can add a line of its own to what is approved", () => {
+  const html = plain({ tool_name: "frobnicate", arguments: {
+    "note\npath": "/etc/passwd", path: "a.md", text: "x\u2028path: /tmp/b", body: "first\npath: /tmp/c", "odd name": 1 } });
+  const shown = (/参数预览<\/p><pre>(.*?)<\/pre>/s.exec(html)?.[1] ?? "").replaceAll("&quot;", '"').split("\n");
+  // Each argument starts exactly one line, under a name that reads as a name.
+  assert.deepEqual(shown.filter(line => !line.startsWith("  ")),
+    ['"note\\npath": /etc/passwd', "path: a.md", "text: x\\u{2028}path: /tmp/b", "body:", '"odd name": 1']);
+  // What a value brings on further lines stays under its name, set in.
+  assert.deepEqual(shown.filter(line => line.startsWith("  ")), ["  first", "  path: /tmp/c"]);
+});

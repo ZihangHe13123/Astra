@@ -221,6 +221,7 @@ try {
 
   // The other ways in: the settings list and the command palette.
   await page.getByRole('button', { name: /Astra 本地工作区/ }).click();
+  await page.getByRole('dialog', { name: '设置', exact: true }).getByRole('tab', { name: '人格与语音', exact: true }).click();
   await page.getByRole('dialog', { name: '设置', exact: true }).getByRole('button', { name: /^语音朗读/ }).click();
   await expect(panel).toBeVisible();
   await page.keyboard.press('Escape');

@@ -78,6 +78,8 @@ export function withActivity(rows: Message[], tools: UIEvent[] = [], changes: Tu
 }
 
 const indent = (text: string) => text.replace(/\r\n/g, "\n").split("\n").map(line => `  ${line}`).join("\n");
+/** An argument's name as it came; one that is not a plain word is quoted, so no name can pass for a line of its own. */
+const argumentName = (name: string) => /^[\p{L}\p{N}_.-]+$/u.test(name) ? name : JSON.stringify(name);
 
 /**
  * What a call was asked to do, laid out to be read: one argument to a line, and text of several
@@ -93,7 +95,8 @@ export function toolInput(tool: UIEvent): string {
   if (value === null || value === undefined) return "";
   if (typeof value === "string") return value;
   if (typeof value !== "object" || Array.isArray(value)) return JSON.stringify(value, null, 2);
-  return Object.entries(value as Record<string, unknown>).map(([name, item]) => {
+  return Object.entries(value as Record<string, unknown>).map(([key, item]) => {
+    const name = argumentName(key);
     if (typeof item === "string") return /\r?\n/.test(item) ? `${name}:\n${indent(item)}` : `${name}: ${item}`;
     if (item === null || typeof item !== "object") return `${name}: ${String(item)}`;
     const compact = JSON.stringify(item);
