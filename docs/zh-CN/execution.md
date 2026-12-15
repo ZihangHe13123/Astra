@@ -61,6 +61,7 @@ Minimal Mode 的 `bash` 工具保留一个持久交互式 Shell，工作目录�
 
 - macOS 通过 `/usr/bin/sandbox-exec` 验证 Seatbelt，并核对 launchd 任务归属。禁止直接联网，包括本机回环连接。
 - Linux 需要普通用户账户、允许用户命名空间的系统、支持 pidfd 的内核、`libseccomp.so.2` 和系统管理的 `/usr/bin/bwrap`。后者需支持 `--bind-fd`、`--ro-bind-fd` 和 `--disable-userns`。Debian 对应的软件包是 `bubblewrap` 和 `libseccomp2`。每次调用都有独立的回环接口，同一次调用内的进程可以互连，无法访问宿主机监听端口或外网。暂不支持 WSL。验证失败时可根据报错排查或选择 Docker。
+- 如果 Ubuntu 在验证时拒绝设置回环接口，可请管理员确认是否启用了发行版提供的 `bwrap-userns-restrict` AppArmor 配置，也可用 `/sandbox on` 选择 Docker。
 - Python 和 Shell 直接使用项目目录，普通项目文件的改动立即保留。子进程使用临时主目录、缓存和受限的工具搜索路径。
 - 请选择 Astra 私有数据目录之外的项目。用户主目录、系统目录和 `ASTRA_HOME` 内的个人对话工作区不能作为 Native 项目。现有的 Astra 状态、项目根目录的 `.env`、Git 元数据和指令文件受额外保护。普通项目文件仍可读取，请将无关密钥放在项目之外。
 - 后台任务也受执行超时限制，输出和监督记录保存在项目外的私有目录。切换模式不改变已启动任务的执行环境，停止任务会回收它的子进程。

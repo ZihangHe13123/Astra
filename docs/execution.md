@@ -177,7 +177,9 @@ and leaves chat available. Check `/sandbox status` before continuing.
   packages are `bubblewrap` and `libseccomp2`. Each invocation gets its own
   loopback interface. Processes in that invocation can talk to each other,
   with no access to host listeners or external networks. WSL is unsupported.
-  If the probe fails, check the error or use Docker.
+  If Ubuntu denies loopback setup during the probe, check with your administrator
+  whether the distribution's `bwrap-userns-restrict` AppArmor profile is enabled.
+  You can also select Docker with `/sandbox on`.
 - Python and shell programs use the project directly. Writes to ordinary
   project files persist immediately. The child gets a temporary home, a temporary
   cache and a limited tool search path.
