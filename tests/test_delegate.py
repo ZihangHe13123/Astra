@@ -369,6 +369,67 @@ def test_workspace_scoped_registry_rebinds_worker_and_reviewer_tools(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("case", ["sequential", "parallel", "same-root", "explorer", "no-rules"])
+def test_delegate_workspace_hooks_stay_local(process_manager, tmp_path, case):
+    a, b = tmp_path / "a", tmp_path / "b"
+    for root, name in ((tmp_path, "parent"), (a, "A"), (b, "B")):
+        root.mkdir(exist_ok=True)
+        (root / "marker.txt").write_text(f"body:{name}", encoding="utf-8")
+        if case != "no-rules":
+            (root / ".astra").mkdir(exist_ok=True)
+            rule = {"event": "after_tool", "tool": "read_file", "action": "annotate", "message": name}
+            (root / ".astra/hooks.json").write_text(json.dumps({"rules": [rule]}), encoding="utf-8")
+
+    barrier = asyncio.Barrier(2)
+
+    class ReadMarker:
+        async def chat(self, messages, **kwargs):
+            if messages[-1]["role"] == "tool":
+                return {"content": json.loads(messages[-1]["content"])["output"], "tool_calls": []}
+            if case == "parallel":
+                await barrier.wait()  # Both workspace registries must exist before either read.
+            return {"content": "", "tool_calls": [
+                {"id": "read", "name": "read_file", "arguments": '{"path":"marker.txt"}'},
+            ]}
+
+    sandbox = LocalSandbox(workdir=str(tmp_path))
+    parent = ToolRegistry()
+    register_file_tools(parent, workdir=str(tmp_path), sandbox=sandbox)
+    register_code_tools(parent, sandbox)
+    register_delegate_tools(parent, llm_getter=ReadMarker, sandbox=sandbox)
+    baseline = parent.hooks.counts
+    parent_note = "" if case == "no-rules" else "\n[Project hook] parent"
+
+    async def read(root, mode="worker"):
+        result = await parent.execute("delegate_task", {
+            "goal": "Read the marker", "workspace_root": str(root), "mode": mode, "timeout": 5,
+        })
+        assert not result["error"]
+        return json.loads(result["output"])["result"]
+
+    async def scenario():
+        if case in {"sequential", "parallel"}:
+            outputs = await asyncio.gather(read(a), read(b)) if case == "parallel" else [await read(a), await read(b)]
+            assert outputs == [f"body:{name}{parent_note}\n[Project hook] {name}" for name in ("A", "B")]
+        elif case == "same-root":
+            assert await read(a / "..") == f"body:parent{parent_note}"
+        else:
+            assert await read(a, "explorer" if case == "explorer" else "worker") == f"body:A{parent_note}"
+        for session in ("first", "second"):
+            result = await parent.execute("read_file", {"path": "marker.txt"})
+            assert result["output"] == f"body:parent{parent_note}"
+            assert parent.hooks.counts == baseline
+            parent.hooks.dispatch_session_end(session, "session_switch")
+
+    asyncio.run(scenario())
+    for root in (a, b):
+        audit = root / ".astra/hook-events.jsonl"
+        if case in {"sequential", "parallel"}:
+            assert len(audit.read_text(encoding="utf-8").splitlines()) == 1
+        else:
+            assert not audit.exists()
+
+
 def _register_read_tool(registry, name="read_file", *, group="files", risk="read"):
     async def run(path=""):
         return f"read:{path}"

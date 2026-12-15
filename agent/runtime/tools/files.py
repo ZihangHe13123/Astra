@@ -19,8 +19,9 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import TypeVar
 
@@ -39,6 +40,7 @@ from .file_patch import (
 from .registry import (
     ToolRegistry,
     ToolDef,
+    _call_grants,
     _set_tool_timeout_failure,
     approval_justification_schema,
 )
@@ -458,6 +460,7 @@ class FilesystemRoot:
 class FilesystemGrant:
     key: str
     previous: FilesystemRoot | None = None
+    local: dict[str, FilesystemRoot] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -517,8 +520,7 @@ class FilesystemPolicy:
     def __init__(self, workspace: Path, roots: list[FilesystemRoot] | None = None):
         self.workspace = workspace.resolve()
         # Configured host roots are visibility hints, not standing permission.
-        # Grants are represented as roots with ``requires_approval=False`` and
-        # are revoked after once/session scope.
+        # Temporary roots last for one call. The registry remembers broader decisions.
         configured: list[FilesystemRoot] = []
         for item in roots or []:
             mode = item.mode.strip().lower()
@@ -612,14 +614,25 @@ class FilesystemPolicy:
             candidate = self.workspace / candidate
         return Path(os.path.normpath(str(candidate)))
 
+    def _effective_roots(self) -> list[FilesystemRoot]:
+        call = _call_grants.get()
+        local = call.file_grants.get(self) if call is not None else None
+        if not local:
+            return self.roots
+        # Only an exact match is replaced. More specific configured roots still win.
+        roots = [item for item in self.roots if os.path.normcase(str(item.path)) not in local]
+        roots.extend(local.values())
+        return sorted(roots, key=lambda item: len(str(item.path)), reverse=True)
+
     def _matching_root(
         self,
         candidate: Path,
         *,
         requested: Path | None = None,
     ) -> FilesystemRoot | None:
+        roots = self._effective_roots()
         if not _is_unc_path(candidate):
-            for item in self.roots:
+            for item in roots:
                 if self._contains(item.path, candidate):
                     return item
             return None
@@ -634,7 +647,7 @@ class FilesystemPolicy:
         candidate_is_wsl = _is_wsl_unc_path(candidate)
         best_item: FilesystemRoot | None = None
         best_rank: tuple[int, bool, bool] = (-1, False, False)
-        for item in self.roots:
+        for item in roots:
             root_path = item.path
             if _is_unc_path(root_path):
                 key = os.path.normcase(str(root_path))
@@ -674,7 +687,7 @@ class FilesystemPolicy:
             if write and item.mode != "rw":
                 raise PermissionError(f"Filesystem root is read-only: {item.path}")
             return resolved
-        allowed = ", ".join(f"{item.path} ({item.mode})" for item in self.roots)
+        allowed = ", ".join(f"{item.path} ({item.mode})" for item in self._effective_roots())
         raise ValueError(f"Path is outside allowed filesystem roots: {path}. Allowed: {allowed}")
 
     def permission_request(self, path: str, *, write: bool, operation: str) -> dict | None:
@@ -746,6 +759,14 @@ class FilesystemPolicy:
         if normalized_mode not in {"ro", "rw"}:
             raise ValueError(f"Invalid filesystem grant mode: {mode}")
         key = os.path.normcase(str(resolved))
+        root = FilesystemRoot(resolved, normalized_mode, requires_approval=False)
+        call = _call_grants.get()
+        if call is not None:
+            local = call.file_grants.setdefault(self, {})
+            grant = FilesystemGrant(key, local.get(key), local)
+            local[key] = root
+            return grant
+        # Explicit grants made outside a tool call live until their owner revokes them.
         previous = next(
             (item for item in self.roots if os.path.normcase(str(item.path)) == key),
             None,
@@ -754,11 +775,18 @@ class FilesystemPolicy:
             item for item in self.roots
             if os.path.normcase(str(item.path)) != key
         ]
-        self.roots.append(FilesystemRoot(resolved, normalized_mode, requires_approval=False))
+        self.roots.append(root)
         self.roots.sort(key=lambda item: len(str(item.path)), reverse=True)
         return FilesystemGrant(key=key, previous=previous)
 
     def revoke(self, grant: FilesystemGrant) -> None:
+        # Cleanup may run after the registry has restored the caller's context.
+        if grant.local is not None:
+            if grant.previous is None:
+                grant.local.pop(grant.key, None)
+            else:
+                grant.local[grant.key] = grant.previous
+            return
         self.roots = [
             item for item in self.roots
             if os.path.normcase(str(item.path)) != grant.key
@@ -766,6 +794,20 @@ class FilesystemPolicy:
         if grant.previous is not None:
             self.roots.append(grant.previous)
         self.roots.sort(key=lambda item: len(str(item.path)), reverse=True)
+
+    def grant_for_call(self, request: dict) -> Callable[[], None]:
+        if request.get("kind") == "filesystem_patch":
+            return self.grant_paths_for_call(request["targets"], "rw").close
+        mode = "rw" if request.get("access") == "write" else "ro"
+        return self.grant_paths_for_call((request["target"],), mode).close
+
+    def grant_paths_for_call(self, targets: Iterable[str], mode: str) -> ExitStack:
+        """Roll back a partial batch and otherwise transfer cleanup to the caller."""
+        with ExitStack() as cleanup:
+            for target in targets:
+                grant = self.grant(str(target), mode)
+                cleanup.callback(self.revoke, grant)
+            return cleanup.pop_all()
 
 
 def _clean_path(path: str) -> str:
@@ -822,6 +864,7 @@ def register_file_tools(
     *,
     policy: FilesystemPolicy | None = None,
     config_path: str | None = None,
+    recover_abandoned_writes: bool = True,
 ):
     """Register host file tools.
 
@@ -988,8 +1031,9 @@ def register_file_tools(
         for orphan in transaction_dir.glob("*.tmp"):
             orphan.unlink(missing_ok=True)
 
-    cleanup_abandoned_transactions()
-    session_grants: list[FilesystemGrant] = []
+    # A delegate or read-only job can share a live writer’s workspace.
+    if recover_abandoned_writes:
+        cleanup_abandoned_transactions()
 
     def _preview_lines(lines: list[str], limit: int = 18, max_chars: int = 1600) -> str:
         preview = "\n".join(lines[:limit])
@@ -1063,13 +1107,8 @@ def register_file_tools(
             return request
         return check
 
-    def permission_grant(args: dict, request: dict, decision: str):
-        mode = "rw" if request.get("access") == "write" else "ro"
-        grant = access.grant(str(request["target"]), mode)
-        if decision == "once":
-            return lambda: access.revoke(grant)
-        session_grants.append(grant)
-        return None
+    def permission_grant(_args: dict, request: dict, _decision: str):
+        return access.grant_for_call(request)
 
     def patch_permission_check(args: dict) -> dict | None:
         try:
@@ -1138,29 +1177,6 @@ def register_file_tools(
                 "changes": f"+{summary['additions']} / -{summary['deletions']}",
             },
         }
-
-    def patch_permission_grant(args: dict, request: dict, decision: str):
-        grants = [
-            access.grant(str(target), "rw")
-            for target in request.get("targets", [])
-        ]
-        if decision != "once":
-            session_grants.extend(grants)
-            return None
-
-        def cleanup() -> None:
-            for grant in reversed(grants):
-                access.revoke(grant)
-
-        return cleanup
-
-    def cleanup_session_grants(session_id: str, reason: str) -> None:
-        del session_id, reason
-        for grant in reversed(session_grants):
-            access.revoke(grant)
-        session_grants.clear()
-
-    registry.hooks.on_session_end(cleanup_session_grants)
 
     def _read_file_blocking(
         path: str,
@@ -3227,7 +3243,7 @@ def register_file_tools(
         group="files",
         sandboxed=False,
         permission_check=patch_permission_check,
-        permission_grant=patch_permission_grant,
+        permission_grant=permission_grant,
         postcondition=_verify_no_error,
         approval_justification=True,
     ))

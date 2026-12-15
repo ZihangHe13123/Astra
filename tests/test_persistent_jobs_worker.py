@@ -18,6 +18,8 @@ from agent.runtime.jobs import scheduler
 from agent.runtime.jobs.store import JobStore
 from agent.runtime.react import REPEATED_CALLS_PER_TURN
 from agent.runtime.session_store import SessionStore
+from agent.runtime.tools.files import register_file_tools
+from agent.runtime.tools.registry import ToolRegistry
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -243,6 +245,33 @@ def test_real_worker_fresh_context_read_only_tools_result_and_receipt(tmp_path, 
     command(env, "run", job["id"])
     assert "JOBS_GUIDANCE_VERSION_TWO" in provider.requests[before]["body"]["messages"][0]["content"]
     assert len(command(env, "inbox")) == 2
+
+
+def test_read_only_worker_preserves_an_open_workspace_write(tmp_path, provider):
+    registry = ToolRegistry()
+    register_file_tools(registry, workdir=str(tmp_path))
+
+    def execute(name, **args):
+        result = asyncio.run(registry.execute(name, args))
+        assert not result["error"], result
+        return json.loads(result["output"])
+
+    write_id = execute("begin_file_write", path=str(provider.target), overwrite=True)["write_id"]
+    execute("write_file_chunk", write_id=write_id, sequence=0, content="草稿\n")
+
+    provider.try_write = True
+    env = environment(tmp_path / "A", provider)
+    job = command(env, "add", "check", "--after", "60", "--model", "fixture", "--workdir", str(tmp_path),
+                  "--prompt", "Read the project status", "--request", "Check my project")
+    assert command(env, "run", job["id"])["executed"][0]["state"] == "completed"
+    names = {tool["function"]["name"] for tool in provider.requests[0]["body"]["tools"]}
+    assert "read_file" in names
+    assert names.isdisjoint({"write_file", "begin_file_write", "write_file_chunk", "commit_file_write", "abort_file_write"})
+    assert provider.target.read_bytes() == b"ORIGINAL"
+
+    execute("write_file_chunk", write_id=write_id, sequence=1, content="finished")
+    execute("commit_file_write", write_id=write_id)
+    assert provider.target.read_bytes() == "草稿\nfinished".encode()
 
 
 def test_a_check_that_runs_out_of_rounds_delivers_what_it_found_as_a_result(tmp_path, provider):

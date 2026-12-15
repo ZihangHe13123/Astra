@@ -18,6 +18,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from agent.runtime.context import AgentContext
+from agent.runtime.hook_config import install_project_hooks
 from agent.runtime.hooks import HookRegistry, HookReject, ToolDecision
 from agent.runtime.react import ReActAgent
 from agent.runtime.tools.policy import ToolPolicy
@@ -174,6 +175,46 @@ class TestToolErrorHook:
 
 
 class TestTypedToolStages:
+    def test_project_registration_follows_hook_lifetime_and_physical_root(self, tmp_path):
+        root = tmp_path / "Example"
+        (root / ".astra").mkdir(parents=True)
+        (root / ".astra/hooks.json").write_text(
+            '{"rules":[{"event":"after_tool","action":"annotate","message":"root"}]}', encoding="utf-8"
+        )
+        registry = ToolRegistry()
+        assert install_project_hooks(registry, root) == 1
+        # Case-insensitive macOS volumes can retain different spellings after resolve().
+        alias = tmp_path / "EXAMPLE"
+        assert install_project_hooks(registry, alias if alias.exists() else root) == 0
+        registry.hooks.clear()
+        assert install_project_hooks(registry, root) == 1
+        assert registry.hooks.dispatch_after_tool("read", {}, {"output": "x"}, None)["output"] == "x\n[Project hook] root"
+
+    def test_child_inherits_live_decisions_and_wraps_inside_parent(self):
+        parent = HookRegistry()
+        child = parent.child()
+        child.on_tool_decision(lambda *_: ToolDecision.ask("local"))
+        parent.on_tool_decision(lambda *_: ToolDecision.ask("parent"))
+        assert child.dispatch_tool_decision("read", {}, None) == ToolDecision.ask("parent")
+        child.on_tool_decision(lambda *_: ToolDecision.deny("local deny"))
+        assert child.dispatch_tool_decision("read", {}, None) == ToolDecision.deny("local deny")
+        assert parent.dispatch_tool_decision("read", {}, None) == ToolDecision.ask("parent")
+
+        def wrap(label):
+            async def around(name, args, tool, call_next):
+                return f"{label}({await call_next()})"
+            return around
+
+        child.on_around_tool(wrap("local"))
+        parent.on_around_tool(wrap("parent"))
+
+        async def invoke():
+            return "read"
+
+        assert run(child.dispatch_around_tool("read", {}, None, invoke)) == "parent(local(read))"
+        child.clear()
+        assert run(child.dispatch_around_tool("read", {}, None, invoke)) == "parent(read)"
+
     def test_decisions_are_monotonic_and_deny_wins(self):
         hooks = HookRegistry()
         hooks.on_tool_decision(lambda n, a, td: ToolDecision.ask("review it"))
@@ -226,6 +267,23 @@ class TestTypedToolStages:
 
 
 class TestSessionEndHook:
+    def test_workspace_exit_detaches_only_that_workspace_even_on_error(self):
+        events = []
+        parent = HookRegistry()
+        first, second = parent.child(), parent.child()
+        for name, hooks in (("parent", parent), ("first", first), ("second", second)):
+            hooks.on_session_end(lambda sid, reason, owner=name: events.append((owner, sid)))
+
+        with first.active_workspace("A"):
+            with pytest.raises(RuntimeError, match="stopped"):
+                with second.active_workspace("B"):
+                    raise RuntimeError("stopped")
+            assert events == [("second", "B")]
+            parent.dispatch_session_end("switch", "session_switch")
+            assert events[1:] == [("parent", "switch"), ("first", "switch")]
+        parent.dispatch_session_end("next", "shutdown")
+        assert events[3:] == [("first", "A"), ("parent", "next")]
+
     def test_session_end_called(self):
         hr = HookRegistry()
         captured = []

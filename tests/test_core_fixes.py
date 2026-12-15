@@ -211,6 +211,36 @@ def test_tool_registry_enforces_tool_timeout():
     run(scenario())
 
 
+def test_tool_registry_rejects_automatic_retry_without_explicit_idempotency():
+    registry = ToolRegistry()
+    with pytest.raises(ValueError, match="idempotent"):
+        registry.register(ToolDef(
+            "append_note", "append", {"type": "object"}, lambda: "added",
+            risk="write", max_retries=1,
+        ))
+    assert registry.get("append_note") is None
+
+
+def test_retry_is_cancelled_if_idempotency_is_withdrawn_during_backoff():
+    registry = ToolRegistry()
+    attempts = []
+
+    async def observe():
+        attempts.append(True)
+        raise TimeoutError("no receipt")
+
+    tool = ToolDef("observe", "observe", {"type": "object"}, observe, idempotent=True, max_retries=1, retry_delay=0)
+    registry.register(tool)
+
+    def on_progress(event):
+        if event["stage"] == "retrying":
+            asyncio.get_running_loop().call_soon(setattr, tool, "idempotent", False)
+
+    result = run(registry.execute("observe", {}, on_progress=on_progress))
+    assert result["code"] == "overall_timeout"
+    assert not tool.idempotent and len(attempts) == 1
+
+
 def test_tool_registry_retries_transient_tool_errors():
     async def scenario():
         registry = ToolRegistry()
@@ -228,6 +258,7 @@ def test_tool_registry_retries_transient_tool_errors():
             description="flaky",
             parameters={"type": "object"},
             fn=flaky,
+            idempotent=True,
             max_retries=1,
             retry_delay=0,
         ))

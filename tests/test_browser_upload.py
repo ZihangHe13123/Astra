@@ -266,6 +266,80 @@ def test_public_tool_exact_file_approval_and_yolo_cleanup(tmp_path):
     asyncio.run(run())
 
 
+def test_upload_file_grants_are_private_and_partial_grants_roll_back(tmp_path, monkeypatch):
+    from agent.runtime.browser_session import BackendCapabilities, BrowserSessionManager
+    from agent.runtime.tools.browser import register_browser_tools
+    from agent.runtime.tools.files import FilesystemPolicy, register_file_tools
+    from agent.runtime.tools.registry import ToolRegistry
+
+    tmp_path = tmp_path.resolve()
+    work = tmp_path / "work"
+    work.mkdir()
+    paths = [tmp_path / "one.txt", tmp_path / "two.txt"]
+    for path in paths:
+        path.write_text("fixture")
+    access = FilesystemPolicy(work)
+    manager = BrowserSessionManager(path=work / "browser.db")
+    registry = ToolRegistry()
+    register_file_tools(registry, str(work), policy=access)
+    calls = []
+    entered, release, reconsidered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Backend:
+        capabilities = BackendCapabilities(read=True, interactive=True, takeover=True)
+
+        async def interactive_upload(self, selector, files, **kwargs):
+            calls.append(selector)
+            entered.set()
+            await release.wait()
+            return json.dumps({"status": "verified", "verified": True, "target": {}})
+
+    register_browser_tools(registry, manager=manager, backend=Backend(), filesystem_policy=access)
+
+    async def run():
+        await registry.execute("browser_open", {"url": "https://example.test/form", "extract": False})
+        args = {"tab_id": manager.list_sessions()[0].current_tab_id, "selector": "ref:file",
+                "paths": [str(path) for path in paths]}
+
+        async def approve(req):
+            if req["tool_name"] != "browser_upload":
+                return "deny"
+            if calls:
+                reconsidered.set()
+                return "deny"
+            return "once"
+
+        registry.set_approval_handler(approve)
+        grant = access.grant
+
+        def fail_second(path, mode):
+            if path == str(paths[1]):
+                raise OSError("second grant failed")
+            return grant(path, mode)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(access, "grant", fail_second)
+            failed = await registry.execute("browser_upload", args)
+        assert "second grant failed" in failed["error"] and not calls
+        assert access.permission_request(str(paths[0]), write=False, operation="Read")
+
+        upload = asyncio.create_task(registry.execute("browser_upload", args))
+        await entered.wait()
+        other = await registry.execute("read_file", {"path": str(paths[0])})
+        repeated = asyncio.create_task(registry.execute("browser_upload", args, on_start=reconsidered.set))
+        # The browser serializes handlers. Wait for approval or entry, not the backend lock.
+        await reconsidered.wait()
+        release.set()
+        assert not (await upload)["error"]
+        second = await repeated
+        assert other["error_type"] == "approval_denied"
+        assert calls == ["ref:file"]
+        assert second["error_type"] == "approval_denied"
+        assert all(access.permission_request(str(path), write=False, operation="Read") for path in paths)
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+
+
 def test_relative_upload_resolves_against_configured_workspace(tmp_path, monkeypatch):
     from agent.runtime.browser_session import BackendCapabilities, BrowserSessionManager
     from agent.runtime.tools.browser import register_browser_tools

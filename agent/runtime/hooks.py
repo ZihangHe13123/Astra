@@ -57,9 +57,11 @@ from __future__ import annotations
 
 import copy
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from pathlib import Path
+from typing import Any, Protocol, TypeVar, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +177,9 @@ _RUNTIME_ACTION_CLASSES = frozenset({"press", "text", "click", "double_click", "
 # Hook registry
 # ---------------------------------------------------------------------------
 
+_Hook = TypeVar("_Hook")
+
+
 @dataclass
 class HookRegistry:
     """Central registry for lifecycle hooks.
@@ -195,6 +200,41 @@ class HookRegistry:
     _pre_compact: list[CompactHook] = field(default_factory=list)
     _post_compact: list[CompactHook] = field(default_factory=list)
     _runtime_event: list[RuntimeEventHook] = field(default_factory=list)
+    _parent: HookRegistry | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _active_children: dict[int, HookRegistry] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _project_roots: list[tuple[int, int] | Path] = field(default_factory=list, init=False, repr=False)
+
+    def child(self) -> HookRegistry:
+        """Read live parent hooks at dispatch, keeping all registrations local."""
+        return HookRegistry(_parent=self)
+
+    def _ordered(self, select: Callable[[HookRegistry], list[_Hook]]) -> list[_Hook]:
+        local = select(self)
+        if self._parent is None:
+            return local
+        return self._parent._ordered(select) + local
+
+    def register_project(self, root: tuple[int, int] | Path) -> bool:
+        """A project's rules run once along a given parent-to-workspace chain."""
+        if root in self._ordered(lambda h: h._project_roots):
+            return False
+        self._project_roots.append(root)
+        return True
+
+    @contextmanager
+    def active_workspace(self, session_id: str) -> Iterator[None]:
+        """Only a running workspace needs session-end notifications from its owner."""
+        parent = self._parent
+        if parent is None:
+            # A plain delegate borrows the owner's tools, including their cleanup.
+            yield
+            return
+        parent._active_children[id(self)] = self
+        try:
+            yield
+        finally:
+            del parent._active_children[id(self)]
+            self.dispatch_session_end(session_id, "delegate_exit")
 
     # -- registration -------------------------------------------------------
 
@@ -250,7 +290,7 @@ class HookRegistry:
         Raises HookReject if any hook blocks the call.
         """
         current_args = args
-        for hook in self._before_tool:
+        for hook in self._ordered(lambda h: h._before_tool):
             try:
                 result = hook(name, current_args, tool_def)
                 if result is not None:
@@ -264,7 +304,7 @@ class HookRegistry:
     def dispatch_after_tool(self, name: str, args: dict, result: dict, tool_def: Any) -> dict:
         """Run after_tool hooks. Returns (possibly modified) result."""
         current_result = result
-        for hook in self._after_tool:
+        for hook in self._ordered(lambda h: h._after_tool):
             try:
                 modified = hook(name, args, current_result, tool_def)
                 if modified is not None:
@@ -278,7 +318,7 @@ class HookRegistry:
     def dispatch_tool_decision(self, name: str, args: dict, tool_def: Any) -> ToolDecision:
         """Combine decision hooks without allowing a later hook to weaken one."""
         decision = ToolDecision.allow()
-        for hook in self._tool_decision:
+        for hook in self._ordered(lambda h: h._tool_decision):
             try:
                 candidate = hook(name, dict(args), tool_def)
                 if candidate is None or candidate.kind == "allow":
@@ -301,17 +341,19 @@ class HookRegistry:
         invoke: Callable[[], Awaitable[Any]],
     ) -> Any:
         """Compose around hooks in registration order (first is outermost)."""
+        hooks = self._ordered(lambda h: h._around_tool)
+
         async def call_at(index: int) -> Any:
-            if index >= len(self._around_tool):
+            if index >= len(hooks):
                 return await invoke()
-            hook = self._around_tool[index]
+            hook = hooks[index]
             return await hook(name, dict(args), tool_def, lambda: call_at(index + 1))
 
         return await call_at(0)
 
     def dispatch_tool_result(self, name: str, args: dict, result: dict, tool_def: Any) -> None:
         """Observe a final result without exposing the authoritative objects."""
-        for hook in self._tool_result:
+        for hook in self._ordered(lambda h: h._tool_result):
             try:
                 hook(name, copy.deepcopy(args), copy.deepcopy(result), tool_def)
             except Exception:
@@ -319,19 +361,21 @@ class HookRegistry:
 
     def dispatch_tool_error(self, name: str, args: dict, error: str, tool_def: Any) -> None:
         """Run tool_error hooks. Observational only."""
-        for hook in self._tool_error:
+        for hook in self._ordered(lambda h: h._tool_error):
             try:
                 hook(name, args, error, tool_def)
             except Exception:
                 logger.exception("tool_error hook failed for %s", name)
 
     def dispatch_session_end(self, session_id: str, reason: str) -> None:
-        """Run session_end hooks. Observational only."""
+        """Cleanup flows down to active workspaces, never back up to their owner."""
         for hook in self._session_end:
             try:
                 hook(session_id, reason)
             except Exception:
                 logger.exception("session_end hook failed for session %s", session_id)
+        for child in tuple(self._active_children.values()):
+            child.dispatch_session_end(session_id, reason)
 
     def dispatch_memory_retain(self, record: dict) -> dict:
         """Run memory_retain hooks. Returns (possibly modified) record.
@@ -339,7 +383,7 @@ class HookRegistry:
         Raises HookReject if any hook blocks retention.
         """
         current_record = record
-        for hook in self._memory_retain:
+        for hook in self._ordered(lambda h: h._memory_retain):
             try:
                 modified = hook(current_record)
                 if modified is not None:
@@ -351,14 +395,14 @@ class HookRegistry:
         return current_record
 
     def dispatch_pre_compact(self, event: dict) -> None:
-        for hook in self._pre_compact:
+        for hook in self._ordered(lambda h: h._pre_compact):
             try:
                 hook(dict(event))
             except Exception:
                 logger.exception("pre_compact hook failed")
 
     def dispatch_post_compact(self, event: dict) -> None:
-        for hook in self._post_compact:
+        for hook in self._ordered(lambda h: h._post_compact):
             try:
                 hook(dict(event))
             except Exception:
@@ -381,7 +425,7 @@ class HookRegistry:
                 value for value in raw_classes
                 if isinstance(value, str) and value in _RUNTIME_ACTION_CLASSES
             ))[: len(_RUNTIME_ACTION_CLASSES)]
-        for hook in self._runtime_event:
+        for hook in self._ordered(lambda h: h._runtime_event):
             try:
                 hook(copy.deepcopy(safe))
             except Exception:
@@ -391,7 +435,7 @@ class HookRegistry:
 
     @property
     def counts(self) -> dict[str, int]:
-        return {
+        counts = {
             "before_tool": len(self._before_tool),
             "tool_decision": len(self._tool_decision),
             "around_tool": len(self._around_tool),
@@ -404,9 +448,15 @@ class HookRegistry:
             "post_compact": len(self._post_compact),
             "runtime_event": len(self._runtime_event),
         }
+        if self._parent is not None:
+            for name, count in self._parent.counts.items():
+                if name != "session_end":
+                    counts[name] += count
+        return counts
 
     def clear(self) -> None:
-        """Remove all hooks (useful for testing)."""
+        """Remove local registrations only."""
+        self._project_roots.clear()
         self._before_tool.clear()
         self._tool_decision.clear()
         self._around_tool.clear()

@@ -108,8 +108,10 @@ def test_two_processes_claim_once_and_recover_after_last_keeper_dies(tmp_path):
             process.start()
             child.close()
             workers.append((process, parent))
-        for _, parent in workers:
+            # keep_open deliberately falls back on a busy database. Finish the
+            # zero-timeout WAL attachment before the next worker initializes.
             assert parent.poll(15) and parent.recv() == "ready"
+        # Both workers are still live and compete for the same invocation.
         for _, parent in workers:
             parent.send("claim")
         claims = []

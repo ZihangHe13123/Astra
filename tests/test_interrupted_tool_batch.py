@@ -206,6 +206,87 @@ def test_interrupted_batch_keeps_completed_results_and_marks_the_rest(tmp_path, 
     assert (tmp_path / "note.txt").read_text(encoding="utf-8") == "hello\n"
 
 
+@pytest.mark.parametrize("timeout", [0, 10])
+def test_closing_stream_during_batch_persists_the_drained_chain(tmp_path, timeout):
+    note = tmp_path / "note.txt"
+    session = tmp_path / "sessions" / "batch.json"
+    store = TaskStore(tmp_path / "tasks.db")
+    task = store.start_run("req-1", "write then read", session_id="batch", model="fake")
+
+    async def scenario():
+        reading = asyncio.Event()
+        agent = ReActAgent(
+            "agent", BatchLLM(), _registry(note, reading), system_prompt="base",
+            task_store=store, turn_timeout_seconds=timeout,
+        )
+        agent.context.set_session(str(session))
+        stream = agent.reply_stream(Msg(
+            content=[ContentBlock.text("write then read")], metadata={"task_id": task["id"]},
+        ))
+        try:
+            async with asyncio.timeout(5):
+                async for event in stream:
+                    if event["type"] == "tool_result":
+                        assert event["id"] == "call-write"
+                        await reading.wait()
+                        break
+                else:
+                    pytest.fail("did not observe the completed write")
+        finally:
+            await stream.aclose()
+        _assert_truthful_chain(agent.context.messages, "the turn was cancelled")
+        return agent.context.messages
+
+    live = asyncio.run(scenario())
+    assert note.read_text() == "hello\n"
+    assert _tool_steps(store, task["id"]) == {"write_note": "completed", "slow_read": "unknown"}
+    resumed = AgentContext()
+    resumed.set_session(str(session))
+    assert resumed.load(readonly=True)
+    assert resumed.messages == live
+    _assert_truthful_chain(resumed.get_prompt(), "the turn was cancelled")
+
+
+@pytest.mark.parametrize("lost_reply", [TimeoutError, ConnectionResetError])
+def test_write_with_lost_reply_is_unknown_and_not_replayed(tmp_path, lost_reply):
+    note = tmp_path / "note.txt"
+    registry = ToolRegistry()
+
+    async def write_note(text):
+        with note.open("a") as handle:
+            handle.write(text + "\n")
+        raise lost_reply("no receipt")
+
+    registry.register(ToolDef(
+        "write_note", "write", {"type": "object", "properties": {"text": {"type": "string"}}},
+        write_note, risk="write",
+    ))
+    # Tool definitions can be edited after registration.
+    registry.get("write_note").max_retries = 1
+    store = TaskStore(tmp_path / "tasks.db")
+    task = store.start_run("req-1", "write", session_id="write", model="fake")
+    agent = ReActAgent("agent", ScriptLLM([CALLS[:1], CALLS[:1]]), registry, system_prompt="base", task_store=store)
+    session = tmp_path / "sessions" / "write.json"
+    agent.context.set_session(str(session))
+
+    async def issue():
+        message = Msg(content=[ContentBlock.text("write")], metadata={"task_id": task["id"]})
+        events = await _collect(agent.reply_stream(message))
+        return next(e for e in events if e["type"] == "tool_result")
+
+    async def scenario():
+        result = await issue()
+        assert note.read_text() == "hello\n"
+        assert result["outcome_unknown"] and not result["retryable"] and not result["recoverable"]
+        assert _tool_steps(store, task["id"]) == {"write_note": "unknown"}
+        saved = SessionStore(session).load(readonly=True)["messages"]
+        assert "Result completeness: none" in dict(_chain(saved, CALLS[:1]))["call-write"]
+        assert (await issue())["recovery_blocked"]
+        assert note.read_text() == "hello\n"
+
+    asyncio.run(scenario())
+
+
 def test_a_call_cancelled_while_awaiting_approval_is_recorded_as_not_started(tmp_path):
     calls = [CALLS[0], {"id": "call-guarded", "name": "guarded_write", "arguments": json.dumps({"text": "x"})}]
     note = tmp_path / "note.txt"

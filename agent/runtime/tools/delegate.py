@@ -1434,12 +1434,13 @@ def _create_workspace_registry(
     root = Path(workspace_root).resolve()
     local = _workspace_sandbox(sandbox, root)
     rebound = ToolRegistry(policy=main_registry.policy)
-    rebound.share_session_with(main_registry)
+    rebound.share_session_with(main_registry, workspace=True)
     # The parent's configured roots, not a reload: this runs on the event loop.
     parent_access = main_registry.filesystem_policy
     register_file_tools(
         rebound, workdir=str(root), sandbox=local,
         policy=parent_access.for_workspace(root) if isinstance(parent_access, FilesystemPolicy) else None,
+        recover_abandoned_writes=False,
     )
     register_git_tools(
         rebound,
@@ -1459,7 +1460,8 @@ def _create_workspace_registry(
     )
     scoped = ToolRegistry(policy=main_registry.policy)
     scoped.disclosure = "full"  # As _build_subagent_registry: no dispatch loop to load tools with.
-    scoped.share_session_with(main_registry)
+    # Execute with the same local hooks that the workspace tools registered.
+    scoped.share_session_with(rebound)
     scoped.filesystem_policy = rebound.filesystem_policy
     parent = _build_subagent_registry(main_registry, mode)
     for source in (rebound, parent):
@@ -3244,23 +3246,24 @@ def register_delegate_tools(
                 # The inner loop owns the authoritative deadline so it can
                 # preserve collected evidence instead of being cancelled and
                 # replaced by an empty outer-timeout payload.
-                result = await _run_subagent_stream(
-                    spec,
-                    on_output,
-                    deadline=deadline,
-                    slot_lease=slot_lease,
-                    active_budget=active_budget,
-                    wall_deadline=wall_deadline,
-                    on_transcript=_record_session_event,
-                    on_progress=_record_progress,
-                    on_episode=_record_episode,
-                    sub_registry_override=execution_registry,
-                    lifecycle=lifecycle,
-                    conversation=conversation,
-                    conversation_data=conversation_data,
-                    conversation_session_id=conversation_session_id,
-                    on_conversation_ready=_record_conversation_ready,
-                )
+                with execution_registry.hooks.active_workspace(conversation_session_id):
+                    result = await _run_subagent_stream(
+                        spec,
+                        on_output,
+                        deadline=deadline,
+                        slot_lease=slot_lease,
+                        active_budget=active_budget,
+                        wall_deadline=wall_deadline,
+                        on_transcript=_record_session_event,
+                        on_progress=_record_progress,
+                        on_episode=_record_episode,
+                        sub_registry_override=execution_registry,
+                        lifecycle=lifecycle,
+                        conversation=conversation,
+                        conversation_data=conversation_data,
+                        conversation_session_id=conversation_session_id,
+                        on_conversation_ready=_record_conversation_ready,
+                    )
             except asyncio.TimeoutError:
                 lifecycle.transition("terminal", reason="queue_timeout")
                 on_output("stderr", "[timeout] Subagent queue time limit reached.\n")
