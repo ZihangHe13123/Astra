@@ -259,10 +259,6 @@ assert.match(appSource, /nextTimeRail\("tool", completedAt\)/u);
 assert.match(appSource, /const completedAt = Date\.now\(\)/u);
 assert.match(appSource, /timeRailCursorRef\.current\.reset\(\)/);
 assert.match(appSource, /theme\.chrome\?\.separator/);
-assert.match(
-  appSource,
-  /m\.role === "user" \|\| m\.role === "reasoning" \|\| m\.role === "assistant"/,
-);
 assert.match(appSource, /railLayout\(role\)/);
 assert.match(appSource, /new StreamingMarkdownCoordinator\(\)/u);
 assert.match(appSource, /streamingDisplayReducer/u);

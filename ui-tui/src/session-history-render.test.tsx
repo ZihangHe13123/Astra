@@ -140,6 +140,7 @@ test("restored tool calls are drawn where they happened, and a reply without wor
     stdout.chunks = [];
     backend.event({ type: "history", session_id: "tools", messages: [
       { id: "work:tools:0", role: "user", content: "RESTORED_ASK" },
+      { id: "work:tools:thought", role: "reasoning", content: "RESTORED_REASONING" },
       { id: "work:tools:1", role: "assistant", content: "RESTORED_LOOK" },
       // Saved when it only made a call: no words of its own.
       { id: "work:tools:3", role: "assistant", content: "" },
@@ -154,7 +155,10 @@ test("restored tool calls are drawn where they happened, and a reply without wor
     ] });
     await settle();
     const output = captured();
-    const markers = ["BEFORE_FILE.md", "RESTORED_ASK", "RESTORED_LOOK", "FIRST_FILE.md", "SIBLING_FILE.md", "SECOND_COMMAND", "RESTORED_DONE"];
+    const markers = [
+      "BEFORE_FILE.md", "RESTORED_ASK", "RESTORED_REASONING", "RESTORED_LOOK",
+      "FIRST_FILE.md", "SIBLING_FILE.md", "SECOND_COMMAND", "RESTORED_DONE",
+    ];
     for (const marker of markers) assert.equal(output.split(marker).length - 1, 1, `${marker} must print once`);
     const at = markers.map(marker => output.indexOf(marker));
     assert.deepEqual([...at].sort((a, b) => a - b), at, "the calls sit between the reply that made them and the answer");
