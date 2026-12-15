@@ -3035,7 +3035,8 @@ class ReActAgent(AgentBase):
                 runtime_context=turn_context_text() if work_mode else None,
                 include_runtime_context=work_mode,
                 standing_memory=self._standing_memory_block if work_mode else None,
-                working_plan=self._working_plan if self.memory_store is not None else {},
+                # A tool may own its own store. Only a known empty plan can retire its result.
+                working_plan=self._working_plan if self.memory_store is not None else None,
             )
             if not work_mode:
                 rebuilt = with_turn_context(rebuilt)
