@@ -351,7 +351,7 @@ def test_detached_supervisor_handle_belongs_to_manifest_owner(tmp_path):
 
     manager = ProcessManager(artifact_dir=tmp_path / "processes")
     process = asyncio.run(manager.start_supervised(
-        {"sandbox": {"workdir": str(tmp_path)}, "code": "print('complete')"},
+        {"sandbox": {"type": "local", "workdir": str(tmp_path)}, "code": "print('complete')"},
         kind="python", label="check supervisor ownership",
     ))
     child = process.supervisor_handle
