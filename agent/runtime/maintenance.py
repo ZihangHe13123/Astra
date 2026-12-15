@@ -8,6 +8,7 @@ import hashlib
 import os
 import sqlite3
 import stat
+import sys
 import time
 from collections.abc import Iterable
 from contextlib import closing
@@ -19,8 +20,9 @@ _DURABLE_DIRECTORIES = frozenset({"sessions", "memory", "skills", "tasks", "chec
 
 
 def _requires_content_fingerprint() -> bool:
-    # Python 3.11 reports Windows creation time as st_ctime, not change time.
-    return os.name == "nt"
+    # Windows can report creation time. Linux can reuse ctime for two writes
+    # in a single clock tick, even when the caller restores the old mtime.
+    return sys.platform in {"win32", "linux"}
 
 
 def _file_signature(metadata: os.stat_result) -> tuple[int, ...]:
@@ -35,7 +37,12 @@ def _file_signature(metadata: os.stat_result) -> tuple[int, ...]:
 
 def _content_fingerprint(path: Path, metadata: os.stat_result) -> str:
     expected = _file_signature(metadata)
-    with path.open("rb") as stream:
+
+    def open_candidate(name: str, flags: int) -> int:
+        # A link or FIFO swapped in after lstat must not redirect or block cleanup.
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, "rb", opener=open_candidate if os.name == "posix" else None) as stream:
         opened = os.fstat(stream.fileno())
         if _file_signature(opened) != expected:
             raise OSError("candidate changed before content verification")
@@ -105,6 +112,7 @@ class RuntimeMaintenance:
         *,
         category: str,
         cutoff: float,
+        fingerprint: bool,
     ) -> MaintenanceCandidate | None:
         try:
             if not self._cleanup_owned(path):
@@ -115,7 +123,7 @@ class RuntimeMaintenance:
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_mtime >= cutoff:
             return None
         content_sha256 = ""
-        if _requires_content_fingerprint():
+        if fingerprint:
             try:
                 content_sha256 = _content_fingerprint(path, metadata)
                 if (
@@ -132,8 +140,12 @@ class RuntimeMaintenance:
             content_sha256,
         )
 
-    def plan(self, *, artifact_days: int = 30, now: float | None = None) -> list[MaintenanceCandidate]:
+    def plan(
+        self, *, artifact_days: int = 30, now: float | None = None, preview: bool = False
+    ) -> list[MaintenanceCandidate]:
         current = time.time() if now is None else float(now)
+        # The command's preview cannot authorize deletion. apply() always plans afresh.
+        fingerprint = _requires_content_fingerprint() and not (preview and sys.platform == "linux")
         days = max(1, min(int(artifact_days), 3650))
         candidates: dict[str, MaintenanceCandidate] = {}
         artifact_cutoff = current - days * 86_400
@@ -141,10 +153,13 @@ class RuntimeMaintenance:
             if not self._generated_directory(directory):
                 continue
             for path in directory.rglob("*"):
+                if path.match("*.tmp"):
+                    continue  # The shorter temp policy below already covers these.
                 candidate = self._candidate(
                     path,
                     category="expired_tool_artifact",
                     cutoff=artifact_cutoff,
+                    fingerprint=fingerprint,
                 )
                 if candidate is not None:
                     candidates[os.path.normcase(str(candidate.path))] = candidate
@@ -162,6 +177,7 @@ class RuntimeMaintenance:
                 path,
                 category="stale_temp",
                 cutoff=temp_cutoff,
+                fingerprint=fingerprint,
             )
             if candidate is not None:
                 candidates[os.path.normcase(str(candidate.path))] = candidate
@@ -293,7 +309,7 @@ def format_maintenance_report(
             "No files were deleted and VACUUM was not run."
         )
 
-    candidates = maintenance.plan(artifact_days=days)
+    candidates = maintenance.plan(artifact_days=days, preview=True)
     category_counts: dict[str, int] = {}
     total = 0
     for candidate in candidates:

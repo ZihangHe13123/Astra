@@ -78,10 +78,31 @@ def _stop_worker(process: subprocess.Popen, job: WindowsJob | None = None, *,
     # even if its wrapper already exited, since the actual owner can remain.
     if process.pid == os.getpgrp():
         raise OSError("Scheduled worker does not own a separate process group.")
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
+
+    def signal_group(sig: int) -> bool:
+        """Return False only when the kernel confirms that the group is gone."""
+        try:
+            os.killpg(process.pid, sig)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            if sys.platform != "darwin":
+                raise
+            # Darwin can briefly report EPERM while reaping the last group member.
+            # Only probe existence. Never retry a destructive signal against a recycled ID.
+            for _ in range(10):
+                time.sleep(0.01)
+                try:
+                    os.killpg(process.pid, 0)
+                except ProcessLookupError:
+                    return False
+                except PermissionError:
+                    continue
+                break  # A live group still has an unconfirmed stop.
+            raise
+
+    signalled = signal_group(signal.SIGTERM)
     deadline = time.monotonic() + 5
     try:
         process.wait(timeout=max(0, deadline - time.monotonic()))
@@ -94,10 +115,8 @@ def _stop_worker(process: subprocess.Popen, job: WindowsJob | None = None, *,
     finally:
         # A wrapper can exit on TERM before its children do. This also stops
         # same-group children that ignored the graceful cancellation request.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if signalled:
+            signal_group(signal.SIGKILL)
     process.wait(timeout=5)
 
 

@@ -175,6 +175,48 @@ with store.run_lock(sys.argv[2]):
                 kill_fixture(pid)
 
 
+@pytest.mark.parametrize("case", ["gone-before-term", "reaped", "still-denied", "alive", "other-platform"])
+def test_worker_cleanup_needs_positive_evidence_after_group_permission_error(monkeypatch, case):
+    calls = []
+    signals = SimpleNamespace(SIGTERM=15, SIGKILL=9)
+    process = SimpleNamespace(pid=41, wait=lambda timeout: 0)
+    denied = PermissionError("group termination not confirmed")
+
+    def killpg(group, sig):
+        assert group == process.pid
+        calls.append(sig)
+        if sig == signals.SIGTERM:
+            if case == "gone-before-term":
+                raise ProcessLookupError
+            return
+        if sig == signals.SIGKILL:
+            raise denied
+        assert sig == 0
+        if case == "reaped" and calls.count(0) == 2:
+            raise ProcessLookupError
+        if case != "alive":
+            raise PermissionError
+
+    platform = "linux" if case == "other-platform" else "darwin"
+    monkeypatch.setattr(scheduler, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(scheduler, "os", SimpleNamespace(killpg=killpg, getpgrp=lambda: 42))
+    monkeypatch.setattr(scheduler, "signal", signals)
+    if case == "gone-before-term":
+        scheduler._stop_worker(process)
+        assert calls == [signals.SIGTERM]
+        return
+    if case == "reaped":
+        scheduler._stop_worker(process)
+        assert calls.count(0) == 2
+    else:
+        with pytest.raises(PermissionError) as error:
+            scheduler._stop_worker(process)
+        assert error.value is denied
+        if case == "other-platform":
+            assert 0 not in calls
+    assert [sig for sig in calls if sig] == [signals.SIGTERM, signals.SIGKILL]
+
+
 def test_unconfirmed_cleanup_keeps_active_occurrence_fenced(tmp_path, monkeypatch):
     store, run, job = occurrence(tmp_path)
     owner = store.run_lock(run["id"])
@@ -302,6 +344,22 @@ def test_worker_start_gate_exits_on_parent_eof_without_running_check():
     result = subprocess.run([sys.executable, "-c", scheduler._WINDOWS_WORKER_GATE], input=b"", capture_output=True, timeout=5)
     assert result.returncode == 1
     assert result.stderr == b""
+
+
+def test_detached_supervisor_handle_belongs_to_manifest_owner(tmp_path):
+    from agent.runtime.tools.processes import ProcessManager
+
+    manager = ProcessManager(artifact_dir=tmp_path / "processes")
+    process = asyncio.run(manager.start_supervised(
+        {"sandbox": {"workdir": str(tmp_path)}, "code": "print('complete')"},
+        kind="python", label="check supervisor ownership",
+    ))
+    child = process.supervisor_handle
+    assert child is not None
+    assert child.wait(timeout=30) == 0
+    manifest = json.loads(process.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["supervisor_pid"] == child.pid
+    assert manager.status(process) == "completed"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires native Windows venv launch and Job Object")

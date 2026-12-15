@@ -115,7 +115,11 @@ def protect_backend(install: Installation | None = None) -> RuntimeLease:
     install = install or discover()
     lease = RuntimeLease(install, "backend")
     atexit.register(lease.close)
-    os.environ.update(runtime_environment(install, Path.cwd()))
+    # Reassigning an inherited empty value can delete it from the native
+    # Windows environment, even though Python's mapping still contains it.
+    for name, value in runtime_environment(install, Path.cwd()).items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
     return lease
 
 

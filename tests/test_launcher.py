@@ -233,7 +233,9 @@ def test_direct_backend_registers_before_loading_optional_runtime(source, monkey
     monkeypatch.setattr(locking, "discover", lambda: inst)
     monkeypatch.setattr(locking.atexit, "register", callbacks.append)
     # Protecting a backend should not need API credentials or heavy imports.
-    before = dict(os.environ)
+    # This test inspects launcher state in-process. Never clear the parent
+    # process environment when releasing its fake backend.
+    monkeypatch.setattr(os, "environ", dict(os.environ))
     try:
         locking.protect_backend()
         assert active_instances(inst)[0]["role"] == "backend"
@@ -242,9 +244,43 @@ def test_direct_backend_registers_before_loading_optional_runtime(source, monkey
     finally:
         for callback in callbacks:
             callback()
-        os.environ.clear()
-        os.environ.update(before)
     assert active_instances(inst) == []
+
+
+def test_inherited_git_values_survive_backend_startup(tmp_path):
+    root = tmp_path / "source"
+    write_source(root)
+    # Pass empty values in the process creation block. On Windows, assigning
+    # an empty string via os.environ can itself delete the native variable.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT="3",
+               GIT_CONFIG_KEY_0="test.first", GIT_CONFIG_VALUE_0="",
+               GIT_CONFIG_KEY_1="test.middle", GIT_CONFIG_VALUE_1="nonempty",
+               GIT_CONFIG_KEY_2="test.first", GIT_CONFIG_VALUE_2="")
+    script = """
+import os, subprocess, sys
+from pathlib import Path
+from agent.launcher import locking
+from agent.launcher.installation import discover
+
+root = Path(sys.argv[1])
+def observed():
+    return subprocess.check_output(
+        ["git", "config", "--null", "--list", "--show-origin", "--show-scope"], cwd=root
+    )
+before = observed()
+assert before.count(b'test.first') == 2 and b'nonempty' in before
+touched = []
+def audit(event, args):
+    if event in ('os.putenv', 'os.unsetenv') and os.fsdecode(args[0]).upper().startswith('GIT_CONFIG_'):
+        touched.append(event)
+sys.addaudithook(audit)
+lease = locking.protect_backend(discover(root))
+lease.close()
+assert not touched, touched
+assert observed() == before
+"""
+    subprocess.run([sys.executable, "-c", script, str(root)], cwd=ROOT, env=env, check=True)
 
 
 def test_runtime_registration_does_not_wait_for_slow_git_and_still_blocks_updates(source, tmp_path):

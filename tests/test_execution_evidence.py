@@ -736,7 +736,8 @@ def test_timeout_without_an_unlimited_background_path_does_not_suggest_one(tmp_p
     assert "background=true" not in result["output"]
 
 
-def test_failed_shell_command_error_keeps_stdout_stderr_and_exit_code(tmp_path):
+@pytest.mark.parametrize("foreground_yield_ms", [0, 10_000])
+def test_failed_shell_command_error_keeps_stdout_stderr_and_exit_code(tmp_path, foreground_yield_ms):
     async def run():
         registry = ToolRegistry()
         sandbox = LocalSandbox(timeout=10, workdir=str(tmp_path))
@@ -745,7 +746,9 @@ def test_failed_shell_command_error_keeps_stdout_stderr_and_exit_code(tmp_path):
             "import sys; print('out-line'); print('err-line', file=sys.stderr); sys.exit(7)"
         )
         try:
-            result = await registry.execute("execute_shell", {"command": command, "foreground_yield_ms": 0})
+            result = await registry.execute(
+                "execute_shell", {"command": command, "foreground_yield_ms": foreground_yield_ms}
+            )
             assert result["output"] == ""
             for expected in ("out-line", "err-line", "exit code 7"):
                 assert expected in result["error"], expected
