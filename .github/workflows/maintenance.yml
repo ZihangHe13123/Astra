@@ -76,18 +76,21 @@ jobs:
           sudo xcode-select --switch /Applications/Xcode_26.6.app/Contents/Developer
           swift --version
       - name: Place Node and uv where Native imports them on macOS
-        # Native imports tools only from ~/.local/bin, /usr/local/bin or a known Node manager, and the hosted
-        # tool cache is none of these. Link Node's own tree and copy uv, as a user's installation lays them out,
-        # so the real-client and offline-install tests run the tools inside the sandbox.
+        # Native imports tools only from ~/.local/bin, /usr/local/bin or a known Node manager, through
+        # directories nobody else can write, and the hosted tool cache is none of these. Copy Node's tree and
+        # uv into the home directory, as a user's installation lays them out, so the real-client and
+        # offline-install tests run the tools inside the sandbox.
         if: runner.os == 'macOS'
         run: |
+          umask 022
           mkdir -p "$HOME/.local/bin"
-          for tool in node npm uv; do
-            found="$(command -v "$tool")"
-            case "$found" in "$HOME/.local/bin/"*|/usr/local/bin/*) continue ;; esac
-            if [ "$tool" = uv ]; then cp "$found" "$HOME/.local/bin/uv"; else ln -s "$found" "$HOME/.local/bin/$tool"; fi
-          done
-          ls -l "$HOME/.local/bin"
+          chmod go-w "$HOME/.local" "$HOME/.local/bin"
+          node_home="$(cd "$(dirname "$(command -v node)")/.." && pwd -P)"
+          cp -R "$node_home" "$HOME/.local/node"
+          ln -s "$HOME/.local/node/bin/node" "$HOME/.local/bin/node"
+          ln -s "$HOME/.local/node/bin/npm" "$HOME/.local/bin/npm"
+          cp "$(command -v uv)" "$HOME/.local/bin/uv"
+          uv run --locked --no-sync python -c "from agent.sandbox.native_toolchain import discover; found = {tool.name for tool in discover((), ())}; missing = {'node', 'npm', 'uv'} - found; print(sorted(found)); raise SystemExit(f'Native cannot import {sorted(missing)}' if missing else 0)"
       # Phase T runs normal tests, wheel smoke, latency acceptance and Swift
       # tests in sequence. Performance never shares a runner with a Swift build.
       - name: Run release gate
