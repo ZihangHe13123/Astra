@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from collections.abc import Callable, Mapping, MutableMapping
 
 
@@ -46,6 +47,19 @@ def mark_agent_environment(
     target.setdefault("AI_AGENT", "astra")
     target.setdefault("ASTRA_AGENT", "true")
     return target
+
+
+def direct_python_executable(env: MutableMapping[str, str]) -> str:
+    """Select Python itself when the parent needs the interpreter's PID."""
+    executable = sys.executable
+    if sys.platform == "win32":
+        base = getattr(sys, "_base_executable", executable) or executable
+        if os.path.normcase(base) != os.path.normcase(executable):
+            # CPython consumes this at startup to keep the virtual environment
+            # when launching past the Windows venv redirector.
+            env["__PYVENV_LAUNCHER__"] = executable
+            return base
+    return executable
 
 
 def pid_alive(pid: int) -> bool:

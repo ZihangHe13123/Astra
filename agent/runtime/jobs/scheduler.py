@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
-from agent.runtime.process_env import hidden_process_creationflags
+from agent.runtime.process_env import direct_python_executable, hidden_process_creationflags
 from agent.sandbox.windows_job import WindowsJob
 
 from agent.runtime.usage import budget_exceeded
@@ -104,14 +104,7 @@ def _stop_worker(process: subprocess.Popen, job: WindowsJob | None = None, *,
 def _spawn_worker(store: JobStore, run: dict) -> tuple[subprocess.Popen, WindowsJob | None]:
     windows = sys.platform == "win32"
     env = worker_environment(store, run)
-    executable = sys.executable
-    if windows:
-        # Match CPython multiprocessing: bypass the Windows venv redirector so
-        # the gated interpreter itself is assigned to the job before it can fork.
-        base = getattr(sys, "_base_executable", executable) or executable
-        if os.path.normcase(base) != os.path.normcase(executable):
-            env["__PYVENV_LAUNCHER__"] = executable
-            executable = base
+    executable = direct_python_executable(env)
     arguments = [executable, "-c", _WINDOWS_WORKER_GATE] if windows else [executable, "-m", "agent.cli.jobs_worker"]
     arguments += ["--home", str(store.home), "--run", run["id"]]
     process = subprocess.Popen(
