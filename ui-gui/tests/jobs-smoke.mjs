@@ -396,6 +396,13 @@ try {
   assert.match(answer[0].content, /第二步对照两边的环境变量[\s\S]+example\.invalid\/install/);
   assert.equal(openings.length, 1);
   assert.equal(await app.evaluate(() => globalThis.__astraShown.length), 1);
+  // The request reaches the model while the reply is still being written, and quitting during a reply asks
+  // first (a question that would leave app.close() waiting), so the turn is let finish.
+  await expect.poll(() => reopened.evaluate(async () => {
+    const thread = (await window.astra.bootstrap()).sessions.find(session => session.personal);
+    const asked = thread?.messages.findIndex(message => message.role === 'user' && message.content === '第二步怎么做？') ?? -1;
+    return thread?.status === 'ready' && !thread.busy && asked >= 0 && thread.messages.slice(asked + 1).some(message => message.role === 'assistant');
+  }), { timeout: 30000, message: 'the follow-up turn finishes' }).toBe(true);
   console.log('PASS the automatic opening is folded with its sources, notifies once and supports a follow-up');
   assert.deepEqual(errors, []);
 } finally {
