@@ -1300,6 +1300,29 @@ class MemoryStore:
         self._save_working(session_id, data)
         return data
 
+    def active_working_plan(self, session_id: str) -> dict[str, Any]:
+        return self._active_plan(self.get_working(session_id))
+
+    def _active_plan(self, data: dict[str, Any]) -> dict[str, Any]:
+        steps = data.get("steps", [])
+        if not any(step["status"] == "in_progress" for step in steps):
+            return {}
+        try:
+            goal, steps = self._normalize_working_plan(data.get("goal", ""), steps, require_goal=False)
+        except ValueError:
+            return {}
+        return {"goal": goal, "steps": steps}
+
+    def clear_working_plan(self, session_id: str) -> bool:
+        """Retire just the checklist, keeping other conversation notes intact."""
+        with self._lock:
+            data = self.get_working(session_id)
+            if not data.pop("steps", None):
+                return False
+            data.pop("goal", None)
+            self._save_working(session_id, data)
+            return True
+
     def clear_working(self, session_id: str) -> bool:
         with self._lock, self._connection() as db:
             cursor = db.execute("DELETE FROM working_memories WHERE session_id=?", (session_id,))
@@ -1350,8 +1373,15 @@ class MemoryStore:
         lines.append("</agent-core-memory>")
         return "\n".join(lines)
 
-    def format_working_prompt(self, session_id: str) -> str:
+    def working_context(self, session_id: str) -> tuple[str, dict[str, Any]]:
+        """Read one row for the turn's notes and its independently replayed checklist."""
         working = self.get_working(session_id)
+        return self._working_prompt(session_id, working), self._active_plan(working)
+
+    def format_working_prompt(self, session_id: str) -> str:
+        return self._working_prompt(session_id, self.get_working(session_id))
+
+    def _working_prompt(self, session_id: str, working: dict[str, Any]) -> str:
         if not working:
             return ""
         state = {

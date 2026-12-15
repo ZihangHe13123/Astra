@@ -1662,10 +1662,13 @@ async def _main(startup_started: float, lifetime: ExitStack):
         if bar_mode.active or minimal_mode.active or local_mode.active:
             _send({"type": "working_memory", "session_id": "", "memory": {}})
             return
+        context = _window().context
         _send({
             "type": "working_memory",
-            "session_id": _current_memory_session(),
-            "memory": memory_store.get_working(_current_memory_session()),
+            "session_id": context.session_scope,
+            "session_name": Path(context.session_path).stem,
+            "branch_id": context.branch_id,
+            "memory": memory_store.get_working(context.session_scope),
         })
 
     def _require_local_work_session() -> None:
@@ -2508,6 +2511,11 @@ async def _main(startup_started: float, lifetime: ExitStack):
                     bar_mode.complete_turn()
                 _send_bar_session_list()
                 _send_bar_state()
+            # An explicit /cancel retires this checklist after pending tools
+            # drain. A shutdown, timeout or ordinary pause must keep it.
+            if task_id and task_id == work_turn.get("cancel_plan"):
+                if memory_store.clear_working_plan(work_turn["session"]):
+                    _send_working_memory()
             if task_id and task_store is not None:
                 if was_cancelled:
                     await durable_io(task_store.request_cancel, task_id)
@@ -3227,7 +3235,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
                     if not bar_mode.active and not local_mode.active:
                         msg.metadata["task_id"] = active_task_id
                     if not (bar_mode.active or local_mode.active or minimal_mode.active):
-                        work_turn.update(task_id=active_task_id, session=window_context.session_scope)
+                        work_turn.update(task_id=active_task_id, session=window_context.session_scope, cancel_plan="")
                     if not bar_mode.active:
                         msg.metadata["runtime_task_id"] = active_task_id
                         _send({"type": "task_started", "task": run})
@@ -4292,6 +4300,8 @@ async def _main(startup_started: float, lifetime: ExitStack):
             output, error = "", "No active task. Usage: /cancel [task-id]"
         elif active_task is not None and not active_task.done() and target_id == active_task_id:
             question_broker.close("The task was cancelled.")
+            if work_turn["task_id"] == target_id:
+                work_turn["cancel_plan"] = target_id
             active_task.cancel()
             # The owning turn records cancellation during cleanup.
             # Keep this command free to accept the next live control
@@ -4306,8 +4316,12 @@ async def _main(startup_started: float, lifetime: ExitStack):
             elif task["status"] in {"completed", "failed", "cancelled"}:
                 output, error = "", f"Task {target_id} is already {task['status']}."
             else:
+                scope = task.get("session_id")
                 await durable_io(task_store.request_cancel, target_id)
                 await durable_io(task_store.finish_run, target_id, "cancelled", "Cancelled while not active")
+                if scope and await durable_io(task_store.last_started_task_id, scope) == target_id:
+                    if memory_store.clear_working_plan(scope) and scope == _current_memory_session():
+                        _send_working_memory()
                 output, error = f"Task {target_id} marked cancelled.", ""
         _send({"type": "tool_result", "name": "cancel", "output": output, "error": error, "code": ""})
         # A side command cannot finish a different, still-streaming task.
@@ -4339,7 +4353,13 @@ async def _main(startup_started: float, lifetime: ExitStack):
                 _send({"type": "done"})
             else:
                 try:
+                    previous = await durable_io(task_store.last_started_task_id, current_session)
                     resumed = await durable_io(task_store.prepare_resume, task_id)
+                    # An explicit switch to another stored run must not import
+                    # the previous task's checklist. Ordinary user turns may
+                    # continue work under new run IDs and do not pass here.
+                    if previous and previous != task_id and memory_store.clear_working_plan(current_session):
+                        _send_working_memory()
                     from agent.runtime.task_resume import resume_prompt
                     prompt = resume_prompt(resumed)
                     msg = Msg(sender="user", role="user", content=build_user_message_content(prompt))

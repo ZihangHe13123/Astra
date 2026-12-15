@@ -230,19 +230,25 @@ def test_ephemeral_tool_images_and_transient_steering_never_enter_projection(tmp
     assert "SECRET" not in json.dumps(agent.context._session_store.load())
 
 
-@pytest.mark.parametrize("mode", ["restricted", "minimal"])
+@pytest.mark.parametrize("mode", ["restricted", "minimal", "local"])
 def test_restricted_interaction_does_not_replay_or_mutate_work_snapshots(mode):
     agent = ReActAgent("agent", SimpleNamespace(), ToolRegistry(), system_prompt="system")
     agent.context.add_user("hello")
-    agent.context.get_prompt(runtime_context="WORK_ONLY_MEMORY")
+    agent.context.get_prompt(runtime_context="WORK_ONLY_MEMORY", working_plan={
+        "goal": "WORK_ONLY_PLAN", "steps": [{"text": "read", "status": "in_progress"},
+                                            {"text": "verify", "status": "pending"}],
+    })
+    plan_before = copy.deepcopy(agent.context.plan_projection.state)
     before = copy.deepcopy(agent.context.runtime_projection.state)
     if mode == "restricted":
         agent.tool_allowlist = set()
         agent.runtime_turn_context_provider = lambda: "BAR_STATE"
     else:
-        agent.minimal_mode = True
+        setattr(agent, f"{mode}_mode", True)
     prompt, _ = asyncio.run(agent._prepare_prompt_for_llm("hello", None))
     assert "WORK_ONLY_MEMORY" not in str(prompt)
+    assert "WORK_ONLY_PLAN" not in str(prompt)
+    assert agent.context.plan_projection.state == plan_before
     if mode == "restricted":
         assert "BAR_STATE" in prompt[-1]["content"]
     assert agent.context.runtime_projection.state == before

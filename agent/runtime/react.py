@@ -460,6 +460,7 @@ class ReActAgent(AgentBase):
         self._turn_context_block = ""
         # Work mode: core memory, sent by the context's standing-memory stream (see get_prompt).
         self._standing_memory_block = ""
+        self._working_plan: dict | None = None
         self._last_ended_session: str | None = None
         initial_context = self.context
         agent_ref = weakref.ref(self)
@@ -2843,8 +2844,9 @@ class ReActAgent(AgentBase):
                 None,
             )
         cache_key = self._memory_turn_key or f"turn:{current_user_index}"
-        work_mode = self.tool_allowlist is None and not self.minimal_mode
+        work_mode = self.tool_allowlist is None and not self.minimal_mode and not self.local_mode
         if cache_key != self._turn_context_key:
+            self._working_plan = None
             blocks = []
             standing_memory = ""
             recalled: list[str] = []
@@ -2863,6 +2865,7 @@ class ReActAgent(AgentBase):
                     memory_block = pack.render(include_core=not work_mode)
                     if work_mode:
                         standing_memory = pack.core
+                        self._working_plan = pack.working_plan
                     if getattr(context_index_broker, "native_memory", False):
                         task_text = pack.task
                         active_memory_text = "\n".join((pack.core, pack.working, pack.task))
@@ -2871,7 +2874,7 @@ class ReActAgent(AgentBase):
                 elif self.memory_store is not None:
                     if work_mode:
                         standing_memory = self.memory_store.format_core_prompt(workspace_key)
-                        memory_block = self.memory_store.format_working_prompt(session_id)
+                        memory_block, self._working_plan = self.memory_store.working_context(session_id)
                     else:
                         memory_block = self.memory_store.format_prompt(session_id, workspace_key)
                     if memory_block:
@@ -2955,6 +2958,9 @@ class ReActAgent(AgentBase):
             if trace_ctx is not None and recalled_ids:
                 trace_ctx.memory_id = ",".join(recalled_ids)
 
+        if work_mode and self.memory_store is not None and self._working_plan is None:
+            self._working_plan = self.memory_store.active_working_plan(session_id)
+
         def turn_context_text() -> str:
             dynamic_blocks: list[str] = []
             if self._project_instructions is not None:
@@ -3029,6 +3035,7 @@ class ReActAgent(AgentBase):
                 runtime_context=turn_context_text() if work_mode else None,
                 include_runtime_context=work_mode,
                 standing_memory=self._standing_memory_block if work_mode else None,
+                working_plan=self._working_plan if self.memory_store is not None else {},
             )
             if not work_mode:
                 rebuilt = with_turn_context(rebuilt)
@@ -3997,6 +4004,19 @@ class ReActAgent(AgentBase):
             self._note_failure_streak(tc, event, refusals)
             context_result = self._tool_result_context(event)
         self.context.add_tool(tc["id"], context_result)
+        if tc.get("name") == "plan_update" and self.memory_store is not None:
+            # Only a fresh, successful call supplies the committed checklist.
+            private = {} if event.get("cached") or event.get("error") else event.get("_private_result") or {}
+            self._working_plan = private.get("working_plan")
+            if (self._working_plan is not None and not event.get("output_truncated")
+                    and event.get("output") and event["output"] in context_result):
+                self.context.plan_projection.record(self.context.messages[-1], self._working_plan)
+        elif tc.get("name") == "memory":
+            action = (event.get("args") or {}).get("action")
+            if action == "working_clear" and not event.get("error"):
+                self._working_plan = {}
+            elif action in ("working_plan_set", "working_step_update", "working_update", "working_clear"):
+                self._working_plan = None
         self.context.messages[-1].update(compacted_results.result_metadata(event, tool_def, self.tools.artifact_dir))
         if event.get("_tool_disclosures"):
             self.context.messages[-1]["_tool_disclosures"] = list(event["_tool_disclosures"])
