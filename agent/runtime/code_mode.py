@@ -309,6 +309,10 @@ async def _spawn_program(agent: Any) -> asyncio.subprocess.Process:
     active = await sandbox.resolve() if isinstance(sandbox, SandboxRouter) else getattr(sandbox, "current", sandbox)
     container_name = ""
     docker_command = ""
+    from agent.sandbox.native import NativeSandbox
+
+    if isinstance(active, NativeSandbox):
+        raise CodeRunFailed("sandbox", "Native does not support run_code. Use execute_python or execute_shell.")
     if isinstance(active, DockerSandbox):
         await active._ensure_image()
         docker_command = active.docker_cmd

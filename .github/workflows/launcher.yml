@@ -16,6 +16,9 @@ on:
       - 'agent/cli/backend*.py'
       - 'tests/test_backend_protocol_dispatch.py'
       - 'agent/sandbox/router.py'
+      - 'agent/sandbox/native*.py'
+      - 'agent/cli/sandbox_preferences.py'
+      - 'tests/test_native_seatbelt.py'
       - 'tests/test_backend_deferred_sandbox.py'
       - 'tests/test_sandbox_switching.py'
       - 'agent/cli/models.py'
@@ -118,6 +121,9 @@ on:
       - 'agent/cli/backend*.py'
       - 'tests/test_backend_protocol_dispatch.py'
       - 'agent/sandbox/router.py'
+      - 'agent/sandbox/native*.py'
+      - 'agent/cli/sandbox_preferences.py'
+      - 'tests/test_native_seatbelt.py'
       - 'tests/test_backend_deferred_sandbox.py'
       - 'tests/test_sandbox_switching.py'
       - 'agent/cli/models.py'
@@ -268,7 +274,7 @@ jobs:
           tests/test_session_recall.py tests/test_session_recall_selftest.py tests/test_instance_lock.py
           tests/test_backend_handshake.py tests/test_cross_platform_examples.py tests/test_production_foundations.py
           tests/test_public_image_boundary.py
-          tests/test_sandbox_switching.py tests/test_backend_deferred_sandbox.py tests/test_backend_protocol_dispatch.py
+          tests/test_native_seatbelt.py tests/test_sandbox_switching.py tests/test_backend_deferred_sandbox.py tests/test_backend_protocol_dispatch.py
           tests/test_self_protection.py tests/test_graceful_restart.py tests/test_session_wakeup.py
           tests/test_runtime_maintenance.py
           tests/test_browser_upload.py tests/test_backend_conversation_commands.py

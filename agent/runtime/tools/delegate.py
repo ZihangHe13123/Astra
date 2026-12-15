@@ -75,6 +75,7 @@ from .files import FilesystemPolicy, register_file_tools
 from .code import register_code_tools
 from .git import register_git_tools
 from agent.sandbox.local import LocalSandbox
+from agent.sandbox.native import NativeSandbox
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.router import SandboxRouter
 
@@ -1405,6 +1406,13 @@ def _validated_workspace_root(
 def _workspace_sandbox(sandbox, root: Path):
     """Preserve the execution environment while changing its physical root."""
     base = getattr(sandbox, "current", sandbox)
+    if isinstance(base, NativeSandbox):
+        if not root.resolve().is_relative_to(Path(base.workdir).resolve()):
+            raise ValueError("Native worker roots must stay inside the selected workspace")
+        return NativeSandbox(
+            workdir=str(root), timeout=base.timeout, max_output_bytes=base.max_output_bytes,
+            max_memory_mb=base.max_memory_mb, max_cpu_seconds=base.max_cpu_seconds,
+        )
     if isinstance(base, DockerSandbox):
         return DockerSandbox(
             timeout=base.timeout, workdir=str(root), memory_limit=base.memory_limit,
@@ -3034,6 +3042,8 @@ def register_delegate_tools(
             if isinstance(base_sandbox, SandboxRouter) and {"execute_python", "execute_shell"}.intersection(granted_tools):
                 base_sandbox = await base_sandbox.resolve()
             if isolation == "worktree":
+                if isinstance(base_sandbox, NativeSandbox):
+                    raise ValueError("Native worktree isolation is unavailable. Use a shared workspace.")
                 worktree = await durable_io(create_checkout)
                 display["worktree_path"] = str(worktree)
                 worker_registry = _create_worker_worktree_registry(registry, base_sandbox, worktree)
@@ -3075,6 +3085,8 @@ def register_delegate_tools(
             ))
         if isinstance(base_sandbox, DockerSandbox):
             environment, shell_cwd = "docker", "/workspace"
+        elif isinstance(base_sandbox, NativeSandbox):
+            environment, shell_cwd = "native", effective_root
         elif isinstance(base_sandbox, SandboxRouter):
             environment, shell_cwd = "auto", None
         else:

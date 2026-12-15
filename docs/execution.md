@@ -156,10 +156,36 @@ Reconciliation observes each path and its recovery slots. An unresolved or mixed
 
 ### Ordinary chat execution
 
-Use `/sandbox` to check where Python and shell commands run. Use `/sandbox on` to
-require Docker or `/sandbox off` for guarded host execution. The choice takes
-effect immediately and is saved in `.astra/settings.json`. It takes precedence
-over `SANDBOX_DOCKER` at startup.
+Use `/sandbox status` to check where Python and shell commands run. Select
+`/sandbox native` for macOS Seatbelt, `/sandbox on` for Docker or `/sandbox off`
+for guarded host execution. The saved choice in `.astra/settings.json` takes
+precedence over `SANDBOX_DOCKER` at startup. Without a saved choice,
+`SANDBOX_DOCKER=native` selects Native. Automatic mode never selects it.
+
+#### Native on macOS
+
+Open a project and run `/sandbox native`. Astra checks the workspace, runs a
+Seatbelt probe with `/usr/bin/sandbox-exec` and verifies ownership of the
+launchd job before passing it code. A failed switch leaves the previous choice
+in effect. A saved Native choice that cannot be verified blocks execution
+and leaves chat available. Check `/sandbox status` before continuing.
+
+- Python and shell programs use the project directly. Writes to ordinary
+  project files persist immediately. The child gets a temporary home and cache,
+  a limited tool search path and no direct network access, including loopback.
+- Use a project directory outside Astra's private state. The home directory,
+  the personal workspace inside `ASTRA_HOME`, and system directories cannot
+  serve as Native projects. Astra state, the project `.env`, Git metadata
+  and instruction files have additional restrictions. Keep unrelated secrets
+  outside the project. This mode does not hide all project files.
+- The execution timeout also applies to background jobs. Output and supervisor
+  records use a private directory outside the project. A job retains its
+  execution mode across later switches. Stopping it also stops its descendants.
+- Use `execute_python` or `execute_shell`. Persistent Bash, Minimal mode,
+  `run_code` and detached worktree delegates require a different selection.
+  File tools, browser tools and other integrations keep their own policies.
+
+#### Docker and automatic selection
 
 With Docker selected, chat remains available during a Docker outage. Code execution
 fails without switching to the host. After Docker recovers, submit a new request.

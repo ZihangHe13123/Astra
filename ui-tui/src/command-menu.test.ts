@@ -181,7 +181,9 @@ assert.deepEqual(resolveSlashCommandSubmission("/search ex", 0), { kind: "submit
 assert.deepEqual(slashCommandSuggestions("/search de").map((item) => item.command), ["deepseek"]);
 assert.deepEqual(resolveSlashCommandSubmission("/search de", 0), { kind: "submit", value: "/search deepseek" });
 
-assert.deepEqual(slashCommandSuggestions("/sandbox ").map((item) => item.command), ["on", "off", "status"]);
+assert.equal(completeSlashCommand("/sandbox nat", 0), "/sandbox native");
+assert.deepEqual(resolveSlashCommandSubmission("/sandbox native", 0), { kind: "submit", value: "/sandbox native" });
+assert.deepEqual(slashCommandSuggestions("/sandbox ").map((item) => item.command), ["native", "on", "off", "status"]);
 assert.equal(completeSlashCommand("/sandbox of", 0), "/sandbox off");
 assert.deepEqual(resolveSlashCommandSubmission("/sandbox of", 0), { kind: "submit", value: "/sandbox off" });
 assert.ok(slashCommandSuggestions("/").some((item) => item.command === "/vision-tiles"));

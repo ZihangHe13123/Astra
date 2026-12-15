@@ -82,7 +82,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/doctor", description: "discuss diagnosis and repairs; --raw for report", takesArgs: true, group: "SYSTEM" },
   { command: "/diagnostics", description: "explain runtime state; --raw for snapshot", takesArgs: true, group: "SYSTEM" },
   { command: "/maintenance", description: "preview or apply bounded runtime cleanup", takesArgs: true, group: "SYSTEM" },
-  { command: "/sandbox", description: "show or toggle Docker isolation", takesArgs: true, group: "SYSTEM" },
+  { command: "/sandbox", description: "show or switch the execution sandbox", takesArgs: true, group: "SYSTEM" },
   { command: "/vision-tiles", description: "show or toggle DeepSeek original-pixel image tiling", takesArgs: true, group: "SYSTEM" },
   { command: "/context-index", description: "show or set proactive historical context suggestions", takesArgs: true, group: "SYSTEM" },
   { command: "/mcp", description: "show MCP server and tool status", group: "SYSTEM" },
@@ -261,6 +261,7 @@ const BAR_OUTPUT_OPTIONS: SlashCommandSuggestion[] = [
 ];
 
 const SANDBOX_MODES: SlashCommandSuggestion[] = [
+  { command: "native", description: "run Shell/Python offline in macOS Seatbelt", completion: "/sandbox native", submitValue: "/sandbox native", kind: "command" },
   { command: "on", description: "run Shell/Python in isolated Docker", completion: "/sandbox on", submitValue: "/sandbox on", kind: "command" },
   { command: "off", description: "run on host with timeout and dangerous-command checks", completion: "/sandbox off", submitValue: "/sandbox off", kind: "command" },
   { command: "status", description: "show the active execution backend", completion: "/sandbox status", submitValue: "/sandbox status", kind: "command" },

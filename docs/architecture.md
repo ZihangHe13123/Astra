@@ -30,7 +30,7 @@ flowchart LR
     PHONE -->|"HTTPS over Tailscale"| GUI
     MSG <-->|"channel adapters"| CMD
     LOOP --> PROV["Model providers<br/>Codex · Claude Code · APIs · local"]
-    LOOP --> HELP["Native helpers · browser<br/>Docker sandbox"]
+    LOOP --> HELP["Native helpers · browser<br/>Docker · macOS Seatbelt"]
     IDX -.->|optional| EMB["Local embedding worker"]
 ```
 
@@ -71,7 +71,7 @@ runs the desktop's own interface. Models, tools and memory stay on the Mac. See
   extension connected through Native Messaging for your existing Edge. See
   [browser interaction](browser-interaction.md).
 - The CLI, desktop backend and API share the saved execution setting. An explicit
-  Docker selection stays in effect during an outage. Host file tools follow their
+  Docker or macOS Native selection stays in effect if unavailable. File tools follow their
   own path policy. See [tool execution](execution.md#ordinary-chat-execution).
 - The optional embedding worker is one local process per runtime directory and
   model, reached over authenticated loopback IPC and stopped when idle. It uses

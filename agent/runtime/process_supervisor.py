@@ -57,7 +57,13 @@ def _read_manifest(path: Path) -> dict[str, Any]:
 
 def _sandbox_from_spec(spec: dict[str, Any]):
     config = dict(spec.get("sandbox") or {})
-    sandbox_type = str(config.pop("type", "local"))
+    sandbox_type = config.pop("type", None)
+    if sandbox_type == "native":
+        from agent.sandbox.native import NativeSandbox
+
+        if not config.get("expected_policy"):
+            raise ValueError("Missing Native launch policy")
+        return NativeSandbox(**config)
     if sandbox_type == "docker":
         # A detached supervisor owns a uniquely named reusable container.
         # Backend shutdown cannot touch it, while cancellation can still
@@ -66,7 +72,9 @@ def _sandbox_from_spec(spec: dict[str, Any]):
         config["reuse_container"] = True
         config["container_name"] = f"agent-supervisor-{os.getpid()}"
         return DockerSandbox(**config)
-    return LocalSandbox(**config)
+    if sandbox_type == "local":
+        return LocalSandbox(**config)
+    raise ValueError("Unknown or missing supervisor sandbox type")
 
 
 async def _run(spec_path: Path) -> int:

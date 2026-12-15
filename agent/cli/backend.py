@@ -4968,7 +4968,11 @@ async def _main(startup_started: float, lifetime: ExitStack):
         elif name == "/maintenance":
             await _maintenance_command(c)
         elif name in argument_commands:
-            _finish_command(name[1:], *backend_commands.argument_command(c, argument_commands[name]))
+            handler = argument_commands[name]
+            # Native verification can scan a large workspace and wait for launchd.
+            result = (await asyncio.to_thread(backend_commands.argument_command, c, handler)
+                      if name == "/sandbox" else backend_commands.argument_command(c, handler))
+            _finish_command(name[1:], *result)
         elif name == "/usage":
             context_path = _window().context.session_path
             _finish_command("usage", *execute_usage_command(c[len("/usage"):].strip(),

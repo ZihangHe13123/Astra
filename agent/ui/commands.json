@@ -932,11 +932,17 @@
   },
   {
     "command": "/sandbox",
-    "description": "show or toggle Docker isolation",
+    "description": "show or switch the execution sandbox",
     "group": "SYSTEM",
     "id": "F41",
     "takes_args": true,
     "options": [
+      {
+        "command": "native",
+        "description": "run Shell/Python offline in macOS Seatbelt",
+        "completion": "/sandbox native",
+        "submitValue": "/sandbox native"
+      },
       {
         "command": "on",
         "description": "run Shell/Python in isolated Docker",

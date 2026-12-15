@@ -77,40 +77,45 @@ class ProcessManager:
         max_processes: int = 32,
         task_store: Any = None,
         on_event: ProcessEventCallback | None = None,
+        recover: bool = True,
     ):
         self.max_processes = max(1, max_processes)
         self.artifact_dir = Path(artifact_dir).expanduser().resolve()
-        self.artifact_dir.mkdir(parents=True, exist_ok=True)
         self.task_store = task_store
         self.on_event = on_event
         # Set by a host that tells its agent when a run it started ends: the sentence
         # a background result carries instead of the advice to poll, or "".
         self.background_note: Callable[[ManagedProcess], str] | None = None
         self._processes: dict[str, ManagedProcess] = {}
-        self._load_manifests()
+        self._loaded_directories: set[Path] = set()
+        if recover:
+            self.load_directory(self.artifact_dir)
 
-    def _paths(self, process_id: str) -> tuple[Path, Path, Path, Path]:
+    def _paths(self, process_id: str, directory: Path | None = None) -> tuple[Path, Path, Path, Path]:
+        root = directory or self.artifact_dir
         return (
-            self.artifact_dir / f"{process_id}.json",
-            self.artifact_dir / f"{process_id}.log",
-            self.artifact_dir / f"{process_id}.stdout.log",
-            self.artifact_dir / f"{process_id}.stderr.log",
+            root / f"{process_id}.json",
+            root / f"{process_id}.log",
+            root / f"{process_id}.stdout.log",
+            root / f"{process_id}.stderr.log",
         )
 
-    def _control_paths(self, process_id: str) -> tuple[Path, Path]:
+    def _control_paths(self, process_id: str, directory: Path | None = None) -> tuple[Path, Path]:
+        root = directory or self.artifact_dir
         return (
-            self.artifact_dir / f"{process_id}.spec.json",
-            self.artifact_dir / f"{process_id}.cancel",
+            root / f"{process_id}.spec.json",
+            root / f"{process_id}.cancel",
         )
 
-    def _marker_paths(self, process_id: str) -> tuple[Path, Path]:
+    def _marker_paths(self, process_id: str, directory: Path | None = None) -> tuple[Path, Path]:
+        root = directory or self.artifact_dir
         return (
-            self.artifact_dir / f"{process_id}.recoverable",
-            self.artifact_dir / f"{process_id}.visible",
+            root / f"{process_id}.recoverable",
+            root / f"{process_id}.visible",
         )
 
-    def _supervisor_log_path(self, process_id: str) -> Path:
-        return self.artifact_dir / f"{process_id}.supervisor.log"
+    def _supervisor_log_path(self, process_id: str, directory: Path | None = None) -> Path:
+        return (directory or self.artifact_dir) / f"{process_id}.supervisor.log"
 
     @staticmethod
     def _pid_alive(pid: int | None) -> bool:
@@ -137,14 +142,20 @@ class ProcessManager:
             process.stdout_path, process.stderr_path, process.output_path, notice,
         )
 
-    def _load_manifests(self) -> None:
-        for manifest_path in sorted(self.artifact_dir.glob("*.json")):
+    def load_directory(self, directory: Path) -> None:
+        if directory in self._loaded_directories:
+            return
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._loaded_directories.add(directory)
+        for manifest_path in sorted(directory.glob("*.json")):
             try:
                 payload = json.loads(manifest_path.read_text(encoding="utf-8"))
                 process_id = str(payload["process_id"])
-                _, output_path, stdout_path, stderr_path = self._paths(process_id)
-                spec_path, cancel_path = self._control_paths(process_id)
-                recoverable_path, visible_path = self._marker_paths(process_id)
+                if process_id != manifest_path.stem:
+                    continue
+                _, output_path, stdout_path, stderr_path = self._paths(process_id, directory)
+                spec_path, cancel_path = self._control_paths(process_id, directory)
+                recoverable_path, visible_path = self._marker_paths(process_id, directory)
                 external = payload.get("execution_owner") == "supervisor"
                 recoverable = recoverable_path.exists()
                 visible = bool(payload.get("visible")) or visible_path.exists()
@@ -258,7 +269,7 @@ class ProcessManager:
         self._atomic_json_write(process.manifest_path, self._manifest_payload(process))
 
     def _delete_transient_files(self, process: ManagedProcess) -> None:
-        recoverable_path, visible_path = self._marker_paths(process.process_id)
+        recoverable_path, visible_path = self._marker_paths(process.process_id, process.manifest_path.parent)
         for path in (
             process.manifest_path,
             process.manifest_path.with_suffix(process.manifest_path.suffix + ".tmp"),
@@ -269,7 +280,7 @@ class ProcessManager:
             process.cancel_path,
             recoverable_path,
             visible_path,
-            self._supervisor_log_path(process.process_id),
+            self._supervisor_log_path(process.process_id, process.manifest_path.parent),
         ):
             if path is None:
                 continue
@@ -370,19 +381,21 @@ class ProcessManager:
         label: str,
         task_id: str = "",
         metadata: dict[str, Any] | None = None,
+        directory: Path | None = None,
     ) -> ManagedProcess:
         metadata_payload = dict(metadata or {})
         try:
             json.dumps(metadata_payload, ensure_ascii=False)
         except (TypeError, ValueError) as exc:
             raise ValueError("process metadata must be JSON serializable") from exc
+        self.load_directory(directory or self.artifact_dir)
         self._prune(reserve=1)
         live_count = sum(1 for process in self._processes.values() if self.status(process) == "running")
         if live_count >= self.max_processes:
             raise RuntimeError(f"background process limit reached ({self.max_processes})")
 
         process_id = uuid.uuid4().hex
-        manifest_path, output_path, stdout_path, stderr_path = self._paths(process_id)
+        manifest_path, output_path, stdout_path, stderr_path = self._paths(process_id, directory)
         process = ManagedProcess(
             process_id=process_id,
             kind=kind,
@@ -441,8 +454,10 @@ class ProcessManager:
         kind: str,
         label: str,
         task_id: str = "",
+        directory: Path | None = None,
     ) -> ManagedProcess:
         """Launch a detached execution owner that survives backend shutdown."""
+        self.load_directory(directory or self.artifact_dir)
         self._prune(reserve=1)
         live_count = sum(
             1 for process in self._processes.values()
@@ -452,8 +467,8 @@ class ProcessManager:
             raise RuntimeError(f"background process limit reached ({self.max_processes})")
 
         process_id = uuid.uuid4().hex
-        manifest_path, output_path, stdout_path, stderr_path = self._paths(process_id)
-        spec_path, cancel_path = self._control_paths(process_id)
+        manifest_path, output_path, stdout_path, stderr_path = self._paths(process_id, directory)
+        spec_path, cancel_path = self._control_paths(process_id, directory)
         process = ManagedProcess(
             process_id=process_id,
             kind=kind,
@@ -471,7 +486,7 @@ class ProcessManager:
             cancel_path=cancel_path,
         )
         self._processes[process_id] = process
-        recoverable_path, _ = self._marker_paths(process_id)
+        recoverable_path, _ = self._marker_paths(process_id, directory)
         recoverable_path.touch()
         self._persist(process)
 
@@ -511,6 +526,11 @@ class ProcessManager:
             "close_fds": True,
             "env": environment,
         }
+        if spec.get("sandbox", {}).get("type") == "native":
+            # Never import the trusted supervisor from the project it is about to run.
+            environment["PYTHONPATH"] = project_root
+            environment["PYTHONSAFEPATH"] = "1"
+            environment["PYTHONNOUSERSITE"] = "1"
         if os.name == "nt":
             # CREATE_NO_WINDOW is ignored when combined with DETACHED_PROCESS.
             # A separate process group preserves control-event isolation while
@@ -520,7 +540,7 @@ class ProcessManager:
             )
         else:
             kwargs["start_new_session"] = True
-        supervisor_log_path = self._supervisor_log_path(process_id)
+        supervisor_log_path = self._supervisor_log_path(process_id, directory)
         try:
             with supervisor_log_path.open("ab") as supervisor_log:
                 child = subprocess.Popen(
@@ -572,7 +592,7 @@ class ProcessManager:
             return
         process.visible = True
         if process.external:
-            recoverable_path, visible_path = self._marker_paths(process.process_id)
+            recoverable_path, visible_path = self._marker_paths(process.process_id, process.manifest_path.parent)
             visible_path.touch()
             recoverable_path.unlink(missing_ok=True)
         runtime_metrics.increment("background_started_count")

@@ -189,6 +189,12 @@ class MinimalModeController:
         if self.active:
             return False
 
+        from agent.sandbox.native import NativeSandbox
+
+        active = getattr(self.agent, "_sandbox", None)
+        if isinstance(getattr(active, "current", active), NativeSandbox):
+            raise ValueError("Minimal mode requires persistent Bash and Docker. Select /sandbox on first.")
+
         work = self.agent.context
         work.save()
 
