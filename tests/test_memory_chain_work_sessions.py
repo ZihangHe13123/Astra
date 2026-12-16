@@ -15,6 +15,7 @@ from agent.evals.memory.world import simulated_clock
 from agent.runtime.context_index.memory_chains import chain_observer
 from agent.runtime.tools import session_recall
 
+pytestmark = pytest.mark.usefixtures("unhurried_memory_chains")
 
 ORIGIN = "The cobalt flywheel is kept in the green crate."
 FIRST = "The wheel is now kept in the maple cupboard."

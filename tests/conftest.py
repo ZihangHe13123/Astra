@@ -253,6 +253,21 @@ def unhurried_context_readers(monkeypatch):
     monkeypatch.setattr(activity_source, "_VECTOR_WAIT_SECONDS", 5.0)
 
 
+@pytest.fixture
+def unhurried_memory_chains(monkeypatch):
+    """Default memory chain budgets for tests of which notes a chain read returns, not how fast.
+
+    The broker and session search give a chain read a few tens of milliseconds. A pause in a long
+    pytest process can outlast that, and the read then returns no notes. A broker built with an
+    explicit budget keeps it.
+    """
+    from agent.runtime.context_index.broker import ContextIndexBroker
+    from agent.runtime.tools import session_recall
+
+    monkeypatch.setitem(ContextIndexBroker.__init__.__kwdefaults__, "memory_chain_budget_ms", 5000)
+    monkeypatch.setattr(session_recall, "_MEMORY_CHAIN_BUDGET_MS", 5000)
+
+
 _HOLD_OPEN = "import sys\nwith open(sys.argv[1], 'rb'):\n    print('open', flush=True)\n    sys.stdin.readline()\n"
 
 

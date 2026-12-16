@@ -179,6 +179,8 @@ class ContextIndexBroker:
         source_deadline_seconds: float | None = None,
         feedback_path: Path | None = None,
         semantic_reader: SemanticReader | None = None,
+        *,
+        memory_chain_budget_ms: int = 30,
     ) -> None:
         if mode not in MODES:
             raise ValueError("mode must be off, session, all, or shadow")
@@ -189,6 +191,9 @@ class ContextIndexBroker:
         self.semantic_reader = semantic_reader
         self._maintenance_memory_path: Path | None = None
         self.source_deadline_seconds = source_deadline_seconds
+        # Memory chain notes are optional: a provenance read that outlasts this budget leaves
+        # rows and opened evidence without them.
+        self.memory_chain_budget_ms = memory_chain_budget_ms
         self.last_trace: ContextIndexTrace | None = None
         self._completed_diagnostic: tuple[str, dict[str, object]] | None = None
         self._feedback_store = FeedbackStore(feedback_path) if feedback_path is not None else None
@@ -463,7 +468,9 @@ class ContextIndexBroker:
                     if memory_chains.enabled():
                         ids = [c.locator.secondary for _, c in issued if c.locator.kind == "session_message"]
                         resolution = (
-                            await asyncio.to_thread(reader.resolve, ids, 30, include_wiki=False)
+                            await asyncio.to_thread(
+                                reader.resolve, ids, self.memory_chain_budget_ms, include_wiki=False
+                            )
                             if ids else memory_chains.ChainResult()
                         )
                         if not self._owns_generation(request_id, request_token, generation):
@@ -858,7 +865,9 @@ class ContextIndexBroker:
         reader = self._chain_readers.get(request_token)
         if reader is not None and memory_chains.enabled():
             try:
-                open_notes = reader.resolve((e.locator.secondary for e in entries if e and e.source == "session"), 30)
+                open_notes = reader.resolve(
+                    (e.locator.secondary for e in entries if e and e.source == "session"), self.memory_chain_budget_ms
+                )
                 result, statuses, pages = read_evidence(open_notes)
                 counts = dict(open_notes.counts)
             except Exception as exc:
