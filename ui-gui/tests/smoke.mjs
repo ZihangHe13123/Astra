@@ -655,7 +655,7 @@ try {
  await page.getByRole('button',{name:'移除附件',exact:true}).click();
  passed('draft text and attachment list survive renderer reload');
  const beforeModeHelp=requests.length;
- // The badge names the mode as the rest of the window does: 酒吧, 极简, 本地模式.
+ // The badge names the mode as the rest of the window does: 酒吧, 极简, and an installed local mode by its own label.
  await submit('/bar new'); await page.waitForFunction(()=>document.querySelector('.mode-badge')?.textContent==='酒吧');
  await composerInput.fill('/');
  assert.match(await suggestions.getByRole('option').first().innerText(),/\/bar leave/);
@@ -693,7 +693,7 @@ try {
  // Local commands never become a model prompt; special modes remain isolated.
  const countBeforeCommands = requests.length;
  await submit('/fixture new');
- await page.waitForFunction(()=>document.querySelector('.mode-badge')?.textContent==='本地模式');
+ await page.waitForFunction(()=>document.querySelector('.mode-badge')?.textContent==='Fixture');
  await submit('本地模式会话'); await page.getByText('你好，Astra 桌面连接成功。',{exact:true}).waitFor(); await idle();
  await submit('/fixture leave');
  await page.waitForFunction(()=>document.querySelector('.mode-badge')?.textContent==='');
@@ -1044,7 +1044,7 @@ try {
  // Empty special modes are real namespaces; New must return to a generic blank page.
  await page.getByRole('button',{name:'按需审批',exact:true}).click();
  await page.getByRole('dialog',{name:'权限与对话模式'}).getByRole('button',{name:'Fixture',exact:false}).click();
- await page.waitForFunction(()=>document.querySelector('.mode-badge')?.textContent==='本地模式');
+ await page.waitForFunction(()=>document.querySelector('.mode-badge')?.textContent==='Fixture');
  await page.getByRole('button',{name:'按需审批',exact:true}).click();
  assert.equal(await page.getByRole('dialog',{name:'权限与对话模式'}).getByRole('button',{name:'极简',exact:false}).isDisabled(),true);
  await page.getByText('先返回通用模式，再选择其他模式。',{exact:true}).waitFor();
