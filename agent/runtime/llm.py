@@ -1,6 +1,7 @@
 """LLMClient — LLM API 封装"""
 
 import asyncio
+import atexit
 import importlib
 import inspect
 import json
@@ -55,6 +56,8 @@ _OPENAI_MODULE: Any = _OPENAI_UNSET
 _OPENAI_LOAD_LOCK = threading.RLock()
 _OPENAI_WARMUP_LOCK = threading.Lock()
 _OPENAI_WARMUP_THREAD: threading.Thread | None = None
+# The longest an exiting process waits for a warmup import; the import itself usually takes under a second.
+_OPENAI_WARMUP_EXIT_WAIT_SECONDS = 10.0
 _OPENAI_REQUIRED_ATTRS = (
     "APIError",
     "APITimeoutError",
@@ -182,6 +185,22 @@ def _start_openai_warmup() -> bool:
             return False
         _OPENAI_WARMUP_THREAD = thread
         return True
+
+
+def _finish_openai_warmup_before_exit() -> None:
+    """Let an SDK import still running on the warmup thread finish before the interpreter finalizes.
+
+    Finalization ends a daemon thread that waits for the GIL with pthread_exit. On Linux that unwinds the
+    thread's stack, and a native frame of the half-imported SDK can catch the unwind and abort the process
+    ("FATAL: exception not rethrown") instead of letting it exit with its own code.
+    """
+    thread = _OPENAI_WARMUP_THREAD
+    if thread is not None and thread.is_alive():
+        thread.join(_OPENAI_WARMUP_EXIT_WAIT_SECONDS)
+
+
+# Exit callbacks run before finalization begins.
+atexit.register(_finish_openai_warmup_before_exit)
 
 logger = logging.getLogger(__name__)
 
