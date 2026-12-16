@@ -20,15 +20,19 @@ jobs:
   release-gate:
     # Runs only in the public repository; the private dev repository skips the job.
     if: github.repository == 'ZihangHe13123/Astra'
-    name: Release gate (${{ matrix.os }})
+    name: Release gate (${{ matrix.os }} ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
-    # Serial runs without changing per-test timeouts: Windows takes about an hour, and macOS, which also runs
-    # the Native sandbox tests for real plus the performance and Swift checks, about an hour and a half.
-    timeout-minutes: ${{ matrix.os == 'ubuntu-24.04' && 75 || 120 }}
+    # Run serially, the Python tests took about 35 minutes on Ubuntu, 50 on Windows and an hour on macOS.
+    # The longest of four parts takes about 20; the limit leaves room for a slow runner without changing
+    # per-test timeouts.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.platform == 'windows' && '[{"os":"windows-2025","gate_args":"--wheel-smoke"}]' || '[{"os":"ubuntu-24.04","gate_args":"--wheel-smoke"},{"os":"macos-26","gate_args":"--wheel-smoke --context-index-performance --native"},{"os":"windows-2025","gate_args":"--wheel-smoke"}]') }}
+        os: ${{ fromJSON(inputs.platform == 'windows' && '["windows-2025"]' || '["ubuntu-24.04","macos-26","windows-2025"]') }}
+        # "checks" runs everything except the Python tests. Each numbered part runs a quarter of the Python
+        # test files, whole files dealt out in path order, in one process in sequence, as the full suite does.
+        part: [checks, 1/4, 2/4, 3/4, 4/4]
     defaults:
       run:
         shell: bash
@@ -91,8 +95,8 @@ jobs:
           ln -s "$HOME/.local/node/bin/npm" "$HOME/.local/bin/npm"
           cp "$(command -v uv)" "$HOME/.local/bin/uv"
           uv run --locked --no-sync python -c "from agent.sandbox.native_toolchain import discover; found = {tool.name for tool in discover((), ())}; missing = {'node', 'npm', 'uv'} - found; print(sorted(found)); raise SystemExit(f'Native cannot import {sorted(missing)}' if missing else 0)"
-      # Phase T runs normal tests, wheel smoke, latency acceptance and Swift
-      # tests in sequence. Performance never shares a runner with a Swift build.
+      # The checks part runs lint, types, client tests and builds, wheel smoke and, on macOS, the latency
+      # acceptance and Swift tests, one after another. Performance never shares a runner with a Swift build.
       - name: Run release gate
         # Keep SQLite and browser profiles on the runner scratch volume,
         # outside the checkout, just like the launcher compatibility gate.
@@ -100,4 +104,12 @@ jobs:
           TMPDIR: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: uv run --locked --no-sync python scripts/phase_t_gate.py --keep-going ${{ matrix.gate_args }}
+          GATE_PART: ${{ matrix.part }}
+        run: |
+          if [ "$GATE_PART" = checks ]; then
+            gate_args=(--skip-python-tests --wheel-smoke)
+            if [ "$RUNNER_OS" = macOS ]; then gate_args+=(--context-index-performance --native); fi
+          else
+            gate_args=(--python-part "$GATE_PART")
+          fi
+          uv run --locked --no-sync python scripts/phase_t_gate.py --keep-going "${gate_args[@]}"

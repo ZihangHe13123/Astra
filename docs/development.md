@@ -144,6 +144,11 @@ the commit, operating system, commands and results for each platform; report
 unavailable platforms as not run. If a check fails, fix and verify it locally
 before rerunning. The manual Maintenance workflow checks the normal gate and
 wheel smoke on all three platforms, with native/performance acceptance on macOS.
+Each platform runs five jobs at once: one runs every check except the Python
+tests (`--skip-python-tests`), and four each run a part of the Python suite
+(`--python-part K/4`). A part takes whole test files, dealt out in path order,
+and runs them in one process in sequence, so together the parts run every
+collected test once.
 
 The separate [Launcher compatibility workflow](../.github/workflows/launcher.yml)
 runs automatically when its listed launcher files change in a push or pull
