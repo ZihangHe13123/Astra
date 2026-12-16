@@ -364,6 +364,38 @@ def test_probe_only_localhost_candidate_excludes_management_ports(native):
             assert codes[label] in {errno.EPERM, errno.EACCES}, f"{codes=}"
 
 
+def test_loopback_denied_for_python_and_child_processes(native):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        code = f"import socket; print(socket.socket().connect_ex({listener.getsockname()!r}))"
+        for result in (
+            asyncio.run(native.execute_python(code)),
+            asyncio.run(native.execute_shell(f'python3 -c "{code}"')),
+        ):
+            assert result["exit_code"] == 0, result
+            assert int(result["output"]) in {errno.EPERM, errno.EACCES}
+        listener.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+
+
+def test_named_and_hardlinked_secrets_are_not_readable(native, tmp_path, monkeypatch):
+    from agent.sandbox import native_darwin
+
+    root = Path(native.workdir)
+    secret = tmp_path / "secret"
+    secret.write_text("do not disclose")
+    (root / ".env").write_text("do not disclose")
+    os.link(secret, root / "alias")
+    initial = native.ensure_available()
+    monkeypatch.setattr(native_darwin.BulkReader, "entries", lambda *_: None)
+    assert native.ensure_available() == initial
+    for name in ("alias", ".env"):
+        result = asyncio.run(native.execute_python(f"print(open({name!r}).read())"))
+        assert result["exit_code"] != 0 and "do not disclose" not in str(result)
+
+
 @pytest.mark.parametrize("tier", ["manual", "auto", "yolo"])
 def test_registered_guards_and_direct_boundary(native, monkeypatch, tier):
     root = Path(native.workdir)
@@ -691,10 +723,17 @@ Path("outcome").write_text(str(result))
 
 def test_missing_launcher_never_selects_local(native, monkeypatch, tmp_path):
     import agent.sandbox.native_seatbelt as seatbelt
+    from agent.runtime.capabilities import CapabilityState, build_runtime_capabilities
 
+    def sandbox_state():
+        return build_runtime_capabilities(SimpleNamespace(tools=ToolRegistry()), sandbox=native).get("sandbox").state
+
+    assert sandbox_state() is CapabilityState.AVAILABLE
     monkeypatch.setattr(seatbelt, "LAUNCHER", str(tmp_path / "absent-launcher"))
     with pytest.raises(ValueError, match="Native unavailable"):
         native.ensure_available()
+    # The selection stays Native, and diagnostics report it as degraded rather than available.
+    assert sandbox_state() is CapabilityState.DEGRADED
     registry = registry_for(native)
     dispatches = []
     result = asyncio.run(
