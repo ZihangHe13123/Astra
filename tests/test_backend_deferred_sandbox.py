@@ -59,8 +59,11 @@ def check_session(tmp_path, *, route, decision, real=False, image=IMAGE):
             })
         try:
             wait(lambda e: e.get("type") == "gui_ready")
+            start = len(events)
             send(proc, {"type": "message", "text": "Just say hello."})
             wait(lambda e: e.get("type") == "done")
+            # A plain reply: the conversation is healthy before any execution is requested.
+            assert not [e for e in events[start:] if e.get("type") == "error"]
             send(proc, {"type": "command", "cmd": "/sandbox status"})
             status = wait(lambda e: e.get("type") == "tool_result" and e.get("name") == "sandbox")
             assert status["output"].startswith("Sandbox: AUTO\n")
@@ -122,8 +125,11 @@ def test_saved_docker_keeps_chat_but_never_runs_locally_during_outage(tmp_path):
         )
         try:
             wait(lambda e: e.get("type") == "gui_ready")
+            start = len(events)
             send(proc, {"type": "message", "text": "Just say hello."})
             wait(lambda e: e.get("type") == "done")
+            # A plain reply: the conversation is healthy before any execution is requested.
+            assert not [e for e in events[start:] if e.get("type") == "error"]
             model.call = ("execute_python", {"code": TOOL_CODE})
             send(proc, {"type": "message", "text": "Run the fixture program once."})
             outcome = wait(lambda e: e.get("type") == "tool_approval_request" or
