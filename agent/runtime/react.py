@@ -2937,7 +2937,7 @@ class ReActAgent(AgentBase):
                 None,
             )
         cache_key = self._memory_turn_key or f"turn:{current_user_index}"
-        work_mode = self.tool_allowlist is None and not self.minimal_mode
+        work_mode = self.tool_allowlist is None and not self.minimal_mode and not self.local_mode
         if cache_key != self._turn_context_key:
             self._working_plan = None
             blocks = []
