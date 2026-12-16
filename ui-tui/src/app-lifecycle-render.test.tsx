@@ -1122,12 +1122,23 @@ test("Approval paint: an ordinary card cannot own Y before its non-debug Ink fra
   } finally { hold = false; flush?.(); h.app.unmount(); }
 });
 
+// A panel or card ignores keys until the frame they act on has been written and acknowledged, and Ink
+// throttles non-debug frames. Wait for that frame (◆ marks it) rather than a fixed delay; check only
+// after a timer turn, once the write callback has published the frame's receipt.
+async function waitFor(check: () => boolean) {
+  const deadline = performance.now() + 2000;
+  do await settle(); while (!check() && performance.now() < deadline);
+}
+async function painted(h: Awaited<ReturnType<typeof setup>>, frame: RegExp) {
+  await waitFor(() => frame.test(h.frame())); assert.match(h.frame(), frame);
+}
+
 async function openFixtureOAuth(h: Awaited<ReturnType<typeof setup>>) {
   h.child.event({ type: "model_info", model: "fixture", total_tokens: 0, context_pct: 0, connection_routes: [
     { provider: "Fixture", id: "fixture-oauth", label: "Fixture OAuth", auth_mode: "oauth", base_url: "" },
   ] }); await settle();
-  await h.submit("/connect"); assert.match(h.frame(), /Choose provider/);
-  await h.key("\r"); assert.match(h.frame(), /Choose API route/); assert.match(h.frame(), /Fixture OAuth/);
+  await h.submit("/connect"); await painted(h, /◆ Choose provider/);
+  await h.key("\r"); await painted(h, /◆ Fixture · Choose API route/); assert.match(h.frame(), /Fixture OAuth/);
 }
 
 test("Approval paint: Enter on a visible approval preempts the OAuth route until the panel is restored", async () => {
@@ -1154,14 +1165,14 @@ test("Approval paint: after B a restored OAuth route cannot submit before its ow
   const { ask, answers } = kittyReview(h);
   const connections = () => h.child.commands.filter(c => c.type === "connect_provider").map(c => c.route_id);
   try {
-    await openFixtureOAuth(h); await ask("B", false); assert.match(h.frame(), /审批请求/);
+    await openFixtureOAuth(h); await ask("B", false); await painted(h, /◆ 审批请求/);
     hold = true; await h.key("\r"); assert.deepEqual(answers(), [["B", "once"]]); assert.deepEqual(connections(), []);
     const deadline = performance.now() + 2000;
     while (!flush && performance.now() < deadline) await settle();
     assert.ok(flush, "the restored route write must be pending at the sink"); assert.match(h.frame(), /审批请求/);
     await h.key("\r"); assert.deepEqual(connections(), [], "Enter while the last painted frame still shows B");
-    hold = false; const deliver = flush; flush = undefined; deliver(); await settle();
-    assert.match(h.frame(), /Choose API route/); await h.key("\r"); assert.deepEqual(connections(), ["fixture-oauth"]);
+    hold = false; const deliver = flush; flush = undefined; deliver();
+    await painted(h, /◆ Fixture · Choose API route/); await h.key("\r"); assert.deepEqual(connections(), ["fixture-oauth"]);
   } finally { hold = false; flush?.(); h.app.unmount(); }
 });
 
@@ -1179,25 +1190,17 @@ for (const change of ["refreshed ID", "local selection"] as const) test(`Connect
   const routes = (...ids: string[]) => h.child.event({ type: "model_info", model: "fixture", total_tokens: 0, context_pct: 0,
     connection_routes: ids.map(route) });
   const connects = () => h.child.commands.filter(c => c.type === "connect_provider").map(c => c.route_id);
-  // The panel ignores keys until the frame they act on has been written and acknowledged, and Ink
-  // throttles non-debug frames. Wait for that frame (◆ marks it) rather than a fixed delay; check
-  // only after a timer turn, once the write callback has published the frame's receipt.
-  const until = async (check: () => boolean) => {
-    const deadline = performance.now() + 2000;
-    do await settle(); while (!check() && performance.now() < deadline);
-  };
-  const painted = async (frame: RegExp) => { await until(() => frame.test(h.frame())); assert.match(h.frame(), frame); };
   try {
     if (change === "local selection") routes("route-A", "route-X"); else routes("route-A");
-    await settle(); await h.submit("/connect"); await painted(/◆ Choose provider/);
-    await h.key("\r"); await painted(/◆ Fixture · Choose API route/); assert.match(h.frame(), /› Same sign-in/);
+    await settle(); await h.submit("/connect"); await painted(h, /◆ Choose provider/);
+    await h.key("\r"); await painted(h, /◆ Fixture · Choose API route/); assert.match(h.frame(), /› Same sign-in/);
     hold = true;
     if (change === "local selection") await h.key("\x1b[B"); else routes("route-X");
-    await until(() => !!flush);
+    await waitFor(() => !!flush);
     assert.ok(flush, "a change of route identity must repaint even if both labels match");
     await h.key("\r"); assert.deepEqual(connects(), [], "only the old A selection has been painted");
     hold = false; const deliver = flush; flush = undefined; deliver();
-    await painted(/› Same sign-in[^\n]*route-X/); await h.key("\r"); assert.deepEqual(connects(), ["route-X"]);
+    await painted(h, /› Same sign-in[^\n]*route-X/); await h.key("\r"); assert.deepEqual(connects(), ["route-X"]);
   } finally { hold = false; flush?.(); h.app.unmount(); }
 });
 
@@ -1215,11 +1218,15 @@ test("Connection target receipt: masked field edits may continue under backpress
     h.child.event({ type: "model_info", model: "fixture", total_tokens: 0, context_pct: 0, connection_routes: [
       { provider: "Fixture", id: "fixture-key", label: "API", auth_mode: "api-key", base_url: "https://fixture.invalid/" },
     ] }); await settle();
-    await h.submit("/connect"); for (let i = 0; i < 3; i++) await h.key("\r"); assert.match(h.frame(), /API key \(saved privately/);
-    hold = true; await h.key("mock-one"); await h.key("-two"); await h.key("\r");
+    await h.submit("/connect"); await painted(h, /◆ Choose provider/);
+    for (const next of [/◆ Fixture · Choose API route/, /◆ Choose authentication/, /◆ API key \(saved privately/]) {
+      await h.key("\r"); await painted(h, next);
+    }
+    // Type the rest and press Enter only once the first draft frame is pending at the sink.
+    hold = true; await h.key("mock-one"); await waitFor(() => !!flush); await h.key("-two"); await h.key("\r");
     assert.equal(saves().length, 0); assert.ok(flush, "a masked draft frame must be pending");
-    hold = false; const deliver = flush; flush = undefined; deliver(); await settle();
-    assert.match(h.frame(), /\*{12}/); await h.key("\r"); assert.equal(saves().length, 1);
+    hold = false; const deliver = flush; flush = undefined; deliver();
+    await painted(h, /◆ API key[\s\S]*\*{12}/); await h.key("\r"); assert.equal(saves().length, 1);
     assert.ok(saves()[0].api_key === "mock-one-two"); assert.ok(h.stdout.chunks.every(c => !c.includes("mock-one")));
   } finally { hold = false; flush?.(); h.app.unmount(); }
 });
