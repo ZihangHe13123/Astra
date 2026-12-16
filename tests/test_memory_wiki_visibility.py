@@ -143,6 +143,7 @@ def test_consolidation_input_proposals_and_hindsight_cannot_access_pages(wiki_ho
     assert asyncio.run(remote.retain(kind="page", content="example", metadata={"kind": "page"})).kind == "observation"
 
 
+@pytest.mark.usefixtures("unhurried_memory_chains")
 def test_lexical_vector_context_open_and_session_annotations_keep_pages_separate(wiki_home, monkeypatch):
     h = wiki_home
     r = write_page(h)

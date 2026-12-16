@@ -7,6 +7,8 @@ import json
 import re
 import sqlite3
 
+import pytest
+
 from agent.runtime.context_index.activity_source import ActivityRecommendationReader
 from agent.runtime.context_index.broker import ContextIndexBroker
 from agent.runtime.context_index.memory_chains import ChainReader, chain_observer
@@ -19,6 +21,7 @@ from agent.runtime.tools.registry import ToolRegistry
 from wiki_p2_support import update, wiki_home as wiki_home
 from wiki_p3_support import tool, write_pages
 
+pytestmark = pytest.mark.usefixtures("unhurried_memory_chains")
 
 WORKSPACE = WorkspaceIdentity("/synthetic/project", "/synthetic/project", "project")
 

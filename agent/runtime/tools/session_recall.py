@@ -49,6 +49,11 @@ def _render(payload: dict[str, Any], how_to_read_more: str, more_exist: str = ""
     return PartialResult(json.dumps({**payload, "partial": " ".join(notes)}, indent=2, ensure_ascii=False))
 
 
+# Memory chain annotations are optional: a provenance read that outlasts this budget
+# returns the messages without them.
+_MEMORY_CHAIN_BUDGET_MS = 50
+
+
 def _chain_workspace():
     from ..context_index.workspace import resolve_workspace
     return resolve_workspace(Path.cwd())
@@ -67,7 +72,7 @@ def _annotate_messages(sr, messages: Iterable[dict[str, Any]]) -> None:
 
         reader = memory_chains.ChainReader(default_memory_path(), sr.db_path, _chain_workspace(), datetime.now().astimezone())
         resolution = reader.resolve(
-            (n for _, n in rows if isinstance(n, int)), 50,
+            (n for _, n in rows if isinstance(n, int)), _MEMORY_CHAIN_BUDGET_MS,
             memory_message_ids=(n for row, n in rows if row["role"] == "user" and isinstance(n, int)),
         )
         updates = []

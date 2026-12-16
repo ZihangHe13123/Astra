@@ -26,11 +26,15 @@ from agent.runtime.tools import session_recall as tools
 from agent.runtime.tools.memory import register_memory_tools
 from agent.runtime.tools.registry import ToolRegistry
 
+pytestmark = pytest.mark.usefixtures("unhurried_memory_chains")
+
 START = datetime(2025, 10, 1, 15, 30, tzinfo=UTC)
 NOW = START + timedelta(days=5)
 OLD = "The carnelian metronome runs on a copper spring and its case is round."
 NEW = "The pendulum uses an ivory counterweight from the second workshop."
 ASK = "Where is the carnelian metronome and what drives it?"
+# Direct chain reads get the room unhurried_memory_chains gives the broker and session search.
+UNHURRIED_CHAIN_MS = 5000
 
 
 class Archive:
@@ -77,7 +81,7 @@ class Archive:
 
     def lookup(self, now=NOW):
         return memory_chains.ChainReader(self.paths.memory_db, self.archive.db_path, self.workspace, now).resolve(
-            [self.mid], 30
+            [self.mid], UNHURRIED_CHAIN_MS
         )
 
     def build(self, query=ASK):
