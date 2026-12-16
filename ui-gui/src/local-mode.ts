@@ -1,3 +1,4 @@
+import { modeLabel } from "@astra/ui-core/display-names";
 import type { CommandDescription } from "./bridge.js";
 
 /** Public installs discover optional modes from their trusted local backend. */
@@ -6,6 +7,15 @@ export function modeCommand(mode: string, local: LocalDefinition): string | unde
   if (mode === "local") return local?.command;
   if (mode === "minimal" || mode === "bar") return `/${mode}`;
   return undefined;
+}
+/** A mode's name as the window shows it: an installed local mode goes by its own label. */
+export function modeName(mode: string, local: LocalDefinition): string {
+  return mode === "local" && local?.label ? local.label : modeLabel(mode);
+}
+/** The same name where a sentence adds 模式, without saying it twice. */
+export function modePhrase(mode: string, local: LocalDefinition): string {
+  const name = modeName(mode, local);
+  return name.endsWith("模式") ? name : `${name}模式`;
 }
 export function modeChoices(local: LocalDefinition) {
   return [

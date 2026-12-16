@@ -3,7 +3,7 @@ import { FileDiff, Terminal, Layers, Users, X, FolderOpen, FileText, ListChecks,
 import { workingProgress } from "@astra/ui-core/working-memory";
 import type { WorkingMemory } from "@astra/ui-core/types";
 import type { SessionState, UIEvent } from "@astra/ui-core/session-state";
-import { modeLabel, shortPath, snapshotStateLabel, toolLabel } from "@astra/ui-core/display-names";
+import { shortPath, snapshotStateLabel, toolLabel } from "@astra/ui-core/display-names";
 import { modelDisplayName } from "@astra/ui-core/model-label";
 import { SubagentPanel } from "./delegates.js";
 import { subagentGroups } from "./subagents.js";
@@ -16,6 +16,7 @@ import { pagePathFromTool } from "./page-state.js";
 import { ToolPreparation } from "./tool-preparation.js";
 import { changeSource, type ChangeSource, type ChangeTarget } from "./change-navigation.js";
 import { FilePreviewPanel } from "./file-preview-panel.js";
+import { modeName } from "../local-mode.js";
 
 export type Panel = "tools" | "subagents" | "changes" | "files" | "context" | "logs";
 export function Details({ state, changeTarget, panel, setPanel, selection, width, onWidth, close, fail, doc, onDocDismiss, openLog, wide, onWide, onAttach }: { changeTarget?: ChangeTarget; wide?: boolean; onWide?: (wide: boolean) => void; onAttach?: (paths: string[]) => void; state: SessionState; panel: Panel; setPanel: (p: Panel) => void; selection: { index?: number; serial: number }; width: number; onWidth: (width: number) => void; close: () => void; fail: (e: unknown) => void; doc?: { path: string; serial: number }; onDocDismiss?: () => void; openLog?: (callId: string) => void }) {
@@ -114,7 +115,7 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
       </> : panel === "subagents" ? <>
         <SubagentPanel delegates={state.delegates} teams={state.teams} runtime={state.id} fail={fail} openFile={openFile}/>
       </> : <>
-        <h3>当前上下文</h3><dl><dt>工作区</dt><dd title={state.workspace}>{shortPath(state.workspace) || "未选择"}</dd><dt>模式</dt><dd>{state.mode === "local" && state.info.local_mode_info?.definition?.label || modeLabel(state.mode)}</dd><dt>模型</dt><dd title={state.info.model_info?.served_model ? `${state.info.model_info.model}（实际：${state.info.model_info.served_model}）` : undefined}>{state.info.model_info?.model ? modelDisplayName(state.info.model_info.model, state.info.model_info.served_model) : "未连接"}</dd><dt>上下文</dt><dd>{state.info.model_info?.context_used?.toLocaleString() || 0} / {state.info.model_info?.context_limit?.toLocaleString() || "—"}</dd></dl>
+        <h3>当前上下文</h3><dl><dt>工作区</dt><dd title={state.workspace}>{shortPath(state.workspace) || "未选择"}</dd><dt>模式</dt><dd>{modeName(state.mode, state.info.local_mode_info?.definition)}</dd><dt>模型</dt><dd title={state.info.model_info?.served_model ? `${state.info.model_info.model}（实际：${state.info.model_info.served_model}）` : undefined}>{state.info.model_info?.model ? modelDisplayName(state.info.model_info.model, state.info.model_info.served_model) : "未连接"}</dd><dt>上下文</dt><dd>{state.info.model_info?.context_used?.toLocaleString() || 0} / {state.info.model_info?.context_limit?.toLocaleString() || "—"}</dd></dl>
         {Number(state.info.model_info?.context_limit) > 0 && <div className="context-meter"><progress aria-label="上下文使用量" value={Number(state.info.model_info.context_used || 0)} max={Number(state.info.model_info.context_limit)}/><small className="muted">按当前模型的上下文预算显示</small></div>}
         <PlanSummary memory={state.info.working_memory?.memory}/>
         {state.info.wakeup_status?.plan && <section className="summary-card"><h4>定时提醒 · {statusLabel(state.info.wakeup_status.plan.state)}</h4><p>{state.info.wakeup_status.message || state.info.wakeup_status.plan.prompt || "等待下一次唤醒"}</p></section>}
