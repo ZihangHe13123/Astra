@@ -104,7 +104,7 @@ uv run --locked --extra dev --extra mcp --extra tracing --extra server --extra n
 
 `--provider-smoke` 会显式发送真实模型请求。自动检查通过不能证明桌面动作真实生效、Appshot 捕获权限可用或真实模型服务验收通过，这些仍需有针对性的手动检查。
 
-最终跨平台验收时，在最终 commit 上分别运行 Ubuntu、macOS、Windows 检查。可以使用对应系统的本地机器，也可以在 **Actions → Maintenance → Run workflow** 手动运行一次。每个平台保留 commit、操作系统、命令和结果；没有可用机器的平台应标为未运行。失败时先在本地修复和验证，再重新运行。手动 Maintenance 工作流包含三个平台的普通检查和 wheel smoke，以及 macOS 原生/性能验收。
+最终跨平台验收时，在最终 commit 上分别运行 Ubuntu、macOS、Windows 检查。可以使用对应系统的本地机器，也可以在 **Actions → Maintenance → Run workflow** 手动运行一次。每个平台保留 commit、操作系统、命令和结果；没有可用机器的平台应标为未运行。失败时先在本地修复和验证，再重新运行。手动 Maintenance 工作流包含三个平台的普通检查和 wheel smoke，以及 macOS 原生/性能验收。每个平台同时运行五个作业：一个运行 Python 测试以外的全部检查（`--skip-python-tests`），另外四个各运行一部分 Python 测试（`--python-part K/4`）。每部分按路径顺序分得完整的测试文件，在同一进程中依次运行，各部分合起来恰好把收集到的每个测试运行一次。
 
 独立的 [Launcher compatibility 工作流](../../.github/workflows/launcher.yml) 在 push 或 pull request 涉及其列出的启动器文件时自动运行，也支持 **Run workflow**。它在三个平台检查源码发现、原生命令转发、真实 Git 更新、进程排除和恢复。本机 macOS 通过不能替代 Windows CMD、PowerShell 或 Linux 验收，应检查目标 commit 对应任务的最终结果。
 

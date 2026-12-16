@@ -348,6 +348,96 @@ def test_keep_going_reports_unavailable_executable_and_checks_remaining_stages(m
     assert calls[-1] == "Python tests"
 
 
+def _gate_calls(monkeypatch, *options):
+    calls = []
+    monkeypatch.setattr(phase_t_gate, "run", lambda label, command, **kwargs: calls.append((label, command)))
+    assert phase_t_gate.main(list(options)) == 0
+    return calls
+
+
+def _without_temporary_paths(command):
+    return [arg for arg in command if not arg.startswith("--basetemp=")]
+
+
+def test_split_gate_runs_the_serial_checks_and_deals_the_python_tests_into_parts(monkeypatch):
+    monkeypatch.setattr(phase_t_gate.sys, "platform", "darwin")
+    acceptance = ["--wheel-smoke", "--context-index-performance", "--native"]
+    serial = _gate_calls(monkeypatch, *acceptance)
+    checks = _gate_calls(monkeypatch, "--skip-python-tests", *acceptance)
+    assert [label for label, _ in checks] == [label for label, _ in serial if label != "Python tests"]
+
+    python_tests = _without_temporary_paths(dict(serial)["Python tests"])
+    for index in range(1, 5):
+        part = [(label, _without_temporary_paths(command))
+                for label, command in _gate_calls(monkeypatch, "--python-part", f"{index}/4")]
+        assert part == [(f"Python tests {index}/4",
+                         [*python_tests, "-p", "scripts.phase_t_parts", f"--phase-t-part={index}/4"])]
+
+
+@pytest.mark.parametrize("options", [
+    ["--python-part", "1/4", "--skip-python-tests"],
+    ["--python-part", "1/4", "--wheel-smoke"],
+    ["--python-part", "1/4", "--provider-smoke"],
+])
+def test_python_part_runs_no_other_check(monkeypatch, capsys, options):
+    calls = []
+    monkeypatch.setattr(phase_t_gate, "run", lambda *args, **kwargs: calls.append(args))
+
+    with pytest.raises(SystemExit) as raised:
+        phase_t_gate.main(options)
+    assert raised.value.code == 2 and calls == []
+    assert "--python-part" in capsys.readouterr().err
+
+
+def test_python_parts_run_each_collected_test_once_and_keep_files_whole(tmp_path, monkeypatch):
+    suite = tmp_path / "suite"
+    tests = {
+        "test_alpha.py": "def test_one(): pass\ndef test_two(): pass\n",
+        "test_beta.py": "import pytest\n\n@pytest.mark.parametrize('value', ['a::b', 'c'])\n"
+                        "def test_value(value): pass\n",
+        "test_gamma.py": "class TestGroup:\n    def test_inside(self): pass\n",
+        "test_delta.py": "def test_only(): pass\n",
+        "nested/test_epsilon.py": "def test_deep(): pass\ndef test_deeper(): pass\n",
+    }
+    for name, source in tests.items():
+        (suite / name).parent.mkdir(parents=True, exist_ok=True)
+        (suite / name).write_text(source, encoding="utf-8")
+
+    def collected(*options):
+        # The gate's own pytest flags, with --collect-only, in a fresh location for each nested run.
+        command = _without_temporary_paths(_gate_calls(monkeypatch, *options)[-1][1])
+        result = subprocess.run(
+            [sys.executable, *command[1:], f"--basetemp={tmp_path / 'nested'}", "--collect-only", str(suite)],
+            cwd=phase_t_gate.PROJECT_ROOT, capture_output=True, text=True, timeout=60,
+            env={**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout, [line for line in result.stdout.splitlines() if "::" in line]
+
+    _, every_test = collected()
+    parts = [collected("--python-part", f"{index}/3") for index in range(1, 4)]
+    assert len(every_test) == 8
+    assert sorted(test for _, part in parts for test in part) == sorted(every_test)
+    owner = {}
+    for index, (_, part) in enumerate(parts):
+        assert part
+        for test in part:
+            assert owner.setdefault(test.split("::", 1)[0], index) == index
+    assert [output.count(f"Phase T part {index}/3: ") for index, (output, _) in enumerate(parts, start=1)] == [1, 1, 1]
+
+
+@pytest.mark.parametrize("part", ["0/3", "4/3", "3", "a/3"])
+def test_python_part_must_name_one_of_the_parts(tmp_path, part):
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "scripts.phase_t_parts", f"--phase-t-part={part}",
+         "--collect-only", str(tmp_path)],
+        cwd=phase_t_gate.PROJECT_ROOT, capture_output=True, text=True, timeout=60,
+        env={**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+    )
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR
+    assert "expected K/N with 1 <= K <= N" in result.stderr
+
+
 def test_wheel_smoke_cannot_load_missing_module_from_editable_pth(tmp_path):
     installed = tmp_path / "installed"
     dependencies = tmp_path / "dependencies"
