@@ -610,9 +610,16 @@ def test_long_shell_hard_floors_use_original_arguments_and_keep_a_redacted_tail(
         assert rows[run.cards["git"]["request_id"]]["hard_floor_kind"] == "publish"
         assert rows[run.cards["outside"]["request_id"]]["hard_floor_kind"] == "delete_outside_project"
         assert all(row["final_verdict"] == "deny" for row in rows.values())
-        for file in [*tmp_path.glob("approvals.db*"), *run.state.rglob("*.log"), *tmp_path.glob("logs/*.log")]:
-            if file.is_file():
-                assert all(raw.encode() not in file.read_bytes() for raw in commands.values())
+    # Scan once the backend has exited: closing its last connection checkpoints and removes approvals.db-wal.
+    for file in [*tmp_path.glob("approvals.db*"), *run.state.rglob("*.log"), *tmp_path.glob("logs/*.log")]:
+        if file.is_file():
+            assert all(raw.encode() not in file.read_bytes() for raw in commands.values())
+    # SQLite splits a value longer than a page across overflow pages, so read every stored value back too.
+    with closing(sqlite3.connect(run.db)) as db:
+        db.text_factory = bytes
+        tables = [name.decode() for name, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+        stored = [value for table in tables for row in db.execute(f'SELECT * FROM "{table}"') for value in row]
+    assert all(raw.encode() not in value for raw in commands.values() for value in stored if isinstance(value, bytes))
 
 
 @pytest.mark.parametrize("model,enabled,configured,reason", [

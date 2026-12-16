@@ -1179,15 +1179,25 @@ for (const change of ["refreshed ID", "local selection"] as const) test(`Connect
   const routes = (...ids: string[]) => h.child.event({ type: "model_info", model: "fixture", total_tokens: 0, context_pct: 0,
     connection_routes: ids.map(route) });
   const connects = () => h.child.commands.filter(c => c.type === "connect_provider").map(c => c.route_id);
+  // The panel ignores keys until the frame they act on has been written and acknowledged, and Ink
+  // throttles non-debug frames. Wait for that frame (◆ marks it) rather than a fixed delay; check
+  // only after a timer turn, once the write callback has published the frame's receipt.
+  const until = async (check: () => boolean) => {
+    const deadline = performance.now() + 2000;
+    do await settle(); while (!check() && performance.now() < deadline);
+  };
+  const painted = async (frame: RegExp) => { await until(() => frame.test(h.frame())); assert.match(h.frame(), frame); };
   try {
     if (change === "local selection") routes("route-A", "route-X"); else routes("route-A");
-    await settle(); await h.submit("/connect"); await h.key("\r"); assert.match(h.frame(), /› Same sign-in/);
+    await settle(); await h.submit("/connect"); await painted(/◆ Choose provider/);
+    await h.key("\r"); await painted(/◆ Fixture · Choose API route/); assert.match(h.frame(), /› Same sign-in/);
     hold = true;
-    if (change === "local selection") await h.key("\x1b[B"); else { routes("route-X"); await settle(); }
-    await h.key("\r"); assert.deepEqual(connects(), [], "only the old A selection has been painted");
+    if (change === "local selection") await h.key("\x1b[B"); else routes("route-X");
+    await until(() => !!flush);
     assert.ok(flush, "a change of route identity must repaint even if both labels match");
-    hold = false; const deliver = flush; flush = undefined; deliver(); await settle();
-    assert.match(h.frame(), /› Same sign-in[^\n]*route-X/); await h.key("\r"); assert.deepEqual(connects(), ["route-X"]);
+    await h.key("\r"); assert.deepEqual(connects(), [], "only the old A selection has been painted");
+    hold = false; const deliver = flush; flush = undefined; deliver();
+    await painted(/› Same sign-in[^\n]*route-X/); await h.key("\r"); assert.deepEqual(connects(), ["route-X"]);
   } finally { hold = false; flush?.(); h.app.unmount(); }
 });
 
