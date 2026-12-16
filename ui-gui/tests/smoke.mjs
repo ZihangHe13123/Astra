@@ -918,6 +918,10 @@ try {
  // Settings open on appearance; each other category is one click away, and only the chosen one is shown.
  await expect(settingsDialog.getByRole('tab',{name:'外观',exact:true})).toHaveAttribute('aria-selected','true');
  await expect(reviewChoice('自动同意')).toHaveCount(0);
+ await settingsDialog.getByRole('tab',{name:'外观',exact:true}).press('ArrowDown');
+ await expect(settingsDialog.getByRole('tab',{name:'模型与权限'})).toBeFocused();
+ await expect(reviewChoice('模型与账号')).toBeVisible();
+ await expect(reviewChoice('权限与对话模式')).toBeVisible();
  await settingsDialog.getByRole('tab',{name:'记忆',exact:true}).click();
  await page.waitForFunction(()=>[...document.querySelectorAll('.choice-grid.three button')].some(b=>b.getAttribute('aria-pressed')==='true'&&b.textContent.startsWith('需审核')));
  await reviewChoice('自动同意').click();
@@ -926,15 +930,26 @@ try {
  await expect(reviewChoice('自动同意')).toHaveAttribute('aria-pressed','true');
  assert.equal(JSON.parse(readFileSync(join(folder,'settings.json'),'utf8')).memory_consolidation,'auto');
  await page.getByRole('button',{name:'关闭',exact:true}).click();
+ // The command for the review opens settings on that category, with the saved choice.
+ await submit('/memory consolidation');
+ await expect(settingsDialog.getByRole('tab',{name:'记忆',exact:true})).toHaveAttribute('aria-selected','true');
+ await expect(reviewChoice('自动同意')).toHaveAttribute('aria-pressed','true');
+ await page.getByRole('button',{name:'关闭',exact:true}).click();
  passed('settings switch the background memory review and save the choice');
  // A paired phone runs this interface remotely (specs/phone-companion.md): it pairs, loads the desktop's own renderer
  // through the gateway, and operates the Mac's backend from a phone-sized window.
  await page.locator('.account').click();
  const phoneDialog=page.getByRole('dialog',{name:'设置',exact:true}); await phoneDialog.waitFor();
+ // The account button opens on appearance again, whatever the last command opened.
+ await expect(phoneDialog.getByRole('tab',{name:'外观',exact:true})).toHaveAttribute('aria-selected','true');
  await phoneDialog.getByRole('tab',{name:'手机',exact:true}).click();
  await phoneDialog.getByLabel('允许配对的手机连接').check();
  await phoneDialog.getByRole('button',{name:'添加手机',exact:true}).click();
  const pairingCode=(await phoneDialog.locator('.phone-code').innerText()).replace(/\s/g,'');
+ await phoneDialog.getByRole('tab',{name:'外观',exact:true}).click();
+ await expect(phoneDialog.locator('.phone-code')).toBeHidden();
+ await phoneDialog.getByRole('tab',{name:'手机',exact:true}).click();
+ assert.equal((await phoneDialog.locator('.phone-code').innerText()).replace(/\s/g,''),pairingCode);
  const phoneStatus=await page.evaluate(()=>window.astra.phone('status'));
  assert.equal(phoneStatus.running,true); assert.ok(phoneStatus.port>0);
  const phoneBase=`http://127.0.0.1:${phoneStatus.port}`;
@@ -962,6 +977,13 @@ try {
   document.dispatchEvent(new TouchEvent('touchstart',{touches:[at(a)],changedTouches:[at(a)]}));
   document.dispatchEvent(new TouchEvent('touchend',{touches:[],changedTouches:[at(b)]}));},[from,to]);
  await swipe(6,220); await phonePage.getByRole('button',{name:'隐藏侧栏'}).waitFor();
+ await phonePage.locator('.account').click();
+ const narrowSettings=phonePage.getByRole('dialog',{name:'设置',exact:true});
+ await expect(narrowSettings.getByRole('tablist')).toHaveAttribute('aria-orientation','horizontal');
+ await narrowSettings.getByRole('tab',{name:'外观'}).press('ArrowLeft');
+ await expect(narrowSettings.getByRole('tab',{name:'高级'})).toBeInViewport();
+ await expect(narrowSettings.getByRole('tabpanel',{name:'高级'})).toBeVisible();
+ await narrowSettings.getByRole('button',{name:'关闭',exact:true}).click();
  await swipe(260,30); await phonePage.getByRole('button',{name:'隐藏侧栏'}).waitFor({state:'hidden'});
  const phonePrivate=await phonePage.evaluate(async()=>{
    const b=await window.astra.bootstrap();

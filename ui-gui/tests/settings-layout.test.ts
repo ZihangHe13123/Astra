@@ -35,6 +35,13 @@ test("a caller can open settings on a category, and one it does not have opens t
   assert.deepEqual(tabs(render("billing")).map(tab => tab.selected), [true, false, false]);
 });
 
+test("on a phone the categories read as one row", () => {
+  const orientation = (narrow?: boolean) => /role="tablist"[^>]*aria-orientation="([a-z]+)"/.exec(
+    renderToStaticMarkup(React.createElement(SettingsLayout, { sections, narrow })))?.[1];
+  assert.equal(orientation(), "vertical");
+  assert.equal(orientation(true), "horizontal");
+});
+
 test("a way into another panel reads as its name, then a line about it", () => {
   const html = renderToStaticMarkup(React.createElement(SettingsLink, {
     label: "模型与账号", hint: "当前模型：deepseek-flash", icon: React.createElement(ChevronRight, { size: 15 }), onClick: () => {} }));
