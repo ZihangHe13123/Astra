@@ -20,6 +20,7 @@ from agent.runtime.usage import (
     install_usage_ledger,
     usage_context,
 )
+from tests.descriptor_probe import collection_paused, descriptors_open_on, requires_descriptor_listing
 
 
 @pytest.fixture
@@ -150,3 +151,15 @@ def test_the_scheduler_only_looks_at_the_budget_when_nothing_was_accounted(home)
     settings(home, usage_budget={"daily_tokens": 10})
     ledger(home).record(provider="p", model="m", usage={"prompt_tokens": 50, "completion_tokens": 0})
     assert budget_exceeded()
+
+
+@requires_descriptor_listing
+def test_looking_at_the_budget_leaves_the_ledger_closed(home):
+    # A process without a ledger of its own opens one each time it looks, for as long as it runs.
+    settings(home, usage_budget={"daily_tokens": 10})
+    ledger(home).record(provider="p", model="m", usage={"prompt_tokens": 50, "completion_tokens": 0})
+    with collection_paused():
+        looks = [budget_exceeded() for _ in range(3)]
+        held = descriptors_open_on(home / "home" / "usage.sqlite3")
+    assert looks == [True, True, True]
+    assert held == 0

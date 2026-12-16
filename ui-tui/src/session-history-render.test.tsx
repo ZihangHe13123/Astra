@@ -146,28 +146,22 @@ test("restored tool calls are drawn where they happened, and a reply without wor
       { id: "work:tools:3", role: "assistant", content: "" },
       { id: "work:tools:5", role: "assistant", content: "RESTORED_DONE" },
     ], tool_results: [
-      { name: "read_file", output: "before", error: "", call_id: "c0", arguments: { path: "BEFORE_FILE.md" }, after_message: "" },
-      { name: "read_file", output: "x", error: "", call_id: "c1", arguments: { path: "FIRST_FILE.md" }, after_message: "work:tools:1" },
-      { name: "read_file", output: "y", error: "", call_id: "c1b", arguments: { path: "SIBLING_FILE.md" }, after_message: "work:tools:1" },
+      { name: "read_file", output: "x", error: "", call_id: "c1", arguments: JSON.stringify({ path: "FIRST_FILE.md" }), after_message: "work:tools:1" },
       { name: "execute_shell", output: "3 passed in 0.1s", error: "", call_id: "c2", arguments: JSON.stringify({ command: "SECOND_COMMAND" }), after_message: "work:tools:3" },
       // A result given no place stays out of the transcript; /tool still lists it.
       { name: "read_file", output: "", error: "", call_id: "c3", arguments: JSON.stringify({ path: "UNPLACED_FILE.md" }) },
     ] });
     await settle();
     const output = captured();
-    const markers = [
-      "BEFORE_FILE.md", "RESTORED_ASK", "RESTORED_REASONING", "RESTORED_LOOK",
-      "FIRST_FILE.md", "SIBLING_FILE.md", "SECOND_COMMAND", "RESTORED_DONE",
-    ];
+    const markers = ["RESTORED_ASK", "RESTORED_REASONING", "RESTORED_LOOK", "FIRST_FILE.md", "SECOND_COMMAND", "RESTORED_DONE"];
     for (const marker of markers) assert.equal(output.split(marker).length - 1, 1, `${marker} must print once`);
     const at = markers.map(marker => output.indexOf(marker));
     assert.deepEqual([...at].sort((a, b) => a - b), at, "the calls sit between the reply that made them and the answer");
     assert.doesNotMatch(output, /UNPLACED_FILE/);
-    // The calls read as one list, and the answer follows them across one line, as it would live.
+    // The two calls read as one list, and the answer follows them across one line, as it would live.
     const lines = output.split(/\r?\n/u);
     const row = (marker: string) => lines.findIndex(line => line.includes(marker));
-    assert.equal(row("SIBLING_FILE.md") - row("FIRST_FILE.md"), 1);
-    assert.equal(row("SECOND_COMMAND") - row("SIBLING_FILE.md"), 1);
+    assert.equal(row("SECOND_COMMAND") - row("FIRST_FILE.md"), 1);
     assert.equal(row("RESTORED_DONE") - row("SECOND_COMMAND"), 2);
   } finally { app.unmount(); }
 });

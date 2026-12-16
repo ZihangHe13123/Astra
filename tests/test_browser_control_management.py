@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -12,6 +13,19 @@ from agent.launcher import cli
 from agent.runtime import browser_autoconnect, browser_control_install as installer
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_browser_checkout_can_run_host_independently_and_rejects_linked_git(tmp_path, stable_browser_checkout):
+    root, python = installer._targets(stable_browser_checkout, sys.executable)
+    # Use the same isolated interpreter and source path as the generated Windows launcher.
+    subprocess.run([str(python), "-I", "-c", (
+        "import sys,pathlib; sys.path.insert(0,sys.argv[1]); "
+        "from agent.runtime import browser_control_host as host, browser_control_windows; "
+        "assert pathlib.Path(host.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]))"
+    ), str(root)], check=True, cwd=tmp_path)
+    (root / ".git").write_text("gitdir: ../original/.git/worktrees/test\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="stable checkout"):
+        installer._targets(root, python)
 
 
 def test_launcher_routes_without_loading_model_or_changing_cwd(monkeypatch, tmp_path):

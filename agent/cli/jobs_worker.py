@@ -106,7 +106,13 @@ async def run_check(store: JobStore, run: dict) -> None:
     from agent.runtime.tools.time import register_time_tools
     from agent.sandbox.local import LocalSandbox
 
-    entry = configured_model_catalog().resolve_persisted(spec["model"] or job_model_key(""))
+    model = spec["model"]
+    if followup and spec.get("assistance"):
+        from agent.cli import followup_preferences as prefs
+        model = prefs.executor().status.model
+        if not model:
+            raise ValueError("Assistance model unavailable.")
+    entry = configured_model_catalog().resolve_persisted(model or job_model_key(""))
     if entry is None:
         raise ValueError("The scheduled model is no longer configured.")
     profile = entry.profile
@@ -129,6 +135,11 @@ async def run_check(store: JobStore, run: dict) -> None:
         install_usage_ledger(UsageLedger(preferences=UsagePreferences(default_settings_path())))
     except Exception:  # noqa: BLE001 - accounting is optional; the check is not
         install_usage_ledger(None)
+    if followup and spec.get("assistance"):
+        from agent.runtime.followups.preparation import prepare
+        config.follow_redirects = False
+        await prepare(store, run, config, entry.key, progress)
+        return
     if followup and not research:
         config.max_retries = 0
         await _write_followup(store, run, LLMClient(config), progress)

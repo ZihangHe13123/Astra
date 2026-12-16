@@ -78,6 +78,60 @@ def test_approval_justification_normalization_keeps_legacy_questions_safe():
     assert len(bounded) == _MAX_APPROVAL_JUSTIFICATION_CHARS
 
 
+def test_validation_separates_approval_copy_business_args_and_injected_ids():
+    registry = ToolRegistry()
+    events = []
+    schema = {
+        "type": "object", "required": ["path", "reason"], "additionalProperties": False,
+        "properties": {"path": {"type": "string"}, **approval_justification_schema()},
+    }
+
+    def before(name, args, tool):
+        events.append(("before", dict(args)))
+        return {"path": args["target"]}
+
+    def validate(args):
+        events.append(("validate", dict(args)))
+        args.clear()  # Validators receive a copy, not the arguments used for approval.
+
+    async def approve(card):
+        events.append(("approve", card["arguments"], card["agent_reason"]))
+        return "once"
+
+    def inspect_path(*, path, _task_id, _permission_call_id):
+        events.append(("execute", path, _task_id, _permission_call_id))
+        return "ok"
+
+    registry.hooks.on_before_tool(before)
+    registry.set_approval_handler(approve)
+    registry.register(ToolDef(
+        "inspect_path", "inspect a path", schema, inspect_path, approval="always",
+        approval_justification=True, strict_schema=True, argument_validator=validate,
+    ))
+    supplied = {"target": "note.txt", "reason": "review file", "justification": "old copy"}
+    result = run(registry.execute("inspect_path", supplied, call_id="call-1", task_id="job-1"))
+    assert not result["error"]
+    assert events == [
+        ("before", {"target": "note.txt"}),
+        ("validate", {"path": "note.txt"}),
+        ("approve", {"path": "note.txt"}, "review file"),
+        ("execute", "note.txt", "job-1", "call-1"),
+    ]
+    assert schema["required"] == ["path", "reason"]
+    assert supplied == {"target": "note.txt", "reason": "review file", "justification": "old copy"}
+
+
+def test_variadic_tool_accepts_extensions_without_implicit_runtime_arguments():
+    registry = ToolRegistry()
+    calls = []
+    registry.register(ToolDef(
+        "extensions", "receive extra fields", {"type": "object"},
+        lambda **kwargs: calls.append(kwargs) or "ok",
+    ))
+    result = run(registry.execute("extensions", {"format": "short"}, task_id="job", call_id="call"))
+    assert not result["error"] and calls == [{"format": "short"}]
+
+
 def test_approval_audit_records_asked_and_decided_without_model_payload():
     audits = []
     registry = ToolRegistry(policy=ToolPolicy(mode="locked"))
@@ -814,7 +868,7 @@ def test_host_shell_escaped_quote_does_not_hide_mixed_operation(tmp_path):
     ]
 
 
-def test_host_shell_malformed_quote_retains_control_syntax_as_generic(tmp_path):
+def test_host_shell_malformed_quote_stops_before_an_approval_card(tmp_path):
     class HostSandbox:
         workdir = str(tmp_path)
 
@@ -836,12 +890,8 @@ def test_host_shell_malformed_quote_retains_control_syntax_as_generic(tmp_path):
         "execute_shell", {"command": command, "environment": "posix"}
     ))
 
-    assert result["error_type"] == "approval_denied"
-    assert len(requests) == 1
-    assert requests[0]["approval_title"] == "在受保护主机上运行 shell 命令"
-    assert requests[0]["approval_summary"] == "检查 Git 工作区状态"
-    assert "可能读取或修改主机状态" in requests[0]["approval_effect"]
-    assert "compound_commands" not in requests[0]
+    assert result["code"] == "shell_hardline_incomplete"
+    assert result["not_executed"] and not requests
 
 
 def test_host_shell_session_approval_covers_workspace_test_scripts_only(tmp_path):

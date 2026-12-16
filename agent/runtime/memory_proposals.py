@@ -63,6 +63,7 @@ _USER_CHARS = 1200
 _ASSISTANT_CHARS = 400
 _THROUGH = "consolidation_through"
 _LAST_RUN = "consolidation_last_run"
+_RETRY_AT = "consolidation_retry_at"
 CONSOLIDATION_MODES = ("off", "review", "auto")
 # Auto mode applies these; forgetting a memory always waits for the user.
 AUTO_ACTIONS = frozenset({"remember", "revise", "standing"})
@@ -363,12 +364,10 @@ def _clean(value: object, limit: int) -> str:
 def _proposal_items(reply: str) -> list | None:
     match = re.search(r"\{.*\}", reply, re.S)
     try:
-        items = json.loads(match.group()).get("proposals", []) if match else None
+        items = json.loads(match.group()).get("proposals") if match else None
     except (json.JSONDecodeError, AttributeError):
         return None
-    if items is None:
-        return None
-    return items if isinstance(items, list) else []
+    return items if isinstance(items, list) else None
 
 
 def _standing_proposals(items: list, memories: dict[str, MemoryRecord], targeted: set[str],
@@ -476,18 +475,23 @@ def parse_proposals(
 
 async def _review_reply(route: ConsolidationRoute | tuple[ChatClient | None, str], request: list[dict],
                         reasoning: str) -> str | ConsolidationResult:
+    from .llm import LLMRequestBlocked
+
     llm = route[0]
     if llm is None:
         return ConsolidationResult(skipped=route[1])
     with usage_context(source="memory", session="memory-consolidation"):
         if len(route) == 3 and callable(route[2]) and (reason := route[2]()):
             return ConsolidationResult(skipped=reason)
-        if reasoning == "high":
-            reply = await llm.chat_limited(request, max_tokens=1500, temperature=0.1, disable_thinking=False,
-                                           reasoning_effort="high", request_timeout=300, max_retries=0)
-        else:
-            reply = await llm.chat_limited(request, max_tokens=1500, temperature=0.1, disable_thinking=True,
-                                           request_timeout=90, max_retries=0)
+        try:
+            if reasoning == "high":
+                reply = await llm.chat_limited(request, max_tokens=1500, temperature=0.1, disable_thinking=False,
+                                               reasoning_effort="high", request_timeout=300, max_retries=0)
+            else:
+                reply = await llm.chat_limited(request, max_tokens=1500, temperature=0.1, disable_thinking=True,
+                                               request_timeout=90, max_retries=0)
+        except LLMRequestBlocked as exc:
+            return ConsolidationResult(skipped=str(exc))
     return str(reply.get("content", "") if isinstance(reply, dict) else reply)
 
 
@@ -505,6 +509,10 @@ async def consolidate(
     try:
         if not archive.is_file():
             return ConsolidationResult(skipped="no conversation archive yet")
+        # Schedulers in other windows share this database and the same pass lock.
+        retry_at = store.record_store.meta(_RETRY_AT)
+        if not force and retry_at and current.timestamp() < float(retry_at):
+            return ConsolidationResult(skipped="waiting to retry the previous memory review")
         raw = store.record_store.meta(_THROUGH)
         through = int(raw) if raw else await asyncio.to_thread(_starting_point, archive, current)
         messages, waiting, more = await asyncio.to_thread(pending_messages, archive, through)
@@ -516,15 +524,26 @@ async def consolidate(
             return ConsolidationResult(skipped=model)
         memories = await asyncio.to_thread(reviewed_memories, store, messages)
         request = build_request(memories, messages, store)
-        content = await _review_reply(route, request, reasoning)
+        def wait_before_retry():
+            finished = now.timestamp() if now else time.time()
+            store.record_store.set_meta(_RETRY_AT, str(finished + INTERVAL_SECONDS))
+
+        try:
+            content = await _review_reply(route, request, reasoning)
+        except Exception:
+            wait_before_retry()
+            raise
         if isinstance(content, ConsolidationResult):
             return content
         proposals = parse_proposals(content, memories, messages, store, now=current)
         if proposals is None:
+            wait_before_retry()
             return ConsolidationResult(skipped="the review model's reply could not be read")
         ids = store.record_store.add_proposals(proposals, model=model)
         store.record_store.set_meta(_THROUGH, str(messages[-1].id))
         store.record_store.set_meta(_LAST_RUN, current.isoformat())
+        if retry_at:
+            store.record_store.set_meta(_RETRY_AT, "")
         return ConsolidationResult([{"id": pid, **payload} for pid, (payload, _) in zip(ids, proposals)], more=more)
     finally:
         owner.release()

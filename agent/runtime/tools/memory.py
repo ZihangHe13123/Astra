@@ -15,7 +15,10 @@ from ..memory import (
     current_workspace_key,
 )
 from ..memory_records import MemoryRecord, holds_at, instant
+from ..session_recall import configured_session_recall_path
+from ..tool_execution import OutsideContentResult
 from ..tool_failure import ToolFailure
+from ..wiki.read import current_page, current_pages, format_page, has_verified_lines, outside_label, page_date, page_line, parse_page_id
 from .disclosure import CALL_TOOL
 from .registry import ToolDef, ToolRegistry
 
@@ -80,6 +83,14 @@ def _list_memories(store: MemoryStore, workspace: str, page: int) -> str | ToolF
                                       for item in store._file_core_items(scope))
     if not sections["Core files"]:
         del sections["Core files"]
+    pages_in_scope = current_pages(store.record_store, workspace_key=workspace, now=now)
+    if pages_in_scope:
+        other = sections.pop("Other")
+        sections["Wiki pages"] = [
+            page_line(record, store._prompt_safe) + ("" if has_verified_lines(record.metadata) else " [no verified lines]")
+            for record in sorted(pages_in_scope, key=lambda record: instant(record.valid_from), reverse=True)
+        ]
+        sections["Other"] = other
     counts = ", ".join(f"{name}: {len(lines)}" for name, lines in sections.items())
     header = f"{counts} | Standing section: {len(block)}/{memory_runtime.STANDING_SECTION_CHARS} chars"
     rows = [f"{name}:\n{line}" if i == 0 else line for name, lines in sections.items() for i, line in enumerate(lines)]
@@ -115,6 +126,8 @@ def outside_content(messages: list[dict], registry: ToolRegistry) -> str:
     can carry instructions meant to plant themselves in memory.
     """
     for message in _current_turn(messages)[1]:
+        if message.get("role") == "tool" and isinstance(source := message.get("_outside_content"), str) and source:
+            return source
         if message.get("role") == "user" and message.get("provenance") in _DELIVERED:
             return "content delivered by a subagent, another session or a background run"
         for call in message.get("tool_calls") or []:
@@ -210,6 +223,25 @@ def _forget_request(store: MemoryStore, memory_id: str, record: MemoryRecord | N
         kind="memory_forget", title="忘记一条已保存的记忆", summary=summary, effect=effect,
         question="允许忘记这条记忆吗？", target=target, scope=scope, detail=detail,
         arguments={"action": "forget", "memory_id": record.record_id if record is not None else memory_id},
+    )
+
+def _forget_wiki_request(page_id: str, record: MemoryRecord | None) -> dict[str, Any]:
+    summary = f"忘记 wiki 页 #{page_id}"
+    if record is None:
+        effect = "找不到这页 wiki；批准后这次调用会失败，不会改动任何记忆。"
+        target = f"#{page_id}（找不到这页 wiki）"
+        scope = detail = ""
+    else:
+        meta = record.metadata
+        summary += f" {meta['title']}"
+        effect = "这页会标为已忘记，之后不再出现在目录、搜索、Context Index 和会话注释里。以后的整理可能根据新的对话再写一页。"
+        target = f"{meta['title']}\n{meta['summary']}"
+        scope = _saved_scope_label(meta["scope"], meta.get("workspace_key")).replace("记忆", " wiki 页", 1)
+        detail = f"#{page_id} · {meta['page_type']} · 更新于 {page_date(record)}"
+    return _human_request(
+        kind="memory_forget", title="忘记一页 wiki", summary=summary, effect=effect,
+        question="允许忘记这页吗？", target=target, scope=scope, detail=detail,
+        arguments={"action": "forget", "memory_id": page_id},
     )
 
 
@@ -361,6 +393,7 @@ def register_memory_tools(
         from ..activity_store import _redact_text
         from ..context_index.memory_search import lookup_records, search_observer, verify_records
         from ..context_index.query import plan_query
+        from ..context_index.record_source import has_active_pages
         from ..context_index.workspace import WorkspaceIdentity, resolve_workspace
 
         if not query.strip():
@@ -406,11 +439,45 @@ def register_memory_tools(
                 retryable=True,
                 recovery_hint="Try the search again. If it keeps failing, tell the user saved memories are temporarily unavailable.",
             )
+        page_group = []
+        if not unread:
+            async def read_pages():
+                if not await asyncio.to_thread(has_active_pages, store.path):
+                    return ()
+                match = await lookup_records(
+                    store.path, query, plan, identity, deadline_ms=_SEARCH_READ_MS,
+                    pages_only=True, reuse_vector=lookup.vector,
+                )
+                if any(read and read.status in {"error", "timeout"} for read in (match.strict, match.relaxed)):
+                    return ()
+                result = await asyncio.to_thread(
+                    verify_records, store.path, match.top(3), identity, datetime.now().timestamp(),
+                    deadline_ms=_SEARCH_READ_MS, pages_only=True,
+                )
+                return () if result.error else result.records
+
+            try:
+                pages = await asyncio.wait_for(read_pages(), _SEARCH_READ_MS / 1000)
+            except Exception:
+                pages = ()
+            if pages:
+                page_group = [
+                    f'Wiki pages matching {query!r} (open one with memory(action="read", memory_id=...)):',
+                    *(page_line(record, store._prompt_safe) for record in pages),
+                ]
+                store.note_memory_use([record.record_id for record in pages])
         if not records and not extra:
-            words_only = lookup.vector is not None and lookup.vector.status != "available"
+            vector_note = ""
+            if lookup.vector is not None and lookup.vector.status != "available":
+                vector_note = "This search used only words because the vector search was unavailable."
+                if lookup.vector.result.error_category == "dependency_unavailable":
+                    vector_note += " Check the embedding dependencies, including NumPy, in Astra's Python environment."
             return "\n".join(part for part in (
-                f"No saved memory mentions {query!r}. Try other words, or session_search for earlier conversations.",
-                note, "This search used only words because the vector search was unavailable." if words_only else "",
+                f"No saved memory mentions {query!r}." + (
+                    "" if page_group else " Try other words, or session_search for earlier conversations."
+                ),
+                *page_group,
+                note, vector_note,
             ) if part)
         if unread:
             note = "\n".join(part for part in (
@@ -425,6 +492,7 @@ def register_memory_tools(
             text = " ".join(_redact_text(record.content).split())
             lines.append(f"- #{record.record_id[:8]} {(record.valid_from or record.created_at)[:10]} "
                          f"{record.kind}{scope}: {text[:300]}{'…' if len(text) > 300 else ''}")
+        lines.extend(page_group)
         if extra:
             lines.append("Hindsight (historical, non-authoritative; Astra's memories above override conflicts):")
             for record in extra:
@@ -438,7 +506,30 @@ def register_memory_tools(
         return "\n".join(lines)
 
     async def _saved_memory(action: str, args: dict[str, Any], current_session: str) -> str | ToolFailure:
-        memory_id = _saved_memory_id(args.get("memory_id"))
+        raw_id = str(args.get("memory_id") or "")
+        memory_id = _saved_memory_id(raw_id)
+        if action != "remember" and (page_id := parse_page_id(raw_id)):
+            if action == "revise":
+                return ToolFailure(
+                    code="memory_rejected", message="Wiki pages are written by the background wiki writer and cannot be revised.",
+                    retryable=False, recovery_hint="If the page is wrong, say so in your reply; the wiki writer reads this "
+                    "conversation later. To remove the page, use forget (the user approves).",
+                )
+            workspace = (workspace_key or current_workspace_key)()
+            if action == "forget":
+                from ..wiki.store import WikiStore
+
+                record = WikiStore(store.record_store).forget_page(page_id, datetime.now().timestamp(), workspace_key=workspace)
+                if record is not None:
+                    return f"Forgot wiki page #{page_id}."
+            else:
+                record = current_page(store.record_store, page_id, workspace_key=workspace)
+                if record is not None:
+                    view = format_page(record, configured_session_recall_path())
+                    store.note_memory_use([record.record_id], read=True)
+                    label = outside_label(record.metadata)
+                    return OutsideContentResult(view, label) if label else view
+            return ToolFailure(code="memory_rejected", message=f"No current wiki page {page_id}.", retryable=False)
         content = str(args.get("content") or "")
         summary = str(args.get("summary") or "")
         standing = args.get("standing")
@@ -584,7 +675,13 @@ def register_memory_tools(
 
     def _human_approval(args: dict) -> dict[str, Any] | None:
         action = str(args.get("action") or "")
+        page_id = parse_page_id(str(args.get("memory_id") or ""))
+        if action == "revise" and page_id:
+            return None
         if action == "forget":
+            if page_id:
+                key = (workspace_key or current_workspace_key)()
+                return _forget_wiki_request(page_id, current_page(store.record_store, page_id, workspace_key=key))
             memory_id = _saved_memory_id(args.get("memory_id"))
             return _forget_request(store, memory_id, _active_memory(store, memory_id)) if memory_id else None
         if action == "core_remove":
@@ -596,29 +693,23 @@ def register_memory_tools(
                 return _outside_write_request(store, action, args, source, workspace_key=workspace_key)
         return None
 
-    registry.register(ToolDef(
+    plan = registry.get("plan_update")
+    has_plan = plan is not None and registry.visible_by_default(plan)
+    tool = ToolDef(
         name="memory",
         description=(
-            "Manage persistent memory. Saved memories (remember, revise, read, forget) are listed by one-line "
-            "summary, id and date in the always-visible memory index; read one for its full text. Remember what later"
-            " conversations need and files, git history or this conversation do not show: the user's preferences, "
-            "corrections and facts; project or environment decisions and facts; where something lives. Steps, "
-            "commands and pitfalls for a kind of task go to a skill (skill_manage); memory keeps only the facts they "
-            "depend on, such as installed versions and paths. Summary: one specific line; details and reason go in "
-            "content; scope=project for the current project, else global. When something changes, revise the existing"
-            " memory instead of adding another (the old one is kept as superseded). Read a memory before relying on "
-            "more than its summary. forget only when the user asks. search finds records by their words (and "
-            "Hindsight, when on) when the index does not answer. Never store secrets, credentials, private reasoning,"
-            " guesses or transient results. After you read web pages, browser pages, MCP results or delivered content"
-            " in a turn, saving needs the user's approval. Pinned core entries (core_add, core_remove) are the small "
-            "MEMORY.md and USER.md blocks: core_add only for stable identity, environment or agent decisions the user"
-            " explicitly wants pinned (user profile: USER.md, scope=user; the rest: MEMORY.md, scope=memory); "
-            "core_remove only when the user asks or a full file holds an obsolete, duplicated or superseded entry, "
-            "after status. Use core_import only to validate external Markdown edits. Working memory: working_update "
-            "only for temporary_constraints, open_questions, assumptions or turn_notes useful in this conversation; "
-            "it replaces the field's whole text. Goals, plans and progress live in the TaskRun journal; "
-            "working_plan_set and working_step_update exist only for backward compatibility. Past conversations are "
-            "found with session_search."
+            "Save durable user preferences, corrections, project decisions and environment facts that future "
+            "conversations need and the files or Git history cannot supply. Save reusable procedures with "
+            "skill_manage. The memory index gives summaries, IDs and dates. Read for details, search by words "
+            "when the index is insufficient (including Hindsight when enabled), and revise changed facts. "
+            "Use session_search for past conversations. Forget only at the user's request. "
+            "Exclude secrets, credentials, private reasoning, guesses and transient results. Saving after a web, "
+            "browser, MCP or delivered-content read in this turn requires user approval. Pin stable entries "
+            "in USER.md or MEMORY.md with core_add only when explicitly requested. Inspect status before "
+            "core_remove, used on request or to free a full file of obsolete or duplicate entries. "
+            "core_import validates external Markdown edits. working_update replaces one conversation field. "
+            + ("Use plan_update for the session plan." if has_plan else
+               "working_plan_set and working_step_update are legacy session plan operations.")
         ),
         parameters={
             "type": "object",
@@ -675,7 +766,8 @@ def register_memory_tools(
                     "description": (
                         "remember: the details and why (defaults to summary). revise: the new full text (required). "
                         "core_add: the entry text (required, at most 600 characters). "
-                        "working_plan_set: optional goal. working_update reads it only when value is empty."
+                        "working_update reads it only when value is empty."
+                        + ("" if has_plan else " working_plan_set: optional goal.")
                     ),
                 },
                 "query": {
@@ -690,6 +782,7 @@ def register_memory_tools(
                     "description": (
                         "read, revise, forget: the saved memory's id from the index. "
                         "core_remove: the id of the entry to remove, as shown by status."
+                        " Wiki pages use their page id, such as p12."
                     ),
                 },
                 "field": {
@@ -727,4 +820,11 @@ def register_memory_tools(
         manual_approval_check=_human_approval,
         permission_check=lambda args: None,
         permission_grant=lambda args, request, decision: None,
-    ))
+    )
+    if has_plan:
+        properties = tool.parameters["properties"]
+        for action in ("working_plan_set", "working_step_update"):
+            properties["action"]["enum"].remove(action)
+        for field in ("steps", "step_index", "step_status"):
+            del properties[field]
+    registry.register(tool)

@@ -153,7 +153,8 @@ def test_completed_items_do_not_accept_partial_or_conflicting_streams(failure):
 
 
 def test_max_uses_highest_advertised_effort_supported_by_endpoint():
-    provider = CodexProvider(config(reasoning_effort="max", reasoning_levels=("low", "high", "xhigh", "max", "ultra")))
+    levels = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+    provider = CodexProvider(config(reasoning_effort="max", reasoning_levels=levels))
     assert provider._body([], None, None, "account")["reasoning"]["effort"] == "max"
 
 
@@ -238,43 +239,48 @@ def test_refresh_is_serialized_and_rejection_is_quarantined():
 def test_account_catalog_normalizes_capabilities_and_scopes_cache(monkeypatch):
     signed_in()
     real_fetch = codex_auth.fetch_models
+    efforts = ("low", "medium", "high", "xhigh", "max", "ultra")
     async def fetch():
         def handler(request):
             assert request.headers["ChatGPT-Account-ID"] == "test-account"
-            current = tuple(map(int, request.url.params["client_version"].split("."))) >= (0, 169, 0)
+            version = tuple(map(int, request.url.params["client_version"].split(".")))
             models = [
                 {"slug": "gpt-6.1-sol", "context_window": 272000, "input_modalities": ["text", "image"],
-                 "supported_reasoning_levels": [{"effort": effort} for effort in
-                    ("low", "medium", "high", "xhigh", "max", "ultra")], "supported_in_api": False},
+                 "supported_reasoning_levels": [{"effort": e} for e in efforts], "supported_in_api": False},
                 {"slug": "hidden", "visibility": "hide"}]
-            if current:
+            if version >= (0, 169, 0):
                 models.extend([
                     {"slug": "gpt-6.2-sol", "context_window": 500000, "input_modalities": ["text", "image", "audio"]},
                     {"slug": "gpt-6.2-astra", "context_window": 272000, "input_modalities": ["text", "image"]},
                 ])
+            if version >= (0, 177, 1):
+                models.append({
+                    "slug": "gpt-6.3-astra", "context_window": 272000, "max_context_window": 872000,
+                    "input_modalities": ["text", "image", "audio"],
+                    "supported_reasoning_levels": [{"effort": e} for e in (*efforts, "persistent")],
+                })
             return httpx.Response(200, json={"models": models})
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             return await real_fetch(client=client)
     monkeypatch.setattr(codex_auth, "fetch_models", fetch)
     provider_id, catalog = asyncio.run(connections.connect_provider("codex"))
     assert provider_id == "codex"
-    profiles = {entry.key: entry.profile for entry in catalog.entries}
-    assert set(profiles) == {"codex::gpt-6.1-sol", "codex::gpt-6.2-sol", "codex::gpt-6.2-astra"}
-    profile = profiles["codex::gpt-6.1-sol"]
-    for name, limit in (("codex::gpt-6.2-sol", 500000), ("codex::gpt-6.2-astra", 272000)):
-        restored = model_catalog.configured_model_catalog().resolve_persisted(name)
-        assert restored and restored.profile.provider == "openai-codex"
-        assert restored.profile.context_limit == profiles[name].context_limit == limit
-    assert profile.provider == "openai-codex"
-    assert profile.context_limit == 272000
-    assert {"vision", "tools", "reasoning"} <= profile.capabilities
-    assert profile.reasoning_levels == ("low", "medium", "high", "xhigh", "max", "ultra")
-    assert profile.generation_settings()["reasoning_levels"] == profile.reasoning_levels
+    assert catalog.resolve("codex::hidden") is None
+    cached = model_catalog.configured_model_catalog()
+    for name, limit in (("codex::gpt-6.1-sol", 272000), ("codex::gpt-6.2-sol", 500000),
+                        ("codex::gpt-6.2-astra", 272000), ("codex::gpt-6.3-astra", 272000)):
+        live = catalog.resolve(name)
+        restored = cached.resolve_persisted(name)
+        assert live, name
+        assert restored and restored.source == "cache"
+        assert restored.profile.provider == live.profile.provider == "openai-codex"
+        assert restored.profile.context_limit == live.profile.context_limit == limit
+        assert {"vision", "tools", "reasoning"} <= live.profile.capabilities
+        assert restored.profile.capabilities == live.profile.capabilities
+        assert restored.profile.reasoning_levels == live.profile.generation_settings()["reasoning_levels"]
+    assert cached.profiles["codex::gpt-6.1-sol"].reasoning_levels == efforts
+    assert cached.profiles["codex::gpt-6.3-astra"].reasoning_levels == (*efforts, "persistent")
     assert "refresh-private" not in str(provider_connections.read_connections())
-    restored = model_catalog.configured_model_catalog().resolve_persisted("codex::gpt-6.1-sol")
-    assert restored and restored.profile.reasoning_levels == profile.reasoning_levels
-    assert restored.profile.context_limit == 272000
-    assert "vision" in restored.profile.capabilities
 
 
 def test_stream_summary_text_usage_and_replay():

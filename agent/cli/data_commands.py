@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -35,6 +36,7 @@ from pathlib import Path
 
 from agent.launcher.common import LauncherError
 from agent.runtime.approval_inbox import approval_db_path, approval_owner_dir
+from agent.runtime.paths import DESKTOP_WORKSPACES_MARKER, desktop_personal_workspace
 
 CONFIRMATION = "清除"
 ARCHIVE_ROOT = "astra-export"
@@ -96,8 +98,6 @@ def items() -> list[Item]:
     skills = default_skills_path()
     # As configured, before any link in it is resolved away, so a link is seen and not followed.
     browser = _env_path("AGENT_BROWSER_DB", browser_db_path())
-    # The personal thread's own workspace (the desktop's <ASTRA_HOME>/personal, specs/personal-thread.md D6).
-    personal = state_path("personal")
     approvals = approval_db_path()
     result = [
         Item("core-user", "核心记忆：关于你（USER.md）", memory.parent / "memory" / "USER.md", True),
@@ -109,7 +109,7 @@ def items() -> list[Item]:
         Item("skills", "学到的技能", skills / "learned", True),
         Item("skills-journal", "技能学习记录", learning_home(skills), True),
         Item("learning", "技能学习建议", default_learning_path(), True),
-        Item("personal", PERSONAL_LABEL, personal, True, apart=("uploads", ".astra"), personal=True, spare_keys=True),
+        *_personal_items(state_dir().resolve()),
         # Copies made from conversations: wiped with them, not worth exporting.
         Item("feedback", "对话检索反馈", _env_path("ASTRA_CONTEXT_INDEX_FEEDBACK_DB",
                                                recall.with_name("context-index-feedback.db")), False),
@@ -123,10 +123,6 @@ def items() -> list[Item]:
              False),
         Item("attachments", "粘贴过的图片", state_path("gui", "attachments"), False),
         Item("page-snapshots", "页面截图", state_path("gui", "page-snapshots"), False),
-        # Copies of what the phone keeps: the originals stay on it.
-        Item("phone-uploads", "手机发来的照片和文件", personal / "uploads", False),
-        # Snapshots taken before the personal thread changed a file, and its image cache.
-        Item("personal-copies", "个人对话改文件前留的副本", personal / ".astra", False),
         Item("phone-audio", "读给手机听的语音", _env_path("ASTRA_PHONE_AUDIO_DIR", state_path("gui", "phone-audio")), False),
         # Which phone did what, with its commands and the names of the files it sent.
         Item("phone-audit", "手机的操作记录", state_path("gui", "phone-audit.jsonl"), False),
@@ -249,6 +245,77 @@ def _credential(path: Path) -> bool:
     name = path.name.lower()
     return (name == ".env" or name.startswith(".env.") or name in _CREDENTIAL_NAMES
             or path.suffix.lower() in _CREDENTIAL_SUFFIXES)
+
+
+def _managed_personal(workspace: Path) -> bool:
+    marker = workspace.parent / DESKTOP_WORKSPACES_MARKER
+    return not _is_link(workspace.parent) and not _is_link(marker) and marker.is_file()
+
+
+def _personal_items(state: Path) -> list[Item]:
+    def for_workspace(path: Path, suffix: str, label_suffix: str) -> list[Item]:
+        return [
+            Item(f"personal{suffix}", PERSONAL_LABEL + label_suffix, path, True,
+                 apart=("uploads", ".astra"), personal=True, spare_keys=True),
+            Item(f"phone-uploads{suffix}", "手机发来的照片和文件" + label_suffix, path / "uploads", False),
+            Item(f"personal-copies{suffix}", "个人对话改文件前留的副本" + label_suffix, path / ".astra", False),
+        ]
+
+    legacy = state / "personal"
+    workspace = desktop_personal_workspace()
+    if not _managed_personal(workspace):
+        return for_workspace(legacy, "", "")
+    items = for_workspace(workspace, "", "")
+    if os.path.lexists(legacy):
+        items.extend(for_workspace(legacy, "-legacy", "（旧工作区）"))
+    return items
+
+
+def prepare_personal_workspace() -> Path:
+    """Publish a private copy of legacy work files once, preserving historical paths."""
+    from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
+    from agent.runtime.paths import sessions_dir, state_dir
+    from agent.runtime.protected_files import installation_paths
+
+    state = state_dir().resolve()
+    workspace = desktop_personal_workspace()
+    try:
+        with InstanceLock(state / "desktop-personal.lock"):
+            if os.path.lexists(workspace.parent):
+                if not _managed_personal(workspace) or _is_link(workspace):
+                    raise OSError(f"个人工作区路径已被占用：{workspace.parent}")
+                workspace.mkdir(mode=0o700, exist_ok=True)
+                return workspace
+            legacy = state / "personal"
+            if os.path.lexists(legacy) and (_is_link(legacy) or not legacy.is_dir()):
+                raise OSError(f"旧个人工作区不是普通目录：{legacy}")
+            with tempfile.TemporaryDirectory(prefix=".astra-desktop-workspaces-", dir=workspace.parent.parent) as scratch:
+                staged = Path(scratch) / "workspaces"
+                staged.mkdir(mode=0o700)
+                target = staged / workspace.name
+                target.mkdir(mode=0o700)
+                if legacy.is_dir():
+                    private_paths = {path.resolve() for path in (*installation_paths(), sessions_dir())}
+                    shutil.copytree(legacy, target, symlinks=True, dirs_exist_ok=True,
+                                    ignore=lambda folder, names: _private_personal_entries(folder, names, private_paths))
+                    target.chmod(0o700)
+                (staged / DESKTOP_WORKSPACES_MARKER).touch(mode=0o600)
+                staged.rename(workspace.parent)
+    except InstanceAlreadyRunning as exc:
+        raise OSError("另一个 Astra 实例正在准备个人工作区。") from exc
+    return workspace
+
+
+def _private_personal_entries(folder: str | os.PathLike[str], names: list[str], private_paths: set[Path]) -> set[str]:
+    skipped = set()
+    for name in names:
+        path = Path(folder) / name
+        info = path.lstat()
+        if (path in private_paths or name.startswith(".") or _credential(path) or
+                path.suffix.lower() in {".db", ".sqlite", ".sqlite3"} or name.endswith(_SQLITE_SIDES) or
+                _is_link(path) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+            skipped.add(name)
+    return skipped
 
 
 def _size(path: Path, apart: tuple[str, ...] = ()) -> int:
@@ -426,6 +493,7 @@ def wipe(confirmation: str, *, browser_data: bool = False, personal_files: bool 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="astra data", description=(__doc__ or "").split("\n\n")[0])
     commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("prepare-personal", help=argparse.SUPPRESS)
     commands.add_parser("plan", help="list what export and wipe would take")
     out = commands.add_parser("export", help="save the data as one zip")
     out.add_argument("--out", type=Path, required=True)
@@ -439,6 +507,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.action == "plan":
             value = plan()
+        elif args.action == "prepare-personal":
+            value = {"workspace": str(prepare_personal_workspace())}
         elif args.action == "export":
             value = export(args.out)
         else:

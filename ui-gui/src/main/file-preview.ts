@@ -137,10 +137,6 @@ export class DocumentPreviewService {
   }
 }
 
-const defaultPreviews = new DocumentPreviewService();
-/** Call only after the host has authorized the real file path. */
-export const filePreview = (path: string, signal?: AbortSignal) => defaultPreviews.preview(path, signal);
-
 /**
  * A canvas as the panel shows it: a deck drawn by its template, as a page; a document as its Markdown, its
  * images found next to canvas.json. With `version`, that kept version instead of the current content.

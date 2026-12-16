@@ -6,10 +6,12 @@ from typing import TYPE_CHECKING
 
 from agent.runtime.memory import MemoryStore
 from agent.runtime.memory_records import MemoryRecord
+from agent.runtime.wiki.commands import USAGE as WIKI_USAGE
 
 if TYPE_CHECKING:
     from agent.runtime.memory_proposals import ConsolidationScheduler
     from agent.runtime.memory_retainer import MemoryRetainer
+    from agent.runtime.wiki.writer import WikiScheduler
 
 
 CONSOLIDATION_USAGE = (
@@ -35,7 +37,7 @@ MEMORY_USAGE = (
     "  /memory proposals        # changes proposed by consolidation\n"
     "  /memory accept <n|all>\n"
     "  /memory dismiss <n|all>\n"
-    f"  {CONSOLIDATION_USAGE}"
+    f"  {CONSOLIDATION_USAGE}\n  {WIKI_USAGE}"
 )
 
 
@@ -143,9 +145,18 @@ def execute_memory_command(
     session_id: str,
     retainer: "MemoryRetainer | None" = None,
     consolidation: "ConsolidationScheduler | None" = None,
+    wiki: "WikiScheduler | None" = None,
 ) -> tuple[str, str]:
     action = args[0].lower() if args else "status"
     try:
+        if action == "wiki":
+            from agent.runtime.paths import sessions_dir
+            from agent.runtime.session_recall import configured_session_recall_path
+            from agent.runtime.wiki import commands
+            from agent.runtime.wiki.writer import WikiScheduler
+            if wiki is None:
+                wiki = WikiScheduler(store.path, configured_session_recall_path(), sessions_dir())
+            return commands.execute(wiki, args[1:])
         if action == "core":
             return _core_migration_command(store, args[1:], consolidation)
         if action in {"status", "list"}:

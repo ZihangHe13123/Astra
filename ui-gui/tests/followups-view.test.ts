@@ -50,6 +50,22 @@ test("the desktop validates every followup IPC action before calling the command
   assert.throws(()=>followupJobArgs("followups-mode","on","extra"));
 });
 
+test("project scope is explicit and only one suggestion id can be passed to a feedback action", async () => {
+  const { followupJobArgs } = await import("../src/main/followup-jobs.js");
+  const id = "a".repeat(32);
+  for (const action of ["open", "later", "weekend", "ignore", "decline", "archive-delete"]) {
+    const name = "suggestion-" + action;
+    assert.deepEqual(followupJobArgs("followups-" + name, id, undefined), ["followups", name, id]);
+    assert.throws(() => followupJobArgs("followups-" + name, id + "x", undefined));
+    assert.throws(() => followupJobArgs("followups-" + name, id, "more"));
+  }
+  // Continue requires a live, writable personal thread. It cannot be invoked by the CLI adapter.
+  assert.throws(() => followupJobArgs("followups-suggestion-continue", id, undefined));
+  assert.throws(() => followupJobArgs("followups-suggestion-archive-continue", id, undefined));
+  assert.deepEqual(followupJobArgs("followups-assistance-projects", "on", undefined), ["followups", "assistance-projects", "on"]);
+  assert.throws(() => followupJobArgs("followups-assistance-projects", "all", undefined));
+});
+
 test("research rows show the check window, news, flags and the shared switch", async () => {
   const { FollowupsSection } = await import("../src/renderer/jobs-page.js");
   const calls: unknown[][] = [];

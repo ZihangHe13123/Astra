@@ -10,7 +10,8 @@ from pathlib import Path
 
 from ..activity_store import _redact_text
 from ..learning_scope import learning_scope_matches
-from ..memory_records import holds_at
+from ..memory_records import MemoryRecordRepository, holds_at
+from ..wiki.read import check_readable_page, cited_messages, format_page, outside_label
 
 from .models import EvidenceResult, RecommendationCandidate, SourceLocator, SourceResult
 from .lexical import LexicalQuery, idf_enabled, time_only_recent
@@ -21,6 +22,19 @@ from .workspace import WorkspaceIdentity
 
 
 _IN_IDS = "id IN (SELECT value FROM json_each(?))"
+
+
+def record_kind_sql(pages_only: bool) -> str:
+    return "kind = 'page'" if pages_only else "kind != 'page'"
+
+
+def has_active_pages(path: Path) -> bool:
+    """Avoid starting page retrieval lanes on an archive with no active pages."""
+    try:
+        with open_readonly(path) as db:
+            return db.execute("SELECT 1 FROM memory_records WHERE kind='page' AND status='active' LIMIT 1").fetchone() is not None
+    except (OSError, sqlite3.DatabaseError):
+        return False
 
 
 def _epoch(value: str) -> float:
@@ -36,13 +50,14 @@ def _revision(row: sqlite3.Row) -> str:
 
 
 def _eligible_metadata(raw: str, workspace: str | None = None, *, respect_scope: bool = True,
-                       workspace_key: str = "") -> bool:
+                       workspace_key: str = "", page_record_id: str | None = None) -> bool:
     try:
         metadata = json.loads(raw)
     except (TypeError, ValueError):
-        return False
+        metadata = None
     return (
-        isinstance(metadata, dict)
+        (page_record_id is None or check_readable_page(page_record_id, metadata))
+        and isinstance(metadata, dict)
         and metadata.get("pinned") is not True
         and metadata.get("conflict_state") != "pending"
         and (not respect_scope or (
@@ -53,11 +68,17 @@ def _eligible_metadata(raw: str, workspace: str | None = None, *, respect_scope:
     )
 
 
-def searchable_record(row: sqlite3.Row, workspace: WorkspaceIdentity, cutoff: float) -> bool:
+def _record_preview(content: str, page_metadata: dict | None) -> str:
+    text = content if page_metadata is None else f"{page_metadata['title']} · {page_metadata['summary']}"
+    return " ".join(_redact_text(text).split())[:240]
+
+
+def searchable_record(row: sqlite3.Row, workspace: WorkspaceIdentity, cutoff: float, *, pages_only: bool = False) -> bool:
     """Check a canonical record's eligibility at the time it is being used."""
     return (
-        row["status"] == "active"
-        and _eligible_metadata(row["metadata_json"], workspace.root or None, workspace_key=workspace.key)
+        (row["kind"] == "page") == pages_only and row["status"] == "active"
+        and _eligible_metadata(row["metadata_json"], workspace.root or None, workspace_key=workspace.key,
+                               page_record_id=str(row["id"]) if pages_only else None)
         and _epoch(row["valid_from"]) <= cutoff
         and holds_at(row["valid_until"], cutoff)
     )
@@ -65,7 +86,7 @@ def searchable_record(row: sqlite3.Row, workspace: WorkspaceIdentity, cutoff: fl
 
 def _eligible_ids(
     db: sqlite3.Connection, plan: QueryPlan, workspace: WorkspaceIdentity, deadline: float,
-    *, recent: bool, idf_active: frozenset[str],
+    *, recent: bool, idf_active: frozenset[str], pages_only: bool = False,
 ) -> tuple[list[str], list[str]]:
     # Fetch one aggregate: stepping a cursor or calling a Python SQL function
     # for every record makes concurrent readers contend for the interpreter.
@@ -73,7 +94,7 @@ def _eligible_ids(
     if idf_active:
         columns += ", content"
     packed = db.execute(f"SELECT json_group_array(json_array({columns})) FROM memory_records "
-                        "WHERE status = 'active'").fetchone()[0]
+                        f"WHERE status = 'active' AND {record_kind_sql(pages_only)}").fetchone()[0]
     ids: list[str] = []
     idf_ids: list[str] = []
     dated: list[tuple[float, str]] = []
@@ -84,7 +105,8 @@ def _eligible_ids(
         timestamp = _epoch(confirmed)
         if not (_epoch(created) <= plan.cutoff and plan.contains(timestamp)
                 and _epoch(valid_from) <= plan.cutoff and holds_at(valid_until, plan.cutoff)
-                and _eligible_metadata(metadata, workspace.root or None, workspace_key=workspace.key)):
+                and _eligible_metadata(metadata, workspace.root or None, workspace_key=workspace.key,
+                                       page_record_id=key if pages_only else None)):
             continue
         if recent:
             dated.append((-timestamp, key))
@@ -102,10 +124,14 @@ def _eligible_ids(
 class RecordSource:
     """Request-scoped records with canonical version checks for evidence opens."""
 
-    def __init__(self, path: Path, *, deadline_ms: int = 75):
+    def __init__(
+        self, path: Path, *, deadline_ms: int = 75, pages_only: bool = False, archive_path: Path | None = None,
+    ):
         """``deadline_ms`` bounds one read; a search the model asked for can afford longer than a turn's recall."""
         self.path = path
         self.deadline_ms = deadline_ms
+        self.pages_only = pages_only
+        self.archive_path = archive_path
         self._versions: dict[str, str] = {}
         self._workspace: str | None = None
         self._workspace_key = ""
@@ -118,19 +144,19 @@ class RecordSource:
         self._workspace_key = workspace.key
         lexical = LexicalQuery.from_text(plan.query, use_switches=True)
         recent = time_only_recent(plan, lexical)
-        if not plan.should_recall or not (lexical.terms or recent):
+        if not plan.should_recall or not (lexical.terms or recent) or (recent and self.pages_only):
             return SourceResult("available")
         try:
             with open_readonly_with_deadline(self.path, self.deadline_ms, register_window=False) as (db, deadline):
                 db.execute("BEGIN")
                 use_idf = not recent and idf_enabled()
                 ids, idf_ids = _eligible_ids(db, plan, workspace, deadline, recent=recent,
-                                             idf_active=active if use_idf else frozenset())
+                                             idf_active=active if use_idf else frozenset(), pages_only=self.pages_only)
                 packed_ids = json.dumps(ids)
                 if recent:
                     rows = db.execute(
                         "SELECT r.*, 0 AS query_coverage FROM json_each(?) AS ids "
-                        "JOIN memory_records AS r ON r.id = ids.value ORDER BY ids.key",
+                        "JOIN memory_records AS r ON r.id = ids.value AND r.kind != 'page' ORDER BY ids.key",
                         (packed_ids,),
                     ).fetchall()
                 else:
@@ -147,7 +173,8 @@ class RecordSource:
                     anchors, anchor_params = lexical.anchor_sql("content")
                     rows = db.execute(
                         f"""WITH matched AS MATERIALIZED (
-                            SELECT *, ({mask}) AS query_match_mask FROM memory_records WHERE {_IN_IDS}
+                            SELECT *, ({mask}) AS query_match_mask FROM memory_records
+                            WHERE {record_kind_sql(self.pages_only)} AND {_IN_IDS}
                             AND ({anchors}) AND query_match_mask != 0)
                             SELECT *, ({lexical.coverage_sql('query_match_mask')}) AS query_coverage
                             FROM matched WHERE ({lexical.count_sql('query_match_mask')}) >= ?
@@ -164,21 +191,24 @@ class RecordSource:
                     continue
                 key = str(row["id"])
                 revision = _revision(row)
+                page_metadata = json.loads(row["metadata_json"]) if self.pages_only else None
                 self._versions[key] = revision
                 candidates.append(
                     RecommendationCandidate(
                         source="memory",
                         identity=key,
-                        description=" ".join(_redact_text(content).split())[:240],
+                        description=_record_preview(content, page_metadata),
                         timestamp=timestamp,
                         workspace_tier=1 if workspace.label.casefold() in content.casefold() else 2,
                         native_query_rank=-float(row["query_coverage"]),
                         topic_key=str(row["kind"]),
                         trust_label="historical_context",
-                        locator=SourceLocator("memory_record", key),
+                        locator=SourceLocator("memory_record", key, revision=revision if self.pages_only else "",
+                                              wiki_page=self.pages_only),
                         private_text=content[:6000],
                         revision=revision,
                         available_at=_epoch(row["created_at"]),
+                        cited_messages=cited_messages(page_metadata) if page_metadata is not None else (),
                     )
                 )
             candidates.sort(key=lambda item: (item.native_query_rank, -item.timestamp, item.identity))
@@ -196,17 +226,27 @@ class RecordSource:
         expected = locator.revision or self._versions.get(locator.primary)
         if locator.kind != "memory_record" or not expected:
             return empty
+        pages_only = locator.wiki_page or self.pages_only
         try:
             with open_readonly(self.path, self.deadline_ms) as db:
                 row = db.execute(
-                    "SELECT * FROM memory_records WHERE id = ? AND status = 'active'", (locator.primary,)
+                    f"SELECT * FROM memory_records WHERE id = ? AND status = 'active' AND {record_kind_sql(pages_only)}",
+                    (locator.primary,),
                 ).fetchone()
             if (
                 row is None
                 or _revision(row) != expected
-                or not _eligible_metadata(row["metadata_json"], self._workspace, workspace_key=self._workspace_key)
+                or not _eligible_metadata(row["metadata_json"], self._workspace, workspace_key=self._workspace_key,
+                                          page_record_id=locator.primary if pages_only else None)
             ):
                 return empty
+            if pages_only:
+                if plan is not None and not holds_at(row["valid_until"], plan.cutoff):
+                    return empty
+                record = MemoryRecordRepository._from_row(row)
+                return EvidenceResult("memory", "historical_context", "Astra wiki page",
+                                      (format_page(record, self.archive_path)[:6000],), record.record_id,
+                                      outside_label(record.metadata))
             return EvidenceResult(
                 "memory", "historical_context", "Astra " + str(row["kind"]), (_redact_text(str(row["content"]))[:6000],)
             )

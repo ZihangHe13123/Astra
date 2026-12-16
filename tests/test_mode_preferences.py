@@ -53,20 +53,20 @@ def test_bad_settings_use_default(monkeypatch, tmp_path, raw):
 def test_save_retires_old_keys_and_preserves_unrelated_preferences(monkeypatch, tmp_path, effort):
     path = _settings(monkeypatch, tmp_path, {
         "selected_model": "deepseek::deepseek-flash", "agent_mode": "coding",
-        "code_mode": "both", "vision_tiles_enabled": True,
+        "code_mode": "both", "ptc_mode": "code", "vision_tiles_enabled": True,
     })
     assert save_reasoning_effort(effort) == path
     assert read_reasoning_effort() == effort
     assert json.loads(path.read_text()) == {
         "selected_model": "deepseek::deepseek-flash", "vision_tiles_enabled": True,
-        "reasoning_effort": effort,
+        "reasoning_effort": effort, "ptc_mode": "code",
     }
 
 
 @pytest.mark.parametrize("effort", ["coding", "chat", "code", "medium", "turbo", ""])
 def test_retired_or_unknown_values_are_rejected_without_writing(monkeypatch, tmp_path, effort):
     path = _settings(monkeypatch, tmp_path, {})
-    with pytest.raises(ValueError, match="/mode"):
+    with pytest.raises(ValueError, match="/effort"):
         save_reasoning_effort(effort)
     with pytest.raises(ValueError):
         apply_reasoning_effort(LLMConfig(), effort)
@@ -126,7 +126,7 @@ def test_classic_cli_reports_and_sets_effort_without_budget_controls(monkeypatch
     from agent.cli.main import handle_slash
     _settings(monkeypatch, tmp_path, {})
     agent = SimpleNamespace(llm=_client())
-    for command in ["/mode low", "/mode high", "/mode xhigh", "/mode max", "/mode"]:
+    for command in ["/effort low", "/effort high", "/effort xhigh", "/effort max", "/effort"]:
         asyncio.run(handle_slash(command, agent))
     output = capsys.readouterr().out
     for effort in REASONING_EFFORTS:
@@ -134,10 +134,25 @@ def test_classic_cli_reports_and_sets_effort_without_budget_controls(monkeypatch
     assert "max_tokens" not in output
     assert agent.llm.config.max_tokens == 384000
     assert agent.llm.config.context_limit == 1000000
-    for command in ["/mode coding", "/mode chat", "/mode code native"]:
+    for command in ["/effort coding", "/effort chat", "/effort code native"]:
         asyncio.run(handle_slash(command, agent))
     assert capsys.readouterr().out.count("Unknown reasoning effort") == 3
     assert read_reasoning_effort() == "max"
+
+
+def test_classic_cli_redirects_mode_without_changing_effort(monkeypatch, tmp_path, capsys):
+    from agent.cli.main import handle_slash
+
+    settings = _settings(monkeypatch, tmp_path, {"reasoning_effort": "max"})
+    before = settings.read_bytes()
+    agent = SimpleNamespace(llm=_client())
+    asyncio.run(handle_slash("/mode low", agent))
+
+    assert capsys.readouterr().out.strip() == (
+        "/mode is split: /effort sets reasoning effort, /ptc sets the tool form. Use /effort low."
+    )
+    assert agent.llm.config.reasoning_effort == "max"
+    assert settings.read_bytes() == before
 
 
 @pytest.mark.parametrize("model,applies", [("gemini-2.0-flash", False), ("gemini-2.5-flash", True), ("gemini-3-pro", True)])

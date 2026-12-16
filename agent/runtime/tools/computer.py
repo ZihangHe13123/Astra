@@ -6213,6 +6213,7 @@ def register_computer_tools(
     registry.register(ToolDef(
         "computer_begin_takeover", "Legacy entry: does not activate an application. Use computer_act for a consent-checked foreground batch.",
         TAKEOVER_SCHEMA, computer_begin_takeover,
+        expose_by_default=False, allow_hidden_execution=True,
         risk="write", approval="on_risk", replay="safe", result_persistence="request_local", **common,
     ))
     registry.register(ToolDef(

@@ -8,6 +8,7 @@
 import os
 import sys
 import asyncio
+import functools
 import inspect
 import signal
 import shlex
@@ -53,17 +54,18 @@ from .model_catalog import parse_model_command_argument
 from .model_preferences import resolve_startup_model, read_selected_model
 from .model_catalog import configured_model_catalog, discover_model_catalog
 from .mode_preferences import (
-    MODE_USAGE,
+    EFFORT_USAGE,
     REASONING_EFFORTS,
     apply_reasoning_effort,
     reasoning_effort_status,
     set_reasoning_effort,
 )
+from .ptc_preferences import legacy_mode_message
 from .connections import create_probe_and_switch, is_local_url, switch_to_profile
 from .diagnostics import build_doctor_report
 from .environment import enter_workspace, load_project_env
 from .persona_preferences import save_selected_persona, startup_persona
-from .sandbox_preferences import execute_sandbox_command, startup_sandbox
+from .sandbox_preferences import execute_sandbox_command, runs_in_thread, startup_sandbox
 from .vision_tile_preferences import (
     execute_vision_tiles_command,
     load_vision_tiles_enabled,
@@ -119,6 +121,7 @@ def _float_env(name: str, default: float) -> float:
         return float(os.getenv(name, str(default)))
     except ValueError:
         return default
+
 
 
 # ── CLI ────────────────────────────────────────────────────────────
@@ -384,15 +387,19 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
         output, error = await execute_computer_command(parts[1:], computer_runtime)
         print(f"  {error or output}\n")
 
-    elif command == "/mode":
-        argument = cmd[len("/mode"):].strip().lower()
+    elif command == "/effort":
+        argument = cmd[len("/effort"):].strip().lower()
         if not argument:
-            print(f"  {reasoning_effort_status(agent.llm.config)}\n  {MODE_USAGE}\n")
+            print(f"  {reasoning_effort_status(agent.llm.config)}\n  {EFFORT_USAGE}\n")
         elif argument in REASONING_EFFORTS:
             set_reasoning_effort(agent.llm, argument)
             print(f"  {reasoning_effort_status(agent.llm.config)} (saved as startup default)\n")
         else:
-            print(f"  Unknown reasoning effort: {argument}. {MODE_USAGE}\n")
+            print(f"  Unknown reasoning effort: {argument}. {EFFORT_USAGE}\n")
+
+    elif command == "/mode":
+        argument = cmd[len("/mode"):].strip().lower()
+        print(f"  {legacy_mode_message(argument)}\n")
 
     elif command == "/session":
         try:
@@ -601,7 +608,8 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
         if not isinstance(router, SandboxRouter):
             print("  Sandbox switching is unavailable.\n")
         else:
-            output, error = await asyncio.to_thread(execute_sandbox_command, router, parts[1:])
+            run = functools.partial(execute_sandbox_command, router, parts[1:], registry=agent.tools, context=agent.context)
+            output, error = await asyncio.to_thread(run) if runs_in_thread(parts[1:]) else run()
             print(f"  {error or output}\n")
 
     elif command == "/vision-tiles":
@@ -771,7 +779,7 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
     /diagnostics        — Explain a runtime snapshot; --raw or json for direct output
     /memory review      — Discuss memory evidence and proposed corrections
     /conclave <question> — Research and continue discussing the findings
-    /sandbox [native|on|off] — Select Native (macOS, Linux or Windows via WSL2), Docker or guarded host execution
+    /sandbox [native|on|off] — Show or switch the execution sandbox
     /vision-tiles [on|off]  Show or switch DeepSeek original-pixel tiling
     /context-index [on|off|session|all|status|why]  Configure proactive local context suggestions
     /mcp                — Show MCP server status
@@ -791,6 +799,81 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
 
 # ── Init ───────────────────────────────────────────────────────────
 
+async def _read_approval_line() -> str:
+    """Read the active terminal without leaving a reader behind on cancellation."""
+    if os.name == "nt":
+        import msvcrt
+        chars = []
+        while True:
+            if not msvcrt.kbhit():
+                await asyncio.sleep(0.04)
+                continue
+            char = msvcrt.getwch()
+            if char in {"\\r", "\\n"}:
+                print()
+                return "".join(chars)
+            if char in {"\\x03", "\\x1a"}:
+                return ""
+            if char == "\\b" and chars:
+                chars.pop()
+                print("\\b \\b", end="", flush=True)
+            elif char.isascii() and char.isalpha() and len(chars) < 8:
+                chars.append(char)
+                print(char, end="", flush=True)
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    fd = sys.stdin.fileno()
+    def on_line() -> None:
+        if not ready.done():
+            try:
+                ready.set_result(sys.stdin.readline())
+            except (OSError, ValueError):
+                ready.set_result("")
+    loop.add_reader(fd, on_line)
+    try:
+        return await ready
+    finally:
+        loop.remove_reader(fd)
+
+
+def _classic_guard_handler():
+    from agent.channels.approval_display import visible_approval_text
+    lock = asyncio.Lock()
+
+    async def answer(request: dict) -> str:
+        async with lock:
+            if not sys.stdin.isatty() or not sys.stdout.isatty():
+                return "deny"
+            summary = request.get("guard_summary") or request.get("approval_summary")
+            if not summary or "once" not in request.get("choices", ()):
+                return "deny"
+            print(visible_approval_text(str(request.get("approval_title") or request["tool_name"])))
+            # Public requests have backend-generated field separators. Keep JSON
+            # escapes such as "\n" inside the displayed body, exactly as sent.
+            separator = "\n" if (request.get("tool_name") == "native_public_http"
+                                  or request.get("kind") == "native_network") else "\\n"
+            for line in str(summary).split(separator):
+                print(visible_approval_text(line))
+            if request.get("kind") in {"native_directory", "native_network"}:
+                from agent.runtime.unicode_guard import guarded_excerpt
+
+                arguments = request.get("arguments") or {}
+                preview = arguments.get("command") or arguments.get("code") or ""
+                if preview:
+                    print(guarded_excerpt(str(preview), limit=240))
+                if request.get("kind") == "native_network":
+                    print(visible_approval_text(request["approval_boundary"]))
+                print(visible_approval_text(str(request.get("approval_effect") or "")))
+                labels = {"once": "仅本次", "task": "本任务", "session": "本会话"}
+                choices = [key for key in labels if key in request["choices"]]
+                print(" · ".join(f"{key} {labels[key]}" for key in choices) + " · deny 或回车拒绝", flush=True)
+                reply = (await _read_approval_line()).strip().lower()
+                return reply if reply in choices else "deny"
+            print("输入 once 允许本次操作，输入 deny 或回车拒绝。", flush=True)
+            return "once" if (await _read_approval_line()).strip().lower() == "once" else "deny"
+    return answer
+
+
 async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str):
     bus = MessageBus()
     sandbox = await startup_sandbox(
@@ -806,6 +889,8 @@ async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str)
         raise
 
     tools = ToolRegistry()
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        tools.interactive_guard_handler = _classic_guard_handler()
     memory_store = MemoryStore()
     skill_store = SkillStore()
     context_index_broker = create_context_index_broker(

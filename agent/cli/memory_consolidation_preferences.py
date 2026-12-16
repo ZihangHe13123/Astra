@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -108,7 +109,7 @@ class _Selection:
 
 
 def _selection(settings: dict[str, Any], *, model_key: str | None = None,
-               grants: tuple[str, ...] = (_EGRESS,)) -> _Selection:
+               grants: tuple[str, ...] = (_EGRESS,), job_worker: bool = False) -> _Selection:
     from agent.cli.environment import load_project_env
     from agent.cli.model_catalog import configured_model_catalog
     from agent.cli.provider_connections import validate_base_url
@@ -124,7 +125,7 @@ def _selection(settings: dict[str, Any], *, model_key: str | None = None,
             return unavailable
         profile = entry.profile
         label = f"{entry.provider_label} · {entry.model_id}"
-        if profile.provider in _UNSUPPORTED_PROVIDERS:
+        if profile.provider in _UNSUPPORTED_PROVIDERS and not job_worker:
             return _Selection(ConsolidationModelStatus(model=key, model_label=label, reason="model_unsupported"))
         # Models from a YAML file can predate the connection editor's URL validation.
         # Keep credentials and query parameters out of the persisted consent record.
@@ -215,14 +216,14 @@ def revoke_consolidation_egress() -> None:
     update_preferences(consolidation_settings_path(), revoke, keep_unreadable=True)
 
 
-def _client(selection: _Selection, destination: _Destination):
+def _client(selection: _Selection, destination: _Destination, *, send_guard: Callable[[], str] | None = None):
     from agent.runtime.llm import LLMClient, LLMConfig
 
     entry = destination.entry
     profile = entry.profile
     return LLMClient(LLMConfig(
         provider=profile.provider, model=entry.model_id, api_key=selection.api_key, base_url=entry.base_url,
-        capabilities=profile.capabilities, follow_redirects=False, **profile.generation_settings(),
+        capabilities=profile.capabilities, follow_redirects=False, send_guard=send_guard, **profile.generation_settings(),
     ))
 
 
@@ -245,7 +246,7 @@ def consolidation_route() -> ConsolidationRoute:
             return "consent_revoked"
         return ""
 
-    return _client(selection, destination), status.model_label, still_allowed
+    return _client(selection, destination, send_guard=still_allowed), status.model_label, still_allowed
 
 
 def consolidation_client() -> ConsolidationRoute:

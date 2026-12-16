@@ -147,11 +147,13 @@ Windows (activated `.venv`) or macOS:
 python -m agent.runtime.context_index.semantic_indexer
 ```
 
-The default cap is 128 changed entries per source. Rerun while `pending` is
-nonzero, or set `--max-encode 5000` for a larger explicit maintenance run.
+The default cap is 128 changed entries per source, newest first. Rerun while
+`pending` is nonzero, or set `--max-encode` up to 100,000 for a larger
+explicit maintenance run.
 `--sessions-db`, `--memory-db`, and `--vectors-db` override the canonical paths;
 `--source session` or `--source memory` limits the scope. `--rebuild --max-encode
-5000` re-encodes the bounded archive window. Model identity changes require a
+100000` re-encodes the whole indexed window: the 5,000 latest memory records and
+up to the 100,000 latest session messages. Model identity changes require a
 separate vector file. A different checkout/archive path is a separate scope,
 so copying a vector file alone does not make its evidence usable elsewhere.
 
@@ -234,6 +236,63 @@ on the shared MLX Qwen3-Embedding-4B-mxfp8 worker and warm synthetic development
 | 2,000 | near | 12.42 | 72.17 | +59.75 |
 
 All four model-query cells met the 100 ms limit.
+
+## Explicit session search
+
+`session_search` runs its original word search first and returns any matches
+as they were found. If a plain query finds no message containing all the
+query words, the tool searches by meaning and by individual words. It shows
+the ranked results only if at least one has a verified vector match. The
+response carries `matching: "closest"` and a `matching_note` explaining
+the result. For partial vector coverage, the note gives the coverage start
+date. Queries with explicit FTS5 syntax or a `sort` argument use the
+original search.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ASTRA_SESSION_SEARCH_MODE` | `hybrid` | Accepts lowercase `legacy` and `hybrid`. Unset or unrecognized values select hybrid. |
+| `ASTRA_SESSION_SEARCH_MIN_SIMILARITY` | 0.60 | Minimum cosine similarity for a vector hit. |
+| `ASTRA_SESSION_SEARCH_FUSION` | `rrf` | Combine ranks with reciprocal-rank fusion, or select `score` fusion. |
+| `ASTRA_SESSION_SEARCH_FUSION_ALPHA` | 0.7 | Cosine weight in score fusion. |
+| `ASTRA_SESSION_SEARCH_FUSION_THRESHOLD` | 0 | Minimum fused score in score fusion. |
+
+Set `ASTRA_SESSION_SEARCH_MODE=legacy` to restore the original output byte
+for byte. Without a ready encoder, the tool returns the original word-search
+result. This includes disabled embeddings, a Windows installation without a
+vector model, and a model that is still loading.
+
+Conversation search, `memory(action="search")` and Context Index share two
+query-encoding slots per process. The encoder itself handles one query at a
+time. If a concurrent conversation search cannot get an encoding, it returns
+its original empty result.
+
+Session vectors cover up to the latest 100,000 eligible messages. Older
+messages can still match by words. For instructions on extending partial
+coverage with `--max-encode`, see [Data and enabling](#data-and-enabling).
+
+The evidence comes from the development set. Warm model-query injected
+reachable R@3 rose from 58.33% to 63.27%, a gain of 4.94 percentage points
+(paired 95% interval +1.89 to +8.49). The 0.60 threshold passed all nine
+guardrails. False injection rose 3.47 percentage points and the near-background
+false-selection rate rose 4.78 points, both within their 5-point limits. At
+0.55, false injection rose 18.75 points and exceeded the limit. The holdout
+was not evaluated.
+
+The table gives end-to-end tool p95 in milliseconds on warm synthetic
+archives using the shared MLX Qwen3-Embedding-4B-mxfp8 worker. Each pair
+uses the same model query in both modes. The table includes pairs whose
+default call entered fallback retrieval. Only calls with an empty word
+search can incur this extra work.
+
+| Archive scale | Background | Legacy | Default | Increase |
+| --- | --- | ---: | ---: | ---: |
+| 500 | ordinary | 1.12 | 60.73 | +59.61 |
+| 500 | near | 0.95 | 60.62 | +59.67 |
+| 2,000 | ordinary | 1.46 | 64.73 | +63.27 |
+| 2,000 | near | 1.41 | 63.62 | +62.21 |
+
+Across model queries and original questions, all eight fallback p95
+increases were within the 300 ms limit.
 
 ## Retrieval defaults and rollback
 

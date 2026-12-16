@@ -12,11 +12,12 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 from agent.runtime.instance_lock import InstanceAlreadyRunning
 
 from .calendar import quiet_hours, quiet_until
-from .store import ROUNDS_USED_UP, STOPPED_EARLY, THREAD_TARGET, JobStore
+from .store import ROUNDS_USED_UP, STOPPED_EARLY, THREAD_TARGET, JobStore, personal_result
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,8 @@ DesktopNotify = Callable[[dict], None]
 WeixinPush = Callable[[str, JobStore, str], Awaitable[None]]
 # Writes one result into the personal thread. Returns False while the thread is busy with a turn.
 ThreadRecord = Callable[[dict, str, str], Awaitable[bool]]
+# The backend exposes the personal conversation and model only between turns on the selected branch.
+IdlePersonal = Callable[[], Any | None]
 # How long a result waits for the personal thread to finish the turn it is in.
 THREAD_BUSY_SECONDS = 30
 
@@ -71,11 +74,12 @@ class JobDelivery:
     """Sends due pushes. ``weixin`` is None when WeChat is not set up here."""
 
     def __init__(self, store: JobStore, *, desktop: DesktopNotify | None, weixin: WeixinPush | None,
-                 thread: ThreadRecord | None = None):
+                 thread: ThreadRecord | None = None, idle_personal: IdlePersonal | None = None):
         self.store = store
         self.desktop = desktop
         self.weixin = weixin
         self.thread = thread
+        self.idle_personal = idle_personal
 
     def _home(self) -> Path:
         return self.store.home
@@ -90,6 +94,10 @@ class JobDelivery:
         sent = 0
         for push in due:
             run_id, target = push["run_id"], push["target"]
+            if personal_result(push["spec"]):
+                from .personal import deliver
+                sent += await deliver(self, push, now, quiet)
+                continue
             if push["spec"].get("kind") == "followup" and await asyncio.to_thread(
                     self.store.followup_closed, push["spec"]["followup_id"], run_id):
                 await asyncio.to_thread(self.store.mark_push, run_id, target, "failed", detail="followup closed", now=now)

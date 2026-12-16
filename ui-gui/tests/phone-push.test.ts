@@ -11,6 +11,7 @@ import { VapidKey, encryptPayload, webPushSender, type PushSubscription } from "
 import { RemoteBridge, type BridgeEnvironment } from "../src/phone/bridge.js";
 import { PhoneClient } from "../src/phone/client.js";
 import { memory, setup, until } from "./phone-fixture.js";
+import { Attention } from "../src/main/attention.js";
 
 const b64 = (text: string) => Buffer.from(text, "base64url");
 
@@ -100,6 +101,18 @@ function pushes(live = new Set<string>(), status = 201) {
   });
   return { push, delivered, dropped, phones };
 }
+
+test("a subscribed phone receives no personal research or assistance notification", async () => {
+  const { push, delivered } = pushes(new Set());
+  const notice = new Attention({ focused: () => false }).host({
+    type: "job_notification", personal_result: true, run_id: "a".repeat(32), title: "敏感", body: "私聊",
+  });
+  assert.ok(notice?.personalResult);
+  assert.doesNotMatch(JSON.stringify(notice), /敏感|私聊/);
+  push.notify(notice);
+  await new Promise(r => setTimeout(r, 80));
+  assert.deepEqual(delivered, []);
+});
 
 test("an approval or a question rings at once; anything else waits and comes as one notification", async () => {
   const { push, delivered } = pushes(new Set(["b"]));

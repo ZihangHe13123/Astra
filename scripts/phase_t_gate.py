@@ -113,11 +113,11 @@ def _run_gate(args: argparse.Namespace, gate_temp: Path) -> None:
     else:
         print("[Phase T] provider smoke skipped; rerun with --provider-smoke before release")
     print("[Phase T] manual Ink restart/session check remains a human release step")
-    check(
-        "Python tests",
-        [str(PYTHON), "-m", "pytest", "-q", "-m", "not context_index_performance",
-         f"--basetemp={gate_temp / 'pytest'}"],
-    )
+    python_tests = [str(PYTHON), "-m", "pytest", "-q", "-m", "not context_index_performance",
+                    f"--basetemp={gate_temp / 'pytest'}"]
+    if sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true":
+        python_tests.extend(["-p", "scripts.phase_t_failures"])
+    check("Python tests", python_tests)
     if args.wheel_smoke:
         check("isolated wheel smoke", [str(PYTHON), "scripts/wheel_smoke.py"])
     if args.context_index_performance:

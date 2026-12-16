@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -87,8 +88,9 @@ def test_proposals_are_listed_and_decided_from_the_page(home):
 
 
 def test_the_command_line_reports_each_change_as_json(home, tmp_path):
-    env = {"ASTRA_HOME": str(home), "AGENT_MEMORY_PATH": str(home / "memory.db"), "PATH": "/usr/bin:/bin",
-           "PYTHONPATH": str(ROOT)}
+    env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), ASTRA_HOME=str(home),
+               AGENT_MEMORY_PATH=str(home / "memory.db"), PATH=os.defpath, PYTHONPATH=str(ROOT), PYTHONUTF8="1")
     ok = subprocess.run([sys.executable, "-m", "agent.ui.memory_page", "core-add", "memory", "Astra 在 Mac 上运行"],
                         cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
     assert ok.returncode == 0 and json.loads(ok.stdout.strip().splitlines()[-1])["ok"]

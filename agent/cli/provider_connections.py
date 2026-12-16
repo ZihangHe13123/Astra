@@ -246,15 +246,53 @@ def record_profile(provider_id: str, record: dict) -> ModelProfile:
     )
 
 
+def review_connection_profile(provider_id: str, model: str) -> tuple[ModelProfile, str] | None:
+    """Look up the named receiver. Only ModelProfile.api_key() supplies authentication to the caller."""
+    from urllib.parse import unquote
+
+    if not re.fullmatch(r"[\w.-]+", provider_id):
+        raise ValueError("Invalid review connection identifier.")
+    try:
+        with (connections_path() / f"{provider_id}.json").open("rb") as stream:
+            data = json.load(stream)
+            stat = os.fstat(stream.fileno())
+    except FileNotFoundError:
+        return None
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("connection"), dict):
+        raise ValueError("Invalid review connection.")
+    record = data["connection"]
+    profile = record_profile(provider_id, record)
+    # A connection may contain a credential in a service path or model alias.
+    # These fields would be displayed and persisted; reject them inside the credential store.
+    saved = record.get("api_key")
+    if saved:
+        endpoint = unquote(profile.base_url)
+        names = (model, provider_id, *re.split(r"[/.:]", endpoint))
+        if saved in names or len(saved) >= 8 and any(saved in field for field in (model, provider_id, endpoint)):
+            raise ValueError("The review receiver contains authentication material.")
+    revision = data.get("review_destination_generation")
+    if revision is None:
+        revision = f"file-{stat.st_dev}-{stat.st_ino}-{stat.st_mtime_ns}"
+    elif not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{32}", revision):
+        raise ValueError("Invalid review connection revision.")
+    return profile, revision
+
+
 def save_connection(provider_id: str, record: dict) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", provider_id):
         raise ValueError("Invalid provider ID.")
-    # Independent files prevent two processes saving different connections from
-    # overwriting one another. Updating the same connection is last-writer-wins.
-    private_json_write(connections_path() / f"{provider_id}.json",
-                       {"version": 1, "connection": record})
+    from agent.runtime.json_preferences import update_preferences
+    from uuid import uuid4
+
+    def save(data):
+        old = data.get("connection")
+        same = isinstance(old, dict) and all(old.get(k) == record.get(k) for k in ("route_id", "base_url"))
+        if not same or not re.fullmatch(r"[0-9a-f]{32}", str(data.get("review_destination_generation", ""))):
+            data["review_destination_generation"] = uuid4().hex
+        data.update(version=1, connection=record)
+
+    update_preferences(connections_path() / f"{provider_id}.json", save)
 
 
 def connection_routes_event() -> list[dict]:
-    return [{**asdict(route), "key_available": bool(os.getenv(route.api_key_env, "").strip())}
-            for route in ROUTES]
+    return [{**asdict(route), "key_available": bool(os.getenv(route.api_key_env, "").strip())} for route in ROUTES]

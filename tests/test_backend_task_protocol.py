@@ -103,12 +103,14 @@ def test_backend_exposes_tasks_command_without_blocking_protocol(tmp_path: Path)
         json.dumps({"type": "command", "cmd": "/bar output stream"}),
         json.dumps({"type": "command", "cmd": "/bar output status"}),
         json.dumps({"type": "command", "cmd": "/bar sip"}),
-        json.dumps({"type": "command", "cmd": "/mode low"}),
-        json.dumps({"type": "command", "cmd": "/mode high"}),
-        json.dumps({"type": "command", "cmd": "/mode max"}),
+        json.dumps({"type": "command", "cmd": "/effort low"}),
+        json.dumps({"type": "command", "cmd": "/effort high"}),
+        json.dumps({"type": "command", "cmd": "/effort max"}),
+        json.dumps({"type": "command", "cmd": "/effort"}),
+        json.dumps({"type": "command", "cmd": "/effort coding"}),
         json.dumps({"type": "command", "cmd": "/mode"}),
-        json.dumps({"type": "command", "cmd": "/mode coding"}),
-        json.dumps({"type": "command", "cmd": "/mode code native"}),
+        json.dumps({"type": "command", "cmd": "/mode high"}),
+        json.dumps({"type": "command", "cmd": "/mode code"}),
         json.dumps({"type": "command", "cmd": "/vision-tiles status"}),
         json.dumps({"type": "command", "cmd": "/vision-tiles off"}),
         json.dumps({"type": "command", "cmd": "/vision-tiles on"}),
@@ -143,15 +145,24 @@ def test_backend_exposes_tasks_command_without_blocking_protocol(tmp_path: Path)
     assert all("60s" in e["output"] for e in budgets[:2])
     assert "Usage: /budget" in budgets[2]["error"]
     assert "budget: off" in budgets[3]["output"]
-    mode_results = [e for e in events if e.get("type") == "tool_result" and e.get("name") == "mode"]
-    assert len(mode_results) == 6
-    for result, effort in zip(mode_results[:3], ("low", "high", "max")):
+    effort_results = [e for e in events if e.get("type") == "tool_result" and e.get("name") == "effort"]
+    assert len(effort_results) == 5
+    for result, effort in zip(effort_results[:3], ("low", "high", "max")):
         assert not result["error"]
         assert f"Reasoning effort: {effort}" in result["output"]
         assert "does not apply" in result["output"]  # this fixture uses Qwen
         assert "max_tokens" not in result["output"]
-    assert "/mode [low|high|xhigh|max]" in mode_results[3]["output"]
-    assert all("Unknown reasoning effort" in e["error"] for e in mode_results[4:])
+    assert "/effort [low|high|xhigh|max]" in effort_results[3]["output"]
+    assert "Unknown reasoning effort: coding" in effort_results[4]["error"]
+    mode_results = [e for e in events if e.get("type") == "tool_result" and e.get("name") == "mode"]
+    assert [result["error"] for result in mode_results] == [
+        "/mode is split: /effort sets reasoning effort, /ptc sets the tool form.",
+        "/mode is split: /effort sets reasoning effort, /ptc sets the tool form. Use /effort high.",
+        "/mode is split: /effort sets reasoning effort, /ptc sets the tool form. Use /ptc code.",
+    ]
+    assert all(not result["output"] for result in mode_results)
+    retired_events = events[events.index(effort_results[-1]) + 1:events.index(mode_results[-1])]
+    assert not any(e["type"] == "model_info" for e in retired_events)
     assert json.loads(settings.read_text())["reasoning_effort"] == "max"
     model_events = [e for e in events if e.get("type") == "model_info"]
     assert model_events and all(e.get("reasoning_effort") is None for e in model_events)
@@ -1160,7 +1171,7 @@ def test_protocol_fixture_does_not_schedule_a_traceback_watchdog(tmp_path: Path)
 class _OneToolCallHandler(_SlowOpenAIHandler):
     """A model that makes the server's ``call`` (a tool name and its arguments) once, then answers.
 
-    Set ``call`` to None for a text-only reply. The server records offered tool names in ``offered``.
+    The server keeps the names of the tools the conversation offered in ``offered``.
     """
 
     def do_POST(self):
@@ -1172,7 +1183,7 @@ class _OneToolCallHandler(_SlowOpenAIHandler):
                                      "message": {"role": "assistant", "content": "ok"}}]})
             return
         self.server.offered = [tool["function"]["name"] for tool in payload["tools"]]
-        if self.server.call is None or any(message.get("role") == "tool" for message in payload.get("messages") or []):
+        if any(message.get("role") == "tool" for message in payload.get("messages") or []):
             delta, finish = {"content": "checked"}, "stop"
         else:
             name, arguments = self.server.call
@@ -1301,7 +1312,7 @@ def test_protocol_fixture_keeps_the_checkouts_mail_account_from_the_backend(
 ):
     from agent.runtime.tools.mail import SETUP
 
-    result, _, _ = _one_tool_call_from_checkout(tmp_path, configured_checkout, ("mail", {"action": "status"}), account)
+    result, offered, _ = _one_tool_call_from_checkout(tmp_path, configured_checkout, ("mail", {"action": "status"}), account)
     if account:
         # A test still gives the backend an account on purpose; the server is the one the checkout's .env names.
         assert "Mail: " in result["error"] and SETUP not in result["error"]
@@ -1309,7 +1320,7 @@ def test_protocol_fixture_keeps_the_checkouts_mail_account_from_the_backend(
         # The checkout's other mailboxes stay out: only the one the test gives was opened.
         assert not (configured_checkout / ".astra" / "mail" / "accounts").exists()
     else:
-        assert SETUP in result["error"]
+        assert "mail" not in offered and "not found" in result["error"].lower()
         assert not (configured_checkout / ".astra" / "mail").exists()
 
 

@@ -159,6 +159,16 @@ test("a draft reads as send or discard, and a consequential card ignores the win
   assert.equal(keysLine(markup), "点选卡片后可按 Y / N");
 });
 
+test("Native network grants show the origin and risk and require focus on the card", () => {
+  const target = "https://api.example.org:8443";
+  const event = { type: "tool_approval_request", request_id: "net", kind: "native_network", human_only: true,
+    tool_name: "execute_python", target, approval_summary: "Native Python · " + target + "\n程序可外发数据。",
+    approval_boundary: "本任务或会话最长 30 分钟", choices: ["once", "task", "session", "deny"] };
+  const markup = renderToStaticMarkup(React.createElement(Approval, { event, send: async () => {}, windowKeys: true }));
+  for (const text of [target, "程序可外发数据", event.approval_boundary]) assert.ok(markup.includes(text));
+  assert.equal(keysLine(markup), "点选卡片后可按 Y / T / A / N");
+});
+
 test("the GUI discloses the exact reply destination separately from the tool and body", () => {
   const destination = '{"comment_id":9876543210987654321,"owner":"team","repo":"notes"}';
   const event = { type: "tool_approval_request", request_id: "thread", tool_name: "fixture_reply", consequential: "send",

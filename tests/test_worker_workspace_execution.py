@@ -1,4 +1,5 @@
 import asyncio
+import csv
 import json
 import os
 import shlex
@@ -210,7 +211,10 @@ def test_rebinding_docker_keeps_isolation_and_maps_selected_host_tree(tmp_path):
     assert child.image == base.image
     assert child.memory_limit == base.memory_limit
     assert child.network is False
-    assert f"{tmp_path / 'child'}:/workspace" in child._build_args("pwd")
+    arguments = child._build_args("pwd")
+    # Docker reads the --mount value as one CSV record. A read-only bind would carry a fourth field.
+    bind = next(csv.reader([arguments[arguments.index("--mount") + 1]]))
+    assert bind == ["type=bind", f"source={os.path.realpath(tmp_path / 'child')}", "target=/workspace"]
     assert child.container_name != base.container_name
 
 

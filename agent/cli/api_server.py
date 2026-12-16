@@ -159,9 +159,11 @@ def _api_session_recall():
 async def _execution_sandbox(workdir: str):
     from agent.cli.sandbox_preferences import startup_sandbox
 
-    # The API has no interactive approval broker for automatic host execution.
+    # The API has no interactive host approval broker. An automatic selection
+    # must never grant host execution, even on Windows or after a failed probe.
     return await startup_sandbox(
-        timeout=30, workdir=workdir, warn=logger.warning, allow_automatic_host=False,
+        timeout=30, workdir=workdir, warn=logger.warning,
+        allow_automatic_host=False, verify_native=False,
     )
 
 
@@ -227,9 +229,9 @@ async def _bootstrap_agent():
     from agent.runtime.tools.skills import register_skill_tools
     from agent.runtime.tools.web import register_web_tools
     from agent.runtime.tools.workspace import register_workspace_tools
-
     router = await _execution_sandbox(os.getcwd())
-    # API sessions have a fixed backend and no interactive mode switches.
+    # Bind the fixed backend directly. The API has no mode switches or
+    # separate Minimal-mode host Bash sidecar.
     sandbox = router.current
     agent_holder = {}
     register_workspace_tools(tools, sandbox, workdir=os.getcwd())

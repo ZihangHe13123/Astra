@@ -108,11 +108,11 @@ def _agent(llm, broker, *, max_iterations=2):
     )
 
 
-def test_react_injects_one_frozen_index_outside_system_prefix():
+def test_react_injects_one_frozen_index_outside_system_prefix(tmp_path):
     broker = RecordingBroker()
     llm = ToolThenDoneLLM()
     agent = _agent(llm, broker)
-    agent.context.set_session("/tmp/current-session.json")
+    agent.context.set_session(str(tmp_path / "current-session.json"))
 
     reply = run(
         agent.reply(

@@ -131,7 +131,7 @@ class AgentChannelRouter:
 
     def window_view(self) -> AgentChannelRouter.WindowView:
         """The window's own conversation and model client. A chat's turn borrows agent.context and agent.llm
-        and keeps the window's aside until it ends; a window command (/mode, /model) or what the window is told
+        and keeps the window's aside until it ends; a window command (/effort, /model) or what the window is told
         about its model must use these, so it never reaches a chat's client or conversation."""
         return self._lent or self.WindowView(self.agent.context, self.agent.llm)
 

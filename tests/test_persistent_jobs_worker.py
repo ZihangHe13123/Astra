@@ -69,7 +69,8 @@ class Handler(BaseHTTPRequestHandler):
             delta = {}
             reason = "stop"
         else:
-            delta = {"content": getattr(self.server, "reply", "fixture-check-result")}
+            reply = getattr(self.server, "reply", "fixture-check-result")
+            delta = {"content": reply(body) if callable(reply) else reply}
             reason = "stop"
         deltas = [delta]
         if reason == "tool_calls" and self.server.narration:

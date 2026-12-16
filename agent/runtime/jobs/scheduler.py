@@ -39,6 +39,10 @@ def recover_abandoned(store: JobStore) -> int:
 def worker_environment(store: JobStore, run: dict) -> dict[str, str]:
     env = os.environ.copy()
     root = store.run_dir(run["id"])
+    if run.get("spec", {}).get("assistance"):
+        from agent.runtime.paths import sessions_dir
+        # Evidence is revalidated against its own installation. The job still uses its private session.
+        env["ASTRA_ASSISTANCE_SESSIONS"] = str(sessions_dir())
     env.update(ASTRA_HOME=str(store.home), ASTRA_WORKSPACE=run["spec"]["workdir"],
                SANDBOX_WORKDIR=run["spec"]["workdir"], AGENT_SESSION_DIR=str(root),
                TOOL_RESULT_DIR=str(root / "tool-results"), PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")

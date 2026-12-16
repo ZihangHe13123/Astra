@@ -292,6 +292,28 @@ def test_openai_warmup_shares_load_lock_with_concurrent_first_request(monkeypatc
     assert isinstance(provider._client_instance, FakeAsyncOpenAI)
 
 
+def test_exit_lets_a_running_openai_warmup_finish(tmp_path: Path) -> None:
+    # Finalization would end the daemon thread mid-import, which can abort the process on Linux.
+    marker = tmp_path / "imported.txt"
+    result = _run_clean_python(
+        "import importlib, time\n"
+        "from pathlib import Path\n"
+        "from agent.runtime import llm\n"
+        "real_import = importlib.import_module\n"
+        "def slow_import(name, *args, **kwargs):\n"
+        "    module = real_import(name, *args, **kwargs)\n"
+        "    if name == 'openai':\n"
+        "        time.sleep(0.3)\n"
+        f"        Path({str(marker)!r}).write_text('imported', encoding='utf-8')\n"
+        "    return module\n"
+        "importlib.import_module = slow_import\n"
+        "assert llm._start_openai_warmup()\n"
+        "time.sleep(0.05)\n"
+    )
+    assert result.returncode == 0, result.stderr
+    assert marker.read_text(encoding="utf-8") == "imported"
+
+
 def test_react_agent_defers_vision_preprocessor_on_text_turns(tmp_path: Path) -> None:
     workdir = tmp_path / "work"
     other_dir = tmp_path / "other"

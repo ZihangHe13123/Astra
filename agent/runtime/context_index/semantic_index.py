@@ -20,13 +20,16 @@ from collections.abc import Callable, Sequence
 
 from ..activity_store import _redact_text
 from . import embedder
-from .record_source import _eligible_metadata, _epoch, _revision
+from .record_source import _eligible_metadata, _epoch, _revision, record_kind_sql
 from .session_source import session_revision
-from .sqlite_reader import open_readonly
-from .vector_index import VectorStore, matrix_from_blobs, read_vector_revision
+from .query import QueryPlan
+from .sqlite_reader import open_readonly, remaining_read_ms
+from .vector_index import VectorStore, matrix_from_blobs, read_vector_revision, vector_search
 
 ENCODE_CHARS = 900
 ARCHIVE_LIMIT = 5000
+SESSION_INDEX_LIMIT = 100_000
+SESSION_SCAN_BATCH = 1000
 _LAYOUT = "memory-evidence-v1"
 _cache_lock = threading.Lock()
 _cache: OrderedDict[tuple, tuple] = OrderedDict()
@@ -88,9 +91,18 @@ def canonical_items(path: Path, source: str, *, limit: int = ARCHIVE_LIMIT) -> l
         # The shared index spans workspaces; enforce learning scope when a
         # request reads canonical candidates, not while building the index.
         db.create_function("memory_eligible", 1, lambda raw: _eligible_metadata(raw, respect_scope=False), deterministic=True)
+        # Each kind retains its own recent population in the shared vector table.
+        def recent(pages_only: bool) -> str:
+            return (
+                f"SELECT * FROM memory_records WHERE status = 'active' AND {record_kind_sql(pages_only)} "
+                "AND memory_eligible(metadata_json) AND length(trim(content)) > 1 "
+                "ORDER BY last_confirmed_at DESC, id LIMIT ?"
+            )
+
         rows = db.execute(
-            "SELECT * FROM memory_records WHERE status = 'active' AND memory_eligible(metadata_json) "
-            "AND length(trim(content)) > 1 ORDER BY last_confirmed_at DESC, id LIMIT ?", (limit,),
+            f"SELECT * FROM ({recent(False)}) UNION ALL SELECT * FROM ({recent(True)}) "
+            "ORDER BY last_confirmed_at DESC, id",
+            (limit, limit),
         ).fetchall()
         return [IndexItem(str(row["id"]), _revision(row), _epoch(row["last_confirmed_at"]),
                           _epoch(row["created_at"]), str(row["content"]))
@@ -167,7 +179,7 @@ class EvidenceVectorStore(VectorStore):
 
 def rebuild_source(path: Path, vectors_db: Path, source: str, *, backend=None,
                    max_encode: int | None = None, force: bool = False) -> dict[str, int]:
-    items = canonical_items(path, source)
+    items = canonical_items(path, source, limit=SESSION_INDEX_LIMIT if source == "session" else ARCHIVE_LIMIT)
     archive = archive_key(path)
     vectors_db.parent.mkdir(parents=True, exist_ok=True)
     store = EvidenceVectorStore(vectors_db)
@@ -243,7 +255,7 @@ def _read_snapshot(vectors_db: Path, source: str, archive_path: Path, *, deadlin
         rows = db.execute(
             "SELECT item_id, revision, timestamp, available_at, vec FROM context_memory_vectors "
             "WHERE source=? AND archive=? AND layout=? ORDER BY timestamp DESC, item_id LIMIT ?",
-            (source, archive, _LAYOUT, ARCHIVE_LIMIT),
+            (source, archive, _LAYOUT, 2 * ARCHIVE_LIMIT if source == "memory" else ARCHIVE_LIMIT),
         ).fetchall()
     _check_cancelled(cancelled)
     if any(len(row["vec"]) > 65536 for row in rows):
@@ -269,3 +281,98 @@ def _read_snapshot(vectors_db: Path, source: str, archive_path: Path, *, deadlin
                 _cache.popitem(last=False)
             published = True
     return result, published
+
+
+@dataclass
+class SessionVectorScan:
+    # Each retained hit carries its own indexed revision for canonical validation.
+    hits: list[tuple[str, float, str]] = field(default_factory=list)
+    scores: dict[str, tuple[str, float]] | None = None
+    scanned: int = 0
+    oldest: float | None = None
+    complete: bool = False
+
+
+def session_vector_identity(vectors_db: Path, archive_path: Path, deadline: float) -> str | None:
+    """An absent archive partition takes precedence over the encoder's state."""
+    with open_readonly(vectors_db, remaining_read_ms(deadline)) as db:
+        if db.execute("SELECT 1 FROM context_memory_vectors WHERE source='session' AND archive=? AND layout=? LIMIT 1",
+                      (archive_key(archive_path), _LAYOUT)).fetchone() is None:
+            return None
+        row = db.execute("SELECT identity FROM embedding_metadata LIMIT 1").fetchone()
+        return str(row[0]) if row else ""
+
+
+def scan_session_vectors(
+    vectors_db: Path, archive_path: Path, query_vector: Sequence[float], plan: QueryPlan, *,
+    minimum: float, limit: int, all_scores: bool, deadline: float,
+) -> SessionVectorScan:
+    """Search the shared recent snapshot and stream older pages without caching them."""
+    scan_until = deadline - 0.200
+    scan = SessionVectorScan(scores={} if all_scores else None)
+
+    def stopped() -> bool:
+        return time.perf_counter() >= scan_until
+
+    def consume(rows, matrix, *, skip: set[str]) -> None:
+        indices = []
+        for i, (key, _revision_id, stamp, available_at) in enumerate(rows):
+            if key in skip:
+                continue
+            scan.scanned += 1
+            scan.oldest = stamp if scan.oldest is None else min(scan.oldest, stamp)
+            if stamp < plan.time_start:
+                scan.complete = True
+                break
+            if plan.contains(stamp) and available_at <= plan.cutoff:
+                indices.append(i)
+        if not indices:
+            return
+        selected = matrix if len(indices) == len(rows) else matrix[indices]
+        revisions = {rows[i][0]: rows[i][1] for i in indices}
+        hits = vector_search(query_vector, selected, list(revisions), k=len(indices),
+                             include_nonpositive=scan.scores is not None)
+        if scan.scores is not None:
+            scan.scores.update((key, (revisions[key], score)) for key, score in hits)
+        scan.hits.extend((key, score, revisions[key]) for key, score in hits if score >= minimum)
+        scan.hits.sort(key=lambda hit: (-hit[1], hit[0]))
+        del scan.hits[limit:]
+
+    rows, matrix = read_snapshot(vectors_db, "session", archive_path, deadline_ms=remaining_read_ms(scan_until),
+                                 cancelled=stopped)
+    consume(rows, matrix, skip=set())
+    if len(rows) < ARCHIVE_LIMIT or scan.complete:
+        scan.complete = True
+        return scan
+    snapshot_ids = {row[0] for row in rows}
+    cursor_stamp, cursor_id = rows[-1][2], rows[-1][0]
+    if stopped():
+        return scan
+    archive = archive_key(archive_path)
+    try:
+        with open_readonly(vectors_db, remaining_read_ms(scan_until), cancelled=stopped) as db:
+            # Pin a read transaction across pages. A writer may have committed since the snapshot.
+            db.execute("BEGIN")
+            model = db.execute("SELECT identity FROM embedding_metadata LIMIT 1").fetchone()
+            if model is None or model[0] != embedder.embedding_identity():
+                raise ValueError("Vector model identity mismatch")
+            while not stopped():
+                page = db.execute(
+                    "SELECT item_id, revision, timestamp, available_at, vec FROM context_memory_vectors "
+                    "WHERE source='session' AND archive=? AND layout=? AND timestamp <= ? "
+                    "AND (timestamp < ? OR item_id > ?) ORDER BY timestamp DESC, item_id LIMIT ?",
+                    (archive, _LAYOUT, cursor_stamp, cursor_stamp, cursor_id, SESSION_SCAN_BATCH),
+                ).fetchall()
+                if not page:
+                    scan.complete = True
+                    break
+                consume([tuple(row[:4]) for row in page], matrix_from_blobs([row["vec"] for row in page]),
+                        skip=snapshot_ids)
+                if len(page) < SESSION_SCAN_BATCH or scan.complete:
+                    scan.complete = True
+                    break
+                cursor_stamp, cursor_id = page[-1]["timestamp"], page[-1]["item_id"]
+    except sqlite3.OperationalError:
+        if not stopped():
+            raise
+    return scan

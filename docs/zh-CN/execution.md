@@ -53,6 +53,155 @@ Minimal Mode 的 `bash` 工具保留一个持久交互式 Shell，工作目录�
 
 ## 主机文件访问
 
+### Native 工作区边界
+
+`/sandbox native` 在 macOS 使用 Seatbelt，在 Linux 和 WSL2 使用 bubblewrap。Native 会隐藏落在可写根里的同仓库其他已登记工作树。直接打开某个工作树时，该工作树可写，共用 Git 元数据只读。
+
+macOS 上的 `/sandbox status` 会列出 Native 能找到的开发命令、只有宿主能找到的命令和未找到的命令。检查只查路径，不会启动程序。替换工具后可用 `/sandbox native` 重新验证。除原有系统路径外，Native 还会检查 `~/.local/bin`、`/usr/local/bin` 和 PATH 中选定的 nvm、fnm 或 Volta 版本目录，识别 Node、npm、npx、pnpm、uv 和 uvx。符合条件的程序及其所需的 npm 或 pnpm 包以只读方式提供。无法核验的启动脚本、其他用户可写的安装和受保护位置不会获得额外读取权限。
+
+程序仍使用临时主目录和受限环境。命令可见时，缺少依赖或网络权限仍可能导致运行失败。
+
+#### Native 中的 Git
+
+内置的状态、日志、差异、提交详情和分支查询在 Native 内运行。Shell 对 Git 元数据也只有读取权限。内置暂存、提交等写操作每次都申请一次宿主执行，可能运行仓库钩子或联网。请核对审批卡上的仓库和命令。即使使用 Auto、YOLO 或配置了 `AGENT_ALLOW_GIT_WRITE=1`，离开 Native 仍需本人确认。后续调用继续使用 Native，拒绝或失败时不会自动切到宿主重试。
+
+#### 为命令授权一个目录
+
+说明任务需要读取的输入目录或写入的输出目录。Shell 或 Python 每次申请访问工作区外的已有目录时，都要在 `directory_access` 中提供真实绝对路径，例如 `{"path":"/path/to/input data","mode":"read"}`。选 `write` 表示可读写。本次进程及其子进程可以访问这棵目录树，网络、私有路径和 Git 保护仍然生效。文件工具的目录权限单独管理。持久 Bash 和 `unsandboxed` 调用不支持此参数。
+
+手动和 YOLO 在扩大目录范围前会询问。Auto 可以根据任务判断是否需要只读目录。申请读写权限时，仍需在最新消息中明确写出该目录的完整绝对路径。审批模型会一并审查要运行的程序，每次只能批准一次调用。已有授权可以覆盖同一目录的同等或更小权限。本人可以在普通审批卡上选择仅一次、当前任务（如有）或当前会话。要跨会话为本项目保存权限，请亲自输入相应命令。
+
+| 命令 | 效果 |
+| --- | --- |
+| `/sandbox allow read "/path/to/input data"` | 保存当前项目的目录只读权限。 |
+| `/sandbox allow write "/path/to/output"` | 保存当前项目的目录读写权限。 |
+| `/sandbox grants` | 列出已保存的项目目录，包括失效记录。 |
+| `/sandbox revoke "/path/to/output"` | 移除该目录的项目授权，同时清除当前运行实例中的任务和会话授权。 |
+
+授权时请使用目录的真实路径。撤销时也可以用指向该目录的符号链接。若输入的路径本身有授权，即使该目录已被删除或换成链接，也优先撤销原路径的授权。链接失效时，请用 `/sandbox grants` 列出的路径撤销。
+
+工作区或目录被替换后授权失效。撤销对后续启动的进程生效，当前实例中该路径等待审批的请求也会失效。已启动的进程需要单独停止。
+
+#### 在 Native 内离线安装依赖
+
+在新对话中选择 `/sandbox native`，然后可以直接说“用 native_dependencies 预览 ui-core/package-lock.json，先不要下载”。确认清单后再说“按这份锁文件安装”，或指定“只用缓存离线安装”。工具搜索中的 `dependencies` 分类提供此功能。普通 Shell 命令仍遵守原来的网络限制。
+
+| 操作 | 行为 |
+| --- | --- |
+| `plan`（默认） | 校验锁文件与项目缓存，列出缺少的制品、目标目录和计划指纹。不会下载或安装。 |
+| `install` | 需要下载时，先请本人确认本次清单。宿主仅获取缺少的制品，校验通过后交给 Native 离线安装。 |
+| `offline` | 只用当前项目的已验证缓存。缺少或损坏时停止，不会改用网络。 |
+
+`lockfile` 使用工作区相对路径。先检查锁文件是否可信。哈希能核对下载内容和锁文件是否相符，无法判断包的代码是否可信。
+
+- **npm** 支持版本 2、3 的 `package-lock.json`，需要同目录的 `package.json`。项目或本地关联包缺少清单时，`dependency_manifest_missing` 会给出需要恢复的文件在工作区内的相对路径。远程包必须锁定版本、官方 npm 地址和 SHA-512。支持工作区内可核验的本地包链接。Native 用临时 npm 缓存执行 `npm ci --offline`，会重建已有的 `node_modules`。默认关闭安装脚本。确有需要可明确请求 `allow_scripts=true`，经本人确认后仅在 Native 内运行。
+- **Python** 支持单项目 `uv.lock` 的默认运行时依赖及其传递依赖。根据 Native Python 的版本、平台和 ABI 选择带 SHA-256 的 PyPI wheel，在项目的 `.venv` 里用 `uv` 离线安装。需要 Native 可用的 Python 和 uv。现有虚拟环境必须与所选解释器版本匹配。WSL2 还需要发行版的系统 Python 能加载 packaging 或 pip 自带的 packaging。
+
+下载、重建已有安装目录或启用脚本时，即使在 Auto 和 YOLO 下也需要本次确认。一张卡覆盖同一计划。缓存按工作区、项目目录身份和来源隔离。安装进程只能看到本次所需的只读副本。更换锁文件或沙箱后原审批失效。单件制品上限 128 MiB，每次最多 2,048 件、合计 512 MiB。
+
+首版仅支持官方 HTTPS 制品地址。私有源、Git 依赖、源码构建和安装脚本的二次联网下载不在此范围。安装失败后先检查目标目录，程序不会自动重试或切换到宿主安装。
+
+#### 本机预览和本地 API
+
+在新对话中选择 `/sandbox native`。可以直接说“在 Native 内构建这个 Vite 项目，把 dist 预览 10 分钟，回复后保留链接”。按需加载工具时，`tool_search` 的 `local_dev` 分类提供 `native_preview` 和 `native_local_http`。
+
+**预览构建产物。** 静态网站可以直接指定含 `index.html` 的目录。Vite、React 等项目先用自己的构建命令生成 `dist` 或 `build`。每次启动都要本人确认。Astra 把确认过的网页资源快照发布到 `127.0.0.1` 的临时端口。页面脚本会在打开链接的浏览器中执行，请只预览可信内容，勿转发含随机访问路径的链接。
+
+| 操作 | 用法 |
+| --- | --- |
+| 启动 | `native_preview` 传入 `action=start` 和工作区内的相对目录 `directory`。默认有效 600 秒，最多 1,800 秒。 |
+| 仅限任务 | 默认 `lifetime=task`，当前任务结束即关闭。适合助手在同一轮里检查页面。 |
+| 留给本人查看 | 显式选择 `lifetime=session`，成功回复后可继续查看。到期、会话关闭或切换后端都会停用。取消任务会回收该轮的新预览。 |
+| 查看和关闭 | 输入 `/sandbox previews` 查看当前对话分支的编号、链接和剩余时间，用 `/sandbox stop-preview <编号>` 立即关闭。助手也可以使用 `list` 和 `stop`。 |
+
+只提供 HTML、CSS、JavaScript、常用图片、字体等静态资源。隐藏目录、依赖目录、链接、源码映射和普通 JSON 配置文件不发布。每份快照最多检查 4,096 项、单文件不超过 16 MiB、总计不超过 64 MiB。修改源文件后重新构建并启动新预览。此功能不提供 Vite 热更新。
+
+**前后端联调。** 启动时可以附带一个 `api_url`，例如 `http://127.0.0.1:3000/api/items`。页面使用 `fetch('/api/items')` 即可获得该接口的 JSON。只允许指定路径的 GET，每份预览最多 120 次，不带查询参数、不转发浏览器请求头或 Cookie。服务更换或停止后需要重新确认。
+
+**单次请求。** 告诉助手“用 native_local_http 读取 http://127.0.0.1:3000/api/items”。只支持本机 IPv4 回环上可核验的独立 HTTP 服务，地址要写明端口。可用 `localhost`，它固定指向 `127.0.0.1`。不允许通配监听、管理端口、外部域名、内网地址、认证头或重定向。响应限 1 MiB 的文本或 JSON。POST、PUT、PATCH 可以带不超过 16 KiB 的 JSON 对象。
+
+只有用户本轮明确写出完整地址、无查询参数和请求体的 GET 或 HEAD，才可交给 Auto 单次审核。带查询参数的读取和 POST、PUT、PATCH、DELETE 需要本人确认。YOLO 不会跳过本机服务授权。这些操作不会给 Native Shell 或 Python 开放宿主网络。写请求超时或断开时，先核对服务端结果，避免重复提交。
+
+#### 单次公网 API 请求
+
+在新对话中选择 `/sandbox native`，可以说“用 native_public_http 读取 https://api.example.org/v1/items”。把示例地址换成你要访问的公开接口。按需加载时，该工具位于 `tool_search` 的 `public_api` 分类。宿主只代发这一次请求，Native Shell、Python 和子进程继续断网。
+
+| 请求 | 审批方式 |
+| --- | --- |
+| 本轮用户消息明确写出完整地址，443 端口，GET 或 HEAD，无查询参数和请求体 | Auto 可以审核这一次读取。私有内容外发检查和安装级拒绝规则仍然生效。 |
+| 8443 端口、带查询参数的读取、POST、PUT、PATCH 或 DELETE | 需要本人核对完整地址、方法及要发送的内容。 |
+
+手动和 YOLO 模式均需本人确认。每次只能允许一次或拒绝，授权不跨请求复用。批准后才解析域名。会话结束、切换沙箱或审批模式都会使等待中的请求失效。
+
+- 只接受 HTTPS、全小写 ASCII 公网域名、443 或 8443 端口。地址最多 512 个字符，使用普通路径和简单查询参数。拒绝 IP 字面量、百分号编码、凭据、自定义请求头和重定向。所有 DNS 结果都必须是公网地址，连接时固定所选地址并核验原域名的 TLS 证书。
+- 仅 POST、PUT、PATCH 可带 JSON 对象，上限 1,024 字节。请先核对外发内容，避免在路径、查询或请求体中放入秘密。工具会拦截常见凭据格式，无法识别所有私人信息。
+- 仅返回 HTTP 状态、媒体类型和最多 1 MiB 的未压缩文本或 JSON。响应按外部内容处理。写请求发出后若无法确认结果，请先核对远端状态，避免重复提交。
+
+#### 给前台程序授权一个 HTTPS 来源
+
+在新对话里选择 `/sandbox native`。例如，告诉助手“让 curl 在 Native 中通过读取代理访问 https://api.example.org/v1/items，仅本次允许”。请换成你信任的公开站点。Shell 和 Python 默认仍然断网。旧会话沿用原有工具定义，需要新建对话才能使用新参数。
+
+给 `execute_shell` 或 `execute_python` 传入 `network_access: {"origin":"https://api.example.org"}`。来源只包含 HTTPS、完整小写 ASCII 域名和可选的 443 或 8443 端口。每次调用只指定一个来源，子域名和不同端口分别授权。省略 `foreground_yield_ms` 或填 0，程序运行到退出或超时。不能同时使用后台执行、额外目录授权、宿主执行、持久 Bash 或委派工作区。
+
+**审批前请核对程序。** 程序和子进程可以通过路径和查询参数把可读的工作区数据发送给获批站点。即使只读请求也会外发数据。手动、Auto 和 YOLO 都需要本人首次授权。可以选择本次运行、当前任务（如有）或当前会话，任务和会话授权最长 30 分钟。后续调用仍须显式指定相同来源。需要独立审核的命令仍会询问。不会保存永久规则。
+
+| 命令 | 效果 |
+| --- | --- |
+| `/sandbox network` | 查看当前工作区和对话分支的有效来源、范围和剩余秒数。 |
+| `/sandbox revoke-network https://api.example.org` | 撤销该来源的授权及等待中的请求，运行中的程序也不能再发起新的访问。已经发出的数据无法收回。 |
+
+**程序用法**　代理提供 `ASTRA_PROXY_URL` 作为请求基址，`ASTRA_PROXY_ORIGIN` 显示获批的上游。macOS 还需使用 `ASTRA_PROXY_SOCKET` 指向的私有 Unix 套接字。Linux 和 WSL2 使用本次运行独有的网络命名空间内的回环地址。保留基址原有路径，再拼接接口路径。以下示例在获批的程序内运行。
+
+```sh
+# macOS
+curl -fsS --unix-socket "$ASTRA_PROXY_SOCKET" "$ASTRA_PROXY_URL/v1/items"
+# Linux 和 WSL2
+curl -fsS "$ASTRA_PROXY_URL/v1/items"
+```
+
+```python
+import http.client, os, socket
+from urllib.parse import urlsplit
+
+url = urlsplit(os.environ["ASTRA_PROXY_URL"] + "/v1/items")
+client = http.client.HTTPConnection(url.hostname, url.port, timeout=10)
+if path := os.getenv("ASTRA_PROXY_SOCKET"):
+    client.sock = socket.socket(socket.AF_UNIX)
+    client.sock.settimeout(10)
+    client.sock.connect(path)
+client.request("GET", url.path)
+print(client.getresponse().read().decode())
+client.close()
+```
+
+```js
+const http = require("node:http")
+http.get(process.env.ASTRA_PROXY_URL + "/v1/items",
+  { socketPath: process.env.ASTRA_PROXY_SOCKET }, res => res.pipe(process.stdout))
+```
+
+每次运行最多转发 32 个 GET 或 HEAD，响应限 1 MiB 的未压缩文本或 JSON。宿主固定上游来源，每次校验 DNS、TLS、权限和私有数据外发限制。不转发客户端请求头，不跟随重定向，不支持 CONNECT、凭据、通用 HTTPS_PROXY 或任意 TCP。需要写请求时，使用上一节的 `native_public_http` 单独确认。进程退出会关闭通道。不要保存或分享临时基址及套接字路径。
+
+#### 隐藏历史目录
+
+要隐藏历史产物，在安装级 `settings.json` 中配置 `native_sandbox.hidden_paths_by_workspace`。键是工作区的真实绝对路径，值是其下已存在目录的相对路径。
+
+```json
+{
+  "native_sandbox": {
+    "hidden_paths_by_workspace": {
+      "/path/to/project": ["output/archive", "output/old-fixtures"]
+    }
+  }
+}
+```
+
+子目录会话也会应用其可见范围内的归档设置。归档路径的各层必须是真实目录。额外可写根落在隐藏目录内时，Native 会拒绝启用。归档旁的输出目录仍可用于构建和测试报告。
+
+Native 盘点可见目录里的嵌套 Git 元数据、受保护路径和硬链接。超过 50 万条目时，错误会列出截至中止时计数最多的目录。遇到无效的嵌套 Git 元数据时，会显示对应路径。
+
+Native 在同一次调用的预检、审批和派发间复用盘点结果。派发前复核目录身份与安装级设置，准备或审批期间目录条目变化时重新盘点。`/sandbox status` 显示上次验证的时间和结果。需要立即验证时运行 `/sandbox native`。
+
 用 `/sandbox` 查看 Python 和 Shell 在哪里运行。macOS 可用 `/sandbox native` 选择 Seatbelt，Linux 和 Windows（WSL2）可用同一命令选择 bubblewrap。`/sandbox on` 要求使用 Docker，`/sandbox off` 选择受保护的主机执行。设置立即生效并保存到 `.astra/settings.json`，启动时优先于 `SANDBOX_DOCKER`。
 
 **macOS、Linux 和 Windows 的 Native 离线执行**
@@ -76,6 +225,10 @@ Minimal Mode 的 `bash` 工具保留一个持久交互式 Shell，工作目录�
 没有已保存的选择时，`SANDBOX_DOCKER=true` 指定 Docker，`false` 指定本机。默认的 `auto` 模式下，交互端在 Windows 使用本机，在 macOS 和 Linux 先探测 Docker，探测失败时可能选择本机。[API](integrations.md#optional-openai-compatible-api) 的自动模式在所有平台上均要求 Docker。主机执行仍有超时、输出限额和危险命令检查。
 
 `read_file`、`search_files`、`write_file`、`edit_file` 使用单独的主机文件策略，可访问明确允许的 Windows 盘符和 WSL UNC 路径，无需将这些路径暴露给任意沙箱命令。
+
+同一任务内，Auto 可以复用审批模型对工作区外文件的只读授权。`read_file` 和 `stat_file` 分别按文件授权，`search_files` 和 `search_text` 分别按目录和文件筛选范围授权。换页或更换搜索词时，工具仍读取最新内容。敏感目标、带风险标签的批准和启用了 `include_ignored` 的搜索不复用。中途修改指令、更换目标或改变审批策略后需重新审批。
+
+无卡模式下，若本地读取遇到审查超时、接口异常或无效输出，可交互的会话能转为人工单次确认。Native 只读目录申请也适用，批准前请核对整个程序。模型明确拒绝或无人可答复时，调用不会执行。
 
 当前工作区始终可读写。将 `config/filesystem.example.json` 复制为 `.astra/filesystem.json`，把 `shared-files` 换成实际要开放的主机路径。额外根目录设为 `ro` 或 `rw`，外部目录通常保持只读。`AGENT_FILESYSTEM_CONFIG` 可指定另一份策略文件。
 
@@ -136,6 +289,9 @@ macOS 示例：
 - `TOOL_FAILURE_THRESHOLD=3` 在等价错误连续出现后打开单工具熔断，并禁用工具做最后一次综合回答。
 - `PROMPT_CACHE_STABLE_TOOLS=1` 在工作会话中保持一份稳定的模型工具清单；预算和熔断仍在执行阶段检查，不在 ReAct 迭代间删除 schema。
 - `ASTRA_TOOL_DISCLOSURE=deferred`（默认）时只发一小组常驻工具（`agent/runtime/tools/disclosure.py` 里的 `CORE_TOOLS`，个别对话类型再加几个）和 `tool_search`、`call_tool`；设为 `full` 则照旧发全部默认工具。其余工具照常注册、照常执行：`tool_search` 按功能族列出它们，并把完整定义作为结果返回；`call_tool` 再以工具本名运行它，审批、重复调用保护、事件和界面看到的都是这个工具。本对话里没拿到定义就调用的工具不会运行，结果里会把定义交给模型。一段对话的工具清单始终不变（见 specs/tool-disclosure.md）。
+  工具搜索支持「邮件」「日历」「幻灯片」等中文关键词，精确名称优先。结果超过一页时，按提示的 `offset` 继续取定义。
+  渠道会话提供文件发送，按需搜索在定时唤醒回合提供结果上报。全量模式会预留同一会话后续唤醒所需的上报工具。
+  配置 Exa 后同时开放搜图和读候选图，打包安装提供随包依赖查询。
 - 设为 `PROMPT_CACHE_STABLE_TOOLS=0` 后，可用 `TOOL_PROGRESSIVE_EXPOSURE=1` 恢复旧核心/相关工具组及 `activate_tool_group`，以缩小首次未缓存提示，但会增加前缀缓存失效。
 - `AGENT_TOOL_EXPOSE` 和 `AGENT_TOOL_HIDE` 接受逗号分隔的工具名。前者把默认不开放的工具加入清单：`conclave`（不开放也能用 `/conclave` 命令）、`notebook_execute`、`skills_list`（提示中的 `<available-skills>` 已列出技能）、`project_verifier_init`、`git_pull`、`git_reset`、`git_revert`、`extract_url` 和 `browser_extract`（读网页用 `fetch_url` 和 `web_extract`，渲染页面用浏览器工具）以及 `search_status`；后者从清单中去掉默认工具。同一工具同时出现在两者中时保持隐藏。明确列出这些工具的模式和工作流仍可使用它们。
 - `AGENT_MAX_REACT_ITERATIONS=50` 为整轮设置粗粒度上限；`0` 表示无固定次数上限，重复调用、熔断、提示预算和取消检查仍有效。

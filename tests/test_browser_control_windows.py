@@ -16,18 +16,17 @@ from agent.runtime.browser_control_storage import check_directory, open_private,
 from agent.runtime.browser_control_transport import BrowserControlTransport, encode_frame, read_frame
 
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='native Windows APIs and command launcher')
-REPO = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
-def isolated_registry(monkeypatch):
+def browser_repo(monkeypatch, stable_browser_checkout):
     # Real winreg APIs, but never the user's Edge/Chrome host registration.
     names = {browser: f'Software\\AstraBrowserControlTests\\{uuid.uuid4().hex}\\{browser}'
              for browser in ('edge', 'chrome')}
     monkeypatch.setattr(registry, 'KEYS', names)
     # These are deliberate native API tests in disposable non-browser keys.
     monkeypatch.delenv('CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY', raising=False)
-    yield
+    yield stable_browser_checkout
     import winreg
     for name in names.values():
         for path in (name, name.rsplit('\\', 1)[0]):
@@ -38,13 +37,16 @@ def isolated_registry(monkeypatch):
 
 
 def make_user_owned(*paths):
-    # Plain mkdir/write stand in for storage made before the ACL hardening.
-    # Windows gives them the token's default owner: the user under UAC, but
-    # BUILTIN\Administrators for an administrator without UAC, as on GitHub's
-    # Windows runners. Repair adopts only user-owned storage, so name the owner.
+    # Legacy files may inherit access via Administrators or CREATOR OWNER.
+    # Changing the owner alone does not grant our token data access. Establish
+    # it explicitly on these test objects before changing their default owner.
     from agent.runtime.browser_control_windows import user_sid
+    sid = user_sid()
     for path in paths:
-        subprocess.run(['icacls', str(path), '/setowner', f'*{user_sid()}'], check=True, capture_output=True)
+        subprocess.run(['icacls', str(path), '/grant:r', f'*{sid}:F'], check=True, capture_output=True)
+        if owner(path) != sid:
+            subprocess.run(['icacls', str(path), '/setowner', f'*{sid}'], check=True, capture_output=True)
+        assert owner(path) == sid
 
 
 def owner(path):
@@ -63,34 +65,34 @@ def owner(path):
         kernel.LocalFree(descriptor)
 
 
-def test_isolated_install_refuses_before_writing_files_or_registry(tmp_path, isolated_registry, monkeypatch):
+def test_isolated_install_refuses_before_writing_files_or_registry(tmp_path, browser_repo, monkeypatch):
     monkeypatch.setenv('CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY', 'test-isolated-family')
     with pytest.raises(RuntimeError, match='standalone CMD'):
-        installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+        installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     assert not list(tmp_path.iterdir())
     assert not registry.entries('edge')
-    assert installer.status(home=tmp_path, repo=REPO)['state'] == 'unsupported'
+    assert installer.status(home=tmp_path, repo=browser_repo)['state'] == 'unsupported'
 
 
-def test_repair_of_absent_install_explains_first_install(tmp_path, isolated_registry):
+def test_repair_of_absent_install_explains_first_install(tmp_path, browser_repo):
     with pytest.raises(FileNotFoundError, match='install .*--extension-id'):
-        installer.repair(home=tmp_path, repo=REPO)
+        installer.repair(home=tmp_path, repo=browser_repo)
     assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize('browser', ['edge', 'chrome'])
-def test_windows_install_repair_remove_are_owned_and_idempotent(tmp_path, isolated_registry, browser):
-    kwargs = dict(browser=browser, home=tmp_path, repo=REPO, python=Path(sys.executable))
-    assert installer.status(browser=browser, home=tmp_path, repo=REPO)['state'] == 'not_configured'
+def test_windows_install_repair_remove_are_owned_and_idempotent(tmp_path, browser_repo, browser):
+    kwargs = dict(browser=browser, home=tmp_path, repo=browser_repo, python=Path(sys.executable))
+    assert installer.status(browser=browser, home=tmp_path, repo=browser_repo)['state'] == 'not_configured'
     assert not list(tmp_path.iterdir())
     paths = installer.install(extension_id='a' * 32, **kwargs)
     assert installer.install(extension_id='a' * 32, **kwargs) == paths
     assert registry.matches(browser, paths['manifest'])
-    assert installer.status(browser=browser, home=tmp_path, repo=REPO)['state'] == 'configured'
+    assert installer.status(browser=browser, home=tmp_path, repo=browser_repo)['state'] == 'configured'
     with pytest.raises(FileExistsError):
         installer.install(extension_id='b' * 32, **kwargs)
     paths['launcher'].unlink()
-    assert installer.status(browser=browser, home=tmp_path, repo=REPO)['state'] == 'invalid'
+    assert installer.status(browser=browser, home=tmp_path, repo=browser_repo)['state'] == 'invalid'
     installer.repair(**kwargs)
     assert paths['launcher'].is_file()
     installer.uninstall(browser=browser, home=tmp_path)
@@ -99,33 +101,33 @@ def test_windows_install_repair_remove_are_owned_and_idempotent(tmp_path, isolat
     assert not any(path.exists() for path in paths.values())
 
 
-def test_foreign_registration_and_changed_files_are_preserved(tmp_path, isolated_registry):
+def test_foreign_registration_and_changed_files_are_preserved(tmp_path, browser_repo):
     registry.publish('edge', tmp_path / 'foreign.json')
     with pytest.raises(FileExistsError):
-        installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+        installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     assert not list(tmp_path.iterdir())
     registry.remove('edge', tmp_path / 'foreign.json')
-    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     paths['launcher'].write_bytes(b'foreign content')
     with pytest.raises(PermissionError):
         installer.uninstall(home=tmp_path)
     with pytest.raises(PermissionError):
-        installer.repair(home=tmp_path, repo=REPO)
+        installer.repair(home=tmp_path, repo=browser_repo)
     assert paths['launcher'].read_bytes() == b'foreign content'
     registry.remove('edge', paths['manifest'])
 
 
-def test_failed_publish_rolls_back_files(tmp_path, isolated_registry, monkeypatch):
+def test_failed_publish_rolls_back_files(tmp_path, browser_repo, monkeypatch):
     def fail(*args):
         raise OSError('injected registry failure')
     monkeypatch.setattr(registry, 'publish', fail)
     with pytest.raises(OSError, match='injected'):
-        installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+        installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     assert not any(path.exists() for path in installer._paths('edge', tmp_path).values())
 
 
-def test_repair_rolls_back_partial_replacement(tmp_path, isolated_registry, monkeypatch):
-    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+def test_repair_rolls_back_partial_replacement(tmp_path, browser_repo, monkeypatch):
+    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     before = {key: path.read_bytes() for key, path in paths.items()}
     write = installer._write
     failed = False
@@ -137,14 +139,14 @@ def test_repair_rolls_back_partial_replacement(tmp_path, isolated_registry, monk
         return write(path, data, **kwargs)
     monkeypatch.setattr(installer, '_write', fail_once)
     with pytest.raises(OSError, match='injected'):
-        installer.repair(home=tmp_path, repo=REPO)
+        installer.repair(home=tmp_path, repo=browser_repo)
     assert {key: path.read_bytes() for key, path in paths.items()} == before
     assert registry.matches('edge', paths['manifest'])
     installer.uninstall(home=tmp_path)
 
 
-def test_uninstall_failure_restores_files_and_registration(tmp_path, isolated_registry, monkeypatch):
-    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+def test_uninstall_failure_restores_files_and_registration(tmp_path, browser_repo, monkeypatch):
+    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     before = {key: path.read_bytes() for key, path in paths.items()}
     unlink = Path.unlink
     failed = False
@@ -162,23 +164,23 @@ def test_uninstall_failure_restores_files_and_registration(tmp_path, isolated_re
     installer.uninstall(home=tmp_path)
 
 
-def test_foreign_registry_named_value_is_not_treated_as_absent(tmp_path, isolated_registry):
+def test_foreign_registry_named_value_is_not_treated_as_absent(tmp_path, browser_repo):
     import winreg
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry.KEYS['edge']) as key:
         winreg.SetValueEx(key, 'foreign', 0, winreg.REG_SZ, 'preserve')
-    assert installer.status(home=tmp_path, repo=REPO)['state'] == 'invalid'
+    assert installer.status(home=tmp_path, repo=browser_repo)['state'] == 'invalid'
     with pytest.raises(ValueError, match='default manifest'):
-        installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+        installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry.KEYS['edge']) as key:
         assert winreg.QueryValueEx(key, 'foreign')[0] == 'preserve'
     assert not list(tmp_path.iterdir())
 
 
-def test_missing_registry_can_be_repaired_without_rebinding_other_browser(tmp_path, isolated_registry):
-    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+def test_missing_registry_can_be_repaired_without_rebinding_other_browser(tmp_path, browser_repo):
+    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     registry.remove('edge', paths['manifest'])
-    assert installer.status(home=tmp_path, repo=REPO)['state'] == 'invalid'
-    installer.repair(home=tmp_path, repo=REPO)
+    assert installer.status(home=tmp_path, repo=browser_repo)['state'] == 'invalid'
+    installer.repair(home=tmp_path, repo=browser_repo)
     assert registry.matches('edge', paths['manifest'])
     assert not registry.entries('chrome')
     installer.uninstall(home=tmp_path)
@@ -226,11 +228,11 @@ def test_junction_parent_is_rejected_without_touching_target(tmp_path):
         os.rmdir(link)
 
 
-def test_native_generated_launcher_binary_protocol_and_disconnect(tmp_path, isolated_registry):
-    # The real checkout contains Chinese characters. The installed launcher also
+def test_native_generated_launcher_binary_protocol_and_disconnect(tmp_path, browser_repo):
+    # The source fixture contains Chinese characters. The installed launcher also
     # lives in a path with spaces and shell punctuation; cwd is unrelated.
     home = tmp_path / '用户 space & !'
-    paths = installer.install(extension_id='a' * 32, home=home, repo=REPO)
+    paths = installer.install(extension_id='a' * 32, home=home, repo=browser_repo)
     local = home / 'AppData/Local'
     async def scenario():
         server = BrowserControlTransport(local / 'Astra/browser-control')
@@ -272,21 +274,25 @@ def test_native_generated_launcher_binary_protocol_and_disconnect(tmp_path, isol
         installer.uninstall(home=home)
 
 
-def test_acl_repair_only_tightens_verified_inactive_storage(tmp_path, isolated_registry):
-    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+def test_acl_repair_only_tightens_verified_inactive_storage(tmp_path, browser_repo):
+    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     endpoint = paths['launcher'].parent.parent / 'browser-control'
     endpoint.mkdir()
     (endpoint / 'owner.lock').write_bytes(b'0')
     make_user_owned(endpoint, endpoint / 'owner.lock')
-    installer.repair(home=tmp_path, repo=REPO)
+    # Distinguish a broken fixture from a failure inside the installer.
+    assert (endpoint / 'owner.lock').read_bytes() == b'0'
+    with pytest.raises(PermissionError, match='protected private DACL'):
+        check_directory(endpoint)
+    installer.repair(home=tmp_path, repo=browser_repo)
     check_directory(endpoint)
     read_private(endpoint / 'owner.lock')
     check_directory(paths['launcher'].parent)
     installer.uninstall(home=tmp_path)
 
 
-def test_acl_repair_refuses_active_endpoint(tmp_path, isolated_registry):
-    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+def test_acl_repair_refuses_active_endpoint(tmp_path, browser_repo):
+    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     endpoint = paths['launcher'].parent.parent / 'browser-control'
     async def scenario():
         server = BrowserControlTransport(endpoint)
@@ -294,7 +300,7 @@ def test_acl_repair_refuses_active_endpoint(tmp_path, isolated_registry):
         before = read_private(server.descriptor_path)
         try:
             with pytest.raises(RuntimeError, match='in use'):
-                installer.repair(home=tmp_path, repo=REPO)
+                installer.repair(home=tmp_path, repo=browser_repo)
             assert read_private(server.descriptor_path) == before
         finally:
             await server.close()
@@ -302,9 +308,9 @@ def test_acl_repair_refuses_active_endpoint(tmp_path, isolated_registry):
     installer.uninstall(home=tmp_path)
 
 
-def test_handover_metadata_is_private_and_legacy_permissions_can_be_repaired(tmp_path, isolated_registry):
+def test_handover_metadata_is_private_and_legacy_permissions_can_be_repaired(tmp_path, browser_repo):
     from agent.runtime.browser_control_transport import OWNER_INFO, RELEASE_REQUEST
-    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     endpoint = paths['launcher'].parent.parent / 'browser-control'
 
     async def scenario():
@@ -326,7 +332,7 @@ def test_handover_metadata_is_private_and_legacy_permissions_can_be_repaired(tmp
     for name, value in metadata.items():
         (endpoint / name).write_text(json.dumps(value))
         make_user_owned(endpoint / name)
-    installer.repair(home=tmp_path, repo=REPO)
+    installer.repair(home=tmp_path, repo=browser_repo)
     for name, value in metadata.items():
         assert json.loads(read_private(endpoint / name)) == value
     installer.uninstall(home=tmp_path)
@@ -368,27 +374,27 @@ def test_endpoint_repair_refuses_storage_the_user_does_not_own(tmp_path):
     assert owner(endpoint) != user_sid()
 
 
-def test_invalid_launcher_path_and_worktree_fail_before_mutation(tmp_path, isolated_registry):
+def test_invalid_launcher_path_and_worktree_fail_before_mutation(tmp_path, browser_repo):
     with pytest.raises(ValueError, match='cannot contain'):
-        installer.install(extension_id='a' * 32, home=tmp_path / '%PATH%', repo=REPO)
+        installer.install(extension_id='a' * 32, home=tmp_path / '%PATH%', repo=browser_repo)
     with pytest.raises(ValueError, match='worktree'):
         installer.install(extension_id='a' * 32, home=tmp_path, repo=tmp_path / '.worktrees/tree')
     assert not list(tmp_path.iterdir())
 
 
-def test_host_acl_repair_and_foreign_file_refusal(tmp_path, isolated_registry):
-    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=REPO)
+def test_host_acl_repair_and_foreign_file_refusal(tmp_path, browser_repo):
+    paths = installer.install(extension_id='a' * 32, home=tmp_path, repo=browser_repo)
     directory = paths['launcher'].parent
     subprocess.run(['icacls', str(directory), '/inheritance:e'], check=True, capture_output=True)
     with pytest.raises(PermissionError):
         check_directory(directory)
-    installer.repair(home=tmp_path, repo=REPO)
+    installer.repair(home=tmp_path, repo=browser_repo)
     check_directory(directory)
     subprocess.run(['icacls', str(directory), '/inheritance:e'], check=True, capture_output=True)
     foreign = directory / 'foreign.txt'
     foreign.write_text('preserve')
     with pytest.raises(PermissionError, match='Foreign files'):
-        installer.repair(home=tmp_path, repo=REPO)
+        installer.repair(home=tmp_path, repo=browser_repo)
     assert foreign.read_text() == 'preserve'
     registry.remove('edge', paths['manifest'])
 

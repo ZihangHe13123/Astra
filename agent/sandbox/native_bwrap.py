@@ -1,7 +1,9 @@
-"""Linux Native controller, run by the trusted interpreter in isolated mode.
+"""Trusted Linux-side bubblewrap controller. Also runs from stdin in the selected WSL2 distro.
 
-Only the private controller reads the launch frame. The child gets a separate
-stdin and a fresh PID namespace whose lifetime is tied to that invocation.
+The controller reads the launch frame. A confined optional HTTP relay can then read
+bounded replies. The user program gets its own stdin and a
+fresh PID namespace. Finishing PID 1 releases all descendants, including other sessions.
+Keep this module usable with the distribution's isolated standard-library Python.
 """
 
 from __future__ import annotations
@@ -36,6 +38,27 @@ SYSTEM = (
     "/etc/localtime",
     "/etc/ssl/certs",
     "/etc/ca-certificates.conf",
+)
+PRIVATE_HOME = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".docker",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".kube",
+    ".config/gh",
+    ".config/git/credentials",
+    ".git-credentials",
+    ".config/gcloud",
+    ".azure",
+    ".config/pip",
+    ".config/uv/credentials",
+    ".cargo/credentials.toml",
+    ".codex/auth.json",
+    ".claude/.credentials.json",
+    ".astra",
 )
 MAX_HEADER = 64 * 1024 * 1024
 
@@ -147,8 +170,8 @@ def _windows_canary(path, expected):
 
 
 def _seccomp(stream) -> None:
-    """Limit sockets to the private network and block access to host IPC."""
-    if sys.platform != "linux":
+    """Keep filesystem UNIX and Windows hypervisor sockets outside the kernel boundary."""
+    if sys.platform == "win32":
         raise OSError("Native syscall filters run inside the Linux distribution")
     lib = ctypes.CDLL("libseccomp.so.2", use_errno=True)
     word, pointer = ctypes.c_uint32, ctypes.c_void_p
@@ -272,7 +295,7 @@ def _resolve_mount_sources(req, distro):
 
 
 def layout(req) -> tuple[Path, list, str, Path | None, dict]:
-    if sys.platform != "linux":
+    if sys.platform == "win32":
         raise OSError("Native mount inspection runs inside the Linux distribution")
     binary = Path(BWRAP)
     try:
@@ -285,15 +308,10 @@ def layout(req) -> tuple[Path, list, str, Path | None, dict]:
     else:
         # The trusted Windows launcher checked ownership before mapping the WSL user.
         trusted_owner = verified_bwrap == (info.st_dev, info.st_ino, info.st_mode, info.st_ctime_ns)
-    if not stat.S_ISREG(info.st_mode) or not trusted_owner or info.st_mode & 0o022 or not os.access(binary, os.X_OK) or os.geteuid() == 0:
+    if (not stat.S_ISREG(info.st_mode) or not trusted_owner or info.st_mode & 0o022
+            or not os.access(binary, os.X_OK) or os.geteuid() == 0):
         raise ValueError("Native requires a system-owned bwrap and an unprivileged Linux account")
-    distro, release = "", None
-    if req.get("windows"):
-        if not req.get("distro"):
-            raise ValueError("Missing Native WSL2 distribution")
-        distro, release = _wsl_evidence(req["distro"])
-    elif "microsoft" in platform.release().lower():
-        raise ValueError("Start Native from the Windows client to verify WSL2")
+    distro, release = _wsl_evidence(req.get("distro", ""))
     mapped, translated = _resolve_mount_sources(req, distro)
     work = mapped[req["workspace"]]
     writable = {mapped[p] for p in req["writable"]}
@@ -301,9 +319,8 @@ def layout(req) -> tuple[Path, list, str, Path | None, dict]:
     private = {mapped[p] for p in req["private"]}
     if req.get("probe_private"):
         private.add(Path(req["probe_private"]))
-    if distro:
-        private.update((Path.home() / n).resolve() for n in req["private_home"])
-        private.update(Path(p) for p in ("/run/WSL", "/run/user", "/mnt/wslg", "/init"))
+    private.update((Path.home() / n).resolve() for n in PRIVATE_HOME)
+    private.update(Path(p) for p in ("/run/WSL", "/run/user", "/mnt/wslg", "/init"))
     hidden_identities = []
     for raw, dev, ino in req.get("hidden_directories", ()):
         directory = translated[raw]
@@ -383,7 +400,9 @@ def layout(req) -> tuple[Path, list, str, Path | None, dict]:
         raise ValueError("Native guest Python is unavailable")
     interop = None
     if distro:
-        interop = mapped[req["win_probe"]]
+        interop = (
+            mapped[req["win_probe"]] if req.get("windows") else Path(wsl_path(r"C:\Windows\System32\where.exe", distro))
+        )
         _windows_canary(interop, req.get("win_probe_digest"))
     identity = [
         Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
@@ -413,6 +432,7 @@ def layout(req) -> tuple[Path, list, str, Path | None, dict]:
             "distro": distro,
             "kernel": platform.release(),
             "roots": [(p, str(mapped[p])) for p in req["writable"]],
+            **({"input_directory": str(mapped[req["input_directory"]])} if req.get("input_directory") else {}),
         },
     )
 
@@ -444,8 +464,8 @@ def _environment(work, python, scratch):
 
 
 @contextlib.contextmanager
-def invocation(req, *, testing=False) -> Iterator[tuple[list[str], list[int], str]]:
-    if sys.platform != "linux":
+def invocation(req, *, testing=False, relay_input=None) -> Iterator[tuple[list[str], list[int], str, dict]]:
+    if sys.platform == "win32":
         raise OSError("bubblewrap must be launched inside the Linux distribution")
     work, mounts, python, interop, evidence = layout(req)
     if req.get("identity") and req["identity"] != evidence["identity"]:
@@ -476,64 +496,102 @@ def invocation(req, *, testing=False) -> Iterator[tuple[list[str], list[int], st
             "--clearenv",
         ]
         scratch = "/tmp"
-        options += [
-            "--unshare-net",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--hostname",
-            "astra-native",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--dir",
-            "/run",
-        ]
-        empty_dir = private_dir / "empty"
-        empty_dir.mkdir()
-        void = private_dir / "hidden"
-        void.touch()
-        expected_mounts = []
-        for path, mode, dev, ino, stmode in mounts:
-            fd = pin(path)
-            actual = os.fstat(fd)
-            if (actual.st_dev, actual.st_ino, actual.st_mode) != (dev, ino, stmode):
-                raise ValueError("Native mount source changed before launch")
-            if mode == "hide":
-                fd = pin(empty_dir if stat.S_ISDIR(stmode) else void)
-            bound = os.fstat(fd)
-            expected_mounts.append([str(path), bound.st_dev, bound.st_ino, mode != "rw"])
-            options += ["--bind-fd" if mode == "rw" else "--ro-bind-fd", str(fd), str(path)]
-        for raw in SYSTEM:
-            alias = Path(raw)
-            if alias.is_symlink() and (target := alias.resolve()) != alias:
-                options += ["--symlink", str(target), str(alias)]
-        if testing and interop is not None:
-            image = stack.enter_context(tempfile.TemporaryFile(dir=private_dir))
-            image.write(_windows_canary(interop, req.get("win_probe_digest")))
-            image.seek(0)
-            fds.append(image.fileno())
-            options += ["--perms", "0555", "--ro-bind-data", str(image.fileno()), "/run/astra-interop-probe.exe"]
-        assertions = stack.enter_context(tempfile.TemporaryFile(dir=private_dir))
-        assertions.write(json.dumps(expected_mounts).encode())
-        assertions.seek(0)
-        fds.append(assertions.fileno())
-        boundary = "/tmp/.astra-mount-check-" + os.urandom(16).hex()
-        options += ["--perms", "0400", "--file", str(assertions.fileno()), boundary]
-        policy = stack.enter_context(tempfile.TemporaryFile(dir=private_dir))
-        _seccomp(policy)
-        fds.append(policy.fileno())
-        options += ["--seccomp", str(policy.fileno()), "--remount-ro", "/"]
+        boundary = ""
+        directory = work
+        cwd_identity = None
+        if req.get("shell_workdir") is not None:
+            directory = Path(req["shell_workdir"])
+            if (req.get("host") or req.get("kind") != "shell" or not directory.is_relative_to(work)
+                    or directory.resolve(strict=True) != directory):
+                raise ValueError("Shell workdir is outside the verified Native workspace")
+            fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            cwd_identity = [str(directory), info.st_dev, info.st_ino]
+        if req.get("host"):
+            if req.get("windows"):
+                raise ValueError("A WSL controller cannot dispatch Win32 host execution")
+            # Only the separately authorized Linux host route reaches this policy.
+            options += ["--bind", "/", "/", "--proc", "/proc"]
+            scratch = req["host_scratch"]
+        else:
+            options += [
+                "--unshare-net",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--hostname",
+                "astra-native",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--dir",
+                "/run",
+            ]
+            empty_dir = private_dir / "empty"
+            empty_dir.mkdir()
+            void = private_dir / "hidden"
+            void.touch()
+            expected_mounts = []
+            for path, mode, dev, ino, stmode in mounts:
+                fd = pin(path)
+                actual = os.fstat(fd)
+                if (actual.st_dev, actual.st_ino, actual.st_mode) != (dev, ino, stmode):
+                    raise ValueError("Native mount source changed before launch")
+                if mode == "hide":
+                    fd = pin(empty_dir if stat.S_ISDIR(stmode) else void)
+                bound = os.fstat(fd)
+                expected_mounts.append([str(path), bound.st_dev, bound.st_ino, mode != "rw"])
+                options += ["--bind-fd" if mode == "rw" else "--ro-bind-fd", str(fd), str(path)]
+            if req.get("windows") and (req.get("guard") or req.get("op") == "ptc"):
+                # layout's only additional rw mounts pin the ancestors of
+                # hidden directories. Carry their exact bound identities from
+                # this launch, never a set of additional permitted workspaces.
+                roots = {guest for _, guest in evidence["roots"]}
+                parents = sorted(
+                    (path, dev, ino) for path, dev, ino, ro in expected_mounts if not ro and path not in roots
+                )
+                if parents:
+                    digest = hashlib.sha256(json.dumps(parents).encode()).hexdigest()
+                    options += ["--setenv", "ASTRA_NATIVE_PARENT_MOUNTS", digest]
+            for raw in SYSTEM:
+                alias = Path(raw)
+                if alias.is_symlink() and (target := alias.resolve()) != alias:
+                    options += ["--symlink", str(target), str(alias)]
+            if testing and interop is not None:
+                image = stack.enter_context(tempfile.TemporaryFile(dir=private_dir))
+                image.write(_windows_canary(interop, req.get("win_probe_digest")))
+                image.seek(0)
+                fds.append(image.fileno())
+                options += ["--perms", "0555", "--ro-bind-data", str(image.fileno()), "/run/astra-interop-probe.exe"]
+            assertions = stack.enter_context(tempfile.TemporaryFile(dir=private_dir))
+            assertions.write(json.dumps({"mounts": expected_mounts, "cwd": cwd_identity}).encode())
+            assertions.seek(0)
+            fds.append(assertions.fileno())
+            boundary = "/tmp/.astra-mount-check-" + os.urandom(16).hex()
+            options += ["--perms", "0400", "--file", str(assertions.fileno()), boundary]
+            policy = stack.enter_context(tempfile.TemporaryFile(dir=private_dir))
+            _seccomp(policy)
+            fds.append(policy.fileno())
+            options += ["--seccomp", str(policy.fileno()), "--remount-ro", "/"]
         env = _environment(work, python, scratch)
         for name, val in env.items():
             options += ["--setenv", name, val]
         bootstrap = Path("/usr/bin/python3") if Path("/usr/bin/python3").is_file() else Path(sys.executable).resolve()
         if not bootstrap.is_file() or _inside(bootstrap.resolve(), (p for p, m, *_ in mounts if m == "rw")):
             raise ValueError("Cannot verify a bootstrap interpreter outside the writable workspace")
-        entry = [str(bootstrap), "-I", "-S", "-c", _ENTER, boundary]
-        yield options + ["--chdir", str(work), "--", *entry], fds, python
+        entry = [] if req.get("host") else [str(bootstrap), "-I", "-S", "-c", _ENTER, boundary]
+        if relay_input is not None:
+            if req.get("host") or req.get("notebook") or req.get("op") != "run" or testing:
+                raise ValueError("The relay requires a confined Native command")
+            source = "/tmp/.astra-stdin-" + os.urandom(16).hex()
+            fds.append(relay_input.fileno())
+            options += ["--perms", "0400", "--file", str(relay_input.fileno()), source]
+            entry += [str(bootstrap), "-I", "-S", "-c", _RELAY, source, req["proxy_origin"],
+                      os.readlink("/proc/self/ns/net")]
+        yield options + ["--chdir", str(directory), "--", *entry], fds, python, evidence
 
 
 _ENTER = """
@@ -553,11 +611,84 @@ for fd in os.listdir('/proc/self/fd'):
 with open(sys.argv[1], encoding='utf-8') as stream:
     os.unlink(sys.argv[1])
     expected = json.load(stream)
-    for path, dev, ino, readonly in expected:
+    if expected['cwd'] is not None:
+        here = os.stat('.')
+        if [os.getcwd(),here.st_dev,here.st_ino] != expected['cwd']:
+            raise RuntimeError('Native shell directory changed before program start')
+    for path, dev, ino, readonly in expected['mounts']:
         info = os.stat(path)
         if (info.st_dev,info.st_ino)!=(dev,ino) or bool(os.statvfs(path).f_flag & os.ST_RDONLY)!=readonly:
             raise RuntimeError('Native mount identity or permissions changed before program start')
 os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
+# This helper runs under bubblewrap's init (PID 1) *inside* the same network and mount namespaces as the
+# client. Only its stdin/stdout carry frames. The host treats every frame as
+# untrusted input and independently enforces authority, limits, DNS and TLS.
+_RELAY = r"""
+import fcntl, os, selectors, socket, struct, subprocess, sys
+if os.getppid() != 1 or os.readlink('/proc/self/ns/net') == sys.argv[3]:
+    raise RuntimeError('A private loopback namespace is required')
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as net:
+    for _, name in socket.if_nameindex():
+        flags = struct.unpack_from('H', fcntl.ioctl(net, 0x8913, struct.pack('256s', name.encode())), 16)[0]
+        if flags & 1 and not flags & 8:
+            raise RuntimeError('Unexpected active non-loopback interface in Native relay')
+
+def emit(tag, data):
+    sys.stdout.buffer.write(tag + len(data).to_bytes(4, 'big') + data)
+    sys.stdout.buffer.flush()
+
+def serve(conn):
+    conn.settimeout(3)
+    head = bytearray()
+    while b'\r\n\r\n' not in head:
+        part = conn.recv(8193 - len(head))
+        if not part:
+            return
+        head.extend(part)
+    if len(head) > 8192:
+        return
+    emit(b'Q', head)
+    count = int.from_bytes(sys.stdin.buffer.read(4), 'big')
+    if not 0 < count <= 1100000:
+        raise RuntimeError('Invalid Native proxy response')
+    data = sys.stdin.buffer.read(count)
+    if len(data) != count:
+        raise RuntimeError('Incomplete Native proxy response')
+    conn.sendall(data)
+
+with socket.socket() as listener, open(sys.argv[1], 'rb') as source:
+    os.unlink(sys.argv[1])
+    listener.bind(('127.0.0.1', 0))
+    listener.listen(4)
+    os.environ['ASTRA_PROXY_URL'] = 'http://127.0.0.1:' + str(listener.getsockname()[1])
+    os.environ['ASTRA_PROXY_ORIGIN'] = sys.argv[2]
+    child = subprocess.Popen(sys.argv[4:], stdin=source, stdout=subprocess.PIPE, close_fds=True)
+    with selectors.DefaultSelector() as watch:
+        leader = os.pidfd_open(child.pid)
+        watch.register(leader, selectors.EVENT_READ)
+        watch.register(listener, selectors.EVENT_READ)
+        watch.register(child.stdout, selectors.EVENT_READ)
+        while child.poll() is None:
+            for key, _ in watch.select():
+                if key.fileobj is listener:
+                    try:
+                        with listener.accept()[0] as conn:
+                            serve(conn)
+                    except OSError:
+                        pass
+                elif key.fileobj is child.stdout:
+                    data = os.read(child.stdout.fileno(), 32768)
+                    if data:
+                        emit(b'O', data)
+                    else:
+                        watch.unregister(child.stdout)
+        os.set_blocking(child.stdout.fileno(), False)
+        while data := child.stdout.read(32768):
+            emit(b'O', data)
+    sys.exit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
 """
 
 
@@ -656,7 +787,7 @@ def probe(req):
             "wsl": bool(interop),
             "child_check": "import subprocess,errno\ntry: subprocess.run(['/run/astra-interop-probe.exe','/?'],timeout=3)\nexcept OSError as e: assert e.errno==errno.ENOEXEC\nelse: raise RuntimeError('descendant can execute Windows code')",
         }
-        with invocation(fixture, testing=True) as (args, fds, _):
+        with invocation(fixture, testing=True) as (args, fds, _, _):
             result = subprocess.run(
                 [*args, python, "-I", "-S", "-c", _CHECK, json.dumps(evidence_input)],
                 pass_fds=fds,
@@ -676,7 +807,7 @@ def probe(req):
 
 
 def require_live_owner():
-    # After the launch frame, only the lifetime of the owner pipe matters.
+    # Before dispatch the caller must still own its open control pipe. No user bytes flow on this pipe.
     import select
 
     if select.select([sys.stdin.fileno()], [], [], 0)[0]:
@@ -684,7 +815,7 @@ def require_live_owner():
 
 
 def apply_limits(req) -> None:
-    if sys.platform != "linux":
+    if sys.platform == "win32":
         raise OSError("Native resource limits run inside the Linux distribution")
     import resource
 
@@ -696,24 +827,41 @@ def apply_limits(req) -> None:
 def run(req):
     import select
 
-    if sys.platform != "linux":
+    if sys.platform == "win32":
         raise OSError("Run the Native controller inside the verified Linux distribution")
-    with tempfile.TemporaryFile(dir="/tmp") as user_input, invocation(req) as (argv, fds, python):
+    relay = bool(req.get("proxy_origin"))
+    with tempfile.TemporaryFile(dir="/tmp") as user_input, invocation(
+        req, relay_input=user_input if relay else None
+    ) as (argv, fds, python, _):
         kind = req["kind"]
-        if kind == "python":
-            program = [python, "-"]
+        guard = req.get("guard")
+        if guard:
+            program = [python, "-I", "-c", guard["worker"] + "\nraise SystemExit(launch(native=True))"]
+        elif kind == "python":
+            program = [python, "-I", "-"] if req.get("notebook") else [python, "-"]
         elif kind == "shell":
             program = ["/bin/bash", "--noprofile", "--norc", "-o", "pipefail", "-c", req["source"]]
         else:
             raise ValueError("Unsupported Native program")
         with contextlib.ExitStack() as stack:
-            if kind == "python":
+            if guard:
+                user_input.write(
+                    json.dumps(
+                        {
+                            "checks": guard["checks"],
+                            "kind": kind,
+                            "program": req["source"],
+                            "notebook": req.get("notebook"),
+                        }
+                    ).encode()
+                )
+            elif kind == "python":
                 user_input.write(req["source"].encode())
             user_input.seek(0)
             require_live_owner()
             child = subprocess.Popen(
                 [*argv, *program],
-                stdin=user_input,
+                stdin=None if relay else user_input,
                 cwd="/",
                 env={},
                 close_fds=True,
@@ -725,8 +873,9 @@ def run(req):
                 stack.callback(os.close, leader)
                 watch = select.poll()
                 watch.register(leader, select.POLLIN)
-                # EOF or any further input means the caller no longer owns the run.
-                watch.register(sys.stdin.fileno(), select.POLLIN)
+                # The relay consumes replies. This owner monitors hangup only,
+                # so cancellation still tears down the entire PID namespace.
+                watch.register(sys.stdin.fileno(), 0 if relay else select.POLLIN)
                 events = dict(watch.poll())
                 if leader not in events:
                     child.kill()
@@ -737,6 +886,236 @@ def run(req):
             return child.returncode if child.returncode >= 0 else 128 - child.returncode
 
 
+def _only_child(parent: int) -> Path | None:
+    try:
+        found = (Path("/proc") / str(parent) / "task" / str(parent) / "children").read_text().split()
+    except FileNotFoundError:
+        # Kernels without CONFIG_PROC_CHILDREN: find the child through its parent link.
+        found = []
+        for entry in Path("/proc").glob("[0-9]*"):
+            try:
+                fields = (entry / "stat").read_text().rpartition(")")[2].split()
+            except OSError:
+                continue
+            if len(fields) > 1 and fields[1] == str(parent):
+                found.append(entry.name)
+    return Path("/proc", found[0]) if len(found) == 1 else None
+
+
+def terminal(req) -> int:
+    if sys.platform == "win32":
+        raise OSError("Native PTY ownership runs inside the Linux distribution")
+    import base64
+    import select
+    import termios
+    import time
+
+    def emit(frame):
+        sys.stdout.buffer.write(json.dumps(frame, separators=(",", ":")).encode() + b"\n")
+        sys.stdout.buffer.flush()
+
+    with contextlib.ExitStack() as held:
+        argv, fds, _, evidence = held.enter_context(invocation(req))
+        master, slave = os.openpty()
+        held.callback(os.close, master)
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+        attrs[1] &= ~termios.ONLCR
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        r, w = os.pipe()
+        info = held.enter_context(os.fdopen(r, "rb", buffering=0))
+        with os.fdopen(slave, "rb", buffering=0), os.fdopen(w, "wb", buffering=0):
+            require_live_owner()
+            child = subprocess.Popen(
+                [argv[0], "--info-fd", str(w), *argv[1:], "/bin/bash", "--noprofile", "--norc", "--noediting", "-i"],
+                cwd="/",
+                env={},
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                pass_fds=(*fds, w),
+                preexec_fn=lambda: apply_limits(req),
+            )
+        try:
+            if not select.select([info], [], [], 6)[0]:
+                raise ValueError("Native PTY namespace identity unavailable")
+            pid = json.loads(info.read(16384))["child-pid"]
+            if type(pid) is not int or pid <= 1:
+                raise ValueError("Invalid Native PTY owner")
+            witness = open_pidfd(pid)
+            held.callback(os.close, witness)
+            deadline = time.monotonic() + 6
+            while True:
+                try:
+                    # bubblewrap's init stays PID 1 (host PID pid) and starts Bash as its only child.
+                    proc = _only_child(pid)
+                    if proc is not None:
+                        ns = os.readlink(proc / "ns/pid")
+                        if (
+                            ns != os.readlink("/proc/self/ns/pid")
+                            and (proc / "exe").samefile("/bin/bash")
+                            and not select.select([witness], [], [], 0)[0]
+                        ):
+                            break
+                except (PermissionError, FileNotFoundError, ProcessLookupError):
+                    pass  # --info-fd precedes the final kernel exec and its credentials transition.
+                if child.poll() is not None or time.monotonic() >= deadline:
+                    raise ValueError("Cannot identify the Bash process in the Native PTY namespace")
+                time.sleep(0.01)
+            emit({"ready": evidence["identity"]})
+            incoming, pending = bytearray(), bytearray()
+            os.set_blocking(master, False)
+            while child.poll() is None:
+                reads, write, _ = select.select([0, master, witness], [master] if pending else [], [], 2)
+                if witness in reads:
+                    break
+                if master in write:
+                    del pending[: os.write(master, pending[:4096])]
+                if master in reads:
+                    try:
+                        output = os.read(master, 8192)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not output:
+                        break
+                    emit({"output": base64.b64encode(output).decode()})
+                if 0 in reads:
+                    data = os.read(0, 65536)
+                    if not data:
+                        break
+                    incoming.extend(data)
+                    if len(incoming) > 2 * 1024 * 1024:
+                        raise ValueError("Oversized Native PTY frame")
+                    while b"\n" in incoming:
+                        raw, _, rest = incoming.partition(b"\n")
+                        incoming = bytearray(rest)
+                        frame = json.loads(raw)
+                        if set(frame) == {"input"}:
+                            pending.extend(base64.b64decode(frame["input"], validate=True))
+                            if len(pending) > 2 * 1024 * 1024:
+                                raise ValueError("Native PTY input budget exceeded")
+                        elif set(frame) == {"query"} and isinstance(frame["query"], str):
+                            if (
+                                os.readlink(proc / "ns/pid") != ns
+                                or Path(os.readlink(proc / "exe")).resolve() != Path("/bin/bash").resolve()
+                            ):
+                                raise ValueError("Native PTY process no longer owns the shell")
+                            cwd = os.readlink(proc / "cwd")
+                            if (
+                                not cwd.startswith("/")
+                                or cwd.endswith(" (deleted)")
+                                or select.select([witness], [], [], 0)[0]
+                            ):
+                                raise ValueError("Native PTY workdir is stale")
+                            emit({"query": frame["query"], "cwd": cwd})
+                        else:
+                            raise ValueError("Invalid Native PTY control message")
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+    return 0
+
+
+def ptc(req) -> int:
+    """Relay a Native program's raw PTC pipes over the live owner's control pipe."""
+    if sys.platform == "win32":
+        raise OSError("Native PTC ownership runs inside the Linux distribution")
+    import base64
+    import select
+
+    def emit(frame):
+        sys.stdout.buffer.write(json.dumps(frame, separators=(",", ":")).encode() + b"\n")
+        sys.stdout.buffer.flush()
+
+    frame_limit = 8 * 1024 * 1024
+    with contextlib.ExitStack() as held:
+        argv, fds, python, evidence = held.enter_context(invocation(req))
+        require_live_owner()
+        child = subprocess.Popen(
+            [*argv, python, "-c", req["wrapper"]],
+            cwd="/",
+            env={},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+            pass_fds=fds,
+            preexec_fn=lambda: apply_limits(req),
+        )
+        assert child.stdin is not None and child.stderr is not None
+        sink, source = held.enter_context(child.stdin), held.enter_context(child.stderr)
+        sink_fd, source_fd = sink.fileno(), source.fileno()
+        try:
+            witness = open_pidfd(child.pid)
+            held.callback(os.close, witness)
+            os.set_blocking(sink_fd, False)
+            os.set_blocking(source_fd, False)
+            emit({"ready": evidence["identity"]})
+            incoming, pending = bytearray(), bytearray()
+            stdin_eof, exited, output_open = False, False, True
+            while not exited or output_open:
+                reads = [0]
+                if not exited:
+                    reads.append(witness)
+                if output_open:
+                    reads.append(source_fd)
+                writes = [sink_fd] if pending and not sink.closed else []
+                ready, writable, _ = select.select(reads, writes, [])
+                if 0 in ready:
+                    data = os.read(0, 65536)
+                    if not data:
+                        # Loss of the controller pipe revokes the owner.
+                        return 0
+                    incoming.extend(data)
+                    while b"\n" in incoming:
+                        raw, _, rest = incoming.partition(b"\n")
+                        incoming = bytearray(rest)
+                        if len(raw) > frame_limit:
+                            raise ValueError("Oversized Native PTC frame")
+                        frame = json.loads(raw)
+                        if not isinstance(frame, dict) or stdin_eof:
+                            raise ValueError("Invalid Native PTC control frame")
+                        if set(frame) == {"input"} and isinstance(frame["input"], str):
+                            if not sink.closed:
+                                pending.extend(base64.b64decode(frame["input"], validate=True))
+                                if len(pending) > frame_limit:
+                                    raise ValueError("Native PTC input budget exceeded")
+                        elif frame == {"eof": True}:
+                            stdin_eof = True
+                        else:
+                            raise ValueError("Invalid Native PTC control frame")
+                    if len(incoming) > frame_limit:
+                        raise ValueError("Oversized Native PTC frame")
+                if witness in ready:
+                    exited = True
+                    sink.close()
+                if sink_fd in writable and not sink.closed:
+                    try:
+                        del pending[:os.write(sink_fd, pending)]
+                    except BlockingIOError:
+                        pass
+                    except BrokenPipeError:
+                        sink.close()
+                if stdin_eof and not pending and not sink.closed:
+                    sink.close()
+                if source_fd in ready:
+                    data = os.read(source_fd, 32768)
+                    if data:
+                        emit({"stderr": base64.b64encode(data).decode("ascii")})
+                    else:
+                        output_open = False
+            code = child.wait()
+            emit({"exit": code if code >= 0 else 128 - code})
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+    return 0
+
+
 def windows_git_path(path, distro):
     value = subprocess.check_output(
         ["/usr/bin/wslpath", "-a", "-w", str(path)], stdin=subprocess.DEVNULL, text=True, timeout=4
@@ -744,6 +1123,34 @@ def windows_git_path(path, distro):
     if Path(wsl_path(value, distro)).resolve() != Path(path).resolve():
         raise ValueError("Cannot round trip the distro Git directory")
     return value
+
+
+def delegate_git(work, distro, args, stdin, command_for):
+    # Links written by Win32 Git contain host spellings that distro Git cannot use.
+    # Make and inspect the worktree with the same trusted Git as the sandbox.
+    command, env = command_for(work)
+    if not args:
+        return b""
+    if args[0] == "worktree":
+        if not (
+            len(args) == 5
+            and args[1:3] == ["add", "--detach"]
+            and args[4] == "HEAD"
+            or len(args) == 3
+            and args[1] == "remove"
+        ):
+            raise ValueError("Unexpected Native worktree operation")
+        n = 3 if args[1] == "add" else 2
+        args[n] = wsl_path(args[n], distro)
+    elif args[0] not in {"rev-parse", "status", "ls-files", "reflog", "rev-list", "update-ref", "for-each-ref"}:
+        raise ValueError("Unexpected Native Delegate Git command")
+    result = subprocess.run([*command, *args], env=env, input=(stdin or "").encode(), capture_output=True, timeout=30)
+    if result.returncode:
+        raise ValueError("Native Git: " + result.stderr.decode(errors="replace")[-400:])
+    if args[0] == "rev-parse" and args[-1] in {"--show-toplevel", "--absolute-git-dir", "--git-common-dir"}:
+        path = Path(os.fsdecode(result.stdout.removesuffix(b"\n")))
+        return (windows_git_path(path, distro) + "\n").encode()
+    return result.stdout
 
 
 def _git_snapshot(reads, protect, distro):
@@ -846,8 +1253,20 @@ def main():
         return _serve_verification(req)
     if req["op"] in {"git", "git-worktrees", "inspect"}:
         print(json.dumps(_verification(req)))
+    elif req["op"] == "delegate-git":
+        distro, _ = _wsl_evidence(req["distro"])
+        work = Path(wsl_path(req["workspace"], distro))
+        sys.stdout.buffer.write(
+            delegate_git(work, distro, req["args"], req["stdin"], globals()["guest_delegate_command"])
+        )
     elif req["op"] == "probe":
         print(json.dumps(probe(req)))
+    elif req["op"] in {"terminal", "ptc"}:
+        try:
+            return ptc(req) if req["op"] == "ptc" else terminal(req)
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(json.dumps({"error": str(exc)[:500]}), flush=True)
+            return 125
     elif req["op"] == "run":
         return run(req)
     else:

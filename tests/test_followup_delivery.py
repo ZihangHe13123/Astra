@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import contextvars
 import json
 import os
 import time
@@ -43,7 +44,8 @@ def fire(store, now=NOW):
 
 def deliver(store, now=NOW):
     saved, desktop = [], []
-    context = SimpleNamespace(add_assistant=saved.append, save_async=AsyncMock())
+    context = SimpleNamespace(add_assistant=saved.append, add_assistant_raw=lambda m: saved.append(m["content"]),
+                              messages=[], save_async=AsyncMock())
     delivery = JobDelivery(store.jobs, desktop=desktop.append, weixin=None,
                            thread=thread_recorder(SimpleNamespace(context=context), asyncio.Lock(), lambda _: None))
     asyncio.run(delivery.deliver_due(now=now))
@@ -247,11 +249,14 @@ def test_window_launcher_sets_and_restores_provenance_for_each_turn(store, tmp_p
                                                           session_scope=session),
                                                 SimpleNamespace(config=SimpleNamespace(connection_required=False)))
     mode = SimpleNamespace(active=False)
-    ns = dict(vars(backend), _window=lambda: view, _stream_reply=stream, _response_head_current=lambda: True,
+    ns = dict(vars(backend), channel_host=True, personal_thread=True,
+              _window=lambda: view, _stream_reply=stream, _response_head_current=lambda: True,
               _response_regenerating=False, _task_tracking_enabled=lambda: False, _send=Mock(), agent=Mock(),
               agent_holder={}, task_store=None, question_broker=Mock(queued_request_ids=[]), question_followups=set(),
               work_turn={}, bar_mode=mode, minimal_mode=mode, local_mode=mode, _settle_steering=Mock(),
-              _start_waiting_input=Mock())
+              _start_waiting_input=Mock(),
+              # _main's own per-turn flag: whether the person started this turn.
+              interactive_turn=contextvars.ContextVar("interactive_turn", default=False))
     start, task = window_launcher(ns)
     async def run():
         # A synthetic turn scheduled from a human turn must not inherit that turn's privilege.

@@ -456,7 +456,7 @@ def test_native_long_chinese_recall_has_evidence_within_source_deadline(producti
 def test_warm_semantic_search_over_5000_vectors_stays_bounded(monkeypatch, production_fixture, tmp_path):
     """Fixed 4096-D vectors measure search/revalidation only, not model quality."""
     pytest.importorskip("numpy")
-    from agent.runtime.context_index import embedder, semantic_index
+    from agent.runtime.context_index import embedder
     from agent.runtime.context_index.query import plan_query
     from agent.runtime.context_index.query_embedding import QueryEmbedding, current_embedding
     from agent.runtime.context_index.semantic_index import rebuild_source, read_snapshot
@@ -470,18 +470,16 @@ def test_warm_semantic_search_over_5000_vectors_stays_bounded(monkeypatch, produ
     monkeypatch.setattr(embedder, "ready_embedder", lambda: encoder)
     session_db, _ = production_fixture
     vectors = tmp_path / "vectors.db"
-    report = rebuild_source(session_db, vectors, "session", backend=encoder)
-    assert report["encoded"] == 5000
-    # Populate the immutable cache before measuring warm search. Loading the
-    # entire 4096-D fixture is setup, not one of the interactive queries below;
-    # cold-load latency has its own benchmark. Restore the real reader/deadline
-    # before all timed rounds instead of spending their 75 ms budget on setup.
-    open_readonly = semantic_index.open_readonly
-    with monkeypatch.context() as warmup:
-        warmup.setattr(semantic_index, "open_readonly",
-                      lambda path, **_kwargs: open_readonly(path, deadline_ms=10_000))
-        rows, _ = read_snapshot(vectors, "session", session_db)
-    assert len(rows) == 5000
+    # Keep the full session archive but only encode the recommendation window.
+    vector_count = 5_000
+    report = rebuild_source(session_db, vectors, "session", backend=encoder, max_encode=vector_count)
+    assert report["retained"] == 100_000
+    assert report["encoded"] == vector_count
+    assert report["pending"] == report["retained"] - vector_count
+    # Only the untimed cache fill gets the longer deadline.
+    rows, matrix = read_snapshot(vectors, "session", session_db, deadline_ms=10_000)
+    assert len(rows) == vector_count
+    assert matrix.shape == (vector_count, 4096)
     reader = SemanticReader(session_db, vectors)
     plan = plan_query("换一种说法寻找相关历史", _NOW)
     durations = []
@@ -495,7 +493,7 @@ def test_warm_semantic_search_over_5000_vectors_stays_bounded(monkeypatch, produ
         finally:
             current_embedding.reset(token)
     p95 = sorted(durations)[math.ceil(len(durations) * 0.95) - 1]
-    print(f"Semantic search: vectors=5000 dim=4096 nonempty=30/30 p95={p95:.2f}ms")
+    print(f"Semantic search: vectors={len(rows)} dim={matrix.shape[1]} nonempty={len(durations)}/30 p95={p95:.2f}ms")
     assert p95 <= 75.0
 
 

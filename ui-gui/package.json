@@ -12,7 +12,7 @@
     "typecheck": "tsc --noEmit",
     "start": "electron .",
     "test": "tsx --test tests/*.test.ts",
-    "test:e2e": "node tests/smoke.mjs"
+    "test:e2e": "node tests/smoke.mjs && node tests/personal-native-smoke.mjs"
   },
   "dependencies": {
     "@astra/ui-core": "file:../ui-core",

@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 from .learning import LearningStore
@@ -53,8 +54,8 @@ def migrate_legacy(store: LearningStore, learned: LearnedSkills) -> dict:
         # A consistent, private backup includes the source's committed WAL data.
         backup = learned._state_path(learned.home / "legacy-backups" / (uuid.uuid4().hex + ".db"))
         backup.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(store.path.resolve().as_uri() + "?mode=ro", uri=True) as source:
-            with sqlite3.connect(backup) as target:
+        with closing(sqlite3.connect(store.path.resolve().as_uri() + "?mode=ro", uri=True)) as source:
+            with closing(sqlite3.connect(backup)) as target:
                 source.backup(target)
                 target.row_factory = sqlite3.Row
                 pending = [LearningStore._decode(row) for row in target.execute(

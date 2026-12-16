@@ -26,8 +26,12 @@ Open the displayed `https://auth.openai.com/codex/device` address, enter the
 one-time code and approve the login. Then start Astra and choose
 **ChatGPT / Codex** in `/model`. The model list comes from your account's catalog.
 Signing in saves the connection; selecting a model saves your startup default.
-Accounts with GPT-6.2 access can select `codex::gpt-6.2-sol` or
-`codex::gpt-6.2-astra`. Refreshing the catalog does not switch models.
+
+To use GPT-6.3 Astra, select `codex::gpt-6.3-astra` in `/model` if your account
+lists it. GPT-6.2 Astra and Sol remain selectable when listed. If the terminal
+still shows the previous catalog after an update, restart Astra and run
+`/model-refresh codex`. In the desktop app, refresh **ChatGPT / Codex** under
+connection status. Refreshing the catalog keeps your current model and startup default.
 
 Sign in separately on each computer. `astra update` preserves the current
 installation's credentials but does not sign in or copy a login from another
@@ -64,7 +68,7 @@ label **推理摘要**. Use Astra's existing thinking visibility control to show
 hide them. A model may provide no summary; Astra does not fabricate one or claim
 to display private reasoning.
 
-`/mode low`, `/mode high` and `/mode max` set supported reasoning effort.
+`/effort low`, `/effort high` and `/effort max` set supported reasoning effort.
 `max` uses the highest effort advertised for the selected model that the Codex
 endpoint accepts. An unsupported explicit effort reports an error rather than
 silently substituting another.

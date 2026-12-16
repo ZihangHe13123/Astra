@@ -16,7 +16,8 @@ from time import perf_counter
 
 from ..memory import MemoryStore
 from ..memory_records import MemoryRecordRepository, holds_at, instant
-from .models import MemoryChainNote
+from ..wiki.read import logical_id
+from .models import MemoryChainNote, WikiCitationNote
 from .record_source import _eligible_metadata, _epoch, _revision, searchable_record
 from .sqlite_reader import database_error_category, open_readonly_with_deadline, remaining_read_ms
 from .workspace import WorkspaceIdentity
@@ -41,6 +42,7 @@ def log_source_error(entry: str, exc: Exception) -> None:
 class ChainResult:
     notes: dict[int, tuple[MemoryChainNote, ...]] = field(default_factory=dict)
     counts: Counter[str] = field(default_factory=Counter)
+    wiki_pages: dict[int, tuple[WikiCitationNote, ...]] = field(default_factory=dict)
 
 
 def _ineligible(row: sqlite3.Row, workspace: WorkspaceIdentity, cutoff: float) -> str:
@@ -70,42 +72,86 @@ class ChainReader:
     workspace: WorkspaceIdentity
     now: datetime
 
-    def resolve(self, message_ids: Iterable[int], budget_ms: int) -> ChainResult:
+    def resolve(
+        self, message_ids: Iterable[int], budget_ms: int, *, include_wiki: bool = True,
+        memory_message_ids: Iterable[int] | None = None,
+    ) -> ChainResult:
         ids = tuple(dict.fromkeys(n for n in message_ids if type(n) is int and n > 0))
         if not ids:
             return ChainResult()
+        memory_ids = ids if memory_message_ids is None else tuple(
+            dict.fromkeys(n for n in memory_message_ids if type(n) is int and n > 0)
+        )
         deadline = perf_counter() + budget_ms / 1000
         try:
-            keys = {f"archive:{n}": n for n in ids}
+            keys = {f"archive:{n}": n for n in memory_ids}
             with open_readonly_with_deadline(self.memory_path, remaining_read_ms(deadline), register_window=False) as (
                 db,
                 _,
             ):
                 db.execute("BEGIN")
                 roots = db.execute(
-                    "SELECT * FROM memory_records WHERE source_message_id <> '' "
+                    "SELECT * FROM memory_records WHERE kind != 'page' AND source_message_id <> '' "
                     "AND source_message_id IN (SELECT value FROM json_each(?)) ORDER BY id",
                     (json.dumps(list(keys)),),
-                ).fetchall()
-                with open_readonly_with_deadline(
-                    self.archive_path, remaining_read_ms(deadline), register_window=False
-                ) as (archive, _):
-                    anchors = {
-                        r["id"]: (r["origin"], r["timestamp"])
-                        for r in archive.execute(
-                            "SELECT m.id, m.timestamp, coalesce(s.source_session_key,s.id) AS origin FROM messages m "
-                            "JOIN sessions s ON s.id=m.session_id WHERE m.role='user' AND m.timestamp<=? "
-                            "AND m.id IN (SELECT value FROM json_each(?))",
-                            (self.now.timestamp(), json.dumps(ids)),
-                        )
-                    }
-                result = self._records(db, roots, keys, anchors, deadline)
-                remaining_read_ms(deadline)
+                ).fetchall() if keys else []
+                anchors = {}
+                if keys:
+                    with open_readonly_with_deadline(
+                        self.archive_path, remaining_read_ms(deadline), register_window=False
+                    ) as (archive, _):
+                        anchors = {
+                            r["id"]: (r["origin"], r["timestamp"])
+                            for r in archive.execute(
+                                "SELECT m.id, m.timestamp, coalesce(s.source_session_key,s.id) AS origin FROM messages m "
+                                "JOIN sessions s ON s.id=m.session_id WHERE m.role='user' AND m.timestamp<=? "
+                                "AND m.id IN (SELECT value FROM json_each(?))",
+                                (self.now.timestamp(), json.dumps(memory_ids)),
+                            )
+                        }
+                result = self._records(db, roots, keys, anchors, deadline) if keys else ChainResult()
+                if include_wiki:
+                    try:
+                        remaining_read_ms(deadline)
+                        result.wiki_pages = self._wiki_pages(db, ids, deadline)
+                    except (TimeoutError, sqlite3.DatabaseError, OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+                        log_source_error("wiki citation", exc)
+                        result.wiki_pages = {}
+                        result.counts["source_error"] += 1
+                else:
+                    remaining_read_ms(deadline)
                 return result
         except FileNotFoundError:
             return ChainResult(counts=Counter({"absent": 1}))
         except (TimeoutError, sqlite3.DatabaseError, OSError, ValueError, TypeError, OverflowError) as exc:
             return ChainResult(counts=Counter({database_error_category(exc): 1}))
+
+    def _wiki_pages(
+        self, db: sqlite3.Connection, ids: tuple[int, ...], deadline: float,
+    ) -> dict[int, tuple[WikiCitationNote, ...]]:
+        found: dict[int, list[tuple[float, WikiCitationNote]]] = defaultdict(list)
+        cutoff = self.now.timestamp()
+        try:
+            rows = db.execute(
+                "SELECT c.archive_message_id, r.* FROM wiki_citations c "
+                "JOIN memory_records r ON r.id=c.page_id "
+                "WHERE r.kind='page' AND r.status='active' AND c.archive_message_id IN (SELECT value FROM json_each(?))",
+                (json.dumps(ids),),
+            )
+            for row in rows:
+                remaining_read_ms(deadline)
+                if searchable_record(row, self.workspace, cutoff, pages_only=True):
+                    metadata = json.loads(row["metadata_json"])
+                    note = WikiCitationNote(logical_id(metadata), metadata["title"])
+                    found[row["archive_message_id"]].append((instant(row["valid_from"]), note))
+        except sqlite3.OperationalError as exc:
+            if "no such table: wiki_citations" not in str(exc):
+                raise
+        remaining_read_ms(deadline)
+        return {
+            mid: tuple(note for _, note in sorted(pages, key=lambda x: (-x[0], int(x[1].page[1:])))[:2])
+            for mid, pages in found.items()
+        }
 
     def _records(
         self,
@@ -147,7 +193,7 @@ class ChainReader:
             remaining_read_ms(deadline)
             seen.update(frontier)
             found = db.execute(
-                "SELECT * FROM memory_records WHERE supersedes_id IN (SELECT value FROM json_each(?))",
+                "SELECT * FROM memory_records WHERE kind != 'page' AND supersedes_id IN (SELECT value FROM json_each(?))",
                 (json.dumps(sorted(frontier)),),
             ).fetchall()
             for row in found:
@@ -200,9 +246,9 @@ class ChainReader:
         return 0, None, "broken_chain"
 
 
-def opened_lines(notes: Iterable[MemoryChainNote]) -> list[str]:
+def opened_lines(notes: Iterable[MemoryChainNote], pages: Iterable[WikiCitationNote] = ()) -> list[str]:
     return [
         f"↳ A memory saved from this message changed on {note.date}; since then: {note.summary} (#{note.memory_id[:8]}). "
         "It covers only that memory; earlier times are unaffected."
         for note in notes
-    ]
+    ] + [f"↳ In wiki page #{note.page} 「{note.title}」." for note in pages]

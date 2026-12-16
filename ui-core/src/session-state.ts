@@ -14,7 +14,7 @@ import { earlierTaskEvent, taskStartOf, terminalTaskStatus, unscopedDoneDuringTa
 export type UIEvent = { type: string; [key: string]: any };
 export type Message = {
   id: string; role: string; content: string; timestamp?: number; pending?: boolean;
-  reasoning_content?: string;
+  reasoning_content?: string; localOnly?: boolean; unread?: boolean;
   /** A routine compaction receipt can be shown with tool activity. Warnings stay visible. */
   completedCompaction?: boolean;
   stream_id?: string; source_ref?: { index: number; digest: string };
@@ -77,7 +77,9 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
     state.serial++;
     state.messages = [...state.messages, { id: id || `${state.id}:${state.serial}`, role, content,
       timestamp: typeof event.timestamp === "number" ? event.timestamp : Date.now() / 1000,
+      ...(event.type === "approval_shadow_status" ? { localOnly: true } : {}),
       ...(event.type === "context_compaction" && event.status === "completed" && !compactionOverTarget(event as ContextCompactionEvent) ? { completedCompaction: true } : {}),
+      ...(event.type === "job_result" && event.personal_result ? { unread: !event.already_read } : {}),
       ...(event.stream_id ? { stream_id: event.stream_id } : {}) }];
   };
   const notice = () => { state.notices = [...state.notices, event].slice(-200); };
@@ -175,6 +177,7 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       state.messages = (event.messages || []).map((m: UIEvent, i: number) => ({
         id: m.id || `history:${event.session_id}:${i}`, role: m.role, content: textContent(m.content), timestamp: m.timestamp,
         ...(m.source_ref ? { source_ref: m.source_ref } : {}),
+        ...(m.unread && m.id?.startsWith("followup:") ? { unread: true } : {}),
         ...(m.role === "assistant" && typeof m.reasoning_content === "string" && m.reasoning_content.trim()
           ? { reasoning_content: m.reasoning_content } : {}),
       }));
@@ -314,12 +317,31 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
     // Background work ended after the reply: the turn Astra starts for it, or why it waits for the user.
     case "background_wakeup": append("system", event.message); break;
     // Saved memories as they change, and which ones a turn brought back.
-    case "memory_notice": append("system", memoryNoticeText(event)); break;
+    case "memory_notice": {
+      // Keep the live message at the tail so the next provider chunk extends the same message.
+      const live = event.event === "wiki_command" && state.stream ? state.messages.at(-1) : undefined;
+      if (live && live.id === state.stream) {
+        state.messages = state.messages.slice(0, -1);
+        append("system", memoryNoticeText(event));
+        state.messages = [...state.messages, live];
+      } else append("system", memoryNoticeText(event));
+      break;
+    }
     case "memory_recall": append("system", memoryRecallText(event)); break;
     // Over today's budget: said once a day, in whichever conversation crossed it.
     case "usage_notice": append("system", event.message); break;
     // A scheduled job's result joined the personal thread as Astra's own message, worded as the backend keeps it.
-    case "job_result": append("assistant", `【${event.title}】\n${event.text}`); break;
+    case "job_result": {
+      if (!event.personal_result) append("assistant", `【${event.title}】\n${event.text}`);
+      else {
+        const id = `followup:${event.run_id}`;
+        if (!state.messages.some(m => m.id === id)) append("assistant", event.text, id);
+      }
+      break;
+    }
+    case "personal_result_read":
+      state.messages = state.messages.map(m => m.id === `followup:${event.run_id}` ? { ...m, unread: false } : m);
+      break;
     case "yolo_status":
       state.approvalTier = approvalTierFromStatus({ tier: event.tier, yolo: event.yolo });
       state.info = { ...state.info, yolo_status: event };

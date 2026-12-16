@@ -21,8 +21,10 @@ from agent.runtime.session_store import SessionStore
 from test_backend_task_protocol import (
     _ApprovalOpenAIHandler, _start_question_protocol_backend, _stop_protocol_backend,
 )
-from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP, BOT_ID, BOT_TOKEN, OWNER, FakeIlink
+from turn_fixture import wait_for_completed_task
+from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP, BOT_ID, BOT_TOKEN, OWNER, FakeIlink, wait_for_weixin_turn
 
+WRITE_REQUEST = "write the fixture"
 
 # Observe the database from inside the registered tool, before its first side effect.
 # The transport, approval handler, SQLite commit, registry and tool are otherwise real.
@@ -144,9 +146,9 @@ def running_backend(root, *, channel=False, channel_timeout=0.5, deferred_check=
         )
         wait(lambda e: e.get("type") == "model_info", timeout=35)
         if ilink:
-            ilink.inbound.put(ilink.text_message("write the fixture", context_token="fixture", message_id="req"))
+            ilink.inbound.put(ilink.text_message(WRITE_REQUEST, context_token="fixture", message_id="req"))
         else:
-            _send(proc, {"type": "message", "text": "write the fixture"})
+            _send(proc, {"type": "message", "text": WRITE_REQUEST})
         card = {} if storage_unavailable else wait(lambda e: e.get("type") == "tool_approval_request", timeout=35)
         yield SimpleNamespace(proc=proc, wait=wait, seen=seen, db=db, trace=trace, target=server.target_path,
                               card=card, ilink=ilink, rid=card.get("request_id"), sessions=root / "sessions",
@@ -255,6 +257,8 @@ def test_closed_row_does_not_reach_tool_and_audits_late_answer(tmp_path):
         assert len(rejected) == 1 and rejected[0]["call_id"] == run.card["call_id"]
         if not any(e.get("type") == "done" for e in run.seen):
             run.wait(lambda e: e.get("type") == "done")
+        task_id, = (e["task"]["id"] for e in run.seen if e.get("type") == "task_started")
+        wait_for_completed_task(run.seen, run.wait, task_id)
         message, = agent_tool_messages(run, "approval_owner_fixture")
         assert "Error code: approval_already_closed" in message
 
@@ -301,12 +305,8 @@ def test_channel_deadline_and_manual_decision_are_distinct(tmp_path, choice):
                 assert (saved.state, saved.decision, saved.decision_source) == ("denied", "deny", "weixin")
             assert not run.target.exists() and not invocations(run)
 
-        # Let the channel finish its turn before stopping the fixture backend. A registry
-        # return alone does not show which result reached canonical conversation history.
-        deadline = time.monotonic() + 10
-        while "saved" not in run.ilink.replies_to(OWNER) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert "saved" in run.ilink.replies_to(OWNER)
+        wait_chat(run, lambda texts: "saved" in texts, timeout=10)
+        wait_for_weixin_turn(tmp_path / "tasks.db", origin, WRITE_REQUEST)
         message, = agent_tool_messages(run, origin)
         if choice == "once":
             assert message.startswith("[Tool result: write_file | status: success]")
@@ -574,13 +574,15 @@ def test_plain_words_after_human_resolution_reach_channel_model(tmp_path, surfac
         terminal = row(run)
         initial_calls = run.server.call_number
         # Both phrases are ordinary messages after the model has reported the result.
-        for number, word in enumerate(("好的", "不"), start=1):
+        followups = ["好的", "不"]
+        for number, word in enumerate(followups, start=1):
             run.ilink.inbound.put(run.ilink.text_message(word, message_id=f"chat-{number}"))
             wait_chat(run, lambda texts, n=number: texts.count("saved") == n + 1 or any("这张审批已经结束" in t for t in texts))
             assert not any("这张审批已经结束" in t for t in run.ilink.replies_to(OWNER))
         assert run.server.call_number == initial_calls + 2
+        wait_for_weixin_turn(tmp_path / "tasks.db", record.session_id, followups[-1])
         history = SessionStore(run.sessions / f"{record.session_id}.json").load(readonly=True)["messages"]
-        assert [m["content"] for m in history if m["role"] == "user"][-2:] == ["好的", "不"]
+        assert [m["content"] for m in history if m["role"] == "user"][-2:] == followups
         events = approval_audit(run, record.session_id)
         assert [e["type"] for e in events] == ["approval_asked", "approval_decided"]
         assert row(run) == terminal and len(invocations(run)) == int(choice == "once") and not run.grants.exists()
@@ -775,6 +777,7 @@ def test_old_and_new_backends_share_inbox_without_releasing_orphaned_call(tmp_pa
             result = tool_result(run)
             assert result["code"] == result["error_type"] == "approval_already_closed"
             wait_chat(run, lambda texts: "saved" in texts)
+            wait_for_weixin_turn(tmp_path / "tasks.db", session, WRITE_REQUEST)
             message, = agent_tool_messages(run, session)
             assert "Error code: approval_already_closed" in message
             assert row(run) == before and not invocations(run) and not run.target.exists() and not run.grants.exists()

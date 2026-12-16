@@ -247,13 +247,14 @@ def test_direct_backend_registers_before_loading_optional_runtime(source, monkey
     assert active_instances(inst) == []
 
 
-def test_inherited_git_values_survive_backend_startup(tmp_path):
+@pytest.mark.parametrize("operation", ["backend", "replay"])
+def test_inherited_git_values_survive_backend_and_replay(tmp_path, operation):
     root = tmp_path / "source"
     write_source(root)
     # Pass empty values in the process creation block. On Windows, assigning
     # an empty string via os.environ can itself delete the native variable.
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT="3",
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT="3", ASTRA_EVAL_EMPTY="",
                GIT_CONFIG_KEY_0="test.first", GIT_CONFIG_VALUE_0="",
                GIT_CONFIG_KEY_1="test.middle", GIT_CONFIG_VALUE_1="nonempty",
                GIT_CONFIG_KEY_2="test.first", GIT_CONFIG_VALUE_2="")
@@ -275,12 +276,24 @@ def audit(event, args):
     if event in ('os.putenv', 'os.unsetenv') and os.fsdecode(args[0]).upper().startswith('GIT_CONFIG_'):
         touched.append(event)
 sys.addaudithook(audit)
-lease = locking.protect_backend(discover(root))
-lease.close()
+if sys.argv[2] == "backend":
+    lease = locking.protect_backend(discover(root))
+    lease.close()
+else:
+    from agent.evals.environment import temporary_environment
+    try:
+        with temporary_environment({"ASTRA_EVAL_EMPTY": "outer"}):
+            with temporary_environment({"ASTRA_EVAL_EMPTY": "inner"}):
+                assert os.environ["ASTRA_EVAL_EMPTY"] == "inner"
+            assert os.environ["ASTRA_EVAL_EMPTY"] == "outer"
+            raise RuntimeError("fixture")
+    except RuntimeError as exc:
+        assert str(exc) == "fixture"
+    subprocess.run([sys.executable, "-c", "import os; assert os.environ['ASTRA_EVAL_EMPTY'] == ''"], check=True)
 assert not touched, touched
 assert observed() == before
 """
-    subprocess.run([sys.executable, "-c", script, str(root)], cwd=ROOT, env=env, check=True)
+    subprocess.run([sys.executable, "-c", script, str(root), operation], cwd=ROOT, env=env, check=True)
 
 
 def test_runtime_registration_does_not_wait_for_slow_git_and_still_blocks_updates(source, tmp_path):

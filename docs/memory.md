@@ -131,6 +131,11 @@ are sent as written. A project memory is revised or forgotten only on your
 messages from that project. A new project memory needs messages from one project
 and is never saved from a conversation outside any project. A fact counts as
 already saved only if a memory that applies where it would be saved says it.
+
+If the model request fails or its reply cannot be read, all windows using the
+same memory database wait 30 minutes before retrying automatically. The review
+cursor stays in place. You can retry sooner with `/memory consolidation now`.
+
 A notice says how many are waiting. `/memory proposals` lists them, `/memory accept <n|all>` applies them
 as ordinary saved-memory changes with that message as the source, and
 `/memory dismiss <n|all>` drops them. In the terminal menu, each waiting
@@ -145,9 +150,12 @@ endpoints require separate consent for the displayed destination.
 `/memory consolidation` shows its host, destination ID and the full
 `/memory consolidation allow <destination_id>` command. Selecting another model at
 the same destination retains consent. A different destination requires consent
-again. Use `/memory consolidation revoke` to withdraw it. Astra checks consent
-again before handing each batch to the client. A request already handed off
-can continue through the provider's transport.
+again. Use `/memory consolidation revoke` to withdraw it. Astra rechecks
+permission just before each HTTP request for a memory review, including
+retries with adjusted model settings. Revoking permission stops requests
+that are still waiting to be sent. Granting permission again lets a new review
+start. It does not resume the old one. A request already handed to the network
+can still complete, and Astra can use its reply under the current review mode.
 Local endpoints at `localhost`, `127.0.0.1` and `::1` need no separate consent.
 A local endpoint may forward through a proxy. Inference and data may leave
 this computer. The Codex and Claude Code subscription routes are unavailable
@@ -184,8 +192,11 @@ always take precedence over recalled records.
 ## On-demand history and learned skills
 
 The model can use `session_search` to find earlier conversations, fixes and
-environment observations when relevant. Archives persist after the terminal
-closes. They are not copied into always-visible memory. See
+environment observations when relevant. If no message contains all the query
+words, the tool may show earlier conversations with the closest meaning
+(set `ASTRA_SESSION_SEARCH_MODE=legacy` for the original word search).
+Archives persist after the terminal closes. They are not copied into
+always-visible memory. See
 [local history retrieval](local-history-retrieval.md) for filters,
 bounded expansion and stale-evidence handling.
 
@@ -245,6 +256,9 @@ under `skipped`) nor deleted (the wipe lists it under `failed`). The zip is writ
 into place, so a link at that name is replaced, never written through.
 
 ## Memory commands
+
+If a Wiki merge skipped operations while no digests are pending, check with `/memory wiki recover --dry-run` first.
+See [checking, selective recovery and rollback](memory-wiki-recovery.md).
 
 ```text
 /memory

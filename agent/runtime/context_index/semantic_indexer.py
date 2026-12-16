@@ -10,7 +10,7 @@ from pathlib import Path
 from collections.abc import Callable
 
 from ..instance_lock import InstanceAlreadyRunning, InstanceLock
-from . import embedder
+from . import embedder, semantic_index
 from .semantic_index import file_version, rebuild_source, warm_snapshot
 from .vector_index import default_vectors_db_path
 
@@ -104,8 +104,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-encode", type=int, default=128, help="per-source encoding cap; rerun to continue")
     parser.add_argument("--rebuild", action="store_true")
     args = parser.parse_args(argv)
-    if not 1 <= args.max_encode <= 5000:
-        parser.error("--max-encode must be between 1 and 5000")
+    if not 1 <= args.max_encode <= semantic_index.SESSION_INDEX_LIMIT:
+        parser.error(f"--max-encode must be between 1 and {semantic_index.SESSION_INDEX_LIMIT}")
     report = {}
     for source, path in (("session", args.sessions_db), ("memory", args.memory_db)):
         if args.source not in ("all", source):

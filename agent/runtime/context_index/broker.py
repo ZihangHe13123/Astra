@@ -14,6 +14,7 @@ from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
 from collections.abc import Callable, Sequence
+from functools import partial
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -29,16 +30,16 @@ from .models import (
     SourceResult,
 )
 from .ranking import ContextHandleRegistry, INDEX_TOKEN_BUDGET, render_selection, _normalized
-from .selection import fusion_path, merge_source_hits, select_rows
+from .selection import fusion_path, merge_source_hits, rank_pages, select_rows
 from .query import DEFAULT_MAX_ITEMS, QueryPlan, plan_query
-from .diagnostics import CHANNELS, ERROR_CATEGORIES, format_retrieval_strategy, trace_metadata
+from .diagnostics import CHANNELS as _BASE_CHANNELS, ERROR_CATEGORIES, format_retrieval_strategy, trace_metadata
 from .retrieval_config import RetrievalConfig, RetrievalStrategy, resolve_retrieval_config
-from .record_source import RecordSource
+from .record_source import RecordSource, has_active_pages
 from . import memory_chains
 from .session_source import SessionRecommendationSource, _public_summary
 from .feedback import FeedbackStore, item_key, scope_key, OUTCOMES
 from ..token_estimator import estimate_value_tokens
-from ..tool_execution import PartialResult
+from ..tool_execution import OutsideContentResult, PartialResult
 from .workspace import WorkspaceIdentity
 from .semantic_reader import SemanticReader
 from .query_embedding import QueryEmbedding, current_embedding, query_encoding_input
@@ -54,6 +55,7 @@ OPEN_MAX_CALLS = 2
 OPEN_TOKEN_BUDGET = 2_000
 _OPEN_MIN_REMAINING_TOKENS = 64
 _TRACE_OUTPUT_LIMIT = 4_000
+CHANNELS = _BASE_CHANNELS | {"page-lexical", "page-vector"}
 _ERROR_CATEGORIES = ERROR_CATEGORIES
 _SAFE_REASONS = frozenset(
     {"related", "recent", "distinct", "inferred", "recent fallback", "selected"}
@@ -65,6 +67,19 @@ _FEEDBACK_CACHE_STATES = frozenset({"", "cached", "stale-cache"})
 _FEEDBACK_OPEN_STATUSES = frozenset({"opened", "evidence_unavailable", "budget_omitted"})
 
 logger = logging.getLogger(__name__)
+
+
+class OpenedWikiEvidence(OutsideContentResult):
+    """Rendered evidence with the IDs actually included, for the caller to count."""
+
+    memory_path: Path
+    record_ids: tuple[str, ...]
+
+    def __new__(cls, text: str, source: str, memory_path: Path, record_ids: tuple[str, ...]):
+        result = super().__new__(cls, text, source)
+        result.memory_path = memory_path
+        result.record_ids = record_ids
+        return result
 
 
 class _SessionSource(Protocol):
@@ -354,7 +369,8 @@ class ContextIndexBroker:
                 if self._owns_generation(request_id, request_token, generation):
                     self._remember(request_id, pack, trace)
                 return pack
-            record_source = RecordSource(memory_path) if memory_path is not None else None
+            archive_path = self.session_source.database_path if isinstance(self.session_source, SessionRecommendationSource) else None
+            record_source = RecordSource(memory_path, archive_path=archive_path) if memory_path is not None else None
             if record_source is not None:
                 self._record_sources[request_token] = record_source
             session_result, activity_result, memory_result = await self._read_sources(
@@ -380,6 +396,7 @@ class ContextIndexBroker:
                     relevance=tuple(item for item in result.relevance if keep(item)),
                     recency=tuple(item for item in result.recency if keep(item)),
                     habit=result.habit if result.habit is None or keep(result.habit) else None,
+                    pages=without_visible(result.pages) if result.pages is not None else None,
                 )
             session_result, activity_result, memory_result = (
                 without_visible(result) for result in (session_result, activity_result, memory_result)
@@ -403,10 +420,12 @@ class ContextIndexBroker:
                         relevance=tuple(with_utility(item) for item in result.relevance),
                         recency=tuple(with_utility(item) for item in result.recency),
                         habit=with_utility(result.habit) if result.habit is not None else None,
+                        pages=adjusted(result.pages) if result.pages is not None else None,
                     )
 
                 session_result, activity_result, memory_result = (adjusted(result) for result in results)
             selected = self._select_rows(session_result, activity_result, plan, memory_result, config)
+            trace.folded_by_page = getattr(selected, "folded_by_page", 0)
             trace.retrieval_strategy = RetrievalStrategy(config, fusion_path(config, session_result, activity_result, memory_result))
             trace.selected_count = len(selected)
             if not self._owns_generation(request_id, request_token, generation):
@@ -426,7 +445,9 @@ class ContextIndexBroker:
                             cache_state=candidate.cache_state,
                             timestamp=candidate.timestamp,
                             channels=tuple(sorted({name for name, _rank in candidate.channel_ranks} & CHANNELS)),
-                            memory_id=candidate.locator.primary if candidate.locator.kind == "memory_record" else "",
+                            memory_id=(candidate.locator.primary
+                                       if candidate.locator.kind == "memory_record" and not candidate.locator.wiki_page else ""),
+                            wiki_page=candidate.locator.wiki_page,
                         ),
                         candidate,
                     )
@@ -441,7 +462,10 @@ class ContextIndexBroker:
                     self._chain_readers[request_token] = reader
                     if memory_chains.enabled():
                         ids = [c.locator.secondary for _, c in issued if c.locator.kind == "session_message"]
-                        resolution = await asyncio.to_thread(reader.resolve, ids, 30) if ids else memory_chains.ChainResult()
+                        resolution = (
+                            await asyncio.to_thread(reader.resolve, ids, 30, include_wiki=False)
+                            if ids else memory_chains.ChainResult()
+                        )
                         if not self._owns_generation(request_id, request_token, generation):
                             self._expire_generation(request_id, request_token)
                             return ContextIndexPack(request_id=request_id, rendered="")
@@ -576,8 +600,19 @@ class ContextIndexBroker:
                     config,
                 )
             )
+        async def read_pages(probe: asyncio.Task[bool], read: Callable[[], SourceResult]) -> SourceResult:
+            if await asyncio.shield(probe):
+                return await asyncio.to_thread(read)
+            return _empty_result()
+
+        page_probe = None
         if record_source is not None:
             jobs["memory"] = asyncio.create_task(asyncio.to_thread(record_source.recommend, plan, workspace, active_fingerprints))
+            page_probe = asyncio.create_task(asyncio.to_thread(has_active_pages, record_source.path))
+            pages = RecordSource(record_source.path, pages_only=True)
+            jobs["page"] = asyncio.create_task(read_pages(
+                page_probe, partial(pages.recommend, plan, workspace, active_fingerprints),
+            ))
         if self.semantic_reader is not None and self.semantic_reader.ready():
             archives = {"session": self.semantic_reader.session_path}
             if record_source is not None:
@@ -586,6 +621,13 @@ class ContextIndexBroker:
                 jobs[source + "_vector"] = asyncio.create_task(asyncio.to_thread(
                     self.semantic_reader.recommend, source, path, plan, workspace, archive_session_key,
                     active_fingerprints, config,
+                ))
+            if record_source is not None and page_probe is not None:
+                jobs["page_vector"] = asyncio.create_task(read_pages(
+                    page_probe, partial(
+                        self.semantic_reader.recommend, "memory", record_source.path, plan, workspace, archive_session_key,
+                        active_fingerprints, config, pages_only=True,
+                    ),
                 ))
         elif self.semantic_reader is not None:
             from .embedder import _enabled
@@ -601,7 +643,17 @@ class ContextIndexBroker:
             task.cancel()
 
         results = {"session": _empty_result(), "activity": _empty_result(), "memory": _empty_result()}
+        page_sources: dict[str, SourceResult] = {}
         for name, task in jobs.items():
+            if name in {"page", "page_vector"}:
+                if task in done:
+                    try:
+                        result = task.result()
+                    except Exception:
+                        continue
+                    if isinstance(result, SourceResult) and result.availability == "available":
+                        page_sources[name] = result
+                continue
             if name.endswith("_vector"):
                 source = name.removesuffix("_vector")
                 if task in pending:
@@ -655,6 +707,12 @@ class ContextIndexBroker:
             trace.source_status["activity"] = "disabled"
         if "memory" not in jobs:
             trace.source_status["memory"] = "disabled"
+        if page_sources:
+            pages = page_sources.get("page", _empty_result())
+            if "page_vector" in page_sources:
+                pages = merge_source_hits("page", pages, page_sources["page_vector"])
+            if pages.relevance:
+                results["memory"] = replace(results["memory"], pages=rank_pages(pages, plan, config))
         return results["session"], results["activity"], results["memory"]
 
     def _remember(
@@ -670,7 +728,8 @@ class ContextIndexBroker:
         self.last_trace = trace
         if self.mode in {"session", "all"}:
             self._emit_feedback({
-                "type": "context_index_built", "schema_version": 3,
+                "type": "context_index_built", "schema_version": 4,
+                "folded_by_page": trace.folded_by_page,
                 "request_id": request_id, "mode": self.mode,
                 "rows": [self._feedback_row(row, position) for position, row in enumerate(pack.rows, 1)],
                 "diagnostics": trace_metadata(trace),
@@ -745,9 +804,12 @@ class ContextIndexBroker:
 
         self._open_calls[request_id] = self._open_calls.get(request_id, 0) + 1
 
-        def read_evidence(open_notes: memory_chains.ChainResult | None) -> tuple[str, list[tuple[str, str]]]:
+        def read_evidence(
+            open_notes: memory_chains.ChainResult | None,
+        ) -> tuple[str, list[tuple[str, str]], dict[str, EvidenceResult]]:
             sections: list[tuple[str, str, str, tuple[str, ...]]] = []
             statuses: list[tuple[str, str]] = []
+            pages: dict[str, EvidenceResult] = {}
             for handle, entry in zip(handles, entries, strict=True):
                 assert entry is not None
                 source = (self._record_sources.get(request_token) if entry.source == "memory" else
@@ -759,8 +821,13 @@ class ContextIndexBroker:
                     "habit": "inferred_pattern",
                 }[entry.source]
                 notes = open_notes.notes.get(entry.locator.secondary, ()) if open_notes and entry.source == "session" else ()
-                if notes and isinstance(source, SessionRecommendationSource):
-                    evidence = source.open(entry.locator, bounded_window, self._plans.get(request_token), notes=notes)
+                wiki_notes = (
+                    open_notes.wiki_pages.get(entry.locator.secondary, ())
+                    if open_notes and entry.source == "session" else ()
+                )
+                if (notes or wiki_notes) and isinstance(source, SessionRecommendationSource):
+                    evidence = source.open(entry.locator, bounded_window, self._plans.get(request_token),
+                                           notes=notes, wiki_notes=wiki_notes)
                 else:
                     try:
                         evidence = source.open(entry.locator, bounded_window, self._plans.get(request_token)) if source is not None else None
@@ -771,6 +838,8 @@ class ContextIndexBroker:
                 if not isinstance(evidence, EvidenceResult) or not evidence.items:
                     statuses.append((handle, "evidence_unavailable"))
                     continue
+                if evidence.page_record_id:
+                    pages[handle] = evidence
                 sections.append(
                     (
                         handle,
@@ -781,25 +850,28 @@ class ContextIndexBroker:
                 )
                 statuses.append((handle, "opened"))
             budget = OPEN_TOKEN_BUDGET - self._open_tokens.get(request_id, 0)
-            return self._format_evidence(sections, token_budget=budget) if sections else "evidence_unavailable", statuses
+            # A clipped wiki item must reach the page body, beyond its fixed preamble.
+            minimums = {handle: len(item.items[0].partition("\n\n")[0]) + 3 for handle, item in pages.items()}
+            rendered = self._format_evidence(sections, token_budget=budget, minimums=minimums) if sections else "evidence_unavailable"
+            return rendered, statuses, pages
 
         reader = self._chain_readers.get(request_token)
         if reader is not None and memory_chains.enabled():
             try:
                 open_notes = reader.resolve((e.locator.secondary for e in entries if e and e.source == "session"), 30)
-                result, statuses = read_evidence(open_notes)
+                result, statuses, pages = read_evidence(open_notes)
                 counts = dict(open_notes.counts)
             except Exception as exc:
                 memory_chains.log_source_error("context_open", exc)
                 counts = {"source_error": 1}
-                result, statuses = read_evidence(None)
+                result, statuses, pages = read_evidence(None)
             trace = self._traces.get(request_id)
             if trace is not None:
                 for reason, count in counts.items():
                     key = "open_" + reason
                     trace.memory_chains[key] = trace.memory_chains.get(key, 0) + count
         else:
-            result, statuses = read_evidence(None)
+            result, statuses, pages = read_evidence(None)
         statuses = [
             (handle, "budget_omitted" if status == "opened" and f'<evidence handle="{handle}"' not in result else status)
             for handle, status in statuses
@@ -833,7 +905,12 @@ class ContextIndexBroker:
             if not_opened:
                 # The note is a statement about this call, not historical evidence: it
                 # follows the evidence block and is not charged to the evidence budget.
-                return PartialResult(f"{result}\n{not_opened}")
+                result = PartialResult(f"{result}\n{not_opened}")
+            opened = [pages[handle] for handle, status in statuses if status == "opened" and handle in pages]
+            record_source = self._record_sources.get(request_token)
+            if opened and record_source is not None:
+                labels = "、".join(dict.fromkeys(page.outside_content for page in opened if page.outside_content))
+                return OpenedWikiEvidence(result, labels, record_source.path, tuple(page.page_record_id for page in opened))
         return result
 
     def _not_opened_note(self, statuses: Sequence[tuple[str, str]], request_id: str) -> str:
@@ -868,6 +945,7 @@ class ContextIndexBroker:
     @staticmethod
     def _format_evidence(
         sections: Sequence[tuple[str, str, str, tuple[str, ...]]], *, token_budget: int = OPEN_TOKEN_BUDGET,
+        minimums: dict[str, int] | None = None,
     ) -> str:
         opening = (
             "<context-evidence>\n"
@@ -889,7 +967,8 @@ class ContextIndexBroker:
             block = section_open
             has_items = False
             for item in items:
-                low, high, best = min(32, len(item)), min(len(item), _OPEN_OUTPUT_LIMIT), ""
+                low = max(min(32, len(item)), (minimums or {}).get(handle, 0))
+                high, best = min(len(item), _OPEN_OUTPUT_LIMIT), ""
                 if not item:
                     continue
                 while low <= high:
@@ -1014,6 +1093,8 @@ class ContextIndexBroker:
         if workspace:
             lines.append(f"Workspace: {workspace}")
         lines.extend((f"Decision: {trace.decision}", f"Intent: {trace.intent}", f"Candidates: {trace.candidate_count}"))
+        if trace.folded_by_page:
+            lines.append(f"Folded by wiki pages: {trace.folded_by_page}")
         if trace.retrieval_strategy is not None:
             lines.append(format_retrieval_strategy(trace.retrieval_strategy))
         lines.append(f"Selected: {trace.selected_count}; displayed: {len(trace.displayed)}; maximum: {trace.max_items}")
@@ -1052,7 +1133,7 @@ class ContextIndexBroker:
             if row.cache_state in {"cached", "stale-cache"}:
                 pieces.append(row.cache_state)
             lines.append("- " + " | ".join(pieces))
-            preview = _public_summary(row.description, 180)
+            preview = "" if row.wiki_page else _public_summary(row.description, 180)
             if preview:
                 lines.append("  Preview: " + _escape(preview))
         if trace.opened:

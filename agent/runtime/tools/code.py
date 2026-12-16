@@ -6,16 +6,32 @@ import json
 import os
 import re
 import shlex
-import subprocess
 import sys
+import subprocess
+import threading
 from collections.abc import Callable
-from pathlib import Path
+from dataclasses import replace
+from functools import partial
+from pathlib import Path, PurePosixPath
 
 from agent.sandbox.docker import DockerSandbox
+from agent.sandbox.capabilities import capabilities_of
+from agent.sandbox.native import NativeSandbox, bind_native_inventory
+from .. import review_sources
+from ..native_elevation import HostPermit
+from ..native_access import DIRECTORY_SCHEMA, DirectoryPermit
+from ..native_network import NETWORK_SCHEMA, NetworkPermit, origin_of
+from ..mounted_execution import network_permission
 from agent.sandbox.local import LocalSandbox
-from agent.sandbox.native import NativeSandbox
 from agent.sandbox.router import SandboxRouter
+from .. import host_execution
+from ..self_protection import HostProcessGuard
 from ..hook_config import install_project_hooks
+from ..shell_hardline import HardlineDenied
+from ..shell_parse import Dialect, ParserBudgetExceeded
+from ..shell_preflight import IncompleteShellScan, assess_shell
+from ..shell_scripts import ScriptWorkspace
+from ..tool_failure import ToolFailure
 from ..tool_execution import ExecutionFailure, ExecutionResult, PartialResult
 from ..execution_limits import COMMAND_FOREGROUND_MAX_MS, POLL_MAX_MS, validate_wait_ms
 
@@ -23,7 +39,7 @@ from .approval import ScopedApprovalStore
 from .consequence import LABELS as CONSEQUENCE_LABELS
 from .consequence import command_category, split_shell_operations as _compound_commands
 from .processes import ProcessManager
-from .registry import ToolRegistry, ToolDef, approval_justification_schema
+from .registry import PermissionArguments, ToolPreparationError, ToolRegistry, ToolDef, approval_justification_schema
 from .script_ui import inline_python_action, inline_shell_action
 
 
@@ -60,12 +76,17 @@ _FOREGROUND_YIELD_DESCRIPTION = (
     "How long to wait for the run, in milliseconds, before returning a process_id and "
     "letting it continue. 0 does not yield: the run stays in the foreground and is "
     "stopped at the sandbox time limit. On the host sandbox a positive value or "
-    "background=true runs without that limit. Docker and Native apply it to every run."
+    "background=true runs without that limit; the Docker sandbox applies it to every run."
 )
 _BACKGROUND_DESCRIPTION = (
     "Return immediately with a process_id. Suits long builds and test runs, servers, and "
     "waiting for a condition as one command (an until-loop) instead of polling."
 )
+
+
+def _validate_wait_argument(args: dict, *, name: str, maximum: int) -> None:
+    if name in args:
+        validate_wait_ms(args[name], name=name, maximum=maximum)
 
 
 def _hit_sandbox_time_limit(result: dict) -> bool:
@@ -135,39 +156,38 @@ def register_code_tools(
     task_store=None,
     on_process_event=None,
 ):
-    bind_execution = sandbox.bind_execution if isinstance(sandbox, SandboxRouter) else None
+    bind_execution = sandbox.bind_execution if isinstance(sandbox, (SandboxRouter, NativeSandbox)) else None
     # Declarative project hooks are installed once with the core coding tools.
     # They cannot run arbitrary shell; see runtime.hook_config.
     if not getattr(registry, "_project_hooks_loaded", False):
         install_project_hooks(registry, getattr(sandbox, "workdir", "."))
         registry._project_hooks_loaded = True
     process_dir = Path(getattr(sandbox, "workdir", ".")) / ".astra" / "processes"
-    initial = getattr(sandbox, "current", sandbox)
+    initial_backend = getattr(sandbox, "current", sandbox)
     processes = ProcessManager(
-        recover=not isinstance(initial, NativeSandbox),
         artifact_dir=process_dir,
+        recover=not isinstance(initial_backend, NativeSandbox),
         task_store=task_store,
         on_event=on_process_event,
     )
-    if isinstance(initial, NativeSandbox):
+    if isinstance(initial_backend, NativeSandbox):
         try:
-            processes.load_directory(initial.process_directory())
-        except (ValueError, OSError, subprocess.SubprocessError):
-            # A failed startup probe must leave chat and mode switching usable.
+            processes.load_directory(initial_backend.process_directory())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # An unavailable saved selection must still allow status and an explicit switch.
             pass
     host_approvals = ScopedApprovalStore(
         enabled=lambda: registry.approval_handler is not None,
         approved_scopes=registry.approved_permission_scopes,
     )
 
-    def _uses_host_sandbox() -> bool:
-        active = getattr(sandbox, "current", sandbox)
-        return not isinstance(active, (DockerSandbox, NativeSandbox))
+    def current_capabilities():
+        return capabilities_of(getattr(sandbox, "current", sandbox))
 
-    async def _supervisor_sandbox_spec() -> dict | None:
+    def _supervisor_sandbox_spec() -> dict | None:
         active = getattr(sandbox, "current", sandbox)
         if isinstance(active, NativeSandbox):
-            return await asyncio.to_thread(active.supervisor_spec)
+            return active.supervisor_spec()
         if type(active) is LocalSandbox:
             return {
                 "type": "local",
@@ -179,6 +199,8 @@ def register_code_tools(
                 "max_output_bytes": active.max_output_bytes,
                 "max_memory_mb": active.max_memory_mb,
                 "max_cpu_seconds": active.max_cpu_seconds,
+                "windows_job_containment": active.windows_job_containment,
+                "windows_job_max_processes": active.windows_job_max_processes,
             }
         if type(active) is DockerSandbox:
             return {
@@ -187,24 +209,53 @@ def register_code_tools(
                 "workdir": active.workdir,
                 "memory_limit": active.memory_limit,
                 "network": active.network,
+                "workspace_read_only": active.workspace_read_only,
                 "docker_cmd": active.docker_cmd,
                 "reuse_container": False,
                 "image": active.image,
             }
         return None
 
-    def _ui_script_request(
+    def _execution_guard(
         args: dict,
         permission_check: Callable[[dict], dict | None],
         *,
         python: bool = False,
         force_host: bool = False,
     ):
-        if not force_host and not _uses_host_sandbox():
-            return None
+        from ..unicode_guard import guarded_excerpt, render_hidden_unicode_preview
+
+        caps = current_capabilities()
+        host = force_host or caps.direct_workspace is not None or not caps.isolates_host_os
         field = "code" if python else "command"
         source = str(args.get(field) or "")
-        action = inline_python_action(source) if python else inline_shell_action(source)
+        action = (inline_python_action(source) if python else inline_shell_action(source)) if host else None
+        warning = render_hidden_unicode_preview(source)
+        if warning:
+            normal = permission_check(args)
+            category = (normal or {}).get("consequential")
+            if not category and not python:
+                category = command_category(_compound_commands(source) or [source])
+            where = "Native 沙箱" if caps.direct_workspace else ("宿主机" if host else "容器")
+            operation = (normal or {}).get("approval_summary") or (
+                f"运行 {len(source)} 字符的 Python 程序" if python
+                else _shell_approval_language(source, str(args.get("environment") or "auto"))["approval_summary"]
+            )
+            excerpt = guarded_excerpt(source)
+            summary = f"{where} · {operation} · {warning} · {excerpt}"
+            if action:
+                summary += f" · {action}，脚本可直接操作界面并改变焦点"
+            if category:
+                summary += f" · {CONSEQUENCE_LABELS.get(category, category)}"
+            return {
+                "kind": "script_ui_control" if action else "invisible_unicode_obfuscation",
+                "approval_title": "核对脚本中的 Unicode 字符", "_review_floor": "invisible_unicode_obfuscation",
+                "guard_summary": summary, "approval_summary": summary, "reason": summary,
+                "approval_effect": (normal or {}).get("approval_effect") or f"在{where}运行本次输入",
+                "operation": "执行 Python" if python else "执行 shell",
+                "target": str(getattr(sandbox, "workdir", ".")), "arguments": {},
+                **({"consequential": category} if category else {}),
+            }
         if not action:
             return None
         effect = "脚本将直接操作界面，绕过 CU 的焦点保护。你有输入时脚本可能继续操作，结束后焦点也可能留在目标应用。"
@@ -229,9 +280,207 @@ def register_code_tools(
             **({"consequential": category} if category else {}),
         }
 
+    def shell_location(
+        active, command: str, environment: str, persistent: bool, pty=None, *, workdir=None, context=None
+    ) -> tuple[Dialect, ScriptWorkspace | None]:
+        cwd = Path(getattr(active, "workdir", ".")).resolve()
+        access = registry.filesystem_policy
+        root = access.workspace if access is not None else cwd
+
+        def readable(path: Path) -> bool:
+            return (
+                access is None
+                or access.permission_request(str(path), write=False, operation="Inspect local script") is None
+            )
+
+        if isinstance(active, NativeSandbox) and sys.platform in {"linux", "win32"}:
+            ctx = context or host_execution.context_for(active, command, environment, pty=pty, shell_workdir=workdir)
+            ns = ctx.namespace()
+            return "bash", replace(ns, may_read=readable) if ns else None
+        if persistent:
+            # The PTY owns its live cwd; never guess it from the router's startup cwd.
+            directory = pty[1] if pty else None
+            if sys.platform == "win32":
+                mapped = ScriptWorkspace.wsl(root, root, readable) if directory else None
+                return "wsl", replace(mapped, cwd=PurePosixPath(directory)) if mapped and directory else None
+            return "bash", ScriptWorkspace.host(root, Path(directory) if directory else None, readable)
+        if capabilities_of(active).mount is not None:
+            if environment not in {"auto", "posix"}:
+                raise ValueError(f"Shell environment {environment!r} is unavailable in DockerSandbox")
+            ctx = context or host_execution.context_for(active, command, environment)
+            ns = ctx.namespace()
+            return "sh", replace(ns, may_read=readable) if ns else None
+        if isinstance(active, LocalSandbox) or environment == "auto":
+            environment = LocalSandbox.resolve_shell_environment(command, environment)
+        if environment == "wsl":
+            return "wsl", ScriptWorkspace.wsl(root, cwd, readable)
+        return ("cmd" if environment == "windows" else "bash"), ScriptWorkspace.host(root, cwd, readable)
+
+    def raw_input_check(resource_check, *, python=False, force_host=False):
+        async def check(args: dict):
+            active = (
+                await sandbox.persistent_bash_backend()
+                if force_host and isinstance(sandbox, SandboxRouter)
+                else getattr(sandbox, "current", sandbox)
+            )
+            elevate = args.get("unsandboxed", False)
+            if "network_access" in args and (
+                not isinstance(active, NativeSandbox) or not isinstance(args, PermissionArguments)
+                or active.workspace_only or active.selection_parent is not None or force_host or elevate
+                or str(args.get("__execution_origin", "")).startswith("delegate:")
+                or "directory_access" in args or args.get("background") or args.get("foreground_yield_ms", 0)
+            ):
+                raise ToolPreparationError(ToolFailure(
+                    "sandbox_denied", "network_access requires a foreground Native call in the main workspace. "
+                    "Omit foreground_yield_ms or set it to 0. Do not combine with directory_access or unsandboxed.", False,
+                ))
+            if not isinstance(elevate, bool) or elevate and (force_host or not isinstance(active, NativeSandbox)):
+                raise ToolPreparationError(ToolFailure("sandbox_denied", "unsandboxed=true requires Native execute_shell or execute_python", False))
+            if "directory_access" in args and (
+                elevate or force_host or not isinstance(active, NativeSandbox) or not isinstance(args, PermissionArguments)
+            ):
+                raise ToolPreparationError(ToolFailure(
+                    "sandbox_denied", "directory_access requires a confined Native Shell or Python call", False
+                ))
+            workdir = args.get("workdir")
+            if workdir is not None and (elevate or not isinstance(active, NativeSandbox) or python or force_host):
+                raise ToolPreparationError(ToolFailure("invalid_arguments", "workdir requires an ordinary confined Native shell",
+                                                      False, "Use the selected backend's project directory."))
+            lifecycle = getattr(active, "persistent_context", None) if force_host else None
+            pty = await lifecycle() if lifecycle else None
+            stop = threading.Event()
+            source = str(args.get("code" if python else "command") or "")
+            environment = str(args.get("environment") or "auto").strip().lower()
+
+            def prepare():
+                plan = None
+                try:
+                    permit = None
+                    execution_backend = active
+                    if "directory_access" in args and isinstance(args, PermissionArguments):
+                        args.native_directory = DirectoryPermit(active, sandbox, registry, args["directory_access"])
+                    if elevate:
+                        if not isinstance(args, PermissionArguments):
+                            raise ValueError("One-time host execution requires a registered tool call")
+                        if ("execute_python" if python else "execute_shell") in registry.policy.denied_tools:
+                            raise HardlineDenied("Host execution is denied for this process")
+                        permit = HostPermit(active, sandbox, registry, args, "python" if python else "shell")
+                        args.native_elevation = permit
+                        execution_backend = permit.host
+                    # The guest and host have different Python interpreters. Only Shell has a dialect to infer.
+                    shell_command = "" if python and isinstance(active, NativeSandbox) else source
+                    ctx = None
+                    if permit is not None:
+                        ctx = host_execution.context_for(
+                            execution_backend, shell_command, environment, safety_paths=registry.safety_config_paths
+                        )
+                    elif (
+                        isinstance(active, NativeSandbox)
+                        or capabilities_of(active).mounts_host_workspace
+                        and not force_host
+                    ):
+                        ctx = host_execution.context_for(
+                            active, shell_command, environment, pty=pty, safety_paths=registry.safety_config_paths,
+                            shell_workdir=workdir,
+                        )
+                    dialect, namespace = shell_location(execution_backend, shell_command, environment, force_host, pty,
+                                                        workdir=workdir, context=ctx)
+                    if ctx is None:
+                        root = (
+                            registry.filesystem_policy.workspace
+                            if registry.filesystem_policy
+                            else Path(getattr(active, "workdir", ".")).resolve()
+                        )
+                        local_dir = (
+                            pty[1]
+                            if pty
+                            else (None if force_host else str(Path(getattr(active, "workdir", ".")).resolve()))
+                        )
+                        ctx = host_execution.HostContext(
+                            str(root),
+                            local_dir,
+                            dialect,
+                            tuple(sorted(map(str, registry.safety_config_paths))),
+                            pty[0] if pty else "",
+                            host_execution.host_limits(active),
+                        )
+                    plan = host_execution.inspect_host(
+                        "python" if python else "shell",
+                        source,
+                        ctx,
+                        getattr(active, "process_guard", None) or HostProcessGuard(),
+                        namespace=namespace,
+                        stop=stop,
+                        scanner=assess_shell,
+                    )
+                    if force_host and isinstance(active, NativeSandbox):
+                        active.verify_pty_effects(plan)
+                    plan.owner = execution_backend
+                    if "network_access" in args:
+                        plan.proxy_origin = origin_of(args["network_access"].get("origin"))
+                        plan.findings.policy_effects.add("domain", plan.proxy_origin, True)
+                    assessed = plan.shell
+                    if permit is not None:
+                        return plan, assessed, permit.card(plan)
+                except (ParserBudgetExceeded, IncompleteShellScan, ValueError) as exc:
+                    raise ToolPreparationError(
+                        ToolFailure(
+                            getattr(exc, "code", "shell_hardline_incomplete"),
+                            str(exc),
+                            False,
+                            getattr(exc, "recovery_hint", "") or "Use a simpler operation or a version-checked file tool.",
+                        )
+                    ) from exc
+                request = _execution_guard(args, resource_check, python=python, force_host=force_host)
+                if plan is not None and plan.findings.notices:
+                    from ..unicode_guard import sensitive_approval_text
+
+                    extra = {kind for kind, _ in plan.findings.notices}
+                    if (
+                        ctx.mount is not None or ctx.native_policy or not request
+                        or extra - {"invisible_unicode_obfuscation", "script_ui_control"}
+                        or (plan.shell is not None and plan.shell.local_scripts)
+                        or sensitive_approval_text(source)
+                    ):
+                        request = plan.card(request or resource_check(args))
+                if assessed is None:
+                    return plan, None, request
+                return plan, assessed, request
+
+            try:
+                async with asyncio.timeout(30):
+                    plan, assessed, request = await asyncio.to_thread(prepare)
+            finally:
+                stop.set()
+            if isinstance(args, PermissionArguments):
+                args.host_execution = plan
+                if "network_access" in args:
+                    try:
+                        args.native_network = NetworkPermit(registry, sandbox, active, args["network_access"], plan)
+                    except (ValueError, OSError) as exc:
+                        raise ToolPreparationError(ToolFailure("native_network_unavailable", str(exc), False)) from exc
+                if (not python and not force_host and type(active) is LocalSandbox and plan
+                        and registry.approval_tier == "auto" and not (request and request.get("human_only"))):
+                    from ..readonly_review import ReadIntent
+                    args.read_intent = await asyncio.to_thread(ReadIntent.prepare, plan, source, args)
+                if plan and plan.findings.targets:
+                    args.verify_execution = plan.verify_targets
+                args.shell_review = assessed.facts if assessed else None
+                if assessed is not None and pty is None and (assessed.has_candidates or assessed.review_limit):
+                    def verify() -> None:
+                        dialect, namespace = shell_location(active, source, environment, force_host, workdir=workdir)
+                        if dialect != assessed.tree.dialect or namespace != assessed.namespace:
+                            raise ValueError("The shell execution directory or namespace changed during approval")
+                        assessed.verify_scripts()
+                        if plan:
+                            plan.verify_targets()
+                    args.verify_execution = verify
+            return request
+        return check
+
     def _python_permission_check(args: dict):
-        if not _uses_host_sandbox():
-            return None
+        if current_capabilities().isolates_host_os:
+            return network_permission(args)
         code = str(args.get("code") or "")
         return host_approvals.request(
             scope=f"host-execution:python:{hashlib.sha256(code.encode('utf-8')).hexdigest()}",
@@ -359,8 +608,8 @@ def register_code_tools(
         }
 
     def _shell_permission_check(args: dict, *, force_host: bool = False):
-        if not force_host and not _uses_host_sandbox():
-            return None
+        if (not force_host or isinstance(getattr(sandbox, "current", sandbox), NativeSandbox)) and current_capabilities().isolates_host_os:
+            return network_permission(args)
         command = str(args.get("command") or "")
         environment = str(args.get("environment") or "auto")
         session_scope = _shell_session_scope(command, environment)
@@ -428,7 +677,12 @@ def register_code_tools(
         return request
 
     def _host_permission_grant(args: dict, request: dict, decision: str):
-        if request.get("kind") == "script_ui_control":
+        if request.get("kind") == "native_host_once":
+            if not isinstance(args, PermissionArguments) or args.native_elevation is None or not request.get("human_only"):
+                raise ValueError("Unbound one-time host approval")
+            args.native_elevation.grant(decision)
+            return None
+        if request.get("human_only") or request.get("kind") in {"mounted_workspace_execution", "script_ui_control", "invisible_unicode_obfuscation", "shell_review_budget"}:
             return None  # The fresh answer covers this invocation only; no host scope is minted.
         grant_request = dict(request)
         if decision == "session" and request.get("session_scope"):
@@ -437,6 +691,13 @@ def register_code_tools(
                 str(request["session_scope"]),
             ]
         return host_approvals.grant(args, grant_request, decision)
+
+    def _finish_host_permission(args):
+        if getattr(args, "native_network", None) is not None:
+            args.native_network.finish()
+        permit = getattr(args, "native_elevation", None)
+        if permit is not None:
+            permit.finish()
 
     def _python_approval_formatter(args: dict) -> dict[str, str]:
         code = str(args.get("code") or "")
@@ -552,22 +813,41 @@ def register_code_tools(
         background: bool,
         task_id: str,
         supervisor_spec: dict | None = None,
+        host_receipt=None,
+        host_inspection=None,
+        elevation=None,
     ):
         validate_wait_ms(foreground_yield_ms, name="foreground_yield_ms", maximum=COMMAND_FOREGROUND_MAX_MS)
-        active = getattr(sandbox, "current", sandbox)
-        directory = active.process_directory() if isinstance(active, NativeSandbox) else None
         use_supervisor = (
             supervisor_spec is not None
-            and (background or foreground_yield_ms > 0)
+            and (elevation is not None or background or foreground_yield_ms > 0)
         )
+        if elevation is not None and not use_supervisor:
+            raise ValueError("One-time host execution requires an authenticated supervisor")
+        active = getattr(sandbox, "current", sandbox)
+        storage = {}
+        inspection = host_inspection or (host_receipt.inspection if host_receipt else None)
+        if inspection and inspection.shell and inspection.shell.may_mask_pipeline_exit:
+            storage["metadata"] = {"pipeline_upstream": "unverified"}
+        if isinstance(active, NativeSandbox):
+            directory = active.process_directory()
+            storage["directory"] = directory
         if use_supervisor:
             assert supervisor_spec is not None
+            if supervisor_spec["sandbox"]["type"] in {"local", "docker", "native", "native_host_once"}:
+                if host_inspection is None:
+                    raise RuntimeError("Missing parent host preflight")
+                supervisor_spec["host_handoff"] = host_execution.transfer(host_inspection, host_receipt)
+                if host_inspection.context.mount and supervisor_spec["sandbox"]["type"] == "docker":
+                    supervisor_spec["sandbox"]["endpoint"] = host_inspection.context.endpoint
+            if elevation is not None:
+                storage["launch_permit"] = elevation
             process = await processes.start_supervised(
                 supervisor_spec,
-                directory=directory,
                 kind=kind,
                 label=label[:240],
                 task_id=task_id,
+                **storage,
             )
         else:
             async def keeping_output(on_output) -> dict:
@@ -584,11 +864,13 @@ def register_code_tools(
 
             process = processes.start(
                 keeping_output,
-                directory=directory,
                 kind=kind,
                 label=label[:240],
                 task_id=task_id,
+                **storage,
             )
+        from .registry import private_output_sink
+        process.remember_private_output = private_output_sink.get()
         if background:
             processes.expose(process)
             return None, process
@@ -602,6 +884,12 @@ def register_code_tools(
         if completed:
             processes.describe(process)
             result = process.result
+            if result and process.metadata:
+                result = {**result, "metadata": process.metadata}
+            if result and result.get("code") == "policy_denied":
+                from ..approval_policy import PolicyDenied
+                detail = result.get("details") or {}
+                raise PolicyDenied(detail.get("rule_id", "settings"), detail.get("cause", "matched"))
             if result and _hit_sandbox_time_limit(result):
                 # The receipt must not call a stopped run completed.
                 result = {**result, "status": "timed_out"}
@@ -640,23 +928,75 @@ def register_code_tools(
         note = processes.background_note(process) if processes.background_note is not None else ""
         return f"{prefix}; " + (note or "use process_poll/process_read.")
 
+    async def _with_receipt(receipt, fn, *args):
+        with host_execution.use_receipt(receipt):
+            return await fn(*args)
+
+    async def _parent_host_check(active, kind, source, environment, receipt):
+        with host_execution.use_receipt(receipt):
+            return await asyncio.to_thread(host_execution.recheck, active, kind, source, environment, consume=False)
+
+    def verify_directory(active, spec, receipt):
+        if spec is not None:
+            if not isinstance(active, NativeSandbox) or receipt is None or receipt.inspection.owner is not active:
+                raise ValueError("Missing a verified Native directory request")
+            access = active.execution_policy().directory_access
+            if access is None or spec["mode"] != access.mode or Path(spec["path"]).expanduser() != Path(access.path):
+                raise ValueError("Native directory request changed before execution")
+
+    async def _network_call(active, kind, source, environment, spec, permit, receipt, task_id):
+        if not isinstance(permit, NetworkPermit) or not isinstance(active, NativeSandbox):
+            raise ValueError("Missing a checked Native network request.")
+        permit.consume(active, spec, receipt)
+        checked = await _parent_host_check(active, kind, source, environment, receipt)
+        # Keep the channel in this foreground invocation. A detached supervisor
+        # must never receive a copy of the live registry or its authority.
+        result, _ = await _run_or_background(
+            lambda output: _with_receipt(receipt, active.execute_with_network, kind, source, environment, output, permit),
+            kind=kind, label=f"Native {kind} · {permit.origin}", foreground_yield_ms=0, background=False,
+            task_id=task_id, host_inspection=checked,
+        )
+        if result is None:
+            raise RuntimeError("A foreground Native network operation cannot detach.")
+        review_sources.local_exit(checked.context, result)
+        return _render_result(result, environment=environment if kind == "shell" else "")
+
     async def _execute_python(
         code: str,
         foreground_yield_ms: int = 10_000,
         background: bool = False,
+        unsandboxed: bool = False,
+        directory_access: dict | None = None,
+        network_access: dict | None = None,
+        _network_permit=None,
+        _elevation=None,
         _task_id: str = "",
+        _host_receipt=None,
     ) -> str:
         active = getattr(sandbox, "current", sandbox)
-        if isinstance(active, LocalSandbox):
-            active.process_guard.check_python(code)
-        sandbox_spec = await _supervisor_sandbox_spec()
+        verify_directory(active, directory_access, _host_receipt)
+        if network_access is not None:
+            return await _network_call(active, "python", code, "auto", network_access, _network_permit,
+                                       _host_receipt, _task_id)
+        if unsandboxed:
+            if not isinstance(_elevation, HostPermit) or _elevation.native is not active or _host_receipt is None:
+                raise ValueError("Missing one-time Native host permit")
+            _elevation.verify_invocation("python", code, "auto", foreground_yield_ms, background)
+            active = _elevation.host
+            sandbox_spec = active.supervisor_spec()
+        else:
+            sandbox_spec = _supervisor_sandbox_spec()
+        checked = await _parent_host_check(active, "python", code, "auto", _host_receipt) if isinstance(active, LocalSandbox) or capabilities_of(active).mount is not None else None
         result, process = await _run_or_background(
-            lambda on_output: _execute_python_stream(code, on_output),
+            lambda on_output: _with_receipt(_host_receipt, _execute_python_stream, code, on_output),
             kind="python",
             label="python code",
             foreground_yield_ms=foreground_yield_ms,
             background=background,
             task_id=_task_id,
+            host_receipt=_host_receipt,
+            host_inspection=checked,
+            elevation=_elevation,
             supervisor_spec={
                 "sandbox": sandbox_spec,
                 "code": code,
@@ -667,6 +1007,8 @@ def register_code_tools(
                 **processes.describe(process),
                 "message": _background_message(process, "Execution continues in the background"),
             })
+        if checked and not unsandboxed:
+            review_sources.local_exit(checked.context, result)
         return _render_result(result)
 
     async def _execute_shell(
@@ -674,19 +1016,54 @@ def register_code_tools(
         environment: str = "auto",
         foreground_yield_ms: int = 10_000,
         background: bool = False,
+        unsandboxed: bool = False,
+        directory_access: dict | None = None,
+        network_access: dict | None = None,
+        _network_permit=None,
+        workdir: str | None = None,
+        _elevation=None,
         _task_id: str = "",
-    ) -> str:
+        _host_receipt=None,
+        _read_intent=None,
+    ) -> str | ToolFailure:
         active = getattr(sandbox, "current", sandbox)
-        if isinstance(active, LocalSandbox):
-            active.check_host_processes(command, environment)
-        sandbox_spec = await _supervisor_sandbox_spec()
+        verify_directory(active, directory_access, _host_receipt)
+        if workdir != (_host_receipt.inspection.context.shell_workdir if _host_receipt else None):
+            return ToolFailure("approval_expired", "The checked Native shell working directory changed.", False)
+        if network_access is not None:
+            return await _network_call(active, "shell", command, environment, network_access, _network_permit,
+                                       _host_receipt, _task_id)
+        if _read_intent is not None:
+            if (type(active) is not LocalSandbox or unsandboxed or background or _host_receipt is None
+                    or _host_receipt.inspection.owner is not active or _host_receipt.inspection.source != command):
+                return ToolFailure("approval_expired", "The approved read backend changed.", False)
+            try:
+                checked = await _parent_host_check(active, "shell", command, environment, _host_receipt)
+                _host_receipt.consume(checked)
+                result = await asyncio.to_thread(_read_intent.run, active)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return ToolFailure("approval_expired", "The approved read set changed.", False)
+            review_sources.local_exit(checked.context, result)
+            return _render_result(result, environment=environment)
+        if unsandboxed:
+            if not isinstance(_elevation, HostPermit) or _elevation.native is not active or _host_receipt is None:
+                raise ValueError("Missing one-time Native host permit")
+            _elevation.verify_invocation("shell", command, environment, foreground_yield_ms, background)
+            active = _elevation.host
+            sandbox_spec = active.supervisor_spec()
+        else:
+            sandbox_spec = _supervisor_sandbox_spec()
+        checked = await _parent_host_check(active, "shell", command, environment, _host_receipt) if isinstance(active, LocalSandbox) or capabilities_of(active).mount is not None else None
         result, process = await _run_or_background(
-            lambda on_output: _execute_shell_stream(command, environment, on_output),
+            lambda on_output: _with_receipt(_host_receipt, _execute_shell_stream, command, environment, on_output),
             kind="shell",
-            label=command,
+            label=("Native → 宿主 Shell · " + hashlib.sha256(command.encode()).hexdigest()[:16] if unsandboxed else command),
             foreground_yield_ms=foreground_yield_ms,
             background=background,
             task_id=_task_id,
+            host_receipt=_host_receipt,
+            host_inspection=checked,
+            elevation=_elevation,
             supervisor_spec={
                 "sandbox": sandbox_spec,
                 "command": command,
@@ -699,14 +1076,16 @@ def register_code_tools(
                 "environment": environment,
                 "message": _background_message(process, "Command continues in the background"),
             })
+        if checked and not unsandboxed:
+            review_sources.local_exit(checked.context, result)
         return _render_result(result, environment=environment)
 
-    async def _execute_persistent_bash(command: str, _task_id: str = "") -> str:
+    async def _execute_persistent_bash(command: str, _task_id: str = "", _host_receipt=None) -> str:
         """Expose a DSH-shaped command tool without disabling Docker PTC."""
         if not command.strip():
             raise ValueError("command must be a non-empty string")
         result, process = await _run_or_background(
-            lambda on_output: _execute_persistent_bash_stream(command, on_output),
+            lambda on_output: _with_receipt(_host_receipt, _execute_persistent_bash_stream, command, on_output),
             kind="bash",
             label=command,
             # DSH's minimal bash is a foreground tool.  Waiting here also
@@ -714,6 +1093,7 @@ def register_code_tools(
             foreground_yield_ms=0,
             background=False,
             task_id=_task_id,
+            host_receipt=_host_receipt,
         )
         if result is None:
             return _process_result({
@@ -739,6 +1119,14 @@ def register_code_tools(
         processes.observe(process)
         return _process_result(processes.describe(process))
 
+    def private_log_read(args):
+        try:
+            proc = processes.get(args.get("process_id", ""))
+        except ValueError:
+            return False
+        # Old, recovered logs have no live origin sink.
+        return proc.remember_private_output is not None or (proc.task is None and proc.supervisor_handle is None)
+
     async def _process_read(
         process_id: str,
         offset: int | None = None,
@@ -762,6 +1150,9 @@ def register_code_tools(
             byte_offset=byte_offset,
             stream=stream,
         )
+        from .registry import private_output_sink
+        if sink := private_output_sink.get():
+            sink(result["content"])
         processes.observe(process)
         # describe() refreshes the status; the reader arguments of this read say
         # where the next one continues.
@@ -779,10 +1170,17 @@ def register_code_tools(
         return processes.dumps([processes.mark_reported(item)
                                 for item in processes.list(include_completed=include_completed)])
 
+    host_option = {"type":"boolean", "default":False, "description":"Native only. Request one explicitly human-approved host execution outside the Native filesystem and network limits. Include the reason."}
+    foreground_wait_validator = partial(
+        _validate_wait_argument, name="foreground_yield_ms", maximum=COMMAND_FOREGROUND_MAX_MS
+    )
     registry.register(ToolDef(
         name="execute_python",
         description=(
-            "Run Python code in a sandboxed environment. Long runs return a process_id "
+            "Run inline Python in the selected sandbox. For pytest or a named child script, use execute_shell "
+            "directly with the project interpreter. Create new scripts with write_file, including temporary "
+            "tests. Use edit_file/apply_patch for source edits. Computed file writes can be blocked. "
+            "Long runs return a process_id "
             "after foreground_yield_ms and continue in the background. When this call may "
             "cross the host sandbox boundary, include an optional concise user-facing explanation "
             "in `reason` of why this exact operation is needed; it is shown to the user but does "
@@ -797,21 +1195,34 @@ def register_code_tools(
             "background": {
                 "type": "boolean", "default": False, "description": _BACKGROUND_DESCRIPTION,
             },
+            "unsandboxed": host_option,
+            "directory_access": DIRECTORY_SCHEMA,
+            "network_access": NETWORK_SCHEMA,
             **approval_justification_schema(),
         }, "required": ["code"]},
         fn=_execute_python, sandboxed=True, risk="execute", approval="on_risk", group="code", bind_execution=bind_execution,
+        argument_validator=foreground_wait_validator,
+        unexpected_argument_hints={"description": "Use reason for an optional approval explanation."},
         # The selected sandbox already owns timeout/cancellation. A second
         # registry-level 30s deadline used to cut off a configured 60s run.
         timeout=None,
-        manual_approval_check=lambda args: _ui_script_request(args, _python_permission_check, python=True),
+        manual_approval_check=raw_input_check(_python_permission_check, python=True),
         permission_check=_python_permission_check,
         permission_grant=_host_permission_grant,
+        permission_finalizer=_finish_host_permission,
         approval_formatter=_python_approval_formatter,
         approval_justification=True,
     ))
     from .notebook import register_notebook_tools
+    def notebook_context():
+        active = getattr(sandbox, "current", sandbox)
+        if not isinstance(active, LocalSandbox) and capabilities_of(active).mount is None:
+            return None
+        root = registry.filesystem_policy.workspace if registry.filesystem_policy else None
+        return active, host_execution.context_for(active, workspace=root, safety_paths=registry.safety_config_paths)
+
     register_notebook_tools(registry, _execute_python, _python_permission_check, _host_permission_grant,
-                            bind_execution=bind_execution)
+                            bind_execution=bind_execution, host_context=notebook_context)
 
     shell_description = (
         "Run a shell command and return stdout/stderr. Long runs return a process_id "
@@ -820,23 +1231,20 @@ def register_code_tools(
         "APIs are blocked; use edit_file/apply_patch instead. Approved formatter and code-generator "
         "commands are allowed with automatic Git worktree change tracking and run in the foreground "
         "until the post-command snapshot is complete. "
-        "Set environment to auto, windows, wsl, or posix. For project tests, discover and use the "
-        "project-declared runtime (for example .venv/Scripts/python.exe) before using a system "
-        "interpreter. Do not install or upgrade dependencies unless the user explicitly requests it. "
+        "Use the selected backend's project runtime for tests. On Windows Native, run python -m pytest "
+        "in the verified WSL workspace. Do not install or upgrade dependencies unless the user explicitly requests it. "
         "When this call may cross the host sandbox boundary, include an optional concise user-facing "
         "explanation in `reason` of why this exact operation is needed; it is shown to the user but "
         "does not change the granted permissions"
     )
     if sys.platform == "win32":
         shell_description += (
-            ". Windows Native always uses the selected WSL2 distro for Python and Bash. Use auto or wsl "
-            "and Linux paths there. In guarded host mode, auto routes common Linux commands and Linux paths to WSL; "
-            "use environment='windows' or environment='wsl' when the target must be explicit. "
-            "environment='posix' is unavailable on Windows"
+            ". With Native selected, auto runs distro Bash. With Docker it uses the container shell. "
+            "In Local mode, auto detects Windows or WSL from the command"
         )
         environment_description = (
-            "Windows Native accepts auto or wsl. In guarded host mode, auto detects Linux commands/paths; "
-            "posix is unavailable on Windows."
+            "auto uses the selected backend. Native uses verified WSL Bash. "
+            "Local accepts windows or wsl, Docker accepts posix."
         )
     else:
         shell_description += (
@@ -850,9 +1258,14 @@ def register_code_tools(
 
     registry.register(ToolDef(
         name="execute_shell",
-        description=shell_description + ". Host Bash and WSL commands enable pipefail so failed commands piped to tail keep a failing exit status. Use set +o pipefail explicitly when last-command pipeline semantics are intended.",
+        description=(
+            shell_description + ". Prefer standalone test commands to preserve exit codes. "
+            "For shorter output, use the test runner's own options (e.g. pytest -q)."
+        ),
         parameters={"type": "object", "properties": {
             "command": {"type": "string", "description": "Shell command"},
+            "workdir": {"type": "string", "description": "Linux/WSL2 Native only. Start this call in a project "
+                        "subdirectory relative to the workspace root, or its absolute guest path."},
             "environment": {
                 "type": "string",
                 "enum": ["auto", "windows", "wsl", "posix"],
@@ -871,13 +1284,18 @@ def register_code_tools(
                 "default": False,
                 "description": _BACKGROUND_DESCRIPTION,
             },
+            "unsandboxed": host_option,
+            "directory_access": DIRECTORY_SCHEMA,
+            "network_access": NETWORK_SCHEMA,
             **approval_justification_schema(),
         }, "required": ["command"]},
         fn=_execute_shell, sandboxed=True, risk="execute", approval="on_risk", group="code", bind_execution=bind_execution,
+        argument_validator=foreground_wait_validator,
         timeout=None,
-        manual_approval_check=lambda args: _ui_script_request(args, _shell_permission_check),
+        manual_approval_check=raw_input_check(_shell_permission_check),
         permission_check=_shell_permission_check,
         permission_grant=_host_permission_grant,
+        permission_finalizer=_finish_host_permission,
         approval_formatter=_shell_approval_formatter,
         approval_justification=True,
     ))
@@ -888,7 +1306,7 @@ def register_code_tools(
             "Run a command in the owner-scoped persistent Bash environment from the workspace. "
             "cwd and exported variables persist across calls until Minimal Mode is left or reset. "
             "This is the DSH-compatible Minimal Mode shell surface; PTC `run_code` "
-            f"continues to run in the Docker sandbox. Bash runs through {persistent_bash_transport}, "
+            f"requires Docker. With Native selected Bash uses the verified sandbox PTY. Otherwise Bash runs through {persistent_bash_transport}, "
             "crosses the host boundary, and may require approval."
         ),
         parameters={"type": "object", "properties": {
@@ -898,12 +1316,13 @@ def register_code_tools(
             },
         }, "required": ["command"], "additionalProperties": False},
         fn=_execute_persistent_bash,
+        bind_execution=partial(bind_native_inventory, sandbox),
         sandboxed=True,
         risk="execute",
         approval="on_risk",
         group="minimal",
         timeout=None,
-        manual_approval_check=lambda args: _ui_script_request(args, _persistent_bash_permission_check, force_host=True),
+        manual_approval_check=raw_input_check(_persistent_bash_permission_check, force_host=True),
         permission_check=_persistent_bash_permission_check,
         permission_grant=_host_permission_grant,
         approval_formatter=_persistent_bash_approval_formatter,
@@ -926,6 +1345,7 @@ def register_code_tools(
             "required": ["process_id"],
         },
         fn=_process_poll,
+        argument_validator=partial(_validate_wait_argument, name="wait_ms", maximum=POLL_MAX_MS),
         risk="read",
         # Status changes over time, so identical calls in one ReAct turn must
         # not be satisfied from the registry's idempotent-result cache.
@@ -971,6 +1391,13 @@ def register_code_tools(
             "required": ["process_id"],
         },
         fn=_process_read,
+        unexpected_argument_hints={
+            "wait_ms": (
+                "Call process_poll with process_id and wait_ms to wait for status changes. "
+                "Use process_read to read the available output."
+            ),
+        },
+        private_read_check=private_log_read,
         risk="read",
         # Omitting offset and byte_offset advances the per-stream cursor.
         idempotent=False,

@@ -1,4 +1,4 @@
-"""Build a Native execution policy from the current workspace and installation."""
+"""Immutable host path inventory shared by the native execution backends."""
 
 from __future__ import annotations
 
@@ -14,31 +14,12 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from agent.runtime.paths import sessions_dir, state_dir, state_path
+from agent.runtime.paths import DESKTOP_WORKSPACES_MARKER, desktop_personal_workspace, sessions_dir, state_dir
+from agent.runtime.protected_files import INSTRUCTION_NAMES, PROJECT_CONFIG_FILES, PROJECT_RULE_DIRS, installation_paths
 
 from .native_git import git_input_stamps, path_stamp, verify_hidden_checkout
+from .native_ports import configured_ports
 from .native_toolchain import NativeTool, discover
-
-_STATE_FILES = ("settings.json", "approvals.db", "filesystem.json", "grant-ledger.json",
-                "grants.json", "tool-policy.env", ".env")
-INSTRUCTION_NAMES = {"agents.md", "agents.override.md", "claude.md", "claude.local.md", ".cursorrules",
-          ".windsurfrules", "gemini.md"}
-PROJECT_CONFIG_FILES = {(".astra", "hooks.json"), (".astra", "mcp.json"), (".claude", "settings.json"),
-           (".claude", "settings.local.json"), (".github", "copilot-instructions.md")}
-
-
-PROJECT_RULE_DIRS = {(".astra", "rules"), (".agents", "rules"), (".cursor", "rules")}
-
-
-def installation_paths(*extra: Path, home: Path | None = None) -> tuple[Path, ...]:
-    from agent.cli.model_preferences import PROJECT_ROOT, model_settings_path
-    from agent.runtime.approval_inbox import approval_db_path
-    from agent.runtime.paths import env_file
-
-    root = state_dir() if home is None else home
-    return (*(root / name for name in _STATE_FILES), model_settings_path(), approval_db_path(),
-            env_file(PROJECT_ROOT), Path(os.getenv("AGENT_MCP_CONFIG") or ".astra/mcp.json").expanduser(), *extra)
-
 
 _INVENTORY_LIMIT = 500_000
 
@@ -80,14 +61,19 @@ def _settings():
 
 
 def _private_inputs(root: Path, control: Path) -> set[Path]:
-    fs_config = Path(os.getenv("AGENT_FILESYSTEM_CONFIG") or state_path("filesystem.json")).expanduser()
-    if not fs_config.is_absolute():
-        fs_config = root / fs_config
+    from agent.runtime.tools.files import FilesystemPolicy
+
+    fs_config = FilesystemPolicy.load(str(root)).config_path
     private = {
         control, state_dir(), sessions_dir(), *(Path.home() / p for p in PRIVATE_HOME),
         *installation_paths(fs_config),
         root / ".astra", root / ".sessions", root / ".env",
     }
+    personal = desktop_personal_workspace()
+    if root.is_relative_to(personal):
+        private.add(personal / ".astra")
+    elif personal.parent.resolve() == personal.parent and (personal.parent / DESKTOP_WORKSPACES_MARKER).is_file():
+        private.add(personal.parent)
     for name in _PRIVATE_ENV:
         if value := os.getenv(name):
             if name == "GIT_CONFIG_GLOBAL" and value == os.devnull:
@@ -101,7 +87,17 @@ def _private_inputs(root: Path, control: Path) -> set[Path]:
     return private
 
 
-def _input_digest(settings: Path, preferences: dict, private: tuple[str, ...]) -> str:
+def _input_digest(settings: Path, preferences: dict, private: tuple[str, ...], access: DirectoryAccess | None = None) -> str:
+    # A grant for a different directory or project must not invalidate this invocation.
+    if "project_directories" in preferences:
+        preferences = preferences.copy()
+        projects = preferences.pop("project_directories")
+        if access is not None:
+            if not isinstance(projects, dict):
+                raise ValueError("Invalid Native project directories")
+            rows = [row for row in projects.get(access.workspace, []) if row["path"] == access.path]
+            if rows:
+                preferences["project_directories"] = rows
     return hashlib.sha256(json.dumps([str(settings), preferences, private], sort_keys=True).encode()).hexdigest()
 
 
@@ -136,6 +132,54 @@ def directory_identity(path: Path) -> tuple[Path, int, int]:
         finally:
             os.close(fd)
     return physical, info.st_dev, info.st_ino
+
+
+@dataclass(frozen=True)
+class DirectoryAccess:
+    """A single physical directory, relative to one checked workspace identity."""
+
+    workspace: str
+    workspace_dev: int
+    workspace_ino: int
+    path: str
+    dev: int
+    ino: int
+    mode: str
+
+    @classmethod
+    def resolve(cls, workdir, path, mode) -> DirectoryAccess:
+        if not isinstance(path, str) or not path or not path.isprintable() or mode not in ("read", "write"):
+            raise ValueError("Directory access requires an absolute directory and mode read or write")
+        requested = Path(path).expanduser()
+        if not requested.is_absolute() or ".." in requested.parts:
+            raise ValueError("Use an absolute directory without '..'")
+        workspace, wdev, wino = directory_identity(Path(workdir).resolve(strict=True))
+        directory, dev, ino = directory_identity(requested)
+        home = Path.home().resolve()
+        if (workspace.is_relative_to(directory) or directory.is_relative_to(workspace)
+                or home.is_relative_to(directory) or directory == Path(directory.anchor)
+                or os.name == "posix" and len(directory.parts) < 3
+                or any(part.casefold() in {".git", ".astra", ".ssh", ".gnupg", ".aws", ".kube", ".docker",
+                                          ".codex", ".claude", ".config", ".azure"}
+                       for part in directory.parts)):
+            raise ValueError("Select a separate project or output directory outside the workspace and private state")
+        if os.name == "posix" and (
+            str(directory) in {"/private/tmp", "/private/var", "/var/tmp", "/private/var/folders"}
+            or any(directory.is_relative_to(p) for p in ("/private/etc", "/private/var/db", "/private/var/root"))
+        ):
+            raise ValueError("Choose a project directory outside host system and shared temporary roots")
+        if mode == "write":
+            from agent.runtime.tools.files import FilesystemPolicy
+
+            configured = FilesystemPolicy.load(str(workspace)).configured_roots
+            if any(r.mode == "ro" and (directory.is_relative_to(r.path) or r.path.is_relative_to(directory))
+                   for r in configured):
+                raise ValueError("Native directory access overlaps a configured read-only root")
+        return cls(str(workspace), wdev, wino, str(directory), dev, ino, mode)
+
+    def verify(self) -> None:
+        if self.resolve(self.workspace, self.path, self.mode) != self:
+            raise ValueError("The Native workspace or requested directory changed")
 
 
 def _within(path: Path, roots: set[Path]) -> bool:
@@ -398,12 +442,18 @@ class NativeSandboxPolicy:
     readonly: tuple[str, ...]
     fixed_entries: tuple[str, ...]
     control: str
+    ports: tuple[int, ...]
+    network_reason: str = ""
+    backend: str = "seatbelt"
+    distro: str = ""
+    guest_workspace: str = ""
+    guest_roots: tuple[tuple[str, str], ...] = ()
+    guest_input: str = ""
+    launch_identity: str = ""
     hidden_directories: tuple[tuple[str, int, int], ...] = ()
     input_digest: str = ""
     toolchain: tuple[NativeTool, ...] = ()
-    launch_identity: str = ""
-    distro: str = ""
-    guest_workspace: str = ""
+    directory_access: DirectoryAccess | None = None
 
     @property
     def digest(self):
@@ -439,45 +489,99 @@ class NativeSandboxPolicy:
 
     def verify_launch_inputs(self) -> None:
         self.verify_directory_identities()
+        if self.directory_access is not None:
+            self.directory_access.verify()
         for tool in self.toolchain:
             tool.verify()
         settings, preferences = _settings()
         private = _paths(_private_inputs(Path(self.workspace), Path(self.control)))
-        if _input_digest(settings, preferences, private) != self.input_digest:
+        if (
+            _input_digest(settings, preferences, private, self.directory_access) != self.input_digest
+            or self.backend == "seatbelt" and configured_ports() != self.ports
+        ):
             raise ValueError("Native policy inputs changed before launch")
 
     @classmethod
-    def build(cls, workdir, control: Path, watched, *, distro="", inventory=None, controller=None):
-        if sys.platform == "darwin":
+    def from_launch_record(cls, record: dict) -> NativeSandboxPolicy:
+        """Restore the parent policy from the supervisor's authenticated launch input."""
+        return cls(**{
+            **record,
+            **{key: tuple(record[key]) for key in ("writable", "readable", "private", "readonly", "fixed_entries", "ports")},
+            **{key: tuple(map(tuple, record[key])) for key in ("root_identities", "guest_roots", "hidden_directories")},
+            "toolchain": tuple(NativeTool.from_record(tool) for tool in record.get("toolchain", ())),
+            "directory_access": DirectoryAccess(**record["directory_access"]) if record.get("directory_access") else None,
+        })
+
+    @classmethod
+    def build(
+        cls, workdir, control: Path, *, workspace_only=False, backend="seatbelt", distro="", watched=None,
+        inventory=None, controller=None, directory_access: DirectoryAccess | None = None,
+    ):
+        if backend == "seatbelt":
             from .native_seatbelt import LAUNCHER, SYSTEM_READ
 
-            if not os.access(LAUNCHER, os.X_OK):
+            if sys.platform != "darwin" or not os.access(LAUNCHER, os.X_OK):
                 raise ValueError("Native requires macOS and /usr/bin/sandbox-exec")
             system_dirs = SYSTEM_READ
-        elif sys.platform == "linux":
+        elif backend == "bwrap" and sys.platform == "linux":
             system_dirs = ("/usr", "/bin", "/lib", "/lib64", "/sbin", "/dev", "/etc", "/sys", "/proc", "/run")
-        elif sys.platform == "win32" and distro:
+        elif backend == "wsl2-bwrap" and sys.platform == "win32":
             from .native_linux import _windows_directory, validate_windows_root
 
             validate_windows_root(workdir, distro)
             system_dirs = (str(_windows_directory()),)
         else:
-            raise ValueError("Native requires macOS, Linux or a verified WSL2 distribution")
+            raise ValueError("Unsupported Native execution platform")
         root = Path(workdir).resolve(strict=True)
         settings, native_settings = _settings()
-        workspace = directory_identity(root)[0]
-        roots = {workspace}
+        extras = native_settings.get("extra_writable_paths", [])
+        if not isinstance(extras, list) or any(
+            not isinstance(p, str) or not Path(p).expanduser().is_absolute() for p in extras
+        ):
+            raise ValueError("Native extra_writable_paths must contain absolute directories")
+        if workspace_only:
+            extras = []
+        writable = {root, *(Path(p).expanduser().resolve(strict=True) for p in extras)}
+        root_paths = {path: directory_identity(path)[0] for path in writable}
+        roots = set(root_paths.values())
+        workspace = root_paths[root]
+        writable_roots = roots.copy()
+        read_only = set()
+        if directory_access is not None:
+            directory_access.verify()
+            directory = Path(directory_access.path)
+            if workspace_only or directory_access.workspace != str(workspace):
+                raise ValueError("Native directory access does not belong to this workspace")
+            if any(r.is_relative_to(directory) or directory.is_relative_to(r) for r in roots):
+                raise ValueError("The requested directory overlaps an existing writable root")
+            if backend == "wsl2-bwrap":
+                from .native_linux import validate_windows_root
+                validate_windows_root(directory, distro)
+            if directory_access.mode == "read":
+                read_only.add(directory)
+            else:
+                writable_roots.add(directory)
+            roots.add(directory)
         control = control.resolve(strict=True)
         home = directory_identity(Path.home().resolve(strict=True))[0]
-        if home.is_relative_to(workspace):
-            raise ValueError("Choose a project directory instead of the home directory or its parent")
-        if any(path.is_relative_to(workspace) or workspace.is_relative_to(path)
-               for path in (control, *map(Path, system_dirs))):
-            raise ValueError("Native workspace overlaps a host system or control directory")
+        for path in sorted(roots):
+            label = "workspace" if path == workspace else "extra writable root"
+            if home.is_relative_to(path):
+                raise ValueError(f"Native {label} {ascii(str(path))} is the home directory or contains it. "
+                                 "Choose a project directory inside your home or outside it.")
+            if control.is_relative_to(path) or path.is_relative_to(control) or any(
+                Path(s).is_relative_to(path) or path.is_relative_to(s) for s in system_dirs
+            ):
+                raise ValueError(f"Native {label} {ascii(str(path))} overlaps a host system or control directory")
         private = _private_inputs(root, control)
-        inputs = _input_digest(settings, native_settings, _paths(private))
+        inputs = _input_digest(settings, native_settings, _paths(private), directory_access)
+        if directory_access is not None:
+            directory = Path(directory_access.path)
+            if any(directory.is_relative_to(p) for p in _paths(private)):
+                raise ValueError("The requested directory is private")
+            private.update(directory / name for name in (".astra", ".sessions", ".env", ".ssh", ".aws", ".gnupg", ".kube", ".docker"))
         runtime = {Path(sys.prefix), Path(sys.base_prefix), Path(__file__).resolve().parents[1]}
-        if distro:
+        if backend == "wsl2-bwrap":
             from .native_linux import wsl_git_inventory, wsl_git_paths, wsl_git_worktrees
 
             registered_by_checkout = {}
@@ -506,13 +610,23 @@ class NativeSandboxPolicy:
             from .native_git import git_worktrees as list_worktrees
         checked_git = _git_read_once(read_git, watched)
         hidden = _configured_hidden(native_settings, roots, workspace)
-        marker = workspace / ".git"
-        git_reads, git = _git_boundary(
-            workspace, workspace, checked_git, marker=marker if os.path.lexists(marker) else None
-        )
+        git_reads, git = set(), set()
         checkouts = {}
-        if git:
-            checkouts[directory_identity(git[2])[0]] = directory_identity(git[0].parent)[0]
+        for r in sorted(roots):
+            marker = r / ".git"
+            reads, exclusions = _git_boundary(
+                r, workspace, checked_git, marker=marker if os.path.lexists(marker) else None
+            )
+            # A scoped directory must not implicitly expose its parent repository or a linked worktree's objects.
+            if directory_access is None or str(r) != directory_access.path:
+                git_reads.update(reads)
+            git.update(exclusions)
+            if exclusions:
+                checkout = directory_identity(exclusions[0].parent)[0]
+                common = directory_identity(exclusions[2])[0]
+                if checkouts.setdefault(common, checkout) != checkout:
+                    raise ValueError(f"Native writable roots include multiple registered worktrees "
+                                     f"from the same Git repository at {_display(r, workspace)}")
         hidden.update(_registered_hidden(checkouts, roots, workspace, set(hidden), checked_git, list_worktrees, watched))
         for directory in hidden:
             if any(p.resolve().is_relative_to(directory) for p in (*runtime, control, *git)):
@@ -529,7 +643,7 @@ class NativeSandboxPolicy:
         protected, aliases = _project_boundaries(roots, omitted, checked_git, workspace, watched, inventory)
         private_names = _paths((*private, *aliases))
         fixed = set()
-        readonly = _paths((*runtime, *git, *protected))
+        readonly = _paths((*runtime, *git, *protected, *read_only))
         for p in (*map(Path, readonly), *map(Path, private_names), *roots):
             fixed.update(a for a in (p, *p.parents) if any(a.is_relative_to(r) for r in roots))
         identities = []
@@ -542,18 +656,21 @@ class NativeSandboxPolicy:
         policy = cls(
             1,
             platform.release(),
-            str(workspace),
+            str(root),
             tuple(identities),
-            _paths(roots),
-            tuple(sorted(set(_paths((*(runtime if not distro else ()), *roots))) | set(git_reads))),
+            _paths(writable_roots),
+            tuple(sorted(set(_paths((*(runtime if backend != "wsl2-bwrap" else ()), *roots))) | git_reads)),
             private_names,
             readonly,
             _paths(fixed),
             str(control),
+            configured_ports() if backend == "seatbelt" else (),
+            backend=backend,
             distro=distro,
             hidden_directories=tuple((str(p), *hidden[p]) for p in sorted(hidden)),
             input_digest=inputs,
-            toolchain=discover(roots, private_names) if sys.platform == "darwin" else (),
+            toolchain=discover(roots, private_names) if backend == "seatbelt" else (),
+            directory_access=directory_access,
         )
         policy.verify_hidden_directories()
         return policy

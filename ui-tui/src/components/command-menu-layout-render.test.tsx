@@ -6,7 +6,7 @@ import stringWidth from "string-width";
 import stripAnsi from "strip-ansi";
 import { THEMES } from "../theme.js";
 import { ThemeProvider } from "../theme-context.js";
-import type { ModelMenuItem } from "../command-menu.js";
+import { slashCommandSuggestions, type ModelMenuItem } from "../command-menu.js";
 import { ActivityDock } from "./activity-dock.js";
 import { AppHeader } from "./app-header.js";
 import { InputBar } from "./input-bar.js";
@@ -132,7 +132,7 @@ assert.doesNotMatch(openFrame, /ASTRA \/\/ OPERATOR CONSOLE/);
 assert.match(openFrame, /\/minimal/);
 assert.match(openFrame, /\/model/);
 assert.doesNotMatch(openFrame, /\/mcp(?:\s|$)/);
-assert.match(openFrame, /· 1\/6/);
+assert.ok(openFrame.includes(`· 1/${slashCommandSuggestions("/m").length}`));
 assert.match(openFrame, /order \/m/);
 assert.equal(openFrame.split(/\r?\n/).every((line) => stringWidth(line) <= 130), true);
 
@@ -142,7 +142,6 @@ const menuRows = [
   /^\s*(?:◆\s+)?\/minimal(?:\s|$)/u,
   /^\s+MODEL\s*$/u,
   /^\s+\/model(?:\s|$)/u,
-  /^\s+\/mode(?:\s|$)/u,
   /^\s+TOOLS\s*$/u,
   /^\s+\/memory(?:\s|$)/u,
 ];

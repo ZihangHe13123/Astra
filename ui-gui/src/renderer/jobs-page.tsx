@@ -19,8 +19,9 @@ export function FollowupsSection({ view, models = [], busy, act }: {
 }) {
   const { status } = view;
   const model = status.model;
+  const help = status.assistance;
   const reasons: Record<string, string> = { no_model: "尚未选择模型", model_unavailable: "模型不可用",
-    model_unsupported: "此提供方不支持跟进规划", key_missing: "缺少模型密钥" };
+    model_unsupported: "此提供方不支持跟进规划", key_missing: "缺少模型密钥或登录凭据", consent_needed: "等待授权" };
   return <section className="followups">
     <h3>正在跟进</h3>
     <div className="job-actions">
@@ -44,6 +45,41 @@ export function FollowupsSection({ view, models = [], busy, act }: {
     </div>
     {reasons[model.reason] && <p className="muted small">{reasons[model.reason]}</p>}
     <p className="muted small">未结束 {status.open} · 今日规划 {status.attempts_today}/24 · 今日推送 {status.pushes_today}/3 · 今日检查 {status.checks_today ?? 0}/5</p>
+    {help && <div className="assistance-settings">
+      <h4>主动帮助</h4>
+      <p className="muted small">空闲时参考个人对话、本人微信私聊、相关个人记忆和跟进报告。普通建议留在个人对话的建议列表，重要进展才发消息和本机通知。</p>
+      <div className="job-actions">
+        <label>主动程度 <select aria-label="主动程度" disabled={busy} value={help.level}
+          onChange={e => void act("followups-assistance", e.target.value)}>
+          <option value="off">安静 · 关闭</option><option value="low">克制 · 每天 1 次，间隔 12 小时</option>
+          <option value="active">积极（推荐）· 每天 2 次，间隔 4 小时</option>
+          <option value="high">高主动 · 每天 4 次，间隔 2 小时</option>
+        </select></label>
+        <label>执行模型 <select aria-label="主动帮助执行模型" disabled={busy} value={help.following ? "default" : help.model.model}
+          onChange={e => void act("followups-executor", e.target.value)}>
+          <option value="default">跟随主模型</option>
+          {models.map(m => typeof m.key === "string" && m.key && <option key={m.key} value={m.key}>{String(m.name || m.key)}</option>)}
+          {!help.following && !models.some(m => m.key === help.model.model) &&
+            <option value={help.model.model}>{help.model.model_label || help.model.model}</option>}
+        </select></label>
+        <label>公开检索（联网） <select aria-label="主动帮助公开检索" disabled={busy} value={help.web ? "on" : "off"}
+          onChange={e => void act("followups-assistance-web", e.target.value)}>
+          <option value="off">关闭</option><option value="on">开启 · 每天最多 2 件</option>
+        </select></label>
+        <label>项目资料 <select aria-label="主动帮助项目资料" disabled={busy} value={help.projects ? "on" : "off"}
+          onChange={e => void act("followups-assistance-projects", e.target.value)}>
+          <option value="off">关闭</option><option value="on">允许使用本机项目</option>
+        </select></label>
+      </div>
+      <p className="muted small">开启后，执行模型会提炼公开关键词，使用对话设置的搜索服务多轮检索、选读原文。每天最多调研 2 件，每件最多 15 轮、15 分钟。模型和检索服务可能计费。</p>
+      <p className="muted small">开启项目资料后，授权的规划和执行模型可参考近期项目发言、Wiki 摘要、任务进度和已学技能记录。跨项目只比较共同主题。不读取项目文件，不用项目资料联网搜索。</p>
+      <p className="small">规划 · {model.model_label || model.model || "未选择"}　执行 · {help.model.model_label || help.model.model || "未选择"}</p>
+      {help.level !== "off" && !model.ready && <p className="muted small">规划暂停 · {reasons[model.reason] || "模型不可用"}，请检查上方跟进设置。</p>}
+      {status.mode === "off" && <p className="muted small">跟进总开关已关闭，主动帮助已暂停。</p>}
+      {!!help.model.reason && <span className="muted small">执行暂停 · {reasons[help.model.reason]} </span>}
+      {help.model.egress === "needed" && <button disabled={busy} onClick={() => void act("followups-executor-allow", help.model.destination_id)}>允许将所选材料发送到 {help.model.endpoint_host}</button>}
+      {help.model.egress === "allowed" && <button disabled={busy} onClick={() => void act("followups-executor-revoke")}>撤销执行授权</button>}
+    </div>}
     <ul className="job-list">{view.open.map(item => <li key={item.id} className="job-row">
       <div className="job-head"><strong>{item.what}</strong><span>{item.kind} · {item.state}</span></div>
       {item.window ? <ResearchDetails item={item}/> : <div className="small">{item.event_at} · {item.plan_how}（{item.plan_at}）</div>}

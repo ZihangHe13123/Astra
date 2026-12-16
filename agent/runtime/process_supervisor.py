@@ -11,6 +11,8 @@ import argparse
 import asyncio
 import json
 import os
+import stat
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -55,15 +57,15 @@ def _read_manifest(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _sandbox_from_spec(spec: dict[str, Any]):
+def _sandbox_from_spec(spec: dict[str, Any], *, inherited=False):
     config = dict(spec.get("sandbox") or {})
     sandbox_type = config.pop("type", None)
+    if sandbox_type == "native_host_once":
+        from agent.runtime.native_elevation import HostOnce
+        return HostOnce.from_spec(config, inherited=inherited)
     if sandbox_type == "native":
         from agent.sandbox.native import NativeSandbox
-
-        if not config.get("expected_policy"):
-            raise ValueError("Missing Native launch policy")
-        return NativeSandbox(**config)
+        return NativeSandbox.from_spec(config, inherited=inherited)
     if sandbox_type == "docker":
         # A detached supervisor owns a uniquely named reusable container.
         # Backend shutdown cannot touch it, while cancellation can still
@@ -78,7 +80,30 @@ def _sandbox_from_spec(spec: dict[str, Any]):
 
 
 async def _run(spec_path: Path) -> int:
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    from agent.runtime.supervisor_launch import open_launch
+
+    # The child PID is known only after Popen. Only a short proof arrives
+    # through the workspace; all executable fields come from the inherited handle.
+    authority = os.fstat(sys.stdin.fileno())
+    if not stat.S_ISREG(authority.st_mode) or (os.name == "posix" and authority.st_nlink != 0):
+        raise ValueError("Supervisor requires its private inherited launch handle")
+    deadline = time.monotonic() + 3
+    while not spec_path.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(.01)
+    proof_limit = 4096 if os.name == "nt" else 256
+    with spec_path.open("rb") as proof_file:
+        record = proof_file.read(proof_limit + 1)
+    if len(record) > proof_limit:
+        raise ValueError("Invalid supervisor proof")
+    proof = json.loads(record)
+    import base64
+
+    channel = base64.b64decode(proof.get("channel", ""), validate=True)
+    spec = open_launch(sys.stdin.buffer, proof.get("tag", ""), os.getpid(), channel)
+    if bool(channel) != (os.name == "nt" and spec.get("windows_launch_channel") is True):
+        raise ValueError("The Windows launch channel does not match this process")
+    sys.stdin.close()
+    sys.stdin = open(os.devnull, encoding="ascii")
     manifest_path = Path(spec["manifest_path"]).resolve()
     output_path = Path(spec["output_path"]).resolve()
     stdout_path = Path(spec["stdout_path"]).resolve()
@@ -139,29 +164,54 @@ async def _run(spec_path: Path) -> int:
             stdout_chars += chars
         update_manifest("running")
 
-    sandbox = _sandbox_from_spec(spec)
+    from agent.runtime.approval_policy import PolicyDenied
+    sandbox = None
     kind = str(spec.get("kind") or "")
-    if kind == "python":
-        execution = sandbox.execute_python_stream(
-            str(spec.get("code") or ""),
-            on_output=on_output,
-        )
-    else:
-        execution = sandbox.execute_shell_stream(
-            str(spec.get("command") or ""),
-            environment=str(spec.get("environment") or "auto"),
-            on_output=on_output,
-        )
+    async def dispatch():
+        nonlocal sandbox
+        from agent.runtime import host_execution
+        from agent.sandbox.native import native_invocation
+
+        if kind not in {"python", "shell"}:
+            raise ValueError("Unexpected supervised execution kind")
+        source = str(spec.get("code" if kind == "python" else "command") or "")
+        environment = str(spec.get("environment") or "auto")
+        from agent.runtime.approval_policy import supervised
+        with native_invocation(new=True), supervised(spec.get("host_handoff")):
+            sandbox = _sandbox_from_spec(spec, inherited=True)
+            receipt = None
+            if isinstance(sandbox, (LocalSandbox, DockerSandbox)):
+                handoff = spec.get("host_handoff")
+                if not isinstance(handoff, dict):
+                    raise ValueError("Missing approved host invocation")
+                # Keep the original runtime in the same PID-identity check as the
+                # child supervisor. HostProcessGuard pins ancestors by start time.
+                if isinstance(sandbox, LocalSandbox):
+                    sandbox.process_guard.parent_pids.append(spec["parent_pid"])
+                receipt = await asyncio.to_thread(host_execution.receive, sandbox, kind, source, environment, handoff)
+            from contextlib import ExitStack
+            from agent.runtime.native_elevation import HostOnce
+            with ExitStack() as stack:
+                if isinstance(sandbox, HostOnce):
+                    if not receipt or not receipt.human or not (channel or isinstance(spec.get("launch_fd"), int)):
+                        raise ValueError("This supervisor has no live one-time host authority")
+                    sandbox.attach(channel or spec["launch_fd"], stack)
+                with host_execution.use_receipt(receipt):
+                    if kind == "python":
+                        return await sandbox.execute_python_stream(source, on_output=on_output)
+                    return await sandbox.execute_shell_stream(source, environment=environment, on_output=on_output)
 
     update_manifest("running")
-    task = asyncio.create_task(execution)
+    task = asyncio.create_task(dispatch())
     cancelled = False
     while not task.done():
         if cancel_path.exists():
             cancelled = True
             task.cancel()
             break
-        await asyncio.sleep(0.1)
+        # Wake immediately on completion, while retaining the cancellation
+        # polling interval for running tools. A timeout must not cancel the job.
+        await asyncio.wait((task,), timeout=0.1)
 
     if cancelled:
         try:
@@ -184,6 +234,9 @@ async def _run(spec_path: Path) -> int:
                 "exit_code": -1,
             }
             status = "cancelled"
+        except PolicyDenied as exc:
+            result = {"output": "", "error": str(exc), "exit_code": -1, "code": "policy_denied", "details": exc.failure().details}
+            status = "failed"
         except Exception as exc:
             # Keep what the run had written before the sandbox failed.
             result = unfinished_result(

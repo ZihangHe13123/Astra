@@ -70,7 +70,23 @@ if scenario == "hang":
     time.sleep(60)
 emit({"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "Need the file."}]}})
 denied = {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True, "content": "denied"}]}}
-if scenario in {"tools", "foreign", "listed"}:
+if scenario == "research":
+    replay = json.dumps(record["frames"])
+    if "Experimental evidence" not in replay:
+        if "Memory study" in replay:
+            name, arguments = "web_extract", {"urls": ["https://papers.test/a"]}
+        else:
+            name, arguments = "search_web", {"query": "MemGPT/Letta 2025–2026"}
+        emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_" + name,
+            "name": "mcp__astra__" + name, "input": arguments}]}})
+        emit(denied)
+        emit({"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 1, "usage": usage})
+    else:
+        answer = json.dumps({"action": "suggest", "summary": "Memory comparison",
+                             "material": "Compare the experimental setup of the two methods.", "sources": [1]})
+        emit({"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}})
+        emit({"type": "result", "subtype": "success", "is_error": False, "usage": usage, "result": answer})
+elif scenario in {"tools", "foreign", "listed"}:
     # "listed": the first tool of the list Claude was given, under the name that list shows.
     name = ({"tools": "mcp__astra__read_file", "foreign": "execute_shell"}.get(scenario)
             or "mcp__astra__" + record["tools"][0]["name"])
@@ -143,6 +159,40 @@ def collect(stream):
 
 
 MESSAGES = [{"role": "system", "content": "You are Astra."}, {"role": "user", "content": "Read a.txt"}]
+
+
+def test_proactive_research_replays_tool_results_in_the_isolated_cli(fake_cli, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from agent.runtime.followups.preparation import PROMPT
+    from agent.runtime.followups.public_research import PublicResearch
+    from agent.runtime.followups.research_chat import ResearchClient, run_chat
+
+    command, record = fake_cli
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "research")
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    data = {"goal": "Compare agent memory", "messages": ["I prefer local execution"], "public_research": True}
+    research = PublicResearch(data, str(tmp_path), lambda: "", lambda: True, 1000000)
+    search = AsyncMock(return_value="[1] Test paper\n    URL: https://papers.test/a\n    Snippet: Memory study")
+    extract = AsyncMock(return_value=json.dumps({"results": [{"content": "Experimental evidence"}]}))
+    monkeypatch.setattr(research.registry.get("search_web"), "fn", search)
+    monkeypatch.setattr(research.registry.get("web_extract"), "fn", extract)
+    cli = provider(command, context_limit=1000000, auto_compact_token_limit=300000)
+    usage = dict(requests=0, prompt_tokens=0, completion_tokens=0, cache_hit_tokens=0)
+    client = ResearchClient(cli.config, research, 15, usage)
+    client.provider = cli
+    answer = asyncio.run(run_chat(client, PROMPT, data, {"id": "research"}, tmp_path / "tick", 60))
+    assert json.loads(answer)["action"] == "suggest"
+    assert usage["requests"] == 3 and usage["cache_hit_tokens"] == 300
+    assert research.max_chars == 64000
+    assert search.await_count == 1 and search.await_args.kwargs["query"] == "MemGPT Letta 2025-2026"
+    assert extract.await_count == 1 and extract.await_args.kwargs["urls"] == ["https://papers.test/a"]
+    sent = json.loads(record.read_text(encoding="utf-8"))
+    assert {t["name"] for t in sent["tools"]} == {"search_web", "web_extract"}
+    replay = json.dumps(sent["frames"])
+    assert all(value in replay for value in ("I prefer local execution", "tool_use", "tool_result", "Memory study",
+                                             "Experimental evidence"))
 
 
 def test_native_tool_calls_come_back_as_an_astra_tool_batch(fake_cli):

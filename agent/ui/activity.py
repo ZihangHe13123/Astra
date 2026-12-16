@@ -15,7 +15,7 @@ from typing import Any
 
 from agent.runtime.approval_inbox import approval_db_path
 from agent.runtime.jobs.calendar import quiet_hours
-from agent.runtime.jobs.store import PUSH_TARGETS
+from agent.runtime.jobs.store import PUSH_TARGETS, personal_result
 from agent.runtime.task_store import task_db_path
 from agent.runtime.tools.jobs import job_schedule_text
 
@@ -183,6 +183,8 @@ def activity(home: Path, *, days: int = 7, now: float | None = None, limit: int 
                 if run["state"] in {"claimed", "running"} or (run["state"] == "skipped" and run["skipped_count"]):
                     continue
                 spec = json.loads(run["spec"])
+                if personal_result(spec):
+                    continue
                 entries.append({"kind": "job", "id": run["id"], "source": "job", "time": run["created_at"],
                                 "job_id": run["job_id"], "title": spec["name"], "status": run["state"],
                                 "quiet": bool(run["quiet"]) if quiet else False,

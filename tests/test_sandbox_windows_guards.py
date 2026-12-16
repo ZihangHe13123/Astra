@@ -1,16 +1,19 @@
-"""Windows must reject POSIX sandbox operations before touching the host."""
+"""Windows must reject POSIX sandbox and host-read operations before touching the host."""
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from pathlib import Path
 import os
+import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 
 from agent.evals import sandbox_writeback
-from agent.sandbox import strict_files, transaction, writeback, writeback_fs
+from agent.runtime import readonly_review
+from agent.sandbox import native_job, strict_files, transaction, writeback, writeback_fs
 
 SNAPSHOT_ERROR = "strict snapshot admission requires POSIX no-follow directory handles"
 CONTROL_ERROR = "strict control storage currently requires POSIX ownership checks"
@@ -131,3 +134,97 @@ def test_preserved_admission_rejects_other_platforms(tmp_path, monkeypatch):
         with pytest.raises(ValueError) as error:
             writeback.admission(tmp_path, {}, [])
     assert str(error.value) == ADMISSION_ERROR
+
+
+def native_case(function, error, message, arguments, *, existing=False):
+    category = "preserved" if existing else "new"
+    module = function.__module__.rsplit(".", 1)[-1]
+    return pytest.param(function, error, message, arguments, id=f"{category}-{module}.{function.__qualname__}")
+
+
+@pytest.mark.parametrize(
+    ("operation", "error", "message", "arguments"),
+    [
+        native_case(
+            native_job.DarwinProcesses.drain,
+            OSError,
+            "Native coalition cleanup requires macOS",
+            lambda f: (f.kernel, 2),
+        ),
+        native_case(native_job._domain, OSError, "Native launchd domains require macOS", lambda f: ()),
+        native_case(
+            native_job._serve,
+            OSError,
+            "Native job handoff requires macOS",
+            lambda f: (f.root, str(f.root / "owner"), 1, 1),
+        ),
+        native_case(
+            native_job._serve_request,
+            OSError,
+            "Native job limits require macOS",
+            lambda f: (f.root, f.request, None, f.kernel, 2, 1, 1),
+        ),
+        native_case(
+            native_job._serve_terminal,
+            OSError,
+            "Native terminal ownership requires macOS",
+            lambda f: (f.root, f.request, f.kernel, 2, 1, 1, forbidden),
+        ),
+        native_case(
+            native_job.TerminalChannel.open,
+            OSError,
+            "Native terminal pipes require macOS",
+            lambda f: (native_job.TerminalChannel(None, forbidden, forbidden), f.root, f.stack),
+        ),
+        native_case(
+            native_job.run, OSError, "Native launchd jobs require macOS", lambda f: (f.root, ["true"], f.root, {})
+        ),
+        native_case(
+            readonly_review._open,
+            ValueError,
+            "Bounded reads require POSIX no-follow handles.",
+            lambda f: (f.stack, f.root, (0, 0), f.root / f.name, 100),
+        ),
+        native_case(
+            native_job._serve_rpc,
+            OSError,
+            "Native RPC ownership requires macOS",
+            lambda f: (f.root, f.request, f.kernel, 2, 1, 1, forbidden),
+            existing=True,
+        ),
+        native_case(
+            native_job.RpcChannel.open,
+            OSError,
+            "Native RPC pipes require macOS",
+            lambda f: (native_job.RpcChannel(None, forbidden, forbidden, forbidden), f.root, f.stack),
+            existing=True,
+        ),
+    ],
+)
+def test_native_jobs_and_bounded_reads_reject_windows_before_io(
+    tmp_path, monkeypatch, operation, error, message, arguments
+):
+    sample = tmp_path / "example.txt"
+    sample.write_bytes(b"original\n")
+    # A kernel handle whose every query is host access; the real one would load libproc.
+    kernel = object.__new__(native_job.DarwinProcesses)
+    kernel.lib = SimpleNamespace(proc_pidinfo=forbidden, coalition_info_resource_usage=forbidden)
+    request = {"argv": ["true"], "cwd": str(tmp_path), "env": {}, "cpu": None, "memory": None}
+    with ExitStack() as stack:
+        args = arguments(SimpleNamespace(root=tmp_path, name=sample.name, kernel=kernel, request=request, stack=stack))
+        before = tree_state(tmp_path)
+        try:
+            with pytest.raises(error) as raised:
+                with monkeypatch.context() as p:
+                    # Patch the first host access on each path: libproc, the launchd domain,
+                    # the FIFOs, the PTY, the job process and the pinned workspace directory.
+                    p.setattr(native_job, "DarwinProcesses", forbidden)
+                    p.setattr(readonly_review, "pin_directory", forbidden)
+                    p.setattr(subprocess, "Popen", forbidden)
+                    for attr in ("open", "mkfifo", "openpty", "getuid"):
+                        p.setattr(os, attr, forbidden, raising=False)
+                    p.setattr(sys, "platform", "win32")
+                    operation(*args)
+            assert type(raised.value) is error and str(raised.value) == message
+        finally:
+            assert tree_state(tmp_path) == before

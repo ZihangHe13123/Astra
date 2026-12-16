@@ -27,6 +27,20 @@ test("plans follow the selected session and branch, including delayed updates an
   assert.equal(projectEvent(state, fork).info.working_memory, undefined);
 });
 
+test("personal results keep one identity through replay, restore and independent read receipts", () => {
+  const event = { type: "job_result", personal_result: true, run_id: "a".repeat(32), text: "结论\n\n第二组" };
+  let state = projectEvent(projectEvent(initialSession("p"), event), event);
+  assert.deepEqual(state.messages.map(m => m.content), [event.text]);
+  const selected = projectEvent(initialSession("p"), { ...event, already_read: true });
+  assert.equal(projectEvent(selected, event).messages[0].unread, false);
+  const runs = [event.run_id, "b".repeat(32)];
+  state = projectEvent(state, { type: "history", messages: runs.map(id => ({
+    role: "assistant", content: event.text, id: "followup:" + id, unread: true,
+  })) });
+  state = projectEvent(state, { type: "personal_result_read", run_id: event.run_id });
+  assert.deepEqual(state.messages.filter(m => m.unread).map(m => m.id), ["followup:" + runs[1]]);
+});
+
 test("partial output survives an error; history replaces instead of appending", () => {
   let state = initialSession("a");
   state = projectEvent(state, { type: "chunk", content: "你好" });
@@ -182,6 +196,22 @@ test("another Astra session's message is a notice, never the user's words", () =
     ["system", "来自 跑测试（completed）：2 failures"], ["system", "发给 跑测试（submitted）：Run lint"]]);
   state = projectEvent(state, { type: "history", session_id: "s", messages: [{ role: "system", content: "PEER ← 跑测试 · submitted · mac:t-3\nHi" }] });
   assert.equal(state.messages[0].role, "system");
+});
+
+test("wiki notices show one summary and the pages command", () => {
+  const state = projectEvent(initialSession("a"), {type: "memory_notice", event: "wiki", count: 2, summary: "oMLX（改）、课程作业（新）"});
+  assert.deepEqual(state.messages.map(m => [m.role, m.content]), [["system", "wiki 整理：oMLX（改）、课程作业（新） → /memory wiki pages"]]);
+});
+
+test("a wiki command notice preserves the active reply and its next chunk", () => {
+  let state = projectEvent(initialSession("a"), {type: "chunk", stream_id: "reply", content: "first "});
+  const live = state.stream;
+  state = projectEvent(state, {type: "memory_notice", event: "wiki_command", message: "Wiki: on"});
+  assert.equal(state.stream, live);
+  assert.equal(state.busy, true);
+  state = projectEvent(state, {type: "chunk", stream_id: "reply", content: "second"});
+  assert.deepEqual(state.messages.map(m => [m.role, m.content]), [["system", "Wiki: on"], ["assistant", "first second"]]);
+  assert.equal(state.stream, live);
 });
 
 test("standing memory notices show the change and its origin", () => {

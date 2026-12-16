@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from ..context_index.broker import ContextIndexBroker, OPEN_MAX_CALLS, OPEN_MAX_HANDLES, OPEN_TOKEN_BUDGET
+import logging
+import sqlite3
+
+from ..context_index.broker import ContextIndexBroker, OpenedWikiEvidence, OPEN_MAX_CALLS, OPEN_MAX_HANDLES, OPEN_TOKEN_BUDGET
+from ..memory_records import note_record_use
 from ..tool_failure import ToolFailure
 from .registry import ToolDef, ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 _INSPECT_MAX_CALLS = 2
 _ONE_STEP_RESULT = (
@@ -87,6 +93,11 @@ def register_context_index_tools(
             return _open_failure("invalid_request")
         bounded_window = max(0, min(window, 5))
         result = broker.open(list(handles), bounded_window)
+        if isinstance(result, OpenedWikiEvidence):
+            try:
+                note_record_use(result.memory_path, result.record_ids, read=True)
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("Wiki page usage not recorded (%s)", getattr(exc, "sqlite_errorname", type(exc).__name__))
         # The broker reports a refusal as a bare status token; evidence is text.
         return _open_failure(result) if result in _OPEN_FAILURES else result
 

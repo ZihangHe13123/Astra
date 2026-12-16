@@ -1,5 +1,5 @@
 // Only the fields read here, so both a typed PyEvent and a reducer UIEvent fit.
-type MemoryNotice = { type?: string; event?: string; memory_id?: string; summary?: string; scope?: string; count?: number; origin?: string; standing?: string; previous_standing?: string };
+type MemoryNotice = { type?: string; message?: string; event?: string; memory_id?: string; summary?: string; scope?: string; count?: number; origin?: string; standing?: string; previous_standing?: string };
 type MemoryRecall = { type?: string; count?: number; items?: string[] };
 
 const actions: Record<string, string> = { saved: "已记住", revised: "已更新记忆", forgotten: "已忘记" };
@@ -7,6 +7,8 @@ const standingGroups: Record<string, string> = { critical: "必须知道", about
 
 /** One line per saved-memory change, with the id the user can inspect or forget. */
 export function memoryNoticeText(event: MemoryNotice): string {
+  if (event.event === "wiki_command") return event.message ?? "";
+  if (event.event === "wiki") return `wiki 整理：${event.summary ?? ""} → /memory wiki pages`;
   if (event.event === "proposed") {
     return `记忆整理：${event.count ?? 0} 条建议待你审核（/memory proposals）${event.summary ? `，如“${event.summary}”` : ""}`;
   }

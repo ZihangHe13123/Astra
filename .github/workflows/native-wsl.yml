@@ -5,6 +5,13 @@ on:
       - '.github/workflows/native-wsl.yml'
       - 'agent/sandbox/native*.py'
       - 'agent/sandbox/router.py'
+      - 'agent/sandbox/capabilities.py'
+      - 'agent/sandbox/wsl_pty.py'
+      - 'agent/runtime/native_*.py'
+      - 'agent/runtime/supervisor_launch.py'
+      - 'agent/runtime/host_execution.py'
+      - 'agent/runtime/mount_guest.py'
+      - 'agent/runtime/mounted_execution.py'
       - 'agent/cli/sandbox_preferences.py'
       - 'agent/runtime/process_supervisor.py'
       - 'agent/runtime/tools/code.py'
@@ -16,6 +23,13 @@ on:
       - '.github/workflows/native-wsl.yml'
       - 'agent/sandbox/native*.py'
       - 'agent/sandbox/router.py'
+      - 'agent/sandbox/capabilities.py'
+      - 'agent/sandbox/wsl_pty.py'
+      - 'agent/runtime/native_*.py'
+      - 'agent/runtime/supervisor_launch.py'
+      - 'agent/runtime/host_execution.py'
+      - 'agent/runtime/mount_guest.py'
+      - 'agent/runtime/mounted_execution.py'
       - 'agent/cli/sandbox_preferences.py'
       - 'agent/runtime/process_supervisor.py'
       - 'agent/runtime/tools/code.py'
@@ -65,7 +79,9 @@ jobs:
           set -eu
           export DEBIAN_FRONTEND=noninteractive
           apt-get -o Acquire::Retries=3 update -qq
-          apt-get install -y --no-install-recommends python3 git bubblewrap libseccomp2 util-linux passwd
+          # Native notebooks run in the distro's own Python and verify its installed kernel.
+          apt-get install -y --no-install-recommends python3 git bubblewrap libseccomp2 util-linux passwd \
+            python3-nbformat python3-nbclient python3-jupyter-client python3-ipykernel
           useradd -m -s /bin/bash astra
           printf '[user]\ndefault=astra\n[interop]\nenabled=false\nappendWindowsPath=false\n' > /etc/wsl.conf
           '@

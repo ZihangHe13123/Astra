@@ -10,7 +10,7 @@ import { PAGE_FRAME_URL, isCanvasPath, isPagePath, pageMessage, pagePathFromTool
 import { latestDoc } from "../src/renderer/doc-preview.js";
 import { DocumentPreviewBody } from "../src/renderer/file-preview-panel.js";
 import { CARD_FRAME_POLICY, PAGE_FRAME_URL as SERVED_URL, cardFrameResponse, isCardFrameAddress } from "../src/main/card-frame.js";
-import { PAGE_PREVIEW_LIMIT, filePreview } from "../src/main/file-preview.js";
+import { DocumentPreviewService, PAGE_PREVIEW_LIMIT } from "../src/main/file-preview.js";
 import { CARD_THEME_COLORS } from "../src/renderer/card-state.js";
 
 test("any HTML file can be shown as a page, and only one named as a canvas opens by itself", () => {
@@ -83,26 +83,28 @@ test("the window's own policy lets a frame hold nothing but that host", () => {
 
 const fixture = async (run: (dir: string) => Promise<void>) => { const dir = await mkdtemp(join(tmpdir(), "astra-page-preview-")); try { await run(dir); } finally { await rm(dir, { recursive: true, force: true }); } };
 
-test("an HTML file is previewed as a page, whole or not at all", () => fixture(async dir => {
+test("an HTML file is previewed as a page, whole or not at all", t => fixture(async dir => {
+  const service = new DocumentPreviewService();
+  t.after(() => service.dispose());
   const source = "<!doctype html><title>t</title><h1>页面</h1>";
   const path = join(dir, "draft.page.html"); await writeFile(path, source);
-  const page = await filePreview(path);
+  const page = await service.preview(path);
   assert.deepEqual([page.kind, page.text, page.truncated], ["page", source, undefined]);
   assert.ok(page.sourceVersion);
   const plain = join(dir, "index.htm"); await writeFile(plain, source);
-  assert.equal((await filePreview(plain)).kind, "page");
+  assert.equal((await service.preview(plain)).kind, "page");
   // Half an HTML document is not a smaller page: past the limit it is source, and says why.
   const big = join(dir, "big.html"); await writeFile(big, "<p>" + "x".repeat(PAGE_PREVIEW_LIMIT));
-  const shown = await filePreview(big);
+  const shown = await service.preview(big);
   assert.equal(shown.kind, "text");
   assert.equal(shown.truncated, true);
   assert.match(shown.warnings?.join("") ?? "", /页面超过 1 MiB，只显示源码。/);
   // Something that is not text is not a page either.
   const binary = join(dir, "binary.html"); await writeFile(binary, Buffer.from([60, 104, 0, 1, 2]));
-  await assert.rejects(filePreview(binary), /二进制/);
+  await assert.rejects(service.preview(binary), /二进制/);
   // Other text files are as they were.
   const note = join(dir, "note.txt"); await writeFile(note, "plain");
-  assert.equal((await filePreview(note)).kind, "text");
+  assert.equal((await service.preview(note)).kind, "text");
 }));
 
 test("a page is drawn in the isolated frame, and its source is one switch away", () => {

@@ -209,6 +209,54 @@ separate process with that profile's `ASTRA_HOME` and configuration. A home-loca
 `.env`, when present, is loaded for jobs. Keep model/settings overrides within that
 profile. Job parameters cannot change a worker's home, credentials or live session.
 
+## Personal follow-ups and proactive assistance
+
+One planning request reviews reminders, public checks and optional proactive
+assistance. A single message can lead to both an interview reminder and a set
+of practice questions. Asking Astra to drop the practice questions leaves the
+reminder in place. The planner compares new requests with existing work to
+avoid repeating the same investigation.
+
+Proactive assistance revisits a goal at a specific time only when the planner
+requests it. Otherwise it waits for a new message, relevant source change or
+report. A completed review or delivery does not schedule another review for
+tomorrow. Ordinary reminders and public checks keep their existing schedules.
+
+The planner can make up to 24 requests per local day. Project-only reviews
+leave the last request available for personal work. Each project is reviewed
+separately from the same collection of sources. Opening or delivering a
+suggestion checks its sources and authorization again.
+
+In your personal chat or your own private Weixin chat, you can ask to stop,
+postpone or redirect a step. **The change takes effect when the next background
+review saves its decision.** Research already in progress may finish. Obsolete
+results stay out of suggestions and chat. A message that has already started
+writing may still arrive once. Delivered messages stay in the conversation.
+
+For immediate control, use the suggestion controls or explicitly request task
+management. In those same chats, `jobs` can list unpublished work and pause a
+specific `a:` ID in the same turn. Pausing preserves the goal and prevents
+further requests and publication. Requests already sent still count toward usage.
+
+With project sources enabled, the planner reviews each workspace separately
+and can select shared topics from a fixed list. Cross-project comparisons use
+those labels without combining the original conversations. Unrelated activity
+in a workspace leaves work based on unchanged sources valid.
+
+Only an automatic push, including a promoted suggestion, asks your personal
+chat model for a short introduction. Once the chat is idle, the model uses
+the active persona, current branch and relevant memories. The body and
+sources stay intact in the same message. You can expand them and ask a
+follow-up directly. Ordinary reminders, suggestions that stay in the list
+and manually continuing a suggestion skip this extra request.
+
+Each result gets at most one extra model request. It counts toward usage
+and runs without tools or further research. If you start chatting, delivery
+waits. After a retry or restart, Astra reuses the introduction only if it
+still fits the conversation. If the model is unavailable, the budget is
+exhausted or generation fails, eligible results keep the original summary.
+Obsolete results are skipped.
+
 ## Webhook events
 
 Create a job for GitHub Actions completions, or attach the trigger to a saved

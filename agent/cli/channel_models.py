@@ -2,12 +2,12 @@
 
 WeChat may use its own catalog model (``weixin.model`` in channels.json, ``/weixin model``) and its own
 reasoning effort (``weixin.reasoning_effort``, ``/weixin effort``). Empty follows the default: the model last
-chosen with ``/model`` and the effort last chosen with ``/mode`` in any window, both saved, so a backend
+chosen with ``/model`` and the effort last chosen with ``/effort`` in any window, both saved, so a backend
 started earlier (the desktop's channel host) still follows a later choice. All are read for each message; a
 change applies to the next one without a restart. A model that is gone or lacks its key falls back to the
 window's model, still at the channel's effort, with a warning in the log.
 
-A channel turn answers with a client of its own, never the window's: /model and /mode change the window's
+A channel turn answers with a client of its own, never the window's: /model and /effort change the window's
 client in place, and a turn keeps the client it started with through all its tool steps.
 """
 
@@ -44,7 +44,7 @@ def _api_key(entry: CatalogEntry) -> str:
 
 def client_for(entry: CatalogEntry, effort: str | None = None) -> LLMClient:
     """A client of its own for one catalog model, built the way the backend builds its first one, at
-    ``effort`` (the one /mode saved when None)."""
+    ``effort`` (the one /effort saved when None)."""
     profile = entry.profile
     api_key = _api_key(entry)
     return LLMClient(apply_reasoning_effort(LLMConfig(
@@ -92,12 +92,12 @@ class ChannelModels:
         return settings.model if settings is not None else ""
 
     def configured_effort(self, channel: str) -> str:
-        """The channel's own reasoning effort, or "" to follow /mode."""
+        """The channel's own reasoning effort, or "" to follow /effort."""
         settings = self._settings(channel)
         return settings.reasoning_effort if settings is not None else ""
 
     def effort(self, channel: str) -> str:
-        """The reasoning effort of the channel's next reply: its own, or the one /mode saved last."""
+        """The reasoning effort of the channel's next reply: its own, or the one /effort saved last."""
         return self.configured_effort(channel) or read_reasoning_effort()
 
     def default(self) -> CatalogEntry | None:

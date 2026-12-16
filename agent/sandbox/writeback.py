@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from agent.runtime.instance_lock import InstanceLock
-from agent.runtime.tools.policy import ToolPolicy
+from agent.runtime.tools.policy import ToolPolicy, evaluate_for_dispatch
 from .strict_files import MAX_FILES, Snapshot, changes, digest, manifest, relative_name
 from .transaction import Transaction, _policy_settings, _private_directory, _read, _sync_directory
 from .writeback_fs import (
@@ -71,9 +71,9 @@ def _policy(record: dict, paths: list[str]):
         raise Conflict("tool policy changed after admission")
     for path in paths:
         for tool in ("sandbox_writeback", "write_file", "apply_patch"):
-            allowed, reason = live.authorize(tool, "write", args={"path": path})
-            if not allowed:
-                raise Conflict(f"source writeback policy refused {path}: {reason}")
+            decision = evaluate_for_dispatch(live, tool, "write", args={"path": path})
+            if decision.kind != "allow":
+                raise Conflict(f"source writeback policy refused {path}: {decision.reason}")
 
 
 def _frozen(txn: Transaction, record: dict) -> tuple[Snapshot, Snapshot, list[dict]]:

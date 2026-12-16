@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -145,6 +146,7 @@ async def broker_search(archive, query, active=frozenset()):
     ("missing", "absent", ""),
     ("encode_error", "error", "encode_error"),
     ("encode_timeout", "timeout", "timeout"),
+    ("no_numpy", "error", "dependency_unavailable"),
     ("read_error", "error", "database_error"),
     ("read_timeout", "timeout", "timeout"),
     ("external_endpoint", "error", "external_endpoint"),
@@ -170,6 +172,8 @@ def test_vector_failure_preserves_lexical_output_and_explains_an_empty_search(
     elif failure == "encode_timeout":
         monkeypatch.setattr(memory_tools, "_SEARCH_READ_MS", 180)
         monkeypatch.setattr(archive.encoder, "encode", lambda texts: time.sleep(0.24))
+    elif failure == "no_numpy":
+        monkeypatch.setitem(sys.modules, "numpy", None)
     elif failure == "read_error":
         archive.vectors.write_bytes(b"Not an SQLite vector archive.")
     elif failure == "read_timeout":
@@ -189,6 +193,9 @@ def test_vector_failure_preserves_lexical_output_and_explains_an_empty_search(
     absent, _, _ = asyncio.run(search(archive.registry, "amber lantern"))
     assert "No saved memory mentions" in absent["output"]
     assert WORDS_ONLY in absent["output"] and not absent["error"]
+    if failure == "no_numpy":
+        assert "NumPy" in absent["output"]
+        assert any(stage.error_category == reason for stage in lookup.vector.result.stages)
 
 
 def test_successful_empty_vector_search_still_scores_and_shows_unindexed_lexical_matches(archive, monkeypatch):

@@ -88,7 +88,10 @@ def jobs_parser() -> JobParser:
     update.add_argument("--request", default="", help="why it changed, kept with the job's authorization")
     followups = commands.add_parser("followups", help="view and manage personal follow-ups")
     followups.add_argument("operation", nargs="?", default="status", choices=(
-        "status", "on", "off", "model", "reasoning", "research", "allow", "revoke", "list", "dismiss", "now", "stats"))
+        "status", "on", "off", "model", "reasoning", "research", "allow", "revoke", "list", "dismiss", "now", "stats",
+        "assistance", "assistance-web", "assistance-projects", "executor", "executor-allow", "executor-revoke",
+        "read-result", "suggestion-open", "suggestion-later", "suggestion-weekend", "suggestion-ignore",
+        "suggestion-decline", "suggestion-archive-delete"))
     followups.add_argument("value", nargs="?")
     followups.add_argument("--days", type=int, help="trial statistics window, 1–90 days (default 14)")
     commands.add_parser("list", help="show jobs and their schedules")
@@ -153,10 +156,23 @@ def followups_command(home: Path, operation: str, value: str | None, request_now
     from agent.runtime.followups.planner import planning_status
     from agent.runtime.followups.store import FollowupStore
 
-    if (operation in ("allow", "reasoning", "research", "model", "dismiss")) != (value is not None):
+    if (operation in ("allow", "reasoning", "research", "model", "dismiss", "assistance", "assistance-web",
+                      "executor", "executor-allow", "read-result", "assistance-projects", "suggestion-open",
+                      "suggestion-later", "suggestion-weekend", "suggestion-ignore", "suggestion-decline",
+                      "suggestion-archive-delete")) != (value is not None):
         raise ValueError("Invalid argument for followups " + operation)
     store = FollowupStore(home)
+    if operation == "read-result":
+        from agent.runtime.jobs.personal import read
+        read(store.jobs, value or "")
+        return {"read": value}
     now = time.time()
+    if operation == "suggestion-archive-delete":
+        from agent.runtime.followups import suggestion_archive
+        return suggestion_archive.delete(store.jobs, value or "", now)
+    if operation.startswith("suggestion-"):
+        from agent.runtime.followups.suggestions import feedback
+        return feedback(store.jobs, value or "", operation.removeprefix("suggestion-"), now)
     if operation == "list":
         from agent.runtime.followups.view import item_view
         return {group: [item_view(i) for i in items] for group, items in store.list_items(now).items()}
@@ -172,6 +188,15 @@ def followups_command(home: Path, operation: str, value: str | None, request_now
         prefs.set_preference(operation, value or "")
     status = {**prefs.preferences(), **planning_status(store, now)}
     status.pop("latest_new")
+    if operation == "assistance":
+        level = {"off": "安静", "low": "克制", "active": "积极", "high": "高主动"}[status["assistance"]["level"]]
+        status["message"] = f"个人对话的主动帮助已设为「{level}」。"
+    if operation == "assistance-web":
+        status["message"] = ("已开启主动帮助联网调研。每天最多 2 件，每件最多 15 轮、15 分钟。"
+                             if value == "on" else "已关闭主动帮助的公开检索。")
+    if operation == "assistance-projects":
+        status["message"] = ("已允许主动帮助参考本机项目资料，成果只进入个人对话。"
+                             if value == "on" else "已停止参考本机项目资料。")
     if operation == "revoke" and status["grant_source"] == "consolidation":
         status["message"] = prefs.INHERITED_NOTICE
     return status
@@ -297,7 +322,7 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
             for job in value:
                 _with_times(job)
         elif args.action == "show":
-            value = {"job": store.job(args.id), "occurrences": store.history(args.id)}
+            value = {"job": store.user_job(args.id), "occurrences": store.history(args.id)}
         elif args.action in {"pause", "resume", "remove"}:
             value = store.set_state(args.id, {"pause": "paused", "resume": "enabled", "remove": "removed"}[args.action])
         elif args.action == "quiet":
@@ -310,7 +335,7 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
             else:
                 raise ValueError("Give START END, or 'off'.")
         elif args.action == "history":
-            value = store.history(args.id, limit=args.limit)
+            value = store.history(args.id, limit=args.limit, include_internal=False)
         elif args.action == "inbox":
             if args.read:
                 store.mark_read(args.read)

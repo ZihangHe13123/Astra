@@ -17,9 +17,11 @@ export const attachmentStates: Record<string, string> = {
 export type FollowupItem = { id: string; what: string; kind: string; state: string; event_at: string;
   plan_at: string; plan_how: string; closed_reason: string; window?: {from: string; to: string};
   checks?: string; last_report_at?: string; flags?: string[] };
+type FollowupModel = { model: string; model_label: string; destination: string; destination_id: string; endpoint_host: string;
+  egress: string; ready: boolean; reason: string };
 export type FollowupsView = { status: { mode: string; research?: string; checks_today?: number; reasoning: string; following: boolean; grant_source: string;
-  model: { model: string; model_label: string; destination: string; destination_id: string; endpoint_host: string;
-    egress: string; ready: boolean; reason: string }; open: number; attempts_today: number; pushes_today: number };
+  assistance?: { level: string; web: boolean; projects?: boolean; model: FollowupModel; following: boolean };
+  model: FollowupModel; open: number; attempts_today: number; pushes_today: number };
   open: FollowupItem[]; closed: FollowupItem[] };
 export type JobsOverview = { followups?: FollowupsView; jobs: JobRow[]; inbox: InboxRow[]; quiet_hours: { start: string; end: string } | null; default_model?: string };
 export type ModelEntry = { key?: unknown; name?: unknown; provider?: unknown };

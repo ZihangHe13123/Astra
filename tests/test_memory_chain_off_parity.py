@@ -6,6 +6,7 @@ import hashlib
 from itertools import count
 from unittest.mock import patch
 
+from agent.evals.environment import temporary_environment
 from agent.evals.memory.isolation import isolated_state, path_guard
 from agent.evals.memory.world import simulated_clock
 from agent.runtime.context_index.activity_source import ActivityRecommendationReader
@@ -31,7 +32,7 @@ def capture(root):
     with (
         isolated_state(root) as paths,
         path_guard(root),
-        patch.dict("os.environ", {"ASTRA_CONTEXT_INDEX_MEMORY_CHAINS": "off", "AGENT_TIMEZONE": "UTC"}),
+        temporary_environment({"ASTRA_CONTEXT_INDEX_MEMORY_CHAINS": "off", "AGENT_TIMEZONE": "UTC"}),
     ):
         store = MemoryStore(paths.memory_db)
         sr = SessionRecall(paths.session_recall_db)

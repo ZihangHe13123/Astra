@@ -44,7 +44,7 @@ class MemoryConsolidator:
             # from both but left active here: maintenance never acts on it.
             rows = [
                 row for row in db.execute(
-                    "SELECT * FROM memory_records WHERE status='active' AND valid_until != ''"
+                    "SELECT * FROM memory_records WHERE status='active' AND kind != 'page' AND valid_until != ''"
                 ).fetchall()
                 if (end := validity_end(row["valid_until"])) is not None
                 and end != float("-inf") and end <= current_epoch

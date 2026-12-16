@@ -8,7 +8,7 @@ import hashlib
 import json
 import os
 import re
-import select
+import selectors
 import subprocess
 import sys
 import tempfile
@@ -36,27 +36,32 @@ def _operator(argv: list[str], env: dict, source: Path, approve: bool) -> tuple[
     status = None
     deadline = time.monotonic() + 45
     try:
-        while True:
-            if time.monotonic() > deadline:
-                raise RuntimeError("operator session timed out")
-            if select.select([master], [], [], 0.2)[0]:
-                try:
-                    part = os.read(master, 8192)
-                except OSError as exc:
-                    if exc.errno != errno.EIO:
-                        raise
-                    break
-                if not part:
-                    break
-                transcript.extend(part)
-                if len(transcript) > 256 * 1024:
-                    raise RuntimeError("unexpected operator output")
-                match = re.search(
-                    rb"To (?:apply|restore) exactly these files, type ((?:APPLY|RESTORE) [0-9a-f]{8})", transcript
-                )
-                if match and not answered:
-                    os.write(master, (match[1] if approve else b"decline") + b"\n")
-                    answered = True
+        # Unlike select.select(), a selector also watches descriptors numbered past FD_SETSIZE (1024),
+        # which a long-lived caller such as a full test run can reach.
+        with selectors.DefaultSelector() as selector:
+            selector.register(master, selectors.EVENT_READ)
+            while True:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("operator session timed out")
+                if selector.select(0.2):
+                    try:
+                        part = os.read(master, 8192)
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            raise
+                        break
+                    if not part:
+                        break
+                    transcript.extend(part)
+                    if len(transcript) > 256 * 1024:
+                        raise RuntimeError("unexpected operator output")
+                    match = re.search(
+                        rb"To (?:apply|restore) exactly these files, type ((?:APPLY|RESTORE) [0-9a-f]{8})",
+                        transcript,
+                    )
+                    if match and not answered:
+                        os.write(master, (match[1] if approve else b"decline") + b"\n")
+                        answered = True
         _, status = os.waitpid(pid, 0)
         if not answered:
             raise RuntimeError("operator challenge was not displayed: " + transcript.decode(errors="replace")[-800:])

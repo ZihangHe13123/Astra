@@ -1,0 +1,24 @@
+.suggestions { padding: 16px 20px 12px; }
+.suggestion-views { display: inline-flex; gap: 2px; padding: 3px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-2); margin-bottom: 12px; }
+.suggestion-views button { border: 0; color: var(--muted); background: transparent; padding: 6px 14px; font-size: var(--fs-ui); }
+.suggestion-views button:hover { color: inherit; background: var(--hover); }
+.suggestion-views button[aria-pressed=true] { background: var(--bg); color: var(--accent); box-shadow: 0 1px 3px var(--shade-2); font-weight: 600; }
+.suggestions > p { margin: 0 0 16px; }
+.suggestions-empty { padding: 42px 8px; text-align: center; color: var(--muted); }
+.suggestions article { border-top: 1px solid var(--line); }
+.suggestion-summary { text-align: left; width: 100%; border: 0; padding: 15px 10px; justify-content: space-between; background: transparent; font-size: var(--fs-body); line-height: 1.65; overflow-wrap: anywhere; }
+.suggestion-summary svg { flex: none; color: var(--muted); }
+.suggestion-summary small { display: block; font-size: var(--fs-small); margin-bottom: 4px; }
+.suggestion-summary b, .suggestion-count { color: var(--accent); font-size: var(--fs-small); font-weight: 600; white-space: nowrap; }
+.suggestion-summary b { margin-right: 9px; }
+.suggestion-content { padding: 0 10px 18px; overflow-wrap: anywhere; }
+.suggestion-actions { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 6px; }
+.suggestion-actions button { font-size: var(--fs-ui); padding: 6px 10px; }
+.archive-status { display: inline-block; margin-right: 8px; padding: 1px 6px; background: var(--panel); border-radius: var(--r-1); }
+.archive-actions { align-items: center; justify-content: flex-end; }
+.archive-actions > span { flex: 1 1 180px; }
+.archive-actions button.muted { background: transparent; border-color: transparent; }
+.archive-actions button.muted:hover { background: var(--hover); color: var(--error); }
+.archive-more { width: 100%; font-size: var(--fs-ui); }
+.personal-entry .suggestion-count { margin-left: auto; }
+.personal-entry :is(.status-dot, .personal-unread) + .suggestion-count { margin-left: 0; }

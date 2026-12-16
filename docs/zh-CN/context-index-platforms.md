@@ -75,7 +75,7 @@ python -m agent.runtime.context_index.vector_indexer --activity-db PATH_TO_ACTIV
 python -m agent.runtime.context_index.semantic_indexer
 ```
 
-默认每个来源最多编码 128 条有变化的记录。`pending` 非零时可继续运行，或在显式维护时指定 `--max-encode 5000`。`--sessions-db`、`--memory-db`、`--vectors-db` 可覆盖路径；`--source session` 或 `--source memory` 可限制范围。`--rebuild --max-encode 5000` 会重新编码受限档案窗口内的记录。模型标识变化时应使用独立向量文件；不同仓库或档案路径属于不同范围，单独复制向量文件不会让原证据在另一处自动可用。
+默认每个来源最多编码 128 条有变化的记录，从最新的开始。`pending` 非零时可继续运行，或在显式维护时把 `--max-encode` 设到最多 100,000。`--sessions-db`、`--memory-db`、`--vectors-db` 可覆盖路径；`--source session` 或 `--source memory` 可限制范围。`--rebuild --max-encode 100000` 会重新编码整个索引范围：最新的 5,000 条记忆记录，和最多 100,000 条最新的会话消息。模型标识变化时应使用独立向量文件；不同仓库或档案路径属于不同范围，单独复制向量文件不会让原证据在另一处自动可用。
 
 已启用推荐且向量文件存在时，启动会预热所选后端，并每 30 秒维护每个来源最多 16 条变化记录。内核锁保证同一向量文件同时只有一个后台维护者，每编码一条就提交进度。维护只使用就绪后端，忙碌时查询仍可退回文本路径。首次建好索引后重启 Astra；设置 `ASTRA_CONTEXT_INDEX_EMBEDDING=off` 可仅使用文本检索。
 
@@ -114,6 +114,39 @@ python -m agent.runtime.context_index.semantic_indexer
 | 2,000 | near | 12.42 | 72.17 | +59.75 |
 
 四格增量均在 100 ms 上限内。
+
+<a id="explicit-session-search"></a>
+
+## 主动会话搜索
+
+`session_search` 先跑原有的字词搜索，有命中就原样返回。普通查询找不到包含全部查询词的消息时，工具会按意思和部分字词寻找最接近的消息。最终结果中至少有一条通过复核的向量命中，才显示这组排序结果。返回值带有 `matching: "closest"` 和解释结果的 `matching_note`。向量覆盖不完整时，说明会给出覆盖起始日期。使用显式 FTS5 语法或指定 `sort` 的查询沿用原搜索路径。
+
+| 配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `ASTRA_SESSION_SEARCH_MODE` | `hybrid` | 只认小写的 `legacy` 和 `hybrid`。未设置或值不识别时使用 hybrid。 |
+| `ASTRA_SESSION_SEARCH_MIN_SIMILARITY` | 0.60 | 向量命中的最低余弦相似度。 |
+| `ASTRA_SESSION_SEARCH_FUSION` | `rrf` | 使用倒数排名融合，也可选择分数融合 `score`。 |
+| `ASTRA_SESSION_SEARCH_FUSION_ALPHA` | 0.7 | 分数融合时余弦的权重。 |
+| `ASTRA_SESSION_SEARCH_FUSION_THRESHOLD` | 0 | 分数融合的最低得分。 |
+
+设置 `ASTRA_SESSION_SEARCH_MODE=legacy` 可逐字节恢复原来的输出。进程内没有就绪的编码器时，工具直接返回原字词搜索结果。这包括嵌入已关闭、Windows 没有安装向量模型、模型仍在加载三种情况。
+
+每个进程中，会话搜索、`memory(action="search")` 和 Context Index 共用两个查询编码名额。编码器一次处理一个查询。并发的会话搜索拿不到编码时，本次返回原来的零结果。
+
+会话向量最多覆盖最新的 100,000 条符合条件的消息，更早的消息仍可按字词查找。如何用 `--max-encode` 补齐覆盖，见[数据准备与启用](#data-and-enabling)。
+
+证据仅来自开发集。热态模型查询的注入可达 R@3 从 58.33% 升至 63.27%，提高 4.94 个百分点，配对差值的 95% 区间为 +1.89 至 +8.49 个百分点。0.60 门槛通过全部九项护栏。误注入上升 3.47 个百分点，near 背景误选上升 4.78 个百分点，均在各自 5 个百分点的上限内。0.55 门槛下误注入上升 18.75 个百分点，超过上限。本轮没有使用保留集评估。
+
+下表是热态合成档案上使用共享 MLX Qwen3-Embedding-4B-mxfp8 worker 测得的工具端到端 p95，单位为毫秒。两种模式使用同一条模型查询配对，只统计默认模式实际调用补位检索的配对。只有字词搜索零命中的调用才可能多花这部分时间。
+
+| 档案规模 | 背景 | Legacy | 默认 | 增量 |
+| --- | --- | ---: | ---: | ---: |
+| 500 | ordinary | 1.12 | 60.73 | +59.61 |
+| 500 | near | 0.95 | 60.62 | +59.67 |
+| 2,000 | ordinary | 1.46 | 64.73 | +63.27 |
+| 2,000 | near | 1.41 | 63.62 | +62.21 |
+
+模型查询和问题原文共八格，补位调用的 p95 增量均在 300 ms 上限内。
 
 <a id="retrieval-defaults-and-rollback"></a>
 

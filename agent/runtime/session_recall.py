@@ -23,7 +23,7 @@ import tempfile
 import time
 import unicodedata
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -844,22 +844,46 @@ class SessionRecall:
         )
         terms = [term.lower() for required, _excluded in alternatives for term in required]
         for row in rows:
-            content = row["content"] or ""
-            # Show the neighbourhood of a matched term, not an unrelated opening.
-            lowered = content.lower()
-            hit = min((position for position in map(lowered.find, terms) if position >= 0), default=0)
-            begin = max(0, hit - _LIKE_SNIPPET_CHARS // 4)
-            snippet = content[begin:begin + _LIKE_SNIPPET_CHARS]
-            item = _mark_cut({
-                "message_id": row["id"],
-                "session_id": row["session_id"],
-                "role": row["role"],
-                "snippet": snippet,
-                "timestamp": _fmt_ts(row["timestamp"]),
-                "session_title": row["session_title"],
-            }, snippet, content)
-            item["window_context"] = self._get_window(row["session_id"], row["id"], window, hide=hide)
-            results.append(item)
+            results.append(self._word_result(row, terms, window, hide))
+        return results
+
+    def _word_result(self, row: sqlite3.Row, terms: Sequence[str], window: int, hide: Collection[int]) -> Dict[str, Any]:
+        content = row["content"] or ""
+        # Show the neighbourhood of a matched term, not an unrelated opening.
+        lowered = content.lower()
+        hit = min((position for position in map(lowered.find, terms) if position >= 0), default=0)
+        begin = max(0, hit - _LIKE_SNIPPET_CHARS // 4)
+        snippet = content[begin:begin + _LIKE_SNIPPET_CHARS]
+        item = _mark_cut({
+            "message_id": row["id"],
+            "session_id": row["session_id"],
+            "role": row["role"],
+            "snippet": snippet,
+            "timestamp": _fmt_ts(row["timestamp"]),
+            "session_title": row["session_title"],
+        }, snippet, content)
+        item["window_context"] = self._get_window(row["session_id"], row["id"], window, hide=hide)
+        return item
+
+    def ranked_results(
+        self, message_ids: Sequence[int], terms: Sequence[str], limit: int, window: int, *, hide: Collection[int],
+    ) -> SearchResults:
+        """Materialize ranked archive ids and their windows in retrieval order."""
+        results = SearchResults()
+        if not message_ids:
+            return results
+        hidden, args = _hidden_clause("m.id", hide)
+        rows = self._get_conn().execute(
+            "SELECT m.id, m.session_id, m.role, m.content, m.timestamp, s.title AS session_title "
+            "FROM messages AS m JOIN sessions AS s ON s.id=m.session_id WHERE m.id IN ("
+            + ",".join("?" for _ in message_ids) + ")" + hidden, (*message_ids, *args),
+        )
+        by_id = {row["id"]: row for row in rows}
+        for mid in message_ids:
+            if mid in by_id:
+                results.append(self._word_result(by_id[mid], terms, window, hide))
+                if len(results) >= limit:
+                    break
         return results
 
     # ── browse ────────────────────────────────────────────────

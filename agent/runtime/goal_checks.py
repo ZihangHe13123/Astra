@@ -94,6 +94,8 @@ async def _shell(check: dict, execute: Callable[..., Awaitable[dict]]) -> tuple[
         return ("pending", f"GitHub job lookup exited {code}.") if github else ("failed", f"Exit code {code}.")
     if result.get("error"):
         return "pending", "The tool reported an error."
+    if execution.get("pipeline_upstream") == "unverified":
+        return "pending", "Exit code 0 with pipefail disabled. Verify the upstream command directly."
     if not github:
         return "passed", "Exit code 0."
     try:

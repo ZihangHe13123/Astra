@@ -1,6 +1,7 @@
 """LLMClient — LLM API 封装"""
 
 import asyncio
+import atexit
 import importlib
 import inspect
 import json
@@ -13,7 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,8 @@ _OPENAI_MODULE: Any = _OPENAI_UNSET
 _OPENAI_LOAD_LOCK = threading.RLock()
 _OPENAI_WARMUP_LOCK = threading.Lock()
 _OPENAI_WARMUP_THREAD: threading.Thread | None = None
+# The longest an exiting process waits for a warmup import; the import itself usually takes under a second.
+_OPENAI_WARMUP_EXIT_WAIT_SECONDS = 10.0
 _OPENAI_REQUIRED_ATTRS = (
     "APIError",
     "APITimeoutError",
@@ -183,6 +186,22 @@ def _start_openai_warmup() -> bool:
         _OPENAI_WARMUP_THREAD = thread
         return True
 
+
+def _finish_openai_warmup_before_exit() -> None:
+    """Let an SDK import still running on the warmup thread finish before the interpreter finalizes.
+
+    Finalization ends a daemon thread that waits for the GIL with pthread_exit. On Linux that unwinds the
+    thread's stack, and a native frame of the half-imported SDK can catch the unwind and abort the process
+    ("FATAL: exception not rethrown") instead of letting it exit with its own code.
+    """
+    thread = _OPENAI_WARMUP_THREAD
+    if thread is not None and thread.is_alive():
+        thread.join(_OPENAI_WARMUP_EXIT_WAIT_SECONDS)
+
+
+# Exit callbacks run before finalization begins.
+atexit.register(_finish_openai_warmup_before_exit)
+
 logger = logging.getLogger(__name__)
 
 
@@ -274,6 +293,10 @@ class LLMIdleTimeout(TimeoutError):
 
 class LLMOverallTimeout(TimeoutError):
     pass
+
+
+class LLMRequestBlocked(RuntimeError):
+    """A local check stopped a request before dispatch. Retrying cannot authorize it."""
 
 
 class LLMResponseError(ValueError):
@@ -721,9 +744,22 @@ class LLMConfig:
     auto_compact_token_limit: int | None = None
     connection_required: bool = False
     follow_redirects: bool = True
+    send_guard: Callable[[], str] | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.model = canonical_deepseek_model(self.model, self.base_url)
+
+    def install_send_guard(self, client: Any) -> None:
+        """HTTPX runs request hooks after preparation, once for each outgoing request."""
+        check = self.send_guard
+        if check is None:
+            return
+
+        async def before_send(_request):
+            if reason := check():
+                raise LLMRequestBlocked(reason)
+
+        client.event_hooks["request"].append(before_send)
 
 
 async def _close_async_stream(stream, grace: float | None = None) -> None:
@@ -821,6 +857,7 @@ class OpenAICompatibleProvider:
             if proxy_url
             else DefaultAsyncHttpxClient(trust_env=False, follow_redirects=self.config.follow_redirects)
         )
+        self.config.install_send_guard(http_client)
         return AsyncOpenAI(
             # SDK construction requires a credential even in setup-only state.
             # _create_completion rejects every request until a real model is selected.
@@ -1008,6 +1045,9 @@ class OpenAICompatibleProvider:
             except LLMOverallTimeout:
                 raise
             except retryable as e:
+                # The OpenAI SDK wraps exceptions from HTTPX request hooks as connection errors.
+                if isinstance(e.__cause__, LLMRequestBlocked):
+                    raise e.__cause__ from None
                 if attempt >= budget.max_attempts:
                     summary = summarize_provider_error(e)
                     logger.error(

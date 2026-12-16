@@ -80,8 +80,8 @@ def test_window_adjustments_and_optional_flags(store):
 
 
 def test_research_limit_and_duplicate(store):
-    for _ in range(2):
-        ops = [research(new_message(store)) for i in range(5)]
+    for group in range(2):
+        ops = [research(new_message(store), question=f"价格 {group}-{i}？") for i in range(5)]
         assert run_plan(store, Script({"add": ops}))["added"] == 5
     one = research(new_message(store))
     reminder = addition(new_message(store))

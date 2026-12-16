@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from agent.runtime.tools.policy import ToolPolicy, PolicyRule
+from agent.runtime.tools.policy import PolicyDecision, PolicyRule, ToolPolicy
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +103,46 @@ class TestPolicyRuleMatching:
 # ---------------------------------------------------------------------------
 
 class TestPolicyWithRules:
+    def test_invalid_decision_is_rejected(self):
+        with pytest.raises(ValueError, match="Invalid policy decision"):
+            PolicyDecision("unknown", "invalid")
+
+    @pytest.mark.parametrize(("mode", "risk", "approval", "kind", "reason"), [
+        ("permissive", "execute", "never", "allow", "permissive policy"),
+        ("safe", "write", "never", "allow", "safe policy"),
+        ("locked", "network", "never", "allow", "locked policy"),
+        ("locked", "write", "never", "ask", "Tool 'tool' (write) requires approval under locked policy"),
+        ("permissive", "read", "always", "ask", "Tool 'tool' requires approval"),
+    ])
+    def test_evaluate_and_legacy_authorize(self, mode, risk, approval, kind, reason):
+        policy = ToolPolicy(mode=mode)
+        decision = policy.evaluate("tool", risk, approval)
+        assert (decision.kind, decision.reason) == (kind, reason)
+        assert policy.authorize("tool", risk, approval) == (kind == "allow", reason)
+
+    def test_rule_decision_preserves_scope_precedence_and_raw_ask(self):
+        policy = ToolPolicy()
+        description = "example is denied for this process"
+        policy.add_rule_shortcut("write_*", "ask", description=description)
+        policy.add_rule_shortcut("write_file", "allow")
+        policy.allow_call("write_file", {"path": "/a"})
+
+        def check(path, kind, reason):
+            args = {"path": path}
+            decision = policy.evaluate("write_file", "write", args=args)
+            assert (decision.kind, decision.reason) == (kind, reason)
+            assert policy.authorize("write_file", "write", args=args) == (kind == "allow", reason)
+
+        check("/tmp/../a", "allow", "session approval")
+        check("/b", "ask", f"Approval required by rule: {description}")
+        policy.deny("write_file")
+        check("/a", "deny", "Tool 'write_file' is denied for this process")
+        policy.clear_rules()
+        policy.add_rule_shortcut("write_file", "allow")
+        check("/a", "allow", "rule: write_file")
+        policy.add_rule_shortcut("write_*", "deny", path="/a")
+        check("/a", "deny", "Denied by rule: write_*")
+
     def test_deny_rule_blocks_tool(self):
         policy = ToolPolicy(mode="permissive")
         policy.add_rule(PolicyRule(tool_pattern="dangerous_tool", action="deny"))
@@ -261,6 +301,35 @@ class TestRuleShortcuts:
 # ---------------------------------------------------------------------------
 
 class TestRegistryIntegration:
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_injected_policy_can_restrict_dispatch_without_prompting(self, legacy):
+        import asyncio
+        from agent.runtime.tools.registry import ToolDef, ToolRegistry
+
+        class LegacyPolicy(ToolPolicy):
+            def authorize(self, name, risk, approval="never", args=None):
+                if args["path"] == "private":
+                    return False, "Denied by rule: custom restriction"
+                return super().authorize(name, risk, approval, args=args)
+
+        class TypedPolicy(ToolPolicy):
+            def evaluate(self, name, risk, approval="never", args=None):
+                if args["path"] == "private":
+                    return PolicyDecision("deny", "此路径不可访问")
+                return super().evaluate(name, risk, approval, args=args)
+
+        calls = []
+        registry = ToolRegistry(policy=LegacyPolicy() if legacy else TypedPolicy())
+        registry.set_approval_handler(lambda _: pytest.fail("a denied path must never reach approval"))
+        registry.register(ToolDef(
+            name="inspect_path", description="fixture", fn=lambda path: calls.append(path) or path,
+            parameters={"type": "object", "properties": {"path": {"type": "string"}}},
+        ))
+        denied = asyncio.run(registry.execute("inspect_path", {"path": "private"}))
+        allowed = asyncio.run(registry.execute("inspect_path", {"path": "public"}))
+        assert denied["error_type"] == "policy_denied"
+        assert not allowed["error"] and calls == ["public"]
+
     def test_registry_passes_args_to_policy(self):
         import asyncio
         from agent.runtime.tools.registry import ToolDef, ToolRegistry

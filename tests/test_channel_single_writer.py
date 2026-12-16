@@ -2,12 +2,10 @@
 
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -23,7 +21,7 @@ from agent.ui.session_ownership import claim_session
 from test_backend_task_protocol import _start_question_protocol_backend, _stop_protocol_backend
 from test_session_lifecycle_protocol import send
 from test_weixin_backend_protocol import ModelHandler
-from weixin_fixture import BOT_ID, BOT_TOKEN, OWNER, FakeIlink
+from weixin_fixture import BOT_ID, BOT_TOKEN, OWNER, FakeIlink, wait_for_weixin_turn
 
 CHANNEL = channel_session_name(ChannelMessage("weixin", OWNER, OWNER, ""))
 ANSWER = "收到，现在是测试时间。"
@@ -87,7 +85,9 @@ def channels(tmp_path):
             time.sleep(0.02)
         assert ilink.replies_to(OWNER)[count:] == [response]
         if host is not None:
-            _wait_for_channel_turn(tmp_path / host / "tasks.db", path, text, response)
+            wait_for_weixin_turn(tmp_path / host / "tasks.db", path.stem, text)
+            messages = SessionStore(path).load(readonly=True)["messages"]
+            assert [(m["role"], m["content"]) for m in messages[-2:]] == [("user", text), ("assistant", response)]
 
     try:
         yield start, say, path
@@ -101,24 +101,6 @@ def channels(tmp_path):
 
 def _saved_users(path):
     return [m["content"] for m in SessionStore(path).load(readonly=True)["messages"] if m["role"] == "user"]
-
-
-def _wait_for_channel_turn(task_db, path, text, reply):
-    # The router sends the reply before its final save and records completion afterward.
-    deadline = time.monotonic() + 15
-    with closing(sqlite3.connect(f"{task_db.as_uri()}?mode=ro", uri=True)) as db:
-        while True:
-            row = db.execute(
-                "SELECT status FROM task_runs WHERE source = 'weixin' AND session_id = ? AND input_text = ?",
-                (path.stem, text),
-            ).fetchone()
-            if row is not None and row[0] in TERMINAL_TASK_STATUSES:
-                assert row[0] == "completed"
-                break
-            assert time.monotonic() < deadline, f"WeChat turn did not finish: {text!r}, status={row}"
-            time.sleep(0.02)
-    messages = SessionStore(path).load(readonly=True)["messages"]
-    assert [(m["role"], m["content"]) for m in messages[-2:]] == [("user", text), ("assistant", reply)]
 
 
 def _session_bytes(path):

@@ -22,7 +22,7 @@ import urllib.request
 from collections import OrderedDict
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ...sandbox.windows_job import WindowsJob
 from ..bounded_artifacts import positive_int_env
@@ -611,8 +611,14 @@ class SearchProviderState:
         return normalized
 
 
-def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | None = None) -> SearchProviderState:
+def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | None = None, *,
+                       background_guard: Callable[[], str] | None = None) -> SearchProviderState:
     """注册联网工具"""
+    def check_request() -> None:
+        # A single tool can issue several requests (provider fallback, retries, page redirects).
+        if background_guard is not None and (httpx is None or background_guard()):
+            raise PermissionError("Background research stopped")
+
     searxng_url = os.getenv("SEARXNG_URL", "http://localhost:8080").rstrip("/")
     firecrawl_api_key = os.getenv("FIRECRAWL_API_KEY", "").strip()
     configured_firecrawl_url = os.getenv("FIRECRAWL_URL", "").strip()
@@ -675,7 +681,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
     def _client_kwargs(timeout: int, proxy_url: str | None) -> dict:
         kwargs = {
             "timeout": timeout,
-            "follow_redirects": True,
+            "follow_redirects": background_guard is None,
             "trust_env": False,
             "headers": {
                 "User-Agent": (
@@ -695,6 +701,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         require_same_origin: bool = False,
     ) -> tuple[str | None, str | None]:
         """Async HTTP GET. Returns (body, error)."""
+        check_request()
         if httpx is None:
             return await asyncio.to_thread(
                 _http_get_urllib,
@@ -721,12 +728,15 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         except Exception as e:
             return None, _transport_error(e)
 
+    from ..approval_policy import PolicyDenied, current as active_policy
+
     async def _page_get(url: str, timeout: int = 20, *, require_same_origin: bool = False) -> tuple[str | None, str | None]:
         if httpx is None:
             return None, "Safe page fetching requires httpx; install Astra's HTTP dependencies"
         try:
             proxy_url = active_proxy_for_url(url)
             def client_for(target: str):
+                check_request()
                 assert httpx is not None
                 key = "page:" + normalized_origin(target) + ":" + (proxy_url or "direct")
                 if key not in shared_clients:
@@ -736,7 +746,9 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                     shared_clients[key] = httpx.AsyncClient(**kwargs)
                 return shared_clients[key]
             return await fetch_page_text(client_for, url, timeout=timeout,
-                                         same_origin=require_same_origin), None
+                                         same_origin=require_same_origin, public_only=background_guard is not None), None
+        except PolicyDenied:
+            raise
         except Exception as exc:
             return None, _transport_error(exc)
 
@@ -746,6 +758,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         headers: dict[str, str],
         timeout: int,
     ) -> tuple[dict | None, str | None]:
+        check_request()
         if httpx is None:
             try:
                 data = await asyncio.to_thread(
@@ -784,6 +797,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         timeout: int,
     ) -> tuple[int, str]:
         """POST JSON and return (status, body) without following a redirect."""
+        check_request()
         if httpx is None:
             return await asyncio.to_thread(
                 _http_post_status_urllib,
@@ -919,7 +933,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         # An unguarded cache entry has no final-origin evidence. Keep it
         # separate from entries fetched while interactive approval is active.
         cache_key = f"{'guarded' if require_same_origin else 'raw'}:{url}"
-        private = bool(private_url_origins.get())
+        policy = active_policy()
+        private = bool(private_url_origins.get()) or bool(policy and any(r.kind == "domain" for r in policy.rules()))
         cached = None if private else _cache_get(url_cache, cache_key, url_cache_ttl)
         if cached is not None:
             return cached, None
@@ -1813,6 +1828,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         content = _replace_base64_images(content)
         if len(content) <= max_chars:
             return content, ""
+        if background_guard is not None:
+            return content[:max_chars] + "\n[… truncated …]", ""
 
         cache_path = extract_cache_dir.resolve() / f"{hashlib.sha256(url.encode('utf-8')).hexdigest()[:20]}.md"
         stored_path = ""
@@ -1856,6 +1873,11 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             if not pending:
                 break
             indexes = list(pending)
+            policy = active_policy()
+            if backend != "http" and policy:
+                domain_rule = next((r for r in policy.rules() if r.kind == "domain"), None)
+                if domain_rule:
+                    raise PolicyDenied(domain_rule.id, "uncontrolled_transport")
             batch_results = await extractors[backend](
                 [pending[index] for index in indexes],
                 max_chars,
@@ -2038,7 +2060,9 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 "error": error,
             }
 
-        chain = _extract_provider_chain(provider)
+        policy = active_policy()
+        guarded = policy and any(r.kind == "domain" for r in policy.rules())
+        chain = ["http"] if guarded else _extract_provider_chain(provider)
         completed, pending, fallback_errors, extract_notes = await _attempt_extract_candidates(
             initial_candidates,
             chain,
@@ -2073,7 +2097,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         # An automatic extraction may fail because a search result points at a
         # moved or stale page. Recover only after the complete provider chain
         # fails, and keep both the retry count and candidate provenance visible.
-        if pending and (provider or "auto").strip().lower() == "auto":
+        if pending and background_guard is None and (provider or "auto").strip().lower() == "auto":
             candidate_lists = await asyncio.gather(
                 *(_recovery_candidates(urls[index]) for index in pending)
             )
@@ -2414,8 +2438,9 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             _is_transient_error,
         )
 
-    register_image_search(registry, _image_pages, _is_safe_public_url, search_cache_ttl,
-                          _image_preview_available, _load_search_image)
+    if exa_configuration_status()[0]:
+        register_image_search(registry, _image_pages, _is_safe_public_url, search_cache_ttl,
+                              _image_preview_available, _load_search_image)
 
     registry.register(ToolDef(
         name="search_web",
@@ -2516,6 +2541,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             },
             "required": ["urls"],
         },
+        checks_network_hops=lambda args: args.get("provider", "auto") in {"auto", "http"},
         fn=_web_extract, risk="network", approval="never", idempotent=True, parallel_safe=True,
         sandboxed=True,
         timeout=None,
@@ -2540,6 +2566,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             },
             "required": ["url"],
         },
+        checks_network_hops=True,
         fn=_fetch_url, risk="network", approval="never", idempotent=True,
         permission_check=_page_permission, permission_grant=_grant_page, permission_authoritative=True,
         sandboxed=True, group="web",

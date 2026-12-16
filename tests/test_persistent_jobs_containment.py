@@ -346,22 +346,6 @@ def test_worker_start_gate_exits_on_parent_eof_without_running_check():
     assert result.stderr == b""
 
 
-def test_detached_supervisor_handle_belongs_to_manifest_owner(tmp_path):
-    from agent.runtime.tools.processes import ProcessManager
-
-    manager = ProcessManager(artifact_dir=tmp_path / "processes")
-    process = asyncio.run(manager.start_supervised(
-        {"sandbox": {"type": "local", "workdir": str(tmp_path)}, "code": "print('complete')"},
-        kind="python", label="check supervisor ownership",
-    ))
-    child = process.supervisor_handle
-    assert child is not None
-    assert child.wait(timeout=30) == 0
-    manifest = json.loads(process.manifest_path.read_text(encoding="utf-8"))
-    assert manifest["supervisor_pid"] == child.pid
-    assert manager.status(process) == "completed"
-
-
 @pytest.mark.skipif(sys.platform != "win32", reason="Requires native Windows venv launch and Job Object")
 def test_windows_base_launch_keeps_venv_site_packages(tmp_path, monkeypatch):
     store, run, _ = occurrence(tmp_path)

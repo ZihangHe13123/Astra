@@ -119,6 +119,29 @@ def _isolate_runtime_state(request, tmp_path, tmp_path_factory, monkeypatch, _is
     monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
 
 
+@pytest.fixture(autouse=True)
+def _release_computer_session_descriptors(monkeypatch):
+    # A ComputerSessionManager keeps its cache root, cleanup lock, session directory and lease open as
+    # raw descriptors until close() proves its helper stopped. Garbage collection never closes raw
+    # descriptors, and tests leave managers open, poisoned or mid-failure on purpose: a full run held
+    # over 3,000 of them, past select()'s FD_SETSIZE, before the later tests ran. Production keeps at
+    # most one current and one retired manager per runtime and closes them through its own teardown.
+    from agent.runtime.computer_backend import ComputerSessionManager
+
+    created: list[ComputerSessionManager] = []
+    initialize = ComputerSessionManager.__init__
+
+    def tracked(self, *args, **kwargs):
+        initialize(self, *args, **kwargs)
+        created.append(self)
+
+    monkeypatch.setattr(ComputerSessionManager, "__init__", tracked)
+    yield
+    for manager in created:
+        manager._close_session_fd()
+        manager._close_cache_fd()
+
+
 @pytest.fixture
 def without_astra_home(monkeypatch):
     """For tests of a checkout's own layout, <root>/.astra, which ASTRA_HOME replaces."""
@@ -274,13 +297,19 @@ def opened_elsewhere(monkeypatch):
 
 
 @pytest.fixture
-def stable_browser_checkout(tmp_path):
+def stable_browser_checkout(tmp_path_factory):
     """An isolated source fixture for installer tests, independent of the runner's worktree path."""
     from pathlib import Path
     import shutil
     source = Path(__file__).resolve().parents[1]
-    target = tmp_path / "stable-browser-source"
-    for relative in ("agent/runtime/browser_control_host.py", "browser-control-extension/manifest.json"):
+    # Keep this separate from the temporary installation home. The Windows
+    # launcher starts with -I and needs a real importable package at this path.
+    target = tmp_path_factory.mktemp("browser-src") / "测试 source"
+    for relative in (
+        "agent/__init__.py", "agent/runtime/__init__.py", "browser-control-extension/manifest.json",
+        "agent/runtime/browser_control_host.py", "agent/runtime/browser_control_transport.py",
+        "agent/runtime/browser_control_storage.py", "agent/runtime/browser_control_windows.py",
+    ):
         destination = target / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / relative, destination)

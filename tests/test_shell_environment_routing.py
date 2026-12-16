@@ -69,7 +69,11 @@ def test_docker_allows_auto_and_posix(monkeypatch):
     async def fake_ensure_image():
         pass
 
-    async def fake_exec(command, on_output=None):
+    launches = []
+
+    # The launch receives the context under which the host check approved the command.
+    async def fake_exec(command, on_output=None, *, data=None, approved=None):
+        launches.append(approved)
         return {"output": command, "error": "", "exit_code": 0}
 
     monkeypatch.setattr(sandbox, "_ensure_image", fake_ensure_image)
@@ -77,6 +81,8 @@ def test_docker_allows_auto_and_posix(monkeypatch):
 
     assert asyncio.run(sandbox.execute_shell("pwd", "auto"))["output"] == "pwd"
     assert asyncio.run(sandbox.execute_shell("pwd", "posix"))["output"] == "pwd"
+    # Both were approved for this container's own workspace mount, not as host commands.
+    assert [approved.mount for approved in launches] == [sandbox.capabilities.mount] * 2
 
 
 def test_posix_shell_executes_with_native_bash(monkeypatch):

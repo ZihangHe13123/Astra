@@ -53,6 +53,13 @@ def daily_thread_count(db: sqlite3.Connection, start: float, end: float) -> int:
         (SELECT count(*) FROM followups WHERE state='firing' AND kind='followup')""", (start, end)).fetchone()[0]
 
 
+def remaining_legacy(db: sqlite3.Connection, start: float, end: float) -> int:
+    from agent.cli.followup_preferences import assistance_level
+
+    used = db.execute("SELECT count(*) FROM assistance WHERE published>=? AND published<?", (start, end)).fetchone()[0]
+    return min(3, (4 if assistance_level() == "high" else 3) - used)
+
+
 def checks_started(db: sqlite3.Connection, start: float, end: float) -> int:
     return db.execute("SELECT count(*) FROM followup_events WHERE event='check_started' AND at>=? AND at<?",
                       (start, end)).fetchone()[0]
@@ -139,7 +146,7 @@ def fire_checks(store: FollowupStore, db: JobConnection, now: float, quiet: dict
             continue
         with store.jobs.followup_step(db, item["id"]):
             inactive = interaction is not None and now - interaction >= INACTIVE_SECONDS
-            if inactive or started >= 5 or thread_count >= 3:
+            if inactive or started >= 5 or thread_count >= remaining_legacy(db, start, end):
                 reason = "inactive" if inactive else "cap"
                 day = datetime.fromtimestamp(now, tz).date()
                 slot = check_slot(day, quiet, tz)

@@ -27,14 +27,25 @@ import os
 import signal
 import sys
 import traceback
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable, cast
+from pathlib import Path
 import uuid
 
+from agent.runtime import host_execution
 from agent.runtime.bounded_artifacts import positive_int_env
+from agent.runtime.shell_hardline import HardlineDenied
+from agent.runtime.self_protection import HostProcessGuard
 from agent.runtime.process_env import hidden_process_creationflags
 from agent.runtime.tool_failure import ToolFailure
-from agent.runtime.tools.registry import ToolDef, ToolRegistry
+from agent.runtime.tools.disclosure import DISPATCH_TOOLS
+from agent.runtime.tools.registry import PermissionArguments, ToolDef, ToolPreparationError, ToolRegistry
 from agent.sandbox.docker import DockerSandbox
+from agent.sandbox.docker_endpoint import bind_endpoint, docker_env
+from agent.sandbox.capabilities import capabilities_of
+from agent.sandbox.local import _discard_stream
+from agent.sandbox.native import NativeSandbox, native_invocation
+from agent.sandbox.native_ptc import NativePtcProcess, start_native_ptc
+from .mounted_execution import guest_request, network_permission
 from agent.sandbox.router import SandboxRouter
 
 
@@ -86,6 +97,10 @@ _RUN_FAILURE_RECOVERY: dict[str, tuple[bool, str]] = {
         "The tool calls ran, but the returned value was dropped. Print or return less: filter or "
         "summarize in the program, and do not repeat writes that already succeeded.",
     ),
+    "message_limit": (
+        False,
+        "Keep large data in a workspace file and pass only its path. Check earlier tool effects before retrying.",
+    ),
     "timeout": (
         False,
         "Tool calls the program completed were not undone, and a call that was still running may or may "
@@ -109,6 +124,38 @@ def _run_tool_failure(failure: RunFailure) -> ToolFailure:
 # backend event names stay observable. They are never callable from a PTC
 # program, even when the surrounding mode also exposes run_code.
 CODE_MODE_DIRECT_TOOLS = frozenset({"ask_user_question", "computer_apps", "plan_update"})
+PtcProcess = asyncio.subprocess.Process | NativePtcProcess
+_RPC_MESSAGE_LIMIT = 8 * 1024 * 1024
+_RPC_DIAGNOSTIC_LIMIT = 8_000
+_DONE_EXIT_GRACE_SECONDS = 2.0
+
+
+def _nested_parameter_type(schema) -> str:
+    if not isinstance(schema, dict):
+        return "any"
+    values = schema.get("enum")
+    if isinstance(values, list) and 1 <= len(values) <= 6:
+        literals = "|".join(json.dumps(value, ensure_ascii=False) for value in values)
+        if len(literals) <= 48:
+            return literals
+    kind = schema.get("type")
+    if isinstance(kind, list):
+        return "|".join(_nested_parameter_type({**schema, "type": value}) for value in kind) or "any"
+    if kind == "array":
+        items = schema.get("items")
+        return f"list[{_nested_parameter_type(items)}]" if isinstance(items, dict) else "list"
+    primitives = {"string": "str", "integer": "int", "number": "float", "boolean": "bool", "object": "dict"}
+    return primitives.get(kind, "any") if isinstance(kind, str) else "any"
+
+
+def format_nested_tool_signature(tool: ToolDef) -> str:
+    properties = tool.parameters.get("properties") or {}
+    required = tool.parameters.get("required") or []
+    params = [
+        f"{name}{'' if name in required else '?'}: {_nested_parameter_type(properties[name])}"
+        for name in sorted(properties, key=lambda name: name not in required)
+    ]
+    return f"{tool.name}({', '.join(params)})"
 
 
 def _max_tool_calls() -> int:
@@ -157,12 +204,46 @@ def _logs_then(message: str, logs_text: str) -> str:
     return f"{stripped}\n{message}" if stripped else message
 
 
-# The subprocess wrapper. stderr carries the RPC protocol (tool_request / done);
-# the program's stdout is redirected into a buffer and returned with the final
-# `done` message, so RPC framing never mixes with program prints. Tool requests
-# are synchronous: the program awaits a stdin reply before continuing.
+# The subprocess wrapper uses a private copy of stderr for RPC. Program prints
+# are buffered for the final result and ordinary stderr goes to the null device.
 _PTC_WRAPPER = r'''
-import asyncio, json, sys, io, traceback, contextlib
+import os, sys
+
+# Use only interpreter installation paths for the wrapper's imports.
+_installation_roots = {
+    os.path.normcase(os.path.realpath(prefix))
+    for prefix in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)
+}
+
+def _installed_path(entry):
+    if not entry:
+        return False
+    real = os.path.normcase(os.path.realpath(entry))
+    return any(real == root or real.startswith(root.rstrip(os.sep) + os.sep) for root in _installation_roots)
+
+_program_path = [entry for entry in sys.path if entry != ""]
+if "" in sys.path:
+    _program_path.append("")
+sys.path[:] = [entry for entry in sys.path if _installed_path(entry)]
+import asyncio, json, io, traceback, contextlib
+
+_requests = sys.stdin
+if os.name == "nt":
+    # Keep blocking RPC reads off the standard handle used by Windows child processes.
+    _input_fd = os.dup(0)
+    os.set_inheritable(_input_fd, False)
+    _requests = os.fdopen(_input_fd, "r", encoding="utf-8")
+    _null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(_null, 0)
+    os.close(_null)
+
+_protocol_fd = os.dup(2)
+# Duplicating a standard stream on Windows defaults to an inheritable handle.
+os.set_inheritable(_protocol_fd, False)
+_protocol = os.fdopen(_protocol_fd, "w", encoding="utf-8")
+_null = os.open(os.devnull, os.O_WRONLY)
+os.dup2(_null, 2)
+os.close(_null)
 
 class ToolCallError(Exception):
     pass
@@ -175,8 +256,8 @@ def _next_id():
     return _rpc_id
 
 def _send(msg):
-    sys.stderr.write(json.dumps(msg) + "\n")
-    sys.stderr.flush()
+    _protocol.write(json.dumps(msg) + "\n")
+    _protocol.flush()
 
 _pending = {}
 
@@ -199,16 +280,25 @@ class _Tools:
 def _main():
     logs = io.StringIO()
     loop = None
+    mount_resources = contextlib.ExitStack()
     try:
-        spec = json.loads(sys.stdin.readline())
+        spec = json.loads(_requests.readline())
         code = spec["code"]
+        if mount := spec.get("mount_input"):
+            import tempfile
+            guard_dir = mount_resources.enter_context(tempfile.TemporaryDirectory(prefix="astra-ptc-", dir="/tmp"))
+            worker = {}
+            exec(mount["worker"], worker)
+            mount_pins = mount_resources.enter_context(contextlib.ExitStack())
+            worker["prepare_mount"](mount["checks"], guard_dir, mount_pins, native=bool(mount.get("native")))
         import threading
+        sys.path[:] = _program_path
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
         def _stdin_reader_loop():
             while True:
-                line = sys.stdin.readline()
+                line = _requests.readline()
                 if not line:
                     break
                 try:
@@ -223,8 +313,7 @@ def _main():
         tools = _Tools()
         wrapped = "async def __ptc_main__():\n" + "\n".join(("    " + line if line.strip() else "") for line in code.splitlines())
         # No __builtins__ key: exec injects the full builtins, so `import`, `type`,
-        # and `except Exception` all work. Process isolation (and, with Docker, the
-        # filesystem mount) is the security boundary, not a builtins allowlist.
+        # and `except Exception` all work. The selected sandbox owns isolation.
         ns = {"tools": tools, "ToolCallError": ToolCallError, "asyncio": asyncio}
         exec(compile(wrapped, "<run_code>", "exec"), ns, ns)
         main = ns["__ptc_main__"]
@@ -238,8 +327,11 @@ def _main():
     except BaseException as exc:
         _send({"type": "done", "error": "".join(traceback.format_exception_only(type(exc), exc)).strip(), "logs": logs.getvalue()})
     finally:
-        if loop is not None:
-            loop.close()
+        try:
+            if loop is not None:
+                loop.close()
+        finally:
+            mount_resources.close()
 
 _main()
 '''
@@ -250,12 +342,12 @@ def _tool_allowed(agent: Any, name: str) -> bool:
     tool_def = agent.tools.get(name)
     if tool_def is None:
         return False
-    if name in CODE_MODE_DIRECT_TOOLS or tool_def.result_persistence == "request_local":
+    if name in CODE_MODE_DIRECT_TOOLS or name in DISPATCH_TOOLS or tool_def.result_persistence == "request_local":
         return False
     allowlist = getattr(agent, "tool_allowlist", None)
     if allowlist is not None:
         return name in allowlist
-    return bool(tool_def.expose_by_default or tool_def.allow_hidden_execution)
+    return bool(agent.tools.visible_by_default(tool_def) or tool_def.allow_hidden_execution)
 
 
 def _tool_risk(agent: Any, name: str) -> str:
@@ -263,8 +355,12 @@ def _tool_risk(agent: Any, name: str) -> str:
     return str(getattr(tool_def, "risk", "read")) if tool_def is not None else "read"
 
 
-async def _stop_program(proc: asyncio.subprocess.Process) -> None:
+async def _stop_program(proc: PtcProcess) -> None:
     """Stop the owned wrapper and descendants, including a Docker container."""
+    if callable(stop := getattr(proc, "stop", None)):
+        await cast(Callable[[], Awaitable[None]], stop)()
+        return
+    proc = cast(asyncio.subprocess.Process, proc)
     container_name = str(getattr(proc, "_astra_container_name", "") or "")
     if container_name:
         if proc.returncode is None:
@@ -275,7 +371,7 @@ async def _stop_program(proc: asyncio.subprocess.Process) -> None:
         cleanup = await asyncio.create_subprocess_exec(
             str(getattr(proc, "_astra_docker_cmd", "docker")),
             "rm", "-f", container_name,
-            stdout=asyncio.subprocess.DEVNULL,
+            env=getattr(proc, "_astra_docker_env", None), stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
             creationflags=hidden_process_creationflags(),
         )
@@ -303,42 +399,107 @@ async def _stop_program(proc: asyncio.subprocess.Process) -> None:
         await asyncio.wait_for(proc.wait(), timeout=5)
 
 
-async def _spawn_program(agent: Any) -> asyncio.subprocess.Process:
-    """Start the run_code wrapper in Docker or an explicitly trusted host mode."""
+def _inspect_host_program(active, source, workspace=None, safety_paths=()):
+    ctx = host_execution.context_for(active, workspace=workspace, safety_paths=safety_paths)
+    return host_execution.inspect_host("ptc", source, ctx, getattr(active, "process_guard", None) or HostProcessGuard())
+
+
+def _host_opted_in(active):
+    return os.getenv("RUN_CODE_ALLOW_HOST", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def run_code_unavailable_reason(active) -> str:
+    if isinstance(active, NativeSandbox):
+        return f"Native unavailable: {active.unavailable_reason}" if active.unavailable_reason else ""
+    caps = capabilities_of(active)
+    if caps.direct_workspace is not None:
+        return "Native run_code requires Docker; select /sandbox on"
+    if caps.mount is None:
+        if caps.isolates_host_os:
+            return "Use the private transaction tools"
+        if not _host_opted_in(active):
+            return "Host PTC requires RUN_CODE_ALLOW_HOST"
+    return ""
+
+
+async def _spawn_program(agent: Any, source: str = "pass", receipt=None) -> PtcProcess:
+    """Start the run_code wrapper in the selected execution environment."""
     sandbox = getattr(agent, "_sandbox", None)
     active = await sandbox.resolve() if isinstance(sandbox, SandboxRouter) else getattr(sandbox, "current", sandbox)
+    if receipt is not None and receipt.inspection.owner is not active:
+        raise CodeRunFailed("sandbox", "The selected host execution backend changed")
+    if isinstance(active, NativeSandbox):
+        try:
+            with native_invocation(), host_execution.use_receipt(receipt):
+                now = await asyncio.to_thread(host_execution.recheck, active, "ptc", source)
+                policy = active.execution_policy()
+                if policy.digest != now.context.native_policy:
+                    raise CodeRunFailed("sandbox", "Native policy changed after preflight")
+            mount_input = None
+            if now.context.mount is not None:
+                from . import mount_guest
+
+                mount_input = {
+                    "checks": guest_request(now),
+                    "worker": Path(mount_guest.__file__).read_text(encoding="utf-8"),
+                    "native": True,
+                }
+            native_proc = await start_native_ptc(active, policy, _PTC_WRAPPER, message_limit=_RPC_MESSAGE_LIMIT)
+        except HardlineDenied as exc:
+            if isinstance(exc.__cause__, SyntaxError):
+                raise CodeRunFailed("exception", "SyntaxError: " + exc.__cause__.msg) from exc
+            raise CodeRunFailed("sandbox", str(exc)) from exc
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise CodeRunFailed("sandbox", str(exc)) from exc
+        setattr(native_proc, "_astra_checked_source", now.executable or source)
+        if mount_input is not None:
+            setattr(native_proc, "_astra_mount_input", mount_input)
+        return native_proc
+    if capabilities_of(active).direct_workspace is not None:
+        raise CodeRunFailed("sandbox", "Native run_code requires Docker; select /sandbox on")
     container_name = ""
     docker_command = ""
-    from agent.sandbox.native import NativeSandbox
-
-    if isinstance(active, NativeSandbox):
-        raise CodeRunFailed("sandbox", "Native does not support run_code. Use execute_python or execute_shell.")
-    if isinstance(active, DockerSandbox):
-        await active._ensure_image()
+    now = None
+    if capabilities_of(active).mount is not None:
+        if not isinstance(active, DockerSandbox):
+            raise CodeRunFailed("sandbox", "No PTC transport for the selected mounted backend")
+        with host_execution.use_receipt(receipt):
+            try:
+                now = await asyncio.to_thread(host_execution.recheck, active, "ptc", source)
+            except HardlineDenied as exc:
+                raise CodeRunFailed(exc.code, str(exc)) from exc
+        with bind_endpoint(now.context.endpoint):
+            await active._ensure_image()
+        host_execution.verify_mounted_backend(active, now.context)
         docker_command = active.docker_cmd
         container_name = f"astra-run-code-{uuid.uuid4().hex[:16]}"
         args = [
             active.docker_cmd, "run", "--rm", "-i", "--name", container_name,
-            "--workdir", "/workspace",
-            "-v", f"{active.workdir}:/workspace",
-            "--memory", active.memory_limit,
-            "--network", "none" if not active.network else "bridge",
-            "--security-opt", "no-new-privileges:true",
-            "--cap-drop", "ALL",
-            "--pids-limit", "100",
+            *active._container_options(),
             active.image,
             "python", "-c", _PTC_WRAPPER,
         ]
     else:
-        host_opt_in = os.getenv("RUN_CODE_ALLOW_HOST", "").strip().lower() in {
-            "1", "true", "yes", "on",
-        }
-        if active is not None and not host_opt_in:
+        if capabilities_of(active).isolates_host_os:
+            raise CodeRunFailed("sandbox", "The selected private backend has no general PTC transport")
+        if not _host_opted_in(active):
             raise CodeRunFailed(
                 "sandbox",
-                "PTC requires DockerSandbox; set RUN_CODE_ALLOW_HOST=1 only for "
+                "PTC requires DockerSandbox or NativeSandbox; set RUN_CODE_ALLOW_HOST=1 only for "
                 "explicitly trusted host execution",
             )
+        prior = receipt.inspection.context if receipt else None
+        try:
+            now = await asyncio.to_thread(_inspect_host_program, active, source, prior.workspace if prior else None,
+                                          prior.safety_paths if prior else ())
+            if receipt is not None:
+                receipt.consume(now)
+            elif now.findings.notices:
+                raise HardlineDenied("Host PTC requires one-time human approval")
+        except HardlineDenied as exc:
+            if isinstance(exc.__cause__, SyntaxError):
+                raise CodeRunFailed("exception", "SyntaxError: " + exc.__cause__.msg) from exc
+            raise CodeRunFailed(exc.code, str(exc)) from exc
         args = [sys.executable, "-c", _PTC_WRAPPER]
     kwargs: dict[str, Any] = {
         "stdin": asyncio.subprocess.PIPE,
@@ -347,19 +508,30 @@ async def _spawn_program(agent: Any) -> asyncio.subprocess.Process:
         # buffer from deadlocking a program that writes to stdout directly.
         "stdout": asyncio.subprocess.DEVNULL,
         "stderr": asyncio.subprocess.PIPE,
+        "limit": _RPC_MESSAGE_LIMIT,
     }
+    if now is not None and now.context.mount:
+        kwargs["env"] = docker_env(now.context.endpoint)
+    if now is not None and now.context.mount is None:
+        kwargs["cwd"] = now.context.directory
     if os.name == "nt":
         kwargs["creationflags"] = hidden_process_creationflags(new_process_group=True)
     else:
         kwargs["start_new_session"] = True
     proc = await asyncio.create_subprocess_exec(*args, **kwargs)
+    if now is not None:
+        setattr(proc, "_astra_checked_source", now.executable or source)
+        if now.context.mount:
+            from . import mount_guest
+            setattr(proc, "_astra_mount_input", {"checks": guest_request(now), "worker": Path(mount_guest.__file__).read_text(encoding="utf-8")})
     if container_name:
         setattr(proc, "_astra_container_name", container_name)
         setattr(proc, "_astra_docker_cmd", docker_command)
+        setattr(proc, "_astra_docker_env", kwargs.get("env"))
     return proc
 
 
-async def _write_stdin(proc: asyncio.subprocess.Process, payload: dict) -> None:
+async def _write_stdin(proc: PtcProcess, payload: dict) -> None:
     if proc.stdin is None:
         raise RuntimeError("subprocess stdin is unavailable")
     proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
@@ -367,13 +539,15 @@ async def _write_stdin(proc: asyncio.subprocess.Process, payload: dict) -> None:
 
 
 async def _handle_tool_request(
-    proc: asyncio.subprocess.Process,
+    proc: PtcProcess,
     agent: Any,
     msg: dict,
     state: dict[str, Any],
     task_id: str,
     stdin_lock: asyncio.Lock,
 ) -> None:
+    from agent.runtime.react import tool_event_image_kind
+
     name = str(msg.get("name") or "")
     request_id = msg.get("id")
 
@@ -435,6 +609,13 @@ async def _handle_tool_request(
         raise
     except Exception as exc:  # noqa: BLE001
         event = {"output": "", "error": f"{type(exc).__name__}: {exc}"}
+    if tool_event_image_kind({"name": name, **event}) is not None:
+        await reply(
+            "",
+            f"[ImageResult] {name} returned a picture for the model; a program cannot pass it on. "
+            f"Call {name} outside run_code if your tool list offers it.",
+        )
+        return
     error = str(event.get("error") or "")
     hint = str(event.get("recovery_hint") or "").strip()
     if error and hint and hint not in error:
@@ -454,6 +635,7 @@ async def execute_run_code(
     *,
     task_id: str = "",
     timeout: float | None = None,
+    _host_receipt=None,
 ) -> str:
     """Execute a model-written program in a subprocess against the tool registry."""
     if not description.strip():
@@ -462,8 +644,9 @@ async def execute_run_code(
     effective_timeout = timeout if timeout is not None else positive_int_env(
         "RUN_CODE_TIMEOUT_SECONDS", 120
     )
-    proc: asyncio.subprocess.Process | None = None
+    proc: PtcProcess | None = None
     proc_reaped = False
+    discard_output: asyncio.Task[None] | None = None
     tool_tasks: set[asyncio.Task[Any]] = set()
     read_tasks: set[asyncio.Task[Any]] = set()
 
@@ -478,8 +661,8 @@ async def execute_run_code(
         read_tasks.clear()
 
     try:
-        proc = await _spawn_program(agent)
-        await _write_stdin(proc, {"code": code})
+        proc = await _spawn_program(agent, code, _host_receipt)
+        await _write_stdin(proc, {"code": getattr(proc, "_astra_checked_source", code), "mount_input": getattr(proc, "_astra_mount_input", None)})
         state: dict[str, Any] = {
             "calls": 0,
             "limit": _max_tool_calls(),
@@ -491,6 +674,7 @@ async def execute_run_code(
         stdin_lock = asyncio.Lock()
         write_lock = asyncio.Lock()
         final: dict[str, Any] = {"result": None, "error": "", "logs": ""}
+        diagnostics = ""
         done_received = False
         stderr = proc.stderr
         if stderr is None:
@@ -516,15 +700,31 @@ async def execute_run_code(
             return task
 
         async def rpc_loop() -> None:
-            nonlocal done_received
+            nonlocal done_received, diagnostics, discard_output
             while True:
-                line = await stderr.readline()
+                try:
+                    line = await stderr.readuntil(b"\n")
+                except asyncio.IncompleteReadError as exc:
+                    line = exc.partial
+                except asyncio.LimitOverrunError as exc:
+                    if isinstance(proc, asyncio.subprocess.Process):
+                        # Let the subprocess pipe reach EOF during cleanup even
+                        # when asyncio has paused it at the buffer limit.
+                        discard_output = asyncio.create_task(_discard_stream(stderr))
+                    raise CodeRunFailed(
+                        "message_limit",
+                        f"A message from the program to the host exceeded {_RPC_MESSAGE_LIMIT:,} bytes. "
+                        "Write large data to a workspace file and pass only its path.",
+                    ) from exc
                 if not line:
                     break
                 try:
                     msg = json.loads(line)
-                except json.JSONDecodeError:
-                    final["logs"] += line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)
+                except ValueError:
+                    msg = None
+                if not isinstance(msg, dict):
+                    tail = line[-_RPC_DIAGNOSTIC_LIMIT:].replace(b"\r\n", b"\n").decode("utf-8", errors="replace")
+                    diagnostics = (diagnostics + tail)[-_RPC_DIAGNOSTIC_LIMIT:]
                     continue
                 if msg.get("type") == "tool_request":
                     name = str(msg.get("name") or "")
@@ -545,18 +745,26 @@ async def execute_run_code(
                     final["logs"] = str(msg.get("logs") or "")
                     break
 
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + effective_timeout
         await asyncio.wait_for(rpc_loop(), timeout=float(effective_timeout))
         if proc.stdin is not None:
             proc.stdin.close()
-        await proc.wait()
-        proc_reaped = True
+        remaining = max(0.0, deadline - loop.time())
+        # Once the program has answered, cleanup cannot turn that result into a timeout.
+        try:
+            await asyncio.wait_for(proc.wait(), min(remaining, _DONE_EXIT_GRACE_SECONDS) if done_received else remaining)
+        except asyncio.TimeoutError:
+            if not done_received:
+                raise
+        else:
+            proc_reaped = True
 
         if not done_received:
-            detail = final["logs"].strip() or f"subprocess exited with code {proc.returncode}"
-            return RunFailure("exception", _logs_then(
-                "[run_code] exception: subprocess exited without a done message",
-                detail,
-            ))
+            failure = "[run_code] exception: subprocess exited without a done message"
+            detail = diagnostics.strip() or f"subprocess exited with code {proc.returncode}"
+            detail_limit = _RPC_DIAGNOSTIC_LIMIT - len(failure) - 1
+            return RunFailure("exception", _logs_then(failure, detail[-detail_limit:]))
 
         if final["error"]:
             error_text = final["error"]
@@ -586,48 +794,72 @@ async def execute_run_code(
         if proc is not None and not proc_reaped:
             with suppress(Exception):
                 await _stop_program(proc)
+        if discard_output is not None:
+            discard_output.cancel()
+            await asyncio.gather(discard_output, return_exceptions=True)
 
 
 def register_run_code_tool(registry: ToolRegistry, agent_getter: Callable[[], Any]) -> None:
     """Register the run_code transport bound to a lazily-resolved agent."""
 
-    async def _run_code(code: str, description: str, _task_id: str = "") -> str | ToolFailure:
+    async def _run_code(code: str, description: str, _task_id: str = "", _host_receipt=None) -> str | ToolFailure:
         agent = agent_getter()
         if agent is None:
             return _run_tool_failure(RunFailure("unavailable", "[run_code] agent is not available"))
-        text = await execute_run_code(agent, code, description, task_id=_task_id)
+        text = await execute_run_code(agent, code, description, task_id=_task_id, _host_receipt=_host_receipt)
         if isinstance(text, RunFailure):
             return _run_tool_failure(text)
         return text
+
+    async def bind():
+        sandbox = getattr(agent_getter(), "_sandbox", None)
+        return await sandbox.bind_execution() if isinstance(sandbox, (SandboxRouter, NativeSandbox)) else lambda: None
+
+    async def manual(args):
+        sandbox = getattr(agent_getter(), "_sandbox", None)
+        active = getattr(sandbox, "current", sandbox)
+        if reason := run_code_unavailable_reason(active):
+            raise ToolPreparationError(ToolFailure("sandbox_denied", reason, False))
+        root = registry.filesystem_policy.workspace if registry.filesystem_policy else None
+        try:
+            if capabilities_of(active).mount is not None:
+                ctx = host_execution.context_for(active, safety_paths=registry.safety_config_paths)
+                plan = await asyncio.to_thread(host_execution.inspect_host, "ptc", args["code"], ctx, None)
+            else:
+                plan = await asyncio.to_thread(_inspect_host_program, active, args["code"], root, tuple(registry.safety_config_paths))
+        except HardlineDenied as exc:
+            raise ToolPreparationError(ToolFailure(exc.code, str(exc), False)) from exc
+        except ValueError as exc:
+            raise ToolPreparationError(ToolFailure("sandbox_denied", str(exc), False)) from exc
+        if isinstance(args, PermissionArguments):
+            plan.owner = active
+            args.host_execution = plan
+        return plan.card()
 
     program_seconds = min(120, positive_int_env("RUN_CODE_TIMEOUT_SECONDS", 120))
 
     registry.register(ToolDef(
         name="run_code",
         description=(
-            "Execute a Docker-sandboxed Python program that orchestrates multiple tool calls in one "
-            "step. `code` is the body of an async Python function (top-level `await` and `return` both "
-            "work); `description` is a short summary of what the program does. The names `tools`, "
-            "`ToolCallError`, and `asyncio` are bound. `await tools.<name>(<keyword args>)` always "
-            "returns the tool's text output as a string, so parse JSON yourself with `json.loads`; an "
-            f"output over {registry.whole_result_chars():,} characters arrives as a shortened preview with "
-            "the middle omitted. A failing call raises `ToolCallError` with the tool's error text, which "
-            "you may catch. Use `await tools.gather(tools.a(), tools.b())` or "
-            "`await asyncio.gather(*coros)` to fan out independent reads; side-effecting "
-            f"calls should stay sequential. Limits: at most {_max_tool_calls()} tool calls per program; a "
-            "third identical call (same tool, same arguments) is rejected; the whole program has "
-            f"{program_seconds} seconds, and that clock keeps running while a call waits for approval. "
-            "A tool that needs interactive approval pauses the program until the user decides (the user "
-            "sees the same prompt as for a native call); a denied, cancelled, or unanswerable decision "
-            "surfaces to the program as a `ToolCallError` starting with `[ToolApproval...]`. "
-            "Answer with `print(...)` and/or `return <value>`: only prints and the "
-            "returned JSON value come back, so curate the result; together they may hold at most "
-            f"{_max_output_chars():,} characters, beyond which the run fails and the returned value is "
-            "lost. Use this for multi-step "
-            "read/edit/test work instead of one round-trip per tool. The Docker runtime "
-            "contains Python's standard library only and does not inherit the host "
-            "project virtualenv; use an available shell tool (Minimal's `bash` for WSL) "
-            "for project-declared test runners such as pytest."
+            "Run a sandboxed Python program to orchestrate several tool calls in one step. "
+            "Use it for multi-step read, edit, and test work. "
+            "Pass an async function body in `code` (top-level `await` and `return` work) and a short `description`. "
+            "`tools`, `ToolCallError`, and `asyncio` are bound. `await tools.<name>(<keyword args>)` returns a string. "
+            f"Use `json.loads` for JSON. Tool output over {registry.whole_result_chars():,} characters "
+            "is shortened by omitting the middle. Failed calls raise a catchable `ToolCallError` with the tool's error. "
+            "Use `await tools.gather(tools.a(), tools.b())` or `await asyncio.gather(*coros)` for independent reads. "
+            f"Keep side-effecting calls sequential. A program gets {_max_tool_calls()} calls and {program_seconds} seconds. "
+            "A third call with the same tool and arguments is rejected. Approval pauses the program with "
+            "the native approval prompt while the clock keeps running. A denied, cancelled, or unavailable "
+            "decision raises `ToolCallError` starting with `[ToolApproval...]`. Model image results "
+            "raise `ToolCallError` starting with `[ImageResult]`. Call image tools outside run_code. "
+            f"Only `print(...)` and the returned JSON value come back, up to {_max_output_chars():,} characters combined. "
+            "Exceeding this limit fails the run and drops its result. "
+            "Native runs Python under OS isolation with a sanitized environment and no host network access. "
+            "Docker uses the container's Python without the host virtualenv. The default image provides the "
+            "standard library. Docker network access follows `DOCKER_NETWORK`. Explicitly enabled host execution "
+            "inherits the host environment. Use an available shell tool for project test runners, "
+            "long-running commands, or interactive commands."
         ),
         parameters={
             "type": "object",
@@ -645,7 +877,8 @@ def register_run_code_tool(registry: ToolRegistry, agent_getter: Callable[[], An
             },
             "required": ["code", "description"],
         },
-        fn=_run_code,
+        fn=_run_code, bind_execution=bind, manual_approval_check=manual,
+        permission_check=network_permission, permission_grant=lambda args, request, decision: None,
         sandboxed=True,
         risk="execute",
         approval="on_risk",
@@ -653,5 +886,4 @@ def register_run_code_tool(registry: ToolRegistry, agent_getter: Callable[[], An
         timeout=120.0,
         max_calls_per_turn=positive_int_env("RUN_CODE_MAX_CALLS_PER_TURN", 32),
         repeat_guard=True,
-        cancellable=True,
     ))

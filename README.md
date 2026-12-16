@@ -106,10 +106,12 @@ most of the code:
   and other CJK text, then merged with reciprocal-rank fusion and de-duplicated
   with MMR. An optional local embedding model adds semantic search; no hosted vector
   database is involved. See [native memory](docs/native-memory-recommendation.md).
-- **Consequential actions wait for approval.** Use `/sandbox` to check where code
-  runs. `/sandbox native` runs project code offline with macOS Seatbelt
-  or bubblewrap on Linux and Windows (WSL2). Use `/sandbox on` to require Docker. File access follows explicit
-  path rules. Under on-demand approval,
+- **Consequential actions wait for approval.** In automatic mode, Windows uses
+  guarded host execution. macOS and Linux try Docker first and can fall back to
+  the host. Select `/sandbox on` to require Docker for ordinary Python and shell
+  calls, or `/sandbox native` to run project code offline with macOS Seatbelt or
+  bubblewrap on Linux and Windows (WSL2). File access follows separate path rules.
+  Under on-demand approval,
   paying, sending, deleting and publishing are asked every time, and no earlier
   approval covers them. Scheduled checks run read-only. See
   [tool execution](docs/execution.md).

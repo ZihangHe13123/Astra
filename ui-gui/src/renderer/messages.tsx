@@ -61,6 +61,57 @@ function ErrorBody({ text, recovery, runtime, fail }: { text: string; recovery?:
   </div>;
 }
 
+function PersonalResult({ message, runtime, located, open, toggle, fail }: {
+  message: Row; runtime?: string; located?: boolean; open: boolean;
+  toggle: (e: React.SyntheticEvent<HTMLDetailsElement>) => void; fail: (e: unknown) => void;
+}) {
+  const row = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const node = row.current;
+    if (!node || !message.unread || window.astra.remote) return;
+    let timer: ReturnType<typeof setTimeout>, reading = false, visible = false;
+    const check = () => {
+      clearTimeout(timer);
+      if (reading || !visible || document.hidden || !document.hasFocus()) return;
+      timer = setTimeout(() => {
+        if (document.hidden || !document.hasFocus() || !node.isConnected) return;
+        const box = node.getBoundingClientRect();
+        const x = box.left + box.width / 2, y = (Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2;
+        if (!node.contains(document.elementFromPoint(x, y))) return;
+        reading = true;
+        void window.astra.jobs("followups-read-result", message.id.slice(9)).catch(e => { reading = false; fail(e); });
+      }, 200);
+    };
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting && entry.intersectionRect.height >= Math.min(30, entry.boundingClientRect.height);
+      check();
+    }, { threshold: [0, 0.1, 0.5, 1] });
+    observer.observe(node);
+    window.addEventListener("focus", check);
+    document.addEventListener("focusin", check);
+    document.addEventListener("visibilitychange", check);
+    document.addEventListener("scroll", check, true);
+    return () => {
+      observer.disconnect(); clearTimeout(timer);
+      window.removeEventListener("focus", check);
+      document.removeEventListener("focusin", check);
+      document.removeEventListener("visibilitychange", check);
+      document.removeEventListener("scroll", check, true);
+    };
+  }, [message.id, message.unread]);
+  const split = message.content.indexOf("\n\n");
+  const summary = split < 0 ? message.content : message.content.slice(0, split);
+  return <article ref={row} data-message-id={message.id} className={`message assistant${located ? " located-message" : ""}`}>
+    <span className="chat-avatar" aria-hidden="true"><Sparkles size={14}/></span>
+    <div className="message-body"><Markdown text={summary} runtime={runtime} fail={fail}/>
+      {split >= 0 && <details className="prepared-material" open={open} onToggle={toggle}>
+        <summary>查看完整材料</summary>
+        {open && <Markdown text={message.content.slice(split + 2)} runtime={runtime} fail={fail}/>}
+      </details>}
+    </div>
+  </article>;
+}
+
 export const MessageRow = memo(function MessageRow({ message: m, runtime, timeline, reasoning, expanded, responses, fail, openLog, located, openPanel, chat, streaming, turnEnd, asking, recovery }: {
   message: Row; openPanel?: OpenPanel; runtime?: string; timeline: boolean; reasoning: boolean; expanded: Map<string, boolean>; responses?: ResponseControls; fail: (e: unknown) => void; openLog?: (source: SourceRef) => void; located?: boolean; chat?: boolean;
   /** This reply is being written now: it ends in a caret and has no actions yet. */
@@ -78,6 +129,9 @@ export const MessageRow = memo(function MessageRow({ message: m, runtime, timeli
   if (m.role === "time") return <div className="chat-time" role="separator">{m.content}</div>;
   if (m.role === "activity") return <Activity tools={m.tools || []} openDetails={openTool} asking={asking}/>;
   const job = chat && m.role === "assistant" ? jobResult(response.content) : undefined;
+  if (chat && m.role === "assistant" && m.id.startsWith("followup:")) {
+    return <PersonalResult message={m} runtime={runtime} located={located} open={open} toggle={toggle} fail={fail}/>;
+  }
   if (job) return <article data-message-id={m.id} className="message assistant job-card">
     <span className="chat-avatar" aria-hidden="true"><Sparkles size={14}/></span>
     <JobCard title={job.title} body={job.body} open={open} toggle={flip} runtime={runtime} fail={fail}/>

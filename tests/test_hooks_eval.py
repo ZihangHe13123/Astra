@@ -477,6 +477,111 @@ class TestRegistryHookIntegration:
 
         assert result["error_type"] == "approval_required"
 
+    def test_hook_ask_preserves_policy_reason_but_disables_task_grant_reuse(self):
+        policy = ToolPolicy()
+        policy.add_rule_shortcut("review", "ask", description="check target")
+        registry = ToolRegistry(policy=policy)
+        registry.register(_make_tool("review"))
+        cards, starts = [], []
+
+        async def approve(card):
+            cards.append(card)
+            return "task" if len(cards) == 1 else "once"
+
+        def call():
+            result = run(registry.execute("review", {}, task_id="job", on_start=lambda: starts.append(True)))
+            assert not result["error"]
+
+        registry.set_approval_handler(approve)
+        call()
+        call()
+        assert len(cards) == 1 and cards[0]["grant_key"]
+
+        registry.hooks.on_tool_decision(lambda *_: ToolDecision.ask("Denied by rule: unused hook reason"))
+        call()
+        assert len(cards) == 2 and len(starts) == 3
+        assert cards[1]["reason"] == cards[0]["reason"] == "Approval required by rule: check target"
+        assert cards[1]["choices"] == ["once", "deny"]
+        assert "grant_key" not in cards[1]
+
+    @pytest.mark.parametrize(("action", "hook_reason", "outcome"), [
+        ("allow", "", "run"),
+        ("allow", "confirm this call", "ask"),
+        ("allow", "Denied by rule: check", "deny"),
+        ("ask", "", "deny"),
+    ])
+    def test_legacy_denial_text_only_blocks_the_effective_ask(self, action, hook_reason, outcome):
+        policy = ToolPolicy()
+        policy.add_rule_shortcut("review", action, description="example is denied for this process")
+        registry = ToolRegistry(policy=policy)
+        registry.register(_make_tool("review"))
+        if hook_reason:
+            registry.hooks.on_tool_decision(lambda *_: ToolDecision.ask(hook_reason))
+        cards, starts = [], []
+
+        async def approve(card):
+            cards.append(card)
+            return "once"
+
+        registry.set_approval_handler(approve)
+        result = run(registry.execute("review", {}, on_start=lambda: starts.append(True)))
+        if outcome == "deny":
+            assert result["error_type"] == "policy_denied" and result["code"] == "sandbox_denied"
+            assert not cards and not starts
+        else:
+            assert not result["error"] and len(starts) == 1
+            assert [card["reason"] for card in cards] == ([hook_reason] if outcome == "ask" else [])
+
+    @pytest.mark.parametrize(("args", "validator_error"), [
+        pytest.param({"items": [], "typo": 1}, None, id="signature"),
+        pytest.param({"values": [0] * 21}, None, id="schema"),
+        pytest.param({"values": [1]}, TypeError, id="validator-type"),
+        pytest.param({"values": [1]}, ValueError, id="validator-value"),
+    ])
+    def test_invalid_arguments_stop_before_approval_and_finalize_once(self, args, validator_error):
+        registry = ToolRegistry()
+        events = []
+
+        def forbidden(*a, **kw):
+            pytest.fail("invalid arguments reached a decision, binding, permission or execution")
+
+        def observe(*, values):
+            forbidden()
+
+        def validate(candidate):
+            events.append("validate")
+            candidate.clear()  # The finalizer must still receive the original arguments.
+            raise validator_error("x" * 2001)
+
+        registry.hooks.on_tool_decision(forbidden)
+        registry.set_approval_handler(forbidden)
+        registry.hooks.on_tool_result(lambda name, args, result, tool: events.append(("result", result["code"])))
+        schema = {"type": "array", "items": {"type": "integer", "minimum": 1}}
+        registry.register(ToolDef(
+            "observe", "observe", {"type": "object", "properties": {"values": schema}, "required": ["values"]},
+            observe, strict_schema=True, argument_validator=validate, unexpected_argument_hints={"items": "Use values."},
+            approval="always", bind_execution=forbidden, permission_check=forbidden, permission_finalizer=forbidden,
+            completion_finalizer=lambda args, result, cid: events.append(("complete", args, result["not_executed"])),
+        ))
+
+        result = run(registry.execute("observe", args, on_start=forbidden, on_progress=events.append))
+        assert result["code"] == "invalid_arguments" and result["error_type"] == "invalid_input"
+        assert result["not_executed"] and result["recoverable"]
+        assert events == (["validate"] if validator_error else []) + [
+            {"stage": "invalid_input", "status": "failed", "message": result["error"]},
+            ("complete", args, True), ("result", "invalid_arguments"),
+        ]
+        if validator_error:
+            assert result["error"] == "[ToolInputError] observe: " + "x" * 2000
+        elif "values" in args:
+            errors = [f"$.values[{i}] must be at least 1" for i in range(20)]
+            assert result["details"]["schema_errors"] == errors
+            assert result["error"] == "[ToolInputError] observe: " + "; ".join(errors[:5])
+            assert result["retryable"] is False and result["recovery_hint"]
+        else:
+            assert "missing required: values; unexpected: items, typo" in result["error"]
+            assert result["recovery_hint"] == "Use the accepted observe fields: values. Use values."
+
     def test_around_and_result_hooks_cover_execution(self):
         hooks = HookRegistry()
         events = []
@@ -496,6 +601,51 @@ class TestRegistryHookIntegration:
 
         assert result["error"] == ""
         assert events == ["before", "after", ("result", "")]
+
+    @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+    def test_retry_keeps_one_approval_and_one_completion(self, asynchronous):
+        registry = ToolRegistry()
+        events = []
+
+        async def bind():
+            events.append("bind")
+            return lambda: events.append("release")
+
+        async def approve(card):
+            events.append(("approve", card["call_id"]))
+            return "once"
+
+        def grant(args, request, decision):
+            events.append(("grant", decision))
+            return lambda: events.append("cleanup")
+
+        def attempt(_permission_call_id):
+            events.append(("attempt", _permission_call_id))
+            if events.count(("attempt", _permission_call_id)) == 1:
+                raise OSError("temporary failure")
+            return "done"
+
+        async def async_attempt(_permission_call_id):
+            return attempt(_permission_call_id)
+
+        registry.set_approval_handler(approve)
+        registry.hooks.on_tool_result(lambda name, args, result, tool: events.append(("result", result["output"])))
+        registry.register(ToolDef(
+            "observe", "observe", {"type": "object"}, async_attempt if asynchronous else attempt,
+            idempotent=True, max_retries=1, retry_delay=0, bind_execution=bind,
+            permission_check=lambda args: {"reason": "confirm observation"}, permission_grant=grant,
+            completion_finalizer=lambda args, result, cid: events.append(("complete", cid)),
+            permission_finalizer=lambda args: events.append(("finalize", args["__permission_call_id"])),
+        ))
+
+        result = run(registry.execute("observe", {}, call_id="call-1", on_start=lambda: events.append("start")))
+        assert not result["error"] and result["output"] == "done"
+        # A worker thread can enter the handler before the loop delivers on_start.
+        assert events.count("start") == 1 and events.index("start") < events.index(("complete", "call-1"))
+        assert [event for event in events if event != "start"] == [
+            "bind", ("approve", "call-1"), ("grant", "once"), ("attempt", "call-1"), ("attempt", "call-1"),
+            ("complete", "call-1"), ("result", "done"), "cleanup", ("finalize", "call-1"), "release",
+        ]
 
     def test_default_registry_has_only_internal_session_cleanup_hook(self):
         registry = ToolRegistry()
@@ -597,6 +747,65 @@ class TestPostconditionVerifier:
         assert len(captured) == 1
         assert captured[0][0] == {"key": "value"}
         assert "output" in captured[0][1]
+
+    @pytest.mark.parametrize(("stage", "verified", "error_type", "notifications"), [
+        ("invalid", False, "postcondition_failed", ["trace", "error"]),
+        ("exception", None, "postcondition_failed", ["trace", "error"]),
+        ("reject", True, "hook_rejected", []),
+        ("finalizer", True, "completion_failed", ["trace"]),
+    ])
+    def test_request_local_result_failure_order(self, stage, verified, error_type, notifications):
+        from agent.runtime.tools.registry import ToolPrivateResult
+
+        registry = ToolRegistry()
+        events, snapshots = [], {}
+
+        def record(event, result):
+            events.append(event)
+            snapshots[event] = result.copy()
+
+        def observe():
+            events.append("execute")
+            return ToolPrivateResult("local text", {"image": "private pixels"})
+
+        def verify(args, result):
+            events.append("verify")
+            if stage == "exception":
+                raise OSError("verification unavailable")
+            return stage != "invalid", "unexpected observation"
+
+        def after(name, args, result, tool):
+            record("after", result)
+            if stage == "reject":
+                raise HookReject("refused observation")
+            return {**result, "checked_by_hook": True}
+
+        def complete(args, result, call_id):
+            record("complete", result)
+            if stage == "finalizer":
+                result.update(error="completion failed", error_type="completion_failed")
+
+        registry.hooks.on_after_tool(after)
+        registry.hooks.on_tool_error(lambda *_: events.append("error"))
+        registry.hooks.on_tool_result(lambda name, args, result, tool: record("result", result))
+        registry.register(ToolDef(
+            "observe", "observe", {"type": "object"}, observe, result_persistence="request_local",
+            idempotent=True, max_retries=1, retry_delay=0, postcondition=verify, completion_finalizer=complete,
+            trace_context=lambda args, result: record("trace", result),
+        ))
+
+        result = run(registry.execute("observe", {}))
+        assert events == ["execute", "verify", "after", *notifications, "complete", "result"]
+        assert snapshots["after"]["verified"] is verified
+        assert result["error"] and result["error_type"] == snapshots["result"]["error_type"] == error_type
+        assert all("_private_result" not in item for item in (*snapshots.values(), result))
+        assert "fresh_output" not in snapshots["result"] and "local text" not in str(snapshots["result"])
+        if "trace" in notifications:
+            assert snapshots["trace"]["checked_by_hook"]
+        if verified is not True:
+            assert all("fresh_output" not in item for item in (*snapshots.values(), result))
+        if stage == "finalizer":
+            assert not snapshots["complete"]["error"]
 
     def test_postcondition_runs_before_after_tool_hooks(self):
         order = []

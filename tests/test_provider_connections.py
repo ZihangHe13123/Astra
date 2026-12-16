@@ -152,13 +152,13 @@ def test_discovery_uses_each_models_own_context_limit(endpoint, monkeypatch, suf
         assert str(request.url) == base + "/models"
         return httpx.Response(200, json={"data": [
             {"id": "first", "context_length": 8192},
-            {"id": "sample model with spaces", "metadata": {"context_length": "131072"}},
+            {"id": "Fable Fusion 711", "metadata": {"context_length": "131072"}},
             {"id": "unspecified"},
         ]})
 
     mock_http(monkeypatch, handler)
     catalog = asyncio.run(model_catalog.discover_endpoint(endpoint, force=True))
-    selected = catalog.resolve("sample::sample model with spaces")
+    selected = catalog.resolve("sample::Fable Fusion 711")
     fallback = catalog.resolve("sample::unspecified")
     assert selected and selected.profile.context_limit == 131072
     assert fallback and fallback.profile.context_limit == endpoint.profile.context_limit

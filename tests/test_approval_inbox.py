@@ -303,7 +303,7 @@ def test_migration_adds_unseen_shadow_columns(tmp_path):
         }
     with closing(ApprovalInbox(path)) as inbox, sqlite3.connect(path) as db:
         columns = {column[1] for column in db.execute("PRAGMA table_info(auto_review_shadow)")}
-        assert {"unseen_code", "unseen_named", "unseen_terms"} <= columns
+        assert {"unseen_code", "unseen_named", "unseen_terms", "finish_reason", "reasoning_tokens"} <= columns
         query = "SELECT unseen_code, unseen_named, unseen_terms FROM auto_review_shadow WHERE request_id=?"
         assert db.execute(query, (old.request_id,)).fetchone() == (0, "", "[]")
         new = inbox.create({"tool_name": "execute_shell"})
@@ -312,6 +312,10 @@ def test_migration_adds_unseen_shadow_columns(tmp_path):
                                          redaction_counts="{}", input_chars=0, unseen_code=True,
                                          unseen_named="latest", unseen_terms='["strata"]')
         assert db.execute(query, (new.request_id,)).fetchone() == (1, "latest", '["strata"]')
+        inbox.finish_shadow_review(new.request_id, {"finish_reason": "length", "reasoning_tokens": 512})
+        report = make_report(db)
+        assert report["finish_reasons"] == {"length": 1} and report["reasoning_tokens"] == 512
+        assert report["auto"]["finish_reasons"] == {} and report["auto"]["reasoning_tokens"] is None
 
 
 def test_migration_preserves_legacy_columns_values_and_terminal_states(tmp_path):

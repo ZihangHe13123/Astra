@@ -1,6 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { approvalChoiceLabel, approvalChoices, consequenceNote, saveAsIntentFacts } from "../src/approval-choices.js";
+import { approvalChoiceLabel, approvalChoices, consequenceNote, needsApprovalDisclosure, saveAsIntentFacts } from "../src/approval-choices.js";
+
+test("Native proxy choices require the origin and lifetime, and cannot grant a standing rule", () => {
+  const target = "https://api.example.org:8443";
+  const card = { kind: "native_network", target, human_only: true, approval_summary: "Native Python · " + target,
+    approval_boundary: "限当前项目，最长 30 分钟", choices: ["once", "task", "session", "always", "deny"] };
+  assert.ok(needsApprovalDisclosure(card));
+  assert.deepEqual(approvalChoices(card), ["once", "task", "session", "deny"]);
+  assert.deepEqual(approvalChoices({ ...card, guard_summary: card.approval_summary }), ["once", "deny"]);
+  for (const changed of [{ target: "https://other.example.org" }, { target: "https://api.example.org" },
+    { approval_boundary: "" }, { choices: undefined },
+    { approval_summary: "" }, { human_only: false }, { guard_summary: "" }]) {
+    assert.deepEqual(approvalChoices({ ...card, ...changed }), ["deny"]);
+  }
+});
 
 test("a card shows what it offers, and an old request keeps its three answers", () => {
   assert.deepEqual(approvalChoices({ choices: ["once", "task", "session", "always", "deny"] }), ["once", "task", "session", "always", "deny"]);

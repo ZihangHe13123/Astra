@@ -2,11 +2,14 @@
 
 import asyncio
 import json
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from agent.runtime import code_mode
 from agent.runtime.code_mode import (
     CODE_MODE_DIRECT_TOOLS,
     CodeRunFailed,
@@ -16,7 +19,29 @@ from agent.runtime.code_mode import (
     register_run_code_tool,
 )
 from agent.sandbox.docker import DockerSandbox
+from agent.sandbox.local import LocalSandbox
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
+
+
+WORKSPACE_IMPORT_PROBE = "import helper, json\nreturn [helper.VALUE, json.dumps(1)]"
+
+
+def write_shadow_modules(workspace):
+    markers = []
+    for module in ("json", "traceback"):
+        marker = workspace / f"{module}-imported"
+        (workspace / f"{module}.py").write_text(
+            f"from pathlib import Path\nPath({marker.name!r}).touch()\n",
+            encoding="utf-8",
+        )
+        markers.append(marker)
+    (workspace / "helper.py").write_text('VALUE = "workspace"\n', encoding="utf-8")
+    return markers
+
+
+@pytest.fixture(autouse=True)
+def enable_fixture_host_programs(monkeypatch):
+    monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
 
 
 class FakeAgent:
@@ -135,6 +160,188 @@ def test_run_code_prints_and_returns_both():
     ))
     assert "log line" in text
     assert "echo:x" in text
+
+
+def test_protocol_diagnostics_are_omitted_after_done(monkeypatch):
+    monkeypatch.setattr(code_mode, "_PTC_WRAPPER", """
+import json, sys
+sys.stdin.readline()
+print("[1, 2]", file=sys.stderr)
+print(json.dumps({"type": "done", "logs": "program log", "result": 42}), file=sys.stderr)
+""")
+    result = asyncio.run(execute_run_code(
+        FakeAgent(_registry()), "return 42", "Read a controlled protocol stream",
+    ))
+    assert result == "program log\n42"
+
+
+def test_protocol_diagnostics_are_bounded_when_done_is_missing(monkeypatch):
+    monkeypatch.setattr(code_mode, "_PTC_WRAPPER", """
+import sys
+sys.stdin.readline()
+print("old diagnostic " + "x" * 100_000, file=sys.stderr)
+sys.stderr.buffer.write(b"123\\r\\nwrapper startup failed\\r\\n")
+sys.exit(3)
+""")
+    result = asyncio.run(execute_run_code(
+        FakeAgent(_registry()), "return 42", "Read a failed wrapper's diagnostic",
+    ))
+    assert isinstance(result, code_mode.RunFailure) and result.kind == "exception"
+    assert len(result) <= code_mode._RPC_DIAGNOSTIC_LIMIT
+    assert result.endswith("123\nwrapper startup failed\n[run_code] exception: subprocess exited without a done message")
+    assert "old diagnostic" not in result
+
+
+@pytest.mark.parametrize("noisy", [False, True], ids=["quiet-child", "noisy-child"])
+def test_host_ptc_returns_while_child_is_alive(tmp_path, monkeypatch, noisy):
+    monkeypatch.delenv("RUN_CODE_TIMEOUT_SECONDS", raising=False)
+    agent = FakeAgent(_registry())
+    agent._sandbox = LocalSandbox(workdir=str(tmp_path))
+    release = tmp_path / "release-child"
+    ready = tmp_path / "child-ready"
+    child_exited = tmp_path / "child-exited"
+    child_code = f"""
+import sys, time
+from pathlib import Path
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline and not Path({release.name!r}).exists():
+    if {noisy!r}:
+        print("synthetic noise", file=sys.stderr, flush=True)
+    Path({ready.name!r}).touch()
+    time.sleep(0.05)
+Path({child_exited.name!r}).touch()
+"""
+    program = f"""
+import subprocess, sys
+from pathlib import Path
+subprocess.Popen([sys.executable, "-c", {child_code!r}])
+while not Path({ready.name!r}).exists():
+    await asyncio.sleep(0.01)
+return "finished"
+"""
+
+    async def run():
+        start = time.perf_counter()
+        try:
+            result = await asyncio.wait_for(execute_run_code(agent, program, "Leave a child running"), 10)
+            elapsed = time.perf_counter() - start
+            assert result == '"finished"'
+            assert not child_exited.exists()
+            assert elapsed < 10
+            print(f"PTC_TIMING host {'noisy-child' if noisy else 'quiet-child'} {elapsed:.3f}s")
+        finally:
+            release.touch()
+
+        async def wait_for_child_exit():
+            while not child_exited.exists():
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait_for_child_exit(), 5)
+
+    asyncio.run(run())
+
+
+def test_host_ptc_returns_with_a_non_daemon_thread(monkeypatch):
+    monkeypatch.delenv("RUN_CODE_TIMEOUT_SECONDS", raising=False)
+    program = """
+import threading, time
+threading.Thread(target=time.sleep, args=(30,), daemon=False).start()
+return "finished"
+"""
+    start = time.perf_counter()
+    result = asyncio.run(asyncio.wait_for(
+        execute_run_code(FakeAgent(_registry()), program, "Leave a thread running"), 10,
+    ))
+    elapsed = time.perf_counter() - start
+    assert result == '"finished"'
+    assert elapsed < 10
+    print(f"PTC_TIMING host thread {elapsed:.3f}s")
+
+
+@pytest.mark.parametrize("size", [100, 40_000])
+def test_host_ptc_does_not_mix_child_stderr_with_the_result(size):
+    child_code = f'import sys; sys.stderr.write("e" * {size})'
+    result = asyncio.run(execute_run_code(FakeAgent(_registry()), f"""
+import subprocess, sys
+subprocess.run([sys.executable, "-c", {child_code!r}], check=True)
+return "value"
+""", "Write synthetic child stderr"))
+    assert result == '"value"'
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows host RPC pipe inheritance")
+def test_windows_child_gets_eof_while_host_tool_replies_still_arrive():
+    program = """
+import subprocess, sys
+before = await tools.echo(message="before")
+child = subprocess.run(
+    [sys.executable, "-c", "import sys; print(len(sys.stdin.buffer.read(1)))"],
+    capture_output=True, check=True, timeout=5,
+)
+return [before, int(child.stdout), await tools.echo(message="after")]
+"""
+    text = asyncio.run(execute_run_code(FakeAgent(_registry()), program, "Check child stdin", timeout=12))
+    assert json.loads(text) == ["echo:before", 0, "echo:after"]
+
+
+@pytest.mark.parametrize("workspace_on_pythonpath", [False, True], ids=["cwd-only", "pythonpath"])
+def test_host_ptc_imports_workspace_modules_after_the_standard_library(tmp_path, monkeypatch, workspace_on_pythonpath):
+    if workspace_on_pythonpath:
+        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    else:
+        monkeypatch.delenv("PYTHONPATH", raising=False)
+    markers = write_shadow_modules(tmp_path)
+    agent = FakeAgent(_registry())
+    agent._sandbox = LocalSandbox(workdir=str(tmp_path))
+    result = asyncio.run(execute_run_code(agent, WORKSPACE_IMPORT_PROBE, "Import a workspace helper"))
+    assert json.loads(result) == ["workspace", "1"]
+    assert all(not marker.exists() for marker in markers)
+
+
+def test_host_ptc_preserves_external_pythonpath_for_the_program(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    libraries = tmp_path / "libraries"
+    libraries.mkdir()
+    (libraries / "mylib.py").write_text("VALUE = 42\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(libraries))
+
+    agent = FakeAgent(_registry())
+    agent._sandbox = LocalSandbox(workdir=str(workspace))
+    result = asyncio.run(execute_run_code(agent, "import mylib\nreturn mylib.VALUE", "Import a fixture library"))
+    assert json.loads(result) == 42
+
+
+def test_host_ptc_dispatches_large_tool_arguments():
+    agent = FakeAgent(_registry())
+    result = asyncio.run(execute_run_code(
+        agent, "await tools.echo(message='z' * 100_000)\nreturn 'finished'", "Send a large tool argument",
+    ))
+    assert result == '"finished"'
+    (call,) = agent.events
+    assert call["name"] == "echo"
+    assert json.loads(call["arguments"]) == {"message": "z" * 100_000}
+
+
+def test_host_ptc_applies_the_output_limit_to_large_results():
+    result = asyncio.run(execute_run_code(
+        FakeAgent(_registry()), "return 'z' * 100_000", "Return a large value",
+    ))
+    assert isinstance(result, code_mode.RunFailure) and result.kind == "output_limit"
+
+
+def test_host_ptc_reports_an_oversized_rpc_message(monkeypatch):
+    monkeypatch.setattr(code_mode, "_RPC_MESSAGE_LIMIT", 1024)
+    agent = FakeAgent(_registry())
+    result = asyncio.run(execute_run_code(
+        agent, "return await tools.echo(message='z' * 2_000)", "Send an oversized message",
+    ))
+    assert isinstance(result, code_mode.RunFailure) and result.kind == "message_limit"
+    assert result == (
+        "[run_code] message_limit: A message from the program to the host exceeded 1,024 bytes. "
+        "Write large data to a workspace file and pass only its path."
+    )
+    assert not agent.events
 
 
 def test_run_code_returns_no_output_marker():

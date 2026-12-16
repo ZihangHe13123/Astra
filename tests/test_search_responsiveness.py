@@ -111,13 +111,18 @@ def test_concurrent_batch_cancellation_drains_all_workers(tmp_path):
         registry.register(ToolDef("wait", "wait", {"type": "object", "properties": {"number": {"type": "integer"}}}, wait,
                                   risk="network", idempotent=True, parallel_safe=True))
         calls = [{"name": "wait", "id": str(i), "arguments": json.dumps({"number": i})} for i in range(3)]
-        task = asyncio.create_task(make_agent(registry, tool_concurrency=2)._execute_tool_calls(calls))
+        agent = make_agent(registry, tool_concurrency=2)
+        task = asyncio.create_task(agent._execute_tool_calls(calls))
         await asyncio.wait_for(both.wait(), 2)
         assert started == [0, 1]
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         assert sorted(stopped) == [0, 1]
+        history = [m for m in agent.context.messages if m["role"] == "tool"]
+        assert [m["tool_call_id"] for m in history] == [c["id"] for c in calls]
+        assert all("Error code: outcome_unknown" in m["content"] for m in history[:2])
+        assert "Error code: not_started" in history[2]["content"]
     asyncio.run(scenario())
 
 

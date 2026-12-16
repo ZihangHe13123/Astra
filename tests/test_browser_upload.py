@@ -272,7 +272,6 @@ def test_upload_file_grants_are_private_and_partial_grants_roll_back(tmp_path, m
     from agent.runtime.tools.files import FilesystemPolicy, register_file_tools
     from agent.runtime.tools.registry import ToolRegistry
 
-    tmp_path = tmp_path.resolve()
     work = tmp_path / "work"
     work.mkdir()
     paths = [tmp_path / "one.txt", tmp_path / "two.txt"]

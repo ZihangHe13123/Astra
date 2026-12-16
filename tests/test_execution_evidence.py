@@ -8,11 +8,13 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
 from agent.core.msg import ContentBlock, Msg
 from agent.runtime.coding_contracts import append_check, new_contract
+from agent.runtime.goal_checks import evaluate_checks
 from agent.runtime.react import ReActAgent
 from agent.runtime.task_store import TaskStore, format_task_detail
 from agent.runtime.tool_execution import ExecutionResult
@@ -39,6 +41,42 @@ def test_local_execution_receipt_survives_registry(tool, args, code, tmp_path):
             assert json.loads(json.dumps(safe))["execution"] == result["execution"]
             context = ReActAgent._tool_result_context({**result, "name": tool, "tool_output": result.get("output")})
             assert "status: success" not in context if code else "status: success" in context
+        finally:
+            await sandbox.close()
+    asyncio.run(run())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Host Bash")
+@pytest.mark.parametrize("background", [False, True])
+def test_disabled_pipefail_reports_unverified_producer_without_changing_the_shell(tmp_path, background):
+    async def run():
+        registry = ToolRegistry()
+        sandbox = LocalSandbox(timeout=5, workdir=str(tmp_path))
+        register_code_tools(registry, sandbox)
+        try:
+            command = "set +o pipefail && (echo collection-error; exit 4) 2>&1 | tail -1"
+            result = await registry.execute("execute_shell", {
+                "command": command, "background": background, "foreground_yield_ms": 0,
+            })
+            if background:
+                result = await registry.execute("process_poll", {
+                    "process_id": result["execution"]["process_id"], "wait_ms": 5000,
+                })
+            assert not result["error"] and result["execution"]["exit_code"] == 0
+            assert result["execution"]["pipeline_upstream"] == "unverified"
+            context = ReActAgent._tool_result_context({**result, "name": "execute_shell", "tool_output": result["output"]})
+            assert "status: success" not in context and "pipefail" in context
+            if not background:
+                goal = {"workspace": str(tmp_path), "checks": [{"type": "command", "command": command}]}
+                check, = await evaluate_checks(goal, lambda: tmp_path, registry.execute)
+                assert check["state"] == "pending"
+                for control in (
+                    "echo 'set +o pipefail' | tail -1",
+                    "set +o pipefail; set -o pipefail; echo ok | tail -1",
+                    "set +o pipefail; echo 'a | b'",
+                ):
+                    good = await registry.execute("execute_shell", {"command": control, "foreground_yield_ms": 0})
+                    assert good["execution"] == {"status": "completed", "exit_code": 0}
         finally:
             await sandbox.close()
     asyncio.run(run())
@@ -491,11 +529,12 @@ def test_cancelled_foreground_run_that_does_not_stop_in_time_stays_listed(
 
 @pytest.mark.parametrize("foreground_yield_ms", [0, 5_000])
 def test_sandbox_failure_after_output_keeps_what_the_run_had_written(foreground_yield_ms, tmp_path):
+    # The source is inspected before any sandbox runs it, so each stand-in program parses as Python.
     class FailingSandbox:
         workdir = str(tmp_path)
 
         async def execute_python_stream(self, code, on_output):
-            if code == "fails at once":
+            if code == "fails_at_once":
                 raise RuntimeError("did not start")
             on_output("stdout", "partial-out\n")
             on_output("stderr", "partial-err\n")
@@ -505,7 +544,7 @@ def test_sandbox_failure_after_output_keeps_what_the_run_had_written(foreground_
         registry = ToolRegistry()
         register_code_tools(registry, FailingSandbox())
         result = await registry.execute(
-            "execute_python", {"code": "fails late", "foreground_yield_ms": foreground_yield_ms}
+            "execute_python", {"code": "fails_late", "foreground_yield_ms": foreground_yield_ms}
         )
         text = result["output"] + result["error"]
         for expected in ("partial-out", "partial-err", "[ExecutionFailed] RuntimeError: sandbox broke"):
@@ -518,7 +557,7 @@ def test_sandbox_failure_after_output_keeps_what_the_run_had_written(foreground_
         assert "status: success" not in context
         # A failure before anything was written is reported as it was.
         at_once = await registry.execute(
-            "execute_python", {"code": "fails at once", "foreground_yield_ms": foreground_yield_ms}
+            "execute_python", {"code": "fails_at_once", "foreground_yield_ms": foreground_yield_ms}
         )
         assert at_once["error"] == "[ToolError] RuntimeError: did not start"
         assert json.loads((await registry.execute("process_list", {}))["output"]) == []
@@ -550,16 +589,12 @@ def test_long_output_before_a_sandbox_failure_is_bounded_and_stays_readable(tmp_
     asyncio.run(run())
 
 
-def test_supervisor_keeps_what_the_run_had_written_before_the_sandbox_failed(tmp_path, monkeypatch):
+def test_supervisor_keeps_what_the_run_had_written_before_the_sandbox_failed(tmp_path):
+    """Launched the way the backend launches it: a child that inherits its input at stdin, and a proof naming it."""
     from agent.runtime import process_supervisor
+    from agent.runtime.process_env import direct_python_executable
+    from agent.runtime.supervisor_launch import launch_input
 
-    class FailingSandbox:
-        async def execute_shell_stream(self, command, environment="auto", on_output=None):
-            on_output("stdout", "partial-out\n")
-            on_output("stderr", "partial-err\n")
-            raise RuntimeError("sandbox broke")
-
-    monkeypatch.setattr(process_supervisor, "_sandbox_from_spec", lambda _spec: FailingSandbox())
     paths = {
         name: str(tmp_path / f"run.{suffix}")
         for name, suffix in (
@@ -567,10 +602,42 @@ def test_supervisor_keeps_what_the_run_had_written_before_the_sandbox_failed(tmp
             ("stderr_path", "stderr.log"), ("cancel_path", "cancel"),
         )
     }
-    spec_path = tmp_path / "run.spec.json"
-    spec_path.write_text(json.dumps({"kind": "shell", "command": "x", **paths}), encoding="utf-8")
+    spec = {"parent_pid": os.getpid(), "kind": "shell", "command": "x", **paths}
+    proof_path = tmp_path / "run.spec.json"
+    # Only the sandbox is a stand-in. The supervisor checks its launch handle and proof as it always does.
+    supervisor = (
+        "import asyncio, sys\n"
+        "sys.path.insert(0, sys.argv.pop(1))\n"
+        "from pathlib import Path\n"
+        "from agent.runtime import process_supervisor\n"
+        "class FailingSandbox:\n"
+        "    async def execute_shell_stream(self, command, environment='auto', on_output=None):\n"
+        "        on_output('stdout', 'partial-out\\n')\n"
+        "        on_output('stderr', 'partial-err\\n')\n"
+        "        raise RuntimeError('sandbox broke')\n"
+        "process_supervisor._sandbox_from_spec = lambda spec, *, inherited=False: FailingSandbox()\n"
+        "raise SystemExit(asyncio.run(process_supervisor._run(Path(sys.argv[1]))))\n"
+    )
+    code_root = str(Path(process_supervisor.__file__).resolve().parents[2])
+    environment = os.environ.copy()
+    python = direct_python_executable(environment)
+    with launch_input(spec) as (private_input, sign):
+        child = subprocess.Popen(
+            [python, "-I", "-c", supervisor, code_root, str(proof_path)],
+            env=environment, stdin=private_input, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            # The proof names the child, so it can only follow the launch. It appears whole or not at all.
+            pending = tmp_path / "run.spec.pending"
+            pending.write_text(json.dumps({"tag": sign(child.pid)}), encoding="utf-8")
+            os.replace(pending, proof_path)
+            _, errors = child.communicate(timeout=60)
+        except BaseException:
+            child.kill()
+            child.communicate()
+            raise
 
-    assert asyncio.run(process_supervisor._run(spec_path)) == 1
+    assert child.returncode == 1 and os.path.exists(paths["manifest_path"]), errors.decode(errors="replace")
     with open(paths["manifest_path"], encoding="utf-8") as handle:
         manifest = json.load(handle)
     assert manifest["status"] == "failed"
@@ -750,6 +817,9 @@ def test_failed_shell_command_error_keeps_stdout_stderr_and_exit_code(tmp_path, 
                 "execute_shell", {"command": command, "foreground_yield_ms": foreground_yield_ms}
             )
             assert result["output"] == ""
+            assert result["code"] == "execution_failed"
+            assert result["error_type"] == "shell_nonzero_exit"
+            assert "stderr" in result["recovery_hint"]
             for expected in ("out-line", "err-line", "exit code 7"):
                 assert expected in result["error"], expected
             assert result["execution"] == {"status": "completed", "exit_code": 7}
@@ -779,6 +849,92 @@ def test_foreground_yield_ceiling_allows_ninety_seconds(tmp_path):
         finally:
             await sandbox.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "field"),
+    [
+        ("execute_shell", {"command": "echo sample"}, "foreground_yield_ms"),
+        ("execute_python", {"code": "print('sample')"}, "foreground_yield_ms"),
+        ("process_poll", {"process_id": "unused"}, "wait_ms"),
+    ],
+)
+@pytest.mark.parametrize("low", [True, False])
+def test_out_of_range_wait_does_not_reach_preflight(tmp_path, monkeypatch, name, args, field, low):
+    registry = ToolRegistry()
+    register_code_tools(registry, LocalSandbox(workdir=str(tmp_path)))
+    tool = registry.get(name)
+    limit = tool.parameters["properties"][field]["maximum"]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("out-of-range wait reached approval or execution")
+
+    monkeypatch.setattr(tool, "manual_approval_check", forbidden)
+    registry.set_approval_handler(forbidden)
+    value = -1 if low else limit + 1
+    result = asyncio.run(registry.execute(name, {**args, field: value}, on_start=forbidden))
+
+    assert result["code"] == "invalid_arguments"
+    assert result["not_executed"] is True
+    assert f"{field} must be between 0 and {limit} ms" in result["error"]
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "hint_fragments"),
+    [
+        ("process_read", {"process_id": "unused", "wait_ms": 50}, ("process_poll", "wait_ms")),
+        (
+            "execute_python",
+            {"code": "print('sample')", "description": "sample"},
+            ("code", "foreground_yield_ms", "background", "unsandboxed", "reason"),
+        ),
+    ],
+)
+def test_misplaced_execution_argument_stays_invalid_with_recovery_hint(tmp_path, name, args, hint_fragments):
+    registry = ToolRegistry()
+    register_code_tools(registry, LocalSandbox(workdir=str(tmp_path)))
+    result = asyncio.run(registry.execute(name, args))
+
+    assert result["code"] == "invalid_arguments"
+    assert result["not_executed"] is True
+    assert "unexpected" in result["error"]
+    hint = result["recovery_hint"]
+    assert all(fragment in hint for fragment in hint_fragments)
+    context = ReActAgent._tool_result_context({**result, "name": name, "tool_output": result["error"]})
+    assert hint in context
+
+
+def test_shell_wait_validation_preserves_policy_denials(tmp_path, monkeypatch):
+    from agent.runtime.approval_policy import CallPolicy, PolicyDenied
+
+    registry = ToolRegistry()
+    register_code_tools(registry, LocalSandbox(workdir=str(tmp_path)))
+
+    def deny(*args, **kwargs):
+        raise PolicyDenied("fixture")
+
+    monkeypatch.setattr(CallPolicy, "check", deny)
+    result = asyncio.run(registry.execute(
+        "execute_shell", {"command": "echo sample", "foreground_yield_ms": -1}
+    ))
+
+    assert result["code"] == result["error_type"] == "policy_denied"
+    assert result["not_executed"] is True
+
+
+def test_shell_start_failure_keeps_execution_failure_type(tmp_path):
+    class StartFailure:
+        workdir = str(tmp_path)
+
+        async def execute_shell(self, command, environment="auto"):
+            return {"output": "", "error": "launcher unavailable", "exit_code": -1}
+
+    registry = ToolRegistry()
+    register_code_tools(registry, StartFailure())
+    result = asyncio.run(registry.execute("execute_shell", {"command": "echo sample"}))
+
+    assert result["code"] == result["error_type"] == "execution_failed"
+    assert "launcher unavailable" in result["error"]
 
 
 @pytest.mark.parametrize("terminal", ["completed", "cancelled"])

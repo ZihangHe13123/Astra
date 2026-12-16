@@ -65,12 +65,33 @@ export function saveAsIntentFacts(card: object): { label: string; value: string 
   return fields;
 }
 
+/** The program chooses the paths. Display the exact origin, program warning and lifetime together. */
+export function nativeNetworkDisclosure(card: object): string[] | undefined {
+  if (!("kind" in card) || card.kind !== "native_network") return;
+  const { target, approval_summary, approval_boundary, human_only } = card as Card;
+  const summary = "guard_summary" in card ? card.guard_summary : approval_summary;
+  if (human_only !== true || "draft" in card || typeof target !== "string" || !target.trim() ||
+      typeof summary !== "string" || !summary.split(/\s+/u).includes(target) ||
+      typeof approval_boundary !== "string" || !approval_boundary.trim()) return [];
+  return [...summary.split("\n"), approval_boundary];
+}
+
 export function needsApprovalDisclosure(card: object | undefined): boolean {
-  return !!card && ("draft" in card || saveAsIntentFacts(card) !== undefined);
+  return !!card && ("guard_summary" in card || "draft" in card || saveAsIntentFacts(card) !== undefined ||
+    nativeNetworkDisclosure(card) !== undefined);
 }
 
 /** The answers a card shows, in order; an old request without choices keeps the three it always had. */
 export function approvalChoices(card: Card): ApprovalChoice[] {
+  if (card.kind === "native_network") {
+    if (!nativeNetworkDisclosure(card)?.length || !Array.isArray(card.choices)) return ["deny"];
+    const scopes: ApprovalChoice[] = "guard_summary" in card || card.consequential ? ["once"] : ["once", "task", "session"];
+    return [...scopes.filter(scope => card.choices?.includes(scope)), "deny"];
+  }
+  if ("guard_summary" in card) {
+    return typeof card.guard_summary === "string" && card.guard_summary.trim() && card.choices?.includes("once")
+      ? ["once", "deny"] : ["deny"];
+  }
   const saveAs = saveAsIntentFacts(card);
   if (saveAs) return saveAs.length && card.choices?.includes("once") ? ["once", "deny"] : ["deny"];
   if ("draft" in card) {

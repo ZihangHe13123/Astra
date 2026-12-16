@@ -395,6 +395,7 @@ class AnthropicProvider:
                                    transport=self.transport, proxy=proxy)
         tls_retried = False
         try:
+            self.config.install_send_guard(client)
             while True:
                 yield {"type": "_tool_preparation_reset"}
                 budget.begin_attempt()

@@ -22,7 +22,7 @@ import posixpath
 import re
 from urllib.parse import urlsplit, urlunsplit
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 
 VALID_RISKS = {"read", "write", "execute", "network", "secret"}
@@ -96,7 +96,7 @@ class PolicyRule:
 
     Action:
     - "allow": auto-approve, skip mode-based check
-    - "ask": require explicit user approval (returns allowed=False with reason)
+    - "ask": require approval unless a session grant covers this call
     - "deny": block unconditionally
     """
     tool_pattern: str
@@ -126,6 +126,27 @@ class PolicyRule:
             if not fnmatch.fnmatch(value, normalized_pattern):
                 return False
         return True
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    """Result of the tool policy check alone. Resource checks still apply."""
+
+    kind: Literal["allow", "ask", "deny"]
+    reason: str
+
+    def __post_init__(self) -> None:
+        if self.kind not in VALID_ACTIONS:
+            raise ValueError(f"Invalid policy decision: {self.kind!r}")
+
+
+def legacy_ask_denied(reason: str) -> bool:
+    """Preserve historical refusals when an ask message resembles a denial.
+
+    Only apply to the effective ask reason at dispatch. Removing this exception
+    would make previously blocked calls eligible for approval.
+    """
+    return reason.startswith("Denied by rule:") or "is denied for this process" in reason
 
 
 @dataclass
@@ -190,45 +211,44 @@ class ToolPolicy:
         approval: str = "never",
         args: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
-        """Authorize a tool call.
+        """Compatibility interface. Both ask and deny map to False."""
+        decision = self.evaluate(name, risk, approval, args=args)
+        return decision.kind == "allow", decision.reason
 
-        Returns (allowed, reason). Evaluation order:
-        1. Pattern-based rules (deny wins, then first match)
-        2. Session-scoped exact-call and per-tool deny/allow sets
-        3. Approval gate (approval == "always")
-        4. Mode-based risk gating
-        """
+    def evaluate(
+        self,
+        name: str,
+        risk: str,
+        approval: str = "never",
+        args: dict[str, Any] | None = None,
+    ) -> PolicyDecision:
+        """Evaluate rules, session overrides, the approval gate and risk, in that order."""
         # 1. Pattern-based rules. A deny must not be shadowed by an earlier,
         # broader allow. This is the durable safety boundary for path/domain
         # rules assembled from multiple configuration layers.
         matching = [rule for rule in self.rules if rule.matches(name, args)]
         denied = next((rule for rule in matching if rule.action == "deny"), None)
         if denied is not None:
-            return False, f"Denied by rule: {denied.description or denied.tool_pattern}"
-        if matching:
-            rule = matching[0]
-            if rule.action == "allow":
-                return True, f"rule: {rule.description or rule.tool_pattern}"
-            # action == "ask"
-            if name in self.denied_tools:
-                return False, f"Tool '{name}' is denied for this process"
-            if name in self.allowed_tools or policy_call_scope(name, args) in self.allowed_calls:
-                return True, "session approval"
-            return False, f"Approval required by rule: {rule.description or rule.tool_pattern}"
+            return PolicyDecision("deny", f"Denied by rule: {denied.description or denied.tool_pattern}")
+        first = matching[0] if matching else None
+        if first is not None and first.action == "allow":
+            return PolicyDecision("allow", f"rule: {first.description or first.tool_pattern}")
 
-        # 2. Session-scoped sets
+        # 2. Session overrides apply both to an ask rule and when no rule matches.
         if name in self.denied_tools:
-            return False, f"Tool '{name}' is denied for this process"
+            return PolicyDecision("deny", f"Tool '{name}' is denied for this process")
         if name in self.allowed_tools or policy_call_scope(name, args) in self.allowed_calls:
-            return True, "session approval"
+            return PolicyDecision("allow", "session approval")
+        if first is not None:
+            return PolicyDecision("ask", f"Approval required by rule: {first.description or first.tool_pattern}")
 
         # 3. Approval gate
         if approval == "always":
-            return False, f"Tool '{name}' requires approval"
+            return PolicyDecision("ask", f"Tool '{name}' requires approval")
 
         # 4. Mode-based risk gating
         if self.mode == "permissive":
-            return True, "permissive policy"
+            return PolicyDecision("allow", "permissive policy")
         if self.mode == "locked":
             # Network tools in this runtime are read-only discovery/fetch
             # operations. Explicit deny/ask rules above still take precedence.
@@ -236,8 +256,8 @@ class ToolPolicy:
         else:  # safe
             allowed = risk in {"read", "write", "network"}
         if allowed:
-            return True, f"{self.mode} policy"
-        return False, f"Tool '{name}' ({risk}) requires approval under {self.mode} policy"
+            return PolicyDecision("allow", f"{self.mode} policy")
+        return PolicyDecision("ask", f"Tool '{name}' ({risk}) requires approval under {self.mode} policy")
 
     # -- session-scoped overrides -------------------------------------------
 
@@ -266,3 +286,18 @@ class ToolPolicy:
         if normalized not in VALID_MODES:
             raise ValueError(f"Unknown policy mode '{mode}'. Use: {', '.join(sorted(VALID_MODES))}")
         self.mode = normalized
+
+
+def evaluate_for_dispatch(
+    policy: ToolPolicy, name: str, risk: str, approval: str = "never", *, args: dict[str, Any],
+) -> PolicyDecision:
+    """Honor injected policies that only override the old authorization API."""
+    cls = type(policy)
+    if cls.evaluate is ToolPolicy.evaluate and cls.authorize is not ToolPolicy.authorize:
+        # A legacy override may call super().authorize(), so keep this adapter
+        # outside evaluate() to avoid re-entering the override.
+        allowed, reason = policy.authorize(name, risk, approval, args=args)
+        if allowed:
+            return PolicyDecision("allow", reason)
+        return PolicyDecision("deny" if legacy_ask_denied(reason) else "ask", reason)
+    return policy.evaluate(name, risk, approval, args=args)

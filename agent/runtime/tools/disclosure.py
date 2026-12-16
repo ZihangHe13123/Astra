@@ -13,6 +13,8 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -42,6 +44,7 @@ CORE_TOOLS = frozenset({
 # Tools that joined CORE_TOOLS after applied tool lists began to record their core set. A list applied
 # before that predates them, so they stay deferred there and are found with tool_search as before.
 LATER_CORE = frozenset({"skill_manage"})
+_TOOL_SEARCH_CONTEXT: ContextVar[tuple[frozenset[str], bool] | None] = ContextVar("tool_search_context", default=None)
 
 
 def disclosure_mode() -> str:
@@ -58,6 +61,11 @@ FAMILIES: tuple[tuple[str, str, Callable[[str], bool]], ...] = (
     ("browser", "drive the user's browser: open, read, click, fill and upload on web pages", _prefixed("browser_")),
     ("computer", "operate apps and windows on this Mac: look, click, type, take over", _prefixed("computer_")),
     ("git", "repository status, diffs, commits, branches and push", _prefixed("git_")),
+    ("dependencies", "Native offline npm and Python installation from package-lock.json or uv.lock",
+     _prefixed(names=("native_dependencies",))),
+    ("local_dev", "Native loopback previews for built sites and one local development API request",
+     _prefixed(names=("native_preview", "native_local_http"))),
+    ("public_api", "one approved public HTTPS API request in Native", _prefixed(names=("native_public_http",))),
     ("subagents", "wait for, list, read and stop this conversation's subagents",
      _prefixed("delegate_")),
     ("documents", "write, edit, check and export Word/PDF documents written in Markdown", _prefixed("doc_")),
@@ -81,6 +89,29 @@ FAMILIES: tuple[tuple[str, str, Callable[[str], bool]], ...] = (
      _prefixed(names=("request_restart", "runtime_diagnostics", "load_workspace_dependencies"))),
 )
 
+# Search vocabulary stays out of the provider's frozen tool descriptions.
+_FAMILY_KEYWORDS = {
+    "browser": ("浏览器", "网页操作"),
+    "computer": ("电脑操作", "桌面操作", "窗口"),
+    "git": ("版本控制", "提交", "分支"),
+    "dependencies": ("安装依赖", "依赖缓存", "离线安装", "下载依赖", "wheel", "npm ci", "uv sync"),
+    "local_dev": ("本地预览", "本机预览", "前后端联调", "本地接口", "本机接口", "localhost", "vite", "react"),
+    "public_api": ("公网请求", "公网接口", "外部接口", "外网请求", "外部api", "公网api"),
+    "subagents": ("子代理", "子任务"),
+    "documents": ("文档", "文稿"),
+    "canvas": ("画布", "幻灯片", "演示文稿"),
+    "schedule": ("定时", "定时提醒", "计划任务", "唤醒"),
+    "calendar": ("日历", "日程", "提醒事项"),
+    "mail": ("邮件", "邮箱"),
+    "peers": ("同伴", "其他会话"),
+    "skills": ("技能",),
+    "memory": ("记忆",),
+    "images": ("图片", "图像"),
+    "channel": ("微信", "qq", "渠道"),
+    "session": ("会话交接", "上下文"),
+    "system": ("系统诊断", "运行环境"),
+}
+
 
 def family_of(name: str) -> str:
     if name.startswith("mcp__"):
@@ -102,6 +133,10 @@ def catalog(tools: Iterable[ToolDef]) -> tuple[str, list[str]]:
     """The catalog lines tool_search's description carries, and the family ids in that order."""
     found = _families(tools)
     purposes = {family: purpose for family, purpose, _ in FAMILIES}
+    if found.get("images") == ["inspect_image_metadata"]:
+        purposes["images"] = "read an image file's generation metadata"
+    if "load_workspace_dependencies" not in found.get("system", ()):
+        purposes["system"] = "Astra runtime diagnostics and session lifecycle controls"
     order = [family for family, _, _ in FAMILIES if family in found]
     order += sorted(family for family in found if family.startswith("mcp:"))
     order += ["other"] if "other" in found else []
@@ -167,24 +202,46 @@ def search(deferred: list[ToolDef], *, family: str = "", names: Iterable[str] = 
     """Deferred tools by family, by exact name, or by keywords over their names and descriptions."""
     by_name = {tool.name: tool for tool in deferred}
     chosen: dict[str, ToolDef] = {}
-    if family:
-        for tool in deferred:
-            if family_of(tool.name) == family:
-                chosen[tool.name] = tool
     for name in names:
         if name in by_name:
             chosen[name] = by_name[name]
-    words = [word for word in re.split(r"[\s,;/]+", (query or "").lower()) if word]
+    normalized = (query or "").casefold()
+    words = [word for word in re.split(r"[\s,;/]+", normalized) if word]
     if words:
+        matched_families = {family for family, aliases in _FAMILY_KEYWORDS.items()
+                            if any(alias in normalized for alias in aliases)}
         scored = []
         for tool in deferred:
-            haystack = f"{tool.name} {family_of(tool.name)} {tool.description}".lower()
+            tool_family = family_of(tool.name)
+            haystack = f"{tool.name} {tool_family} {tool.description}".lower()
             score = sum(3 if word in tool.name.lower() else 1 for word in words if word in haystack)
+            if tool_family in matched_families:
+                score += 3
             if score:
                 scored.append((-score, tool.name, tool))
-        for _, _, tool in sorted(scored)[:8]:
+        for _, _, tool in sorted(scored):
             chosen.setdefault(tool.name, tool)
-    return list(chosen.values())[:SEARCH_LIMIT]
+    if family:
+        for tool in deferred:
+            if family_of(tool.name) == family:
+                chosen.setdefault(tool.name, tool)
+    return list(chosen.values())
+
+
+@contextmanager
+def tool_search_context(sent_names: frozenset[str]):
+    token = _TOOL_SEARCH_CONTEXT.set((sent_names, "run_code" in sent_names))
+    try:
+        yield
+    finally:
+        _TOOL_SEARCH_CONTEXT.reset(token)
+
+
+def run_code_only_tool(registry: ToolRegistry, name: str, sent_names: set[str] | frozenset[str]) -> ToolDef | None:
+    if name in sent_names or name == "run_code" or registry.is_deferred(name):
+        return None
+    tool = registry.get(name)
+    return tool if (tool is not None and tool.expose_by_default and tool.discoverable and tool.group != "image") else None
 
 
 def register_dispatch_tools(registry: ToolRegistry) -> None:
@@ -193,24 +250,55 @@ def register_dispatch_tools(registry: ToolRegistry) -> None:
 
     from .registry import ToolDef
 
-    def tool_search(family: str = "", names: list[str] | None = None, query: str = "") -> str | ToolFailure:
+    def tool_search(family: str = "", names: list[str] | None = None, query: str = "",
+                    offset: int = 0) -> str | ToolFailure:
         requested = [str(name).strip() for name in (names or []) if str(name).strip()]
         if not (family or requested or (query or "").strip()):
             return ToolFailure(code="invalid_arguments", retryable=True,
                                message="Give a family, names or a query.")
         deferred = registry.deferred_tools()
-        found = search(deferred, family=family.strip(), names=requested, query=query)
-        unknown = [name for name in requested if name not in {tool.name for tool in deferred}]
-        note = ""
-        if unknown:
-            sent = [name for name in unknown if registry.get(name) is not None and not registry.is_deferred(name)]
-            missing = [name for name in unknown if name not in sent]
-            parts = []
-            if sent:
-                parts.append(f"already in your tool list, call directly: {', '.join(sent)}")
-            if missing:
-                parts.append(f"no such tool to load: {', '.join(missing)}")
+        if offset < 0:
+            return ToolFailure(code="invalid_arguments", message="offset must be nonnegative.", retryable=True)
+        matches = search(deferred, family=family.strip(), names=requested, query=query)
+        limit = SEARCH_LIMIT if requested or family else 8
+        found = matches[offset:offset + limit]
+        deferred_names = {tool.name for tool in deferred}
+        sent_names, has_run_code = _TOOL_SEARCH_CONTEXT.get() or (None, False)
+        sent, missing, in_run_code = [], [], []
+        for name in requested:
+            if name in deferred_names:
+                continue
+            tool = registry.get(name)
+            if tool is None or not tool.discoverable:
+                missing.append(name)
+            elif (sent_names is None or name in sent_names) and tool.expose_by_default and not registry.is_deferred(name):
+                sent.append(name)
+            elif has_run_code and sent_names is not None and (tool := run_code_only_tool(registry, name, sent_names)):
+                in_run_code.append(tool)
+            else:
+                missing.append(name)
+        parts = []
+        if offset and not found and matches:
+            parts.append(f"Only {len(matches)} matches. Start again at offset 0")
+        if offset + len(found) < len(matches):
+            parts.append(f"{len(matches)} matches. For the next definitions, repeat the search with offset={offset + len(found)}")
+        if sent:
+            parts.append(f"already in your tool list, call directly: {', '.join(sent)}")
+        if missing:
+            parts.append(f"no such tool to load: {', '.join(missing)}")
+        if in_run_code:
+            names_inside = ", ".join(tool.name for tool in in_run_code)
+            parts.append(f"available inside run_code as await tools.<name>(...): {names_inside}")
+            definitions = "\n".join([
+                "run_code-only definitions:",
+                *(json.dumps(tool_schema(tool), ensure_ascii=False, separators=(",", ":")) for tool in in_run_code),
+            ])
             note = "; ".join(parts)
+            if not found:
+                return f"{note}. Direct calls and call_tool do not run these tools.\n{definitions}"
+            disclosure = loaded_result(found, note)
+            return DisclosureResult(f"{disclosure}\n{definitions}", disclosure.names)
+        note = "; ".join(parts)
         if not found:
             families = ", ".join(catalog(deferred)[1])
             return ToolFailure(code="not_found", retryable=True,
@@ -231,12 +319,14 @@ def register_dispatch_tools(registry: ToolRegistry) -> None:
                 "family": {"type": "string", "description": "A family from the list, to load all of its tools."},
                 "names": {"type": "array", "items": {"type": "string"}, "description": "Exact tool names to load."},
                 "query": {"type": "string", "description": "Keywords, when you do not know the family or names."},
+                "offset": {"type": "integer", "minimum": 0, "description": "Start at the next offset given by an earlier search."},
             },
             "additionalProperties": False,
         },
         fn=tool_search,
         sandboxed=True,
         idempotent=True,
+        cache_results=False,  # Availability follows this turn and connected MCP servers.
         timeout=10.0,
         # Twenty definitions can run to tens of thousands of characters; they are useless cut short.
         max_inline_chars=80_000,

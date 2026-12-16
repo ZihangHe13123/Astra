@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import signal
+import socket
+from contextlib import ExitStack
 import subprocess
 import time
 import uuid
@@ -13,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Coroutine
 
+from ..supervisor_launch import launch_input
 from ..metrics import runtime_metrics
 from ..process_env import direct_python_executable, hidden_process_creationflags, pid_alive
 
@@ -58,6 +61,7 @@ class ManagedProcess:
     terminal_emitted: bool = False
     # Whether a tool result has shown the caller this run's end (see mark_reported).
     terminal_reported: bool = False
+    remember_private_output: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
     external: bool = False
     supervisor_pid: int | None = None
     # Set by the backend that started the supervisor; a recovered one has none.
@@ -455,10 +459,16 @@ class ProcessManager:
         label: str,
         task_id: str = "",
         directory: Path | None = None,
+        launch_permit=None,
+        metadata: dict[str, Any] | None = None,
     ) -> ManagedProcess:
         """Launch a detached execution owner that survives backend shutdown."""
         self.load_directory(directory or self.artifact_dir)
         self._prune(reserve=1)
+        if spec.get("sandbox", {}).get("type") == "native_host_once":
+            if launch_permit is None or os.name not in {"nt", "posix"}:
+                raise ValueError("Missing the approving runtime for supervised host execution")
+            launch_permit.verify_live()
         live_count = sum(
             1 for process in self._processes.values()
             if self.status(process) == "running"
@@ -482,6 +492,7 @@ class ProcessManager:
             task_id=task_id,
             recovered_status="starting",
             external=True,
+            metadata=dict(metadata or {}),
             spec_path=spec_path,
             cancel_path=cancel_path,
         )
@@ -492,6 +503,7 @@ class ProcessManager:
 
         runner_spec = {
             **spec,
+            "parent_pid": os.getpid(),
             "kind": kind,
             "manifest_path": str(manifest_path),
             "output_path": str(output_path),
@@ -499,13 +511,6 @@ class ProcessManager:
             "stderr_path": str(stderr_path),
             "cancel_path": str(cancel_path),
         }
-        temporary = spec_path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(runner_spec, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        os.replace(temporary, spec_path)
-
         environment = os.environ.copy()
         project_root = str(Path(__file__).resolve().parents[3])
         existing_pythonpath = environment.get("PYTHONPATH", "")
@@ -516,21 +521,17 @@ class ProcessManager:
         )
         command = [
             direct_python_executable(environment),
-            "-m",
-            "agent.runtime.process_supervisor",
+            "-I", "-c",
+            "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
+            "runpy.run_module('agent.runtime.process_supervisor', run_name='__main__', alter_sys=True)",
+            project_root,
             "--spec",
             str(spec_path),
         ]
         kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
             "close_fds": True,
             "env": environment,
         }
-        if spec.get("sandbox", {}).get("type") == "native":
-            # Never import the trusted supervisor from the project it is about to run.
-            environment["PYTHONPATH"] = project_root
-            environment["PYTHONSAFEPATH"] = "1"
-            environment["PYTHONNOUSERSITE"] = "1"
         if os.name == "nt":
             # CREATE_NO_WINDOW is ignored when combined with DETACHED_PROCESS.
             # A separate process group preserves control-event isolation while
@@ -542,14 +543,69 @@ class ProcessManager:
             kwargs["start_new_session"] = True
         supervisor_log_path = self._supervisor_log_path(process_id, directory)
         try:
-            with supervisor_log_path.open("ab") as supervisor_log:
-                child = subprocess.Popen(
-                    command,
-                    stdout=supervisor_log,
-                    stderr=supervisor_log,
-                    **kwargs,
-                )
-        except Exception:
+            with ExitStack() as stack:
+                gate = peer = None
+                if spec.get("sandbox", {}).get("type") == "native_host_once":
+                    gate, peer = socket.socketpair()
+                    stack.enter_context(gate)
+                    stack.enter_context(peer)
+                    gate.setblocking(False)
+                    if os.name == "nt":
+                        runner_spec["windows_launch_channel"] = True
+                    else:
+                        runner_spec["launch_fd"] = peer.fileno()
+                        kwargs["pass_fds"] = (peer.fileno(),)
+                private_input, sign = stack.enter_context(launch_input(runner_spec))
+                supervisor_log = stack.enter_context(supervisor_log_path.open("ab"))
+                child = subprocess.Popen(command, stdin=private_input, stdout=supervisor_log, stderr=supervisor_log, **kwargs)
+                channel = b""
+                if peer is not None:
+                    if os.name == "nt":
+                        channel = getattr(peer, "share")(child.pid)
+                    peer.close()
+                process.supervisor_pid = child.pid
+                process.supervisor_handle = child
+                try:
+                    import base64
+
+                    proof = (
+                        {"tag": sign(child.pid, channel), "channel": base64.b64encode(channel).decode("ascii")}
+                        if channel
+                        else {"tag": sign(child.pid)}
+                    )
+                    self._atomic_json_write(spec_path, proof)
+                    if gate is not None:
+                        assert launch_permit is not None
+                        async with asyncio.timeout(30):
+                            ready = bytearray()
+                            while len(ready) < 32:
+                                block = await asyncio.get_running_loop().sock_recv(gate, 32-len(ready))
+                                if not block:
+                                    raise ValueError("Host supervisor closed before consuming the one-time approval")
+                                ready.extend(block)
+                            await asyncio.to_thread(launch_permit.check_inputs)
+                            # No await between the final live check, consumption, and private acknowledgement.
+                            launch_permit.consume(bytes(ready))
+                            if gate.send(b"G") != 1:
+                                raise RuntimeError("Uncertain host handoff; inspect the existing process")
+                except BaseException:
+                    if launch_permit is not None and launch_permit.state == "consumed":
+                        self.expose(process)
+                    elif gate is not None:
+                        # EOF revokes the undispatched child and lets it release its launchd job and private scratch.
+                        gate.close()
+                        try:
+                            await asyncio.to_thread(child.wait, 6)
+                        except subprocess.TimeoutExpired:
+                            child.kill()
+                            await asyncio.to_thread(child.wait, 5)
+                    else:
+                        child.kill()
+                        child.wait(timeout=5)
+                    raise
+        except BaseException:
+            if launch_permit is not None and launch_permit.state == "consumed":
+                raise RuntimeError(f"Host launch outcome is uncertain; inspect process {process_id} before retrying")
             self._processes.pop(process_id, None)
             self._delete_transient_files(process)
             raise
@@ -578,6 +634,9 @@ class ProcessManager:
             await self.stop_abandoned(process)
             raise
         self._refresh_external(process)
+        if process.recovered_status == "interrupted" and launch_permit is not None and launch_permit.state == "consumed":
+            self.expose(process)
+            raise RuntimeError(f"Host launch outcome is uncertain; inspect process {process_id} before retrying")
         if process.recovered_status == "interrupted":
             diagnostic = self._read_text(supervisor_log_path).strip()
             self._delete_transient_files(process)
@@ -813,6 +872,9 @@ class ProcessManager:
             "execution_owner": "supervisor" if process.external else "backend",
             "supervisor_pid": process.supervisor_pid if process.external else None,
         }
+        if result.get("code") == "policy_denied":
+            description["code"] = "policy_denied"
+            description["details"] = result.get("details", {})
         if process.metadata:
             description["metadata"] = dict(process.metadata)
         return description

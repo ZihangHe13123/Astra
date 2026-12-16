@@ -923,7 +923,7 @@ def test_while_channels_json_cannot_be_read_wechat_keeps_its_model(tmp_path, mon
 
 
 def test_a_cached_channel_client_changed_in_place_is_built_again(tmp_path, monkeypatch):
-    """Only a channel turn decides how a channel thinks: a cached client that something changed in place (as /mode
+    """Only a channel turn decides how a channel thinks: a cached client that something changed in place (as /effort
     once did while a WeChat reply had borrowed it) is not used again as it is."""
     from types import SimpleNamespace
 
@@ -1037,13 +1037,13 @@ def test_a_wechat_reasoning_effort_that_is_not_a_level_is_reported_and_follows_m
     for level in REASONING_EFFORTS:
         path.write_text(json.dumps({"weixin": {"reasoning_effort": level}}), encoding="utf-8")
         assert load_channels_config(path).weixin.reasoning_effort == level
-    # A level /mode does not offer, or no text at all: followed as /mode, and named.
+    # A level /effort does not offer, or no text at all: followed as /effort, and named.
     for written in ("medium", "最高", 3, True, ["max"]):
         path.write_text(json.dumps({"weixin": {"reasoning_effort": written}}), encoding="utf-8")
         config = load_channels_config(path).weixin
         assert config.reasoning_effort == ""
         assert config.problems == (f"weixin.reasoning_effort 应为 {'、'.join(REASONING_EFFORTS)} 之一，现在是 "
-                                   f"{json.dumps(written, ensure_ascii=False)}；暂按跟随 /mode 处理。",)
+                                   f"{json.dumps(written, ensure_ascii=False)}；暂按跟随 /effort 处理。",)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="caffeinate is macOS")

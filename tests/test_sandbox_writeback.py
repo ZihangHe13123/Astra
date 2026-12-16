@@ -489,6 +489,29 @@ def test_reconcile_never_attributes_identical_foreign_bytes(frozen):
     assert (source / "new.txt").read_bytes() == b"identical"
 
 
+@pytest.mark.parametrize("action", ["ask", "deny"])
+@pytest.mark.parametrize("tool", ["sandbox_writeback", "write_file", "apply_patch"])
+def test_writeback_refuses_a_restricted_second_path_before_confirmation(frozen, monkeypatch, tool, action):
+    from agent.runtime.tools.policy import ToolPolicy
+    from agent.sandbox.writeback_fs import Conflict
+
+    source, make = frozen
+    txn = make({"a.txt": b"first", "b.txt": b"second"})
+    token = writeback.plan(txn, ["a.txt", "b.txt"])["approval_digest"]
+
+    # Supply a live path rule without changing the mode or the admission allow/deny sets.
+    policy = ToolPolicy.from_env()
+    policy.add_rule_shortcut(tool, action, path="b.txt")
+    monkeypatch.setattr(ToolPolicy, "from_env", classmethod(lambda cls: policy))
+
+    with pytest.raises(Conflict, match=r"b\.txt"):
+        writeback.apply(txn, token, lambda *_: pytest.fail("policy must block before operator confirmation"))
+    assert (source / "a.txt").read_bytes() == b"base a.txt"
+    assert (source / "b.txt").read_bytes() == b"base b.txt"
+    assert txn.status()["revoked_approval"]["digest"] == token
+    assert writeback.plan(txn, ["a.txt"])["approval_digest"]
+
+
 def test_policy_and_ignored_files_are_rechecked_in_real_git_worktree(frozen, monkeypatch):
     import subprocess
 
@@ -1158,6 +1181,43 @@ def test_live_docker_interrupted_reservation_and_operator_restore(tmp_path, monk
     assert rc == 0 and "RESTORE " in transcript and path.read_bytes() == b"original editor bytes"
     assert writeback.reconcile(txn)["state"] == "writeback_not_applied"
     assert asyncio.run(txn.discard())["state"] == "discarded"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the operator terminal is a POSIX pseudo-terminal")
+@pytest.mark.parametrize("approve, expected_exit", [(True, 0), (False, 3)])
+def test_operator_terminal_answers_past_select_descriptor_limit(tmp_path, approve, expected_exit):
+    # A long-lived process can hold more than FD_SETSIZE (1024) descriptors, and select() refuses any
+    # descriptor numbered past it. The operator terminal must still read its challenge and answer there.
+    import resource
+    import sys
+
+    from agent.evals.sandbox_writeback import _operator
+
+    floor = 1100
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = floor + 256
+    if hard != resource.RLIM_INFINITY and hard < wanted:
+        pytest.skip("the descriptor limit cannot reach past FD_SETSIZE")
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    script = (
+        "import sys\n"
+        "print('To apply exactly these files, type APPLY 0123abcd', flush=True)\n"
+        "sys.exit(0 if sys.stdin.readline().strip() == 'APPLY 0123abcd' else 3)\n"
+    )
+    placeholder = os.open(os.devnull, os.O_RDONLY)
+    filled = []
+    try:
+        # Descriptors are allocated lowest first, so the terminal opened next is numbered past the floor.
+        while not filled or filled[-1] < floor:
+            filled.append(os.dup(placeholder))
+        code, transcript = _operator([sys.executable, "-c", script], {"PATH": os.defpath}, tmp_path, approve)
+    finally:
+        for descriptor in filled:
+            os.close(descriptor)
+        os.close(placeholder)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert "type APPLY 0123abcd" in transcript and code == expected_exit
 
 
 @pytest.mark.parametrize("recomputed_checksum", [False, True])

@@ -7,6 +7,37 @@ from agent.runtime.tools.registry import ToolDef, ToolRegistry
 from test_search_responsiveness import call, make_agent
 
 
+@pytest.mark.parametrize(("initial", "updated"), [(1, 4), (4, 2), (2, 1)])
+def test_concurrency_change_takes_effect_on_the_next_batch(tmp_path, initial, updated):
+    async def scenario():
+        registry = ToolRegistry(artifact_dir=tmp_path)
+
+        async def read():
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            agent.tool_concurrency = updated
+            try:
+                # Keep a full group active together without relying on elapsed time.
+                await group.wait()
+                await asyncio.sleep(0)
+                return "ok"
+            finally:
+                active -= 1
+
+        registry.register(ToolDef("read", "read", {"type": "object"}, read, risk="read"))
+        agent = make_agent(registry, tool_concurrency=initial)
+        for batch, expected in enumerate((initial, updated)):
+            active = peak = 0
+            group = asyncio.Barrier(expected)
+            calls = [call("read", f"{batch}-{i}") for i in range(8)]
+            results = await asyncio.wait_for(agent._execute_tool_calls(calls), 2)
+            assert [result["output"] for result in results] == ["ok"] * len(calls)
+            assert peak == expected and active == 0
+
+    asyncio.run(scenario())
+
+
 def test_reads_observe_the_correct_version_across_write_barriers(tmp_path):
     async def scenario():
         path = tmp_path / "state.txt"

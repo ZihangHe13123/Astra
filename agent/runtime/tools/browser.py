@@ -30,6 +30,7 @@ from contextlib import suppress
 from functools import wraps
 from pathlib import Path
 from typing import Any, Awaitable, Callable, cast
+from .. import approval_policy
 from ..browser_control_transport import BROWSER_ENDPOINT_RECOVERY, BrowserEndpointOwnedError
 
 from ..browser_session import (
@@ -44,7 +45,7 @@ from ..tool_failure import ToolFailure
 from ..browser_lifecycle import BrowserLifecycle
 from .approval import ScopedApprovalStore, normalized_origin
 from .consequence import label_category
-from .registry import ToolDef, ToolRegistry, _call_grants, _set_tool_timeout_failure
+from .registry import ToolDef, ToolRegistry, _set_tool_timeout_failure
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +212,7 @@ def register_browser_tools(
         return request
 
     def _grant_upload(_args, request, _decision):
-        call = _call_grants.get()
+        call = approval_policy.current()
         if call is None:
             raise RuntimeError("Upload approval requires an active tool call")
         call.approved_upload = (request["scope"], registry.approval_generation)
@@ -219,7 +220,7 @@ def register_browser_tools(
     async def _browser_upload(tab_id: str, selector: str, paths: list[str], frame_ref: str = ""):
         try:
             tab, files, scope = _upload_context({"tab_id": tab_id, "selector": selector, "paths": paths, "frame_ref": frame_ref})
-            call = _call_grants.get()
+            call = approval_policy.current()
             if call is None or call.approved_upload != (scope, registry.approval_generation):
                 return _failure("Exact upload authorization is missing or the file/target changed", "approval_required")
             call.approved_upload = None

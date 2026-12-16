@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { initialSession, projectEvent } from "@astra/ui-core/session-state";
 import { hasOngoingWork } from "../src/main/ongoing-work.js";
 import { PreferenceWriter } from "../src/main/preferences.js";
-import { filePreview, TEXT_PREVIEW_LIMIT } from "../src/main/file-preview.js";
+import { DocumentPreviewService, TEXT_PREVIEW_LIMIT } from "../src/main/file-preview.js";
 import { ClipboardFiles } from "../src/main/clipboard-files.js";
 
 test("unknown startup state and unconfirmed submissions cannot quit as idle", () => {
@@ -84,17 +84,19 @@ test("preference flushes serialize and coalesce a burst to its final value", asy
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("large text previews read only a bounded prefix and preserve UTF-8 boundaries", async () => {
+test("large text previews read only a bounded prefix and preserve UTF-8 boundaries", async t => {
+  const service = new DocumentPreviewService();
+  t.after(() => service.dispose());
   const dir = await mkdtemp(join(tmpdir(), "astra-preview-"));
   try {
     const path = join(dir, "large.txt");
     await writeFile(path, "a".repeat(TEXT_PREVIEW_LIMIT - 1) + "😀");
     await truncate(path, 100 * 1024 * 1024);
-    const preview = await filePreview(path);
+    const preview = await service.preview(path);
     assert.equal(preview.truncated, true);
     assert.equal(preview.text, "a".repeat(TEXT_PREVIEW_LIMIT - 1));
     const binary = join(dir, "data.bin"); await writeFile(binary, Buffer.from([1, 0, 1]));
-    await assert.rejects(filePreview(binary), /二进制/);
+    await assert.rejects(service.preview(binary), /二进制/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

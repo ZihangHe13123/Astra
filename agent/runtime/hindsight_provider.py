@@ -20,7 +20,7 @@ from .memory_provider import (
     MemoryProviderCapabilities,
     MemoryProviderHealth,
 )
-from .memory_records import MEMORY_KINDS, MemoryRecord
+from .memory_records import NON_PAGE_KINDS, MemoryRecord
 from .session_store import SessionStore
 
 
@@ -224,7 +224,7 @@ class HindsightMemoryProvider(MemoryProvider):
         # of this recall is not when it happened.
         occurred = _text(_field(item, "occurred_start")) or _text(_field(item, "mentioned_at"))
         raw_kind = _text(_field(item, "type")).lower()
-        kind = raw_kind if raw_kind in MEMORY_KINDS else "observation"
+        kind = raw_kind if raw_kind in NON_PAGE_KINDS else "observation"
         tags = tuple(dict.fromkeys([
             *(_text(value) for value in (_field(item, "tags", []) or []) if _text(value)),
             "external",
@@ -263,7 +263,7 @@ class HindsightMemoryProvider(MemoryProvider):
         if not clean_content:
             raise ValueError("Hindsight retain content is required")
         clean_kind = _text(kind).lower()
-        if clean_kind not in MEMORY_KINDS:
+        if clean_kind not in NON_PAGE_KINDS:
             clean_kind = "observation"
         document_id = _text(kwargs.get("document_id")) or f"astra-manual:{uuid.uuid4().hex}"
         raw_tags = kwargs.get("tags") or ()
@@ -279,6 +279,8 @@ class HindsightMemoryProvider(MemoryProvider):
             "kind": clean_kind,
             **dict(kwargs.get("metadata") or {}),
         }
+        if metadata.get("kind") == "page":
+            metadata["kind"] = clean_kind
         source_session_id = _text(kwargs.get("source_session_id"))
         if source_session_id:
             metadata["session_id"] = source_session_id

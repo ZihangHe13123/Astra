@@ -18,6 +18,7 @@ import yaml
 
 from test_backend_task_protocol import backend_environment
 from test_conversation_folder import projects as projects_fixture
+from turn_fixture import wait_for_stored_turn
 
 projects = projects_fixture
 pytestmark = pytest.mark.skipif(os.name != "posix" or not shutil.which("node"), reason="POSIX PTY and Node required")
@@ -29,6 +30,19 @@ _ACTIVE_SESSION = re.compile(r"(?m)^.*\bSTATUS\b[^\n]*\bsession tui-b\b")
 
 def _screen_text(output):
     return _TERMINAL_ESCAPE.sub(b"", output).decode("utf-8", errors="replace")
+
+
+def _wait_for_group_exit(pgid, deadline):
+    # Node can exit just before the OS reaps the last member of its process group.
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            pytest.fail(f"TUI process group {pgid} still exists after shutdown")
+        time.sleep(min(remaining, 0.02))
 
 
 @contextmanager
@@ -131,9 +145,7 @@ def tui_terminal(tmp_path, projects):
             while (remaining := deadline - time.monotonic()) > 0 and read_output(remaining):
                 pass
             assert proc.wait(timeout=1) == 0
-            # The Node parent is reaped, so an empty process group also verifies backend exit.
-            with pytest.raises(ProcessLookupError):
-                os.killpg(proc.pid, 0)
+            _wait_for_group_exit(proc.pid, deadline)
     finally:
         os.close(master)
         if slave != -1:
@@ -195,7 +207,9 @@ def test_double_escape_edits_forks_and_returns_to_the_original_in_the_real_termi
         write(b"\r")
         wait_for("reply on fork", lambda s: "READY" in s and branches.resolve()[0] != "main" and bool(projects.model.requests))
         new_head = branches.resolve()[0]
-        fork = SessionStore(path, branch_id=new_head).load(readonly=True)["messages"]
+        fork_store = SessionStore(path, branch_id=new_head)
+        wait_for_stored_turn(tmp_path / "tasks.db", "terminal", fork_store.session_scope, "/reset 是普通文字")
+        fork = fork_store.load(readonly=True)["messages"]
         assert fork[:2] == original[:2] and "/reset 是普通文字" in str(fork)
         assert "future-file-result" not in str(fork) and "later reply to preserve" not in str(fork)
         assert SessionStore(path, branch_id="main").load(readonly=True)["messages"] == original
@@ -229,7 +243,7 @@ def test_double_escape_resends_from_the_selected_turn_then_undo_removes_that_exc
     def saved():
         return SessionStore(path, branch_id="main").load(readonly=True)["messages"]
 
-    with tui_terminal(tmp_path, projects) as (write, wait_for, _):
+    with tui_terminal(tmp_path, projects) as (write, wait_for, output):
         def edit_middle():
             write(b"\x1b\x1b")
             wait_for("newest prompt selected", lambda s: "› old last question" in s)
@@ -250,8 +264,10 @@ def test_double_escape_resends_from_the_selected_turn_then_undo_removes_that_exc
         write("改过的中间问题".encode())
         wait_for("edited text", lambda s: "改过的中间问题" in s)
         write(b"\r")
-        wait_for("reply to edited turn", lambda s: "READY" in s and bool(projects.model.requests) and saved()[-1]["content"] == "done")
+        wait_for("reply to edited turn", lambda s: "READY" in s and bool(projects.model.requests))
+        wait_for_stored_turn(tmp_path / "tasks.db", "terminal", path.stem, "改过的中间问题")
         updated = saved()
+        assert updated[-1]["content"] == "done"
         assert updated[:2] == prefix and [m["role"] for m in updated[2:]] == ["user", "assistant"]
         assert updated[2]["content"] == "改过的中间问题"
         sent = json.dumps(projects.model.requests[0]["messages"], ensure_ascii=False)
@@ -260,7 +276,12 @@ def test_double_escape_resends_from_the_selected_turn_then_undo_removes_that_exc
             assert marker not in sent
 
         write(b"/undo")
-        time.sleep(.1)
+        wait_for("undo command in the composer", lambda s: "/undo" in s and "Esc close" in s)
+        before_submit = len(output)
         write(b"\r")
-        wait_for("whole exchange undone", lambda s: "READY" in s and saved() == prefix)
+        wait_for(
+            "undo result",
+            lambda s: "READY" in s and re.search(r"\bTOOL\s+undo\b", _screen_text(output[before_submit:])),
+        )
+        assert saved() == prefix
         assert len(projects.model.requests) == 1

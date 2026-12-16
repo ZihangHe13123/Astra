@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { commandUsage, describeCommands, modeSessionTarget, suggestCommands, type CommandMode } from "../src/renderer/command-help.js";
+import { ptcLabel } from "../src/renderer/efforts.js";
 import type { CommandDescription } from "../src/bridge.js";
 
 const modes: CommandMode[] = [
@@ -36,6 +37,70 @@ test("mode help exposes exact subcommands, nested options and translations witho
   assert.equal(new Set(bar.map(item => item.value)).size, bar.length);
 });
 
+test("Wiki helpers distinguish ready commands from actions that need a value", () => {
+  assert.equal(suggest("/wiki")[0]?.value, "/memory");
+  const status = suggest("/memory wiki st")[0];
+  assert.equal(status?.value, "/memory wiki status");
+  assert.equal(status.more, false);
+  assert.match(status.label, /状态/);
+  assert.equal(suggest("/memory 知识库页面")[0]?.value, "/memory wiki pages");
+  const wiki = suggest("/memory wiki ");
+  const recovery = suggest("/memory wiki recover ");
+  for (const action of ["--dry-run", "status", "resume", "backup"]) {
+    assert.equal(recovery.find(item => item.value === "/memory wiki recover " + action)?.more, false, action);
+  }
+  assert.equal(recovery.find(item => item.value === "/memory wiki recover rollback")?.more, true);
+  assert.equal(recovery.find(item => item.value === "/memory wiki recover ignore")?.more, true);
+  for (const action of ["pages", "history", "on", "off", "run", "revoke", "revoke digest", "revoke merge"]) {
+    assert.equal(wiki.find(item => item.value === "/memory wiki " + action)?.more, false, action);
+  }
+  for (const action of ["show", "forget", "undo", "model digest", "model merge", "allow digest", "allow merge"]) {
+    assert.equal(wiki.find(item => item.value === "/memory wiki " + action)?.more, true, action);
+  }
+  assert.deepEqual(suggest("/memory wiki show p12"), []);
+  assert.deepEqual(suggest("/memory wiki history 5"), []);
+});
+
+test("sandbox help shows the registered actions and explains platform and strict-task scope", () => {
+  const sandbox = raw.find(command => command.command === "/sandbox")!;
+  assert.deepEqual(suggest("/sandbox ").map(item => item.value + (item.more ? " " : "")),
+    sandbox.options.map(option => option.completion));
+  assert.equal(suggest("/sandbox 只读目录")[0].value, "/sandbox allow read");
+  assert.equal(suggest("/sandbox allow w")[0].more, true);
+  assert.equal(suggest("/sandbox revoke")[0].more, true);
+  assert.equal(suggest("/sandbox grants")[0].more, false);
+  assert.equal(suggest("/sandbox 查看联网授权")[0].value, "/sandbox network");
+  assert.equal(suggest("/sandbox revoke-network")[0].more, true);
+  assert.equal(suggest("/sandbox 查看本机预览")[0].value, "/sandbox previews");
+  assert.equal(suggest("/sandbox stop-p")[0].more, true);
+  assert.match(suggest("/sandbox")[0].description, /原生/);
+  const [native] = suggest("/sandbox nat");
+  assert.equal(native.value, "/sandbox native");
+  for (const platform of ["Seatbelt", "Linux", "WSL2"]) assert.ok(native.description.includes(platform));
+  assert.equal(suggest("/sandbox 严格任务")[0].value, "/sandbox strict");
+  assert.match(suggest("/sandbox str")[0].description, /CLI/);
+  assert.deepEqual(suggest("/sandbox auto"), []);
+});
+
+test("tool form and effort help are searchable with translated options", () => {
+  assert.equal(suggest("/工具形态").find(item => item.value === "/ptc")?.label, "工具形态");
+  assert.equal(suggest("/推理强度").find(item => item.value === "/effort")?.label, "推理强度");
+  assert.deepEqual(suggest("/ptc ").map(({ value, label }) => [value, label]), [
+    ["/ptc native", "只用原生工具"], ["/ptc code", "程序优先"], ["/ptc both", "原生工具加 run_code"],
+  ]);
+  assert.deepEqual(suggest("/effort ").map(({ value, label }) => [value, label]), [
+    ["/effort low", "轻度推理"], ["/effort high", "标准推理"],
+    ["/effort xhigh", "深度推理"], ["/effort max", "最深推理"],
+  ]);
+  assert.deepEqual(suggest("/mode high"), []);
+});
+
+test("the composer labels the current programmatic tool form", () => {
+  assert.equal(ptcLabel("native"), "");
+  assert.equal(ptcLabel("code"), "PTC");
+  assert.equal(ptcLabel("both"), "PTC+原生");
+});
+
 test("active mode actions lead and cross-mode choices explain existing isolation", () => {
   assert.equal(suggest("/", "bar")[0].value, "/bar leave");
   assert.equal(suggest("/minimal", "bar")[0].hint, "先执行 /bar leave 返回通用模式");
@@ -43,6 +108,7 @@ test("active mode actions lead and cross-mode choices explain existing isolation
 });
 
 test("only exact registered mode-history commands route to their namespaces", () => {
+  assert.equal(suggest("/bar sessions")[0].more, false);
   assert.equal(modeSessionTarget("/bar sessions", modes), "bar");
   assert.equal(modeSessionTarget("/minimal sessions ", modes), "minimal");
   assert.equal(modeSessionTarget("/bar sessions-custom", modes), undefined);

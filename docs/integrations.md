@@ -221,14 +221,14 @@ in `.astra/channels.json`. `/weixin status`, `/weixin off`, `/weixin on`,
   message, and a model that is no longer in the catalog or has no key gives way
   to the window's model, which still thinks at WeChat's reasoning effort.
 - **How hard it thinks.** WeChat follows the reasoning effort last chosen with
-  `/mode` in any window, read for each message, so the desktop's background
-  backend that answers WeChat follows a later `/mode` too.
+  `/effort` in any window, read for each message, so the desktop's background
+  backend that answers WeChat follows a later `/effort` too.
   `/weixin effort <low|high|xhigh|max>` (or Settings → WeChat → reasoning
   effort) gives WeChat an effort of its own without changing any window's;
-  `/weixin effort default` follows `/mode` again, and `/weixin effort` shows the
+  `/weixin effort default` follows `/effort` again, and `/weixin effort` shows the
   current choice. The setting is `weixin.reasoning_effort`; it applies from the
   next message. A value that is not one of the levels is named by
-  `/weixin status` and followed as `/mode`. A model whose adapter takes no
+  `/weixin status` and followed as `/effort`. A model whose adapter takes no
   effort ignores it.
 - **Approval previews.** Directional controls, invisible characters and long runs of spaces have visible markers. A separate warning identifies shell commands that may send credentials. The approval still applies to the original action.
 - **Approvals.** A step that needs approval (a command on this computer, a

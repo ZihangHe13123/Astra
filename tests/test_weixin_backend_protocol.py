@@ -477,7 +477,7 @@ class EffortBackend:
         return self.status(lambda e: bool(e.get("message") or e.get("error")))
 
     def result(self, command: str) -> dict:
-        """The answer to a window command such as /mode or /model, read through the done that ends it."""
+        """The answer to a window command such as /effort or /model, read through the done that ends it."""
         name = command.split()[0][1:]
         send(self.proc, {"type": "command", "cmd": command})
         answer = self.wait_for(lambda e: e.get("type") == "tool_result" and e.get("name") == name, timeout=20)
@@ -520,7 +520,7 @@ class EffortBackend:
         return json.loads(self.channels.read_text(encoding="utf-8"))["weixin"]
 
     def save_setting(self, **values) -> None:
-        """What another window saves in settings.json, such as its /mode."""
+        """What another window saves in settings.json, such as its /effort."""
         self.settings.write_text(json.dumps({**json.loads(self.settings.read_text(encoding="utf-8")), **values}),
                                  encoding="utf-8")
 
@@ -531,7 +531,7 @@ def test_weixin_thinks_at_its_own_effort_and_follows_mode_again(tmp_path):
     try:
         first = backend.status(lambda e: True, timeout=30)
         assert (first["reasoning_effort"], first["default_reasoning_effort"]) == ("", "low")
-        assert backend.answer("/weixin effort")["message"] == "微信的推理强度：跟随默认（现在是 low，用 /mode 改）"
+        assert backend.answer("/weixin effort")["message"] == "微信的推理强度：跟随默认（现在是 low，用 /effort 改）"
         backend.login()
         assert backend.ask("先问一句") == {(model, "low")}
 
@@ -546,12 +546,12 @@ def test_weixin_thinks_at_its_own_effort_and_follows_mode_again(tmp_path):
         assert backend.window("窗口这边") == {(model, "low")}
 
         followed = backend.answer("/weixin effort default")
-        assert followed["message"] == "微信的推理强度改为跟随默认（现在是 low，用 /mode 改），下一条消息生效。"
+        assert followed["message"] == "微信的推理强度改为跟随默认（现在是 low，用 /effort 改），下一条消息生效。"
         assert followed["reasoning_effort"] == "" and backend.saved()["reasoning_effort"] == ""
         assert backend.ask("现在呢") == {(model, "low")}
 
-        # Another window saves /mode high. WeChat follows it from the next message, although this backend started
-        # at low (the desktop's channel host never gets a /mode of its own); this window keeps low until it switches.
+        # Another window saves /effort high. WeChat follows it from the next message, although this backend started
+        # at low (the desktop's channel host never gets a /effort of its own); this window keeps low until it switches.
         backend.save_setting(reasoning_effort="high")
         assert backend.ask("默认换了") == {(model, "high")}
         assert backend.window("窗口还是原来的") == {(model, "low")}
@@ -562,7 +562,7 @@ def test_weixin_thinks_at_its_own_effort_and_follows_mode_again(tmp_path):
 
 
 def test_a_window_command_during_a_wechat_reply_changes_the_window_and_not_wechat(tmp_path):
-    """A WeChat reply borrows the agent's client while it runs. /mode and /model from the window meanwhile change
+    """A WeChat reply borrows the agent's client while it runs. /effort and /model from the window meanwhile change
     the window's own client: the window gets what it asked for, and WeChat keeps its own model and effort."""
     backend = EffortBackend(tmp_path, models=(("deepseek-v4-fixture", ""), ("deepseek-v4-second", "")))
     try:
@@ -574,8 +574,19 @@ def test_a_window_command_during_a_wechat_reply_changes_the_window_and_not_wecha
         answered = backend.write_wechat("慢慢想")
         assert EffortRecordingHandler.held.wait(30), "the WeChat reply is under way"
 
-        assert backend.result("/mode")["output"].startswith("Reasoning effort: low\n")
-        assert backend.result("/mode high")["output"].startswith("Reasoning effort: high\n")
+        before = backend.settings.read_bytes()
+        assert backend.result("/ptc both")["error"] == (
+            "Astra is answering a WeChat message right now. Run /ptc again once that reply has been sent."
+        )
+        assert backend.settings.read_bytes() == before
+        assert backend.result("/ptc")["output"].splitlines() == [
+            "Tool form for this conversation: native",
+            "New conversations: native (saved default)",
+            "Usage: /ptc [native|code|both]",
+        ]
+
+        assert backend.result("/effort")["output"].startswith("Reasoning effort: low\n")
+        assert backend.result("/effort high")["output"].startswith("Reasoning effort: high\n")
         assert "deepseek-v4-second" in backend.result("/model deepseek-v4-second")["output"]
         EffortRecordingHandler.release.set()
         backend.wait_reply(answered)
@@ -584,7 +595,7 @@ def test_a_window_command_during_a_wechat_reply_changes_the_window_and_not_wecha
         assert backend.ask("再说一句") == {("deepseek-v4-fixture", "max")}
         assert backend.window("窗口现在呢") == {("deepseek-v4-second", "high")}
         assert backend.answer("/weixin effort")["message"] == "微信的推理强度：max"
-        assert backend.result("/mode")["output"].startswith("Reasoning effort: high\n")
+        assert backend.result("/effort")["output"].startswith("Reasoning effort: high\n")
     finally:
         backend.close()
 
@@ -606,7 +617,7 @@ def test_a_wechat_reply_keeps_its_client_through_its_tool_steps(tmp_path, pinned
         answered = backend.write_wechat("查一下工具")
         assert EffortRecordingHandler.held.wait(30), "the WeChat reply's first step is under way"
         assert "deepseek-v4-second" in backend.result("/model deepseek-v4-second")["output"]
-        assert backend.result("/mode high")["output"].startswith("Reasoning effort: high\n")
+        assert backend.result("/effort high")["output"].startswith("Reasoning effort: high\n")
         EffortRecordingHandler.release.set()
         backend.wait_reply(answered)
 
@@ -643,7 +654,7 @@ def test_the_wechat_status_follows_settings_changed_elsewhere(tmp_path):
                                     encoding="utf-8")
         pushed = backend.status(lambda e: e.get("reasoning_effort") == "xhigh", timeout=10)
         assert "message" not in pushed and pushed["default_reasoning_effort"] == "low"
-        # Another window saves /mode high.
+        # Another window saves /effort high.
         backend.save_setting(reasoning_effort="high")
         assert backend.status(lambda e: e.get("default_reasoning_effort") == "high", timeout=10)["reasoning_effort"] == "xhigh"
         # A setting the status does not show: the next status is the answer to the next command.

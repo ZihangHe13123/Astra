@@ -31,6 +31,29 @@ GUI 验证命令见[桌面开发检查](gui.md#development-checks)。普通发�
 
 Python wheel 包含 Agent、内置模型配置和 Session Recall。Ink 和 Electron 界面、仓库内技能和 macOS 原生辅助程序仍需要源码安装及各自的准备步骤。
 
+## 对比两个提交的 Python 测试结果
+
+从已安装 pytest 的可信 Astra 源码目录运行。第一条命令检查当前提交，第二条用同一份独立测试对比两个版本。
+
+```sh
+.venv/bin/python -m agent.cli.review_tests --target HEAD tests/test_query_profiler.py
+.venv/bin/python -m agent.cli.review_tests --repo . --base HEAD^ --target HEAD --extra-test scratch/test_review.py
+```
+
+命令直接读取本地 Git 对象，保持原分支和工作区不变。每个版本都有独立的临时源码目录、主目录、临时文件和 Astra 状态。两版都使用目标提交的 `tests/`。需要换目录时，`--test-root` 只能指向专门存放测试的目录。
+
+可以指定文件或 pytest 用例 ID。用 `--extra-test` 追加独立测试，用 `--data` 将 JSON、JSONL、CSV 或 TXT 样例复制到独立测试旁边。这两个参数都可重复。每版 pytest 默认限时 180 秒，可通过 `--timeout` 调整。
+
+JSON 中的 `status` 给出总体结论。每版记录原始退出码和用例计数，`comparison.transitions` 汇总前后变化。
+
+| 命令退出码 | 含义 |
+|---|---|
+| 0 | 目标版全部通过。指定基线时，还要求用例可比，允许基线复现旧缺陷。 |
+| 1 | 目标版测试失败。 |
+| 2 | 执行出错或证据不完整，包括目标版跳过用例、漏收测试和两版用例集合不同。 |
+
+仅运行已授权且可信的代码，沿用当前沙箱权限。工具跳过可编辑安装的启动钩子和第三方 pytest 插件自动加载，遇到 Git 符号链接和子模块会停止。依赖这些特性、联网服务或 Git 历史的测试请沿用项目原有流程。失败日志只保留末尾部分，可单独复跑失败用例。
+
 <a id="maintenance-entry-points"></a>
 
 ## 维护入口

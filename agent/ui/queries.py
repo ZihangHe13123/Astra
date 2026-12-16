@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import difflib
 from dataclasses import asdict
-from functools import cache, lru_cache, partial
+from functools import lru_cache, partial
 from pathlib import Path
 
 from agent.cli import sessions
@@ -42,7 +42,7 @@ def _listing_folder(name: str, path_resolver, stores: dict[str, SessionStore], f
 
 def list_sessions() -> list[dict]:
     result = []
-    resolve_root = cache(Path.resolve)
+    resolve_root = lru_cache(maxsize=4)(Path.resolve)
     find_folder = listing_folder_lookup()
 
     def session_file(name: str, *, root: Path) -> Path:
@@ -186,6 +186,16 @@ def query(request: dict, *, agent=None) -> object:
         return history(str(params.get("name", "")), str(params.get("mode", "work")),
                        before=params.get("before"), limit=int(params.get("limit", 200)), source_ref=params.get("source_ref"),
                        branch_id=params.get("branch_id"))
+    if method == "suggestions":
+        from agent.runtime.followups.suggestions import listing
+        from agent.runtime.paths import state_dir
+        return listing(state_dir())
+    if method in ("suggestion_archive", "suggestion_archive_detail"):
+        from agent.runtime.followups import suggestion_archive
+        from agent.runtime.paths import state_dir
+        if method == "suggestion_archive":
+            return suggestion_archive.listing(state_dir(), before=params.get("before"))
+        return suggestion_archive.detail(state_dir(), str(params.get("id", "")))
     if method == "jobs":
         from agent.runtime.paths import state_dir
         from agent.ui.activity import jobs_overview

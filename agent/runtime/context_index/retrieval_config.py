@@ -11,7 +11,7 @@ Fusion = Literal["rrf", "score"]
 
 @dataclass(frozen=True)
 class RetrievalConfig:
-    tier: Literal["default", "time_anchored", "memory_search"]
+    tier: Literal["default", "time_anchored", "memory_search", "session_search"]
     minimum_similarity: float
     fusion: Fusion
     fusion_alpha: float

@@ -62,10 +62,10 @@ def wsl_binary():
 def selected_distro():
     if sys.platform != "win32":
         return ""
-    from agent.cli.sandbox_preferences import sandbox_settings_path
+    from agent.runtime.usage import default_settings_path
 
     try:
-        preferences = json.loads(sandbox_settings_path().read_text(encoding="utf-8-sig"))
+        preferences = json.loads(default_settings_path().read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         preferences = {}
     configured = preferences.get("native_wsl_distro") if isinstance(preferences, dict) else None
@@ -112,7 +112,7 @@ def _transport(distro):
     git_source = Path(native_git.__file__).read_bytes()
     loader = (
         "import sys; s=sys.stdin.buffer; g={}; exec(compile(s.read(int(s.readline())), '<astra-native-git>', 'exec'),g); "
-        "guest_git=g['git_paths']; guest_worktrees=g['git_worktrees']; "
+        "guest_git=g['git_paths']; guest_worktrees=g['git_worktrees']; guest_delegate_command=g['delegate_command']; "
         "guest_git_stamps=g['git_input_stamps']; "
         "exec(compile(s.read(int(s.readline())), '<astra-native-bwrap>', 'exec'))"
     )
@@ -161,9 +161,9 @@ def request_for(policy):
         "identity": policy.launch_identity,
     }
     if windows:
-        from .native_policy import PRIVATE_HOME
-
-        query["private_home"] = (*PRIVATE_HOME, ".astra")
+        access = getattr(policy, "directory_access", None)
+        if access is not None and access.mode == "read":
+            query["input_directory"] = access.path
         diagnostic = _windows_directory() / "System32" / "where.exe"
         query["win_probe"] = str(diagnostic)
         with diagnostic.open("rb") as stream:
@@ -280,6 +280,27 @@ class WSLVerifier:
         return payload["result"]
 
 
+def wsl_delegate_git(directory, distro, args, stdin=None):
+    argv, prefix, env = _transport(distro)
+    result = subprocess.run(
+        argv,
+        input=_frame(
+            prefix,
+            {"op": "delegate-git", "distro": distro, "workspace": str(directory), "args": list(args), "stdin": stdin},
+        ),
+        capture_output=True,
+        env=env,
+        timeout=40,
+        creationflags=hidden_process_creationflags(),
+    )
+    if result.returncode:
+        raise ValueError(
+            "The selected distro could not verify its Delegate worktree: "
+            + result.stderr.decode(errors="replace")[-500:]
+        )
+    return result.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
 def _wsl_git_query(path, distro, operation, *, timeout=12, controller=None, **options):
     request = {"op": operation, "workspace": str(path), "distro": distro, **options}
     if controller is not None:
@@ -359,10 +380,13 @@ def inspect_policy(policy, *, probe=False, controller=None):
         if result.returncode:
             raise ValueError("Cannot verify bubblewrap isolation: " + result.stderr.decode(errors="replace")[-900:])
         data = json.loads(result.stdout)
-    if (not isinstance(data, dict) or not isinstance(data.get("identity"), str)
-            or not re.fullmatch(r"[a-f0-9]{64}", data["identity"])):
+    if not isinstance(data, dict) or not re.fullmatch(r"[a-f0-9]{64}", data.get("identity", "")):
         raise ValueError("Invalid Native guest policy acknowledgement")
-    if policy.distro and (
+    if "input_directory" in request and (
+        not isinstance(data.get("input_directory"), str) or not data["input_directory"].startswith("/")
+    ):
+        raise ValueError("Missing verified WSL read-only input directory")
+    if controller is not None and (
         not isinstance(data.get("distro"), str) or data["distro"].casefold() != policy.distro.casefold()
         or not isinstance(data.get("roots"), list)
         or any(
@@ -377,30 +401,54 @@ def inspect_policy(policy, *, probe=False, controller=None):
     return data
 
 
-async def run(executor, policy, kind, source, on_output, authorize):
+async def run(
+    executor, policy, kind, source, on_output=None, *, notebook=False, authorize=None, host_scratch=None, guard=None,
+    shell_workdir=None, permit=None,
+):
+    await asyncio.to_thread(policy.verify_launch_inputs)
+    argv, prefix, env = _transport(policy.distro)
     request = {
         **request_for(policy),
         "op": "run",
         "kind": kind,
         "source": source,
+        "shell_workdir": shell_workdir,
+        "notebook": notebook,
         "cpu": executor.max_cpu_seconds,
         "memory": executor.max_memory_mb * 1024**2 if executor.max_memory_mb else None,
+        "guard": guard,
+        "host": authorize is not None,
+        "host_scratch": str(host_scratch or ""),
     }
-    argv, prefix, env = _transport(policy.distro)
+    if permit is not None:
+        if authorize is not None or notebook or host_scratch is not None:
+            raise ValueError("Native proxy requires an isolated foreground job")
+        permit.check()
+        request["proxy_origin"] = permit.origin
     data = _frame(prefix, request)
     process = await asyncio.create_subprocess_exec(
-        *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE, close_fds=True, env=env, cwd=Path(sys.executable).parent,
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        close_fds=True,
+        env=env,
+        cwd=Path(sys.executable).parent,
         creationflags=hidden_process_creationflags(),
     )
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
     control = process.stdin
+    in_flight: asyncio.Task[bytes] | None = None
 
     async def output(reader, channel):
         data = bytearray()
         decode = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        framed = permit is not None and channel == "stdout"
         try:
-            while chunk := await reader.read(65536):
+            while True:
+                chunk = await proxy_frame(reader) if framed else await reader.read(65536)
+                if not chunk:
+                    break
                 data.extend(chunk)
                 if on_output is not None and (piece := decode.decode(chunk)):
                     on_output(channel, piece)
@@ -411,26 +459,74 @@ async def run(executor, policy, kind, source, on_output, authorize):
             on_output(channel, piece)
         return bytes(data)
 
-    wait = asyncio.create_task(process.wait())
-    stdout = asyncio.create_task(output(process.stdout, "stdout"))
-    stderr = asyncio.create_task(output(process.stderr, "stderr"))
-    tasks = (wait, stdout, stderr)
-    try:
-        await asyncio.to_thread(authorize)
-        control.write(data)
-        await control.drain()
-        _, pending = await asyncio.wait(tasks, timeout=executor.timeout)
-    finally:
-        # EOF also covers abrupt caller exit. Require both the controller and
-        # its output pipes to close, even on cancellation or launch failure.
+    async def proxy_frame(reader):
+        nonlocal in_flight
+        from agent.runtime.native_proxy import route
+
+        while tag := await reader.read(1):
+            size = int.from_bytes(await reader.readexactly(4), "big")
+            if tag == b"O" and 0 < size <= 32768:
+                return await reader.readexactly(size)
+            if tag != b"Q" or not 0 < size <= 8192:
+                raise ValueError("Invalid Native proxy frame")
+            request_head = await reader.readexactly(size)
+            if control.is_closing():
+                return b""
+            in_flight = asyncio.create_task(route(permit, request_head))
+            try:
+                response = await in_flight
+            except asyncio.CancelledError:
+                if control.is_closing():
+                    return b""
+                raise
+            finally:
+                in_flight = None
+            control.write(len(response).to_bytes(4, "big") + response)
+            await control.drain()
+        return b""
+
+    readers = asyncio.gather(output(process.stdout, "stdout"), output(process.stderr, "stderr"))
+
+    def disconnect():
         control.close()
-        _, stuck = await asyncio.wait(tasks, timeout=8)
-        if stuck:
-            if process.returncode is None:
-                process.kill()
-            for task in stuck:
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if stuck:
+        if in_flight is not None:
+            in_flight.cancel()
+
+    async def stop():
+        # EOF reaches the Linux owner even if the Windows client terminates; it owns its exact bwrap PID.
+        disconnect()
+        try:
+            await asyncio.wait_for(process.wait(), 8)
+        except TimeoutError:
+            process.kill()
+            await process.wait()
             raise RuntimeError("The Linux controller failed to confirm cleanup")
-    return wait.result(), stdout.result(), stderr.result(), bool(pending)
+
+    expired = False
+    try:
+        if authorize is not None:
+            await asyncio.to_thread(authorize)
+        process.stdin.write(data)
+        await process.stdin.drain()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=executor.timeout)
+        except TimeoutError:
+            expired = True
+            await stop()
+    except BaseException:
+        try:
+            await stop()
+        finally:
+            try:
+                await asyncio.wait_for(asyncio.gather(readers, return_exceptions=True), 8)
+            except TimeoutError:
+                pass
+        raise
+    finally:
+        disconnect()
+    try:
+        # A descendant that outlived cleanup could keep the output pipes open.
+        stdout, stderr = await asyncio.wait_for(readers, 8)
+    except TimeoutError:
+        raise RuntimeError("The Linux controller failed to confirm cleanup") from None
+    return process.returncode, stdout, stderr, expired

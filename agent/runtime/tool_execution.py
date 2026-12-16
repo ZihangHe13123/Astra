@@ -18,6 +18,9 @@ def execution_metadata(result: dict[str, Any]) -> dict[str, Any]:
     metadata = {"status": state, "exit_code": code}
     if result.get("process_id"):
         metadata["process_id"] = str(result["process_id"])
+    details = result.get("metadata")
+    if isinstance(details, dict) and details.get("pipeline_upstream") == "unverified":
+        metadata["pipeline_upstream"] = "unverified"
     return metadata
 
 
@@ -58,3 +61,16 @@ class PartialResult(str):
     """
 
     partial = True
+
+
+class OutsideContentResult(str):
+    """Tool text with a local receipt used by the same-turn memory approval gate."""
+
+    outside_content: str
+    partial: bool
+
+    def __new__(cls, text: str, source: str):
+        result = super().__new__(cls, text)
+        result.outside_content = source
+        result.partial = isinstance(text, PartialResult)
+        return result

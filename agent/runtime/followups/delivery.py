@@ -11,7 +11,7 @@ from agent.cli.followup_preferences import load_followups_mode, load_research_mo
 from agent.runtime.jobs.calendar import quiet_hours, quiet_until
 from agent.runtime.jobs.store import INACTIVE_SECONDS, JobConnection, JobStore, last_interaction
 
-from .research import daily_thread_count, fire_checks
+from .research import daily_thread_count, fire_checks, remaining_legacy
 from .store import DAY, FollowupStore
 from .turns import _current
 from .timing import PLACES, before_event, day_bounds, event_end, local_zone, stamp
@@ -65,7 +65,10 @@ def _settle(store: FollowupStore, db: JobConnection, row: sqlite3.Row, now: floa
 
 
 def fire_due(jobs: JobStore, now: float) -> None:
+    from .assistance import dispatch
+
     if load_followups_mode() == "off":
+        dispatch(jobs, now, paused=True)
         return
     store = FollowupStore(jobs)
     tz = local_zone()
@@ -101,7 +104,7 @@ def fire_due(jobs: JobStore, now: float) -> None:
                         store.update_item(db, row["id"], {"plan_at": quiet}, now, event="deferred", reason="quiet_shift")
                         continue
                     reason = "quiet_to_attach"
-                elif fired >= 3:
+                elif fired >= remaining_legacy(db, start, end):
                     reason = "cap_to_attach"
                 if reason:
                     store.update_item(db, row["id"], {"plan_how": "attach", "plan_at": now}, now, event="deferred", reason=reason)
@@ -112,6 +115,7 @@ def fire_due(jobs: JobStore, now: float) -> None:
                 fired += 1
         if research:
             fire_checks(store, db, now, window, interaction, tz)
+    dispatch(jobs, now, paused=quiet is not None)
 
 
 def attach_note(store: FollowupStore, now: float | None = None) -> str:

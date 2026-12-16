@@ -2,7 +2,8 @@
 
 import contextvars
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Iterator
 
 from agent.channels.base import ChannelMessage
@@ -13,13 +14,18 @@ from .timing import PLACES
 class _Turn:
     place: str
     note: str | None = None
+    listed: set[tuple[Path, str]] | None = field(default_factory=set)
 
 
 _current: contextvars.ContextVar[_Turn | None] = contextvars.ContextVar("followup_turn", default=None)
 
 
-def personal_turn_place(original: bool, session: str) -> str:
-    return "personal" if original and session == "personal" else ""
+def personal_turn_place(original: bool, session: str, *, channel_host: bool, personal_thread: bool,
+                        in_channel: bool) -> str:
+    """The same first-party boundary for recording a message and acting in its turn."""
+    if original and channel_host and personal_thread and not in_channel and session == "personal":
+        return "personal"
+    return ""
 
 
 def weixin_turn_place(message: ChannelMessage, owner: str) -> str:
@@ -28,8 +34,12 @@ def weixin_turn_place(message: ChannelMessage, owner: str) -> str:
 
 @contextmanager
 def followup_turn(place: str) -> Iterator[None]:
-    token = _current.set(_Turn(place) if place in PLACES else None)
+    turn = _Turn(place) if place in PLACES else None
+    token = _current.set(turn)
     try:
         yield
     finally:
+        if turn:
+            # A copied async context must lose the grant when the turn ends too.
+            turn.listed = None
         _current.reset(token)

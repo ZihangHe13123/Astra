@@ -168,10 +168,31 @@ class GrantLedger:
     """Task, session and standing grants, shared by a registry and the delegates that act for it."""
 
     def __init__(self) -> None:
+        from ..native_network import NetworkGrants
+
+        self.network = NetworkGrants()
         self.sessions: dict[str, set[str]] = {}
         self.tasks: dict[str, set[str]] = {}
         self.rules: AllowRules | None = None
-        self._task_order: list[str] = []
+        self._directory_revisions: dict[str, int] = {}
+
+    def directory_revision(self, prefix: str) -> int:
+        return self._directory_revisions.get(prefix, 0)
+
+    def has_directory(self, prefix: str) -> bool:
+        return any(key.startswith(prefix) for keys in (*self.tasks.values(), *self.sessions.values()) for key in keys)
+
+    def revoke_directory(self, prefix: str) -> bool:
+        """Forget this project's exact directory across live task and conversation scopes."""
+        # Invalidate outstanding prompts even if no grant has been remembered yet.
+        self._directory_revisions[prefix] = self.directory_revision(prefix) + 1
+        removed = False
+        for keys in (*self.tasks.values(), *self.sessions.values()):
+            matches = {key for key in keys if key.startswith(prefix)}
+            if matches:
+                keys.difference_update(matches)
+                removed = True
+        return removed
 
     def covering(self, keys: list[str], task_id: str = "") -> str:
         """Which standing grant covers one of these keys: "always", "session", "task", or ""."""
@@ -188,13 +209,9 @@ class GrantLedger:
     def remember(self, decision: str, keys: list[str], *, task_id: str = "", rule: str = "", label: str = "",
                  tool: str = "") -> None:
         if decision == "task" and task_id:
-            if task_id not in self.tasks:
-                self._task_order.append(task_id)
-                # Task ids are never reused; keep only the recent ones.
-                for stale in self._task_order[:-64]:
-                    self.tasks.pop(stale, None)
-                self._task_order = self._task_order[-64:]
             self.tasks.setdefault(task_id, set()).update(keys)
+            if len(self.tasks) > 64:
+                self.tasks.pop(next(iter(self.tasks)))
         elif decision == "always" and rule and self.rules is not None:
             # Kept only as the rule, so removing it on the desktop takes effect at once, here too.
             self.rules.add(rule, label=label, tool=tool)
@@ -203,10 +220,11 @@ class GrantLedger:
 
     def end_session(self, space: str | None = None) -> None:
         """The conversation ended: its session and task grants go. Standing rules stay."""
+        self.network.end_session(space or current_grant_space())
         self.sessions.pop(space or current_grant_space(), None)
         if (space or current_grant_space()) == "main":
             self.tasks.clear()
-            self._task_order.clear()
 
     def end_task(self, task_id: str) -> None:
+        self.network.end_task(task_id)
         self.tasks.pop(task_id, None)

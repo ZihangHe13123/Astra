@@ -412,8 +412,12 @@ def test_update_round_trip_script_passes_on_a_fixture_release_and_leaves_it_unto
 
 
 def test_workspace_dependencies_uses_manifest_and_reports_unavailable_source(tmp_path):
-    from agent.runtime.tools.workspace_dependencies import workspace_dependencies
+    from agent.runtime.tools.registry import ToolRegistry
+    from agent.runtime.tools.workspace_dependencies import register_workspace_dependency_tools, workspace_dependencies
     assert workspace_dependencies(tmp_path)['status'] == 'unavailable'
+    registry = ToolRegistry()
+    register_workspace_dependency_tools(registry, backend=tmp_path)
+    assert registry.get("load_workspace_dependencies") is None
     root = runtime(tmp_path)
     lib = root / 'python/lib/python3.12/site-packages'
     lib.mkdir(parents=True)
@@ -424,6 +428,8 @@ def test_workspace_dependencies_uses_manifest_and_reports_unavailable_source(tmp
        'office': {'available': False}}))
     result = workspace_dependencies(root / 'backend')
     assert result['status'] == 'available'
+    register_workspace_dependency_tools(registry, backend=root / 'backend')
+    assert json.loads(registry.get("load_workspace_dependencies").fn()) == result
     assert result['python'] == str(root / 'python/bin/python3')
     assert result['python_distributions'] == {'python-docx':'1.2.0','openpyxl':'3.1.5'}
     assert result['office']['available'] is False

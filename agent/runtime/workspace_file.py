@@ -11,11 +11,12 @@ from pathlib import Path, PureWindowsPath
 from typing import BinaryIO
 
 
-def relative_file(value: object) -> str:
+def relative_file(value: object, *, allow_brackets: bool = False) -> str:
     if not isinstance(value, str) or not value or len(value) > 512:
         raise ValueError("Choose an exact workspace-relative file path.")
     parts = value.split("/")
-    if (any(unicodedata.category(c) in {"Cc", "Cf", "Cs"} or c in "\\:*?[]<>|\"" for c in value)
+    forbidden = '\\:*?<>|"' + ("" if allow_brackets else "[]")
+    if (any(unicodedata.category(c) in {"Cc", "Cf", "Cs"} or c in forbidden for c in value)
             or PureWindowsPath(value).drive
             or any(not p or p.endswith((" ", ".")) or PureWindowsPath(p).is_reserved() for p in parts)):
         raise ValueError("Choose an exact relative file path using / between directories.")

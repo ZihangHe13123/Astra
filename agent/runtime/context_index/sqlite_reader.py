@@ -30,6 +30,8 @@ def remaining_read_ms(deadline: float) -> int:
 def database_error_category(exc: BaseException) -> str:
     if isinstance(exc, TimeoutError):
         return "deadline"
+    if isinstance(exc, ImportError):
+        return "dependency_unavailable"
     if isinstance(exc, sqlite3.DatabaseError):
         if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
             return "deadline"

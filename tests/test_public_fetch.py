@@ -30,6 +30,9 @@ def test_redirect_is_rejected_before_private_target_and_origin_grant_is_scoped()
             token = private_url_origins.set(frozenset({"http://127.0.0.1:9999"}))
             try:
                 with pytest.raises(ValueError, match="Private page"):
+                    await fetch_page_text(client, "http://127.0.0.1:9999/start", timeout=2, public_only=True)
+                assert not seen
+                with pytest.raises(ValueError, match="Private page"):
                     await fetch_page_text(client, "http://127.0.0.1:9999/start", timeout=2)
             finally:
                 private_url_origins.reset(token)
