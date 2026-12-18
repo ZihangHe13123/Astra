@@ -17,6 +17,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from agent.runtime.code_runtime import CodeRuntime
 from agent.runtime.context import AgentContext
 from agent.runtime.hook_config import install_project_hooks
 from agent.runtime.hooks import HookRegistry, HookReject, ToolDecision
@@ -51,6 +52,7 @@ def test_react_end_session_dispatches_once_until_session_changes(tmp_path):
     agent.context = AgentContext()
     agent.context.set_session(str(tmp_path / "alpha.jsonl"))
     agent.tools = SimpleNamespace(hooks=hooks)
+    agent.code_runtime = CodeRuntime(agent, managed=True)
     agent._last_ended_session = None
 
     agent.end_session("shutdown")
