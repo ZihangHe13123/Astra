@@ -106,8 +106,12 @@ def feedback(jobs: JobStore, run_id: str, action: str, now: float):
         if action in ("later", "weekend"):
             zone = local_zone()
             today = datetime.fromtimestamp(now, zone).date()
-            days = 1 if action == "later" else (5 - today.weekday()) % 7 or 7
+            # "Weekend" is the first Saturday 09:00 after now: before nine on a Saturday that is today,
+            # since the next one would come after the material's seven days.
+            days = 1 if action == "later" else (5 - today.weekday()) % 7
             due = datetime.combine(today + timedelta(days=days), day_time(9), zone).timestamp()
+            if due <= now:
+                due = datetime.combine(today + timedelta(days=days + 7), day_time(9), zone).timestamp()
             if due >= item["expires"]:
                 raise ValueError("到那时材料已过期，请选择更早的时间。")
             state = "snoozed"
