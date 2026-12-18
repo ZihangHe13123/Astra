@@ -20,8 +20,8 @@ from typing import Any, Iterator
 
 from .instance_lock import InstanceAlreadyRunning, InstanceLock
 from .learning_scope import learning_scope, scope_key
-from .skill_provenance import AUTO_ORIGIN, learning_home, read_learning_state
-from .skills import SkillStore
+from .skill_provenance import AUTO_ORIGIN, can_route, learning_home, read_learning_state, read_visibility
+from .skills import SkillStore, SkillTooLarge, size_notice
 
 MAX_TREE_CHARS = 200_000
 
@@ -96,11 +96,11 @@ class LearnedSkills:
                 relative = path.relative_to(directory).as_posix()
                 self._path(name, relative)
                 if path.stat().st_size > MAX_TREE_CHARS * 4:
-                    raise ValueError("Skill is too large for safe maintenance")
+                    raise SkillTooLarge("Skill is too large for safe maintenance")
                 result[relative] = path.read_text(encoding="utf-8")
                 size += len(result[relative])
                 if size > MAX_TREE_CHARS:
-                    raise ValueError("Skill is too large for safe maintenance")
+                    raise SkillTooLarge("Skill is too large for safe maintenance")
         return result
 
     def _state(self) -> dict[str, Any]:
@@ -204,12 +204,18 @@ class LearnedSkills:
         meta = state["skills"].get(name)
         if not isinstance(meta, dict) or meta.get("origin") != AUTO_ORIGIN:
             raise ValueError(f"{name} is not a model-owned learned skill; use explicit /skills maintenance")
-        if meta.get("scope") != scope_key(learning_scope(workspace)):
+        if not self.skills.can_read(workspace) or meta.get("scope") != scope_key(learning_scope(workspace)):
             raise ValueError(f"{name} belongs to another workspace/platform")
+        if not can_route(read_visibility(self.root, meta["scope"]).get(name, {})):
+            raise ValueError(f"{name} is archived or marked broken")
         files = self._snapshot(name)
-        if not files or _digest(files) != meta["digest"]:
+        if "SKILL.md" not in files or _digest(files) != meta.get("digest"):
             raise ValueError(f"{name} was edited outside learning; preserving your changes")
+        if not isinstance(meta.get("sources"), list):
+            raise ValueError(f"{name} has incomplete provenance")
         header = self.skills._frontmatter(files["SKILL.md"])
+        if header.get("astra_learning_scope") and header["astra_learning_scope"] != meta["scope"]:
+            raise ValueError(f"{name} belongs to another workspace/platform")
         if header.get("pinned", "").lower() in {"true", "1", "yes"}:
             raise ValueError(f"{name} is pinned")
         if (self.skills._existing_skill_dir(name) or Path()).absolute() != self._path(name).parent:
@@ -266,20 +272,67 @@ class LearnedSkills:
                                  actions=[{"action": action, "name": name, "file": file_path}], source=source,
                                  expected={name: original})
             return {"name": name, "status": "saved", "origin": AUTO_ORIGIN, "category": "learned", "run_id": record["id"],
+                    **size_notice(files["SKILL.md"]),
                     "notice": "Available through skill_view now. Saved experience is not independently verified."}
 
-    def history(self, run_id: str = "", limit: int = 20) -> list[dict]:
+    def history(self, run_id: str = "", limit: int = 20, *, workspace: Path | None = None) -> list[dict]:
         if run_id and not re.fullmatch(r"sl_\d{8}T\d{6}_[0-9a-f]{8}", run_id):
             raise ValueError("Invalid learning run ID")
-        paths = ([self.home / "runs" / (run_id + ".json")] if run_id else
-                 sorted((self.home / "runs").glob("sl_*.json"), reverse=True)[:limit])
-        return [json.loads(self._state_path(path).read_text(encoding="utf-8")) for path in paths]
+        if workspace is not None and not self.skills.can_read(workspace):
+            raise PermissionError("Project skills are disabled until the project is trusted")
+        scope = scope_key(learning_scope(workspace)) if workspace is not None else None
+        runs = self.home / "runs"
+        paths = [runs / (run_id + ".json")] if run_id else sorted(runs.glob("sl_*.json"), reverse=True)
+        records = []
+        for path in paths:
+            if not run_id and len(records) >= limit:
+                break
+            record = json.loads(self._state_path(path).read_text(encoding="utf-8"))
+            if scope is not None and not self._in_scope(record, scope):
+                if run_id:
+                    raise ValueError("Change unavailable in this workspace or platform.")
+                continue
+            records.append(record)
+        return records
 
-    def undo(self, run_id: str) -> dict:
+    @staticmethod
+    def _in_scope(record: dict, scope: str) -> bool:
+        # The journal also contains unrelated index entries. Only the affected names
+        # establish the scope, including keep decisions and skills removed in a merge.
+        names = set(record["before"]) | set(record["after"])
+        for action in record["actions"]:
+            names.update(action.get("names", []))
+        return all(record[key]["skills"].get(n, {}).get("scope", scope) == scope
+                   for key in ("state_before", "state_after") for n in names)
+
+    def _independent_revision(self, record: dict, name: str, workspace: Path) -> None:
+        from .skill_health import document_dependencies
+
+        if record["kind"] != "review" or name not in record["after"] or not any(
+            item["action"] == "rewrite" and item["names"] == [name] for item in record["actions"]
+        ):
+            raise ValueError("Only an independent rewrite can be undone by name. Use the whole change ID otherwise.")
+        if record["state_after"]["skills"][name].get("scope") != scope_key(learning_scope(workspace)):
+            raise ValueError("This revision belongs to another workspace or platform.")
+        others = set(record["after"]) - {name}
+        for key in ("before", "after"):
+            for target, files in record[key].items():
+                links = document_dependencies(files, self._path(target).parent, workspace)
+                if links.intersection(others if target == name else {name}):
+                    raise ValueError("Linked revisions must be undone together.")
+
+    def undo(self, run_id: str, skill: str = "", *, workspace: Path | None = None) -> dict:
         with self.locked():
-            record = self.history(run_id)[0]
+            record = self.history(run_id, workspace=workspace or Path.cwd())[0]
             if record["status"] != "applied":
                 raise ValueError("Only completed learning changes can be undone")
+            before, after = record["before"], record["after"]
+            action = {"action": "undo", "run_id": run_id}
+            if skill:
+                skill = self.skills._validate_name(skill)
+                self._independent_revision(record, skill, workspace or Path.cwd())
+                before, after = {skill: before[skill]}, {skill: after[skill]}
+                action["name"] = skill
             state = self._state()
             legacy_before = record["state_before"].get("legacy_migrations", {})
             legacy_after = record["state_after"].get("legacy_migrations", {})
@@ -288,10 +341,10 @@ class LearnedSkills:
             for key in changed_legacy:
                 if state.get("legacy_migrations", {}).get(key) != legacy_after.get(key):
                     raise ValueError("Undo conflict: legacy migration record changed; nothing was overwritten")
-            for name, expected in record["after"].items():
+            for name, expected in after.items():
                 if self._snapshot(name) != expected or state["skills"].get(name) != record["state_after"]["skills"].get(name):
                     raise ValueError(f"Undo conflict: {name} changed after this run; nothing was overwritten")
-            for name in record["before"]:
+            for name in before:
                 previous = record["state_before"]["skills"].get(name)
                 if previous is None:
                     state["skills"].pop(name, None)
@@ -303,5 +356,4 @@ class LearnedSkills:
                 else:
                     state.get("legacy_migrations", {}).pop(key, None)
             # Undo does not rewind other sessions' progress or unrelated skills.
-            return self.commit(kind="undo", state=state, after=record["before"],
-                               actions=[{"action": "undo", "run_id": run_id}], expected=record["after"])
+            return self.commit(kind="undo", state=state, after=before, actions=[action], expected=after)

@@ -215,13 +215,17 @@ def test_merge_quota_includes_retries_resets_next_day_without_notice(wiki_home, 
     assert len(h.sent) == 4 and len(h.notices) == 1
 
 
-@pytest.mark.parametrize("wire_limit", [False, True], ids=["model_limit", "bounded_reader"])
-def test_truncation_and_unreadable_envelopes_are_not_retried(wiki_home, wire_limit):
+@pytest.mark.parametrize(
+    "finish,wire_limit",
+    [("length", False), ("content_filter", False), ("length", True)],
+    ids=["model_limit", "content_filter", "bounded_reader"],
+)
+def test_truncation_and_unreadable_envelopes_are_not_retried(wiki_home, finish, wire_limit):
     h = wiki_home
     h.session()
     h.on()
     h.handler = lambda *_: httpx.Response(
-        200, json={"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": ""}}]}
+        200, json={"choices": [{"finish_reason": finish, "message": {"role": "assistant", "content": ""}}]}
     )
     if wire_limit:
         h.handler = lambda *_: httpx.Response(200, content=b"x" * (RESPONSE_BYTES + 1))

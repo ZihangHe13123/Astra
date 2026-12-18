@@ -8,7 +8,7 @@
 
 默认排除密码管理器。`.env` 中 `ASTRA_ACTIVITY_EXCLUDE_APPS=example.exe,another.exe` 使用准确程序名；`ASTRA_ACTIVITY_EXCLUDE_TITLES` 使用忽略大小写的逗号分隔子串，默认包括 InPrivate、Incognito、隐身、无痕。标题过滤不能保证识别所有隐私窗口，不应记录标题时可排除整个浏览器。重启记录器读取新配置。
 
-每 10 分钟启动摘要 worker，处理已结束的十分钟窗口。Mac/Windows 共享摘要、向量和检索代码。默认把程序名与标题发给 DeepSeek；摘要配置为 `deepseek-flash`、关闭思考、使用 `DEEPSEEK_API_KEY`，可通过 `ASTRA_ACTIVITY_SUMMARY_MODEL`、`ASTRA_ACTIVITY_SUMMARY_BASE_URL`、`ASTRA_ACTIVITY_SUMMARY_API_KEY` 覆盖。聊天的 `LLM_MODEL` / `LLM_BASE_URL` / `LLM_API_KEY` 不控制摘要。
+每 10 分钟启动摘要 worker，处理已结束的十分钟窗口。Mac/Windows 共享摘要、向量和检索代码。默认把程序名与标题发给 DeepSeek。摘要使用 `deepseek-flash`，思考强度为 `high`，默认使用 `DEEPSEEK_API_KEY`。可通过 `ASTRA_ACTIVITY_SUMMARY_MODEL`、`ASTRA_ACTIVITY_SUMMARY_BASE_URL`、`ASTRA_ACTIVITY_SUMMARY_API_KEY` 覆盖。聊天的 `LLM_MODEL` / `LLM_BASE_URL` / `LLM_API_KEY` 不控制摘要。
 
 Windows GGUF 向量保持本地，用 `.\scripts\embedding-control.bat` 启动服务。缺少服务只延迟索引，不丢活动。首次摘要需等窗口结束、至少 3 个事件及下一次摘要调度，并非立即出现。Astra 中 `/context-index all` 启用活动推荐，`/context-index why` 查看实际来源；记录器状态与摘要/向量健康分开。
 

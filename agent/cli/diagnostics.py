@@ -70,10 +70,11 @@ def build_runtime_diagnostics(
         except Exception as exc:
             process_error = f"{type(exc).__name__}: {exc}"
 
+    selected = str(section or "").strip().lower()
     computer = computer_use_capability(agent)
     snapshot: dict[str, Any] = {
         "version": 1,
-        "runtime": runtime_identity(compare_disk=True),
+        "runtime": runtime_identity(compare_disk=selected in {"", "startup", "json"}),
         "model": str(agent.llm.config.model),
         "context": context,
         "prompt_cache": {
@@ -112,7 +113,6 @@ def build_runtime_diagnostics(
             "detail": computer.detail,
         },
     }
-    selected = str(section or "").strip().lower()
     if selected == "json":
         return json.dumps(snapshot, ensure_ascii=False, indent=2, sort_keys=True)
     if selected not in {"", "context", "startup", "mcp", "tasks", "computer"}:
@@ -167,12 +167,16 @@ def build_runtime_diagnostics(
             "  Profiling is off; set ASTRA_PROFILE_STARTUP=1 before launch for phase timings.",
         ]
     mcp = snapshot["mcp"]
-    startup_lines.extend([
-        f"  Loaded runtime: pid={runtime['pid']} run={runtime['run_id']}",
-        f"  Loaded source: {runtime['source_sha256']}",
-        f"  Source changed since startup: {runtime['source_changed']}",
-        f"  Execution limits: {json.dumps(runtime['execution_limits'], sort_keys=True)}",
-    ])
+    if "source_changed" in runtime:
+        startup_lines.extend([
+            f"  Loaded runtime: pid={runtime['pid']} run={runtime['run_id']}",
+            f"  Loaded source: {runtime['source_sha256']}",
+            f"  Source changed since startup: {runtime['source_changed']} (Python in agent/runtime, agent/cli, agent/sandbox)",
+            f"  Sandbox source changed since startup: {runtime['sandbox_source_changed']}",
+            f"  Execution limits: {json.dumps(runtime['execution_limits'], sort_keys=True)}",
+        ])
+        if runtime["source_changed"]:
+            startup_lines.append("  Restart the backend when idle to load the updated code.")
     mcp_lines = [f"MCP: {mcp['ready']}/{mcp['total']} ready; {mcp['tools']} tools"]
     mcp_lines.extend(
         f"  {item['name']}: {item['state']} ({item['tools']} tools)"

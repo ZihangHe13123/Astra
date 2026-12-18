@@ -2567,7 +2567,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             "required": ["url"],
         },
         checks_network_hops=True,
-        fn=_fetch_url, risk="network", approval="never", idempotent=True,
+        fn=_fetch_url, risk="network", approval="never", idempotent=True, parallel_safe=True,
         permission_check=_page_permission, permission_grant=_grant_page, permission_authoritative=True,
         sandboxed=True, group="web",
     ))

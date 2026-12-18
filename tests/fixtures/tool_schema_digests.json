@@ -584,9 +584,9 @@
   },
   "skill_manage": {
     "sha256": [
-      "82ae09e587ab3ec6"
+      "448499eafeaccd21"
     ],
-    "reason": "Clarify in-place skill updates, provenance, references and read-only built-ins (#128)."
+    "reason": "2026-12-18. Resolve a displayed review flag by issue ID without editing skill files."
   },
   "skill_review_apply": {
     "sha256": [
@@ -602,9 +602,15 @@
   },
   "skill_view": {
     "sha256": [
-      "4b19c2522114e15f"
+      "33ac675738539564"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-18. Guide catalog misses and pre-creation checks to skills_list."
+  },
+  "skills_list": {
+    "sha256": [
+      "6ceee6eba37ab5ad"
+    ],
+    "reason": "2026-12-18. Expose bounded keyword search across active and dormant skills."
   },
   "stat_file": {
     "sha256": [
@@ -614,12 +620,12 @@
   },
   "tool_search": {
     "sha256": [
-      "6a95d5b71bb67a4e",
-      "6198063cd5ad13dc",
-      "e6fff342a198a825",
-      "1dd77dbcd1fc486d"
+      "e566ac2f4d854b2e",
+      "019b8c9e9a45ed6a",
+      "157d7be0cd8bb3cc",
+      "1a554d84917e2bd8"
     ],
-    "reason": "2026-12-14. Add public_api to the deferred catalog with and without macOS tools and image search."
+    "reason": "2026-12-18. Advertise dormant skill search in the skills family with and without macOS tools and image search."
   },
   "wakeup_status": {
     "sha256": [

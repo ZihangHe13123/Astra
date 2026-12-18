@@ -6,6 +6,7 @@ import json
 from math import ceil
 
 from .common import local_day
+from .coverage import describe
 from .preferences import MERGE_HINT, STAGES
 from .read import PageUsage, current_page, logical_id, page_usage, parse_page_id
 from .writer import LIMIT
@@ -70,6 +71,8 @@ def status(writer):
             reasons.append(f"{stage} backoff")
     if enabled and not reasons and writer.pause in {"busy", "model_unsupported", "destination_changed"}:
         reasons.append(writer.pause)
+    if enabled and writer.pause == "merge_input_limit":
+        reasons.append("合并输入超过模型窗口，摘要保留待处理")
     queued = "未扫描"
     if enabled:
         changes, paused = writer.source.survey(now, status_only=True)
@@ -101,6 +104,8 @@ def status(writer):
                  f"版本纠正写入 {report.recovered_checks} · 原因 {_counts(report.causes)}")
     lines.append(f"历史遗漏引用 {report.attempts} 次 · 去重 {len(report.losses)} · "
                  f"当前可恢复 {report.counts['ready']} · {_counts(report.counts)}")
+    for batch in writer.storage.supplements():
+        lines.append(f"合并 #{batch['pass_id']} · {describe(batch)}")
     lines.append(progress(writer.storage))
     return "\n".join(lines)
 
@@ -201,6 +206,11 @@ def execute(writer, args):
             ops = row["operations"]
             lines.append(f"#{row['id']} {row['started_at']} · {row['model']} · {row['status']} "
                          + "、".join(_history_operation(op) for op in ops))
+            if row["total"] is not None and (detail := describe(row)):
+                lines.append(detail)
+            for op in ops:
+                if op.get("removed"):
+                    lines.append(f"{op['page']} 旧引用减少 {len(op['removed'])}，原引用全失 {op['uncited_lines']} 行")
             failures = [op for op in ops if "skipped" in op]
             if failures:
                 ids = set(json.loads(row["digest_ids"]))

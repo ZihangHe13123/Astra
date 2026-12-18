@@ -24,6 +24,8 @@
 
 直接查看报告可用 `/doctor --raw [分类]`、`/diagnostics --raw [分类]`、`/diagnostics json`、`/handoff --raw [说明]`。`/skills create --template <名称> <描述>` 保留空模板创建。状态、配置、历史、撤销和取消命令仍直接执行。
 
+`/diagnostics --raw startup` 对比启动时和当前磁盘上的 Python 源码，覆盖 `agent/runtime`、`agent/cli` 和 `agent/sandbox`，并单独显示沙箱源码是否变化。查看沙箱状态请用 `/doctor --raw sandbox`。
+
 <a id="model-connections"></a>
 
 ## 编辑反馈和技能体检
@@ -165,7 +167,20 @@ Claude 通过本地桥接原生调用 Astra 的工具，桥接从不执行工具
 - `code`：`run_code`，加上需要审批的工具、看图工具、少数交互工具，以及按需加载用的 `tool_search` 和 `call_tool`；其余核心工具只能在 `run_code` 的程序里调用。
 - `both`：保留全部原生工具，另加 `run_code`。
 
-设置保存为 `.astra/settings.json` 的 `ptc_mode`，只对还没发出第一次请求的对话生效。已有对话（包括恢复的）保持应用时的形态，`/reset` 或新开对话才会换。换模型、`/reload code` 和 `/vision-tiles` 会重新应用当前对话的工具列表，那时取当下的设置。`run_code` 支持原生沙箱（macOS Seatbelt 或 Linux / WSL2 bubblewrap）、Docker 沙箱，以及用 `RUN_CODE_ALLOW_HOST` 明确允许的宿主执行。原生沙箱启动失败时，调用会直接报错。`run_code` 不可用时，新对话按 `native` 处理，`/ptc` 会说明原因。程序拿不到图片：在程序里调用返回图片的工具会得到 `[ImageResult]` 错误。Bar、极简和写作模式使用各自固定的工具。微信和 QQ 的对话也按同一规则；受限的 QQ 回合没有 `run_code`，始终是 `native`。已经开着的其他后端在下次启动时读到新设置。状态栏的 `TOOLS NATIVE|PTC|BOTH` 显示当前对话的形态。旧的 `code_mode` 设置不再生效，`/mode` 只提示改用 `/effort` 或 `/ptc`。
+设置保存为 `.astra/settings.json` 的 `ptc_mode`，只对还没发出第一次请求的对话生效。已有对话（包括恢复的）保持应用时的形态。要保留聊天记录并应用当前设置，请在对话空闲时执行 `/guidance refresh --now`。该命令也会更新项目指令和技能目录。换模型、`/reload code` 和 `/vision-tiles` 会重新应用当前对话的工具列表，那时取当下的设置。原生沙箱（macOS Seatbelt 或 Linux / WSL2 bubblewrap）和 Docker 继续使用 Python。`run_code` 不可用时，新对话按 `native` 处理，`/ptc` 会说明原因。程序拿不到图片：在程序里调用返回图片的工具会得到 `[ImageResult]` 错误。Bar、极简和本地模式使用各自固定的工具。微信和 QQ 的对话也按同一规则；受限的 QQ 回合没有 `run_code`，始终是 `native`。已经开着的其他后端在下次启动时读到新设置。状态栏的 `TOOLS NATIVE|PTC|BOTH` 显示当前对话的形态。旧的 `code_mode` 设置不再生效，`/mode` 只提示改用 `/effort` 或 `/ptc`。
+
+使用 `/sandbox off` 和 `/ptc both` 或 `/ptc code` 后，新对话默认用受限 QuickJS。升级后用 `uv sync --locked` 安装依赖。JavaScript 在独立的一次性进程中运行，不能直接访问文件、宿主环境变量、子进程、模块或网络。工具仍按 Local 权限执行，每次调用单独经过原有审批。需要在操作系统层面隔离工具时，使用 Native 或 Docker。
+
+```js
+const files = await Promise.all(["a.txt", "b.txt"].map(path => tools.read_file({path})))
+return files.map(text => text.length)
+```
+
+工具和状态调用需要逐个 `await`，独立读取可以使用 `await Promise.all(...)`。未使用的调用不会启动。若程序结束时仍有请求在执行，请先核实已发生的操作，避免重复写入。模型生成程序或等待审批期间切换沙箱会使本次待执行的调用失效。
+
+可用 `await sleep(ms)`、`print` 和 JSON 返回值。临时状态用 `await store(key, value)`、`await load(key)`、`await keys()`、`await remove(key)`。设置 `yield_time_ms` 后只允许独立读取和查询状态，使用 `code_wait` 收取结果或 `code_cancel` 取消。JS 堆上限 32 MiB，CPU 预算 2 秒，审批等待计入程序总超时。
+
+明确设置 `RUN_CODE_ALLOW_HOST=1` 时，Local 保留原有可继承宿主环境的 Python。使用受限 JavaScript 时请保持该变量未启用。切换沙箱后，如果当前对话的工具列表与沙箱使用的语言不同，`/ptc status` 会显示两种语言，`/guidance status` 会将 `tools` 列为待更新项。切回原沙箱或执行 `/guidance refresh --now` 后即可继续使用 `run_code`。启动失败不会自动改用其他引擎或后端。
 
 状态栏在推理强度后显示工具形态，接着显示模型、上下文占用和最近工具结果。工具执行时仍显示模型。`Ctrl+L` 展开会话和上下文详情。窄窗口会缩短次要标签，优先保留模型、上下文和展开快捷键，极窄时优先显示 Computer Use 控制状态。
 

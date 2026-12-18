@@ -130,7 +130,9 @@ store = FollowupStore(Path(sys.argv[1]))
 items = (("旧版建议", "旧版本已经清空的正文。"),
                     ("上周的调研", "保留公开出处。![附图](https://example.invalid/test.png)"),
                     ("投递顺序已排好", "未选中的草稿只在这里，先核对毕业时间。"),
-                    ("跨平台验证可以从这三项开始", "1. 检查路径分隔符和大小写。\\n2. 核对换行符与编码。\\n3. 在干净环境复跑安装。"))
+                    ("跨平台验证可以从这三项开始", "1. 检查路径分隔符和大小写。\\n2. 核对换行符与编码。\\n3. 在干净环境复跑安装。"
+                     "\\n\\n一、验证成本\\n1）比较报价\\n· 分开记录费用\\n  缓存 $0.036；\\n  冷启动 $0.17–0.21。"
+                     "\\n\\n行内公式 $" + "x"*120 + "$"))
 if publish:
     items = (("原始执行摘要", "第一步核对安装目录。\\n\\n第二步对照两边的环境变量。\\n\\n[安装文档](https://example.invalid/install)"),)
 for title, text in items:
@@ -299,8 +301,16 @@ try {
   await badge.filter({ hasText: '建议 2' }).waitFor({ timeout: 12000 });
   await reopened.locator('.topbar button').filter({ hasText: '建议' }).click();
   const suggestions = reopened.getByRole('dialog', { name: '建议' });
+  const dialogWidth = () => suggestions.evaluate(node => node.offsetWidth);
+  const regularWidth = await dialogWidth();
   await suggestions.getByText('跨平台验证可以从这三项开始').click();
   await suggestions.getByText(/检查路径分隔符和大小写/).waitFor();
+  await suggestions.getByRole('heading', { name: '一、验证成本' }).waitFor();
+  await suggestions.getByRole('heading', { name: '1）比较报价' }).waitFor();
+  await suggestions.getByText('缓存 $0.036；', { exact: true }).waitFor();
+  assert.equal(await dialogWidth(), regularWidth);
+  assert.ok(await suggestions.locator('.katex').evaluate(node => node.scrollWidth > node.clientWidth));
+  assert.ok(await suggestions.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
   await badge.filter({ hasText: '建议 1' }).waitFor();
   assert.equal(await reopened.locator('.messages').getByText(/跨平台验证|投递顺序/).count(), 0);
   assert.equal(turns.length, 0);
@@ -314,6 +324,7 @@ try {
   });
   assert.equal(turns.length, 1);
   assert.match(JSON.stringify(turns[0]), /检查路径分隔符和大小写/);
+  assert.ok(JSON.stringify(turns[0]).includes('· 分开记录费用'));
   assert.doesNotMatch(JSON.stringify(turns[0]), /未选中的草稿|投递顺序已排好/);
   assert.equal(await reopened.locator('.personal-unread').count(), 0);
   await reopened.locator('.topbar button').filter({ hasText: '建议' }).click();
@@ -328,8 +339,12 @@ try {
   await suggestions.getByText('已继续聊', { exact: true }).waitFor();
   await suggestions.getByText('已忽略', { exact: true }).waitFor();
   assert.equal(await suggestions.getByText(/未选中的草稿/).count(), 0);
+  await suggestions.getByText('跨平台验证可以从这三项开始').click();
+  await suggestions.getByText('缓存 $0.036；', { exact: true }).waitFor();
+  assert.equal(await dialogWidth(), regularWidth);
   await suggestions.getByText('投递顺序已排好').click();
   await suggestions.getByText(/未选中的草稿/).waitFor();
+  assert.equal(await dialogWidth(), regularWidth);
   assert.equal(await suggestions.getByRole('button', { name: '继续聊', exact: true }).count(), 0);
   await suggestions.screenshot({ path: join(artifacts, 'suggestions-archive.png') });
   const remove = suggestions.getByRole('button', { name: '删除归档', exact: true });
@@ -354,8 +369,15 @@ try {
   await suggestions.getByText('投递顺序已排好').waitFor({ state: 'detached' });
   await current.click();
   await archive.click();
+  const narrowWidth = await dialogWidth();
   await suggestions.getByText('跨平台验证可以从这三项开始').click();
   await suggestions.getByText(/检查路径分隔符和大小写/).waitFor();
+  await suggestions.getByText('冷启动 $0.17–0.21。', { exact: true }).waitFor();
+  assert.equal(await dialogWidth(), narrowWidth);
+  assert.ok(await suggestions.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await suggestions.getByText('跨平台验证可以从这三项开始').click();
+  await suggestions.getByText('冷启动 $0.17–0.21。', { exact: true }).waitFor({ state: 'detached' });
+  assert.equal(await dialogWidth(), narrowWidth);
   assert.equal(await suggestions.getByText('投递顺序已排好').count(), 0);
   await suggestions.getByText('旧版建议 · 未保留原文').click();
   await suggestions.getByText(/只剩下提出时间和处理记录/).waitFor();

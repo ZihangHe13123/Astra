@@ -17,7 +17,8 @@ from pathlib import Path, PurePosixPath
 from agent.sandbox.docker import DockerSandbox
 from agent.sandbox.capabilities import capabilities_of
 from agent.sandbox.native import NativeSandbox, bind_native_inventory
-from .. import review_sources
+from .. import review_sources, shell_queries
+from ..tool_scheduler import overlapping
 from ..native_elevation import HostPermit
 from ..native_access import DIRECTORY_SCHEMA, DirectoryPermit
 from ..native_network import NETWORK_SCHEMA, NetworkPermit, origin_of
@@ -1014,7 +1015,7 @@ def register_code_tools(
     async def _execute_shell(
         command: str,
         environment: str = "auto",
-        foreground_yield_ms: int = 10_000,
+        foreground_yield_ms: int | None = None,
         background: bool = False,
         unsandboxed: bool = False,
         directory_access: dict | None = None,
@@ -1030,6 +1031,19 @@ def register_code_tools(
         verify_directory(active, directory_access, _host_receipt)
         if workdir != (_host_receipt.inspection.context.shell_workdir if _host_receipt else None):
             return ToolFailure("approval_expired", "The checked Native shell working directory changed.", False)
+        options: dict[str, str | int | bool] = dict(
+            command=command, environment=environment, background=background,
+        )
+        if foreground_yield_ms is None:
+            foreground_yield_ms = 10_000
+        else:
+            # An explicit wait requests the original execution contract even
+            # when its value is equal to the default.
+            options["foreground_yield_ms"] = foreground_yield_ms
+        plain = not unsandboxed and directory_access is None and network_access is None and workdir is None
+        query = plain and shell_queries.eligible(active, options)
+        if overlapping.get() and not query:
+            return ToolFailure("approval_expired", "Concurrent query changed before execution. Submit it again.", False)
         if network_access is not None:
             return await _network_call(active, "shell", command, environment, network_access, _network_permit,
                                        _host_receipt, _task_id)
@@ -1054,6 +1068,18 @@ def register_code_tools(
         else:
             sandbox_spec = _supervisor_sandbox_spec()
         checked = await _parent_host_check(active, "shell", command, environment, _host_receipt) if isinstance(active, LocalSandbox) or capabilities_of(active).mount is not None else None
+        if query and checked is not None and type(active) is LocalSandbox:
+            # Same final policy check and single-use receipt as a supervised command.
+            # No arbitrary shell here, even if a repository shadows a system executable.
+            host_execution.transfer(checked, _host_receipt)
+            result = await shell_queries.run(active, command)
+            review_sources.local_exit(checked.context, result)
+            return _render_result(result, environment=environment)
+        if plain and shell_queries.local_exclusive(active, options):
+            # Worktree filters make these exclusive. Retain the approved shell
+            # and its limits. A slow command yields the same running task after
+            # the default wait. Explicit waits/background use the supervisor.
+            sandbox_spec = None
         result, process = await _run_or_background(
             lambda on_output: _with_receipt(_host_receipt, _execute_shell_stream, command, environment, on_output),
             kind="shell",
@@ -1290,6 +1316,7 @@ def register_code_tools(
             **approval_justification_schema(),
         }, "required": ["command"]},
         fn=_execute_shell, sandboxed=True, risk="execute", approval="on_risk", group="code", bind_execution=bind_execution,
+        shell_query=lambda args: shell_queries.eligible(getattr(sandbox, "current", sandbox), args),
         argument_validator=foreground_wait_validator,
         timeout=None,
         manual_approval_check=raw_input_check(_shell_permission_check),
@@ -1345,6 +1372,7 @@ def register_code_tools(
             "required": ["process_id"],
         },
         fn=_process_poll,
+        ptc_observation=True,
         argument_validator=partial(_validate_wait_argument, name="wait_ms", maximum=POLL_MAX_MS),
         risk="read",
         # Status changes over time, so identical calls in one ReAct turn must
@@ -1418,6 +1446,7 @@ def register_code_tools(
             },
         },
         fn=_process_list,
+        ptc_observation=True,
         risk="read",
         idempotent=False,
         repeat_guard=False,

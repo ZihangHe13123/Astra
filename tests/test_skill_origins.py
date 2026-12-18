@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
@@ -83,6 +84,7 @@ def test_tool_requires_explicit_origin_and_cannot_change_it(tmp_path, monkeypatc
     register_skill_tools(registry, store)
     missing = asyncio.run(registry.execute("skill_manage", {"action": "create", "name": "sample", "content": skill("sample")}))
     assert "origin is required" in missing["error"]
+    original = Path.cwd()
     LearnedSkills(store).manage("create", "sample", content=skill("sample"))
     if another_workspace:
         monkeypatch.chdir(tmp_path)
@@ -90,7 +92,10 @@ def test_tool_requires_explicit_origin_and_cannot_change_it(tmp_path, monkeypatc
     changed = asyncio.run(registry.execute("skill_manage", {"action": "patch", "origin": "user", "name": "SAMPLE",
                           "old_string": "\nCheck", "new_string": "\nSkip"}))
     assert "origins are fixed" in changed["error"]
-    assert store.raw_file("sample", "SKILL.md").count("Check") == 2
+    if another_workspace:
+        with pytest.raises(PermissionError):
+            store.raw_file("sample", "SKILL.md")
+    assert store.raw_file("sample", "SKILL.md", workspace=original).count("Check") == 2
 
 
 def test_an_origin_refusal_names_the_origin_that_works_for_that_skill(tmp_path, monkeypatch):
@@ -149,3 +154,27 @@ def test_a_learned_skill_patch_reports_how_often_the_text_matched(tmp_path, monk
     assert "found 0" in patch("text that is not there")
     assert "Skill file not found: automatic/references/notes.md" in patch("anything", "references/notes.md")
     assert "references/, templates/, scripts/ or assets/" in patch("anything", "notes.md")
+
+
+@pytest.mark.parametrize("origin", ["user", "auto"])
+def test_skill_manage_hints_after_oversize_writes_without_truncation(tmp_path, monkeypatch, origin):
+    monkeypatch.chdir(tmp_path)
+    store = SkillStore(tmp_path / "skills")
+    registry = ToolRegistry()
+    register_skill_tools(registry, store)
+    LearningStore(tmp_path / "learning.db").set_mode("review")
+
+    def manage(action, **args):
+        result = asyncio.run(registry.execute("skill_manage", {"origin": origin, "name": "notes",
+                                                               "action": action, **args}))
+        assert not result["error"], result["error"]
+        return json.loads(result["output"])
+
+    content = skill("notes") + "旧" * 6001 + "\n"
+    saved = manage("create", content=content)
+    assert "6,000" in saved["size_notice"] and "references/" in saved["size_notice"]
+    assert "旧" * 6001 in store.view("notes")
+    patched = manage("patch", old_string="旧" * 6001, new_string="新" * 6001)
+    assert "references/" in patched["size_notice"] and "新" * 6001 in store.view("notes")
+    short = manage("patch", old_string="新" * 6001, new_string="short")
+    assert "size_notice" not in short and "short" in store.view("notes")

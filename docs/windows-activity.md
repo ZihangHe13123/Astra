@@ -29,8 +29,8 @@ ten-minute windows. Windows and Mac share summary, vector indexing, and retrieva
 code. With default model settings, app names and window titles are sent to
 DeepSeek for summaries; dedicated `ASTRA_ACTIVITY_SUMMARY_MODEL`,
 `ASTRA_ACTIVITY_SUMMARY_BASE_URL`, and `ASTRA_ACTIVITY_SUMMARY_API_KEY` overrides
-apply. Defaults are `deepseek-flash` (V4.1 Flash) with thinking disabled and `DEEPSEEK_API_KEY`;
-interactive `LLM_MODEL` / `LLM_BASE_URL` / `LLM_API_KEY` do not affect summaries.
+apply. Summaries default to `deepseek-flash` with high reasoning effort and use
+`DEEPSEEK_API_KEY`. Interactive `LLM_MODEL` / `LLM_BASE_URL` / `LLM_API_KEY` do not affect summaries.
 This configuration is shared by macOS and Windows. Windows GGUF embeddings
 remain local. Start `.\scripts\embedding-control.bat` for semantic indexing. Missing
 embedding service defers indexing without losing recorded activity.

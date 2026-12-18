@@ -61,6 +61,7 @@ jobs:
           call astra.bat setup --gui --extra dev --extra documents
       - name: Shared client and desktop tests
         run: |
+          uv run --no-sync python -m pytest -q tests/test_quickjs_ptc.py
           npm --prefix ui-core test
           npm --prefix ui-gui test
           uv run --no-sync python -m pytest -q tests/test_gui_protocol.py tests/test_gui_history_index.py tests/test_history_append_index.py tests/test_gui_session_log.py tests/test_file_change_time.py tests/test_instance_lock.py tests/test_conversation_branches.py tests/test_response_versions.py tests/test_gui_response_branches.py tests/test_backend_peer_branches.py tests/test_gui_reasoning_history.py tests/test_gui_change_navigation.py

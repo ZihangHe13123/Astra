@@ -30,7 +30,7 @@ from ..tool_failure import ToolFailure
 from ..tool_execution import ExecutionFailure, ExecutionResult, OutsideContentResult, PartialResult, StateChanged
 from ..tracing import trace_span
 from .consequence import draft_approval_choices, shell_may_send_credentials
-from .disclosure import CORE_TOOLS, DISPATCH_TOOLS, LATER_CORE, SEARCH_TOOL, DisclosureResult, catalog, disclosure_mode
+from .disclosure import CODE_CONTROLS, CORE_TOOLS, DISPATCH_TOOLS, LATER_CORE, SEARCH_TOOL, DisclosureResult, catalog, disclosure_mode
 from .grants import DECISIONS, GrantLedger, granted_keys, request_keys, rule_key
 from .policy import VALID_RISKS, ToolPolicy, evaluate_for_dispatch, legacy_ask_denied, policy_call_scope
 from .access_scope import tool_access_scope
@@ -51,6 +51,13 @@ CompletionFinalizer = Callable[
     [dict[str, Any], dict[str, Any], str],
     None | Awaitable[None],
 ]
+
+# Inherited by nested calls and by the worker thread of a synchronous handler.
+# Check at actual entry, after any approval wait or queueing delay.
+ptc_scope_current: contextvars.ContextVar[Callable[[], bool] | None] = contextvars.ContextVar(
+    "ptc_scope_current", default=None
+)
+
 
 class PermissionArguments(dict[str, Any]):
     """Only backend preparation may provide a reduced, display-safe argument set."""
@@ -316,6 +323,11 @@ class ToolDef:
     # A later turn of the same full-mode conversation can need this tool, e.g. a wakeup.
     keep_in_full: bool = False
     unexpected_argument_hints: dict[str, str] | None = None
+    # Only the built-in shell can select the bounded argv path for this invocation.
+    shell_query: Callable[[dict], bool] | None = None
+    # Explicit opt-in for tool calls which may outlive a yielded run_code call.
+    # General read risk includes interactive control and delegation tools.
+    ptc_observation: bool = False
 
     @property
     def discoverable(self) -> bool:
@@ -1187,6 +1199,8 @@ class ToolRegistry:
             raise ValueError(f"max_retries requires an explicitly idempotent tool: '{tool.name}'")
         if tool.parallel_safe and (not tool.idempotent or tool.risk not in {"read", "network"}):
             raise ValueError("parallel_safe requires an idempotent read/network tool")
+        if tool.ptc_observation and tool.risk != "read":
+            raise ValueError("ptc_observation requires a read tool")
         if tool.risk not in VALID_RISKS:
             raise ValueError(f"Invalid risk '{tool.risk}' for tool '{tool.name}'")
         if tool.replay not in {"never", "safe"}:
@@ -1381,6 +1395,7 @@ class ToolRegistry:
             and tool is not None
             and tool.expose_by_default
             and name not in DISPATCH_TOOLS
+            and name not in CODE_CONTROLS
             and name not in (self.conversation_core if self.conversation_core is not None else self.core_names())
         )
 
@@ -2100,6 +2115,8 @@ class ToolRegistry:
 
                         def before_entry() -> ToolFailure | None:
                             call_policy.check(args)
+                            if (current := ptc_scope_current.get()) is not None and not current():
+                                return ToolFailure("approval_expired", "The PTC conversation, permissions or sandbox changed.", False)
                             if call_policy.review_current is not None and not call_policy.review_current():
                                 return ToolFailure("approval_expired", "The approval review consent or preferences changed.", False)
                             if approved_file is not None:

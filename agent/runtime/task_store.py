@@ -52,6 +52,37 @@ def _loads(value: str | None, fallback: Any = None) -> Any:
         return fallback
 
 
+def tool_outcome(step: dict) -> dict:
+    """Small, text-free receipt. A completed RPC can report a failed command."""
+    result = step.get("output")
+    # A replay keeps the preceding output until the replacement attempt finishes.
+    result = result if step["finished_at"] and isinstance(result, dict) else {}
+    receipt = {"attempt": step["attempt"], "status": step["status"], "started_at": step["started_at"],
+               "finished_at": step["finished_at"]}
+    execution = result.get("execution")
+    if isinstance(execution, dict):
+        if type(execution.get("exit_code")) is int:
+            receipt["exit_code"] = execution["exit_code"]
+        if execution.get("status") in ("completed", "cancelled", "timed_out", "running", "interrupted", "unknown"):
+            receipt["execution_status"] = execution["status"]
+    receipt["outcome"] = step["status"]
+    if result.get("not_executed"):
+        receipt["outcome"] = "not_started"
+    elif receipt.get("execution_status") in ("cancelled", "timed_out", "running", "interrupted", "unknown"):
+        receipt["outcome"] = receipt["execution_status"]
+    elif receipt.get("exit_code"):
+        receipt["outcome"] = "failed"
+    # Event.code also carries the command for some successful tools. Never copy that fallback.
+    if step["status"] == "failed":
+        args = step.get("input") or {}
+        code = result.get("code")
+        if not code or not isinstance(args, dict) or code in (args.get("command"), args.get("code")):
+            code = result.get("error_type")
+        if isinstance(code, str) and len(code) <= 64 and code.isascii() and code.isidentifier():
+            receipt["error_code"] = code
+    return receipt
+
+
 def task_db_path() -> Path:
     override = os.getenv("AGENT_TASK_DB", "").strip()
     if override:
@@ -327,6 +358,7 @@ class TaskStore:
         if invocation_id:
             invocation_digest = hashlib.sha256(invocation_id.encode("utf-8")).hexdigest()[:16]
             step_key = f"{step_key}:{invocation_digest}"
+        previous = None
         with self._lock, self._connection() as db:
             # 单事务原子 claim：查重 → 创建 running step → 判断执行权。
             # 旧实现把“查重”和“创建”拆在两个事务里，跨进程并发时两个执行者
@@ -354,6 +386,7 @@ class TaskStore:
                     )
                     replay_step_id = str(step["id"])
                     replay_attempt = int(step.get("attempt") or 1) + 1
+                    previous = tool_outcome(step)
                 elif step["status"] in {"running", "unknown"}:
                     return ToolClaim("uncertain", step["id"])
                 else:
@@ -384,9 +417,38 @@ class TaskStore:
                 event_key = f"step:{step_id}:started"
         self.append_event(run_id, event_key, event_kind, {
             "step_id": step_id, "kind": "tool", "name": name, "risk": risk,
-            "replay": replay,
+            "replay": replay, **({"previous": previous} if previous else {}),
         }, step_id=step_id)
         return ToolClaim("execute", step_id)
+
+    def prior_tool_attempts(self, run_id: str) -> dict[str, list[dict]]:
+        with self._lock, self._connection() as db:
+            rows = db.execute("""SELECT step_id, payload_json FROM task_events
+                                 WHERE run_id=? AND type='step_replayed' AND step_id IS NOT NULL
+                                 ORDER BY seq""", (run_id,)).fetchall()
+        attempts: dict[str, list[dict]] = {}
+        for row in rows:
+            previous = _loads(row["payload_json"], {}).get("previous")
+            if previous:
+                attempts.setdefault(row["step_id"], []).append(previous)
+        return attempts
+
+    def skill_review_runs(self, after: int | None = None, *, since="", scope="", library="") -> tuple[int, list[str]]:
+        """Read a bounded page of completed turns. Enabling review just takes the tail."""
+        with self._lock, self._connection() as db:
+            tail = db.execute("SELECT coalesce(max(id),0) FROM task_events").fetchone()[0]
+            if after is None or after >= tail:
+                return tail, []
+            rows = db.execute(
+                """SELECT e.id, e.run_id FROM task_events e JOIN task_runs r ON r.id=e.run_id
+                   WHERE e.id>? AND e.id<=? AND r.created_at>=?
+                   AND e.type IN ('task_completed','task_failed','task_cancelled')
+                   AND EXISTS (SELECT 1 FROM steps s WHERE s.run_id=e.run_id AND s.kind='llm'
+                       AND json_extract(s.input_json,'$.skill_scope.scope')=?
+                       AND json_extract(s.input_json,'$.skill_scope.library')=?)
+                   ORDER BY e.id LIMIT 16""", (after, tail, since, scope, library),
+            ).fetchall()
+        return (rows[-1]["id"] if len(rows) == 16 else tail), list(dict.fromkeys(r["run_id"] for r in rows))
 
     def tool_step_names(self, run_id: str) -> list[str]:
         """Names of every tool step recorded for a run, in order."""

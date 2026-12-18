@@ -391,3 +391,50 @@ def test_background_and_candidate_hooks_removed_from_runtime():
     source = (root / "agent/runtime/react.py").read_text()
     assert "learning_reminder(" not in source
     assert "lifecycle.end_request(" not in source
+
+
+def test_named_undo_restores_only_independent_files_and_ownership(learned, tmp_path):
+    save(learned, "debug-one", "Original A")
+    save(learned, "debug-two", "Original B")
+    learned.manage("write_file", "debug-one", file_path="references/note.md", content="keep this")
+    before_a = learned._snapshot("debug-one")
+    actions = [action("rewrite", name, content=skill(name, "Reviewed")) for name in ("debug-one", "debug-two")]
+    run = asyncio.run(SkillCurator(Model(actions), learned).review())
+    learned.manage("patch", "debug-two", old_string="Reviewed", new_string="Later B")
+    current_b = learned._snapshot("debug-two")
+    with pytest.raises(ValueError, match="Undo conflict"):
+        learned.undo(run["id"])
+    with pytest.raises(ValueError, match="workspace"):
+        learned.undo(run["id"], "debug-one", workspace=tmp_path / "other")
+    with pytest.raises(ValueError, match="Undo conflict"):
+        learned.undo(run["id"], "debug-two")
+    assert learned._snapshot("debug-one") == run["after"]["debug-one"]
+    learning = LearningStore(tmp_path / "learning.db")
+    output, error = asyncio.run(execute_learning_command(learning, learned.skills, ["undo", run["id"], "debug-one"]))
+    assert not error and "debug-one" in output
+    undone = learned.history(output.split()[-1])[0]
+    assert undone["after"] == {"debug-one": before_a}
+    assert learned._snapshot("debug-one") == before_a and learned._snapshot("debug-two") == current_b
+    assert learned.owned("debug-two", learned._state()) == current_b
+    assert learned._state()["skills"]["debug-one"] == run["state_before"]["skills"]["debug-one"]
+    with pytest.raises(ValueError, match="Undo conflict"):
+        learned.undo(run["id"], "debug-one")
+    learned.undo(undone["id"])
+    assert learned._snapshot("debug-one") == run["after"]["debug-one"]
+    assert learned._snapshot("debug-two") == current_b
+
+
+@pytest.mark.parametrize("old_link", [True, False])
+def test_named_undo_refuses_linked_revisions_in_either_direction(learned, old_link):
+    link = "[See other](skill://debug-two)"
+    save(learned, "debug-one", link if old_link else "Original")
+    save(learned, "debug-two")
+    actions = [action("rewrite", "debug-one", content=skill("debug-one", "Reviewed" if old_link else link)),
+               action("rewrite", "debug-two", content=skill("debug-two", "New approach"))]
+    run = asyncio.run(SkillCurator(Model(actions), learned).review())
+    for name in ("debug-one", "debug-two"):
+        with pytest.raises(ValueError, match="together"):
+            learned.undo(run["id"], name)
+    assert {name: learned._snapshot(name) for name in run["after"]} == run["after"]
+    learned.undo(run["id"])
+    assert {name: learned._snapshot(name) for name in run["before"]} == run["before"]

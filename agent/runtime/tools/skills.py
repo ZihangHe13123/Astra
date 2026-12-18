@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .. import review_sources
 from ..skills import BUILTIN_SKILL_NAMES, SkillStore
+from ..skill_provenance import skill_stamp
 from ..skill_learning import LearnedSkills
 from ..learning_evidence import evidence_messages
 from .registry import ToolDef, ToolRegistry, approval_justification_schema
@@ -25,25 +29,58 @@ def register_skill_tools(
 ) -> None:
     from ..skill_health import mark_problem, note_use
 
-    def _list() -> str:
-        return json.dumps({"skills": store.list(workspace=workspace())}, ensure_ascii=False, indent=2)
+    def read_workspace() -> Path:
+        # Workers share tool definitions with their parent but may run in another checkout.
+        context = review_sources.current_context()
+        return Path(context.workspace) if isinstance(context, review_sources.WorkerHistory) else workspace()
+
+    def _list(query: str = "") -> str:
+        query = query.strip().casefold()
+        items = store.list(workspace=read_workspace(), include_dormant=bool(query))
+        if query:
+            from ..wiki.pages import words
+
+            terms = words(query)
+            matches = []
+            for item in items:
+                text = f"{item['name']} {item['description']}".casefold()
+                score = len(terms & words(text))
+                if query in text or score:
+                    matches.append((query == item["name"], query in text, score, item["name"], item["description"]))
+            matches.sort(key=lambda match: match[:3], reverse=True)
+            items = [{"name": name, "description": description[:240]} for *_, name, description in matches[:8]]
+        return json.dumps({"skills": items}, ensure_ascii=False, indent=2)
 
     def _view(name: str, file_path: str = "SKILL.md") -> str:
         normalized = store._validate_name(name)
-        body = store.view(normalized, file_path)
+        root = read_workspace()
+        body = store.view(normalized, file_path, workspace=root)
+        call = review_sources.skill_dispatch()
         if normalized not in BUILTIN_SKILL_NAMES:
-            note_use(store, normalized, "read", workspace())
+            version = hashlib.sha256(body.encode()).hexdigest()
+            if call:
+                call.skill_read = skill_stamp(store.root, root, normalized, file_path, version)
+            else:
+                note_use(store, normalized, "read", root)
         if file_path != "SKILL.md" or normalized in BUILTIN_SKILL_NAMES:
             return body
         try:
-            changeable = LearnedSkills(store, recover=False).changeable(normalized, workspace=workspace())
+            changeable = LearnedSkills(store, recover=False).changeable(normalized, workspace=root)
         except Exception:  # noqa: BLE001
             changeable = False
         if changeable:
             line = f"[技能 {normalized} · 模型维护] 可用 skill_manage（origin=auto）修正已确认的错漏。"
         else:
             line = f"[技能 {normalized} · 用户维护] 未经用户授权不可修改，可提出修订建议。"
-        return f"{line}\n{body}"
+        extra = ""
+        if call and call.skill_task and call.skill_read and getattr(call.skill_task[0], "_learning_store", None):
+            from ..skill_review import Review
+            try:
+                extra = Review(call.skill_task[0]).display(call.skill_read)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                # An unavailable review source must not break the ordinary read.
+                pass
+        return f"{line}\n{extra}{body}"
 
     def _manage(
         action: str,
@@ -55,20 +92,35 @@ def register_skill_tools(
         category: str = "",
         origin: str = "auto",
         note: str = "",
+        issue_id: str = "",
     ) -> str:
         from ..learning import LearningStore
         from ..skill_provenance import automatic_names, read_learning_state
 
         name = store._validate_name(name)
         file_path = Path(file_path.replace("\\", "/")).as_posix()
+        root = read_workspace()
+        if not store.can_read(root):
+            raise PermissionError("Project skills are disabled until the project is trusted")
+        context = review_sources.current_context()
+        worker = context if isinstance(context, review_sources.WorkerHistory) else None
+        if action == "resolve":
+            from ..skill_review import Review
+            call = review_sources.skill_dispatch()
+            if not call or not call.skill_task:
+                raise ValueError("Resolve only a review flag shown in the current task.")
+            agent, run = call.skill_task
+            return json.dumps(Review(agent).resolve(run, name, issue_id, note.strip()), ensure_ascii=False)
         if action == "flag":
-            issue = mark_problem(store, name, note, file_path=file_path, session=session_id(), workspace=workspace())
+            issue = mark_problem(store, name, note, file_path=file_path,
+                                 session=worker.session_path if worker else session_id(), workspace=root)
             return json.dumps({"name": name, "issue_id": issue, "status": "flagged"})
         if origin not in {"auto", "user"}:
             raise ValueError("Skill origin must be auto or user")
         # A skill keeps the origin it was created with. A refusal names the
         # origin that works for this skill, so the model does not have to guess.
-        existing = next((item for item in store.list(workspace=workspace()) if item["name"] == name), None)
+        existing = next((item for item in store.list(workspace=root, include_dormant=True)
+                         if item["name"] == name), None)
         learned = (name in automatic_names(read_learning_state(store.root))
                    or bool(existing and existing["origin"] == "auto"))
         if existing and existing["origin"] == "builtin":
@@ -84,6 +136,8 @@ def register_skill_tools(
                        "change it. To edit it, call again with origin=auto; it stays a learned skill "
                        "that /learn review may revise.")
                 )
+            if action in {"patch", "write_file"} and existing is None:
+                raise ValueError("No visible installed skill with that name.")
             if action == "create":
                 result = store.create(name, content, category="user")
             elif action == "patch":
@@ -92,7 +146,7 @@ def register_skill_tools(
                 result = store.write_file(name, file_path, content)
             else:
                 raise ValueError("Unknown skill action")
-            note_use(store, name, "write", workspace())
+            note_use(store, name, "write", root)
             return json.dumps({**result, "origin": "user", "notice": "User-added skill; excluded from /learn review."}, ensure_ascii=False)
         if action in {"patch", "write_file"} and not learned:
             if existing is not None:
@@ -107,12 +161,13 @@ def register_skill_tools(
         if mode == "off":
             raise ValueError("Learning is off; use /learn mode review to enable saving skills")
         sources = [{"role": item["role"], "excerpt": item["content"][-600:]}
-                   for item in evidence_messages(messages())
+                   for item in evidence_messages(worker.messages if worker else messages())
                    if isinstance(item.get("content"), str)][-3:]
         result = LearnedSkills(store).manage(action, name, content=content, file_path=file_path,
                                              old_string=old_string, new_string=new_string,
-                                             source={"session_id": session_id(), "excerpts": sources}, workspace=workspace())
-        note_use(store, name, "write", workspace())
+                                             source={"session_id": worker.session_path if worker else session_id(),
+                                                     "excerpts": sources}, workspace=root)
+        note_use(store, name, "write", root)
         return json.dumps(result, ensure_ascii=False)
 
     def _create_project_verifier(name: str = "project-verifier") -> str:
@@ -164,16 +219,15 @@ def register_skill_tools(
 
     registry.register(ToolDef(
         name="skills_list",
-        description="List local procedural skills and their descriptions. Use before creating a new skill.",
-        parameters={"type": "object", "properties": {}},
+        description="Search active and dormant skills by task keywords before creating a skill or when the catalog misses. "
+                    "Returns up to eight matches. Omit query to list active skills.",
+        parameters={"type": "object", "properties": {"query": {"type": "string"}}},
         fn=_list,
         risk="read",
         approval="never",
         idempotent=True,
         group="skills",
-        # The same list is already in the prompt as <available-skills>; command
-        # workflows and delegates keep it through their explicit allowlists.
-        expose_by_default=False,
+        cache_results=False,
     ))
     registry.register(ToolDef(
         name="project_verifier_init",
@@ -192,7 +246,9 @@ def register_skill_tools(
     ))
     registry.register(ToolDef(
         name="skill_view",
-        description="Read SKILL.md or one supporting file from a local skill. Always read a target before patching it.",
+        description="Read SKILL.md or one supporting file. If the catalog misses or before creating a skill, "
+                    "use skills_list(query=task keywords) first. Find it via tool_search(family='skills') "
+                    "when deferred. Always read a target before patching it.",
         parameters={
             "type": "object",
             "properties": {
@@ -205,6 +261,7 @@ def register_skill_tools(
         risk="read",
         approval="never",
         idempotent=True,
+        cache_results=False,
         group="skills",
     ))
     registry.register(ToolDef(
@@ -238,7 +295,7 @@ def register_skill_tools(
         group="skills",
     ))
     def validate_manage(args: dict) -> None:
-        if args.get("action") != "flag" and not args.get("origin"):
+        if args.get("action") not in {"flag", "resolve"} and not args.get("origin"):
             raise ValueError("origin is required for creating or changing a skill")
         if args.get("action") == "flag" and not str(args.get("note") or "").strip():
             raise ValueError("flag needs a concrete problem in note")
@@ -257,14 +314,16 @@ def register_skill_tools(
             "type": "object",
             "properties": {
                 "action": {
-                    "type": "string", "enum": ["create", "patch", "write_file", "flag"],
+                    "type": "string", "enum": ["create", "patch", "write_file", "flag", "resolve"],
                     "description": (
                         "create: a new skill from a complete SKILL.md. patch: replace one exact text in a skill file. "
-                        "write_file: write a whole supporting file. flag: record a concrete problem for review."
+                        "write_file: write a whole supporting file. flag: record a concrete problem for review. "
+                        "resolve: close one false alarm shown by skill_view in this task, without editing the skill."
                     ),
                 },
                 "name": {"type": "string", "description": "Lowercase letters, digits and hyphens."},
-                "note": {"type": "string", "description": "For flag, describe the observed problem."},
+                "note": {"type": "string", "description": "For flag, the observed problem. For resolve, the verification result."},
+                "issue_id": {"type": "string", "description": "For resolve, use the displayed ID. Required if more than one was shown."},
                 "content": {
                     "type": "string",
                     "description": (

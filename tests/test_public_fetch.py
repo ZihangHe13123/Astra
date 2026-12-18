@@ -1,5 +1,6 @@
 import asyncio
 import gzip
+import json
 import socket
 import ssl
 
@@ -7,6 +8,7 @@ import httpx
 import pytest
 
 from agent.runtime.public_fetch import PageTLSContext, fetch_page_text, private_url_origins, resolve_page_target
+from agent.runtime.react import ReActAgent
 from agent.runtime.tools import web
 from agent.runtime.tools.registry import ToolRegistry
 
@@ -18,6 +20,42 @@ def test_unapproved_private_fetch_never_dispatches_even_without_a_handler(monkey
         result = await registry.execute("fetch_url", {"url": "http://127.0.0.1:1/private"})
         assert result["code"] == "approval_required" and result["not_executed"]
     asyncio.run(run())
+
+
+def test_concurrent_fetches_keep_approval_scoped_to_each_request(tmp_path, monkeypatch):
+    urls = ["https://allowed.test/page", "https://public.test/page", "https://denied.test/page"]
+    barrier = asyncio.Barrier(2)
+    seen = {}
+
+    async def classify(url):
+        return "" if url == urls[1] else "private"
+
+    async def decide(card):
+        return "once" if card["target"] == urls[0] else "deny"
+
+    async def page(client, url, **kwargs):
+        seen[url] = private_url_origins.get()
+        await asyncio.wait_for(barrier.wait(), 3)
+        return "page content"
+
+    monkeypatch.setattr(web, "_public_url_problem", classify)
+    monkeypatch.setattr(web, "fetch_page_text", page)
+    registry = ToolRegistry(artifact_dir=tmp_path)
+    registry.set_approval_handler(decide)
+    web.register_web_tools(registry, None)
+    agent = ReActAgent("test", object(), registry, tool_concurrency=3)
+
+    async def scenario():
+        results = await agent._execute_tool_calls([
+            {"id": str(i), "name": "fetch_url", "arguments": json.dumps({"url": url})}
+            for i, url in enumerate(urls)
+        ])
+        assert not results[0].get("error") and not results[1].get("error")
+        assert results[2]["code"] == "approval_denied"
+        assert seen == {urls[0]: {"https://allowed.test"}, urls[1]: set()}
+        assert not private_url_origins.get()
+
+    asyncio.run(scenario())
 
 
 def test_redirect_is_rejected_before_private_target_and_origin_grant_is_scoped():

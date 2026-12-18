@@ -531,7 +531,7 @@
   },
   {
     "command": "/skills",
-    "description": "list, inspect, or create local skills",
+    "description": "list, inspect, organize or create local skills",
     "group": "TOOLS",
     "id": "F20",
     "takes_args": true,
@@ -545,13 +545,69 @@
       {
         "command": "show",
         "description": "show a skill or supporting file",
-        "completion": "/skills show "
+        "completion": "/skills show ",
+        "argsRequired": true
       },
       {
         "command": "create",
         "description": "draft a skill together before saving",
         "completion": "/skills create ",
         "submitValue": "/skills create"
+      },
+      {
+        "command": "health",
+        "description": "inspect usage and skill issues",
+        "completion": "/skills health",
+        "submitValue": "/skills health",
+        "argsRequired": false
+      },
+      {
+        "command": "health --preview",
+        "description": "preview catalog size, files and dependencies",
+        "completion": "/skills health --preview",
+        "submitValue": "/skills health --preview"
+      },
+      {
+        "command": "feedback",
+        "description": "show skill reads and tool outcomes for a task ID from /tasks",
+        "completion": "/skills feedback ",
+        "argsRequired": true
+      },
+      {
+        "command": "flag",
+        "description": "record a possible problem without disabling the skill",
+        "completion": "/skills flag ",
+        "argsRequired": true
+      },
+      {
+        "command": "resolve",
+        "description": "resolve a recorded problem",
+        "completion": "/skills resolve ",
+        "argsRequired": true
+      },
+      {
+        "command": "dormant",
+        "description": "preview moving selected skills to search only",
+        "completion": "/skills dormant ",
+        "argsRequired": true
+      },
+      {
+        "command": "archive",
+        "description": "preview keeping selected skills in management only",
+        "completion": "/skills archive ",
+        "argsRequired": true
+      },
+      {
+        "command": "broken",
+        "description": "preview marking selected skills as confirmed failures",
+        "completion": "/skills broken ",
+        "argsRequired": true
+      },
+      {
+        "command": "restore",
+        "description": "check selected skills before restoring them to the catalog",
+        "completion": "/skills restore ",
+        "argsRequired": true
       }
     ]
   },
@@ -575,6 +631,12 @@
         "submitValue": "/learn review"
       },
       {
+        "command": "background",
+        "description": "inspect opt-in skill review, destination and limits",
+        "completion": "/learn background",
+        "submitValue": "/learn background"
+      },
+      {
         "command": "migrate",
         "description": "import historical automatic summaries; preserve user skills",
         "completion": "/learn migrate",
@@ -588,8 +650,9 @@
       },
       {
         "command": "undo",
-        "description": "restore a learning change by run ID",
-        "completion": "/learn undo "
+        "description": "restore a change by run ID, optionally naming an independent skill",
+        "completion": "/learn undo ",
+        "argsRequired": true
       },
       {
         "command": "mode",

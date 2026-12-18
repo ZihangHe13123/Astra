@@ -70,6 +70,10 @@ class Dispatch:
     tool: str
     call_id: str
     fact: LocalFact | None = None
+    file_stat: os.stat_result | None = None
+    file_page: tuple[int, int, bytes] | None = None
+    skill_read: dict | None = None
+    skill_task: tuple | None = None
 
 
 _current: ContextVar[Dispatch | None] = ContextVar("review_dispatch", default=None)
@@ -100,9 +104,18 @@ def executing(tool: str, call_id: str):
     try:
         if owner is not None:
             owner.fact = None
+            owner.file_stat = None
+            owner.file_page = None
+            owner.skill_read = None
         yield
     finally:
         _owner.reset(token)
+
+
+def skill_dispatch() -> Dispatch | None:
+    """Only the real tool owner can bind a skill receipt to a running task."""
+    call = _owner.get()
+    return call if call and call.skill_task else None
 
 
 def file_operation(tool: str, operation: str, workspace: Path, target: Path, handle=None) -> None:
@@ -112,11 +125,21 @@ def file_operation(tool: str, operation: str, workspace: Path, target: Path, han
     try:
         if target.resolve(strict=True) != target:
             return
-        if handle is not None and not os.path.samestat(os.fstat(handle.fileno()), target.stat()):
-            return
+        if handle is not None:
+            observed = os.fstat(handle.fileno())
+            if not os.path.samestat(observed, target.stat()):
+                return
+            call.file_stat = observed
     except (OSError, RuntimeError):
         return
     call.fact = LocalFact(tool, operation, workspace, target)
+
+
+def record_page(offset: int, data: bytearray) -> None:
+    """Pin bytes before line metadata or tool output limits change their representation."""
+    call = _owner.get()
+    if call and call.tool == "read_file" and call.file_stat and call.call_id.startswith("code:"):
+        call.file_page = (offset, len(data), hashlib.sha256(data).digest())
 
 
 def local_exit(context, result: dict) -> None:

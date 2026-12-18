@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import sysconfig
 
 
 def test_copied_backend_imports_without_source_checkout(tmp_path):
@@ -14,6 +15,7 @@ def test_copied_backend_imports_without_source_checkout(tmp_path):
     spec.loader.exec_module(module)
     target = tmp_path / "backend"
     module.copy_backend(root, target)
+    module.verify_quickjs(Path(sys.executable), target, Path(sysconfig.get_path("platlib")))
     home = tmp_path / "home"
     env = {key: value for key, value in os.environ.items()
            if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR"}}

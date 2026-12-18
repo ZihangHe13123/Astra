@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Collection
 from contextlib import closing
 from pathlib import Path
@@ -17,7 +18,9 @@ from urllib.parse import unquote
 from .instance_lock import InstanceAlreadyRunning, InstanceLock
 from .learning_scope import learning_scope, scope_key
 from .skill_learning import MAX_TREE_CHARS, LearnedSkills, _digest, _now
-from .skills import SkillStore
+from .skill_provenance import library_id
+from .skills import SkillStore, SkillTooLarge
+from .sqlite_snapshot import preview_sqlite
 
 logger = logging.getLogger(__name__)
 _LINK = re.compile(r"\[[^\]\n]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+['\"][^)]*['\"])?\)")
@@ -47,7 +50,7 @@ def _usage(learned: LearnedSkills) -> dict:
 
 
 def _update(store: SkillStore, name: str, change: Callable[[dict], None], workspace: Path | None = None) -> None:
-    if not store.read_allowed:
+    if not store.can_read(workspace):
         raise PermissionError("Project skills are disabled until the project is trusted")
     learned = LearnedSkills(store, recover=False)
     lock = InstanceLock(learned._state_path(learned.home / "usage.lock"))
@@ -87,19 +90,20 @@ def mark_problem(store: SkillStore, name: str, note: str, *, file_path: str = "S
     name = store._validate_name(name)
     if not note.strip() or len(note) > 500:
         raise ValueError("A skill problem needs a note of 1 to 500 characters.")
-    if not store.read_allowed or name not in {i["name"] for i in store.list(workspace=workspace, safe_paths=True) if i["origin"] != "builtin"}:
+    visible = store.list(workspace=workspace, safe_paths=True, include_dormant=True)
+    if name not in {i["name"] for i in visible if i["origin"] != "builtin"}:
         raise ValueError("Choose a visible installed skill.")
     target = store._target(name, file_path)
     if target.resolve() != target.absolute() or not target.is_file():
         raise ValueError("Choose a file in the selected skill.")
-    contents = store.view(name, file_path)
+    contents = store.view(name, file_path, workspace=workspace)
     issue = {"id": uuid.uuid4().hex[:12], "file": Path(file_path).as_posix(), "note": note.strip(),
              "digest": hashlib.sha256(contents.encode()).hexdigest(), "at": _now(), "session": session}
 
     def add(row: dict) -> None:
         flags = row.setdefault("flags", [])
         for flag in flags:
-            if all(flag[key] == issue[key] for key in ("file", "note", "digest")):
+            if not flag.get("review") and all(flag[key] == issue[key] for key in ("file", "note", "digest")):
                 issue["id"] = flag["id"]
                 return
         flags.append(issue)
@@ -142,7 +146,8 @@ def _missing(raw: str, document: Path, folder: Path, workspace: Path) -> bool:
     return bool(permitted) and not any(p.exists() for p in permitted)
 
 
-def _references(text: str, relative: str, folder: Path, workspace: Path, tools: Collection[str] | None) -> list[dict]:
+def _references(text: str, relative: str, folder: Path, workspace: Path, tools: Collection[str] | None,
+                references: set[str] | None = None) -> list[dict]:
     findings = []
     fence = ""
     for number, line in enumerate(text.splitlines(), 1):
@@ -158,130 +163,258 @@ def _references(text: str, relative: str, folder: Path, workspace: Path, tools: 
             continue
         for m in (*_LINK.finditer(line), *_CODE_PATH.finditer(line)):
             value = next(group for group in m.groups() if group)
+            if references is not None and (value.startswith("skill://") or
+                                           (not value.startswith(("#", "/", "~")) and ":" not in value)):
+                references.add(value)
             if _missing(value, folder / relative, folder, workspace):
                 findings.append({"kind": "missing_reference", "file": relative, "line": number, "value": value})
-        if tools is not None:
-            for m in _TOOL.finditer(line):
-                name = m[1] or m[2]
-                if name not in tools:
-                    findings.append({"kind": "missing_tool", "file": relative, "line": number, "value": name})
+        for m in _TOOL.finditer(line):
+            name = m[1] or m[2]
+            if references is not None:
+                references.add("tool://" + name)
+            if tools is not None and name not in tools:
+                findings.append({"kind": "missing_tool", "file": relative, "line": number, "value": name})
     return findings
 
 
-def _prior_reads(path: Path, identities: dict[str, str], usage: dict, scope: str) -> dict[str, tuple[int, str]]:
-    """Recover attributable, pre-ledger reads. Never create or migrate a task DB to inspect it."""
+def skill_dependencies(references: Collection[str]) -> set[str]:
+    result = set()
+    for ref in references:
+        path = unquote(ref.partition("#")[0])
+        if path.startswith("skill://"):
+            result.add(path.removeprefix("skill://").partition("/")[0])
+        elif path.startswith("../"):
+            parts = Path(path).parts
+            for i, part in enumerate(parts[1:], 1):
+                if part in {"SKILL.md", "references", "scripts", "templates", "assets"} and parts[i - 1] != "..":
+                    result.add(parts[i - 1])
+                    break
+    return result
+
+
+def document_dependencies(files: dict[str, str], folder: Path, workspace: Path) -> set[str]:
+    """Use the same Markdown links for proposed edits and saved revisions."""
+    refs: set[str] = set()
+    for path, text in files.items():
+        if path.lower().endswith(".md"):
+            _references(text, path, folder, workspace, None, refs)
+    return skill_dependencies(refs)
+
+
+def _task_reads(path: Path, names: set[str], usage: dict, scope: str, library: str,
+                 *, skipped: Counter[str] | None = None) -> dict[str, tuple[int, str]]:
+    """Count scoped tool receipts once, plus attributable reads from before the usage ledger."""
     counts: dict[str, tuple[int, str]] = {}
-    if not identities or not path.is_file() or path.resolve() != path.absolute():
+    if not names or not path.is_file():
+        return counts
+    if path.resolve() != path.absolute():
+        if skipped is not None:
+            skipped["redirected task history"] += 1
         return counts
     try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as db:
-            for name, finished, output in db.execute("""SELECT json_extract(input_json,'$.name'),finished_at,
-                    COALESCE(json_extract(output_json,'$.tool_output'),json_extract(output_json,'$.output'))
+        # Even mode=ro can create WAL sidecars. Isolate explicit previews without
+        # copying a live task database on every routine status check.
+        reader = (preview_sqlite(path.absolute()) if skipped is not None else
+                  closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)))
+        with reader as db:
+            if db is None:
+                return counts
+            seen = set()
+            for run, call, finished, stamp, name, output in db.execute("""
+                    SELECT run_id, COALESCE(NULLIF(json_extract(output_json,'$.id'),''),id), finished_at,
+                        json_extract(output_json,'$._skill_read'), json_extract(input_json,'$.name'),
+                        CASE WHEN json_type(output_json,'$._skill_read') IS NULL
+                            AND COALESCE(json_extract(input_json,'$.file_path'),'SKILL.md')='SKILL.md'
+                            THEN COALESCE(json_extract(output_json,'$.tool_output'),json_extract(output_json,'$.output')) END
                     FROM steps WHERE name='skill_view' AND kind='tool' AND status='completed' AND finished_at IS NOT NULL
-                    AND json_valid(input_json) AND json_valid(output_json)
-                    AND COALESCE(json_extract(input_json,'$.file_path'),'SKILL.md')='SKILL.md'"""):
-                if name not in identities or not isinstance(output, str) or not isinstance(finished, str):
-                    continue
-                cutoff = usage.get(name, {}).get("tracking_since")
-                if cutoff and finished >= cutoff:
-                    continue
-                # Older receipts may have a maintainer notice before the YAML document.
-                start = re.search(r"(?m)^---\r?$", output)
-                if not start:
-                    continue
-                body = output[start.start():].replace("\r\n", "\n")
-                end = body.find("\n---", 4)
-                if end < 0:
-                    continue
-                header = body[:end].splitlines()
-                if f"name: {name}" not in header:
-                    continue
-                if f"astra_learning_scope: {scope}" not in header and body.strip() != identities[name].strip():
+                    AND json_valid(input_json) AND json_valid(output_json) ORDER BY finished_at"""):
+                if stamp:
+                    read = json.loads(stamp)
+                    if read["scope"] != scope or read["library"] != library:
+                        continue
+                    name = read["name"]
+                    key = (run, call, name, read["file"], read["version"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                else:
+                    # Identical text alone cannot identify the workspace of a shared skill.
+                    cutoff = usage.get(name, {}).get("tracking_since")
+                    if not isinstance(output, str) or (cutoff and finished >= cutoff):
+                        continue
+                    if output.startswith("[技能 "):
+                        output = output.partition("\n")[2]
+                    try:
+                        header = SkillStore._frontmatter(output.replace("\r\n", "\n"))
+                    except ValueError:
+                        continue
+                    if header["name"] != name or header.get("astra_learning_scope") != scope:
+                        continue
+                if name not in names:
                     continue
                 n, last = counts.get(name, (0, ""))
                 counts[name] = (n + 1, max(last, finished))
     except (OSError, sqlite3.Error):
         logger.debug("Historical skill reads unavailable", exc_info=True)
+        if skipped is not None:
+            skipped["task history unavailable"] += 1
     return counts
+
+
+def _user_documents(folder: Path, details: bool) -> tuple[dict[str, str], dict[str, str]]:
+    """Read Markdown for link checks. Other assets need only a fingerprint."""
+    files, assets = {}, {}
+    size = 0
+    for document in sorted(folder.rglob("*" if details else "*.md")):
+        if document.resolve() != document.absolute():
+            raise ValueError("Redirected skill file")
+        if not document.is_file():
+            continue
+        size += document.stat().st_size
+        if size > MAX_TREE_CHARS:
+            raise SkillTooLarge("Skill exceeds inspection budget")
+        key = document.relative_to(folder).as_posix()
+        if document.suffix.lower() == ".md":
+            files[key] = document.read_text(encoding="utf-8")
+        else:
+            assets[key] = hashlib.sha256(document.read_bytes()).hexdigest()
+    return files, assets
 
 
 def health_report(store: SkillStore, workspace: Path | None = None, tools: Collection[str] | None = None,
                   *, automatic_only: bool = False, task_db: Path | None = None, only_name: str = "") -> list[dict]:
-    if not store.read_allowed:
-        return []
+    return inspect_skills(store, workspace, tools, automatic_only=automatic_only, task_db=task_db,
+                          only_name=only_name, details=False)[1]
+
+
+def inspect_skills(store: SkillStore, workspace: Path | None = None, tools: Collection[str] | None = None,
+                   *, automatic_only: bool = False, task_db: Path | None = None, only_name: str = "",
+                   details: bool = True, management: bool = False) -> tuple[list[dict], list[dict], Counter[str]]:
+    """Collect preview metadata only for explicit inventory requests, never for review prompts."""
+    skipped: Counter[str] = Counter()
+    if not store.can_read(workspace):
+        return [], [], Counter({"project not trusted": 1})
     workspace = Path(workspace or Path.cwd()).resolve()
     learned = LearnedSkills(store, recover=False)
     scope = scope_key(learning_scope(workspace))
-    state = learned._state()["skills"]
+    try:
+        state = learned._state()["skills"]
+    except (OSError, ValueError):
+        state = {}
+        skipped["ownership index unavailable"] += 1
     usage_unknown = False
     try:
         usage = _usage(learned)["scopes"].get(scope, {})
     except (OSError, ValueError):
         usage, usage_unknown = {}, True
-    installed = {i["name"]: i["origin"] for i in store.list(workspace=workspace, safe_paths=True) if i["origin"] != "builtin"}
+    catalog = store.list(workspace=workspace, safe_paths=True, skipped=skipped,
+                         include_dormant=automatic_only or not details, management=management)
+    installed = {i["name"]: i["origin"] for i in catalog if i["origin"] != "builtin"}
     for name, meta in state.items():
-        if isinstance(meta, dict) and meta.get("origin") == "auto" and meta.get("scope") == scope:
-            installed.setdefault(name, "auto")
+        if name in installed or not isinstance(meta, dict) or meta.get("origin") != "auto" or meta.get("scope") != scope:
+            continue
+        try:
+            if store._existing_skill_dir(name) is None:
+                installed[name] = "auto"
+        except (ValueError, OSError):
+            skipped["invalid recorded path"] += 1
     rows = []
-    identities = {}
+    inspected = set()
     for name, origin in installed.items():
         if only_name and name != only_name:
             continue
-        if (automatic_only and origin != "auto") or (origin == "auto" and state[name].get("scope") != scope):
+        meta = state.get(name)
+        if not isinstance(meta, dict):
+            meta = {}
+        if automatic_only and (origin != "auto" or meta.get("scope") != scope):
             continue
         record = usage.get(name, {})
         issues = []
+        extra = {}
+        references: set[str] | None = set() if details else None
         try:
             folder = store._existing_skill_dir(name)
             if folder is None or folder.resolve() != folder.absolute():
                 raise ValueError("Skill directory is absent or redirected")
+            assets = {}
             if origin == "auto":
                 files = learned._snapshot(name)
-                if _digest(files) != state[name].get("digest"):
+                digest = _digest(files)
+                if not meta.get("digest") or not meta.get("scope") or not isinstance(meta.get("sources"), list):
+                    issues.append({"kind": "incomplete_record", "file": "SKILL.md"})
+                elif digest != meta["digest"]:
                     issues.append({"kind": "external_change", "file": "SKILL.md"})
             else:
-                files = {}
-                size = 0
-                for document in sorted(folder.rglob("*.md")):
-                    if document.resolve() != document.absolute() or not document.is_file():
-                        continue
-                    size += document.stat().st_size
-                    if size > MAX_TREE_CHARS:
-                        raise ValueError("Skill exceeds inspection budget")
-                    files[document.relative_to(folder).as_posix()] = document.read_text(encoding="utf-8")
-            if "SKILL.md" in files:
-                identities[name] = files["SKILL.md"]
+                files, assets = _user_documents(folder, details)
+                digest = _digest({**files, **assets}) if details else ""
+            if "SKILL.md" not in files:
+                raise ValueError("Skill document is unavailable")
+            inspected.add(name)
+            if details:
+                body = files["SKILL.md"]
+                header = store._frontmatter(body)
+                steps = body.split("\n---", 1)[1].strip()
+                assets.update({path: hashlib.sha256(text.encode()).hexdigest()
+                               for path, text in files.items() if path != "SKILL.md"})
+                extra = {"digest": digest, "body_chars": len(steps),
+                         "attachments": assets,
+                         "scope": "local" if header.get("astra_learning_scope") or meta.get("scope") else "shared",
+                         "changeable": origin == "auto" and learned.changeable(name, workspace=workspace)}
             for flag in record.get("flags", []):
+                if flag.get("review"):
+                    continue  # Shown only by an explicit scoped skill_view.
                 body = files.get(flag["file"])
                 if body is None and origin != "auto":
                     target = store._target(name, flag["file"])
                     if target.is_file() and target.resolve() == target.absolute():
-                        body = store.view(name, flag["file"])
+                        body = store.view(name, flag["file"], workspace=workspace, management=management)
                 if body is None or hashlib.sha256(body.encode()).hexdigest() == flag["digest"]:
                     issues.append({"kind": "flag", "file": flag["file"], "value": flag["note"], "id": flag["id"]})
             for path, body in files.items():
                 if path.lower().endswith(".md"):
-                    issues.extend(_references(body, path, folder, workspace, tools))
+                    issues.extend(_references(body, path, folder, workspace, tools, references))
+            if references is not None:
+                extra["references"] = sorted(references)
+        except SkillTooLarge as exc:
+            issues.append({"kind": "over_budget", "file": "SKILL.md", "value": str(exc)})
         except (OSError, ValueError, RuntimeError) as exc:
             issues.append({"kind": "unavailable", "file": "SKILL.md", "value": str(exc)[:200]})
-        rows.append({"name": name, "origin": origin, "reads": record.get("reads", 0), "writes": record.get("writes", 0),
+        rows.append({**extra, "name": name, "origin": origin, "reads": record.get("reads", 0), "writes": record.get("writes", 0),
                      **({"usage_unavailable": True} if usage_unknown else {}),
+                     "tracking_since": record.get("tracking_since", ""), "last_write": record.get("last_write", ""),
                      "last_read": record.get("last_read", ""), "issues": issues})
-    history = _prior_reads(task_db or store.root.absolute().parent / "tasks.db", identities, usage, scope)
+    history = {} if management else _task_reads(
+        task_db or store.root.absolute().parent / "tasks.db", inspected, usage, scope, library_id(store.root),
+        skipped=skipped if details else None)
     for row in rows:
         count, last = history.get(row["name"], (0, ""))
         row["reads"] += count
         row["last_read"] = max(last, row["last_read"])
-    return sorted(rows, key=lambda r: (not any(i["kind"] == "flag" for i in r["issues"]), not bool(r["issues"]),
-                                       -r["reads"], r["name"]))
+    rows.sort(key=lambda r: (not any(i["kind"] == "flag" for i in r["issues"]), not bool(r["issues"]),
+                             -r["reads"], r["name"]))
+    return catalog, rows, skipped
 
 
 def format_health(rows: list[dict]) -> str:
     lines = [f"Skills inspected: {len(rows)}. With findings: {sum(bool(r['issues']) for r in rows)}."]
     for row in rows:
-        lines.append(f"{row['name']} [{row['origin']}] · reads {row['reads']} · writes {row['writes']}"
+        tracked = bool(row.get("tracking_since"))
+        reads = row["reads"] if tracked or row["reads"] else "unknown"
+        writes = row["writes"] if tracked or row["writes"] else "unknown"
+        lines.append(f"{row['name']} [{row['origin']}] · reads {reads} · writes {writes}"
                      + (f" · last read {row['last_read']}" if row["last_read"] else "")
-                     + (" · usage ledger unavailable" if row.get("usage_unavailable") else ""))
+                     + (f" · last write {row['last_write']}" if row.get("last_write") else "")
+                     + (" · usage ledger unavailable" if row.get("usage_unavailable") else
+                        f" · tracked since {row['tracking_since']}" if row.get("tracking_since") else
+                        " · history only" if row["reads"] else " · untracked"))
+        if "catalog_chars" in row:
+            maintenance = "model-maintainable" if row.get("changeable") else "protected"
+            lines.append(f"  {maintenance} · {row['catalog_chars']} catalog chars · {row['description']}")
+        if row.get("digest"):
+            lines.append(f"  {row['scope']} · version {row['digest'][:12]} · body {row['body_chars']} chars"
+                         + (f" · files: {', '.join(sorted(row['attachments']))}" if row["attachments"] else ""))
+            if row.get("references"):
+                lines.append("  References: " + ", ".join(row["references"]))
         for issue in row["issues"]:
             where = issue["file"] + (f":{issue['line']}" if "line" in issue else "")
             lines.append(f"  {where} · {issue['kind']} " + str(issue.get("value", ""))

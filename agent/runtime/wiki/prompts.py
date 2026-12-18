@@ -35,7 +35,7 @@ Each claim has a key such as c41, a date and a grade:
 - assistant: backed only by Astra's own words.
 
 Rules:
-- An update or retire targets exactly ONE existing catalog entry. Copy page, version and target together from its JSON address. version MUST be that page's CURRENT JSON integer. Never quote it, increment it, guess it or copy the version of a different page. Only Astra increments a version, after a successful update. Do not touch the same page twice in a batch. Do not target a new page from this batch.
+- Update or retire only a page shown in full under Related pages. Copy page, version and target together from its JSON address. version MUST be that page's CURRENT JSON integer. Never quote it, increment it, guess it or copy the version of a different page. Only Astra increments a version, after a successful update. Do not touch the same page twice in a batch. Do not target a new page from this batch.
 - Prefer updating the page that already covers a thing over creating a near-duplicate. Create a page only for a project, topic or environment part that has no page yet and has at least two claims or one important verified claim.
 - current lists how things are now. Newer verified claims replace older statements; move what they replace into history if it still explains something. External and assistant claims never override verified ones. When claims conflict and you cannot tell which is newer, put the conflict under open instead of choosing.
 - history is short dated lines of decisions and changes, oldest first. Drop lines that no longer explain anything.
@@ -44,7 +44,10 @@ Rules:
 - A page about one project has scope "project" and names that project; it may cite only claims from that project. Anything else has scope "global".
 - Keep each page short: title at most 40 characters, summary at most 160, the whole page under 4,000 characters. Write in Simplified Chinese; keep commands, paths, identifiers, version numbers and product names as they are.
 - Retire a page only when it was merged into another page or is entirely obsolete, and say why.
-- At most 8 operations. If nothing needs to change, answer with an empty list.
+- Account for every new claim ID. Cite it in a page, request the missing page body, or explicitly skip it. Keep one-off progress and routine logs out of the wiki. Never skip an important fact just because you ran out of space.
+- At most 8 page writes. Put the following non-writing entries in the same operations array. They do not consume write slots. Group IDs with the same reason or target:
+  {"op":"read","page":"p7","claims":["c41"]} for a relevant catalog entry whose body is missing. Do not draft its replacement or create a duplicate.
+  {"op":"skip","claims":["c42"],"reason":"low_value"} for duplicate, obsolete or low_value material. Use only these three reason codes.
 
 Answer with JSON only, no prose. The only top-level key is "operations", an array of objects.
 Use exactly these fields for each operation:

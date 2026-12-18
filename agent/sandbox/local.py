@@ -541,6 +541,28 @@ class LocalSandbox(Sandbox):
             if job is not None:
                 job.close()
 
+    async def _execute_query(self, argv: list[str], env: dict[str, str]) -> dict:
+        """Fixed system argv only, after the shell tool's host preflight and receipt."""
+        proc = await asyncio.create_subprocess_exec(
+            *argv, env=env, cwd=self.workdir, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **self._limit_kwargs(),
+        )
+        job = None
+        try:
+            job = await self._attach_windows_job(proc)
+            stdout, stderr = await self._communicate_streaming(proc)
+            output, error = self._decode_limited(stdout, stderr)
+            return {"output": output, "error": error, "exit_code": proc.returncode or 0,
+                    "environment": "windows" if sys.platform == "win32" else "posix",
+                    "artifact_path": self._preserve_output_artifact(stdout, stderr)}
+        except asyncio.TimeoutError as exc:
+            return self._time_limit_result(exc)
+        finally:
+            if proc.returncode is None:
+                await _stop_process_tree(proc)
+            if job is not None:
+                job.close()
+
     async def execute_shell(self, command: str, environment: str = "auto") -> dict:
         return await self.execute_shell_stream(command, environment=environment)
 

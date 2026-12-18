@@ -127,6 +127,8 @@ def test_code_keeps_question_and_plan_direct_but_excludes_nested_bindings():
     assert [item["function"]["name"] for item in result] == [
         "run_code",
         "ask_user_question",
+        "code_cancel",
+        "code_wait",
         "plan_update",
     ]
     code_desc = result[0]["function"]["parameters"]["properties"]["code"]["description"]
@@ -151,6 +153,8 @@ def test_code_keeps_request_local_tools_direct_and_excludes_nested_bindings():
 
     assert [item["function"]["name"] for item in result] == [
         "run_code",
+        "code_cancel",
+        "code_wait",
         "ephemeral_lookup",
     ]
     code_desc = result[0]["function"]["parameters"]["properties"]["code"]["description"]
@@ -308,6 +312,8 @@ def test_progressive_code_mode_restores_fallbacks_from_unrouted_groups():
 
     assert [item["function"]["name"] for item in result] == [
         "run_code",
+        "code_cancel",
+        "code_wait",
         "scoped_read",
         "activate_tool_group",
     ]
@@ -340,6 +346,8 @@ def test_code_mode_reload_invalidates_stable_schema_cache():
 
     assert [item["function"]["name"] for item in result] == [
         "run_code",
+        "code_cancel",
+        "code_wait",
         "scoped_read",
     ]
 

@@ -39,6 +39,8 @@ export type CommandMenuContext = {
 };
 
 const memoryCommand = commandCatalog.find(entry => entry.command === "/memory")!;
+const learnCommand = commandCatalog.find(entry => entry.command === "/learn")!;
+const skillsCommand = commandCatalog.find(entry => entry.command === "/skills")!;
 const sandboxCommand = commandCatalog.find(entry => entry.command === "/sandbox")!;
 const ptcCommand = commandCatalog.find(entry => entry.command === "/ptc")!;
 
@@ -64,7 +66,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/gallery", description: "open latest or numbered image search gallery", takesArgs: true, group: "TOOLS" },
   { command: "/doc", description: "view the latest or numbered document; /doc open uses the system app", takesArgs: true, group: "TOOLS" },
   { command: memoryCommand.command, description: memoryCommand.description, takesArgs: true, group: "TOOLS" },
-  { command: "/skills", description: "list, inspect, or create local skills", takesArgs: true, group: "TOOLS" },
+  { command: "/skills", description: skillsCommand.description, takesArgs: true, group: "TOOLS" },
   { command: "/learn", description: "discuss skill improvements, save, and undo changes", takesArgs: true, group: "TOOLS" },
   { command: "/tools", description: "list available tools", group: "TOOLS" },
   { command: "/browser", description: "show or release this session’s browser control", takesArgs: true, group: "TOOLS" },
@@ -347,23 +349,9 @@ function fuzzyMatch(value: string, query: string): boolean {
   return false;
 }
 
-const SKILL_SUBCOMMANDS: SlashCommandSuggestion[] = [
-  { command: "list", description: "list local skills", completion: "/skills list", submitValue: "/skills list", kind: "command" },
-  { command: "show", description: "show a skill or supporting file", completion: "/skills show ", kind: "command" },
-  { command: "create", description: "draft a skill together before saving", completion: "/skills create ", submitValue: "/skills create", kind: "command" },
-  { command: "health", description: "inspect usage and skill issues", completion: "/skills health", submitValue: "/skills health", kind: "command" },
-  { command: "flag", description: "record a problem with a skill", completion: "/skills flag ", kind: "command" },
-  { command: "resolve", description: "resolve a recorded problem", completion: "/skills resolve ", kind: "command" },
-];
+const SKILL_SUBCOMMANDS: SlashCommandSuggestion[] = skillsCommand.options.map(option => ({ ...option, kind: "command" }));
 
-const LEARN_SUBCOMMANDS: SlashCommandSuggestion[] = [
-  { command: "status", description: "show direct skill learning status", completion: "/learn status", submitValue: "/learn status", kind: "command" },
-  { command: "review", description: "discuss skill improvements and choose changes", completion: "/learn review", submitValue: "/learn review", kind: "command" },
-  { command: "migrate", description: "import historical automatic summaries; preserve user skills", completion: "/learn migrate", submitValue: "/learn migrate", kind: "command" },
-  { command: "history", description: "show changes and reasons", completion: "/learn history", submitValue: "/learn history", kind: "command" },
-  { command: "undo", description: "restore a learning change by run ID", completion: "/learn undo ", kind: "command" },
-  { command: "mode", description: "set off or review mode", completion: "/learn mode ", kind: "command" },
-];
+const LEARN_SUBCOMMANDS: SlashCommandSuggestion[] = learnCommand.options.map(option => ({ ...option, kind: "command" }));
 
 const SESSION_SUBCOMMANDS: SlashCommandSuggestion[] = [
   { command: "delete", description: "delete a saved session", completion: "/session delete ", kind: "session" },

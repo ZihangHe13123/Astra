@@ -31,6 +31,10 @@ or `/handoff --raw [notes]` for direct output. `/skills create --template <name>
 <description>` creates an empty template. Status, settings, history, undo and
 cancellation commands still execute directly.
 
+`/diagnostics --raw startup` compares the current Python sources in `agent/runtime`,
+`agent/cli` and `agent/sandbox` with their startup fingerprints. It also reports
+sandbox source changes separately. Use `/doctor --raw sandbox` for sandbox status.
+
 ## Edit feedback and skill health
 
 In a trusted workspace, Python and TypeScript edits can return new type errors to the next model
@@ -234,17 +238,45 @@ The old coding/chat commands are retired.
 
 The preference is saved as `ptc_mode` in `.astra/settings.json` and applies to
 conversations that have yet to send their first request. Existing conversations,
-including restored ones, keep the form they applied. Use `/reset` or open a new
-conversation to pick up the new preference. Switching models, `/reload code`
+including restored ones, keep the form they applied. To apply current settings
+without clearing history, use `/guidance refresh --now` while idle. This also
+refreshes project instructions and the skill catalog. Switching models, `/reload code`
 and `/vision-tiles` reapply the current conversation's tool list using the
 preference at that time.
 
-`run_code` supports Native (macOS Seatbelt or Linux and WSL2 bubblewrap),
-Docker, and host execution explicitly enabled with `RUN_CODE_ALLOW_HOST`.
-A failed Native launch returns an error within the selected sandbox. When
+With `/sandbox off` and `/ptc both` or `/ptc code`, a fresh conversation
+uses restricted QuickJS by default. Run `uv sync --locked` after upgrading.
+The JavaScript body runs in a disposable process with no direct filesystem,
+environment, subprocess, module or network API. Tools retain Local permissions
+and their own approvals. This is an engine boundary. Use Native or Docker when
+the tools themselves need OS isolation.
+
+```js
+const files = await Promise.all(["a.txt", "b.txt"].map(path => tools.read_file({path})))
+return files.map(text => text.length)
+```
+
+Await each tool or state call, either individually or through `Promise.all` for
+independent reads. An unused call never starts. If the program ends with requests
+in flight, check their effects before repeating any writes. Changing the sandbox
+while the model is responding or an approval is pending invalidates that dispatch.
+
+Use `await sleep(ms)`, `print` and JSON values. Temporary state uses `await store(key, value)`,
+`await load(key)`, `await keys()` and `await remove(key)`. With `yield_time_ms`, only
+independent reads and state queries are allowed. Collect with `code_wait` or
+`code_cancel`. The JS heap limit is 32 MiB, with a 2-second CPU budget and
+the normal program deadline including approvals.
+
+Native (macOS Seatbelt or Linux and WSL2 bubblewrap) and Docker keep Python.
+The explicit `RUN_CODE_ALLOW_HOST=1` opt-in keeps host Python with its inherited
+environment. Leave it unset for restricted JavaScript. If a sandbox change
+leaves the tool list in a different language, `/ptc status` shows both languages
+and `/guidance status` lists `tools` as pending. Switch back or apply
+`/guidance refresh --now` before using `run_code`. A failed launch never retries on
+another engine or backend. When
 `run_code` is unavailable, new conversations use `native`
 and `/ptc` explains why. A program calling a tool that returns an image receives
-an `[ImageResult]` error. Bar, Minimal and Writing use their fixed tool lists.
+an `[ImageResult]` error. Bar, Minimal and local modes use their fixed tool lists.
 WeChat and QQ follow the same conversation rules, and restricted QQ turns
 always use `native` because they have no `run_code`. Other open backends read the
 new preference the next time they start. The old `code_mode` setting is retired.

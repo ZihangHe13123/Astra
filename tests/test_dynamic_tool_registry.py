@@ -120,7 +120,7 @@ def test_manifest_env_exposes_opt_in_tools_and_hides_default_ones(monkeypatch):
 def test_rarely_used_tools_are_opt_in(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_TOOL_EXPOSE", raising=False)
     monkeypatch.delenv("AGENT_TOOL_HIDE", raising=False)
-    opt_in = {"conclave", "notebook_execute", "skills_list", "project_verifier_init",
+    opt_in = {"conclave", "notebook_execute", "project_verifier_init",
               "git_pull", "git_reset", "git_revert"}
 
     def build() -> ToolRegistry:
@@ -134,7 +134,7 @@ def test_rarely_used_tools_are_opt_in(tmp_path, monkeypatch):
     registry = build()
     assert opt_in <= set(registry.tool_names)
     assert not opt_in & visible_names(registry)
-    assert {"skill_view", "skill_manage", "git_status", "git_commit"} <= visible_names(registry)
+    assert {"skills_list", "skill_view", "skill_manage", "git_status", "git_commit"} <= visible_names(registry)
 
     monkeypatch.setenv("AGENT_TOOL_EXPOSE", ",".join(sorted(opt_in)))
     assert opt_in <= visible_names(build())

@@ -38,6 +38,15 @@ def skipped_ids(op, digest_ids):
     return keys
 
 
+def forgotten_refs(db):
+    """A forgotten page can have several source references and no single source_message_id."""
+    return {row[0] for row in db.execute(
+        "SELECT source_message_id FROM memory_records WHERE status='forgotten' AND source_message_id!='' "
+        "UNION ALL SELECT json_extract(c.value,'$.ref') FROM memory_records r, "
+        "json_each(r.metadata_json,'$.citations') c "
+        "WHERE r.kind='page' AND r.status='forgotten' AND c.type='object'")}
+
+
 def normalized(text):
     return " ".join(text.split())
 
@@ -184,6 +193,9 @@ def _scan(store, db, now, keys, *, only=None):
     candidates = defaultdict(list)
     hashes = {}
     recovery = {r["pass_id"] for r in db.execute("SELECT DISTINCT pass_id FROM wiki_recovery_items WHERE pass_id IS NOT NULL")}
+    parents = dict(db.execute(
+        "SELECT c.pass_id,c.parent FROM wiki_merge_coverage c JOIN wiki_passes p ON p.id=c.pass_id "
+        "WHERE c.parent IS NOT NULL AND p.status!='undone'"))
     for row in db.execute("SELECT id,digest_ids,operations,status FROM wiki_passes ORDER BY id"):
         ops = json.loads(row["operations"])
         state = row["status"]
@@ -220,8 +232,7 @@ def _scan(store, db, now, keys, *, only=None):
             report.heads[pid] = record
         else:
             historical.update(refs)
-    forgotten_refs = {r[0] for r in db.execute("SELECT source_message_id FROM memory_records "
-                                               "WHERE status='forgotten' AND source_message_id!=''")}
+    withdrawn_refs = forgotten_refs(db)
     dispositions = {r["claim_id"]: r["state"] for r in db.execute(
         "SELECT claim_id,state FROM wiki_recovery_items WHERE state IN ('recovered','duplicate','obsolete',"
         "'ignored','rolled_back') ORDER BY run_id")}
@@ -265,9 +276,10 @@ def _scan(store, db, now, keys, *, only=None):
             item.state = "expired"
         elif not row or not claim:
             item.state = "source_missing"
-        elif row["status"] != "merged" or row["pass_id"] != origin or claim.kind == "howto":
+        elif (row["status"] not in ("merged", "pending") or row["pass_id"] != parents.get(origin, origin)
+              or claim.kind == "howto"):
             item.state = "withdrawn"
-        elif any(r.ref in forgotten_refs or (r.ref or "").removeprefix("archive:") in forgotten_refs for r in claim.refs):
+        elif any(r.ref in withdrawn_refs or (r.ref or "").removeprefix("archive:") in withdrawn_refs for r in claim.refs):
             item.state = "forgotten"
         elif not head:
             item.state = "page_deleted" if page else "no_target"

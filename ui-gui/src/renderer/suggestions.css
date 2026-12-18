@@ -12,6 +12,19 @@
 .suggestion-summary b, .suggestion-count { color: var(--accent); font-size: var(--fs-small); font-weight: 600; white-space: nowrap; }
 .suggestion-summary b { margin-right: 9px; }
 .suggestion-content { padding: 0 10px 18px; overflow-wrap: anywhere; }
+.suggestion-outline img { max-width: 100%; }
+.suggestion-outline table { display: block; max-width: 100%; overflow-x: auto; }
+.suggestion-outline :not(.katex-display) > .katex { display: inline-block; max-width: 100%; overflow-x: auto; vertical-align: middle; }
+.suggestion-outline { line-height: 1.8; }
+.suggestion-outline h3 { margin: 1.6em 0 .65em; padding-top: 1em; border-top: 1px solid var(--line); font-size: var(--fs-title); }
+.suggestion-outline h3:first-child { margin-top: 0; }
+.suggestion-outline h4 { margin: 1.25em 0 .5em; font-size: var(--fs-body); font-weight: 600; }
+.suggestion-outline h3 + h4 { margin-top: 0; }
+.suggestion-outline ul { margin: 0; padding-left: 1.4em; }
+.suggestion-outline li { margin: .45em 0; }
+.suggestion-outline li::marker { color: var(--accent-2); }
+.suggestion-outline li > ul { margin: .5em 0; border-left: 2px solid var(--line); padding-left: 1em; list-style: none; }
+.suggestion-outline li li { margin: .25em 0; font-variant-numeric: tabular-nums; }
 .suggestion-actions { margin-top: 18px; display: flex; flex-wrap: wrap; gap: 6px; }
 .suggestion-actions button { font-size: var(--fs-ui); padding: 6px 10px; }
 .archive-status { display: inline-block; margin-right: 8px; padding: 1px 6px; background: var(--panel); border-radius: var(--r-1); }

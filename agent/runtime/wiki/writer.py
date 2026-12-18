@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from itertools import groupby
 from pathlib import Path
 import json
 import time
@@ -19,7 +21,9 @@ from ..memory_records import MemoryRecordRepository
 from ..review_routes import InvalidReviewOutput, ReviewRoute, review_http_client, send_bounded
 from ..usage import budget_exceeded
 from .common import compact, local_day
+from .coverage import Coverage, Supplement
 from .model import (
+    RETRYABLE_REFUSALS,
     Attempt,
     Retries,
     attempt_cost,
@@ -29,7 +33,9 @@ from .model import (
     response_attempt,
     transport_failure,
 )
-from .pages import PAGE_CHARS, _leaks, address, digest, stage1_stats, version_error
+from .pages import (
+    MAX_WRITES, PAGE_CHARS, MergeTooLarge, _leaks, address, digest, merge_tokens, rejected_cites, stage1_stats, version_error,
+)
 from .preferences import AuthorizedRoute, Paused, WikiPreferences
 from .prompts import DIGEST_PROMPT, MERGE_PROMPT, MERGE_REPAIR_PROMPT, VERSION_REPAIR_PROMPT
 from .source import Batch, JournalAdvanced, SessionSource, journal_grew
@@ -123,6 +129,7 @@ class WikiReply:
     items: list
     dropped: int
     keys: tuple[str, ...] = field(repr=False)
+    rejected: set[str] = field(default_factory=set)
 
 
 def _digest_claims(session, part, reply):
@@ -176,16 +183,30 @@ async def _io(function, *args, **kwargs):
 
 
 def digest_blocks(rows):
-    block, size = [], 0
-    for row in rows:
-        count = sum(c["kind"] != "howto" for c in json.loads(row["claims"]))
-        if block and (size + count > 80 or row.get("retry") != block[0].get("retry")):
+    """Keep each session digest intact and preserve the exact IDs of a previously attempted block."""
+    for retry, chunk in groupby(rows, key=lambda row: row.get("retry")):
+        if retry:
+            # Rows come back in database order. The retry identity uses the original request order.
+            yield sorted(chunk, key=lambda row: retry.index(row["id"]))
+            continue
+        groups = {}
+        for row in chunk:
+            claims = [c for c in json.loads(row["claims"]) if c["kind"] != "howto"]
+            if claims:
+                first = claims[0]  # A digest belongs to a single session.
+                key = first.get("workspace"), first.get("project")
+                groups.setdefault(key, []).append((row, len(claims)))
+        block, size, projects = [], 0, set()
+        for key, group in groups.items():
+            for row, count in group:
+                if block and (size + count > 80 or (key not in projects and len(projects) >= MAX_WRITES)):
+                    yield block
+                    block, size, projects = [], 0, set()
+                block.append(row)
+                size += count
+                projects.add(key)
+        if block:
             yield block
-            block, size = [], 0
-        block.append(row)
-        size += count
-    if block:
-        yield block
 
 
 class WikiScheduler:
@@ -246,7 +267,8 @@ class WikiScheduler:
             raise CredentialInInput
         return keys, headers, body
 
-    async def _ask(self, stage, run, system, text, field, reservation=None, *, single=False):
+    async def _ask(self, stage, run, system, text, field, reservation=None, *, single=False, supplement=None,
+                   claims=()):
         access = run.access
         route = access.route
         retry = Retries()
@@ -256,13 +278,13 @@ class WikiScheduler:
         async with client:
             while True:
                 await _io(run.check_request)
-                if run.recovery_id is not None and await _io(budget_exceeded):
+                if run.recovery_check is not None and await _io(budget_exceeded):
                     raise Paused("usage_budget")
                 keys, headers, body = await _io(self._packet, run, system, text)
                 day = local_day(self.clock())
                 held = reservation.remaining if reservation else 0
                 if not await _io(self.storage.reserve, stage, day, LIMIT[stage], self.clock(), held=held,
-                                 recovery_id=run.recovery_id):
+                                 recovery_id=run.recovery_id, supplement=supplement):
                     if previous_failure is not None and previous_failure.route_failure:
                         previous_failure.quota_limited = True
                         raise previous_failure
@@ -307,9 +329,15 @@ class WikiScheduler:
                 else:
                     await _io(run.check_request)
                 if result.items is not None:
-                    clean = [item for item in result.items if not contains_key(item, keys)]
+                    clean, rejected = [], set()
+                    for item in result.items:
+                        if not contains_key(item, keys):
+                            clean.append(item)
+                        elif claims:
+                            # Keep only IDs from this request. A filtered edit is not an omission.
+                            rejected.update(rejected_cites(item, claims))
                     run.accept_reply()
-                    return WikiReply(clean, len(result.items) - len(clean), keys)
+                    return WikiReply(clean, len(result.items) - len(clean), keys, rejected)
                 previous_failure = ModelFailure.from_attempt(result, keys)
                 wait = None if single else retry.next_delay(result)
                 if wait is None:
@@ -548,11 +576,13 @@ class WikiScheduler:
     async def _confirm_versions(self, run, snapshot, operations):
         """One short request can confirm addresses only. Never trust a replacement body."""
         checks, targets = {}, {}
-        for index, op in enumerate(operations[:8]):
+        for index, op in enumerate(operations[:MAX_WRITES]):
             if not isinstance(op, dict) or op.get("op") not in ("update", "retire"):
                 continue
             page = op.get("page")
             if not isinstance(page, str) or page not in snapshot.heads:
+                continue
+            if snapshot.wiki.presented is not None and page not in snapshot.wiki.presented:
                 continue
             prior = snapshot.heads[page].metadata["page"]
             error = version_error(op, prior)
@@ -621,6 +651,8 @@ class WikiScheduler:
         # cannot contain a placeholder that is still to be substituted.
         instructions, newline, answer = MERGE_REPAIR_PROMPT.rpartition("\n")
         suffix = instructions.replace("<<LINES>>", "\n".join(lines)) + newline + answer.replace("<<PREVIOUS>>", previous)
+        if merge_tokens(prompt + suffix) > run.access.input_limit:
+            return frozenset()
         try:
             repair = await self._ask("merge", run, MERGE_PROMPT, prompt + suffix, "operations")
         except ModelFailure:
@@ -641,6 +673,76 @@ class WikiScheduler:
             operations[i] = replacement
         return frozenset(i for i, _ in rejected)
 
+    async def _commit_merge(self, run, snapshot, block, today, number, started, prompt, reply, changed, coverage):
+        access = run.access
+        quota_limited = False
+        writes = coverage.writes(reply.items, snapshot)
+        diagnostics = await self._confirm_versions(run, snapshot, writes)
+        preview = await _io(snapshot.wiki.preview, writes, snapshot.new, today, number)
+        try:
+            repaired = await self._repair_overlong_operations(run, prompt, writes, preview)
+        except Paused as exc:
+            # A correction must never consume a valid sibling's result. A wholly
+            # rejected overlength block keeps its existing pending retry behavior.
+            if str(exc) != "merge_daily_limit" or (not coverage.parent and all("skipped" in edit for edit in preview)):
+                raise
+            repaired = frozenset()
+            quota_limited = True
+        _, log = await _io(
+            self.storage.apply_pass,
+            snapshot,
+            block,
+            writes,
+            model=access.key,
+            started=started,
+            finished=self.clock(),
+            still_allowed=access.still_allowed,
+            repaired=repaired,
+            diagnostics=diagnostics,
+            dropped_operations=reply.dropped,
+            rejected=reply.rejected,
+            coverage=coverage,
+        )
+        for item in log:
+            if "skipped" not in item:
+                previous = changed.get(item["page"])
+                action = {"create": "新", "update": "改", "retire": "停"}[item["op"]]
+                if previous and previous[1] == "新" and action == "改":
+                    action = "新"
+                changed[item["page"]] = (item["title"], action)
+        return quota_limited
+
+    async def _supplement(self, run, row, today, changed):
+        batch = Supplement(self, row)
+        if run.access.previous_authorization != batch.authorization:
+            await _io(batch.set_state, "authorization_changed")
+            return
+        # Bind sends, address confirmations, repairs and the final transaction to the same sources.
+        guarded = replace(run, recovery_check=batch.validate)
+        try:
+            _, keys = await _io(run.credentials)
+            snapshot = await _io(batch.prepare, keys)
+            number = (await _io(self.storage.history, 1))[0]["id"] + 1
+            prompt = await _io(snapshot.wiki.prompt, today, number, snapshot.new,
+                               requested=batch.requested, input_limit=run.access.input_limit)
+            started = self.clock()
+            reply = await self._ask("merge", guarded, MERGE_PROMPT, prompt, "operations",
+                                    single=True, supplement=batch.parent, claims={c.id for c in snapshot.new})
+            run.answered = True
+            await self._commit_merge(guarded, snapshot, batch.block, today, number, started, prompt, reply, changed, batch)
+        except MergeTooLarge:
+            await _io(batch.set_state, "merge_input_limit")
+        except Paused as exc:
+            if str(exc) in {"merge_daily_limit", "usage_budget"}:
+                raise
+            await _io(batch.set_state, str(exc))
+        except ModelFailure as exc:
+            # An explicit refusal can wait for the regular merge cooldown. Never
+            # requeue an ambiguous transport failure or an unusable model answer.
+            await _io(batch.set_state, "pending" if exc.http in RETRYABLE_REFUSALS else "model_error")
+            if exc.route_failure:
+                raise
+
     async def _merge(self, run, manual, today, busy_generation):
         access = run.access
         if self.busy or self._busy_generation != busy_generation:
@@ -649,19 +751,24 @@ class WikiScheduler:
         if not manual and self.clock() - self.last_busy < 600:
             return
         pending = await _io(self.storage.pending_for_merge, access.key)
-        if not pending or (
+        supplements = await _io(self.storage.supplements, pending_only=True)
+        if pending and (
             not manual
             and not any(row["retry"] for row in pending)
             and len(pending) < 5
             and (await _io(self.storage.summary, today))["last_success"] == today
         ):
+            pending = []
+        if not pending and not supplements:
             return
         changed = {}
         deferred: list[MergeFailure] = []
         terminal = None
         quota_limited = False
         try:
-            for block in await _io(lambda: list(digest_blocks(pending))):
+            blocks = await _io(lambda: deque(digest_blocks(pending)))
+            while blocks:
+                block = blocks.popleft()
                 if self.busy or self._busy_generation != busy_generation:
                     run.interrupted = True
                     break
@@ -679,8 +786,18 @@ class WikiScheduler:
                 history = await _io(self.storage.history, 1)
                 number = history[0]["id"] + 1 if history else 1
                 try:
-                    prompt = await _io(snapshot.wiki.prompt, today, number, snapshot.new)
-                    reply = await self._ask("merge", run, MERGE_PROMPT, prompt, "operations")
+                    prompt = await _io(snapshot.wiki.prompt, today, number, snapshot.new,
+                                       input_limit=access.input_limit)
+                    reply = await self._ask("merge", run, MERGE_PROMPT, prompt, "operations",
+                                            claims={c.id for c in snapshot.new})
+                except MergeTooLarge:
+                    if len(block) > 1 and not block[0].get("retry"):
+                        middle = len(block) // 2
+                        blocks.appendleft(block[middle:])
+                        blocks.appendleft(block[:middle])
+                    else:
+                        self.pause = "merge_input_limit"
+                    continue
                 except ModelFailure as exc:
                     failure = MergeFailure(block, started, self.clock(), exc)
                     if exc.deferred:
@@ -690,37 +807,9 @@ class WikiScheduler:
                             continue
                     terminal = failure
                     break
-                diagnostics = await self._confirm_versions(run, snapshot, reply.items)
-                preview = await _io(snapshot.wiki.preview, reply.items, snapshot.new, today, number)
-                try:
-                    repaired = await self._repair_overlong_operations(run, prompt, reply.items, preview)
-                except Paused as exc:
-                    # A correction must never consume a valid sibling's result. A wholly
-                    # rejected overlength block keeps its existing pending retry behavior.
-                    if str(exc) != "merge_daily_limit" or all("skipped" in edit for edit in preview):
-                        raise
-                    repaired = frozenset()
-                    quota_limited = True
-                _, log = await _io(
-                    self.storage.apply_pass,
-                    snapshot,
-                    block,
-                    reply.items,
-                    model=access.key,
-                    started=started,
-                    finished=self.clock(),
-                    still_allowed=access.still_allowed,
-                    repaired=repaired,
-                    diagnostics=diagnostics,
-                    dropped_operations=reply.dropped,
-                )
-                for item in log:
-                    if "skipped" not in item:
-                        previous = changed.get(item["page"])
-                        action = {"create": "新", "update": "改", "retire": "停"}[item["op"]]
-                        if previous and previous[1] == "新" and action == "改":
-                            action = "新"
-                        changed[item["page"]] = (item["title"], action)
+                quota_limited |= await self._commit_merge(
+                    run, snapshot, block, today, number, started, prompt, reply, changed,
+                    Coverage(access.previous_authorization))
             if run.can_classify_deferred:
                 for failure in deferred:
                     await self._record_merge_failure(run, failure, backoff=False)
@@ -735,6 +824,15 @@ class WikiScheduler:
                 raise deferred[-1].error
             if quota_limited:
                 raise Paused("merge_daily_limit")
+            # Only work queued before this scan is eligible. Fresh digests keep priority.
+            for row in supplements:
+                if self.busy or self._busy_generation != busy_generation:
+                    run.interrupted = True
+                    break
+                if await _io(self.storage.available, "merge", local_day(self.clock()), LIMIT["merge"]) <= 0:
+                    raise Paused("merge_daily_limit")
+                await _io(access.still_allowed)
+                await self._supplement(run, row, today, changed)
         finally:
             self._notify_pages(changed)
 

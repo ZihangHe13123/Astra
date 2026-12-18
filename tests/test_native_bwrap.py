@@ -482,6 +482,12 @@ await asyncio.sleep(30)
     assert not (root / "host-fallback").exists()
 
 
+def test_bwrap_warm_continuation_and_state_stay_in_native(native, monkeypatch):
+    from test_code_continuations import verify_native_continuation
+
+    verify_native_continuation(native, registry(native), monkeypatch)
+
+
 def test_bwrap_ptc_does_not_mix_child_stderr_with_the_result(ptc):
     result = call(ptc, "run_code", description="Write synthetic child stderr", code="""
 import subprocess, sys

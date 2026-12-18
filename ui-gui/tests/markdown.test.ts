@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type { Code } from "mdast";
 import { Markdown } from "../src/renderer/markdown.js";
+import { suggestionMarkdown } from "../src/renderer/suggestion-markdown.js";
 import { MAX_HIGHLIGHT_CHARS, remarkCodeMetadata } from "../src/renderer/code-markdown.js";
 
 const render = (text: string) => renderToStaticMarkup(React.createElement(Markdown, { text, fail() {} }));
@@ -20,6 +21,38 @@ test("shared rich Markdown retains GFM, escaped HTML, and existing link restrict
   assert.match(html, /<h1>标题<\/h1>/); assert.match(html, /<strong>粗体<\/strong>/);
   assert.match(html, /<del>旧文<\/del>/); assert.match(html, /<table>/); assert.match(html, /type="checkbox"/);
   assert.doesNotMatch(html, /<script|href="javascript:/i);
+});
+
+test("suggestion outlines keep sections, items and indented details apart from ordinary Markdown", () => {
+  const outline = "一、比较费用\n1）按次计费\n· 估算成本\n  读取 $4/MTok；写入 $5。\n· 核对来源";
+  const other = "普通段落\n· 保留原文\n\n1. **现有列表**\n2. 第二项\n\n```text\n" + outline + "\n```";
+  assert.equal(suggestionMarkdown(other), other);
+  const formatted = "一、已有格式\n· **重要**\n· `示例`";
+  assert.equal(suggestionMarkdown(formatted), formatted);
+  const html = render(suggestionMarkdown(outline + "\n\n" + other));
+  assert.ok(html.includes("<h3>一、比较费用</h3>"));
+  assert.ok(html.includes("<h4>1）按次计费</h4>"));
+  assert.ok(html.includes("<li>读取 $4/MTok；写入 $5。</li>"));
+  assert.ok(html.includes("<li>核对来源</li>"));
+  assert.ok(html.includes("<strong>现有列表</strong>"));
+});
+
+test("suggestion prices do not swallow adjacent math or change formula rendering elsewhere", () => {
+  const formula = "$2^n，n为正整数$";
+  const prices = "一、报价\n· 估价\n  命中 $0.036；\n  冷启动 $0.17–0.21（按时长）；\n  另一档 $0.01，另计。\n· 读 $4/MTok；写 $5（1.25×）；命中 $0.20。";
+  const html = render(suggestionMarkdown(prices + "公式 " + formula + " 和 $1，2，3$、$2^2$4。"));
+  for (const amount of ["$0.036", "$0.17–0.21", "$0.01", "$4/MTok", "$5", "$0.20"]) assert.ok(html.includes(amount));
+  for (const source of ["2^n，n为正整数", "1，2，3", "2^2"]) {
+    assert.ok(html.includes(`<annotation encoding="application/x-tex">${source}</annotation>`));
+  }
+  assert.ok(render(formula).includes('class="katex"'));
+});
+
+test("indented math in suggestions keeps its original body", () => {
+  for (const formula of ["$x+\n  y$", "$$\n  2x+1=3\n  $$", "\\[\n  2x+1=3\n  \\]", "\\begin{aligned}\n  x &= 1\n  \\end{aligned}"]) {
+    const source = "一、推导\n· 化简\n  " + formula;
+    assert.equal(render(suggestionMarkdown(source)), render(source));
+  }
 });
 
 test("explicit language code is highlighted while quotes and HTML remain text", () => {

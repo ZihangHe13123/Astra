@@ -7,4 +7,5 @@ packaging>=24.2
 Pillow>=11.0
 python-dotenv>=1.0
 PyYAML>=6.0
+quickjs-ng==0.18.0.2
 regex>=2024.11.6

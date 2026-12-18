@@ -22,7 +22,7 @@ from agent.sandbox.native import NativeSandbox
 from agent.sandbox.native_job import DarwinProcesses
 from agent.sandbox.native_ptc import start_native_ptc
 from test_code_mode import WORKSPACE_IMPORT_PROBE, write_shadow_modules
-from test_native_seatbelt import native_fixture as native_fixture
+from test_native_seatbelt import native_fixture as native_fixture, registry_for
 
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="real macOS Seatbelt PTC")
@@ -45,6 +45,12 @@ def ptc(native, tmp_path, monkeypatch):
 
 def _run(registry, code, **kwargs):
     return registry.execute("run_code", {"code": code, "description": "Run isolated PTC fixture", **kwargs})
+
+
+def test_seatbelt_warm_continuation_and_state_stay_in_native(native, monkeypatch):
+    from test_code_continuations import verify_native_continuation
+
+    verify_native_continuation(native, registry_for(native), monkeypatch)
 
 
 def test_seatbelt_ptc_reads_workspace_files_in_parallel(native, ptc):

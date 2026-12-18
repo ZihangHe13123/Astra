@@ -64,14 +64,14 @@ def test_schema_and_boundary_validation_share_loaded_limits(tmp_path):
     asyncio.run(scenario())
 
 
-def test_runtime_identity_is_frozen_but_disk_change_is_visible(monkeypatch):
+def test_runtime_identity_is_frozen_but_disk_change_is_visible(monkeypatch, tmp_path):
     original = identity_module.runtime_identity(compare_disk=True)
-    monkeypatch.setattr(identity_module, "_source_digest", lambda: "changed-on-disk")
+    monkeypatch.setattr(identity_module, "_ROOT", tmp_path)
     changed = identity_module.runtime_identity(compare_disk=True)
     assert changed["source_sha256"] == original["source_sha256"]
     assert changed["run_id"] == original["run_id"]
     assert changed["source_changed"] is True
-    assert changed["disk_source_sha256"] == "changed-on-disk"
+    assert changed["disk_source_sha256"] != original["disk_source_sha256"]
     assert changed["execution_limits"]["poll_max_ms"] == POLL_MAX_MS
     changed["execution_limits"]["poll_max_ms"] = 1
     assert identity_module.runtime_identity()["execution_limits"]["poll_max_ms"] == POLL_MAX_MS

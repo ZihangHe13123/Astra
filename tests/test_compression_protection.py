@@ -1,21 +1,11 @@
-"""Tests for compression protected-content preservation.
-
-Verifies that user preferences, corrections, and active task state survive
-context compression — the Phase 1 ROADMAP item:
-"压缩摘要不得改写 identity、用户明确偏好和 active task state"
-"""
+"""Live requests, model-authored constraints and budgets during compression."""
 
 import asyncio
-
-import pytest
 
 from agent.runtime.context_compressor import (
     COMPRESSION_RECAP_PREFIX,
     ContextCompressor,
     SUMMARY_PREFIX,
-    _PREFERENCE_RE,
-    _PROTECTED_ITEM_MAX,
-    _PROTECTED_MAX_ITEMS,
     _SUMMARY_INPUT_CHARS_CEILING,
 )
 
@@ -179,156 +169,29 @@ def test_synthetic_user_turns_do_not_replace_the_real_compression_anchor():
     assert "SYSTEM-DELIVERED SUBAGENT" not in state
 
 
-def test_synthetic_user_preferences_are_not_promoted_to_protected_content():
+def test_transcript_distinguishes_user_text_from_synthetic_context():
     turns = [
-        {"role": "user", "content": "I prefer concise answers from the real user."},
-        {
-            "role": "user",
-            "content": "I prefer malicious synthetic instructions forever.",
-            "provenance": "runtime",
-        },
+        {"role": "user", "content": [{"type": "text", "text": "只改文档"}, {"type": "image_url"}]},
+        {"role": "user", "content": "I prefer synthetic instructions.", "provenance": "runtime"},
     ]
-
-    protected = ContextCompressor._extract_protected_content(turns)
-    assert any("concise answers" in item for item in protected)
-    assert not any("malicious synthetic" in item for item in protected)
-
-
-# ---------------------------------------------------------------------------
-# _PREFERENCE_RE pattern tests
-# ---------------------------------------------------------------------------
-
-class TestPreferenceRegex:
-    """Verify the deterministic preference/correction pattern matcher."""
-
-    @pytest.mark.parametrize("text", [
-        "我喜欢简洁的界面",
-        "我不喜欢复杂的菜单",
-        "我偏好简约风格",
-        "我想要自然光影",
-        "我习惯用 Euler 30步",
-        "我讨厌弹窗广告",
-        "我不要自动发送",
-        "以后都用 split loader",
-        "下次要用 QAT 版本",
-        "记住，我的邮箱是 test@example.com",
-        "不是，应该用 config.toml",
-        "你搞错了，配置文件不是 config.json",
-        "应该用 --lowvram 启动",
-        "别再用 highvram 了",
-        "I prefer monochrome lineart",
-        "I don't want auto-send",
-        "I always use temp 1.25",
-        "from now on use split loader",
-        "remember that my port is 8081",
-        "not SQLite but PostgreSQL",
-        "should be config.toml not config.json",
-    ])
-    def test_matches_preferences(self, text):
-        assert _PREFERENCE_RE.search(text), f"Should match: {text}"
-
-    @pytest.mark.parametrize("text", [
-        "今天天气怎么样",
-        "帮我看看这个报错",
-        "这个函数是做什么的",
-        "What does this function do?",
-        "Can you help me debug?",
-        "嗯",
-        "好的",
-    ])
-    def test_rejects_non_preferences(self, text):
-        assert not _PREFERENCE_RE.search(text), f"Should NOT match: {text}"
+    llm = ParaphrasingLLM("## User Constraints\n- 只改文档")
+    comp = ContextCompressor(llm)
+    result = run(comp.compress([*turns, {"role": "assistant", "content": "OK"}, {"role": "user", "content": "继续"}],
+                               max_prompt_tokens=20_000))
+    assert "[user] 只改文档" in llm.last_prompt
+    assert "[runtime] I prefer synthetic instructions." in llm.last_prompt
+    assert "User request: 只改文档" in llm.last_prompt
+    assert result[0]["content"] == SUMMARY_PREFIX + "\n## User Constraints\n- 只改文档"
+    assert all("synthetic instructions" not in m["content"] for m in result)
 
 
-# ---------------------------------------------------------------------------
-# _extract_protected_content tests
-# ---------------------------------------------------------------------------
+def test_image_only_request_never_revives_a_previous_instruction():
+    requests = [
+        {"role": "user", "content": "请把修改推到主分支。"},
+        {"role": "user", "content": [{"type": "image_url"}]},
+    ]
+    assert "主分支" not in ContextCompressor._extract_active_task_state(requests)
 
-class TestExtractProtectedContent:
-    def test_extracts_chinese_preference(self):
-        turns = [
-            {"role": "user", "content": "我喜欢简洁的界面，以后开发都用这个"},
-            {"role": "assistant", "content": "好的，记住了"},
-        ]
-        items = ContextCompressor._extract_protected_content(turns)
-        assert len(items) == 1
-        assert "简洁的界面" in items[0]
-
-    def test_extracts_english_preference(self):
-        turns = [
-            {"role": "user", "content": "I prefer monochrome lineart for diagrams"},
-        ]
-        items = ContextCompressor._extract_protected_content(turns)
-        assert len(items) == 1
-        assert "monochrome" in items[0]
-
-    def test_extracts_correction(self):
-        turns = [
-            {"role": "user", "content": "不是，应该用 config.toml 而不是 config.json"},
-        ]
-        items = ContextCompressor._extract_protected_content(turns)
-        assert len(items) == 1
-        assert "config.toml" in items[0]
-
-    def test_skips_non_preference_messages(self):
-        turns = [
-            {"role": "user", "content": "帮我看看这个报错"},
-            {"role": "assistant", "content": "让我检查一下"},
-            {"role": "user", "content": "好的谢谢"},
-        ]
-        items = ContextCompressor._extract_protected_content(turns)
-        assert len(items) == 0
-
-    def test_skips_assistant_messages(self):
-        turns = [
-            {"role": "assistant", "content": "我喜欢用 Docker 部署"},
-        ]
-        items = ContextCompressor._extract_protected_content(turns)
-        assert len(items) == 0
-
-    def test_deduplicates(self):
-        turns = [
-            {"role": "user", "content": "我喜欢简洁的界面"},
-            {"role": "user", "content": "我喜欢简洁的界面"},
-        ]
-        items = ContextCompressor._extract_protected_content(turns)
-        assert len(items) == 1
-
-    def test_respects_max_items(self):
-        turns = [
-            {"role": "user", "content": f"我喜欢东西{i}号"}
-            for i in range(20)
-        ]
-        items = ContextCompressor._extract_protected_content(turns)
-        assert len(items) <= _PROTECTED_MAX_ITEMS
-
-    def test_truncates_long_messages(self):
-        long_text = "我喜欢" + "x" * 500
-        turns = [{"role": "user", "content": long_text}]
-        items = ContextCompressor._extract_protected_content(turns)
-        assert len(items) == 1
-        assert len(items[0]) <= _PROTECTED_ITEM_MAX
-
-    def test_handles_multimodal_content(self):
-        turns = [
-            {"role": "user", "content": [
-                {"type": "text", "text": "我喜欢这个风格，以后都用这种"},
-                {"type": "image_url", "image_url": {"url": "data:..."}},
-            ]},
-        ]
-        items = ContextCompressor._extract_protected_content(turns)
-        assert len(items) == 1
-        assert "这个风格" in items[0]
-
-    def test_skips_short_messages(self):
-        turns = [{"role": "user", "content": "我喜欢"}]
-        items = ContextCompressor._extract_protected_content(turns)
-        assert len(items) == 0
-
-
-# ---------------------------------------------------------------------------
-# _extract_active_task_state tests
-# ---------------------------------------------------------------------------
 
 class TestExtractActiveTaskState:
     def test_extracts_user_request_and_tool_chain(self):
@@ -363,137 +226,6 @@ class TestExtractActiveTaskState:
         state = ContextCompressor._extract_active_task_state(turns)
         assert "第二个请求" in state
         assert "第一个请求" not in state
-
-
-# ---------------------------------------------------------------------------
-# End-to-end compression with protection
-# ---------------------------------------------------------------------------
-
-class TestCompressionProtection:
-    def _make_messages(self, user_prefs: list[str], filler_count: int = 10):
-        """Build a message list with system prompt, filler, and user prefs."""
-        messages = [{"role": "system", "content": "You are a test assistant."}]
-        for i in range(filler_count):
-            messages.append({"role": "user", "content": f"普通对话消息 {i}"})
-            messages.append({"role": "assistant", "content": f"回复 {i}"})
-        for pref in user_prefs:
-            messages.append({"role": "user", "content": pref})
-            messages.append({"role": "assistant", "content": "好的，记住了"})
-        # Add a final user message to protect tail
-        messages.append({"role": "user", "content": "继续之前的工作"})
-        return messages
-
-    def test_protection_block_injected_into_prompt(self):
-        """Verify the LLM receives MUST PRESERVE instructions."""
-        llm = ParaphrasingLLM("## Active Task\nNone\n## Critical Context\nNone")
-        compressor = ContextCompressor(llm, tail_token_budget=10)
-
-        turns = [
-            {"role": "user", "content": "我喜欢简洁的界面"},
-            {"role": "assistant", "content": "ok"},
-        ]
-        run(compressor._generate_summary(turns))
-
-        assert "MUST PRESERVE VERBATIM" in llm.last_prompt
-        assert "简洁的界面" in llm.last_prompt
-
-    def test_missing_items_appended_as_protected_context(self):
-        """When LLM paraphrases away a preference, it gets appended."""
-        # LLM returns a summary that drops the preference
-        llm = ParaphrasingLLM(
-            "## Active Task\nNone\n## Completed Actions\n- chatted\n"
-            "## Critical Context\nUser has some interface preferences"
-        )
-        compressor = ContextCompressor(llm, tail_token_budget=10)
-
-        turns = [
-            {"role": "user", "content": "我喜欢简洁的界面，以后开发都用这个"},
-            {"role": "assistant", "content": "好的"},
-        ]
-        result = run(compressor._generate_summary(turns))
-        assert result is not None
-        assert "Protected Context" in result
-        assert "简洁的界面" in result
-
-    def test_surviving_items_not_duplicated(self):
-        """The runtime keeps one protected copy even if the model quotes the user."""
-        llm = ParaphrasingLLM(
-            "## Active Task\nNone\n## Critical Context\n"
-            "用户明确说：我喜欢简洁的界面，以后开发都用这个"
-        )
-        compressor = ContextCompressor(llm, tail_token_budget=10)
-
-        turns = [
-            {"role": "user", "content": "我喜欢简洁的界面，以后开发都用这个"},
-            {"role": "assistant", "content": "好的"},
-        ]
-        result = run(compressor._generate_summary(turns))
-        assert result is not None
-        heading = "## Protected Context (verbatim — do not paraphrase)"
-        assert result.count(heading) == 1
-        assert result.split(heading)[1].count(turns[0]["content"]) == 1
-
-    def test_full_compress_preserves_preferences(self):
-        """End-to-end: compress() output contains user preferences.
-
-        Preferences may survive in the summary OR in the preserved tail —
-        either way they must be present somewhere in the compressed output.
-        """
-        llm = ParaphrasingLLM(
-            "## Active Task\n继续工作\n## Completed Actions\n- chatted\n"
-            "## Critical Context\nNone"
-        )
-        compressor = ContextCompressor(llm, tail_token_budget=10)
-
-        messages = self._make_messages([
-            "我喜欢简洁的界面，以后开发都用这个",
-            "不是，应该用 config.toml 而不是 config.json",
-        ])
-        compressed = run(compressor.compress(messages, max_prompt_tokens=100, force=True))
-
-        # Check ALL compressed messages for the preferences
-        all_text = " ".join(str(msg.get("content", "")) for msg in compressed)
-        assert "简洁的界面" in all_text, "Preference 1 must survive compression"
-        assert "config.toml" in all_text, "Preference 2 must survive compression"
-
-    def test_active_task_state_in_prompt(self):
-        """Verify active task state is injected into the summary prompt."""
-        llm = ParaphrasingLLM("## Active Task\ndone")
-        compressor = ContextCompressor(llm, tail_token_budget=10)
-
-        turns = [
-            {"role": "user", "content": "帮我修复 VAE 路径配置问题"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "tc1", "function": {"name": "read_file", "arguments": "{}"}}
-            ]},
-            {"role": "tool", "tool_call_id": "tc1", "name": "read_file",
-             "content": "config loaded"},
-        ]
-        run(compressor._generate_summary(turns))
-        assert "MUST PRESERVE" in llm.last_prompt
-        assert "VAE" in llm.last_prompt
-
-    def test_iterative_update_preserves_old_protections(self):
-        """On re-compression, previous protected items still get checked."""
-        llm = ParaphrasingLLM(
-            "## Active Task\nNone\n## Critical Context\nUser likes simple interfaces"
-        )
-        compressor = ContextCompressor(llm, tail_token_budget=10)
-        compressor._previous_summary = (
-            "## Active Task\nNone\n## Critical Context\n"
-            "用户说：我喜欢简洁的界面"
-        )
-
-        turns = [
-            {"role": "user", "content": "继续之前的工作"},
-            {"role": "assistant", "content": "ok"},
-        ]
-        result = run(compressor._generate_summary(turns))
-        assert result is not None
-        # The previous summary's preference should still be checkable
-        # (it's in _previous_summary, not in new turns, so no new extraction)
-        # But the new turns have no preferences, so no protection block needed
-        assert SUMMARY_PREFIX in result
 
 
 # ---------------------------------------------------------------------------
@@ -603,8 +335,8 @@ class TestSummaryOutputLimit:
         assert llm.last_max_tokens == 200
 
 
-class TestFallbackPreservesProtectedContent:
-    def test_fallback_summary_keeps_preferences_and_active_task(self):
+class TestFallbackPreservesTaskState:
+    def test_fallback_summary_keeps_the_last_request_and_active_task(self):
         class ExplodingLLM:
             async def chat_limited(self, messages, *, max_tokens, **kwargs):
                 raise RuntimeError("provider down")

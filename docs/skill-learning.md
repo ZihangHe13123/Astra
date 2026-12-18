@@ -14,6 +14,9 @@ one after every conversation.
 /skills show <name> [file]
 /skills create [name] [description]
 /skills create --template <name> <description>
+/skills health --preview [name ...]
+/skills dormant|archive|broken|restore <name> [name ...]
+/skills feedback <task-id>
 ```
 
 `/skills create` drafts a complete skill in conversation before saving. Use
@@ -24,6 +27,37 @@ or `assets/`. The model saves its own summaries with `skill_manage(origin="auto"
 and uses `origin="user"` for content added at the user's request. Only the catalog
 is injected; full instructions are read on demand. Packaged core rules have
 their own [loading contract](runtime/core-rules.md).
+
+### Organize skills
+
+`/skills health --preview` inspects maintenance rights, catalog size, files,
+dependencies, issues and reasons for skipping entries locally without writing.
+Name several skills to estimate how much space hiding them would save. An
+untracked read count shows as `unknown`. A tracked skill with no reads shows `0`.
+
+Run `/skills dormant report-export label-printer` to preview a selection.
+Confirm by running the full command with `--confirm` printed at the end.
+Changes to the selection or files require another preview. Visibility is
+specific to the library, workspace and platform. User skills and skills of
+unknown origin are eligible. Built-ins are excluded. Files and ownership stay intact.
+
+| Action | Effect |
+| --- | --- |
+| `dormant` | Leave the standing catalog. A model can find the skill with `skills_list(query=...)`. Reading it keeps it active across compaction for the current task only. |
+| `archive` | Stop ordinary searches, reads and reloading immediately. Users can still inspect it with `/skills show`. |
+| `broken` | Confirm a failure and stop ordinary use. For a suspected problem use `/skills flag <name> <note>`. |
+| `restore` | Check dependencies, clear the failure state and return to the active catalog. |
+
+Scope checks cover direct reads and attachments. Existing conversations keep
+their catalog snapshot. To see newly saved skills or dormancy changes, start
+a conversation or run `/guidance refresh --now` when idle. A frozen catalog
+cannot grant access to an archived or broken skill.
+
+Use a task ID from `/tasks` with `/skills feedback` to inspect local skill
+versions and tool outcomes separately. A failure does not establish which
+skill was used. Missing historical versions are never inferred from current
+files. If a saved `SKILL.md` exceeds the suggested 6,000 characters,
+`skill_manage` suggests trimming it and leaves the saved content intact.
 
 ## Skill ownership
 
@@ -54,7 +88,13 @@ on another machine or version.
 /learn history
 /learn history <run-id>
 /learn undo <run-id>
+/learn undo <run-id> <skill-name>
 ```
+
+If a batch independently revised A and B and B was edited again, specify A
+to undo just its revision. Later changes to the target block the undo.
+Linked revisions and merges must stay together. Use `/skills restore` to
+return a hidden skill to the active catalog.
 
 `/learn review [skill-name]` starts an ordinary conversation using the current
 model and reasoning effort. The first turn reads automatic skills and their
@@ -78,16 +118,62 @@ A restart requires a fresh snapshot and reconciliation with the earlier proposal
 Changed files, invalid actions, and incomplete batch decisions are rejected. The
 library is not locked while waiting for your reply. Applied versions and reasons
 remain in `.astra/skills-learning/`; `/learn history` and `/learn undo` still work.
-Undo refuses to overwrite subsequent edits. There is no background review.
+Undo refuses to overwrite subsequent edits.
 
 Ctrl+C cancels the active conversation turn. A message sent during generation
 steers that same turn and does not lift its read-only restriction; finish the
 proposal before authorizing execution in a later turn. Already committed changes
 remain in history when a turn is interrupted.
 
-`/learn mode off` disables direct automatic saving. `/learn mode review` enables
-it; the legacy name `review` does not turn on scheduled maintenance. Explicit
-`/learn review` remains available while saving is off.
+`/learn mode off` pauses automatic saving and idle review. `/learn mode review`
+restores the previous background setting without replaying tasks from the
+disabled period. Explicit `/learn review` remains available.
+
+## Check for possible issues while idle
+
+Idle review defaults to off. Use `/learn background` to inspect the scope,
+model, destination, budget and any pause reason before opting in.
+
+| Command | Effect |
+| --- | --- |
+| `/learn background suggest` | Start at the current end of the task journal. Only add flags. |
+| `/learn background model <key>` | Select a review model explicitly. |
+| `/learn background model default` | Follow the current memory consolidation model. Pause if neither is configured. |
+| `/learn background allow <destination-id>` | Authorize the displayed external destination for this scope. Consolidation and Wiki grants are separate. |
+| `/learn background revoke` | Revoke external access. A sent request cannot be recalled. Its late result is discarded. |
+| `/learn background budget 4` | Set the daily request limit (default 4). Optionally append a daily spending cap. |
+| `/learn background off` | Stop requests and hide review flags. |
+
+While idle, the desktop or terminal backend can send the skill name, version,
+step IDs, outcomes, necessary redacted arguments, failure excerpts and short
+redacted feedback. Successful output, write payloads and full conversations stay
+out of the request. Wiki can remain off. A local endpoint may forward requests.
+
+For up to seven days after task completion, review considers the next two user
+messages on the same branch. It stops at the next read of the same skill. If
+feedback immediately prompts that read, the foreground handles it and the
+message is excluded from review. A count of mid-task messages accompanies
+failures or feedback only. Changed skills and unavailable sources are skipped.
+
+HTTP 429 and 503 count toward the request limit with zero recorded cost.
+Review retries after backoff within the budget.
+Unknown outcomes count toward the daily limit. The reviewer skips that
+evidence and backs off. If spending is capped and cost is unknown, it pauses
+until the next budget period. Global usage limits also apply.
+
+A direct `skill_view` of `SKILL.md` can show up to two numbered flags after
+the maintainer line. Only the original conversation can see the redacted
+quote. Other conversations of the same owner in scope see a feedback notice.
+Inaccessible sources and other owners or scopes see no flag. The foreground
+model checks relevant steps read-only, corrects model-maintained skills or
+suggests user edits. Idle review never executes or modifies a skill.
+
+To dismiss a false alarm the model calls `skill_manage` with action `resolve`,
+the skill name, a verification note and the displayed `issue_id`. Only IDs
+shown in this task qualify. The ID is optional for a single flag. Resolving
+does not edit the skill. Old flags disappear after a version change. If a
+frozen tool list lacks the action, refresh with `/guidance refresh --now`
+while idle or use `/skills resolve <name> <id>` manually.
 
 ## Migrate an older library
 

@@ -287,14 +287,28 @@ class NativeSandbox(LocalSandbox):
                 span[self] = _InvocationPolicy(self._build_policy(watched), watched)
             return span[self].policy
 
-    def _verify_launch(self, policy: NativeSandboxPolicy) -> None:
+    def _verify_launch(self, policy: NativeSandboxPolicy, *, ptc: bool = False) -> None:
         if Path(self.workdir).resolve(strict=True) != Path(policy.workspace):
             raise ValueError("Native execution workspace changed before launch")
-        if policy.backend == "wsl2-bwrap" and native_linux.selected_distro() != policy.distro:
-            raise ValueError("The selected WSL2 distribution changed before launch")
-        policy.verify_launch_inputs()
+        if policy.backend != "wsl2-bwrap" or not ptc:
+            if policy.backend == "wsl2-bwrap" and native_linux.selected_distro() != policy.distro:
+                raise ValueError("The selected WSL2 distribution changed before launch")
+            policy.verify_launch_inputs()
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        from contextvars import copy_context
 
-    def verify_execution_policy(self) -> NativeSandboxPolicy:
+        # Query WSL live on every launch. Input checks only read the approved
+        # host snapshot and filesystem, and cannot start guest code. Join both
+        # before returning. Only PTC also checks the inputs again at cold
+        # launch or after claiming its unused interpreter.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            inputs = pool.submit(copy_context().run, policy.verify_launch_inputs)
+            if native_linux.selected_distro() != policy.distro:
+                raise ValueError("The selected WSL2 distribution changed before launch")
+            inputs.result()
+
+    def verify_execution_policy(self, *, ptc: bool = False) -> NativeSandboxPolicy:
         policy = self.execution_policy()
         try:
             span = _INVOCATION.get()
@@ -309,10 +323,10 @@ class NativeSandbox(LocalSandbox):
                 # live distro/settings check in the caller's invocation context.
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     review = pool.submit(_inventory_changed, watched)
-                    self._verify_launch(policy)
+                    self._verify_launch(policy, ptc=ptc)
                     changed = review.result()
             else:
-                self._verify_launch(policy)
+                self._verify_launch(policy, ptc=ptc)
                 changed = watched is not None and _inventory_changed(watched)
             if changed and self._build_policy(directory_access=policy.directory_access) != policy:
                 raise ValueError("Native protected paths changed before launch")
@@ -509,7 +523,7 @@ class NativeSandbox(LocalSandbox):
             )
             if expired:
                 return self._time_limit_result(_TimeLimitExceeded(stdout, stderr))
-            return self._native_result(exit_code, stdout, stderr)
+            return self._native_result(exit_code, stdout, stderr, shell=checked.shell)
         args = (
             ([sys.executable, "-I", "-"] if checked.kind == "notebook" else [sys.executable, "-"])
             if kind == "python"
@@ -540,14 +554,23 @@ class NativeSandbox(LocalSandbox):
             )
             if expired:
                 return self._time_limit_result(_TimeLimitExceeded(stdout, stderr))
-        return self._native_result(exit_code, stdout, stderr)
+        return self._native_result(exit_code, stdout, stderr, shell=checked.shell)
 
-    def _native_result(self, exit_code, stdout, stderr):
+    def _native_result(self, exit_code, stdout, stderr, *, shell=None):
         output, error = self._decode_limited(stdout, stderr)
         if sys.platform == "win32" and exit_code == 126 and ("Exec format error" in error or "Exec format error" in output):
             error += "\nNative runs Linux binaries in WSL. For project Python use python or python3 in this shell."
-        if exit_code and ("Operation not permitted" in error or "Permission denied" in error):
-            error += "\nNative policy may have denied this operation. Check prior effects; protected edits use version-checked file tools."
+        if exit_code and error:
+            commands = shell.tree.commands if shell else []
+            # A process query may pipe its output to a filter. Separate commands can fail independently.
+            words = commands[0].words if commands and all(cmd.piped for cmd in commands[1:]) else []
+            if words and PurePosixPath(words[0]).name in {"ps", "pgrep"}:
+                error += '\nFor the Astra backend PID, use runtime_diagnostics(kind="runtime", section="startup").'
+            elif "Operation not permitted" in error or "Permission denied" in error:
+                error += (
+                    "\nNative policy may have denied this operation. Check prior effects and "
+                    'runtime_diagnostics(kind="doctor", section="sandbox"). Use version-checked file tools for protected edits.'
+                )
         return {
             "output": output,
             "error": error,

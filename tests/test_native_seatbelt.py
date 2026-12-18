@@ -213,6 +213,46 @@ def test_bound_execution_env_and_private_job_lifetime(native, monkeypatch, tool,
     )
 
 
+def test_supervisor_reports_changed_inputs_before_running_command(native, monkeypatch):
+    from agent.runtime.tools.processes import ProcessManager
+
+    start = ProcessManager.start_supervised
+
+    async def change_port(manager, spec, **kwargs):
+        # The parent has prepared its launch record. The supervisor will see a new port.
+        monkeypatch.setenv("ASTRA_API_PORT", "19387")
+        return await start(manager, spec, **kwargs)
+
+    monkeypatch.setattr(ProcessManager, "start_supervised", change_port)
+    result = execute(registry_for(native), "execute_shell", {"command": "printf x > receipt.txt"})
+    assert result["execution"]["exit_code"] == -1
+    assert not (Path(native.workdir) / "receipt.txt").exists()
+    assert "Native policy inputs changed before launch" in result["error"]
+    assert "restart the backend" in result["error"]
+    assert "runtime_diagnostics" in result["error"]
+    assert "unsandboxed" not in result["error"]
+
+
+@pytest.mark.parametrize(("command", "stderr", "section"), [
+    ("/bin/ps -p 1", b"Operation not permitted", "startup"),
+    ("pgrep -x missing", b"Cannot get process list", "startup"),
+    ("ps aux | grep astra", b"Operation not permitted", "startup"),
+    ("pgrep -x missing | head -5", b"Cannot get process list", "startup"),
+    ("ps -p 1; cat private.txt", b"Permission denied", "sandbox"),
+    ("echo pgrep", b"pgrep: Operation not permitted", "sandbox"),
+])
+def test_native_failure_points_to_the_relevant_diagnostic(native, monkeypatch, command, stderr, section):
+    async def fail(*args, **kwargs):
+        return 1, b"", stderr, False
+
+    monkeypatch.setattr("agent.sandbox.native.run_owned_job", fail)
+    result = execute(registry_for(native), "execute_shell", {"command": command, "foreground_yield_ms": 0})
+    assert result["execution"]["exit_code"] == 1
+    assert stderr.decode() in result["error"]
+    assert "runtime_diagnostics" in result["error"] and f'section="{section}"' in result["error"]
+    assert "unsandboxed" not in result["error"]
+
+
 def test_kernel_boundaries_and_normal_child_process(native, tmp_path):
     root = Path(native.workdir)
     sensitive = [Path(os.environ[key]) for key in ("ASTRA_ENV_FILE", "ASTRA_APPROVAL_DB", "AGENT_MCP_CONFIG")]

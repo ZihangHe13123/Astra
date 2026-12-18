@@ -133,8 +133,8 @@ enforced by the private archive rather than by mutating the source application.
 
 ## Activity summary catch-up and health
 
-Mac and Windows activity summaries default to `deepseek-flash` with thinking
-explicitly disabled, independently of the chat model. Set
+Mac and Windows activity summaries default to `deepseek-flash` with high
+reasoning effort, independently of the chat model. Set
 `ASTRA_ACTIVITY_SUMMARY_MODEL=deepseek-flash` in the local `.env`; dedicated
 `ASTRA_ACTIVITY_SUMMARY_BASE_URL` and `ASTRA_ACTIVITY_SUMMARY_API_KEY` overrides
 remain supported (the default key is `DEEPSEEK_API_KEY`). Existing official V4

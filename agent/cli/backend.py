@@ -70,7 +70,9 @@ from agent.core.msg import ContentBlock, Msg
 from agent.core.bus import MessageBus
 from agent.runtime.llm import LLMClient, LLMConfig
 from agent.runtime.react import ReActAgent
-from agent.runtime.code_mode import register_run_code_tool, run_code_unavailable_reason
+from agent.runtime.code_mode import (
+    applied_ptc_runtime, ptc_language_notice, register_run_code_tool, run_code_unavailable_reason, uses_quickjs,
+)
 from agent.cli.mode_preferences import (
     EFFORT_USAGE,
     REASONING_EFFORTS,
@@ -145,6 +147,7 @@ from agent.runtime.session_recall import TurnMessages, configured_session_recall
 from agent.runtime.session_recall import hide_turn_messages, restore_turn_messages, turn_messages
 from agent.runtime.memory_proposals import ConsolidationScheduler
 from agent.runtime.wiki.writer import WikiScheduler
+from agent.runtime.skill_review_idle import SkillReviewScheduler
 from agent.runtime.learning import LearningStore
 from agent.runtime.goal_verifier import (
     GoalVerifier,
@@ -1617,6 +1620,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
     agent._sandbox = sandbox
     agent._mcp_manager = mcp_manager
     agent._learning_store = learning_store
+    skill_reviews = SkillReviewScheduler(agent, busy=lambda: _turn_busy() or restart.draining)
     register_conversation_tools(agent, sandbox=sandbox, mcp_manager=mcp_manager,
                                 startup_profile=lambda: startup_profile_report, process_manager=process_manager)
     computer_state_emitter = ComputerStateEmitter(computer_runtime, _send)
@@ -3474,6 +3478,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
             await _background_tick()
             consolidation.tick(busy=busy)
             wiki.tick(busy=busy or restart.draining)
+            skill_reviews.tick(busy=busy or restart.draining)
             if followup_planner is not None:
                 await followup_planner.tick(busy or restart.draining)
             # Checked again: a chat's turn may have started since, borrowing agent.context.
@@ -5030,7 +5035,10 @@ async def _main(startup_started: float, lifetime: ExitStack):
 
     async def _guidance_command(c: str) -> None:
         busy = await guidance_command_busy(active_task, _reply_done, manual_reviews, apply_now="--now" in c.split())
-        if c.split()[:2] in (["/skills", "health"], ["/skills", "flag"], ["/skills", "resolve"]):
+        parts = c.split()
+        if parts[0] == "/skills" and len(parts) > 1 and parts[1].lower() in {
+            "health", "feedback", "flag", "resolve", "dormant", "archive", "broken", "restore",
+        }:
             name, output, error = await durable_io(execute_guidance_or_skill_command, agent, skill_store, c, busy=busy)
         else:
             name, output, error = execute_guidance_or_skill_command(agent, skill_store, c, busy=busy)
@@ -5057,8 +5065,9 @@ async def _main(startup_started: float, lifetime: ExitStack):
             task.add_done_callback(manual_reviews.discard)
         else:
             output, error = await execute_learning_command(learning_store, skill_store, learn_parts, agent=agent)
-            agent._refresh_skill_catalog(force=True)
-            _send_startup_status()
+            if not learn_parts or learn_parts[0].lower() != "background":
+                agent._refresh_skill_catalog(force=True)
+                _send_startup_status()
             _send({"type": "tool_result", "name": "learn", "output": output, "error": error, "code": ""})
             if not any(not task.done() for task in manual_reviews):
                 _send({"type": "done"})
@@ -5130,7 +5139,8 @@ async def _main(startup_started: float, lifetime: ExitStack):
             _finish_command("ptc", "", f"Unknown tool form: {argument}. {PTC_USAGE}")
             return
 
-        current = agent.code_mode_for(_window().context)
+        context = _window().context
+        current = agent.code_mode_for(context)
         preference = agent.code_mode
         reason = agent.run_code_unavailable() if preference != "native" else ""
         if reason:
@@ -5138,6 +5148,17 @@ async def _main(startup_started: float, lifetime: ExitStack):
         else:
             new = f"{preference} (saved default)"
         output = f"Tool form for this conversation: {current}\nNew conversations: {new}"
+        quickjs = uses_quickjs(sandbox)
+        if notice := ptc_language_notice(agent, context):
+            output += "\n" + notice
+        elif current != "native":
+            runtime = applied_ptc_runtime(agent, context) or ("quickjs" if quickjs else "python")
+            language = "restricted JavaScript (QuickJS)" if runtime == "quickjs" else "Python"
+            output += f"\nThis conversation's run_code language is {language}."
+        elif not reason and preference != "native" and quickjs:
+            output += "\nNew conversations use restricted JavaScript (QuickJS)."
+        if quickjs and not reason and (current != "native" or preference != "native"):
+            output += " Tools retain Local permissions."
         if not changing:
             output += f"\n{PTC_USAGE}"
         _finish_command("ptc", output)
@@ -5222,8 +5243,12 @@ async def _main(startup_started: float, lifetime: ExitStack):
                 threaded = False
             result = (await asyncio.to_thread(backend_commands.argument_command, c, handler)
                       if threaded else backend_commands.argument_command(c, handler))
+            switched = generation is not None and sandbox.selection_generation != generation
+            if switched and not result[1]:
+                if notice := ptc_language_notice(agent, _window().context):
+                    result = (result[0] + "\n" + notice, "")
             _finish_command(name[1:], *result)
-            if generation is not None and sandbox.selection_generation != generation:
+            if switched:
                 await _send_model_info()
         elif name == "/usage":
             context_path = _window().context.session_path
@@ -5495,6 +5520,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
         if wiki_commands:
             await asyncio.gather(*wiki_commands, return_exceptions=True)
         await wiki.close()
+        await skill_reviews.close()
         if jobs_host is not None:
             await jobs_host.close()
         await channel_manager.stop()
@@ -5519,6 +5545,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
                 await durable_io(task_store.request_cancel, active_task_id)
             with suppress(asyncio.CancelledError, Exception):
                 await active_task
+        await agent.code_runtime.close()
         pending_resolutions = list(approval_resolutions.values())
         for resolution in pending_resolutions:
             resolution.cancel()
@@ -5600,6 +5627,10 @@ async def _main(startup_started: float, lifetime: ExitStack):
                 result = await durable_io(permissions_panel.handle, request, scope=scope, sandbox_allowed=sandbox_allowed)
             if request.get("action") == "overview":
                 result.update(tierAllowed=tier_allowed, sessionLabel=display(identity["session_id"]))
+            if result.get("sandbox") and ptc_language_notice(agent, _window().context):
+                result["sandbox"]["detail"].append(
+                    "当前对话的 run_code 语言与沙箱不一致。请切回原沙箱，或在对话空闲时执行 /guidance refresh --now。"
+                )
             reply["result"] = result
         except EditorRowError as exc:
             reply["result"] = {"error": display(str(exc)), "field": exc.field}

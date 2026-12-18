@@ -93,6 +93,24 @@ def requirements_export(lock: dict, output: Path) -> list[str]:
     return export
 
 
+def verify_quickjs(python: Path, backend: Path, library: Path) -> None:
+    """Exercise the bundled native extension and the worker's actual JSON pipe on the target OS."""
+    worker = backend / 'agent/runtime/quickjs_worker.py'
+    program = {'code': 'return [typeof process, await tools.probe()]', 'progress': False,
+               'max_calls': 1, 'max_output': 128}
+    reply = {'type': 'tool_result', 'id': 1, 'output': 'ready', 'error': ''}
+    env = {'SystemRoot': os.environ['SystemRoot']} if os.name == 'nt' else {}
+    child = subprocess.run(
+        [str(python), '-I', '-S', '-B', str(worker), str(library)],
+        cwd=python.parent, env=env, timeout=30, capture_output=True, check=True,
+        input=(json.dumps(program) + '\n' + json.dumps(reply) + '\n').encode('ascii'),
+    )
+    frames = [json.loads(line) for line in child.stderr.splitlines()]
+    if (len(frames) != 2 or frames[0].get('name') != 'probe' or frames[1].get('type') != 'done'
+            or frames[1].get('error') or frames[1].get('result') != ['undefined', 'ready']):
+        raise LauncherError('Bundled QuickJS could not complete a restricted tool call.')
+
+
 def write_updater(runtime: Path, target: str) -> Path:
     """Sealed with the app. The installed copy stages and verifies a candidate;
     stage copies the candidate's verified runtime out to run apply/recover."""
@@ -223,9 +241,11 @@ def bundle(options) -> Path:
                  '--requirements', requirements], env=clean_environment())
         installed = json.loads(subprocess.check_output([str(python), '-I', '-c',
             'import importlib.metadata,json,sysconfig; print(json.dumps({"library":sysconfig.get_path("purelib"),'
+            '"platlib":sysconfig.get_path("platlib"),'
             '"distributions":{d.metadata["Name"].lower().replace("_","-"):d.version for d in importlib.metadata.distributions()}}))'],
             cwd=runtime, env=clean_environment(), text=True))
         prune_runtime_launchers(runtime / 'python')
+        verify_quickjs(python, backend, Path(installed['platlib']))
         marker = {'schema': 1, 'distribution': 'astra-desktop', 'version': version, 'target': options.target,
                   'python': '../' + lock['targets'][options.target]['python']}
         write_json(backend / 'desktop-installation.json', marker)

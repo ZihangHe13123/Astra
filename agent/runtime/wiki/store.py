@@ -11,7 +11,7 @@ from ..memory_records import MemoryRecord, MemoryRecordRepository
 from .clean import Evidence
 from .common import compact, local_day
 from .model import contains_key
-from .pages import Claim, SECTIONS, Wiki, page_claims, render, sorted_claim_ids
+from .pages import Claim, SECTIONS, Wiki, page_claims, removed_citations, render, sorted_claim_ids
 from .read import current_page_in, current_pages
 
 
@@ -320,12 +320,16 @@ class WikiStore:
             self._complete(db, key, observed, complete=complete)
         return True
 
+    @staticmethod
+    def _unassigned(db):
+        # Keep pending digests visible to independent readers (including howto). Once a
+        # pass owns a digest, only its coverage record can schedule the remaining IDs.
+        return db.execute("SELECT id,day,claims FROM wiki_digests "
+                          "WHERE status='pending' AND pass_id IS NULL ORDER BY day,id")
+
     def pending(self):
         with self.repo.core_transaction(write=False) as db:
-            return [
-                dict(r)
-                for r in db.execute("SELECT id,day,claims FROM wiki_digests WHERE status='pending' ORDER BY day,id")
-            ]
+            return [dict(r) for r in self._unassigned(db)]
 
     def _sync_merge_model(self, db, model):
         """Return the pinned retry blocks, including the single block stored by older writers."""
@@ -363,12 +367,12 @@ class WikiStore:
             blocks = self._sync_merge_model(db, model) if model is not None else []
             retry = {digest_id: tuple(block) for block in blocks for digest_id in block}
             db.execute(
-                "UPDATE wiki_digests SET status='merged' WHERE status='pending' AND NOT EXISTS ("
+                "UPDATE wiki_digests SET status='merged' WHERE status='pending' AND pass_id IS NULL AND NOT EXISTS ("
                 "SELECT 1 FROM json_each(claims) WHERE json_extract(value,'$.kind')!='howto')"
             )
             rows = [
                 {**dict(r), "retry": retry.get(r["id"], ())}
-                for r in db.execute("SELECT id,day,claims FROM wiki_digests WHERE status='pending' ORDER BY day,id")
+                for r in self._unassigned(db)
             ]
             # Keep each retry block together at the position of its earliest digest.
             if retry:
@@ -461,7 +465,7 @@ class WikiStore:
         with self.repo.core_transaction() as db:
             ids = [d["id"] for d in digests]
             changed = db.execute(
-                "UPDATE wiki_digests SET status='merged' WHERE status='pending' AND id IN (SELECT value FROM json_each(?))",
+                "UPDATE wiki_digests SET status='merged' WHERE status='pending' AND pass_id IS NULL AND id IN (SELECT value FROM json_each(?))",
                 (compact(ids),),
             )
             if changed.rowcount != len(digests):
@@ -476,7 +480,7 @@ class WikiStore:
             return {p: page_conflict(db, snapshot.heads[p]) for p in pages}
 
     def apply_pass(self, snapshot, digests, operations, *, model, started, finished, still_allowed,
-                   repaired=frozenset(), diagnostics=None, recovery=None, dropped_operations=0):
+                   repaired=frozenset(), diagnostics=None, recovery=None, dropped_operations=0, rejected=(), coverage=None):
         ids = [d["id"] for d in digests]
         heads = dict(snapshot.heads)
         log = []
@@ -484,9 +488,11 @@ class WikiStore:
         with self.repo.core_transaction() as db:
             if recovery is not None:
                 recovery.validate_in(db)
+            elif coverage and coverage.parent:
+                coverage.validate_in(db)
             else:
                 count = db.execute(
-                    "SELECT count(*) FROM wiki_digests WHERE status='pending' AND id IN (SELECT value FROM json_each(?))",
+                    "SELECT count(*) FROM wiki_digests WHERE status='pending' AND pass_id IS NULL AND id IN (SELECT value FROM json_each(?))",
                     (compact(ids),),
                 ).fetchone()[0]
                 if not ids or count != len(ids):
@@ -540,6 +546,8 @@ class WikiStore:
                     blocked.add(logical)
                     continue
                 if before is not None:
+                    if action == "update":
+                        entry.update(removed_citations(before.metadata["page"], page))
                     db.execute("DELETE FROM wiki_citations WHERE page_id=?", (before.record_id,))
                     entry["prior_until"] = before.valid_until
                     entry["prior_pass"] = before.metadata.get("pass_id")
@@ -584,26 +592,32 @@ class WikiStore:
                 self._index_citations(db, after)
             if dropped_operations:
                 log.append({"op": "invalid", "skipped": "credential", "count": dropped_operations,
+                            "cites": sorted_claim_ids(rejected),
                             "before": None, "after": None})
+            used = {cid for record in heads.values() for cid in page_claims(record.metadata["page"])}
             if any("cites" in item for item in log):
-                used = {cid for record in heads.values() for cid in page_claims(record.metadata["page"])}
                 lost = {claim.id for claim in snapshot.new} - used
                 for item in log:
                     if "cites" in item:
                         item["lost"] = [cid for cid in item["cites"] if cid in lost]
-            state = pass_state(log)
+            remaining = coverage.record(db, pid, snapshot.new, used, log) if coverage else {}
+            state = "partial" if remaining else pass_state(log)
             db.execute("UPDATE wiki_passes SET operations=?,status=? WHERE id=?", (compact(log), state, pid))
             if recovery is not None:
                 recovery.finish_in(db, pid, log)
             else:
-                self._remove_unsafe_claims(db, snapshot, digests)
+                # A supplement's input rows contain just the missing IDs, never overwrite the full digest.
+                if not (coverage and coverage.parent):
+                    self._remove_unsafe_claims(db, snapshot, digests)
                 self._set(db, "wiki_next_page", next_page)
                 if state in {"done", "partial"}:
                     self._set(db, "wiki_last_success", local_day(finished))
-                db.execute(
-                    "UPDATE wiki_digests SET status='merged',pass_id=? WHERE id IN (SELECT value FROM json_each(?))",
-                    (pid, compact(ids)),
-                )
+                # A supplement owns its writes, but never takes ownership of the original digests.
+                origin = (coverage and coverage.parent) or pid
+                for row in digests:
+                    pending = any(claim["id"] in remaining for claim in json.loads(row["claims"]))
+                    db.execute("UPDATE wiki_digests SET status=?,pass_id=? WHERE id=?",
+                               ("pending" if pending else "merged", origin, row["id"]))
                 if digests[0].get("retry"):
                     self._remove_merge_retry(db, model, ids)
             still_allowed()
@@ -624,7 +638,7 @@ class WikiStore:
                 blocks = self._sync_merge_model(db, model)
                 if ids in blocks:
                     db.execute(
-                        "UPDATE wiki_digests SET status='merge_skipped' WHERE status='pending' "
+                        "UPDATE wiki_digests SET status='merge_skipped' WHERE status='pending' AND pass_id IS NULL "
                         "AND id IN (SELECT value FROM json_each(?))",
                         (compact(ids),),
                     )
@@ -641,6 +655,9 @@ class WikiStore:
             if db.execute("SELECT 1 FROM wiki_recovery_items WHERE source_pass=? AND state='recovered'",
                           (pass_id,)).fetchone():
                 raise ValueError("请先撤销该批关联的 Wiki 恢复。")
+            if db.execute("SELECT 1 FROM wiki_merge_coverage c JOIN wiki_passes p ON p.id=c.pass_id "
+                          "WHERE c.parent=? AND p.status!='undone'", (pass_id,)).fetchone():
+                raise ValueError("请先撤销该批关联的 Wiki 补跑。")
             recovery = db.execute("SELECT 1 FROM wiki_recovery_items WHERE pass_id=?", (pass_id,)).fetchone()
             skipped = self.undo_in(db, pass_id, stamp)
             if recovery and skipped:
@@ -715,11 +732,21 @@ class WikiStore:
     def history(self, limit=10):
         with self.repo.core_transaction(write=False) as db:
             history = []
-            for r in db.execute("SELECT * FROM wiki_passes ORDER BY id DESC LIMIT ?", (limit,)):
+            for r in db.execute(
+                "SELECT p.*,c.parent,c.total,c.ignored,c.remaining,c.state FROM wiki_passes p "
+                "LEFT JOIN wiki_merge_coverage c ON p.id=c.pass_id ORDER BY p.id DESC LIMIT ?", (limit,)
+            ):
                 ops = json.loads(r["operations"])
                 state = pass_state(ops) if r["status"] == "done" else r["status"]
                 history.append({**dict(r), "operations": ops, "status": state})
             return history
+
+    def supplements(self, *, pending_only=False):
+        with self.repo.core_transaction(write=False) as db:
+            return [dict(row) for row in db.execute(
+                "SELECT c.* FROM wiki_merge_coverage c JOIN wiki_passes p ON c.pass_id=p.id "
+                "WHERE p.status!='undone' AND c.state NOT IN ('done','followed') "
+                "AND (?=0 OR c.state='pending') ORDER BY c.pass_id", (int(pending_only),))]
 
     def summary(self, today):
         with self.repo.core_transaction(write=False) as db:
@@ -727,7 +754,7 @@ class WikiStore:
                 name: db.execute(sql).fetchone()[0]
                 for name, sql in {
                     "pages": "SELECT count(*) FROM memory_records WHERE kind='page' AND status='active'",
-                    "pending": "SELECT count(*) FROM wiki_digests WHERE status='pending'",
+                    "pending": "SELECT count(*) FROM wiki_digests WHERE status='pending' AND pass_id IS NULL",
                     "merge_skipped": "SELECT count(*) FROM wiki_digests WHERE status='merge_skipped'",
                     "digest_last": "SELECT max(created_at) FROM wiki_digests",
                     "merge_last": "SELECT max(finished_at) FROM wiki_passes",
@@ -763,7 +790,7 @@ class WikiStore:
         with self.repo.core_transaction(write=False) as db:
             return limit - self._meta(db, "wiki_budget:" + day, {}).get(stage, {}).get("requests", 0)
 
-    def reserve(self, stage, day, limit, stamp, *, held=0, recovery_id=None):
+    def reserve(self, stage, day, limit, stamp, *, held=0, recovery_id=None, supplement=None):
         key = "wiki_budget:" + day
         with self.repo.core_transaction() as db:
             budget = self._meta(db, key, {})
@@ -777,6 +804,11 @@ class WikiStore:
                     limit = run["ceiling"]
             if usage["requests"] + held >= limit:
                 return False
+            if supplement is not None:
+                changed = db.execute("UPDATE wiki_merge_coverage SET state='sending' "
+                                     "WHERE pass_id=? AND state='pending'", (supplement,))
+                if not changed.rowcount:
+                    return False
             self._set(db, "wiki_last_" + stage, iso(stamp))
             usage["requests"] += 1
             if recovery_id is not None:
