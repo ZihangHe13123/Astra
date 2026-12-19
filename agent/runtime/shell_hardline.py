@@ -49,6 +49,12 @@ class HardlineIncomplete(HardlineDenied):
         self.recovery_hint = recovery_hint
 
 
+_TARGET_HINT = (
+    "Give the target as a literal absolute path in the workspace. "
+    "For file edits, create with write_file or use read_file then edit_file or apply_patch."
+)
+
+
 def digest(data: str | bytes) -> str:
     return hashlib.sha256(data if isinstance(data, bytes) else data.encode("utf-8", "surrogatepass")).hexdigest()
 
@@ -280,9 +286,7 @@ class HostPaths:
                     return
         if not literal and (re.search(r"[$*?\[\]{}\x60]", raw) or dialect in {"cmd", "powershell"} and "%" in raw):
             raise HardlineIncomplete(
-                "Cannot bind a computed " + operation + " target",
-                recovery_hint="Use a concrete workspace path. Create new files with write_file and "
-                "use read_file then edit_file or apply_patch for existing files.",
+                "Cannot bind a computed " + operation + " target", recovery_hint=_TARGET_HINT,
             )
         visible, path = (
             (resolved_host, resolved_host) if resolved_host is not None else self._binding(raw, cwd, dialect, ns)
@@ -297,7 +301,7 @@ class HostPaths:
         ):
             raise HardlineDenied("Host storage device is a write target")
         if not visible.is_absolute():
-            raise HardlineIncomplete("Cannot bind the execution directory for " + operation)
+            raise HardlineIncomplete("Cannot bind the execution directory for " + operation, recovery_hint=_TARGET_HINT)
         protected_roots = {visible.anchor.replace("\\", "/").casefold(), *("/" + s for s in _SYSTEM)}
         if native_windows:
             protected_roots |= {

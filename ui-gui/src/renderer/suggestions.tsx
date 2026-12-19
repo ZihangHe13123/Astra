@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Archive, ArrowUpRight, ChevronDown, ChevronRight, Inbox, Trash2 } from "lucide-react";
 import type { SessionState } from "@astra/ui-core/session-state";
 import { Markdown } from "./markdown.js";
+import { suggestionMarkdown } from "./suggestion-markdown.js";
 import "./suggestions.css";
 
 type Suggestion = { id: string; summary: string; created: number; unread: boolean; source: string };
@@ -67,6 +68,12 @@ export function Suggestions(props: SuggestionProps) {
   </div>;
 }
 
+function SuggestionMaterial({ text, fail, archived }: { text: string; fail: SuggestionProps["fail"]; archived?: boolean }) {
+  const display = React.useMemo(() => suggestionMarkdown(text), [text]);
+  const body = <Markdown text={display} fail={fail} maskSecrets disableImages={archived}/>;
+  return display === text ? body : <div className="suggestion-outline">{body}</div>;
+}
+
 function CurrentSuggestions({ list, busy, close, fail, pending, setPending }: SuggestionProps & PendingAction) {
   const [opened, setOpened] = useState<{ id: string; material: string }>();
   const [notice, setNotice] = useState("");
@@ -98,7 +105,7 @@ function CurrentSuggestions({ list, busy, close, fail, pending, setPending }: Su
           {row.summary}</span>{expanded ? <ChevronDown size={16}/> : <ChevronRight size={16}/>}
         </button>
         {expanded && <div className="suggestion-content">
-          <Markdown text={opened.material} fail={fail} maskSecrets/>
+          <SuggestionMaterial text={opened.material} fail={fail}/>
           <div className="suggestion-actions">
             <button disabled={pending || busy} className="primary" onClick={() => void act(row.id, "continue")}>继续聊<ArrowUpRight size={14}/></button>
             <button disabled={pending} onClick={() => void act(row.id, "later")}>明天再看</button>
@@ -170,7 +177,7 @@ function ArchivedSuggestions({ fail, pending, setPending }: Pick<SuggestionProps
           {expanded ? <ChevronDown size={16}/> : <ChevronRight size={16}/>}
         </button>
         {expanded && <div className="suggestion-content">
-          {row.available ? <Markdown text={opened.material} fail={fail} maskSecrets disableImages/>
+          {row.available ? <SuggestionMaterial text={opened.material} fail={fail} archived/>
             : <p className="muted small">旧版本已清空这条建议的正文，只剩下提出时间和处理记录。</p>}
           <div className="suggestion-actions archive-actions">
             {confirming ? <>

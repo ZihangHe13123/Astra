@@ -9,11 +9,14 @@ import json
 from pathlib import Path
 import secrets
 import re
+from typing import TYPE_CHECKING
 import uuid
 
 from . import approval_policy
 from .json_preferences import update_preferences
-from .review_routes import REVIEW_PROTOCOLS, ReviewDestination, UnsupportedReviewRoute
+
+if TYPE_CHECKING:
+    from .review_routes import ReviewDestination
 
 DEFAULT_MODEL = "claude-api::claude-sonnet-5-5"
 GRANTS = "auto_review_egress"
@@ -69,6 +72,8 @@ class ReviewAccess:
 
 
 def selection(settings, resolve, purpose):
+    from .review_routes import REVIEW_PROTOCOLS, UnsupportedReviewRoute
+
     key = model_key(settings)
     if purpose not in PURPOSES:
         raise ValueError("Choose auto or shadow.")

@@ -248,6 +248,12 @@ class MemoryRecordRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_wiki_digest_cursor ON wiki_digests(session_key, branch, id);
                 CREATE INDEX IF NOT EXISTS idx_wiki_digest_pending ON wiki_digests(status, day, id);
+                CREATE TABLE IF NOT EXISTS wiki_merge_coverage (
+                    pass_id INTEGER PRIMARY KEY REFERENCES wiki_passes(id),
+                    parent INTEGER UNIQUE REFERENCES wiki_passes(id),
+                    total INTEGER NOT NULL, ignored TEXT NOT NULL, remaining TEXT NOT NULL,
+                    state TEXT NOT NULL, authorization TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS wiki_recovery_runs (
                     id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, model TEXT NOT NULL, authorization TEXT NOT NULL,
                     state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', day TEXT NOT NULL,

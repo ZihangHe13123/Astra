@@ -628,6 +628,14 @@ Tool execution uses the following guards and controls:
   completed read steps are dropped and old read results cleared first, oldest
   first, down to `TOOL_RESULT_PROMPT_BUDGET_CHARS=24000` characters, keeping the
   `TOOL_RESULT_KEEP_RECENT=5` most recent.
+- Compaction preserves the latest user message verbatim, even a one-character
+  reply. The model summarizes older turns and updates `User Constraints` for
+  corrections, revocations and task scope. Legacy `Protected Context` entries
+  are historical input. The runtime no longer selects preferences by keyword.
+  When space permits, a short recap follows the retained messages. It quotes
+  the current request and tool progress, then highlights constraints, decisions,
+  critical context and remaining work. The latest user message takes precedence.
+  The next compaction removes the old recap before building a new one.
 - Idle compaction: a Claude Code conversation is summarized before its cache
   goes, so one the person comes back to after that starts shorter. Between
   turns the backend checks the desktop's conversation and each chat's. One
@@ -703,13 +711,14 @@ Tool execution uses the following guards and controls:
   invalidations.
 - `AGENT_TOOL_EXPOSE` and `AGENT_TOOL_HIDE` take comma-separated tool names.
   The first adds opt-in tools to the manifest: `conclave` (the `/conclave`
-  command works without it), `notebook_execute`, `skills_list` (the prompt
-  already lists skills in `<available-skills>`), `project_verifier_init`,
+  command works without it), `notebook_execute`, `project_verifier_init`,
   `git_pull`, `git_reset`, `git_revert`, `extract_url` and `browser_extract`
   (`fetch_url` and `web_extract` read pages; the browser tools render them) and
   `search_status`. The second removes default tools.
   A tool named in both stays hidden. Hidden tools remain available to modes
   and workflows that list them explicitly.
+- `skills_list(query=...)` searches active and dormant skills. In deferred
+  mode, discover it with `tool_search(family="skills")`.
 - `AGENT_MAX_REACT_ITERATIONS=50` sets a coarse total-turn safety ceiling. Set
   it to `0` for no fixed ceiling; repeated-call, failure-circuit, prompt-budget,
   and cancellation guards remain active.

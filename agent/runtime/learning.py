@@ -96,6 +96,12 @@ class LearningStore:
         value = row["value"] if row else os.getenv("LEARNING_REVIEW_MODE", "review")
         return value if value in LEARNING_MODES else "review"
 
+    def review_since(self) -> str:
+        """A new learning period never takes evidence from a disabled period."""
+        with self._connection() as db:
+            row = db.execute("SELECT value FROM learning_settings WHERE key='review_since'").fetchone()
+        return row["value"] if row else ""
+
     def count(self, status: str = "pending") -> int:
         with self._connection() as db:
             return db.execute("SELECT count(*) FROM learning_proposals WHERE status=?", (status,)).fetchone()[0]
@@ -105,6 +111,10 @@ class LearningStore:
         if value not in LEARNING_MODES:
             raise ValueError(f"Learning mode must be one of: {', '.join(LEARNING_MODES)}")
         with self._lock, self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute("SELECT value FROM learning_settings WHERE key='mode'").fetchone()
+            if value != (previous["value"] if previous else os.getenv("LEARNING_REVIEW_MODE", "review")):
+                db.execute("INSERT OR REPLACE INTO learning_settings VALUES ('review_since',?)", (_now(),))
             db.execute(
                 "INSERT INTO learning_settings(key, value) VALUES ('mode', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",

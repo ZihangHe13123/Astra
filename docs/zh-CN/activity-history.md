@@ -90,7 +90,7 @@ install/uninstall 直接调用 `launchctl`，不经过 Shell。卸载不删数�
 
 ## 活动摘要补跑与健康状态
 
-Mac/Windows 摘要默认 `deepseek-flash` 且关闭思考，独立于聊天模型。可在 `.env` 设 `ASTRA_ACTIVITY_SUMMARY_MODEL`，并用 `ASTRA_ACTIVITY_SUMMARY_BASE_URL` / `ASTRA_ACTIVITY_SUMMARY_API_KEY` 覆盖端点与 Key（默认 `DEEPSEEK_API_KEY`）。旧官方 V4 覆盖在传输边界迁移。每次摘要子进程启动读取新配置，模型改变不自动重生成已有摘要。
+Mac/Windows 摘要默认使用 `deepseek-flash`，思考强度为 `high`，独立于聊天模型。可在 `.env` 设 `ASTRA_ACTIVITY_SUMMARY_MODEL`，并用 `ASTRA_ACTIVITY_SUMMARY_BASE_URL` / `ASTRA_ACTIVITY_SUMMARY_API_KEY` 覆盖端点与 Key（默认 `DEEPSEEK_API_KEY`）。旧官方 V4 覆盖在传输边界迁移。每次摘要子进程启动读取新配置，模型改变不自动重生成已有摘要。
 
 数据库内持久队列按 10 分钟窗口排队，新事件、修改和迟到事件会更新队列。窗口必须已结束且保留至少 3 个事件。失败可重启后重试，保留最后有效摘要；输入修订避免重复模型调用。摘要、输入版本和队列确认一起提交，防止旧并发批次覆盖新结果；可摘要范围仍受历史保留期限限制。
 

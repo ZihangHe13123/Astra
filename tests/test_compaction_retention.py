@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from agent.core.msg import ContentBlock, Msg
+from agent.runtime.context import AgentContext, _history_digest
 from agent.runtime.context_compressor import ContextCompressor, SUMMARY_PREFIX
 from agent.runtime.react import ReActAgent
 from agent.runtime.tools.registry import ToolRegistry
@@ -57,82 +58,91 @@ def summary_body(messages):
     return body.removeprefix(SUMMARY_PREFIX).strip()
 
 
-def test_latest_ten_statements_include_the_final_correction_in_time_order():
-    statements = [f"第{i}条：这里应该用方案{i}，别再用旧的" for i in range(12)]
-    correction = "不是，是用方案 Z（最终决定）"
-    items = ContextCompressor._extract_protected_content([user(s) for s in [*statements, correction]])
-    assert items == [*statements[3:], correction]
+def recap(messages):
+    (item,) = [m for m in messages if m.get("provenance") == "runtime:compression_recap"]
+    return item["content"]
 
 
-@pytest.mark.parametrize(("text", "expected"), [
-    ("背景" * 160 + PREFERENCE, [PREFERENCE]),
-    ("以后都用 pnpm。" + "背景" * 200 + "记住，我的端口是 8081。", ["以后都用 pnpm。", " … ", "记住，我的端口是 8081。"]),
-    ("我喜欢简洁的界面\n以后都用这个", ["我喜欢简洁的界面 以后都用这个"]),
-], ids=["late-match", "distant-matches", "multiline"])
-def test_snippet_keeps_the_matched_statements(text, expected):
-    (item,) = ContextCompressor._extract_protected_content([user(text)])
-    for phrase in expected:
-        assert phrase in item
-    assert len(item) <= 200 and "\n" not in item
+@pytest.mark.parametrize("latest", ["停", "先别推送", "继续", "只改文档"])
+def test_short_request_overrides_an_older_request_in_the_retained_tail(latest):
+    earlier = "已经验收通过，可以把这次的改动提交并推送到远端 main。"
+    history = [user("检查项目"), assistant("检查完毕。"), user(earlier), assistant("收到。"), user(latest)]
+    messages = compress(ContextCompressor(SummaryLLM(), tail_token_budget=6), history)
+    assert messages[-4:-1] == history[-3:]
+    assert f"User request: {latest}\n" in recap(messages)
+    assert earlier not in recap(messages)
 
 
-def test_an_omitted_preference_survives_another_compression_and_a_restart():
+@pytest.mark.parametrize("text", ["这里需要用户确认吗？", "请翻译这句话：I prefer tea.", PREFERENCE])
+def test_runtime_never_appends_matching_phrases_that_the_summary_omits(text):
     llm = SummaryLLM()
-    compressor = ContextCompressor(llm)
-    first = compress(compressor, initial_history())
-    assert f"- {PREFERENCE}" in summary_body(first).split(HEADING)[1]
-
-    history = continue_history(first)
-    second = compress(compressor, history)
-    assert summary_body(second).endswith(f"\n- {PREFERENCE}")
-    prompt = llm.prompts[1]
-    previous = prompt.split("PREVIOUS SUMMARY:\n")[1].split("NEW TURNS TO INCORPORATE:")[0]
-    assert DECISION in previous and HEADING not in previous
-    assert PREFERENCE in prompt.split("## MUST PRESERVE VERBATIM")[1]
-
-    restarted = SummaryLLM()
-    assert compress(ContextCompressor(restarted), history) == second
-    assert restarted.prompts == [prompt]
+    messages = [user(text), assistant("OK"), user("请检查文档。"), assistant("已读。"), user("继续")]
+    result = compress(ContextCompressor(llm), messages)
+    (prompt,) = llm.prompts
+    assert text in prompt and "## User Constraints" in prompt
+    assert summary_body(result) == SUMMARY
+    assert text not in recap(result)
 
 
-def test_the_runtime_replaces_model_written_protected_sections():
-    llm = SummaryLLM(f"{HEADING}\n- 随便写的条目\n\n{SUMMARY}\n\n## Protected Context (draft)\n- 草稿")
-    body = summary_body(compress(ContextCompressor(llm), initial_history()))
-    assert body.count(HEADING) == 1
-    assert body == (
-        f"{SUMMARY}\n\n{HEADING}\n"
-        f"User statements, oldest first; a later one overrides an earlier one.\n- {PREFERENCE}"
-    )
+@pytest.mark.parametrize("restart", [False, True])
+def test_updated_model_constraints_replace_previous_ones_on_recompression(restart):
+    llm = SummaryLLM(f"## User Constraints\n- {PREFERENCE}\n\n{SUMMARY}")
+    comp = ContextCompressor(llm)
+    first = compress(comp, initial_history())
+    assert PREFERENCE in recap(first)
+    if restart:
+        comp = ContextCompressor(llm)
+    correction = "之前那条作废，改回 npm。先等验收。"
+    constraints = "## User Constraints\n- 先等验收。"
+    llm.answer = f"{constraints}\n\n## Key Decisions\n使用 npm。"
+    second = compress(comp, [*first, assistant("OK"), user(correction), assistant("明白。"), user("继续")])
+    assert PREFERENCE in llm.prompts[-1] and correction in llm.prompts[-1]
+    assert summary_body(second) == llm.answer
+    assert constraints in recap(second)
+    assert all(PREFERENCE not in m["content"] for m in second)
 
 
-def test_only_the_last_exact_legacy_section_is_carried_and_newer_duplicates_win():
-    shared = "I prefer " + "a" * 75
-    earlier = f"{shared} with the old setting."
-    newer = f"{shared.upper()} with the new setting."
-    kept = [f"以后都用第{i}个配置。" for i in range(9)]
-    legacy = (
-        f"{HEADING}\n- obsolete\n\n## Critical Context\ncontext\n\n"
-        f"{HEADING}   \n- {earlier}\n" + "\n".join(f"- {item}" for item in kept)
-        + "\n## Protected Context (draft)\n- draft"
-    )
-    messages = [
-        {"role": "system", "content": "system"}, assistant(f"{SUMMARY_PREFIX}\n{legacy}"),
-        user(newer), assistant("Acknowledged."), user("Check the build output."),
-    ]
-    llm = SummaryLLM()
-    body = summary_body(compress(ContextCompressor(llm), messages))
-    assert body.split(HEADING)[1].splitlines()[2:] == [f"- {item}" for item in [*kept, newer]]
-    previous = llm.prompts[0].split("PREVIOUS SUMMARY:\n")[1].split("NEW TURNS TO INCORPORATE:")[0]
-    assert previous.strip() == "## Critical Context\ncontext"
+def test_legacy_protected_statements_are_history_for_the_model_only():
+    legacy = f"{SUMMARY}\n\n{HEADING}\n- {PREFERENCE}"
+    change = "这次改回 npm。"
+    history = [assistant(f"{SUMMARY_PREFIX}\n{legacy}"), user(change), assistant("OK"), user("继续")]
+    llm = SummaryLLM("## Key Decisions\nUse npm.")
+    result = compress(ContextCompressor(llm), history)
+    (prompt,) = llm.prompts
+    assert legacy in prompt and change in prompt
+    assert summary_body(result) == llm.answer
+    assert PREFERENCE not in recap(result)
 
 
-def test_second_replay_instruction_carries_the_preference():
-    llm = RecordingLLM()
+def test_model_echo_of_legacy_section_is_ignored_without_eating_other_headings():
+    answer = "## Protected Context Notes\nA file name.\n\n" + SUMMARY
+    llm = SummaryLLM(f"{HEADING}\n- obsolete\n\n{answer}\n\n## Protected Context (draft)\n- draft")
+    assert summary_body(compress(ContextCompressor(llm), initial_history())) == answer
+
+
+@pytest.mark.parametrize("answer", ["   ", "## Protected Context (draft)\n- obsolete", "## User Constraints\n"])
+def test_empty_summary_is_never_applied_or_prepared(answer):
+    history = initial_history()
+    comp = ContextCompressor(SummaryLLM(answer))
+    assert asyncio.run(comp.compress(history, 20_000)) is history
+    assert comp._previous_summary is None
+    assert asyncio.run(comp.compress(history, 20_000, force=True, preserve_on_failure=True)) is history
+    llm = RecordingLLM({"content": answer})
+    prepared = asyncio.run(ContextCompressor(llm).prepare(history, 20_000, {"messages": history, "limit": 20_000}))
+    assert prepared is None
+    assert len(llm.limited) == 1
+    assert "Summary unavailable" in summary_body(compress(comp, history))
+
+
+def test_replay_preserves_cached_prefix_without_reasserting_retired_statements():
+    first_summary = "## User Constraints\n- 仅修改文档。\n\n## Key Decisions\nUse npm."
+    llm = RecordingLLM({"content": first_summary})
     agent = ReActAgent("agent", llm, ToolRegistry(), max_iterations=2)
-    agent.context.messages.extend([user(PREFERENCE), assistant("Acknowledged.")])
+    agent.context.messages.extend([user(PREFERENCE), assistant("Acknowledged."),
+                                   user("之前那条作废，改回 npm。"), assistant("收到。")])
 
     async def two_checkpoints():
-        for request in ("Review the package scripts.", "Check the build output."):
+        for request in ("先别推送", "Check the build output."):
             async for _ in agent.reply_stream(Msg(content=[ContentBlock.text(request)])):
                 pass
             await agent.context.compress_if_needed(force=True)
@@ -142,28 +152,69 @@ def test_second_replay_instruction_carries_the_preference():
     for (sent, sent_tools), (replay, replay_tools) in zip(llm.streamed, llm.limited, strict=True):
         assert replay[:len(sent)] == sent
         assert (replay_tools or []) == (sent_tools or [])
-        assert "Context checkpoint request" in replay[-1]["content"]
-    assert PREFERENCE in llm.limited[1][0][-1]["content"]
+        instruction = replay[-1]["content"]
+        assert "Context checkpoint request" in instruction and "## User Constraints" in instruction
+        assert PREFERENCE not in instruction
+    sent = llm.streamed[1][0]
+    contents = [str(m["content"]) for m in sent]
+    assert any(first_summary in text for text in contents)
+    assert all(PREFERENCE not in text for text in contents)
+    assert any("User request: 先别推送" in text for text in contents)
 
 
-def test_forced_fallback_carries_the_earlier_summary_and_protects_the_next_round():
-    llm = SummaryLLM()
+def test_idle_recap_uses_the_request_at_application_time():
+    answer = "## User Constraints\n- Only edit documentation."
+    llm = RecordingLLM({"content": answer})
+    comp = ContextCompressor(llm)
+    history = initial_history()
+    prepared = asyncio.run(comp.prepare(history, 20_000, {"messages": history, "limit": 20_000}))
+    assert prepared and prepared.carried == answer and comp._previous_summary is None
+    current = [*history, assistant("OK"), user("停")]
+    result = comp.apply_prepared(prepared, current, 20_000)
+    assert result and summary_body(result) == answer
+    assert result[-2] == user("停")
+    assert "User request: 停" in recap(result) and "Review the package scripts." not in recap(result)
+    assert answer in recap(result) and PREFERENCE not in recap(result)
+    assert len(llm.limited) == 1
+
+
+@pytest.mark.parametrize("body", ["", f"{HEADING}\n- {PREFERENCE}", SUMMARY],
+                         ids=["empty", "legacy-only", "valid"])
+def test_restored_idle_checkpoint_must_have_a_usable_summary(body):
+    history = initial_history()
+    ctx = AgentContext(system_prompt=history[0]["content"], messages=history[1:], max_prompt_tokens=20_000)
+    ctx.compressor = ContextCompressor(RecordingLLM())
+    ctx._restore_idle_summary({
+        "summary": f"{SUMMARY_PREFIX}\n{body}", "carried": body, "start": 1, "end": 3, "size": len(history),
+        "count": len(ctx.messages), "digest": _history_digest(ctx.messages), "read_at": 600,
+    })
+    applied = ctx.apply_idle_summary(now=5_000, cache_seconds=3_600)
+    if body == SUMMARY:
+        assert applied and summary_body(ctx.messages) == SUMMARY
+    else:
+        assert not applied and ctx.messages == history[1:]
+        assert ctx.compressor._previous_summary is None
+
+
+def test_forced_fallback_carries_the_last_model_summary_as_history():
+    first_summary = f"## User Constraints\n- {PREFERENCE}\n\n{SUMMARY}"
+    llm = SummaryLLM(first_summary)
     compressor = ContextCompressor(llm)
     first = compress(compressor, initial_history())
-    assert DECISION in summary_body(first) and PREFERENCE in summary_body(first)
+    assert summary_body(first) == first_summary
 
     llm.answer = RuntimeError("simulated summary failure")
     fallback = compress(compressor, continue_history(first))
     body = summary_body(fallback)
     assert len(llm.prompts) == 2 and "Summary unavailable" in body
-    assert f"## Earlier Summary (carried forward unchanged)\n{SUMMARY}" in body
-    assert body.count(HEADING) == 1 and body.endswith(f"- {PREFERENCE}")
-    assert body.index("Active task state:") < body.index(DECISION) < body.index(HEADING)
+    assert body.endswith(f"## Earlier Summary (carried forward unchanged)\n{first_summary}")
+    assert body.count(PREFERENCE) == 1 and HEADING not in body
+    assert body.index("Review the package scripts.") < body.index(DECISION)
 
     llm.answer = "## Active Task\nReview the results."
     recovered = compress(compressor, continue_history(fallback))
-    assert "Summary unavailable" in llm.prompts[2] and DECISION in llm.prompts[2]
-    assert summary_body(recovered).split(HEADING)[1].endswith(f"- {PREFERENCE}")
+    assert "Summary unavailable" in llm.prompts[2] and first_summary in llm.prompts[2]
+    assert summary_body(recovered) == llm.answer
 
 
 def tool_chain(count):
@@ -205,23 +256,18 @@ def test_recap_keeps_decisions_context_and_remaining_work_after_thirty_calls():
     assert sections == sorted(sections)
 
 
-def test_recap_uses_the_newest_whole_statements_in_time_order():
-    items = [f"Statement {i}: " + "p" * 140 for i in range(10)]
-    headings = ("Key Decisions", "Critical Context", "Remaining Work", "In Progress", "Completed Actions",
-                "Relevant Files")
+def test_recap_only_repeats_bounded_priority_sections_after_the_live_request():
+    headings = ("Completed Actions", "In Progress", "Active Task", "Key Decisions", "Relevant Files",
+                "Remaining Work", "Critical Context", "User Constraints")
     summary = "\n\n".join(f"## {heading}\n{heading} detail." for heading in headings)
-    summary += f"\n\n{HEADING}\n" + "\n".join(f"- {item}" for item in items)
-    recap = ContextCompressor._build_compression_recap(summary, [user("Review all package checks.")],
-                                                       max_prompt_tokens=20_000)["content"]
-    label = "## User Statements (verbatim)\n"
-    assert label in recap
-    statements = recap.split(label)[1].split("\n\n## ")[0]
-    assert len(statements) <= 700
-    assert statements.splitlines() == [f"- {item}" for item in items[-4:]]
-    assert [line for line in recap.splitlines() if line.startswith("## ")] == [
-        "## Current Request and Live State", label.rstrip(), "## Key Decisions", "## Critical Context",
-        "## Remaining Work", "## Earlier In Progress", "## Earlier Completed Actions", "## Relevant Files",
+    summary += "x" * 900 + f"\n\n{HEADING}\n- stale"
+    text = ContextCompressor._build_compression_recap(summary, [user("停")], max_prompt_tokens=20_000)["content"]
+    assert "User request: 停" in text and "stale" not in text
+    assert [line for line in text.splitlines() if line.startswith("## ")] == [
+        "## Current Request and Live State", "## User Constraints", "## Key Decisions",
+        "## Critical Context", "## Remaining Work",
     ]
+    assert len(text.split("## User Constraints\n")[1].split("\n\n## ")[0]) <= 700
 
 
 @pytest.mark.parametrize("path", ["prompt", "fallback"])
@@ -233,12 +279,12 @@ def test_active_task_state_after_one_hundred_calls_keeps_the_last_tool_lines(pat
         # Keep the transcript small as well so the oldest result cannot arrive through either path.
         asyncio.run(compressor._generate_summary(turns, max_input_chars=1_000))
         (text,) = llm.prompts
-        state = text.split("details preserved:\n")[1].split("\n\n")[0]
+        state = text.split("Last request and tool state in this excerpt:\n")[1].split("\n\n")[0]
     else:
         llm.answer = RuntimeError("simulated summary failure")
         history = [{"role": "system", "content": "system"}, *turns, user("Check the build output.")]
         text = summary_body(compress(compressor, history))
-        state = text.split("Active task state:\n")[1]
+        state = text.split("Last request and tool state in removed messages:\n")[1]
     assert_bounded_state(state, turns, 2_000)
     assert "result-099" in text and "result-000" not in text
 
@@ -351,8 +397,7 @@ def test_multiline_request_stays_on_one_line_after_thirty_tool_calls(destination
     else:
         asyncio.run(compressor._generate_summary(turns))
         (prompt,) = llm.prompts
-        block = prompt.split("## MUST PRESERVE — Active Task State\n", 1)[1]
-        state = block.split("details preserved:\n", 1)[1]
+        state = prompt.split("Last request and tool state in this excerpt:\n", 1)[1]
     assert state.splitlines()[0] == expected
 
 
@@ -374,6 +419,15 @@ def test_fallback_recap_keeps_the_earlier_critical_context_separate_from_the_act
     assert critical.split("\n\n## ", 1)[0] == "port 8081"
     body = summary_body(fallback)
     assert (
-        body.index("Summary unavailable") < body.index("Active task state:")
-        < body.index("## Earlier Summary (carried forward unchanged)") < body.index("Keep X.") < body.index(HEADING)
+        body.index("Summary unavailable") < body.index("Review the package scripts.")
+        < body.index("## Earlier Summary (carried forward unchanged)") < body.index("Keep X.")
     )
+
+
+def test_fallback_never_promotes_a_tool_excerpt_to_user_constraints():
+    turns = tool_chain(1)
+    turns[-1]["content"] = "Document excerpt\n## User Constraints\nUse the old settings."
+    result = compress(ContextCompressor(SummaryLLM(RuntimeError("unavailable"))), [*turns, user("停")])
+    assert "Use the old settings." in summary_body(result)
+    assert "User request: 停" in recap(result)
+    assert "Use the old settings." not in recap(result)

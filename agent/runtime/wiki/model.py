@@ -125,6 +125,25 @@ def _has_model_message(protocol, payload):
     return False
 
 
+def _ended_early(protocol, payload):
+    """Whether the provider stopped a generated, billed reply before its normal end.
+
+    Sending the same packet again would stop the same way, so these replies are not retried: an
+    Anthropic `max_tokens` stop, or any OpenAI `finish_reason` other than `stop`, content filters
+    included. Read the stop label from the reply itself. The parser's error labels serve review
+    diagnostics and group stops differently: it reports an OpenAI content filter as a refusal.
+    """
+    if not isinstance(payload, dict) or payload.get("error") is not None or payload.get("type") == "error":
+        return False
+    if protocol == "anthropic_messages":
+        return payload.get("stop_reason") == "max_tokens"
+    if protocol == "openai_chat":
+        choices = payload.get("choices")
+        choice = choices[0] if isinstance(choices, list) and len(choices) == 1 else None
+        return isinstance(choice, dict) and choice.get("finish_reason") != "stop"
+    return False
+
+
 def response_attempt(
     route: ReviewRoute, status: int, raw: bytes, field_name: str, on_fence=None, *, require_model_message=False,
 ) -> Attempt:
@@ -141,11 +160,8 @@ def response_attempt(
     usage = usage_fields(route, payload) if isinstance(payload, dict) else {}
     try:
         items = parse_items(route, payload, field_name, on_fence)
-    except InvalidReviewOutput as exc:
-        truncated = (route.protocol, str(exc)) in {
-            ("anthropic_messages", "stop_reason:max_tokens"),
-            ("openai_chat", "finish_reason"),
-        }
+    except InvalidReviewOutput:
+        truncated = _ended_early(route.protocol, payload)
         return Attempt("truncated" if truncated else "invalid_output", status, usage=usage)
     return Attempt("ok", status, items=items, usage=usage)
 
@@ -165,6 +181,10 @@ def error_fields(error, excluded=()):
         ):
             fields["error_" + name] = value
     return fields
+
+
+# Explicit refusals for which a later idle pass may resend the same evidence.
+RETRYABLE_REFUSALS = {429, 503}
 
 
 def attempt_cost(route, status, http, usage, billing_unknown=False):

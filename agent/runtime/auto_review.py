@@ -21,12 +21,9 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from email.utils import getaddresses
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-import httpx
-
-from agent.channels.approvals import hide_credentials
 from agent.runtime.auto_authorization import authorization_terms, call_fingerprint, mentions_authorization, object_terms
 from agent.runtime.approval_inbox import ApprovalInbox, ApprovalRecord
 from agent.runtime.async_io import durable_io
@@ -35,19 +32,6 @@ from . import approval_policy, review_consent
 from .review_sources import FILE_READ_TOOLS as _READ_TOOLS
 from .review_sources import History
 from .review_consent import DEFAULT_MODEL as DEFAULT_MODEL, ReviewAccess, read_settings as _read_settings
-from .review_routes import (
-    REASONING_TAG,
-    InvalidReviewOutput as _InvalidReviewOutput,
-    ReviewRoute as ReviewRoute,
-    final_text,
-    finish_reason,
-    needs_key,
-    parse_json,
-    review_http_client,
-    send_bounded,
-    resolve_review_route as resolve_review_route,
-    usage_fields,
-)
 
 from agent.runtime.shell_parse import (
     _ASSIGNMENT,
@@ -94,6 +78,20 @@ from agent.runtime.shell_scripts import (
     _shell_path,
     _trusted_script_program,
 )
+
+
+if TYPE_CHECKING:
+    import httpx
+    from .review_routes import ReviewRoute as ReviewRoute, resolve_review_route as resolve_review_route
+
+
+def __getattr__(name: str):
+    # Preserve the reviewer API without loading provider clients in the
+    # detached supervisor, which still runs every shell review rule locally.
+    if name in {"ReviewRoute", "resolve_review_route"}:
+        from . import review_routes
+        return getattr(review_routes, name)
+    raise AttributeError(name)
 
 
 logger = logging.getLogger(__name__)
@@ -247,6 +245,8 @@ class ReviewInput:
 
 
 def shadow_settings(path: Path) -> tuple[bool, str, str]:
+    from agent.channels.approvals import hide_credentials
+
     settings = _read_settings(path)
     model = settings.get("auto_review_model", DEFAULT_MODEL)
     generation = settings.get(_CONSENT_KEY, "")
@@ -284,6 +284,8 @@ def set_shadow_enabled(path: Path, enabled: bool, *, check=None) -> None:
 
 
 def redact(text: str) -> tuple[str, dict[str, int]]:
+    from agent.channels.approvals import hide_credentials
+
     counts: dict[str, int] = {}
     text = hide_credentials(text, counts=counts)
     text, home = _HOME.subn("~", text)
@@ -1599,6 +1601,8 @@ def build_input(request: Mapping[str, Any], context: History | None, *,
 
 
 def _result(body: Any, evidence: ReviewInput, protocol: str = "anthropic_messages") -> dict[str, Any]:
+    from .review_routes import REASONING_TAG, InvalidReviewOutput as _InvalidReviewOutput, final_text, parse_json
+
     parsed = parse_json(final_text(protocol, body))
     if not isinstance(parsed, dict):
         raise _InvalidReviewOutput("json")
@@ -1946,6 +1950,12 @@ class ShadowReviewer:
         permitted: Callable[[], bool],
         deadline: asyncio.Timeout,
     ) -> dict[str, Any]:
+        import httpx
+        from .review_routes import (
+            InvalidReviewOutput as _InvalidReviewOutput, finish_reason, needs_key, parse_json,
+            review_http_client, send_bounded, usage_fields,
+        )
+
         outcome: dict[str, Any] = {}
         started = time.monotonic()
         url = route.url()

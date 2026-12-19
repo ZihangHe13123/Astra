@@ -1328,6 +1328,7 @@ def register_file_tools(
         resolved_limit = limit if limit is not None else default_lines
         selected_raw = bytearray()
         start_byte = max(0, int(byte_offset or 0))
+        page_start = start_byte
         next_byte_offset: int | None = None
         line_truncated = False
         reached_eof = False
@@ -1387,6 +1388,7 @@ def register_file_tools(
                                 chunk = handle.readline(max_line_bytes + 1)
                         scanned_lines += 1
 
+                    page_start = handle.tell()
                     while not reached_eof and selected_lines < resolved_limit:
                         line_start = handle.tell()
                         chunk = handle.readline(max_line_bytes + 1)
@@ -1426,6 +1428,7 @@ def register_file_tools(
                         reached_eof = True
 
             content = bytes(selected_raw).decode("utf-8")
+            review_sources.record_page(page_start, selected_raw)
         except UnicodeDecodeError as exc:
             return ToolFailure(
                 code="file_not_utf8",
@@ -3282,7 +3285,7 @@ def register_file_tools(
             "additionalProperties": False,
         },
         private_read_check=native_read,
-        fn=_read_file, risk="read", group="files", sandboxed=False,
+        fn=_read_file, risk="read", group="files", sandboxed=False, ptc_observation=True,
         permission_check=permission_check("Read file", write=False),
         permission_grant=permission_grant,
         approval_justification=True,
@@ -3311,6 +3314,7 @@ def register_file_tools(
         },
         private_read_check=native_read,
         fn=_stat_file,
+        ptc_observation=True,
         risk="read",
         group="files",
         sandboxed=False,
@@ -3475,7 +3479,7 @@ def register_file_tools(
             "required": ["pattern"],
         },
         private_read_check=native_read,
-        fn=_search_files, risk="read", group="files", sandboxed=False,
+        fn=_search_files, risk="read", group="files", sandboxed=False, ptc_observation=True,
         permission_check=permission_check("Search directory", write=False),
         permission_grant=permission_grant,
         approval_justification=True,
@@ -3513,7 +3517,7 @@ def register_file_tools(
             "required": ["pattern"],
         },
         private_read_check=native_read,
-        fn=_search_text, risk="read", group="files", sandboxed=False,
+        fn=_search_text, risk="read", group="files", sandboxed=False, ptc_observation=True,
         permission_check=permission_check("Search file contents", write=False),
         permission_grant=permission_grant,
         approval_justification=True,

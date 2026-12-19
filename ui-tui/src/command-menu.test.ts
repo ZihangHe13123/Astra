@@ -332,11 +332,16 @@ for (const command of ["list", "show", "create"]) {
   assert.ok(slashCommandSuggestions("/skills ").some(item => item.command === command));
 }
 assert.equal(slashCommandSuggestions("/skills he")[0]?.submitValue, "/skills health");
+assert.equal(completeSlashCommand("/skills health --p", 0), "/skills health --preview");
+for (const action of ["dormant", "archive", "broken", "restore", "feedback"]) {
+  assert.equal(completeSlashCommand(`/skills ${action}`, 0), `/skills ${action} `);
+  assert.equal(resolveSlashCommandSubmission(`/skills ${action}`, 0).kind, "none");
+}
 assert.equal(completeSlashCommand("/skills fl", 0), "/skills flag ");
 assert.equal(completeSlashCommand("/skills res", 0), "/skills resolve ");
 assert.deepEqual(
   slashCommandSuggestions("/learn ").map((item) => item.command),
-  ["status", "review", "migrate", "history", "undo", "mode"],
+  ["status", "review", "background", "migrate", "history", "undo", "mode"],
 );
 assert.deepEqual(resolveSlashCommandSubmission("/learn undo", 0), { kind: "none" }); // Requires an explicit run ID.
 

@@ -1,9 +1,8 @@
 """M4: Astra-independent activity summarizer (stage 3).
 
 Generates Skysight-shaped 10-minute summaries from the local activity_events
-table using Astra's own LLM transport — deepseek-flash with
-thinking_mode="disabled" (thinking is default-on and token-hungry; the summary
-task does not need it). Summaries are upserted into activity_summaries with
+table using Astra's own LLM transport. The default is deepseek-flash with
+high reasoning effort. Summaries are upserted into activity_summaries with
 synthetic ``astra://`` source paths, so the vector indexer incremental picks
 them up exactly like imported Skysight files.
 
@@ -521,7 +520,8 @@ def summary_config():
         model=os.getenv("ASTRA_ACTIVITY_SUMMARY_MODEL", "deepseek-flash"),
         api_key=os.getenv("ASTRA_ACTIVITY_SUMMARY_API_KEY") or os.getenv("DEEPSEEK_API_KEY", ""),
         base_url=os.getenv("ASTRA_ACTIVITY_SUMMARY_BASE_URL", "https://api.deepseek.com"),
-        thinking_mode="disabled",
+        thinking_mode="enabled",
+        reasoning_effort="high",
     )
 
 

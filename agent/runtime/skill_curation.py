@@ -13,8 +13,8 @@ from .async_io import durable_io
 from .provider_errors import format_provider_error
 from .skill_learning import LearnedSkills, _digest, _now
 from .learning_scope import learning_scope, scope_key
-from .skill_health import health_report
-from .skill_provenance import automatic_names
+from .skill_health import document_dependencies, health_report, inspect_skills, skill_dependencies
+from .skill_provenance import automatic_names, can_route, read_visibility
 
 
 REVIEW_TIMEOUT = 90.0
@@ -191,11 +191,24 @@ class SkillCurator:
             state["skills"][target] = {**state["skills"][target], "digest": _digest(files), "sources": sources}
         if seen != set(batch["items"]):
             raise ValueError("Review omitted skills; no changes applied")
+        merged = {name for item in actions if item["action"] == "merge" for name in item["names"][1:]}
+        if merged:
+            # A dormant or user-maintained skill can still depend on the old name.
+            root = workspace or Path.cwd()
+            _, rows, _ = inspect_skills(self.learned.skills, root, management=True)
+            for row in rows:
+                name = row["name"]
+                refs = (document_dependencies(after[name], self.learned._path(name).parent, root)
+                        if name in after else skill_dependencies(row.get("references", [])))
+                if linked := merged.intersection(refs):
+                    raise ValueError(f"Update references before merging: {', '.join(sorted(linked))}")
         remaining = batch["remaining"]
         if scope := batch.get("scope"):
             passes = state.setdefault("review_coverage", {})
             progress = passes.get(scope, {"generation": 0, "seen": batch["covered"]})
-            live = {n for n in automatic_names(state) if state["skills"][n].get("scope") == scope}
+            visibility = read_visibility(self.learned.root, scope)
+            live = {n for n in automatic_names(state)
+                    if state["skills"][n].get("scope") == scope and can_route(visibility.get(n, {}))}
             legacy_advanced = (not passes and state.get("cursor", "") != batch["state"].get("cursor", "")
                                and state["skills"].get(state.get("cursor", ""), {}).get("scope") == scope)
             if legacy_advanced:

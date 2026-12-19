@@ -213,13 +213,14 @@ class Harness:
                     for i in ids
                 ]
             }
-        cid = re.search(r"(?m)^(c\d+) \|", text)[1]
+        cid, *rest = re.findall(r"(?m)^(c\d+) \|", text)
         previous = re.search(r"(?m)^(p\d+) \| version (\d+) \|", text)
-        return {
-            "operations": [
-                update(previous[1], int(previous[2]), cid, "updated hidden content") if previous else page(cid)
-            ]
-        }
+        written = update(previous[1], int(previous[2]), cid, "updated hidden content") if previous else page(cid)
+        operations = [written]
+        if rest:
+            # The default digest repeats the same synthetic fact for every user message.
+            operations.append({"op": "skip", "claims": rest, "reason": "duplicate"})
+        return {"operations": operations}
 
     def run(self, *, manual=False):
         if manual:

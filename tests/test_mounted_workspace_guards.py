@@ -18,6 +18,7 @@ from agent.runtime.code_mode import register_run_code_tool
 from agent.runtime.mounted_execution import MountedPaths
 from agent.runtime.shell_hardline import Findings, HardlineDenied, HardlineIncomplete
 from agent.runtime.tools.code import register_code_tools
+from agent.runtime.tools.disclosure import CODE_CONTROLS
 from agent.runtime.tools.registry import ToolRegistry
 from agent.sandbox.capabilities import WorkspaceMount
 from agent.sandbox.docker import DockerSandbox
@@ -616,7 +617,8 @@ def test_ptc_uses_independent_inner_approval_on_docker(tmp_path, monkeypatch, im
 
     root = tmp_path / "work"
     registry, backend, _ = setup(root, monkeypatch, image=image)
-    registry._tools.pop("run_code")
+    for name in ("run_code", *CODE_CONTROLS):
+        registry._tools.pop(name)
     agent = ExecutingAgent(registry)
     agent._sandbox = backend
     register_run_code_tool(registry, lambda: agent)

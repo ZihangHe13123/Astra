@@ -1157,7 +1157,7 @@ def _git_snapshot(reads, protect, distro):
     # These fixed Git inventory members each need their own two-way translation.
     # Keep the original order (including repeated dotgit/gitdir/common entries).
     names = [*sorted(reads), *protect]
-    checked = _checked_batch(names, lambda path: windows_git_path(path, distro), workers=4)
+    checked = _checked_batch(names, lambda path: windows_git_path(path, distro))
     return [checked[:len(reads)], checked[len(reads):]]
 
 

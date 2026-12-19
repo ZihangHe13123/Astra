@@ -14,12 +14,14 @@ from uuid import uuid4
 from agent.cli import memory_consolidation_preferences as preferences
 from agent.cli.model_catalog import configured_model_catalog
 from agent.runtime.json_preferences import update_preferences
+from agent.runtime.prompt_budget import completion_safe_limit
 from agent.runtime.usage import UsagePreferences
 from agent.runtime.review_routes import ReviewRoute, UnsupportedReviewRoute, resolve_review_route
 
 from .common import compact
 
 STAGES = ("digest", "merge")
+MERGE_INPUT_LIMIT = 24_576
 MERGE_HINT = (
     "用 /connect 添加 Custom OpenAI-compatible 连接，地址 https://api.openai.com/v1，"
     "key 用环境变量引用；也可用 /memory wiki model merge <键>。"
@@ -52,6 +54,7 @@ class AuthorizedRoute:
     authorization: str
     check_settings: Callable[[dict], None]
     still_allowed: Callable[[], None]
+    input_limit: int
     controls: str = ""
     previous_authorization: str = ""
     previous_controls: str = ""
@@ -263,9 +266,15 @@ class WikiPreferences:
             raise Paused("model_unsupported")
         pricing = UsagePreferences(self.path)
         prices = pricing.prices()
+        context = destination.entry.profile.context_limit
+        # A manual connection may have only a 32K window. Leave room for the merge input.
+        output = min(32_000, max(1, context // 2)) if stage == "merge" else 32_000
+        input_limit = completion_safe_limit(context, output)
+        if stage == "merge":
+            input_limit = min(input_limit, MERGE_INPUT_LIMIT)
         route = replace(
             route,
-            token_limit=32_000,
+            token_limit=output,
             capabilities=route.capabilities | {"json_mode"},
             prices=prices.get(key, prices.get(route.model_id, route.prices)),
         )
@@ -292,7 +301,8 @@ class WikiPreferences:
                     raise Paused("destination_changed")
 
         return AuthorizedRoute(
-            key, route, pricing.currency(), authorization, check_settings, lambda: check_settings(self.settings())
+            key, route, pricing.currency(), authorization, check_settings, lambda: check_settings(self.settings()),
+            input_limit,
         )
 
     def routes(self):

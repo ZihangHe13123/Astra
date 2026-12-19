@@ -499,7 +499,11 @@ class NativeSandboxPolicy:
             _input_digest(settings, preferences, private, self.directory_access) != self.input_digest
             or self.backend == "seatbelt" and configured_ports() != self.ports
         ):
-            raise ValueError("Native policy inputs changed before launch")
+            raise ValueError(
+                "Native policy inputs changed before launch. Check sandbox settings, ports and "
+                'runtime_diagnostics(kind="runtime", section="startup"). '
+                "If Astra was updated, restart the backend when idle before retrying."
+            )
 
     @classmethod
     def from_launch_record(cls, record: dict) -> NativeSandboxPolicy:

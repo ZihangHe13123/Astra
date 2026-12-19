@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.runtime.supervisor_launch import launch_input, open_launch
-from agent.runtime.code_mode import _PTC_WRAPPER, _spawn_program, execute_run_code
+from agent.runtime.code_mode import CodeRunFailed, _PTC_WRAPPER, _spawn_program, execute_run_code
 from agent.sandbox import native_bwrap, native_linux
 from agent.sandbox.capabilities import NativeWorkspaceMount
 from agent.sandbox.native import NativeSandbox
@@ -94,12 +94,83 @@ def ptc_wsl(tmp_path, monkeypatch):
     )
     verified = []
     monkeypatch.setattr(owner, "execution_policy", lambda: policy)
-    monkeypatch.setattr(owner, "verify_execution_policy", lambda: policy)
+    monkeypatch.setattr(owner, "verify_execution_policy", lambda **kwargs: policy)
     monkeypatch.setattr(NativeSandboxPolicy, "verify_launch_inputs", lambda p: verified.append(p))
     monkeypatch.setattr(native_linux, "_transport", lambda distro: (["fixture-controller", distro], b"fixture-loader\n", {}))
     monkeypatch.setattr(native_linux, "request_for", lambda p: {"identity": p.launch_identity, "distro": p.distro})
     agent = SimpleNamespace(_sandbox=owner)
     return agent, policy, verified
+
+
+@pytest.mark.parametrize("backend", ["seatbelt", "bwrap"])
+def test_non_wsl_ptc_keeps_local_verification(monkeypatch, ptc_wsl, backend):
+    from dataclasses import replace
+    import threading
+
+    agent, original, _ = ptc_wsl
+    policy = replace(original, backend=backend, distro="")
+    checked = []
+    monkeypatch.setattr(native_linux, "selected_distro", lambda: pytest.fail("unexpected WSL probe"))
+    monkeypatch.setattr(NativeSandboxPolicy, "verify_launch_inputs",
+                        lambda p: checked.append((p, threading.get_ident())))
+    agent._sandbox._verify_launch(policy, ptc=True)
+    assert checked == [(policy, threading.get_ident())]
+
+
+@pytest.mark.parametrize("failure", ["distro", "inputs", "none"])
+def test_wsl_ptc_joins_independent_live_checks(monkeypatch, ptc_wsl, failure):
+    import threading
+
+    agent, policy, _ = ptc_wsl
+    rendezvous = threading.Barrier(2, timeout=5)
+    checked = []
+
+    def check_inputs(self):
+        rendezvous.wait()
+        checked.append("inputs")
+        if failure == "inputs":
+            raise ValueError("inputs changed")
+
+    def selected():
+        rendezvous.wait()
+        checked.append("distro")
+        return "Other" if failure == "distro" else policy.distro
+
+    monkeypatch.setattr(native_linux, "selected_distro", selected)
+    monkeypatch.setattr(NativeSandboxPolicy, "verify_launch_inputs", check_inputs)
+    if failure == "none":
+        agent._sandbox._verify_launch(policy, ptc=True)
+    else:
+        with pytest.raises(ValueError, match="changed"):
+            agent._sandbox._verify_launch(policy, ptc=True)
+    assert sorted(checked) == ["distro", "inputs"]
+
+
+def test_wsl_ptc_changed_inputs_during_handoff_stop_before_source(monkeypatch, ptc_wsl):
+    from agent.runtime.code_runtime import CodeRuntime
+
+    agent, _, _ = ptc_wsl
+    agent.code_runtime = CodeRuntime(agent, managed=True)
+    monkeypatch.setenv("RUN_CODE_PREWARM", "1")
+    events = []
+
+    async def stop():
+        events.append("stopped")
+
+    async def receive(key, spawn):
+        events.append("claimed")
+        return SimpleNamespace(stop=stop)
+
+    def verify(policy):
+        if events:
+            events.append("rechecked")
+            raise ValueError("policy inputs changed during handoff")
+
+    monkeypatch.setattr(agent.code_runtime.pool, "acquire", receive)
+    monkeypatch.setattr(NativeSandboxPolicy, "verify_launch_inputs", verify)
+    with pytest.raises(CodeRunFailed, match="inputs changed during handoff"):
+        asyncio.run(_spawn_program(agent, "return 42"))
+    assert events == ["claimed", "rechecked", "stopped"]
 
 
 def test_wsl_ptc_frames_and_native_mount_flag(tmp_path, monkeypatch, ptc_wsl):
@@ -440,6 +511,14 @@ def test_wsl_list_failure_preserves_the_active_backend_and_saved_choice(tmp_path
         assert router.current is active and settings.read_bytes() == saved
     finally:
         asyncio.run(router.close())
+
+
+def test_real_wsl_warm_continuation_and_state(windows_native, monkeypatch):
+    from test_code_continuations import verify_native_continuation
+
+    root, bind = windows_native
+    with bind(root) as (native, tools):
+        verify_native_continuation(native, tools, monkeypatch)
 
 
 def test_real_wsl_switches_from_local_and_keeps_shared_state(windows_native, admitted_distro, monkeypatch):

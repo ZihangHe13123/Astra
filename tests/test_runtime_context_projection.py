@@ -162,13 +162,16 @@ def test_skill_activation_updates_restore_and_clear_keep_sent_provider_prefix(tm
     class Skills:
         text = "Skill version one"
 
-        def list(self):
+        def list(self, *, workspace=None):
             return [{"name": "review"}]
 
-        def catalog_prompt(self):
+        def can_read(self, workspace):
+            return True
+
+        def format_catalog(self, items):
             return "Available skill: review"
 
-        def view(self, name):
+        def view(self, name, *, workspace=None):
             return self.text
 
     class LLM:

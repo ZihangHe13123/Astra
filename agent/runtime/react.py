@@ -29,7 +29,11 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from ..core.agent import AgentBase
 from ..core.msg import ContentBlock, Msg
-from .code_mode import CODE_MODE_DIRECT_TOOLS, _tool_allowed, format_nested_tool_signature
+from .code_mode import (
+    CODE_CONTROLS, CODE_MODE_DIRECT_TOOLS, PtcOffer, _tool_allowed, format_nested_tool_signature, offered_ptc_runtime,
+    project_quickjs, ptc_language_notice, requested_ptc_runtime, uses_quickjs,
+)
+from .code_runtime import CodeRuntime
 from .coding_contracts import append_check, new_contract
 from .native_preview import begin_preview_turn, end_preview_turn
 from .context import AgentContext
@@ -70,6 +74,8 @@ from .prompt_budget import completion_safe_limit, prompt_cache_seconds
 from .prompts import DEFAULT_SYSTEM_PROMPT, persona_generation_overrides
 from .query_profiler import PROVIDER_PHASES_KEY, QueryProfiler
 from .session_journal import SessionWriteConflict
+from .skills import BUILTIN_SKILL_NAMES
+from .skill_provenance import context_changes, skill_scope, skill_stamp
 from .tool_failure import ToolFailure
 from .tools.disclosure import (
     CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools,
@@ -411,6 +417,7 @@ class ReActAgent(AgentBase):
         self._edit_feedback: EditDiagnostics | None = None
         self.max_iterations = max(0, max_iterations)
         self.tool_concurrency = max(1, tool_concurrency)
+        self.code_runtime = CodeRuntime(self, managed=True)
         self.turn_timeout_seconds = parse_turn_budget(
             os.getenv("ASTRA_TURN_TIMEOUT_SECONDS", "0")
             if turn_timeout_seconds is None else turn_timeout_seconds
@@ -430,6 +437,7 @@ class ReActAgent(AgentBase):
         self._mcp_manager: Any | None = None
         self._learning_store: "LearningStore | None" = None
         self.task_store = task_store
+        self._fetch_locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = weakref.WeakValueDictionary()
         self.memory_store = memory_store
         if memory_router is not None:
             self.memory_router = memory_router
@@ -567,6 +575,7 @@ class ReActAgent(AgentBase):
 
     def end_session(self, reason: str = "shutdown") -> None:
         """Dispatch session lifecycle hooks once for the current session."""
+        self.code_runtime.invalidate()
         session_id = self.context.session_scope
         if session_id == self._last_ended_session:
             return
@@ -774,7 +783,8 @@ class ReActAgent(AgentBase):
             block = ""
             names: set[str] = set()
         else:
-            items = self.skill_store.list()
+            workspace = self._source_tracking_workdir()
+            items = self.skill_store.list(workspace=workspace)
             if not isinstance(items, (list, tuple)):
                 items = []
             names = {
@@ -782,7 +792,7 @@ class ReActAgent(AgentBase):
                 for item in items
                 if isinstance(item, dict)
             }
-            raw_block = self.skill_store.catalog_prompt()
+            raw_block = self.skill_store.format_catalog(items)
             block = raw_block if isinstance(raw_block, str) else ""
         changed = block != self._skill_catalog_snapshot
         self._available_skill_names = {name for name in names if name}
@@ -862,6 +872,12 @@ class ReActAgent(AgentBase):
             self._project_instructions = ProjectInstructions(scope["workdir"], snapshot=snapshot["project"])
             self._guidance_state = snapshot
             self._tool_cost_revision = -1
+        if (self.skill_store is not None and set(snapshot["names"]) - BUILTIN_SKILL_NAMES
+                and not self.skill_store.can_read(Path(scope["workdir"]))):
+            # Revoking project trust removes cached descriptions without refreshing tools.
+            items = self.skill_store.list(workspace=Path(scope["workdir"]))
+            snapshot["catalog"] = self.skill_store.format_catalog(items)
+            snapshot["names"] = sorted(item["name"] for item in items)
         self._skill_catalog_snapshot = snapshot["catalog"]
         self._available_skill_names = set(snapshot["names"])
         self._project_instructions_workdir = scope["workdir"]
@@ -902,17 +918,22 @@ class ReActAgent(AgentBase):
             rules = {item["path"]: (item["body"], item["patterns"]) for item in state["rules"]}
             return records, rules
 
-        disk_catalog = self.skill_store.catalog_prompt() if self.skill_store is not None else ""
-        frozen_tools = snapshot.get("tools", {})
+        disk_catalog = self.skill_store.catalog_prompt(workspace=project.workdir) if self.skill_store is not None else ""
+        frozen_tools = snapshot.get("tools")
+        notice = ptc_language_notice(self, self.context)
+        tools_changed = (self.prompt_cache_stable_tools and isinstance(frozen_tools, dict) and "schemas" in frozen_tools
+                         and frozen_tools.get("revision") != self.tools.schema_revision)
         return {"enabled": True, "scope": snapshot["scope"],
                 "applied": {"project_sources": project.sources, "skills": sorted(self._available_skill_names)},
                 "pending": {"project": contents(fresh.snapshot()) != contents(project.snapshot()),
                             "skills": disk_catalog != snapshot["catalog"],
-                            "tools": bool(frozen_tools) and frozen_tools.get("revision") != self.tools.schema_revision},
+                            "tools": tools_changed or bool(notice)},
                 "warnings": list(project.warnings),
-                "message": "Saved changes apply in a new conversation. Use /guidance refresh --now to apply them here."}
+                "message": notice or "Saved changes apply in a new conversation. Use /guidance refresh --now to apply them here."}
 
-    def _active_skill_contract(self) -> str:
+    def _active_skill_contract(self, receipts: list[dict] | None = None) -> str:
+        if receipts is not None:
+            receipts.clear()  # Prompt fitting can rebuild the same request.
         if self.skill_store is None or not self._active_skill_names:
             return ""
         blocks: list[str] = []
@@ -923,14 +944,20 @@ class ReActAgent(AgentBase):
                 # Duplicating them in snapshots adds avoidable context and
                 # hides whether the model actually remembered to read them.
                 continue
+            workspace = self._source_tracking_workdir()
             try:
-                content = self.skill_store.view(name)
+                content = self.skill_store.view(name, workspace=workspace)
             except (OSError, ValueError):
                 continue
-            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
             body = content[:remaining]
+            if receipts is not None and name not in BUILTIN_SKILL_NAMES and body:
+                stamp = skill_stamp(self.skill_store.root, workspace, name, "SKILL.md", digest)
+                if body != content:
+                    stamp["shown"] = hashlib.sha256(body.encode()).hexdigest()
+                receipts.append(stamp)
             blocks.append(
-                f"## Active skill contract: {name} (sha256={digest})\n{body}"
+                f"## Active skill contract: {name} (sha256={digest[:16]})\n{body}"
             )
             remaining -= len(body)
             if remaining <= 0:
@@ -1624,6 +1651,7 @@ class ReActAgent(AgentBase):
             application_key = self._tool_application_key()
             if applied is not None:
                 return copy.deepcopy(applied)
+            quickjs = uses_quickjs(getattr(self, "_sandbox", None))
             key = (
                 allowlist,
                 tuple(self.tools.tool_names),
@@ -1631,6 +1659,7 @@ class ReActAgent(AgentBase):
                 self.tools.disclosure,
                 self.tools.undiscoverable_names(),
                 self.code_mode_for(),
+                quickjs,
                 self._vision_tile_tool_enabled(),
             )
             if key != self._stable_tool_schema_key:
@@ -1645,6 +1674,8 @@ class ReActAgent(AgentBase):
                 core = self.tools.core_names()
                 snapshot["tools"] = {"key": application_key, "revision": self.tools.schema_revision,
                                      "schemas": copy.deepcopy(self._stable_tool_schemas), "core": sorted(core)}
+                if quickjs and self.code_mode_for() != "native":
+                    snapshot["tools"]["runtime"] = "quickjs"
                 self.tools.conversation_core = core
             # Availability, call budgets and circuit breakers are enforced by
             # the execution layer. Removing schemas mid-loop destroys the
@@ -1730,6 +1761,24 @@ class ReActAgent(AgentBase):
             return str(schema.get("function", {}).get("name", ""))
 
         mode = self.code_mode_for()
+        if mode == "native":
+            return [schema for schema in schemas if schema_name(schema) not in CODE_CONTROLS | {"run_code"}]
+        quickjs = uses_quickjs(getattr(self, "_sandbox", None))
+        if quickjs:
+            schemas = list(schemas)
+            for idx, schema in enumerate(schemas):
+                if schema_name(schema) == "run_code":
+                    schemas[idx] = copy.deepcopy(schema)
+                    project_quickjs(schemas[idx]["function"])
+        names = {schema_name(schema) for schema in schemas}
+        if "run_code" not in names or not CODE_CONTROLS.issubset(names):
+            if CODE_CONTROLS.intersection(names):
+                schemas = [s for s in schemas if schema_name(s) not in CODE_CONTROLS]
+            for idx, schema in enumerate(schemas):
+                if schema_name(schema) == "run_code" and "yield_time_ms" in schema["function"].get("parameters", {}).get("properties", {}):
+                    schemas = list(schemas)
+                    schemas[idx] = copy.deepcopy(schema)
+                    schemas[idx]["function"]["parameters"]["properties"].pop("yield_time_ms")
         if mode == "both":
             # Minimal Mode deliberately exposes direct native tools alongside
             # PTC.  Keep the strict allowlist visible inside run_code too, so
@@ -1761,9 +1810,6 @@ class ReActAgent(AgentBase):
                         )
                 prepared.append(item)
             return prepared
-        if mode == "native":
-            return [schema for schema in schemas if schema_name(schema) != "run_code"]
-
         run_code = [schema for schema in schemas if schema_name(schema) == "run_code"]
         if not run_code:
             return schemas
@@ -1815,7 +1861,7 @@ class ReActAgent(AgentBase):
                 continue
             tool = nested_tool(name)
             if tool is not None and (explicitly_scoped or tool.expose_by_default):
-                signatures.append(format_nested_tool_signature(tool))
+                signatures.append(format_nested_tool_signature(tool, javascript=quickjs))
         callable_native = []
         for schema in visible:
             name = schema_name(schema)
@@ -1971,6 +2017,7 @@ class ReActAgent(AgentBase):
     async def _fit_appshot_request_budget(
         self, prompt: list[dict], tools: list[dict], *, user_text: str,
         transient_messages: list[dict] | None = None, profiler=None,
+        skill_context: list[dict] | None = None,
     ) -> tuple[list[dict], int | None]:
         """Use the final image/schema bound before dispatch, including plain follow-ups.
 
@@ -2004,7 +2051,7 @@ class ReActAgent(AgentBase):
         # Compaction changes message indices. Resolve the current user again.
         prompt, estimate = await self._prepare_prompt_for_llm(
             user_text, getattr(self.llm, "estimate_tokens", None),
-            transient_messages=transient_messages, profiler=profiler,
+            transient_messages=transient_messages, profiler=profiler, skill_context=skill_context,
         )
         if bound(prompt) >= limit:
             raise AppshotValidationError("context_budget_exceeded")
@@ -2904,6 +2951,7 @@ class ReActAgent(AgentBase):
         current_user_index: int | None = None,
         profiler: QueryProfiler | None = None,
         within_turn: bool = False,
+        skill_context: list[dict] | None = None,
     ) -> tuple[list[dict], int | None]:
         """The request's messages and their estimate, compacting the history first past its threshold.
 
@@ -3062,7 +3110,7 @@ class ReActAgent(AgentBase):
                 path_rules = self._project_instructions.rules_for(self._task_context_paths)
                 if path_rules:
                     dynamic_blocks.append(path_rules)
-            skill_contract = self._active_skill_contract()
+            skill_contract = self._active_skill_contract(skill_context)
             if skill_contract:
                 dynamic_blocks.append(skill_contract)
             return "\n\n".join(
@@ -3286,6 +3334,19 @@ class ReActAgent(AgentBase):
         progress_callback: Callable[[dict], None] | None = None,
         trace_ctx: TraceContext | None = None,
     ) -> dict:
+        # Let a concurrent identical fetch reach the normal cache and policy
+        # checks after its sibling finishes. A live durable claim blocks replay.
+        lock = None
+        if task_id and self.task_store is not None and tc["name"] == "fetch_url":
+            key = (task_id, self._tool_signature(tc))
+            lock = self._fetch_locks.setdefault(key, asyncio.Lock())
+        async with lock or nullcontext():
+            return await self._run_tool_call(tc, task_id, progress_callback, trace_ctx)
+
+    async def _run_tool_call(
+        self, tc: dict, task_id: str | None, progress_callback: Callable[[dict], None] | None,
+        trace_ctx: TraceContext | None,
+    ) -> dict:
         name = tc["name"]
 
         def report(payload: dict) -> None:
@@ -3498,6 +3559,8 @@ class ReActAgent(AgentBase):
               edit_scope(self._edit_feedback, str(tc.get("id") or "")),
               compacted_results.result_scope(self.context._session_store, self.context.messages,
                                              self.context._pending_tool_archives, self.tools.artifact_dir)):
+            if step_id and name in {"skill_view", "skill_manage"}:
+                source.skill_task = (self, task_id)
             try:
                 result = await self.tools.execute(
                     name,
@@ -3542,7 +3605,8 @@ class ReActAgent(AgentBase):
                 self._refresh_skill_catalog(force=True)
             if not result.get("error") and name == "skill_view":
                 skill_name = str(args.get("name") or "").strip().lower()
-                if skill_name in self._available_skill_names:
+                # A successful scoped read also activates a dormant skill for this task.
+                if skill_name:
                     self._active_skill_names.add(skill_name)
             if not result.get("error"):
                 self._task_context_paths.update(self._tool_mutation_paths(name, args))
@@ -3734,6 +3798,10 @@ class ReActAgent(AgentBase):
             try:
                 tool_phase("persisting_result")
                 stored = self._public_tool_event(event)
+                if source.skill_read is not None and not error:
+                    stored["_skill_read"] = source.skill_read
+                    if result.get("output_truncated") and result.get("fresh_output") is None:
+                        source.skill_read["shown"] = hashlib.sha256(output.encode()).hexdigest()
                 if "_file_origin" in event:
                     stored["_file_origin"] = event["_file_origin"]
                 status = "failed" if error else "completed"
@@ -3791,8 +3859,16 @@ class ReActAgent(AgentBase):
 
         return current_workspace_key()
 
+    def _admit_code_notices(self) -> bool:
+        notices = self.code_runtime.notices()
+        for notice in notices:
+            self.context.add_user(notice, provenance="background_run")
+            self.context.messages[-1]["display_command"] = "run_code"
+        return bool(notices)
+
     def _admit_background_notices(self) -> None:
         """Put this session's background runs that ended since the last step before the model."""
+        self._admit_code_notices()
         if self.background_notices is None:
             return
         for notice, display in self.background_notices(self.context.session_scope):
@@ -3948,6 +4024,7 @@ class ReActAgent(AgentBase):
         repeat_notice_ids: frozenset[str] = frozenset(),
         refusals: dict[str, tuple[str, bool]] | None = None,
         dispatch_refusals: dict[str, dict] | None = None,
+        ptc_runtime: PtcOffer | None = None,
     ) -> list[dict]:
         """Run one assistant message's tool calls and record their results.
 
@@ -4055,6 +4132,7 @@ class ReActAgent(AgentBase):
                 return event
             check_work_budget()
             entered = _TOOL_ENTERED.set(lambda: started.add(id(tc)))
+            runtime_token = requested_ptc_runtime.set(ptc_runtime) if name == "run_code" else None
             try:
                 event = await self._execute_tool_call(
                     tc,
@@ -4063,6 +4141,8 @@ class ReActAgent(AgentBase):
                     trace_ctx=trace_ctx,
                 )
             finally:
+                if runtime_token is not None:
+                    requested_ptc_runtime.reset(runtime_token)
                 _TOOL_ENTERED.reset(entered)
             if cacheable and not event.get("error"):
                 turn_tool_cache[signature] = dict(event)
@@ -4077,9 +4157,22 @@ class ReActAgent(AgentBase):
         profiler = current_profiler()
         queued_at = _time.perf_counter() if profiler is not None else 0.0
 
+        slots = self.code_runtime.batch_slots()
+
         async def run_and_publish(tc: dict) -> dict:
             async def execute() -> dict:
-                event = await run_one(tc)
+                if tc.get("name") in CODE_CONTROLS or tc.get("name") == "run_code":
+                    event = await run_one(tc)
+                elif can_overlap(tc):
+                    if self.code_runtime.running and not can_run_in_background(
+                        self.tools.get(str(tc.get("name") or "")), tc.get("arguments")
+                    ):
+                        await self.code_runtime.join()
+                    async with slots:
+                        event = await run_one(tc)
+                else:
+                    await self.code_runtime.join()
+                    event = await run_one(tc)
                 finished[id(tc)] = event
                 if result_callback is not None:
                     result_callback(self._public_tool_event(event))
@@ -4093,13 +4186,13 @@ class ReActAgent(AgentBase):
                 timing.outcome = "failed" if event.get("error") else "cached" if event.get("cached") else "completed"
                 return event
 
-        from .tool_scheduler import execute_ordered
+        from .tool_scheduler import can_overlap as eligible, can_run_in_background, execute_ordered
 
         def can_overlap(tc: dict) -> bool:
             # Preserve existing read eligibility and explicit network opt-in.
             # A registry refresh can change an unstarted call into a barrier.
             tool = self.tools.get(str(tc.get("name") or ""))
-            return tool is not None and (tool.risk == "read" or tool.parallel_safe)
+            return eligible(tool, tc.get("arguments"))
 
         try:
             events = await execute_ordered(
@@ -4442,6 +4535,7 @@ class ReActAgent(AgentBase):
                 finally:
                     await active_events.aclose()
             except _vision_preprocess_error_types() as exc:
+                await self.code_runtime.finish_turn()
                 logger.warning(
                     "vision preprocessing failed session=%s request=%s",
                     session_id,
@@ -4460,9 +4554,14 @@ class ReActAgent(AgentBase):
                 }
                 yield {"type": "done", "content": "", "request_id": request_id}
         finally:
+            interrupted = False
+            try:
+                await self.code_runtime.finish_turn()
+            except asyncio.CancelledError:
+                interrupted = True
             self._edit_feedback = None
-            await feedback.close()
             self.tool_allowlist = previous_allowlist
+            await feedback.close()
             context_index_broker = getattr(self, "context_index_broker", None)
             if context_index_broker is not None:
                 try:
@@ -4504,6 +4603,8 @@ class ReActAgent(AgentBase):
                     self._active_vision_prompt_overlays = []
                     self._active_vision_attachment_occurrences = set()
                     self._request_local_image_overlay_messages = []
+            if interrupted:
+                raise asyncio.CancelledError
 
     async def _run_react_loop_active(self, msg: Msg, emit_events: bool = True):
         request_id = self._vision_request_id(msg)
@@ -4527,6 +4628,7 @@ class ReActAgent(AgentBase):
         stream_scope = uuid.uuid4().hex
         stream_phase = ""
         from .message_source import message_source_ref
+        from .session_identity import session_key
         source_bindings: list[tuple[dict, int, str]] = []
 
         def bind_source(target: dict, message: dict) -> None:
@@ -4591,6 +4693,7 @@ class ReActAgent(AgentBase):
         recovery_tool_name = ""
         recovery_call_id = ""
         prefill_recovery: dict[str, str] | None = None
+        ptc_runtime = offered_ptc_runtime(self, [])
         stop_reason = ""
         hard_prompt_stop = False
         completed_normally = False
@@ -4629,6 +4732,10 @@ class ReActAgent(AgentBase):
                     str(task_id)
                 )
             self._admit_background_notices()
+            # A program can finish mid-stream. Hold only visible deltas until
+            # we know whether a completion notice will replace this answer.
+            pending_code = any(not item.notified for item in self.code_runtime.running.values())
+            held_output: list[tuple[str, str]] = []
             current_prefill = prefill_recovery
             prefill_recovery = None
             full_content = ""
@@ -4643,7 +4750,6 @@ class ReActAgent(AgentBase):
                 transient_messages.append({"role": "system", "content": tool_guidance})
             # Structured late answers are durable user input. Admit them only
             # between complete model/tool steps to preserve tool-call ordering.
-            from agent.runtime.session_identity import session_key
             answer_scope = session_key(self.context.session_path)
             if self.context.branch_id != "main":
                 answer_scope += ":" + self.context.branch_id
@@ -4657,7 +4763,8 @@ class ReActAgent(AgentBase):
                 for question_request_id, _ in question_answers:
                     self._consumed_user_question_answers.add(question_request_id)
                     self._user_question_answers.pop(question_request_id, None)
-            transient_messages.extend(self._steering_overlays(str(request_id), take=True))
+            steering = self._steering_overlays(str(request_id), take=True)
+            transient_messages.extend(steering)
             if recovery_overlay:
                 transient_messages.append({
                     "role": "system",
@@ -4715,6 +4822,7 @@ class ReActAgent(AgentBase):
                 )
             if step == 1:
                 profiler.observe_ms("turn_prepare", _turn_prepare_ms)
+            skill_context = [] if task_id and self.task_store is not None else None
             prompt, prompt_estimate = await self._prepare_prompt_for_llm(
                 user_text,
                 estimate_tokens,
@@ -4723,6 +4831,7 @@ class ReActAgent(AgentBase):
                 current_user_index=user_index,
                 profiler=profiler,
                 within_turn=step > 1,
+                skill_context=skill_context,
             )
             _t_prep_done = _time.perf_counter() - _t_prep_start
             if current_prefill is not None:
@@ -4737,9 +4846,10 @@ class ReActAgent(AgentBase):
                         tool_name_counts,
                         blocked_tools,
                     )
+                    ptc_runtime = offered_ptc_runtime(self, available_tools)
             prompt, budget_estimate = await self._fit_appshot_request_budget(
                 prompt, available_tools, user_text=user_text,
-                transient_messages=transient_messages, profiler=profiler,
+                transient_messages=transient_messages, profiler=profiler, skill_context=skill_context,
             )
             if budget_estimate is not None:
                 prompt_estimate = budget_estimate
@@ -4795,13 +4905,22 @@ class ReActAgent(AgentBase):
                 try:
                     task = (await durable_io(self.task_store.get_task, task_id)) or {}
                     resume_count = int(task.get("resume_count", 0))
+                    request_facts: dict = {"iteration": step, "prompt_messages": len(prompt)}
+                    if step == 1 and self.skill_store is not None:
+                        request_facts["skill_scope"] = skill_scope(self.skill_store.root, self._source_tracking_workdir())
+                        if self.context.session_path:
+                            request_facts["skill_session"] = Path(self.context.session_path).stem
+                    if skill_context and (changes := context_changes(skill_context, task.get("steps", []))):
+                        request_facts["skill_context"] = changes
+                    if steering:
+                        request_facts["user_steering"] = len(steering)
                     llm_step = await durable_io(
                         self.task_store.start_step,
                         task_id,
                         f"llm:{resume_count}:{step}",
                         "llm",
                         name=self.llm.config.model,
-                        input_value={"iteration": step, "prompt_messages": len(prompt)},
+                        input_value=request_facts,
                     )
                     llm_step_id = llm_step["id"]
                 except Exception:
@@ -4871,23 +4990,20 @@ class ReActAgent(AgentBase):
                                         _f.write(_timing_line + "\n")
                                 except Exception:
                                     pass
-                        if event["type"] == "reasoning":
-                            full_reasoning += event["content"]
-                            if (
-                                emit_events
-                                and self.context.show_reasoning
-                            ):
-                                yield with_request({"type": "reasoning", "content": event["content"]})
-                        elif event["type"] == "chunk":
-                            full_content += event["content"]
-                            # Atomic modes do not expose prose until the matching
-                            # state transaction has committed successfully.
-                            if (
-                                emit_events
-                                and not forced_tool
-                                and current_prefill is None
-                            ):
-                                yield with_request({"type": "chunk", "content": event["content"]})
+                        if event["type"] in ("reasoning", "chunk"):
+                            kind, delta = event["type"], event["content"]
+                            if kind == "reasoning":
+                                full_reasoning += delta
+                                visible = self.context.show_reasoning
+                            else:
+                                full_content += delta
+                                # Atomic modes publish only after commit. Prefill is tool JSON.
+                                visible = not forced_tool and current_prefill is None
+                            if emit_events and visible:
+                                if pending_code:
+                                    held_output.append((kind, delta))
+                                else:
+                                    yield with_request({"type": kind, "content": delta})
                         elif event["type"] == "tool_preparing":
                             if emit_events and not forced_tool:
                                 # A core-looking tool name can be registered
@@ -4919,6 +5035,7 @@ class ReActAgent(AgentBase):
                             profiler.observe_provider_phases(event.get(PROVIDER_PHASES_KEY))
                         elif event["type"] == "generation_recovery":
                             full_content = full_reasoning = ""
+                            held_output.clear()
                             stream_phase = uuid.uuid4().hex
                             if emit_events:
                                 yield with_request({**event, "type": "error", "recoverable": True})
@@ -5030,6 +5147,13 @@ class ReActAgent(AgentBase):
                 finish_reason,
                 usage,
             )
+            if pending_code and not forced_tool and not tool_calls and tool_call_failure is None:
+                await self.code_runtime.join()
+                if self._admit_code_notices():
+                    mailbox_iteration_extension += 1
+                    continue
+            for kind, delta in held_output:
+                yield with_request({"type": kind, "content": delta})
             if tool_call_failure is not None:
                 if tool_call_failure.code == "tool_call_truncated":
                     runtime_metrics.increment("tool_truncation_count")
@@ -5270,6 +5394,7 @@ class ReActAgent(AgentBase):
                         repeat_notice_ids=frozenset(repeat_notice_ids),
                         refusals=refusals,
                         dispatch_refusals=dispatch_refusals,
+                        ptc_runtime=ptc_runtime,
                     ))
                     next_progress: asyncio.Task | None = None
                     try:
@@ -5307,6 +5432,7 @@ class ReActAgent(AgentBase):
                         repeat_notice_ids=frozenset(repeat_notice_ids),
                         refusals=refusals,
                         dispatch_refusals=dispatch_refusals,
+                        ptc_runtime=ptc_runtime,
                     )
                 call_signatures = {
                     str(tc.get("id") or ""): self._tool_signature(tc)
@@ -5552,6 +5678,12 @@ class ReActAgent(AgentBase):
             completed_normally = True
             break
 
+        # The budget/error path can leave the loop without the normal join.
+        # Drain before final synthesis, persistence and delivery of done. A
+        # streaming caller may stop pulling events as soon as it sees done.
+        if not completed_normally:
+            await self.code_runtime.finish_turn()
+
         if (
             self.max_iterations > 0
             and not completed_normally
@@ -5642,8 +5774,15 @@ class ReActAgent(AgentBase):
 
         if task_id and self.task_store is not None:
             try:
+                final = self.context.messages[-1] if self.context.messages else {}
+                reply_ref = {}
+                if (completed_normally and not stop_reason and self.context.session_path
+                        and final.get("role") == "assistant" and not final.get("tool_calls")):
+                    reply_ref = {"session_key": session_key(self.context.session_path), "branch": self.context.branch_id,
+                                 **message_source_ref(final, len(self.context.messages) - 1)}
                 await durable_io(self.task_store.checkpoint, task_id, {
                     "phase": "turn_complete" if completed_normally and not stop_reason else "turn_stopped",
+                    **({"reply_ref": reply_ref} if reply_ref else {}),
                     "iteration": step,
                     "final_summary": last_text[:2400],
                     "stop_reason": stop_reason,
@@ -6142,6 +6281,7 @@ class ReActAgent(AgentBase):
                    parent_id=msg.id)
 
     def reset_conversation(self):
+        self.code_runtime.invalidate()
         context_index_broker = getattr(self, "context_index_broker", None)
         if context_index_broker is not None:
             context_index_broker.end_session()

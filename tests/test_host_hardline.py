@@ -86,6 +86,17 @@ def test_hard_refusal_precedes_user_process_and_supervisor(tmp_path, monkeypatch
     asyncio.run(run())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX redirection and variable syntax")
+@pytest.mark.parametrize("command", ['printf test > "$DEST"', 'cd "$DEST" && printf test > file.txt'])
+def test_unbound_write_target_suggests_literal_absolute_path(tmp_path, monkeypatch, blocked_dispatches, command):
+    registry, _, _, _ = install(tmp_path, monkeypatch)
+    result = asyncio.run(registry.execute("execute_shell", {"command": command}))
+    assert result["code"] == "shell_hardline_incomplete" and result["not_executed"]
+    assert not result["retryable"] and not blocked_dispatches
+    assert "literal absolute path" in result["recovery_hint"]
+    assert "write_file" in result["recovery_hint"]
+
+
 def test_live_environment_identity_and_named_paths(tmp_path, monkeypatch):
     registry, active, root, state = install(tmp_path, monkeypatch)
     project_cache = root / "build"
@@ -450,7 +461,8 @@ def test_host_ptc_requires_opt_in_and_inner_tool_keeps_independent_approval(tmp_
 
     async def run():
         monkeypatch.delenv("RUN_CODE_ALLOW_HOST", raising=False)
-        assert (await registry.execute("run_code", args))["code"] == "sandbox_denied"
+        disabled = await registry.execute("run_code", args)
+        assert disabled["code"] == "run_code_exception" and "SyntaxError" in disabled["error"], disabled
         assert not cards and not (root / "AGENTS.md").exists()
         monkeypatch.setenv("RUN_CODE_ALLOW_HOST", "1")
         result = await registry.execute("run_code", args)

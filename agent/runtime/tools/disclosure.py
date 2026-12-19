@@ -24,6 +24,7 @@ DISCLOSURE_ENV = "ASTRA_TOOL_DISCLOSURE"
 SEARCH_TOOL = "tool_search"
 CALL_TOOL = "call_tool"
 DISPATCH_TOOLS = frozenset({SEARCH_TOOL, CALL_TOOL})
+CODE_CONTROLS = frozenset({"code_wait", "code_cancel"})
 # The line a tool_search result (or a refused call_tool) starts with; the conversation's loaded set is
 # read back from these lines, so it follows restores, branches and compaction without state of its own.
 LOADED_PREFIX = "Loaded tools: "
@@ -39,7 +40,7 @@ CORE_TOOLS = frozenset({
     "ask_user_question", "plan_update", "goal", "memory", "skill_view", "skill_manage", "session_search", "activity_search",
     "context_open", "search_web", "web_extract", "fetch_url", "read_image", "current_time", "delegate_task",
     "delegate_send",
-    "run_code", "read_image_tiles",
+    "run_code", *CODE_CONTROLS, "read_image_tiles",
 })
 # Tools that joined CORE_TOOLS after applied tool lists began to record their core set. A list applied
 # before that predates them, so they stay deferred there and are found with tool_search as before.
@@ -77,8 +78,8 @@ FAMILIES: tuple[tuple[str, str, Callable[[str], bool]], ...] = (
     ("mail", "the user's mailbox", _prefixed(names=("mail",))),
     ("peers", "other Astra conversations and machines: list them, hand them tasks, report on a task",
      _prefixed("peer_")),
-    ("skills", "review learned skills and apply the review; approve a workflow design",
-     _prefixed("skill_", names=("workflow_design_approval",))),
+    ("skills", "search active and dormant skills, review learned skills, approve a workflow design",
+     _prefixed("skill_", names=("skills_list", "workflow_design_approval"))),
     ("memory", "inspect, correct or forget saved memories", _prefixed("memory_", "hindsight_")),
     ("images", "search the web for images; read an image file's metadata",
      _prefixed(names=("search_images", "read_search_images", "inspect_image_metadata"))),
@@ -238,7 +239,7 @@ def tool_search_context(sent_names: frozenset[str]):
 
 
 def run_code_only_tool(registry: ToolRegistry, name: str, sent_names: set[str] | frozenset[str]) -> ToolDef | None:
-    if name in sent_names or name == "run_code" or registry.is_deferred(name):
+    if name in sent_names or name == "run_code" or name in CODE_CONTROLS or registry.is_deferred(name):
         return None
     tool = registry.get(name)
     return tool if (tool is not None and tool.expose_by_default and tool.discoverable and tool.group != "image") else None

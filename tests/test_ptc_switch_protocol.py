@@ -165,8 +165,10 @@ def test_ptc_changes_new_conversations_and_preserves_restored_tool_lists(tmp_pat
         backend.send(type="command", cmd="/reset")
         assert backend.wait("model_info")["code_mode"] == "both"
         fresh = backend.turn_tools(model_server, "A new conversation")
-        assert "run_code" in _tool_names(fresh)
-        native_only = [schema for schema in fresh if schema["function"]["name"] != "run_code"]
+        ptc = {"run_code", "code_wait", "code_cancel"}
+        assert ptc.issubset(_tool_names(fresh))
+        assert not ptc.intersection(_tool_names(original))
+        native_only = [schema for schema in fresh if schema["function"]["name"] not in ptc]
         assert _tool_bytes(native_only) == _tool_bytes(original)
 
         switched = backend.command("/session ptc_original")
@@ -204,23 +206,76 @@ def test_saved_code_has_direct_interaction_approval_image_and_dispatch_tools(tmp
     )
 
 
-def test_ptc_falls_back_to_identical_native_list_when_host_execution_is_disabled(tmp_path, model_server):
+def test_local_ptc_exposes_only_restricted_javascript_without_host_opt_in(tmp_path, model_server):
     with _backend(tmp_path / "native", model_server, mode="native", allow_host=False) as backend:
         assert backend.wait("model_info")["code_mode"] == "native"
         native = backend.turn_tools(model_server, "Native tools")
         assert native
 
     with _backend(tmp_path / "both", model_server, mode="both", allow_host=False) as backend:
-        assert backend.wait("model_info")["code_mode"] == "native"
-        fallback = backend.turn_tools(model_server, "Host execution disabled")
-        assert _tool_bytes(fallback) == _tool_bytes(native)
+        assert backend.wait("model_info")["code_mode"] == "both"
+        tools = backend.turn_tools(model_server, "Host Python disabled")
+        ptc = {"run_code", "code_wait", "code_cancel"}
+        assert ptc.issubset(_tool_names(tools))
+        assert _tool_bytes([s for s in tools if s["function"]["name"] not in ptc]) == _tool_bytes(native)
+        run = next(s["function"] for s in tools if s["function"]["name"] == "run_code")
+        assert "QuickJS" in run["description"] and "Promise.all" in run["description"]
+        assert "JavaScript" in run["parameters"]["properties"]["code"]["description"]
+        assert "Python" not in str(run) and "asyncio" not in str(run)
         status = _command_result(backend.command("/ptc status"), "ptc")
         assert not status["error"]
-        assert status["output"].splitlines() == [
-            "Tool form for this conversation: native",
-            "New conversations: native (saved default both; run_code cannot run here: Host PTC requires RUN_CODE_ALLOW_HOST)",
-            "Usage: /ptc [native|code|both]",
-        ]
+        assert "QuickJS" in status["output"]
+        assert not _command_result(backend.command("/sandbox on"), "sandbox")["error"]
+        assert _tool_bytes(backend.turn_tools(model_server, "Keep frozen JS tools")) == _tool_bytes(tools)
+        backend.send(type="command", cmd="/reset")
+        assert backend.wait("model_info")["code_mode"] == "both"
+        docker = backend.turn_tools(model_server, "New Docker tools")
+        assert "Python" in next(s["function"]["description"] for s in docker if s["function"]["name"] == "run_code")
+
+
+def test_runtime_switch_warns_until_the_current_conversation_is_refreshed(tmp_path, model_server):
+    with _backend(tmp_path, model_server, mode="both", allow_host=False) as backend:
+        backend.wait("model_info")
+
+        def command(text):
+            result = _command_result(backend.command(text), text.split()[0][1:])
+            assert not result["error"], result
+            return result["output"]
+
+        def language(tools):
+            return next(t["function"]["description"] for t in tools if t["function"]["name"] == "run_code")
+
+        original = backend.turn_tools(model_server, "Conversation before sandbox switch")
+        assert "QuickJS" in language(original)
+        assert "/guidance refresh --now" not in command("/ptc status")
+        for sandbox, before, after in (("on", "QuickJS", "Python"), ("off", "Python", "QuickJS")):
+            switch = command(f"/sandbox {sandbox}")
+            assert "/guidance refresh --now" in switch
+            status = command("/ptc status")
+            assert status.index(before) < status.index(after)
+            assert "/guidance refresh --now" in status
+            assert "Saved changes pending: tools" in command("/guidance status")
+            unchanged = backend.turn_tools(model_server, f"Still using {before}")
+            assert _tool_bytes(unchanged) == _tool_bytes(original)
+
+            command("/guidance refresh --now")
+            original = backend.turn_tools(model_server, f"Apply {after}")
+            assert after in language(original)
+            assert "Conversation before sandbox switch" in str(model_server.requests[-1]["messages"])
+            status = command("/ptc status")
+            assert after in status and "/guidance refresh --now" not in status
+            assert "Saved changes pending: none" in command("/guidance status")
+
+
+@pytest.mark.parametrize(("mode", "allow_host"), [("native", False), ("both", True)])
+def test_sandbox_switch_does_not_flag_unchanged_tool_language(tmp_path, model_server, mode, allow_host):
+    with _backend(tmp_path, model_server, mode=mode, allow_host=allow_host) as backend:
+        backend.wait("model_info")
+        backend.turn_tools(model_server, "Use the initial tool list")
+        switched = _command_result(backend.command("/sandbox on"), "sandbox")
+        assert not switched["error"] and "/guidance refresh --now" not in switched["output"]
+        assert "/guidance refresh --now" not in _command_result(backend.command("/ptc status"), "ptc")["output"]
+        assert "Saved changes pending: none" in _command_result(backend.command("/guidance status"), "guidance")["output"]
 
 
 def test_bar_and_local_mode_keep_native_tool_form_after_ptc_code(tmp_path, model_server):
@@ -248,23 +303,26 @@ def test_bar_and_local_mode_keep_native_tool_form_after_ptc_code(tmp_path, model
 
 def test_sandbox_commands_refresh_ptc_status_after_the_result(tmp_path, model_server):
     with _backend(tmp_path, model_server, mode="both", allow_host=False) as backend:
-        assert backend.wait("model_info")["code_mode"] == "native"
-        for action, form in (("on", "both"), ("off", "native")):
+        assert backend.wait("model_info")["code_mode"] == "both"
+        for action, form in (("on", "both"), ("off", "both")):
             assert not _command_result(backend.command(f"/sandbox {action}"), "sandbox")["error"]
             assert backend.wait("model_info")["code_mode"] == form
 
 
 def test_desktop_permissions_refresh_ptc_status_after_the_result(tmp_path, model_server):
     with _backend(tmp_path, model_server, mode="both", allow_host=False, gui=True) as backend:
-        assert backend.wait("model_info")["code_mode"] == "native"
+        assert backend.wait("model_info")["code_mode"] == "both"
+        backend.turn_tools(model_server, "Apply the Local tool list")
         backend.send(type="desktop_permissions", request_id="overview", request={"action": "overview"})
         overview = backend.wait("desktop_permissions_result", request_id="overview")["result"]
+        assert "/guidance refresh --now" not in str(overview["sandbox"]["detail"])
         backend.send(type="desktop_permissions", request_id="docker", request={
             "action": "sandbox", "scope": overview["scope"], "value": "docker",
             "version": overview["sandbox"]["version"],
         })
         result = backend.wait("desktop_permissions_result", request_id="docker")["result"]
-        assert not result.get("error")
+        assert not result.get("error") and not result.get("warning")
+        assert "/guidance refresh --now" in str(result["sandbox"]["detail"])
         assert backend.wait("model_info")["code_mode"] == "both"
 
 

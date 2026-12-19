@@ -472,6 +472,16 @@ def _pinned_script(source, assessment, scripts, rewritten, findings, mounted=Non
     return findings.rewrite(source)
 
 
+def inspect_quickjs(source: str, context: HostContext) -> Inspection:
+    """Bind the source of a tool-only JS realm. Each RPC has its own effect analysis."""
+    if context.mount or context.native_policy or context.host_elevation or context.pty_generation:
+        raise HardlineDenied("QuickJS is only available with the Local backend")
+    findings = Findings()
+    findings.text(source, None)
+    version = fingerprint(["quickjs", digest(source), dataclasses.asdict(context), findings.notices])
+    return Inspection("quickjs", source, context, findings, version)
+
+
 def inspect_host(
     kind: str,
     source: str,
@@ -719,7 +729,12 @@ def recheck(active, kind, source, environment="auto", *, pty=None, consume=True)
     prior = receipt.inspection if receipt else None
     if prior and prior.owner is not None and active is not prior.owner:
         raise HardlineDenied("The authorized host execution owner changed")
-    policy = active.verify_execution_policy() if isinstance(active, NativeSandbox) else None
+    policy = None
+    if isinstance(active, NativeSandbox):
+        if kind == "ptc" and sys.platform == "win32":
+            policy = active.verify_execution_policy(ptc=True)
+        else:
+            policy = active.verify_execution_policy()
     ctx = context_for(
         active,
         source if kind == "shell" else "",

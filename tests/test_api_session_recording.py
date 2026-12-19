@@ -8,6 +8,7 @@ import pytest
 from agent.cli import api_server
 from agent.cli import sessions as session_helpers
 from agent.core.msg import ContentBlock, Msg
+from agent.runtime.code_runtime import CodeRuntime
 from agent.runtime.context import AgentContext
 from agent.runtime.llm import LLMClient, LLMConfig
 from agent.runtime.react import ReActAgent
@@ -412,6 +413,7 @@ def test_react_loop_closes_active_loop_before_vision_state_reset():
     agent.context = AgentContext(system_prompt="system", max_prompt_tokens=4096)
     agent._active_vision_request_id = None
     agent.vision_preprocessor = SimpleNamespace(release_request=lambda *_args: None)
+    agent.code_runtime = CodeRuntime(agent, managed=True)
     cleanup_state = []
 
     async def active_loop(_self, _msg, _emit_events=True):

@@ -37,6 +37,17 @@ test("mode help exposes exact subcommands, nested options and translations witho
   assert.equal(new Set(bar.map(item => item.value)).size, bar.length);
 });
 
+test("skill visibility actions ask for names and the inventory can run immediately", () => {
+  assert.ok(suggest("/learn ").find(item => item.value === "/learn undo")?.more);
+  assert.equal(suggest("/learn 后台")[0]?.value, "/learn background");
+  const skills = suggest("/skills ");
+  assert.equal(skills.find(item => item.value === "/skills health --preview")?.more, false);
+  assert.equal(suggest("/skills 休眠")[0]?.value, "/skills dormant");
+  for (const action of ["dormant", "archive", "broken", "restore", "feedback"]) {
+    assert.equal(skills.find(item => item.value === "/skills " + action)?.more, true);
+  }
+});
+
 test("Wiki helpers distinguish ready commands from actions that need a value", () => {
   assert.equal(suggest("/wiki")[0]?.value, "/memory");
   const status = suggest("/memory wiki st")[0];

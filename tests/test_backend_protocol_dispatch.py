@@ -52,6 +52,28 @@ def test_mixed_frames_keep_reply_order_and_leave_the_backend_usable(tmp_path):
         _stop_protocol_backend(proc)
 
 
+def test_unknown_slash_command_is_answered_and_the_backend_stays_usable(tmp_path):
+    proc, _, seen, wait = _start_question_protocol_backend(
+        tmp_path, 9, "unknown-command", workdir=tmp_path,
+        env_overrides={"ASTRA_UI_SURFACE": "gui", "ASTRA_GUI_DISABLE_APPSHOT": "1"},
+    )
+    try:
+        wait(lambda event: event["type"] == "gui_ready")
+        start = len(seen)
+        for command in ("/definitely-not-a-command", "/budget"):
+            proc.stdin.write(json.dumps({"type": "command", "cmd": command}) + "\n")
+        proc.stdin.flush()
+        wait(lambda event: event["type"] == "tool_result" and event.get("name") == "budget")
+        wait(lambda event: event["type"] == "done")
+        replies = [event for event in seen[start:] if event["type"] in {"tool_result", "done"}]
+        assert [(event["type"], event.get("name")) for event in replies] == [
+            ("tool_result", "command"), ("done", None), ("tool_result", "budget"), ("done", None),
+        ]
+        assert replies[0]["error"] == "Unknown command. Use /help to see available commands."
+    finally:
+        _stop_protocol_backend(proc)
+
+
 def test_regeneration_guard_reuses_submission_receipts_and_keeps_cancel_available():
     submissions = Submissions()
     sent = []

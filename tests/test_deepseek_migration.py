@@ -102,7 +102,7 @@ def test_flash_native_request_flags_and_tool_reasoning_history(effort):
 
 
 @pytest.mark.parametrize("legacy", [None, "deepseek-v4-flash"])
-def test_activity_summary_sends_flash_without_thinking(monkeypatch, legacy):
+def test_activity_summary_sends_flash_with_high_reasoning(monkeypatch, legacy):
     monkeypatch.delenv("ASTRA_ACTIVITY_SUMMARY_MODEL", raising=False)
     monkeypatch.delenv("ASTRA_ACTIVITY_SUMMARY_BASE_URL", raising=False)
     if legacy:
@@ -111,8 +111,9 @@ def test_activity_summary_sends_flash_without_thinking(monkeypatch, legacy):
     provider.config = summary_config()
     kwargs = provider._completion_kwargs([{"role": "user", "content": "Summarize"}], None)
     assert kwargs["model"] == "deepseek-flash"
-    assert kwargs["extra_body"] == {"thinking": {"type": "disabled"}}
-    assert kwargs["max_tokens"] == 4096
+    assert kwargs["extra_body"]["thinking"] == {"type": "enabled"}
+    assert kwargs["reasoning_effort"] == "high"
+    assert kwargs["max_tokens"] > 4096
 
 
 def test_hindsight_default_is_label_only(monkeypatch):

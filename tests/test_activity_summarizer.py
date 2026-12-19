@@ -22,7 +22,7 @@ def test_summary_config_is_independent_of_chat(monkeypatch):
     assert config.model == 'deepseek-flash'
     assert config.base_url == 'https://api.deepseek.com'
     assert config.api_key == 'summary-secret'
-    assert config.thinking_mode == 'disabled'
+    assert config.thinking_mode == 'enabled'
     monkeypatch.setenv('ASTRA_ACTIVITY_SUMMARY_MODEL', 'custom-summary')
     monkeypatch.setenv('ASTRA_ACTIVITY_SUMMARY_BASE_URL', 'http://localhost:8080/v1')
     monkeypatch.setenv('ASTRA_ACTIVITY_SUMMARY_API_KEY', 'custom-secret')

@@ -1,9 +1,15 @@
 import asyncio
 import json
+import runpy
+import shutil
 import sys
 from types import SimpleNamespace
 
+import pytest
+
+from agent.cli import diagnostics
 from agent.cli.diagnostics import build_doctor_report, build_runtime_diagnostics
+from agent.runtime import runtime_identity
 from agent.runtime.capabilities import CapabilityState, build_runtime_capabilities
 from agent.runtime.context import AgentContext
 from agent.runtime.react import ReActAgent
@@ -89,6 +95,59 @@ def test_runtime_diagnostics_sections_and_invalid_name():
     assert "Prompt cache: 80 hit / 20 miss (80.0% hit)" in context
     assert "ASTRA_PROFILE_STARTUP=1" in startup
     assert "Available: computer, context, startup, mcp, tasks, json" in invalid
+
+
+@pytest.mark.parametrize("relative", ["sandbox/native_policy.py", "runtime/tools/nested/tool.py", "cli/backend.py"])
+def test_diagnostics_compare_live_python_sources_with_startup(tmp_path, monkeypatch, relative):
+    # Import a fresh identity against a tiny installation without touching the running checkout.
+    package = tmp_path / "agent"
+    module = package / "runtime/runtime_identity.py"
+    module.parent.mkdir(parents=True)
+    shutil.copyfile(runtime_identity.__file__, module)
+    source = package / relative
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("value = 1")
+    identity = runpy.run_path(str(module), run_name="agent.runtime._test_identity")["runtime_identity"]
+    monkeypatch.setattr(diagnostics, "runtime_identity", identity)
+    agent = _agent()
+
+    def snapshot():
+        return json.loads(build_runtime_diagnostics(agent, section="json"))["runtime"]
+
+    before = snapshot()
+    assert not before["source_changed"]
+    source.write_text("value = 2")
+    changed = snapshot()
+    assert changed["source_changed"] is True
+    assert changed["source_sha256"] == before["source_sha256"] != changed["disk_source_sha256"]
+    sandbox = relative.startswith("sandbox/")
+    assert changed["sandbox_source_changed"] is sandbox
+    assert changed["sandbox_source_sha256"] == before["sandbox_source_sha256"]
+    assert (changed["disk_sandbox_source_sha256"] != before["sandbox_source_sha256"]) is sandbox
+    report = build_runtime_diagnostics(agent, section="startup")
+    assert f"Sandbox source changed since startup: {sandbox}" in report
+    assert "Restart the backend" in report
+
+    source.write_text("value = 1")
+    source.with_suffix(".pyc").write_bytes(b"bytecode")
+    source.with_suffix(".json").write_text("{}")
+    (package / "outside.py").write_text("ignored")
+    assert snapshot() == before
+    assert "Restart the backend" not in build_runtime_diagnostics(agent)
+    renamed = source.rename(source.with_name("renamed.py"))
+    assert snapshot()["source_changed"] is True
+    renamed.unlink()
+    assert snapshot()["source_changed"] is True
+    source.write_text("value = 1")
+    renamed.write_text("value = 1")
+    assert snapshot()["source_changed"] is True
+
+
+def test_identity_and_unrelated_diagnostic_sections_do_not_rescan_sources(monkeypatch):
+    monkeypatch.setattr(runtime_identity, "_source_digests", lambda: pytest.fail("unexpected source scan"))
+    assert "source_changed" not in runtime_identity.runtime_identity()
+    for section in ("context", "mcp", "tasks", "computer"):
+        assert build_runtime_diagnostics(_agent(), section=section)
 
 
 def test_register_code_tools_returns_manager_after_all_process_tools(tmp_path):

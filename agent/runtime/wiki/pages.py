@@ -12,12 +12,24 @@ import re
 
 from agent.channels.approvals import hide_credentials
 
+from ..token_estimator import estimate_messages_tokens, estimate_value_tokens
 from .clean import Evidence, Part
 from .common import GRADES, PAGE_SCOPES, PAGE_TYPES, SECTIONS, compact, local_day
+from .prompts import MERGE_PROMPT
 from .session import Session
 
 LABELS = {"verified": "已核实", "external": "外部", "assistant": "助手说的"}
 PAGE_CHARS = 4000
+MAX_WRITES = 8
+
+
+class MergeTooLarge(Exception):
+    """A full digest or its essential page context needs a smaller batch."""
+
+
+def merge_tokens(text):
+    return estimate_messages_tokens([{"role": "system", "content": MERGE_PROMPT},
+                                     {"role": "user", "content": text}])
 
 
 @dataclass
@@ -132,6 +144,19 @@ def page_claims(page):
     return {c for section in SECTIONS for line in page[section] for c in line.get("cites", [])}
 
 
+def is_merge_note(item):
+    return isinstance(item, dict) and item.get("op") in ("skip", "read")
+
+
+def removed_citations(before, after):
+    removed = page_claims(before) - page_claims(after)
+    if not removed:
+        return {}
+    lines = sum(1 for section in SECTIONS for row in before[section]
+                if row.get("cites") and removed.issuperset(row["cites"]))
+    return {"removed": sorted_claim_ids(removed), "uncited_lines": lines}
+
+
 def line_grade(line, claims):
     return max((claims[c].grade for c in line.get("cites", [])), key=GRADES.index, default=None)
 
@@ -239,10 +264,12 @@ def sorted_claim_ids(ids: Iterable[str]) -> list[str]:
     return sorted(set(ids), key=lambda cid: int(cid[1:]))
 
 
-def _rejected_cites(op, claims):
+def rejected_cites(op, claims):
     if not isinstance(op, dict) or op.get("op") == "retire":
         return []
     cited = set()
+    if is_merge_note(op) and isinstance(op.get("claims"), list):
+        cited.update(k for k in op["claims"] if isinstance(k, str) and k in claims)
     for section in SECTIONS:
         rows = op.get(section)
         if not isinstance(rows, list):
@@ -258,6 +285,8 @@ class Wiki:
     def __init__(self, claims: dict[str, Claim], projects: dict[str, str], *, single_line_headings: bool = False):
         self.claims = claims
         self.projects = projects
+        self.presented: dict[str, dict] | None = None
+        self.catalog: set[str] = set()
         self.pages: dict[str, dict] = {}
         self.single_line_headings = single_line_headings
         self.next_page = 1
@@ -276,34 +305,66 @@ class Wiki:
     def active(self):
         return [rec["versions"][-1] for rec in self.pages.values() if rec["active"]]
 
-    def prompt(self, day, n, new):
-        pages = self.active()
-        related = pages
-        if len(pages) > 6:
-            terms = [words(c.subject + " " + c.text) for c in new]
-
-            def rank(p):
-                tokens = words(" ".join([p["title"], p["summary"], *(r["text"] for r in p["current"])]))
-                return sum(bool(t & tokens) for t in terms), p["updated"], p["pass"]
-
-            related = sorted(pages, key=rank, reverse=True)[:6]
-        lines = [f"Date: {day} (pass {n})", "Projects: " + ", ".join(sorted(self.projects)), "", "## New claims"]
+    def prompt(self, day, n, new, *, requested=(), input_limit=None):
+        workspaces = {c.workspace for c in new}
+        projects = {name for name, ws in self.projects.items() if ws in workspaces}
+        pages = [p for p in self.active() if p["scope"] == "global" or p.get("project") in projects]
+        self.catalog = {p["id"] for p in pages}
+        self.presented = {}
+        lines = [f"Date: {day} (pass {n})", "Projects: " + ", ".join(sorted(projects)), "", "## New claims"]
         for c in new:
             project = (
                 "project " + c.project if c.workspace and self.projects.get(c.project) == c.workspace else "global"
             )
             lines.append(f"{c.id} | {c.date} | {c.grade} | {project} | subject: {c.subject} | {c.kind} | {c.text}")
+        requested = self.catalog.intersection(requested)
+        if requested:
+            lines.extend(["", "This is the single follow-up for the remaining claims. Reassess using the "
+                          "current bodies. Previously requested pages: " + ", ".join(sorted(requested))])
         lines.extend(["", "## Page catalog"])
+        catalog = {}
         for p in pages:
             scope = "project " + p["project"] if p["scope"] == "project" else "global"
-            lines.append(
+            catalog[p["id"]] = (
                 f"{p['id']} | version {p['version']} | {scope} | {p['kind']} | {p['title']} | {p['summary']} | updated {p['updated']}"
-                f" | address {compact(address(p))}"
             )
-        lines.extend(["", "## Related pages"])
-        for p in related:
-            lines.extend([f"{p['id']} version {p['version']}:", compact(model_page(p))])
-        return "\n".join(lines)
+        bodies = ["", "## Related pages"]
+        available = float("inf") if input_limit is None else input_limit - merge_tokens(
+            "\n".join([*lines, *catalog.values(), *bodies]))
+        if available < 0:
+            raise MergeTooLarge
+
+        terms = [words(c.subject + " " + c.text) for c in new]
+
+        def rank(p):
+            tokens = words(" ".join([p["title"], p["summary"], *(r["text"] for r in p["current"])]))
+            return p["id"] in requested, sum(bool(t & tokens) for t in terms), p["updated"], p["pass"]
+
+        ranked = sorted(pages, key=rank, reverse=True)
+        # Give each represented project a first choice before filling unused space by the same ranking.
+        first = {}
+        if len(workspaces) > 1:
+            for p in ranked:
+                if p["scope"] == "project":
+                    first.setdefault(p["project"], p["id"])
+        priority = set(first.values())
+        if priority:
+            ranked.sort(key=lambda p: (p["id"] in requested, p["id"] in priority), reverse=True)
+        for p in ranked:
+            pid = p["id"]
+            target = address(p)
+            suffix = " | address " + compact(target)
+            body = f"\n{pid} version {p['version']}:\n" + compact(model_page(p))
+            cost = estimate_value_tokens(suffix) + estimate_value_tokens(body)
+            if cost > available:
+                if pid in requested or (not requested and pid in priority):
+                    raise MergeTooLarge
+                continue
+            available -= cost
+            catalog[pid] += suffix
+            bodies.append(body[1:])
+            self.presented[pid] = target
+        return "\n".join([*lines, *catalog.values(), *bodies])
 
     def preview(self, operations: list, new: list[Claim], day: str, pass_no: int) -> list[dict]:
         trial = copy(self)
@@ -315,12 +376,13 @@ class Wiki:
         new_ids = {c.id for c in new}
         changes = []
         touched = set()
-        for i, op in enumerate(operations):
+        # The offline evaluator applies the model reply directly, including non-writing notes.
+        for i, op in enumerate(item for item in operations if not is_merge_note(item)):
             self.stats["proposed"] += 1
             action = op.get("op") if isinstance(op, dict) else None
             pid = f"p{self.next_page}" if action == "create" else op.get("page") if isinstance(op, dict) else None
             details = {}
-            if i >= 8:
+            if i >= MAX_WRITES:
                 reason = "limit"
             elif isinstance(pid, str) and pid in touched and action in ("update", "retire") and self.pages[pid]["active"]:
                 reason = "duplicate_page"
@@ -333,7 +395,7 @@ class Wiki:
                 rejected = {
                     "op": action if action in ("update", "retire", "create") else "invalid",
                     "skipped": reason,
-                    "cites": _rejected_cites(op, self.claims),
+                    "cites": rejected_cites(op, self.claims),
                     **details,
                 }
                 if isinstance(op, dict) and isinstance(op.get("title"), str):
@@ -369,6 +431,12 @@ class Wiki:
                 not isinstance(op.get("project"), str) or op["project"] not in self.projects
             ):
                 return "project"
+            # An open question can legitimately have no citations. Check the destination
+            # against the offered projects even when there are no references to validate.
+            if op["scope"] == "project" and self.presented is not None and not any(
+                self.projects[op["project"]] == self.claims[cid].workspace for cid in new_ids
+            ):
+                return "cross_project"
             if op["scope"] == "global" and op.get("project") not in (None, ""):
                 return "project"
             page = {k: v for k, v in op.items() if k != "op"}
@@ -378,6 +446,10 @@ class Wiki:
                 return "page"
             rec = self.pages[pid]
             prior = rec["versions"][-1]
+            if self.presented is not None and pid not in self.catalog:
+                return "cross_project"
+            if self.presented is not None and self.presented.get(pid) != address(prior):
+                return "unread"
             if "target" in op:
                 if op["target"] != address(prior)["target"]:
                     details.update(cause="stale_snapshot", expected_version=prior["version"])

@@ -14,9 +14,10 @@ from agent.runtime.skill_health import health_report
 LEARN_USAGE = """Usage:
   /learn                       # direct-learning status
   /learn review [skill-name]   # discuss improvements, then choose edits and verification
+  /learn background             # opt in to idle review or check its model, destination and budget
   /learn migrate               # import old automatic summaries; retain observations as history
   /learn history [run-id]       # changes and reasons
-  /learn undo <run-id>          # restore a change if files are unchanged
+  /learn undo <run-id> [skill]  # restore a whole change or one independent rewrite
   /learn mode <off|review>      # disable/enable direct skill saving
 """
 
@@ -29,6 +30,11 @@ RETIRED_ACTIONS = {
 async def execute_learning_command(store: LearningStore, skills: SkillStore, args: list[str], *, agent=None) -> tuple[str, str]:
     action = args[0].lower() if args else "status"
     try:
+        if action == "background":
+            from agent.runtime.skill_review import Review
+            if getattr(agent, "task_store", None) is None:
+                return "", "Skill review requires task persistence."
+            return await durable_io(Review(agent).command, args[1:]), ""
         learned = LearnedSkills(skills)
         if action == "status":
             state = await durable_io(learned._state)
@@ -41,7 +47,7 @@ async def execute_learning_command(store: LearningStore, skills: SkillStore, arg
                     f"Learned skills: {len(automatic_names(state))}\n"
                     f"Skill health: {sum(bool(r['issues']) for r in rows)} of {len(rows)} have findings (/skills health).\n"
                     "Review scope: automatic summaries only; user-added and built-in skills are excluded.\n"
-                    "Quality review: conversational and user-triggered (/learn review); proposals first, no background review.\n"
+                    "Manual review: /learn review. Idle review and permissions: /learn background.\n"
                     f"Last review: {json.dumps(state['last_review'], ensure_ascii=False)}\n"
                     f"Legacy migration: {sum(item.get('destination') == 'auto' for item in migrated.values())} imported, "
                     f"{sum(item.get('destination') == 'history' for item in migrated.values())} history-only, "
@@ -55,15 +61,24 @@ async def execute_learning_command(store: LearningStore, skills: SkillStore, arg
         if action == "review" and len(args) == 1:
             return "", "Review now starts a conversation. Use /learn review in the active chat; no changes applied."
         if action == "history" and len(args) <= 2:
-            records = await durable_io(learned.history, args[1] if len(args) == 2 else "")
+            workspace = getattr(agent, "_source_tracking_workdir", Path.cwd)()
+            records = await durable_io(learned.history, args[1] if len(args) == 2 else "", workspace=workspace)
             public = [{key: item[key] for key in ("id", "time", "kind", "status", "actions", "source")}
                       for item in records]
             return json.dumps(public, ensure_ascii=False, indent=2) if public else "No skill learning changes yet.", ""
-        if action == "undo" and len(args) == 2:
-            result = await durable_io(learned.undo, args[1])
-            return f"Restored changes from {args[1]}. Record: {result['id']}", ""
+        if action == "undo" and len(args) in (2, 3):
+            name = args[2] if len(args) == 3 else ""
+            workspace = getattr(agent, "_source_tracking_workdir", Path.cwd)()
+            result = await durable_io(learned.undo, args[1], name, workspace=workspace)
+            return f"Restored {name or 'changes'} from {args[1]}. Record: {result['id']}", ""
         if action == "mode" and len(args) == 2:
-            return f"Direct skill learning: {store.set_mode(args[1])}. Manual /learn review remains available.", ""
+            mode = store.set_mode(args[1])
+            background = ""
+            if getattr(agent, "task_store", None) is not None:
+                from agent.runtime.skill_review import Review
+                state = await durable_io(Review(agent).state)
+                background = f" Background: {state.get('mode', 'off')}" + (" (paused)." if mode == "off" else ".")
+            return f"Direct skill learning: {mode}.{background} Manual /learn review remains available.", ""
         if action in RETIRED_ACTIONS:
             return "", ("The old candidate queue is retired. /learn review checks learned skills, /learn migrate "
                         "imports candidates not yet migrated, and session_search (source_type=learning) finds them as history.")

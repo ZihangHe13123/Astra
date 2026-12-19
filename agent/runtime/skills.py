@@ -6,6 +6,7 @@ from agent.runtime.paths import state_path
 
 import os
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,7 @@ from .card_skill import CARD_SKILL_NAME, card_skill_content, card_skill_listed, 
 from .core_rules import CORE_SKILL_NAME, core_skill_content, core_skill_metadata
 from .project_trust import ProjectTrust
 from .learning_scope import learning_scope, scope_key
-from .skill_provenance import automatic_names, read_learning_state
+from .skill_provenance import AUTO_ORIGIN, can_route, read_learning_state, read_visibility
 
 
 BUILTIN_SKILL_NAMES = frozenset({CORE_SKILL_NAME, CARD_SKILL_NAME})
@@ -21,6 +22,18 @@ _SKILL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _CATEGORY_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _SUPPORT_DIRS = {"references", "templates", "scripts", "assets"}
 _MAX_SKILL_FILE = 100_000
+
+
+class SkillTooLarge(ValueError):
+    """A document could not be inspected within the skill budget."""
+
+
+def size_notice(content: str) -> dict[str, str]:
+    if len(content) <= 6_000:
+        return {}
+    return {"size_notice": f"SKILL.md has {len(content):,} characters (suggested 6,000). "
+            "Replace outdated steps and trim repetition before adding more. "
+            "Consider moving dates, commit IDs and one-off examples to references/."}
 
 
 def default_skills_path() -> Path:
@@ -32,9 +45,12 @@ def default_skills_path() -> Path:
 
 class SkillStore:
     def __init__(self, root: str | Path | None = None):
-        explicit_root = root is not None
-        self.root = Path(root) if explicit_root else default_skills_path()
-        self.read_allowed = explicit_root or ProjectTrust.for_path(Path.cwd()).permits(self.root)
+        self._explicit_root = root is not None
+        self.root = Path(root) if root is not None else default_skills_path()
+        self.read_allowed = self._explicit_root or ProjectTrust.for_path(Path.cwd()).permits(self.root)
+
+    def can_read(self, workspace: Path | None = None) -> bool:
+        return self.read_allowed and (self._explicit_root or ProjectTrust.for_path(workspace or Path.cwd()).permits(self.root))
 
     @staticmethod
     def _validate_name(name: str) -> str:
@@ -124,50 +140,93 @@ class SkillStore:
             raise ValueError("SKILL.md frontmatter requires name and description")
         return values
 
-    def list(self, *, workspace: Path | None = None, safe_paths: bool = False) -> list[dict[str, Any]]:
+    def _records(self) -> dict:
+        try:
+            return read_learning_state(self.root)["skills"]
+        except (OSError, ValueError):
+            return {}
+
+    def _document(self, path: Path, scope: str, records: dict) -> tuple[str, dict[str, str]]:
+        """The same document controls visibility of the description, body and attachments."""
+        record = records.get(path.parent.name)
+        if isinstance(record, dict) and record.get("scope") and record["scope"] != scope:
+            raise PermissionError("Skill is not available in this workspace.")
+        if path.resolve() != path.absolute():
+            raise ValueError("Skill path is redirected")
+        if path.stat().st_size > _MAX_SKILL_FILE * 4:
+            raise SkillTooLarge("Skill exceeds the file budget")
+        content = path.read_text(encoding="utf-8")
+        if len(content) > _MAX_SKILL_FILE:
+            raise SkillTooLarge(f"Skill file is too large (max {_MAX_SKILL_FILE} characters)")
+        meta = self._frontmatter(content)
+        if meta.get("astra_learning_scope") and meta["astra_learning_scope"] != scope:
+            raise PermissionError("Skill is not available in this workspace.")
+        if self._validate_name(meta["name"]) != path.parent.name:
+            raise ValueError("Frontmatter name must match the skill directory name")
+        return content, meta
+
+    def list(self, *, workspace: Path | None = None, safe_paths: bool = False,
+             include_dormant: bool = False, management: bool = False,
+             skipped: Counter[str] | None = None) -> list[dict[str, Any]]:
         items = [core_skill_metadata()]
         if card_skill_listed():
             items.append(card_skill_metadata())
-        if not self.read_allowed:
+        if not self.can_read(workspace):
             return items
         current_scope = scope_key(learning_scope(workspace))
+        records = self._records()
+        skipped = skipped if skipped is not None else Counter()
         try:
-            automatic = set(automatic_names(read_learning_state(self.root)))
+            visibility = read_visibility(self.root, current_scope)
         except (OSError, ValueError):
-            automatic = set()
-        # A built-in name is taken everywhere, also where the built-in itself is not listed.
-        seen_names: set[str] = {CORE_SKILL_NAME, CARD_SKILL_NAME}
-        for path in self._iter_skill_paths():
+            skipped["visibility unavailable"] += 1
+            return items
+        paths = self._iter_skill_paths()
+        counts = Counter(path.parent.name for path in paths)
+        for path in paths:
             try:
-                if safe_paths and (path.resolve() != path.absolute() or path.stat().st_size > _MAX_SKILL_FILE * 4):
+                name = path.parent.name
+                if name in BUILTIN_SKILL_NAMES or counts[name] > 1:
+                    skipped["reserved or duplicate name"] += 1
                     continue
-                content = path.read_text(encoding="utf-8")
-                meta = self._frontmatter(content)
-                if meta.get("astra_learning_scope") and meta["astra_learning_scope"] != current_scope:
+                entry = visibility.get(name, {})
+                if not management and (not can_route(entry) or
+                                       (not include_dormant and entry.get("visibility") == "dormant")):
+                    skipped["broken" if entry.get("broken") else entry["visibility"]] += 1
                     continue
-                name = self._validate_name(meta["name"])
-                if name != path.parent.name:
-                    continue
-                if name in seen_names:
-                    continue
-                files = sum(1 for item in path.parent.rglob("*") if item.is_file())
+                _, meta = self._document(path, current_scope, records)
+                files = sum(1 for item in path.parent.rglob("*") if (not safe_paths or not item.is_symlink()) and item.is_file())
                 category = path.parent.parent.name if path.parent.parent != self.root else "general"
+                record = records.get(name)
+                auto = category == "learned" and isinstance(record, dict) and record.get("origin") == AUTO_ORIGIN
                 items.append({
                     "name": name,
                     "description": meta["description"],
                     "files": files,
                     "category": category,
-                    "origin": "auto" if name in automatic and category == "learned" else "user",
+                    "origin": AUTO_ORIGIN if auto else "user",
+                    **({"visibility": entry.get("visibility", "active"), "broken": entry.get("broken", False)}
+                       if management else {}),
                 })
-                seen_names.add(name)
-            except (OSError, UnicodeError, ValueError):
-                continue
+            except PermissionError:
+                skipped["scope or access denied"] += 1
+            except SkillTooLarge:
+                skipped["over budget"] += 1
+            except (OSError, ValueError, RuntimeError):
+                skipped["invalid or unreadable"] += 1
         return items
 
-    def catalog_prompt(self) -> str:
+    def catalog_prompt(self, *, workspace: Path | None = None) -> str:
+        return self.format_catalog(self.list(workspace=workspace))
+
+    @staticmethod
+    def catalog_line(item: dict) -> str:
+        return f"- {item['name']}: {item['description']} [origin: {item['origin']}]"
+
+    @staticmethod
+    def format_catalog(items: list[dict]) -> str:
         from .system_suffix import SKILL_CATALOG_INTRO
 
-        items = self.list()
         if not items:
             return ""
         lines = [
@@ -179,22 +238,33 @@ class SkillStore:
             grouped.setdefault(item["category"], []).append(item)
         for category, category_items in grouped.items():
             lines.append(f"[{category}]")
-            lines.extend(f"- {item['name']}: {item['description']} [origin: {item['origin']}]" for item in category_items)
+            lines.extend(SkillStore.catalog_line(item) for item in category_items)
         lines.append("</available-skills>")
         return "\n".join(lines)
 
-    def view(self, name: str, file_path: str = "SKILL.md") -> str:
-        if self._validate_name(name) == CORE_SKILL_NAME:
+    def view(self, name: str, file_path: str = "SKILL.md", *, workspace: Path | None = None,
+             management: bool = False) -> str:
+        name = self._validate_name(name)
+        if name == CORE_SKILL_NAME:
             if file_path not in {"SKILL.md", "astra.md"}:
                 raise ValueError("astra-core only exposes SKILL.md (alias: astra.md)")
             return core_skill_content()
-        if self._validate_name(name) == CARD_SKILL_NAME:
+        if name == CARD_SKILL_NAME:
             # Readable wherever a conversation that lists it is continued.
             if file_path != "SKILL.md":
                 raise ValueError("interactive-cards only exposes SKILL.md")
             return card_skill_content()
-        if not self.read_allowed:
+        if not self.can_read(workspace):
             raise PermissionError("Project-local skills are disabled until the project is trusted")
+        scope = scope_key(learning_scope(workspace))
+        if not management and not can_route(read_visibility(self.root, scope).get(name, {})):
+            raise PermissionError("Skill is unavailable. Review its status with /skills.")
+        folder = self._existing_skill_dir(name)
+        if folder is None:
+            raise ValueError(f"Skill file not found: {name}/{file_path}")
+        body, _ = self._document(folder / "SKILL.md", scope, self._records())
+        if file_path == "SKILL.md":
+            return body
         target = self._target(name, file_path)
         if not target.is_file():
             raise ValueError(f"Skill file not found: {name}/{file_path}")
@@ -216,7 +286,8 @@ class SkillStore:
         if self._validate_name(meta["name"]) != name:
             raise ValueError("Frontmatter name must match the skill directory name")
         self._atomic_write(target, text)
-        return {"action": "created", "name": name, "file": "SKILL.md", "category": category or "general"}
+        return {"action": "created", "name": name, "file": "SKILL.md", "category": category or "general",
+                **size_notice(text)}
 
     def patch(self, name: str, old_string: str, new_string: str, file_path: str = "SKILL.md") -> dict[str, Any]:
         target = self._target(name, file_path)
@@ -235,7 +306,8 @@ class SkillStore:
         if file_path == "SKILL.md":
             self._frontmatter(updated)
         self._atomic_write(target, updated)
-        return {"action": "patched", "name": self._validate_name(name), "file": file_path, "replacements": 1}
+        return {"action": "patched", "name": self._validate_name(name), "file": file_path, "replacements": 1,
+                **(size_notice(updated) if file_path == "SKILL.md" else {})}
 
     def write_file(self, name: str, file_path: str, content: str) -> dict[str, Any]:
         if file_path == "SKILL.md":
@@ -251,9 +323,9 @@ class SkillStore:
         self._atomic_write(target, text)
         return {"action": "updated" if existed else "created", "name": self._validate_name(name), "file": file_path}
 
-    def raw_file(self, name: str, file_path: str) -> str | None:
+    def raw_file(self, name: str, file_path: str, *, workspace: Path | None = None) -> str | None:
         target = self._target(name, file_path)
-        return target.read_text(encoding="utf-8") if target.is_file() else None
+        return self.view(name, file_path, workspace=workspace) if target.is_file() else None
 
     def restore_file(self, name: str, file_path: str, content: str | None) -> None:
         target = self._target(name, file_path)
