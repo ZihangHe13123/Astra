@@ -3,6 +3,7 @@
 import json
 import os
 import time
+from datetime import datetime, time as day_time, timedelta
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from agent.runtime.followups import opportunities, projects, suggestion_archive,
 from agent.runtime.followups.delivery import fire_due
 from agent.runtime.followups.stats import stats
 from agent.runtime.followups.store import DAY, FollowupStore
+from agent.runtime.followups.timing import local_zone
 from agent.runtime.jobs.personal import restored
 from agent.runtime.learning_scope import learning_scope, scope_key
 from agent.runtime.memory import MemoryStore
@@ -82,8 +84,8 @@ def close_project(home, now):
     assert run_plan(home, script, now=now)["outcome"] == "ok"
 
 
-def make_offer(home, provider):
-    now = time.time()
+def make_offer(home, provider, now=None):
+    now = time.time() if now is None else now
     assert propose(home, now)["assistance"] == "ready"
     provider.reply = json.dumps(dict(action="suggest", summary=SUMMARY, material=MATERIAL))
     run = claim(home, now)
@@ -298,19 +300,46 @@ def test_promotion_keeps_original_material_sources_until_delivery(home, provider
     assert deliver(home, now+3) == ([], [])
 
 
+def nearest(weekday, hour):
+    """The local weekday and hour at most four days from the clock.
+    The worker checks the offer against the real clock, which must stay inside the offer's lifetime."""
+    zone = local_zone()
+    today = datetime.fromtimestamp(time.time(), zone).date()
+    day = today + timedelta(days=(weekday - today.weekday() + 3) % 7 - 3)
+    return datetime.combine(day, day_time(hour), zone).timestamp()
+
+
+@pytest.mark.parametrize("weekday,hour", [(5, 8), (5, 10), (6, 8), (4, 20)],
+                         ids=["saturday-08", "saturday-10", "sunday-08", "friday-20"])
+def test_weekend_is_the_first_saturday_nine_within_the_offer_lifetime(home, provider, weekday, hour):
+    now = nearest(weekday, hour)
+    ident = make_offer(home, provider, now)
+    due = suggestions.feedback(home.jobs, ident, "weekend", now)["due"]
+    zone = local_zone()
+    local = datetime.fromtimestamp(due, zone)
+    assert (local.weekday(), local.time()) == (5, day_time(9))
+    assert datetime.combine(local.date() - timedelta(days=7), day_time(9), zone).timestamp() <= now < due
+    with home.jobs.connect() as db:
+        assert due < db.execute("SELECT expires FROM assistance WHERE run_id=?", (ident,)).fetchone()[0]
+    fire_due(home.jobs, due)
+    assert [r["id"] for r in suggestions.listing(home.jobs.home, now=due)] == [ident]
+
+
 @pytest.mark.parametrize("solved", [True, False])
 def test_weekend_feedback_and_solved_before_due(home, provider, solved):
-    ident = make_offer(home, provider)
+    # One instant for the offer and the choice: a choice seconds after it may cross Saturday 09:00.
     now = time.time()
+    ident = make_offer(home, provider, now)
     result = suggestions.feedback(home.jobs, ident, "weekend", now)
     assert now < result["due"] <= now + 7*DAY
     assert not suggestions.listing(home.jobs.home)
     if solved:
         msg = home.record_message("personal", "校招已经投完了", at=now+1)
         close_goal(home, now+2, msg)
-    for t in (result["due"]-1, result["due"]+1):
+    # Check at the due time itself: the next Saturday can be within a second of the material's expiry.
+    for t in (result["due"]-1, result["due"]):
         fire_due(home.jobs, t)
-        assert bool(suggestions.listing(home.jobs.home, now=t)) == (t > result["due"] and not solved)
+        assert bool(suggestions.listing(home.jobs.home, now=t)) == (t >= result["due"] and not solved)
     assert not home.jobs.pushes(ident)
 
 
@@ -567,8 +596,8 @@ def test_project_progress_after_snooze_cancels_followup(home, archive, provider)
     archive("a", "问题已经解决了", now+300)
     close_project(home, now+301)
     fire_due(home.jobs, now+301)
-    fire_due(home.jobs, due+1)
-    assert not suggestions.listing(home.jobs.home, now=due+1)
+    fire_due(home.jobs, due)
+    assert not suggestions.listing(home.jobs.home, now=due)
     assert not home.jobs.pushes(run["id"])
     with home.jobs.connect() as db:
         assert db.execute("SELECT material FROM assistance").fetchone()[0] == ""
