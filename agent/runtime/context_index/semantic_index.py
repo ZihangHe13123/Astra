@@ -24,12 +24,13 @@ from .record_source import _eligible_metadata, _epoch, _revision, record_kind_sq
 from .session_source import session_revision
 from .query import QueryPlan
 from .sqlite_reader import open_readonly, remaining_read_ms
-from .vector_index import VectorStore, matrix_from_blobs, read_vector_revision, vector_search
+from .vector_index import VectorStore, matrix_from_blobs, row_norms, snapshot_version, vector_search
 
 ENCODE_CHARS = 900
 ARCHIVE_LIMIT = 5000
 SESSION_INDEX_LIMIT = 100_000
 SESSION_SCAN_BATCH = 1000
+SESSION_VALIDATION_SECONDS = 0.200
 _LAYOUT = "memory-evidence-v1"
 _cache_lock = threading.Lock()
 _cache: OrderedDict[tuple, tuple] = OrderedDict()
@@ -37,23 +38,6 @@ _cache: OrderedDict[tuple, tuple] = OrderedDict()
 
 def archive_key(path: Path) -> str:
     return hashlib.sha256(os.path.normcase(str(path.expanduser().resolve())).encode()).hexdigest()
-
-
-def file_version(path: Path) -> tuple:
-    def stat(candidate: Path) -> tuple:
-        try:
-            value = candidate.stat()
-            return value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
-        except OSError:
-            return ()
-    return stat(path), stat(Path(str(path) + "-wal"))
-
-
-def _index_version(path: Path) -> tuple:
-    """File stats plus the committed revision. Windows stamps files from a ~15.6 ms
-    tick and st_ctime is the creation time, so stats alone miss a quick same-size commit."""
-    stats = file_version(path)
-    return stats, (read_vector_revision(path) if stats[0] else None)
 
 
 @dataclass(frozen=True)
@@ -132,13 +116,22 @@ class EvidenceVectorStore(VectorStore):
             "CREATE INDEX IF NOT EXISTS context_memory_vectors_order ON context_memory_vectors "
             "(source, archive, layout, timestamp DESC, item_id)"
         )
-        self._connection.commit()
+        self._track_changes("context_memory_vectors")
 
     def revisions(self, source: str, archive: str) -> dict[str, str]:
         return dict(self._connection.execute(
             "SELECT item_id, revision FROM context_memory_vectors WHERE source=? AND archive=? AND layout=?",
             (source, archive, _LAYOUT),
         ))
+
+    def pending_memories(self, archive: str, items: list[IndexItem]) -> list[IndexItem]:
+        # A zone change can move an offsetless memory across a search boundary without editing it.
+        indexed = set(self._connection.execute(
+            "SELECT item_id, revision, timestamp, available_at FROM context_memory_vectors "
+            "WHERE source='memory' AND archive=? AND layout=?", (archive, _LAYOUT),
+        ))
+        return [item for item in items
+                if (item.item_id, item.revision, item.timestamp, item.available_at) not in indexed]
 
     def write_batch(self, source: str, archive: str, items: Sequence[IndexItem],
                     vectors: Sequence[Sequence[float]]) -> None:
@@ -184,8 +177,13 @@ def rebuild_source(path: Path, vectors_db: Path, source: str, *, backend=None,
     vectors_db.parent.mkdir(parents=True, exist_ok=True)
     store = EvidenceVectorStore(vectors_db)
     try:
-        existing = {} if force else store.revisions(source, archive)
-        pending = [item for item in items if existing.get(item.item_id) != item.revision]
+        if force:
+            pending = items
+        elif source == "memory":
+            pending = store.pending_memories(archive, items)
+        else:
+            existing = store.revisions(source, archive)
+            pending = [item for item in items if existing.get(item.item_id) != item.revision]
         selected = pending if max_encode is None else pending[:max(0, max_encode)]
         encoded = 0
         if selected:
@@ -207,9 +205,11 @@ def rebuild_source(path: Path, vectors_db: Path, source: str, *, backend=None,
 def read_snapshot(
     vectors_db: Path, source: str, archive_path: Path, *,
     deadline_ms: int = 75, cancelled: Callable[[], bool] | None = None,
+    with_norms: bool = False,
 ) -> tuple:
-    """Cache at most four immutable archive snapshots; any commit invalidates it."""
-    return _read_snapshot(vectors_db, source, archive_path, deadline_ms=deadline_ms, cancelled=cancelled)[0]
+    """Read the cached (rows, matrix) pair, optionally including its row norms."""
+    (data, norms), _ = _read_snapshot(vectors_db, source, archive_path, deadline_ms=deadline_ms, cancelled=cancelled)
+    return (*data, norms) if with_norms else data
 
 
 def warm_snapshot(vectors_db: Path, source: str, archive_path: Path, *,
@@ -237,7 +237,7 @@ def _read_snapshot(vectors_db: Path, source: str, archive_path: Path, *, deadlin
     identity = embedder.embedding_identity()
     archive = archive_key(archive_path)
     scope = (str(vectors_db.resolve()), source, archive, identity)
-    version = _index_version(vectors_db)
+    version = snapshot_version(vectors_db, source)
     with _cache_lock:
         previous = _cache.get(scope)
         if previous is not None and previous[0] == version:
@@ -262,10 +262,12 @@ def _read_snapshot(vectors_db: Path, source: str, archive_path: Path, *, deadlin
         raise ValueError("Invalid vector dimensions")
     matrix = matrix_from_blobs([row["vec"] for row in rows])
     matrix.flags.writeable = False
-    result = (tuple((str(row["item_id"]), str(row["revision"]), float(row["timestamp"]),
-                     float(row["available_at"])) for row in rows), matrix)
+    _check_cancelled(cancelled)
+    metadata = tuple((str(row["item_id"]), str(row["revision"]), float(row["timestamp"]),
+                      float(row["available_at"])) for row in rows)
+    result = ((metadata, matrix), row_norms(matrix))
     try:
-        current = _index_version(vectors_db)
+        current = snapshot_version(vectors_db, source)
     except sqlite3.Error:
         current = None  # A writer holds the file: these rows stand, but are not cached.
     published = False
@@ -308,13 +310,13 @@ def scan_session_vectors(
     minimum: float, limit: int, all_scores: bool, deadline: float,
 ) -> SessionVectorScan:
     """Search the shared recent snapshot and stream older pages without caching them."""
-    scan_until = deadline - 0.200
+    scan_until = deadline - SESSION_VALIDATION_SECONDS
     scan = SessionVectorScan(scores={} if all_scores else None)
 
     def stopped() -> bool:
         return time.perf_counter() >= scan_until
 
-    def consume(rows, matrix, *, skip: set[str]) -> None:
+    def consume(rows, matrix, *, skip: set[str], norms=None) -> None:
         indices = []
         for i, (key, _revision_id, stamp, available_at) in enumerate(rows):
             if key in skip:
@@ -328,9 +330,12 @@ def scan_session_vectors(
                 indices.append(i)
         if not indices:
             return
-        selected = matrix if len(indices) == len(rows) else matrix[indices]
+        if len(indices) != len(rows):
+            matrix = matrix[indices]
+            if norms is not None:
+                norms = norms[indices]
         revisions = {rows[i][0]: rows[i][1] for i in indices}
-        hits = vector_search(query_vector, selected, list(revisions), k=len(indices),
+        hits = vector_search(query_vector, matrix, list(revisions), k=len(indices), norms=norms,
                              include_nonpositive=scan.scores is not None)
         if scan.scores is not None:
             scan.scores.update((key, (revisions[key], score)) for key, score in hits)
@@ -338,9 +343,9 @@ def scan_session_vectors(
         scan.hits.sort(key=lambda hit: (-hit[1], hit[0]))
         del scan.hits[limit:]
 
-    rows, matrix = read_snapshot(vectors_db, "session", archive_path, deadline_ms=remaining_read_ms(scan_until),
-                                 cancelled=stopped)
-    consume(rows, matrix, skip=set())
+    rows, matrix, norms = read_snapshot(vectors_db, "session", archive_path, deadline_ms=remaining_read_ms(scan_until),
+                                        cancelled=stopped, with_norms=True)
+    consume(rows, matrix, skip=set(), norms=norms)
     if len(rows) < ARCHIVE_LIMIT or scan.complete:
         scan.complete = True
         return scan

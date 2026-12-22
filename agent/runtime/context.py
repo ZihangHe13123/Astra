@@ -16,6 +16,7 @@ from typing import Any, Callable, TYPE_CHECKING, cast
 
 from .prompt_budget import CACHED_PREFIX_ONLY, TURN_OVERSHOOT, WORTHWHILE_GAIN, completion_safe_limit
 from .session_store import SessionStore
+from .learning_evidence import SkillEvidence
 from .conversation_folder import current_folder
 from .async_io import durable_io
 from . import compacted_results, review_sources
@@ -360,6 +361,7 @@ class AgentContext:
     _system_prompt_migration: dict = field(default_factory=dict, init=False, repr=False)
     guidance_snapshot: dict = field(default_factory=dict, init=False, repr=False)
     workspace: str = field(default="", init=False, repr=False)
+    skill_evidence: SkillEvidence = field(default_factory=SkillEvidence, init=False, repr=False, compare=False)
     system_projection: SystemPromptProjection = field(default_factory=SystemPromptProjection, init=False, repr=False)
     runtime_projection: RuntimeContextProjection = field(default_factory=RuntimeContextProjection, init=False, repr=False)
     # Core memory, sent once and again only when it changes (not inside every turn snapshot).
@@ -392,6 +394,21 @@ class AgentContext:
     @property
     def session_path(self) -> str:
         return self._session_path
+
+    def saved_prefix(self) -> dict:
+        """Identify the committed history, excluding any pending assistant call."""
+        from .session_identity import session_key
+        prefix = self.messages[:self._saved_message_count]
+        return {
+            "session": session_key(self.session_path), "branch": self.branch_id,
+            "count": len(prefix), "last": _history_digest(prefix[-1:]),
+            # An earlier edit can leave the tail and the count unchanged.
+            "history": _history_digest(prefix),
+        }
+
+    @property
+    def has_unsaved_messages(self) -> bool:
+        return self._saved_message_count != len(self.messages)
 
     @property
     def branch_id(self) -> str:
@@ -427,6 +444,7 @@ class AgentContext:
         self._system_prompt_migration = {}
         self.guidance_snapshot = {}
         self.workspace = ""
+        self.skill_evidence = SkillEvidence()
         self.system_projection.reset()
         self.runtime_projection.reset()
         self.memory_projection.reset()
@@ -626,6 +644,7 @@ class AgentContext:
             self.workspace = current_folder()
         data = {
             "workspace": self.workspace,
+            "skill_evidence": list(self.skill_evidence.receipts),
             "system_prompt": self.system_prompt,
             "system_prompt_migration": self._system_prompt_migration,
             "system_prompt_projection": self.system_projection.state,
@@ -733,6 +752,7 @@ class AgentContext:
             self.guidance_snapshot = copy.deepcopy(guidance) if isinstance(guidance, dict) else {}
             value = data.get("workspace")
             self.workspace = value if isinstance(value, str) else ""
+            self.skill_evidence = SkillEvidence.restore(data.get("skill_evidence"))
             migration = data.get("system_prompt_migration")
             self._system_prompt_migration = dict(migration) if isinstance(migration, dict) else {}
             loaded_prompt = data.get("system_prompt")
@@ -807,7 +827,7 @@ class AgentContext:
         except KeyError:
             return False
 
-    def add_user(self, content: Any, *, provenance: str = ""):
+    def add_user(self, content: Any, *, provenance: str = "", skill_source: bool = True):
         message = {"role": "user", "content": content}
         text = content if isinstance(content, str) else "\n".join(
             part.get("text", "") for part in content
@@ -821,6 +841,8 @@ class AgentContext:
         if provenance:
             message["provenance"] = provenance
         self._append_message(message)
+        if skill_source:
+            self.skill_evidence = self.skill_evidence.append(self.workspace or current_folder(), self.messages)
 
     def replace_message_content(self, index: int, content: Any):
         if index < 0 or index >= len(self.messages):
@@ -871,6 +893,7 @@ class AgentContext:
                 and review_source.scope == (self.session_path, self.branch_id)):
             fact = review_source.fact
         self._review_returns.note(message, fact)
+        self.skill_evidence = self.skill_evidence.append(self.workspace or current_folder(), self.messages)
 
     def _append_message(self, msg: dict):
         if msg.get("role") in {"user", "assistant"}:
@@ -891,6 +914,7 @@ class AgentContext:
         model_message.pop("provenance", None)
         model_message.pop("display_command", None)
         model_message.pop("_tool_disclosures", None)
+        model_message.pop("_tool_receipt", None)
         model_message.pop("_outside_content", None)
         model_message.pop("_plan_receipt", None)
         # Sessions from 2026-11-13 recorded when an idle summary request had read the cache.
@@ -1284,6 +1308,7 @@ class AgentContext:
         self.memory_projection.reset()
         self.plan_projection.reset()
         self.messages.clear()
+        self.skill_evidence = SkillEvidence()
         self._review_returns = review_sources.ReturnIndex()
         self.total_prompt_tokens = 0
         self.total_completion_tokens = 0

@@ -16,7 +16,7 @@ import unicodedata
 import weakref
 from collections.abc import Callable, Mapping
 
-from agent.runtime.tools.consequence import draft_approval_choices
+from agent.runtime.tools.consequence import draft_approval_choices, needs_exact_arguments
 
 _ACCESSIBILITY_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 _SCREEN_RECORDING_PANE = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
@@ -201,7 +201,7 @@ def format_computer_state(state: Mapping[str, object]) -> str:
 
 def approval_choices(request: Mapping[str, object]) -> list[str]:
     """Honor backend choices; legacy takeover requests default to once/deny."""
-    if "draft" in request:
+    if "draft" in request or needs_exact_arguments(request):
         return draft_approval_choices(request)
     if request.get("kind") == "workflow_design":
         return ["once", "deny"]

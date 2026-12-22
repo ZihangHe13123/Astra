@@ -31,8 +31,9 @@ def entry_ids(text):
     return {line.removeprefix("- #")[:8] for line in text.splitlines() if line.startswith("- #")}
 
 
-def test_list_groups_scope_and_undated_core_file(world):
+def test_list_groups_scope_and_undated_core_file(world, monkeypatch):
     store, registry = world
+    monkeypatch.setattr(memory.memory_records, "_now", lambda: "2026-02-10")
     store.migrate_core(apply=True)
     file_text = "Manual   entry " + "字" * 180
     (store.core_dir / "USER.md").write_text(file_text + "\n", encoding="utf-8")
@@ -44,7 +45,8 @@ def test_list_groups_scope_and_undated_core_file(world):
         ("episode", "An episode", ""), ("task_ref", "Old task reference", ""),
     ]
     for kind, content, group in data:
-        store.add_record(kind=kind, content=content, valid_from="2026-02-03", metadata={"standing": group} if group else {})
+        store.add_record(kind=kind, content=content, valid_from="2026-02-03", last_confirmed_at="2026-02-06",
+                         metadata={"standing": group} if group else {})
     store.add_record(kind="observation", content="Only this project", valid_from="2026-02-04",
                      metadata={"scope": "project", "workspace_key": "project-a"})
     store.add_record(kind="observation", content="Other project", metadata={"scope": "project", "workspace_key": "project-b"})
@@ -60,9 +62,9 @@ def test_list_groups_scope_and_undated_core_file(world):
               "Preferences": 1, "Facts": 1, "Observations": 2, "Episodes": 1, "Other": 1}
     assert [line.rstrip(":") for line in lines if line.rstrip(":") in counts] == list(counts)
     assert all(f"{title}: {count}" in header for title, count in counts.items())
-    assert f"Standing section: {len(store.standing_block('project-a')[0])}/{memory.STANDING_SECTION_CHARS} chars" in header
+    assert f"Standing: {len(store.standing_block('project-a')[0])}/{memory.STANDING_SECTION_CHARS} · dated by source conversation" in header
     assert f"- #{file['id'][:8]} {store._core_summary(file_text)}" in lines
-    assert all(f"{content}（2026-02-03）" in output for _, content, _ in data)
+    assert all(f"{content}（2026-02-06）" in output for _, content, _ in data)
     assert output.index("Only this project") < output.index("Automatic old observation")
     assert all(value not in output for value in ("Other project", "Expired entry", "Conflicted entry", "Other learning scope", "Forgotten entry"))
     assert output.endswith("Page 1/1.") and "Next:" not in output
@@ -108,7 +110,7 @@ def test_weixin_lists_the_same_workspace_as_the_host_and_search(tmp_path, monkey
     register_memory_tools(registry, store, session_id=lambda: "s")
     normal = listing(registry)
     assert project.record_id[:8] in entry_ids(normal)
-    assert f"Standing section: {len(store.standing_block(workspace)[0])}/" in normal.splitlines()[0]
+    assert f"Standing: {len(store.standing_block(workspace)[0])}/" in normal.splitlines()[0]
     token = active_channel.set("weixin")
     try:
         search = call(registry, action="search", query="Tidepool")

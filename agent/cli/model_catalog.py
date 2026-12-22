@@ -51,6 +51,8 @@ class CatalogEntry:
     source: str = "preset"
     metadata_known: bool = True
     fetched_at: float | None = None
+    # Capability discovery and an explicit output limit are independent.
+    output_limit_inferred: bool = False
 
     def to_event(self, *, current: bool = False) -> dict[str, Any]:
         return {
@@ -204,6 +206,7 @@ class ModelCatalog:
             profile=profile,
             source="manual",
             metadata_known=same_endpoint or not endpoint.inferred,
+            output_limit_inferred=endpoint.inferred and not same_endpoint,
         )
 
 
@@ -460,7 +463,8 @@ def entries_from_items(
                          and p.base_url.rstrip("/") == endpoint.profile.base_url.rstrip("/")), None)
         template = override or endpoint.profile
         context = template.context_window or model_context_limit(item) or template.context_limit
-        output = _positive_int(item.get("max_completion_tokens")) or template.max_tokens
+        reported_output = _positive_int(item.get("max_completion_tokens"))
+        output = reported_output or template.max_tokens
         capabilities = set(template.capabilities)
         if override is None:
             if isinstance(item.get("supported_parameters"), list):
@@ -491,10 +495,13 @@ def entries_from_items(
                           reasoning_levels=levels,
                           capabilities=frozenset(capabilities), catalog_provider=endpoint.id,
                           provider_label=endpoint.label)
-        entries[model_id] = CatalogEntry(f"{endpoint.id}::{model_id}", model_id, endpoint.id,
-                                        endpoint.label, endpoint.profile.base_url, profile, source,
-                                        override is not None or not endpoint.inferred or
-                                        bool(item.get("supported_parameters")), fetched_at)
+        entries[model_id] = CatalogEntry(
+            f"{endpoint.id}::{model_id}", model_id, endpoint.id, endpoint.label,
+            endpoint.profile.base_url, profile, source,
+            metadata_known=override is not None or not endpoint.inferred or bool(item.get("supported_parameters")),
+            fetched_at=fetched_at,
+            output_limit_inferred=endpoint.inferred and override is None and reported_output is None,
+        )
     return list(entries.values())
 
 

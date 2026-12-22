@@ -7,6 +7,7 @@ from math import ceil
 
 from .common import local_day
 from .coverage import describe
+from .input_coverage import describe_inputs
 from .preferences import MERGE_HINT, STAGES
 from .read import PageUsage, current_page, logical_id, page_usage, parse_page_id
 from .writer import LIMIT
@@ -55,6 +56,8 @@ def status(writer):
         )
         if budget.get("unknown"):
             cost += f"，{budget['unknown']} 次计费未知"
+        if budget.get("unpriced"):
+            cost += f"，{budget['unpriced']} 次有用量但未定价"
         lines.append(f"上次 {stage}: {summary[stage + '_last'] or '—'} · 今日 {n}/{LIMIT[stage]} 次，{cost}")
         label = "第一段" if stage == "digest" else "第二段"
         if count := summary["deferred"][stage]:
@@ -94,12 +97,21 @@ def status(writer):
             f"已移除含凭据的说法 {summary['dropped_credential_claims']} 条"
             f"（摘要 {summary['dropped_by_stage']['digest']}，合并 {summary['dropped_by_stage']['merge']}）",
             "暂停原因 " + ("，".join(reasons) or "无"),
-            "最近请求错误 " + (summary["last_error"].get("error") or "无"),
         ]
     )
     report = inspect(writer)
-    if report.counts["ready"] and not summary["last_error"]:
-        lines[-1] = "最近请求没有报错，但有未写入页面的引用。用 /memory wiki recover --dry-run 核对。"
+    if enabled:
+        lines.extend(describe_inputs(writer.source, now))
+    for stage, failure in summary["recent_errors"].items():
+        recovery = f" · 已恢复 {failure['recovered_at']}" if failure.get("recovered_at") else ""
+        lines.append(f"最近请求错误 {stage} · {failure['at']} · {failure['error']}{recovery}")
+    if not summary["recent_errors"]:
+        if summary["last_error"]:
+            lines.append(f"最近请求错误 {summary['last_error'].get('error')}（历史记录，时间未知）")
+        elif report.counts["ready"]:
+            lines.append("最近请求没有报错，但有未写入页面的引用。用 /memory wiki recover --dry-run 核对。")
+        else:
+            lines.append("最近请求错误 无")
     lines.append(f"合并批次 {_counts(report.passes)} · 操作失败 {sum(report.causes.values())} · "
                  f"版本纠正写入 {report.recovered_checks} · 原因 {_counts(report.causes)}")
     lines.append(f"历史遗漏引用 {report.attempts} 次 · 去重 {len(report.losses)} · "
@@ -185,7 +197,7 @@ def execute(writer, args):
         lines = [record.content.rstrip(), "", "出处明细"]
         for c in record.metadata["citations"]:
             lines.append(
-                f"[{c['number']}] {c['date']} · {c['grade']} · {c['ref']}"
+                f"[{c['number']}] {c['date'] or '日期未知'} · {c['grade']} · {c['ref']}"
                 + (f" · {c['excerpt']}" if c.get("excerpt") else "")
             )
         return "\n".join(lines), ""

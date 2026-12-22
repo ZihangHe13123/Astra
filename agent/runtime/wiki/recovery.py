@@ -105,7 +105,7 @@ def preview(writer, report):
     total = 0.0
     cost = "未配置价格，费用未知"
     if groups and prices:
-        old = {raw["id"]: _claim(raw) for row in report.rows.values() for raw in json.loads(row["claims"])}
+        old = {c.id: c for row in report.rows.values() for raw in json.loads(row["claims"]) if (c := _claim(raw))}
         for group in groups:
             packet = _packet(report.heads[group[0].page], group, old)
             tokens = estimate_value_tokens(RECOVERY_PROMPT) + estimate_value_tokens(compact(packet))

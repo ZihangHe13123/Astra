@@ -79,7 +79,7 @@ def execute_skill_command(store: SkillStore, args: list[str], *, agent=None, bus
                 + (" [broken]" if item.get("broken") else "")
                 for item in items
             )
-            lines.append("Origins: auto = automatically summarized; user = user-added/protected; builtin = packaged rules.")
+            lines.append("auto = model-maintained · user = user-added/protected · builtin = packaged rules.")
             lines.append("Preview visibility changes with /skills dormant|archive|broken|restore <name> [name ...].")
             if agent is not None:
                 from .guidance_commands import format_guidance_status
@@ -88,7 +88,7 @@ def execute_skill_command(store: SkillStore, args: list[str], *, agent=None, bus
         if action == "show" and len(args) >= 2:
             body = store.view(args[1], args[2] if len(args) >= 3 else "SKILL.md", workspace=workspace, management=True)
             if args[1] not in BUILTIN_SKILL_NAMES:
-                note_use(store, args[1], "read", workspace)
+                note_use(store, args[1], "read", workspace, file_path=args[2] if len(args) >= 3 else "SKILL.md", manual=True)
             return body, ""
         if action == "create" and len(args) >= 3:
             name = args[1]

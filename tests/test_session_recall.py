@@ -4,6 +4,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -198,12 +199,7 @@ def test_recall_reopen_updates_only_nonempty_workspace_values(tmp_path):
     ).fetchone()) == ("second-key", "/first/root")
 
 
-def test_recall_keeps_canonical_writes_when_fts_trigger_fails(tmp_path):
-    db_path = tmp_path / "fts-fail-open.db"
-    recall = SessionRecall(db_path)
-    recall.init_db()
-    sid = recall.create_session("fts recovery")
-    conn = recall._get_conn()
+def _break_fts_insert(conn):
     conn.executescript("""
         DROP TRIGGER messages_ai;
         CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
@@ -211,6 +207,15 @@ def test_recall_keeps_canonical_writes_when_fts_trigger_fails(tmp_path):
             VALUES (new.id, new.content);
         END;
     """)
+
+
+def test_recall_keeps_canonical_writes_when_fts_trigger_fails(tmp_path):
+    db_path = tmp_path / "fts-fail-open.db"
+    recall = SessionRecall(db_path)
+    recall.init_db()
+    sid = recall.create_session("fts recovery")
+    conn = recall._get_conn()
+    _break_fts_insert(conn)
 
     message_id = recall.log_message(sid, "user", "canonical survives broken search index")
 
@@ -357,7 +362,7 @@ def test_session_search_tool_exposes_and_forwards_source_filter(monkeypatch):
     calls = []
 
     class FakeRecall:
-        def search(self, query, *, limit, window, sort, source_type):
+        def search(self, query, *, limit, window, sort, source_type, prefer_identifiers):
             calls.append((query, limit, window, sort, source_type))
             return []
 
@@ -367,7 +372,8 @@ def test_session_search_tool_exposes_and_forwards_source_filter(monkeypatch):
     session_recall_tool.register_session_recall_tools(registry)
     source_schema = registry.get("session_search").parameters["properties"]["source_type"]
 
-    assert calls == [("needle", 3, 3, None, "api")]
+    session_recall_tool._search(query="needle", source_type="api", window=3)
+    assert calls == [("needle", 3, None, None, "api"), ("needle", 3, 3, None, "api")]
     assert '"source_type": "api"' in payload
     assert source_schema["enum"] == ["", "astra", "hermes", "api", "learning"]
 
@@ -395,13 +401,18 @@ def test_cut_messages_are_marked_and_a_scroll_returns_its_anchor_whole(monkeypat
     long_id = recall.log_message(sid, "assistant", long_text)
     neighbour = recall.log_message(sid, "user", "c" * 700)
 
-    result, found = call(query="needleword")
+    result, found = call(query="needleword", window=3)
     row = found["results"][0]
     assert row["message_id"] == long_id
     assert row["truncated"] is True and row["content_chars"] == len(long_text)
     assert result["partial"] is True and "around_message_id" in found["partial"]
     cut_context = [item for item in row["window_context"] if item["id"] in {long_id, neighbour}]
     assert [(item["truncated"], item["content_chars"]) for item in cut_context] == [(True, 3000), (True, 700)]
+
+    _, auto = call(query="needleword")
+    anchor, side = auto["results"][0]["window_context"][1:]
+    assert anchor["content"] == long_text and "truncated" not in anchor
+    assert side["truncated"] and side["content_chars"] == 700
 
     result, scrolled = call(session_id=sid, around_message_id=long_id)
     by_id = {item["id"]: item for item in scrolled["window"]}
@@ -418,6 +429,138 @@ def test_cut_messages_are_marked_and_a_scroll_returns_its_anchor_whole(monkeypat
     only = recall.log_message(other, "user", "nothing long here")
     result, short = call(session_id=other, around_message_id=only)
     assert "partial" not in short and not result.get("partial")
+
+
+def test_discovery_uses_spare_room_for_a_single_match_and_nearby_details(monkeypatch, tmp_path):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    sid = recall.create_session("project")
+    text = "deliverycode " + "schedule " * 255 + "closing note"
+    mid = recall.log_message(sid, "assistant", text)
+    followups = [recall.log_message(sid, "user", "follow-up " * 30 + f"update {i}") for i in range(7)]
+    _, found = call(query="deliverycode")
+    context = found["results"][0]["window_context"]
+    assert context[0]["id"] == mid and context[0]["content"] == text
+    assert "truncated" not in context[0]
+    assert context[-1]["id"] == followups[3] and "update 3" in context[-1]["content"]
+    assert sum(len(m["content"]) for m in context) <= 3 * 7 * 200
+    for window in (0, 1, 3):
+        _, found = call(query="deliverycode", window=window)
+        assert [m["id"] for m in found["results"][0]["window_context"]] == [mid, *followups[:window]]
+    recall.close()
+
+
+def test_discovery_shares_the_excerpt_budget_across_large_hits(monkeypatch, tmp_path):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    for i in range(3):
+        sid = recall.create_session(f"project {i}")
+        recall.log_message(sid, "assistant", "projectcode " + "a" * 8000)
+    _, found = call(query="projectcode")
+    messages = [m for hit in found["results"] for m in hit["window_context"]]
+    assert len(messages) == 3 and all(m["truncated"] and len(m["content"]) > 200 for m in messages)
+    assert sum(len(m["content"]) for m in messages) <= 3 * 7 * 200
+    recall.close()
+
+
+@pytest.mark.parametrize("query", ["lighthouse", "灯塔"])
+def test_search_merges_overlaps_and_fills_from_other_matches(monkeypatch, tmp_path, query):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    first = recall.create_session("first")
+    other = recall.create_session("other")
+    elsewhere = recall.log_message(other, "user", query + " another decision " * 15)
+    clustered = [recall.log_message(first, "user", query) for _ in range(4)]
+    _, found = call(query=query)
+    assert found["returned"] == 3 and found["total_matches"] == 5
+    results = found["results"]
+    assert elsewhere in {r["message_id"] for r in results}
+    ids = [m["id"] for r in results for m in r["window_context"]]
+    assert len(ids) == len(set(ids))
+    assert set(ids) == {*clustered, elsewhere}
+    _, ordered = call(query=query, sort="oldest", limit=2)
+    assert ordered["results"][0]["message_id"] == elsewhere
+    _, full = call(query=query, limit=5)
+    assert {r["message_id"] for r in full["results"]} == {*clustered, elsewhere}
+    recall.close()
+
+
+def test_short_hit_leaves_room_for_an_earlier_long_match(monkeypatch, tmp_path):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    recall.log_message(recall.create_session("old"), "user", "交期", timestamp=1000)
+    long = "交期" + "进度 " * 1000 + "星期四"
+    mid = recall.log_message(recall.create_session("new"), "assistant", long, timestamp=2000)
+    _, result = call(query="交期")
+    first, second = result["results"]
+    assert first["message_id"] == mid
+    assert first["window_context"][0]["content"] == long
+    assert second["window_context"][0]["content"] == "交期"
+    recall.close()
+
+
+def test_overlapping_windows_keep_replies_with_their_turn(monkeypatch, tmp_path):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    sid = recall.create_session("timeline")
+    ids = [recall.log_message(sid, "user" if i in (3, 6) else "assistant",
+                              "cost" if i in (3, 6) else f"reply {i}") for i in range(10)]
+    _, result = call(query="cost")
+    windows = {hit["message_id"]: [m["id"] for m in hit["window_context"]] for hit in result["results"]}
+    assert windows[ids[3]] + windows[ids[6]] == ids
+    assert ids[4] in windows[ids[3]] and ids[7] in windows[ids[6]]
+    recall.close()
+
+
+def test_redistribution_keeps_existing_detail_after_a_short_hit(monkeypatch, tmp_path):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    # The short middle match leaves extra space for the last one. A global
+    # equal split would cut the last match before its closing date.
+    texts = ["交期" + "a" * 3000, "交期", "交期" + "b" * 2400 + "五月六日"]
+    for i, text in enumerate(texts):
+        recall.log_message(recall.create_session(str(i)), "user", text, timestamp=3000 - i)
+    _, result = call(query="交期")
+    messages = [r["window_context"][0]["content"] for r in result["results"]]
+    assert messages[2] == texts[2]
+    assert sum(map(len, messages)) <= 3 * 7 * 200
+    recall.close()
+
+
+def test_merged_match_keeps_its_original_timestamp(monkeypatch, tmp_path):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    sid = recall.create_session("prices")
+    recall.log_message(recall.create_session("other"), "user", "报价 200", timestamp=1000)
+    old = recall.log_message(sid, "user", "报价 100", timestamp=2000)
+    recall.log_message(sid, "user", "报价 150", timestamp=100000)
+    _, fixed = call(query="报价", limit=2, window=0)
+    _, merged = call(query="报价", limit=2)
+    first, other = merged["results"]
+    assert other["session_id"] != sid
+    historical = next(m for m in first["window_context"] if m["id"] == old)
+    assert historical["timestamp"] == fixed["results"][1]["timestamp"] != first["timestamp"]
+    recall.close()
+
+
+def test_merged_long_match_keeps_its_late_snippet(monkeypatch, tmp_path):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    sid = recall.create_session("first")
+    for _ in range(3):
+        recall.log_message(sid, "user", "a" * 200)
+    first = recall.log_message(sid, "user", "orchard " + "b" * 200)
+    late = recall.log_message(sid, "assistant", "background " * 60 + "orchard closes at noon")
+    for _ in range(3):
+        recall.log_message(sid, "user", "c" * 200)
+    other = recall.create_session("other")
+    for _ in range(2):
+        recall.log_message(other, "user", "d" * 200)
+    elsewhere = recall.log_message(other, "user", "details " * 180 + "orchard")
+    _, found = call(query="orchard", limit=2)
+    assert elsewhere in {r["message_id"] for r in found["results"]}
+    merged = next(m for r in found["results"] for m in r["window_context"] if m["id"] == late)
+    assert "noon" in merged["snippet"] and merged["truncated"]
+
+    # Both windows now need all 14 slots. Keep the original hit rather
+    # than dropping its snippet or exceeding the budget.
+    for _ in range(3):
+        recall.log_message(other, "user", "e" * 200)
+    _, found = call(query="orchard", limit=2)
+    assert [r["message_id"] for r in found["results"]] == [first, late]
+    recall.close()
 
 
 def test_a_browsed_session_can_be_opened_with_its_first_or_last_message_id(monkeypatch, tmp_path):
@@ -483,6 +626,48 @@ def test_short_terms_match_as_substrings_and_keep_not_or_sort_and_window(monkeyp
     recall.log_message(sid, "user", "a fulltext indexed sentence")
     _, indexed = call(query="fulltext")
     assert indexed["total_matches"] == 1 and "matching" not in indexed
+
+
+@pytest.mark.parametrize(("term", "other"), [
+    ("my_config", "myXconfig"), ("10%", "100"), (r"C:\app_v1", r"C:\appXv1"), (r"C:\app", "C:app"),
+])
+def test_substring_terms_are_literal_in_matches_exclusions_and_counts(monkeypatch, tmp_path, term, other):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    with closing(recall):
+        sid = recall.get_or_create_session("session_literal", title="literal")
+        first, second, decoy = [
+            recall.log_message(sid, "user", f"{name} 版本", timestamp=1_000 + i)
+            for i, name in enumerate((term, term, other))
+        ]
+        _, page = call(query=f"{term} 版本", limit=1, sort="newest", window=0)
+        assert page["total_matches"] == 2
+        assert [m["message_id"] for m in page["results"]] == [second]
+        _, excluded = call(query=f"版本 NOT {term}", window=0)
+        assert [m["message_id"] for m in excluded["results"]] == [decoy]
+        _, either = call(query=f"{term} OR 其他", window=0)
+        assert {m["message_id"] for m in either["results"]} == {first, second}
+
+
+@pytest.mark.parametrize("query", ["my_config 部署", "my_config"])
+def test_search_observes_fts_failure_and_recovery_across_connections(monkeypatch, tmp_path, query):
+    reader, call = _search_tool(monkeypatch, tmp_path)
+    with closing(reader), closing(SessionRecall(reader.db_path)) as writer:
+        writer.init_db()
+        sid = writer.create_session("updates")
+        old = writer.log_message(sid, "user", "my_config 3.2", timestamp=1000)
+        assert call(query=query, limit=1)[1]["results"][0]["message_id"] == old
+
+        _break_fts_insert(writer._get_conn())
+        new = writer.log_message(sid, "user", "my_config 4.5", timestamp=2000)
+        _, page = call(query=query, limit=1)
+        assert page["results"][0]["message_id"] == new
+        assert page["total_matches"] == 2
+        assert page["matching"] == "substring"
+
+        with closing(SessionRecall(reader.db_path)) as repair:
+            repair.init_db()
+        for handle in (reader, writer):
+            assert handle.search("my_config").matching == "fts"
 
 
 def test_search_counts_the_matches_that_exist_not_the_rows_it_returned(monkeypatch, tmp_path):

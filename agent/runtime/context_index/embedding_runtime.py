@@ -76,12 +76,19 @@ def request(state: dict, path: str, payload: dict | None = None, *, timeout: flo
                            headers={"Authorization": "Bearer " + state["token"], "Content-Type": "application/json"})
         response = connection.getresponse()
         raw = response.read(MAX_RESPONSE + 1)
-        if response.status != 200 or len(raw) > MAX_RESPONSE:
+        rejected = path == "/encode" and response.status == 503
+        if len(raw) > MAX_RESPONSE or (response.status != 200 and not rejected):
             raise EmbeddingUnavailable("Embedding worker unavailable")
         value = json.loads(raw)
         if not isinstance(value, dict) or value.get("protocol") != PROTOCOL or value.get("identity") != identity():
             raise ValueError("Embedding worker identity mismatch")
+        if rejected:
+            state_name = str(value.get("state", ""))
+            reason = {"loading": "cold", "stopping": "cold", "busy": "busy"}.get(state_name, "encode_error")
+            raise EmbeddingUnavailable("Embedding worker unavailable", reason=reason)
         return value
+    except TimeoutError as exc:
+        raise EmbeddingUnavailable("Embedding worker timed out", reason="timeout") from exc
     except (OSError, http.client.HTTPException) as exc:
         raise EmbeddingUnavailable("Embedding worker unavailable") from exc
     finally:
@@ -177,14 +184,15 @@ class SharedMlxBackend:
         if state is None:
             # Restart off the request path; this request keeps its lexical results.
             self._wake.set()
-            raise EmbeddingUnavailable("Embedding worker is cold")
+            raise EmbeddingUnavailable("Embedding worker is cold", reason="cold")
         if not texts:
             return []
         try:
             value = request(state, "/encode", {"texts": list(texts)}, timeout=10)
-        except EmbeddingUnavailable:
+        except EmbeddingUnavailable as exc:
             # The worker may have unloaded after idling; bring it back in the background.
-            self._wake.set()
+            if exc.reason != "busy":
+                self._wake.set()
             raise
         vectors = value.get("vectors")
         if not isinstance(vectors, list) or len(vectors) != len(texts):
@@ -212,6 +220,8 @@ class SharedMlxBackend:
         self._state = None
 
     def resume(self) -> None:
+        # Explicit warmup is demand even if the previous worker has idled out.
+        self._last_demand = time.monotonic()
         self._active = True
         self._wake.set()
 

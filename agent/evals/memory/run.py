@@ -82,7 +82,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--migrate-core", action="store_true",
                         help="live: migrate each seeded world's core files before building its agent")
     parser.add_argument("--model", help="live: model catalog key (default: LLM_MODEL or the persisted selection)")
-    parser.add_argument("--max-iterations", type=int, default=8, help="live: ReAct iteration limit per turn")
+    parser.add_argument("--max-iterations", type=int,
+                        help="live: override AGENT_MAX_REACT_ITERATIONS (default 50, 0 for unlimited)")
     parser.add_argument("--skip-write-path", action="store_true", help="live: skip the write-path probes")
     parser.add_argument("--consolidation", action="store_true",
                         help="run one idle-review pass per world with --model (default deepseek-flash) and score its proposals")

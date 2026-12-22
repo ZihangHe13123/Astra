@@ -23,7 +23,7 @@ MAX_CUSTOM_CHARS = 2_000
 _CALLS_PER_TURN = 6
 
 _QUESTION_KEYS = {"id", "header", "question", "options", "multi_select"}
-_OPTION_KEYS = {"label", "description"}
+_OPTION_KEYS = {"label", "description", "move_to"}
 _ANSWER_KEYS = {"id", "selected", "custom"}
 
 
@@ -103,6 +103,10 @@ def normalize_questions(raw: object) -> list[dict[str, Any]]:
                     )
                     if description:
                         normalized_option["description"] = description
+                if "move_to" in option:
+                    if not isinstance(option["move_to"], str) or not option["move_to"]:
+                        raise ValueError("move_to must be a nonempty absolute path")
+                    normalized_option["move_to"] = option["move_to"]
                 normalized_options.append(normalized_option)
             result["options"] = normalized_options
 
@@ -111,7 +115,16 @@ def normalize_questions(raw: object) -> list[dict[str, Any]]:
             raise TypeError("multi_select must be a boolean")
         result["multi_select"] = multi_select
         normalized.append(result)
+    validate_move_question(normalized)
     return normalized
+
+
+def validate_move_question(questions: list[dict], *, mode="blocking", optional=False) -> None:
+    from ..conversation_move import has_move
+
+    if has_move(questions) and (len(questions) != 1 or questions[0].get("multi_select") or mode != "blocking"
+                                or optional or all("move_to" in opt for opt in questions[0]["options"])):
+        raise ValueError("Use one blocking, required single-select question with an option to stay (omit move_to)")
 
 
 def normalize_answers(
@@ -201,7 +214,10 @@ def register_user_question_tools(
                                  timeout_seconds: float = 30, _permission_call_id: str = "") -> str | ToolFailure:
         from ..user_questions import validate_wait
         validate_wait(mode, optional, timeout_seconds)
+        from ..conversation_move import MoveAnswer
+
         request = normalize_questions(questions)
+        validate_move_question(request, mode=mode, optional=optional)
         try:
             raw_answer = (await ask_questions(request, mode=mode, optional=optional,
                                               timeout_seconds=timeout_seconds, call_id=_permission_call_id)
@@ -220,7 +236,11 @@ def register_user_question_tools(
                 retryable=True,
                 recovery_hint="Wait for the user's next message or ask a revised question.",
             )
-        answer = raw_answer if raw_answer.get("state") == "pending" else normalize_answers(request, raw_answer)
+        answer: dict = raw_answer if raw_answer.get("state") == "pending" else normalize_answers(request, raw_answer)
+        if isinstance(raw_answer, MoveAnswer):
+            answer["move"] = {"to": raw_answer.target, "when": "after_turn"}
+            answer["message"] = ("Finish briefly in the original project. The desktop handles the move after this "
+                                 "turn succeeds. Do not claim it already moved or send another message.")
         return json.dumps(answer, ensure_ascii=False, separators=(",", ":"))
 
     registry.register(ToolDef(
@@ -297,6 +317,15 @@ def register_user_question_tools(
                                         "label": {
                                             "type": "string", "maxLength": MAX_LABEL_CHARS,
                                             "description": "The choice as shown; a chosen label comes back in selected.",
+                                        },
+                                        "move_to": {
+                                            "type": "string",
+                                            "description": (
+                                                "Propose moving this desktop work conversation after this turn. "
+                                                "Use an existing absolute local directory, one required blocking "
+                                                "single-select question and a stay option without move_to. "
+                                                "Moving preserves history and grants no other permission."
+                                            ),
                                         },
                                         "description": {
                                             "type": "string", "maxLength": MAX_DESCRIPTION_CHARS,

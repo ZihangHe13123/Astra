@@ -234,6 +234,89 @@ def test_path_guard_refuses_installation_state_outside_the_root(tmp_path):
     assert not outside.exists()
 
 
+def test_turn_search_hides_only_this_request_and_restores_even_after_error(tmp_path, monkeypatch):
+    from agent.runtime.session_recall import hidden_message_ids
+    from agent.runtime.tools import session_recall
+
+    async def run(paths):
+        recorder = RequestRecorder()
+        bundle = build_agent("off", OfflineLLM(recorder), recorder, paths,
+                             session_name="dialog", start_background=False)
+        monkeypatch.setattr(session_recall, "_SR", bundle.recall)
+        question = "Where did I leave the bluepen?"
+
+        async def search():
+            reply = await bundle.agent.tools.execute("session_search", {"query": "bluepen", "source_type": "astra"})
+            return json.loads(reply["output"])["results"]
+
+        async def reply_stream(_message):
+            hits = await search()
+            if not prior:
+                assert not hits
+                yield {"type": "chunk", "content": "Not sure."}
+                return
+            assert [hit["message_id"] for hit in hits] == prior
+            assert [m["id"] for m in hits[0]["window_context"] if m["role"] == "user"] == prior
+            raise RuntimeError("interrupted")
+
+        prior = []
+        monkeypatch.setattr(bundle.agent, "reply_stream", reply_stream)
+        try:
+            await run_turn(bundle, question, request_id="one", turn=1)
+            assert not hidden_message_ids(bundle.recall)
+            prior.extend(hit["message_id"] for hit in await search())
+            assert len(prior) == 1
+            with pytest.raises(RuntimeError, match="interrupted"):
+                await run_turn(bundle, question, request_id="two", turn=2)
+            assert not hidden_message_ids(bundle.recall)
+            assert len(await search()) == 2
+        finally:
+            bundle.close()
+
+    with isolated_state(tmp_path) as paths:
+        asyncio.run(run(paths))
+
+
+def test_archived_turn_keeps_search_hidden_but_steering_prevents_attribution(tmp_path, monkeypatch):
+    from agent.runtime.session_recall import hidden_message_ids
+    from agent.runtime.tools import session_recall
+
+    class Writer(OfflineLLM):
+        async def chat_stream(self, messages, tools, **kwargs):
+            self.recorder.record(messages, tools)
+            turn = self.recorder.requests[-1]["turn"]
+            step = sum(r["turn"] == turn for r in self.recorder.requests)
+            assert len(hidden_message_ids(bundle.recall)) == 1
+            if step == 1:
+                if turn == 1:
+                    assert bundle.agent.queue_steering("Actually, use metric units.", request_id="ask-1")
+                name, args = "session_search", {"query": "measuring", "source_type": "astra"}
+            elif step == 2:
+                summary = "公制单位" if turn == 1 else "纸张规格 A4"
+                name, args = "memory", {"action": "remember", "kind": "preference", "summary": summary}
+            else:
+                yield {"type": "done", "content": "Saved.", "usage": None}
+                return
+            yield {"type": "tool_calls", "content": "", "finish_reason": "tool_calls",
+                   "calls": [{"id": f"call-{turn}-{step}", "name": name, "arguments": json.dumps(args)}]}
+
+    with isolated_state(tmp_path) as paths, path_guard(tmp_path):
+        recorder = RequestRecorder()
+        bundle = build_agent("off", Writer(recorder), recorder, paths, session_name="dialog", start_background=False)
+        monkeypatch.setattr(session_recall, "_SR", bundle.recall)
+        try:
+            for turn, text in enumerate(("Remember my measuring units.", "Use A4 paper."), 1):
+                result = asyncio.run(run_turn(bundle, text, request_id=f"ask-{turn}", turn=turn))
+                assert not result["errors"] and result["tool_calls"] == ["session_search", "memory"]
+                assert not hidden_message_ids(bundle.recall)
+            with bundle.recall._get_conn() as db:
+                mid, = db.execute("SELECT id FROM messages WHERE content=?", ("Use A4 paper.",)).fetchone()
+            sources = {r.content: r.source_message_id for r in bundle.memory_store.record_store.list_records(status="active")}
+            assert sources == {"公制单位": "0", "纸张规格 A4": f"turn-archive:{mid}"}
+        finally:
+            bundle.close()
+
+
 class _ScriptedClient:
     """Stands in for LLMClient: saves "remember" turns with the memory tool, else echoes injected context."""
 
@@ -280,6 +363,36 @@ def test_live_tier_plumbing_with_a_scripted_provider(tmp_path, monkeypatch):
     assert cat["teach"][0]["tool_calls"] == ["memory"]
     assert any("Mochi" in entry for entry in cat["retained"]["core_entries"])
     assert cat["answer"]["verdict"] == "pass"
+
+
+@pytest.mark.parametrize("configured, override, expected", [(None, None, 50), ("21", None, 21), ("21", 1, 1)])
+def test_live_iteration_limit_and_budget_report(tmp_path, monkeypatch, configured, override, expected):
+    from agent.evals.memory import live, run
+    from agent.runtime.llm import LLMConfig
+
+    def resolve(model_key):
+        # Project settings become available only when the live model is resolved.
+        if configured is None:
+            monkeypatch.delenv("AGENT_MAX_REACT_ITERATIONS", raising=False)
+        else:
+            monkeypatch.setenv("AGENT_MAX_REACT_ITERATIONS", configured)
+        return LLMConfig(model="scripted", api_key="offline", base_url="http://127.0.0.1:9/v1"), "scripted"
+
+    monkeypatch.setattr(live, "resolve_live_config", resolve)
+    monkeypatch.setattr("agent.runtime.llm.LLMClient", _ScriptedClient)
+    output = tmp_path / "live.json"
+    args = ["--live", "--mode", "off", "--scenario", "household", "--out", str(output)]
+    if override is not None:
+        args.extend(["--max-iterations", str(override)])
+    assert run.main(args) == 0
+    report = json.loads(output.read_text())
+    assert report["max_iterations"] == expected
+    mode = report["modes"]["off"]
+    assert not mode["failures"]
+    assert bool(mode["iteration_budget_hits"]) == (expected == 1)
+    if expected == 1:
+        assert any("write.cat_name" in item for item in mode["iteration_budget_hits"])
+        assert "write.cat_name" in output.with_suffix(".md").read_text()
 
 
 def test_consolidation_tier_scores_proposals_against_the_world_it_seeded(tmp_path, monkeypatch):

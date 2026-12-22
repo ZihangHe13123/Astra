@@ -60,6 +60,8 @@ const builtinCommandModes: CommandMode[] = [
 function App() {
   const [states, setStates] = useState<Record<string, SessionState>>({});
   const [active, setActive] = useState("");
+  const selectedRuntime = useRef(active);
+  selectedRuntime.current = active;
   const [history, setHistory] = useState<SessionEntry[]>([]);
   const [preview, setPreview] = useState<any>();
   const previewChannel = channelSessionLabel(preview?.session_id);
@@ -160,6 +162,10 @@ function App() {
   }, [newestDoc?.path, newestDoc?.index]);
   const leaveDoc = () => { if (docTarget) leftDoc.current = docTarget.path; };
   const key = preview ? `${preview.mode}:${preview.session_id}` : state && !state.isDraft ? `${state.mode}:${state.session}` : `new:${state?.workspace || workspace}`;
+  const move = state?.info.gui_move_status;
+  const moveAction = (action: string) => {
+    if (state && move) void window.astra.send(state.id, { type: "gui_move_action", move_id: move.move_id, action }).catch(fail);
+  };
   const draft = prefs.drafts[key] || "";
   const files = prefs.attachments[key] || [];
   const hasAppshot = !!state?.info.gui_appshot?.attachments?.length;
@@ -198,6 +204,15 @@ function App() {
           for (const e of earlyEvents.current[message.opened.id] || []) if (e.revision > current.revision) current = applyRuntimeEvent(current, e);
           delete earlyEvents.current[message.opened.id];
           next[message.opened.id] = current;
+          if (message.replaces) {
+            const previous = message.replaces;
+            delete next[previous];
+            if (selectedRuntime.current === previous) setWorkspace(current.workspace);
+            setActive(id => id === previous ? current.id : id);
+            setPrefs(p => ({ ...p, projects: [...new Set([...p.projects, current.workspace])],
+              workspaces: { ...p.workspaces, ["work:" + current.session]: current.workspace } }));
+            setToast(message.moveNotice);
+          }
           continue;
         }
         if (message.removed) {
@@ -323,6 +338,7 @@ function App() {
   };
   createRef.current = create;
   const ensureSession = async () => {
+    if (!preview && ["moving", "recover"].includes(move?.phase)) throw new Error("请先完成会话移动或恢复。草稿已保留。");
     if (preview) return create({ session: preview.session_id, mode: preview.mode, workspace: openingFolder(history, prefs.workspaces, workspace, preview.session_id, preview.mode) });
     if (state?.status === "disconnected") return create(state.isDraft ? { workspace: state.workspace } : { session: state.session, mode: state.mode, workspace: state.workspace });
     return state || create();
@@ -498,6 +514,7 @@ function App() {
     let submittedKey = key;
     let submittedRuntime = "";
     if (responsePending || state && responseRequest.current.has(state.id)) { fail("回复版本操作进行中，草稿已保留；请完成或停止后再发送。"); return; }
+    if (!preview && ["moving", "recover"].includes(move?.phase)) { fail("请先完成移动或恢复，草稿已保留。"); return; }
     if (sending || (!draft.trim() && !files.length && !hasAppshot)) return;
     setSending(true);
     try {
@@ -792,7 +809,15 @@ function App() {
               {s.questions.map(e => <Question key={e.request_id} event={e} send={value => window.astra.send(s.id, value)}/>)}
             </div>)}
             {!inlineStatus && status}
-            {state.status === "disconnected" && <div className="disconnected"><p>后端已断开，已显示的内容仍保留。</p><button onClick={() => command("/reconnect")}>重新连接</button></div>}
+            {move?.phase && <div className="interactive-card" role="status"><p>{move.message}</p>
+              {move.workspace && <>{move.phase === "recover" && <strong>已保存的项目</strong>}
+                <bdi className="move-directory">{move.workspace}</bdi></>}
+              {!window.astra.remote && move.phase === "pending" && <div className="actions">
+                <button onClick={() => moveAction("cancel")}>取消移动</button><button className="primary" onClick={() => moveAction("move")}>稍后移动</button></div>}
+              {!window.astra.remote && move.phase === "recover" && <button onClick={() => moveAction("recover")}>{move.workspace ? "按保存记录重新打开" : "重新查询保存位置"}</button>}
+              {window.astra.remote && move.phase !== "moving" && <p>请在桌面窗口处理。</p>}
+            </div>}
+            {state.status === "disconnected" && !move?.phase && <div className="disconnected"><p>后端已断开，已显示的内容仍保留。</p><button onClick={() => command("/reconnect")}>重新连接</button></div>}
           </>}
         </div></div>
         <div className="composer-wrap">

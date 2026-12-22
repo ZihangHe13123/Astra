@@ -57,14 +57,25 @@ def test_declared_mail_envelope_goes_to_the_exact_card_and_survives_replay(tmp_p
     assert replay and replay["draft"] == envelope
 
 
+def assert_exact(card, args):
+    assert card["arguments_complete"] is True
+    assert card["exact_arguments"] == [
+        {"name": k, "value": json.dumps(v, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)}
+        for k, v in args.items()
+    ]
+    assert card["choices"] == ["once", "deny"]
+
+
 @pytest.mark.parametrize("extra", [
     {"to": "a", "recipients": ["another"]}, {"cc": {"alias": "team"}}, {"bcc": ["one", {"alias": "team"}]},
     {"attachment": "hidden file"}, {"body": "other representation"}, {"_extra": "private parameter"},
 ])
-def test_unrepresentable_mail_fields_cannot_leave_an_approvable_prefix(tmp_path, extra):
-    card = mail_card(tmp_path, {"text": "visible message", **extra})
+def test_unrepresentable_mail_fields_require_the_complete_argument_list(tmp_path, extra):
+    # The conventional envelope still omits fields. Only the exact MCP list can disclose them.
+    args = {"text": "visible message", **extra}
+    card = mail_card(tmp_path, args)
     assert card.get("draft", {}).get("truncated") is True
-    assert card["choices"] == ["deny"]
+    assert_exact(card, args)
 
 
 @pytest.mark.parametrize("args,risk", [({"message_id": "opaque-reference"}, "write"), ({"text": "PRIVATE"}, "secret")])
@@ -181,7 +192,12 @@ def test_artifacts_keep_their_own_approval_regardless_of_reference_spelling(tmp_
     ("post_message", {"file_uri": "file:///fixture/file"})])
 def test_partial_or_mixed_messages_do_not_become_artifact_approvals(tmp_path, name, args):
     card = mail_card(tmp_path, args, name=name)
-    assert card.get("choices") == ["deny"] and card["draft"]["truncated"] is True
+    assert card["draft"]["truncated"] is True
+    # An incomplete message still needs its body, unlike a file transfer.
+    if name == "post_message" or name == REPLY_ROUTE and "body" not in args:
+        assert card["choices"] == ["deny"]
+    else:
+        assert_exact(card, args)
 
 
 def test_openapi_path_and_request_body_are_projected_without_ignoring_siblings(tmp_path):
@@ -193,7 +209,8 @@ def test_openapi_path_and_request_body_are_projected_without_ignoring_siblings(t
     for changes in ({"comment_id": 9}, {"body": "another body"}, {"headers": {"X-Private": "fixture"}},
                     {"requestBody": {"body": "text", "unrepresentable": {"address": "elsewhere"}}}):
         partial = mail_card(tmp_path, {**args, **changes}, name=REPLY_ROUTE)
-        assert partial["choices"] == ["deny"] and partial["draft"]["truncated"] is True
+        assert partial["draft"]["truncated"] is True
+        assert_exact(partial, {**args, **changes})
 
 
 def test_message_route_is_not_a_replayable_read_even_if_locally_mislabelled(tmp_path):

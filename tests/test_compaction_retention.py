@@ -349,6 +349,15 @@ def test_transcript_keeps_the_conclusion_at_the_end_of_a_long_assistant_message(
     assert text.endswith("结论：重跑后测试通过。") and " [… 900 chars omitted …] " in text
 
 
+def test_transcript_keeps_host_approval_in_the_heading_and_quoted_text_in_the_body():
+    mark = "[Approval source: auto_model]"
+    heading = "[Tool result: read_file | status: success]"
+    approved = {"role": "tool", "content": f"{heading} {mark}\nsample"}
+    ordinary = {"role": "tool", "content": f"{heading}\n{mark}\nsample"}
+    assert format_transcript([approved]) == f"[tool] read_file (success) {mark}: sample"
+    assert format_transcript([ordinary]) == f"[tool] read_file (success): {mark}\nsample"
+
+
 def test_transcript_formats_each_call_and_bounds_legacy_results():
     turns = [
         {"role": "assistant", "content": "", "tool_calls": [

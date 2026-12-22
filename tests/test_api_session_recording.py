@@ -316,6 +316,22 @@ def test_memory_session_uses_active_context_path(api_runtime):
     assert api_server._current_memory_session() == "session_api_sister"
 
 
+def test_memory_session_preserves_the_active_branch_scope(api_runtime):
+    from agent.runtime.conversation_branches import ConversationBranches
+    from agent.runtime.message_source import message_source_ref
+
+    agent, root = api_runtime
+    path = root / "session_api_sister.json"
+    messages = [{"role": "user", "content": "question"}, {"role": "assistant", "content": "answer"}]
+    SessionStore(path).save({"messages": messages})
+    branches = ConversationBranches(path)
+    state = branches.state()
+    candidate = branches.prepare_retry(message_source_ref(messages[1], 1), branch_id=state["branch_id"],
+                                       expected_revision=state["revision"])
+    agent.context.set_session(str(path), branch_id=candidate["candidate_branch_id"])
+    assert api_server._current_memory_session() == agent.context.session_scope != path.stem
+
+
 def test_agent_failure_saves_named_session_and_restores_parked_context(
     api_runtime,
     monkeypatch,
@@ -573,3 +589,31 @@ def test_stream_close_restores_context_and_unlocks_in_same_loop(
         str(session_helpers.api_session_path("sister")),
         True,
     )
+
+
+@pytest.mark.parametrize("session_id", ["early-save", None])
+def test_user_message_durability_at_the_first_model_request(api_runtime, monkeypatch, session_id):
+    from agent.runtime.tools.registry import ToolRegistry
+
+    _, directory = api_runtime
+    seen = []
+
+    class InspectModel:
+        config = SimpleNamespace(model="fixture", capabilities=frozenset())
+
+        async def chat_stream(self, messages, tools):
+            if session_id:
+                saved = SessionStore(api_server.api_session_path(session_id))
+                seen.append(saved.load(readonly=True).get("messages", []) if saved.exists else [])
+            else:
+                seen.append(list(directory.rglob("*")))
+            yield {"type": "done", "content": "ok", "usage": None}
+
+    agent = ReActAgent("fixture", InspectModel(), ToolRegistry())
+    monkeypatch.setattr(api_server, "_agent", agent)
+    _run(_events("pending request", session_id))
+    assert agent.task_store is None
+    if session_id:
+        assert len(seen) == 1 and [(m["role"], m["content"]) for m in seen[0]] == [("user", "pending request")]
+    else:
+        assert seen == [[]] and not list(directory.rglob("*"))

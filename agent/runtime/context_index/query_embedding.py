@@ -24,7 +24,18 @@ def query_encoding_input(query: str) -> str:
     return query
 
 
-def encode_search_query(backend: embedder.Embedder, query: str, deadline: float) -> Sequence[float] | None:
+def _encode(backend: embedder.Embedder, text: str, *, wait_until: float | None = None) -> Sequence[float] | None:
+    # Replay clients implement the original encode-only interface.
+    if wait_until is not None and isinstance(backend, embedder.Embedder):
+        rows = backend.encode_checked([text], wait_until=wait_until)
+    else:
+        encode = getattr(backend, "encode_checked", backend.encode)
+        rows = encode([text])
+    return rows[0] if rows else None
+
+
+def encode_search_query(backend: embedder.Embedder, query: str, deadline: float, *,
+                        wait_until: float | None = None) -> Sequence[float] | None:
     """Wait for a shared slot, releasing it only after the worker's encode returns."""
     remaining = deadline - time.perf_counter()
     if remaining <= 0 or not _slots.acquire(timeout=remaining):
@@ -32,8 +43,7 @@ def encode_search_query(backend: embedder.Embedder, query: str, deadline: float)
     try:
         if time.perf_counter() >= deadline:
             raise TimeoutError
-        rows = backend.encode([query_encoding_input(query)])
-        return rows[0] if rows else None
+        return _encode(backend, query_encoding_input(query), wait_until=wait_until)
     finally:
         _slots.release()
 
@@ -45,25 +55,40 @@ class QueryEmbedding:
         self._lock = threading.Lock()
         self._done = threading.Event()
         self._started = False
-        self._value: Sequence[float] | None = None
+        self._result: tuple[Sequence[float] | None, str] = (None, "busy")
 
     def get(self) -> Sequence[float] | None:
+        return self.result()[0]
+
+    def result(self) -> tuple[Sequence[float] | None, str]:
+        """Share the vector or its failure across readers, without a global last error."""
+        # A snapshot read can outlive its broker request in a worker thread.
+        if time.monotonic() >= self._deadline:
+            return None, "timeout"
         with self._lock:
             owner = not self._started
             self._started = True
-        if owner:
-            acquired = _slots.acquire(blocking=False)
-            try:
+        if not owner:
+            if not self._done.wait(max(0.0, self._deadline - time.monotonic())):
+                return None, "timeout"
+            return self._result
+        acquired = _slots.acquire(blocking=False)
+        try:
+            if acquired:
                 backend = embedder.ready_embedder()
-                if acquired and backend is not None:
-                    rows = backend.encode([self.query])
-                    self._value = rows[0] if rows else None
-            except Exception:
-                self._value = None
-            finally:
-                if acquired:
-                    _slots.release()
-                self._done.set()
-        else:
-            self._done.wait(max(0.0, self._deadline - time.monotonic()))
-        return self._value if self._done.is_set() else None
+                if backend is None:
+                    self._result = None, "cold"
+                else:
+                    vector = _encode(backend, self.query)
+                    self._result = vector, "" if vector is not None else "encode_error"
+        except embedder.EmbeddingUnavailable as exc:
+            self._result = None, exc.reason
+        except TimeoutError:
+            self._result = None, "timeout"
+        except Exception:
+            self._result = None, "encode_error"
+        finally:
+            if acquired:
+                _slots.release()
+            self._done.set()
+        return self._result

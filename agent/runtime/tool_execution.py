@@ -2,7 +2,30 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+
+# Match the host's first line only. The following text can itself quote
+# an approval receipt and must never supply a decision.
+TOOL_RESULT_HEADER = re.compile(
+    r"^\[Tool result: (?P<name>[^\n|]+) \| status: (?P<status>[a-z_]+)"
+    r"(?P<upstream> \| upstream: unverified)?\]"
+    r"(?: \[Approval source: (?P<sources>[a-z_]+(?:, [a-z_]+)*)\])?\n"
+)
+_APPROVAL_SOURCES = frozenset({
+    "human", "auto_model", "auto_rule", "policy", "yolo", "unknown",
+    "task_grant", "session_grant", "always_grant", "project_grant",
+})
+
+
+def approval_sources(value: object) -> list[str]:
+    """Validate the same closed vocabulary in live results and saved receipts."""
+    if not isinstance(value, list) or not 0 < len(value) <= len(_APPROVAL_SOURCES):
+        return []
+    if not all(isinstance(item, str) and item in _APPROVAL_SOURCES for item in value):
+        return []
+    return list(dict.fromkeys(value))
 
 
 def execution_metadata(result: dict[str, Any]) -> dict[str, Any]:

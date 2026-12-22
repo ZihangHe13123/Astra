@@ -6,12 +6,15 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, time, timedelta, timezone
 from hashlib import sha256
 import json
+import re
 
 from ..memory_records import MemoryRecord, MemoryRecordRepository
+from . import input_coverage
 from .clean import Evidence
 from .common import compact, local_day
+from .evidence import evidence_day
 from .model import contains_key
-from .pages import Claim, SECTIONS, Wiki, page_claims, removed_citations, render, sorted_claim_ids
+from .pages import Claim, SECTIONS, Wiki, claim_evidence, page_claims, removed_citations, render, sorted_claim_ids
 from .read import current_page_in, current_pages
 
 
@@ -29,6 +32,8 @@ class Cursor:
     archive_users: set[int]
     seen_here: set[str]
     retries: dict[int, set[str]]
+    retry_guards: dict[int, dict] = field(default_factory=dict)
+    expired_retries: set[int] = field(default_factory=set)
 
 
 @dataclass
@@ -37,6 +42,7 @@ class Snapshot:
     heads: dict[str, MemoryRecord]
     new: list[Claim]
     dropped: set[str] = field(default_factory=set)
+    forgotten: set[str] = field(default_factory=set)
 
     def exclude_credentials(self, keys):
         unsafe = {cid for cid, claim in self.wiki.claims.items() if contains_key(claim.wire(), keys)}
@@ -57,8 +63,58 @@ class Snapshot:
         }
 
 
-def _claim(raw):
-    return Claim(**{**raw, "refs": [Evidence(**item) for item in raw["refs"]]})
+def valid_source(item: Evidence, session: str) -> bool:
+    """Check identity and grade using only the short ID, source ID and session."""
+    ref = item.ref
+    if not session or not isinstance(session, str) or not isinstance(ref, str) or not isinstance(item.short, str):
+        return False
+    if re.fullmatch(r"archive:[1-9][0-9]{0,17}", ref):
+        return bool(re.fullmatch(r"[ua][0-9]+", item.short)) and item.grade == (
+            "verified" if item.short.startswith("u") else "assistant"
+        )
+    if not re.fullmatch(r"t[0-9]+(?:\.[0-9]+)?", item.short):
+        return False
+    for kind, grades in (("tool", ("verified", "external")), ("delivery", ("external",))):
+        prefix = f"{kind}:{session}:"
+        if ref.startswith(prefix):
+            return item.grade in grades and bool(ref[len(prefix):].strip())
+    return False
+
+
+def _claim(raw) -> Claim | None:
+    """Rebuild derived values in memory for staged parts, old digests and recovery."""
+    try:
+        refs = [Evidence(**{"ts": None, **item}) for item in raw["refs"]]
+        if not all(valid_source(item, raw["session"]) and isinstance(item.excerpt, str) for item in refs):
+            return None
+        selected = claim_evidence(refs)
+        if selected is None:
+            return None
+        return Claim(**{**raw, "refs": refs, "grade": selected.grade, "date": evidence_day(selected.ts)})
+    except (KeyError, TypeError):
+        # A partial historical record cannot establish provenance.
+        return None
+
+
+def digest_id(cid: str) -> int:
+    # save_digests reserves forty permanent slots per digest, including after credential removal.
+    if not isinstance(cid, str) or not re.fullmatch(r"c[1-9][0-9]{0,17}", cid):
+        return 0
+    return (int(cid[1:]) - 1) // 40 + 1
+
+
+def forgotten_refs(db):
+    """A forgotten page can have several source references and no single source_message_id."""
+    return {row[0] for row in db.execute(
+        "SELECT source_message_id FROM memory_records WHERE status='forgotten' AND source_message_id!='' "
+        "UNION ALL SELECT json_extract(c.value,'$.ref') FROM memory_records r, "
+        "json_each(r.metadata_json,'$.citations') c "
+        "WHERE r.kind='page' AND r.status='forgotten' AND c.type='object'")}
+
+
+def has_forgotten_source(claim: Claim, forgotten: set[str]) -> bool:
+    # The claim text is shared by all refs. Dropping just one could republish forgotten material.
+    return any(r.ref in forgotten or (r.ref or "").removeprefix("archive:") in forgotten for r in claim.refs)
 
 
 def page_conflict(db, before: MemoryRecord) -> str:
@@ -93,7 +149,7 @@ def _citations(page, claims):
                 "claim": cid,
                 "ref": ref.ref,
                 "grade": ref.grade,
-                "date": local_day(ref.ts) if ref.ts is not None else claim.date,
+                "date": evidence_day(ref.ts),
             }
             if ref.ref and ref.ref.startswith("archive:"):
                 item["archive_message_id"] = int(ref.ref.removeprefix("archive:"))
@@ -115,13 +171,14 @@ class WikiStore:
                 (key, branch),
             ).fetchone()
             identity = json.loads(last["file_identity"]) if last else {}
-            retries = {
-                r["id"]: set(json.loads(r["fingerprints"]))
-                for r in db.execute(
-                    "SELECT id,fingerprints FROM wiki_digests WHERE session_key=? AND branch=? AND status='digest_retry'",
-                    (key, branch),
-                )
-            }
+            retries, guards = {}, {}
+            for rid, raw, guard in db.execute(
+                "SELECT id,fingerprints,json_extract(file_identity,'$.retry_guard') FROM wiki_digests "
+                "WHERE session_key=? AND branch=? AND status='digest_retry'", (key, branch),
+            ):
+                retries[rid] = set(json.loads(raw))
+                if guard:
+                    guards[rid] = json.loads(guard)
             if signature is not None and identity.get("signature") == signature and not retries:
                 return None
             seen, seen_here = set(), set()
@@ -151,6 +208,7 @@ class WikiStore:
                 users,
                 seen_here,
                 retries,
+                guards,
             )
 
     def observations(self):
@@ -179,7 +237,7 @@ class WikiStore:
                 "UPDATE wiki_session_work SET error=?, retry_at=? WHERE session_key=? AND stamp=?",
                 (error, now + 86400, key, stamp),
             )
-            self._set(db, "wiki_last_error", {"error": error, "code": code})
+            self._note_error(db, "digest", now, error, code, session=True)
 
     def defer_quota(self, key, stamp, now):
         tomorrow = datetime.fromtimestamp(now).date() + timedelta(days=1)
@@ -272,6 +330,8 @@ class WikiStore:
         complete=True,
         dropped_credentials=0,
         withdrawn_fingerprints=frozenset(),
+        input_receipts=None,
+        retry_guard=None,
     ):
         """All input parts share a read boundary. Only the last row carries the new replay checkpoint."""
         with self.repo.core_transaction() as db:
@@ -280,7 +340,17 @@ class WikiStore:
             ).fetchone()[0]
             if (latest or 0) != cursor.row_id:
                 return False
+            forgotten = forgotten_refs(db)
+            if forgotten:
+                batches = [
+                    ([c for c in claims if not has_forgotten_source(c, forgotten)], fps, day, status)
+                    for claims, fps, day, status in batches
+                ]
             for index, (claims, fingerprints, day, disposition) in enumerate(batches):
+                day = min((c.date for c in claims if c.kind != "howto"), default=day)
+                origin = identity
+                if disposition == "skipped_invalid" and retry_guard:
+                    origin = {**identity, "retry_guard": retry_guard}
                 status = disposition or ("pending" if claims else "empty")
                 if claims and all(c.kind == "howto" for c in claims):
                     status = "merged"
@@ -292,7 +362,7 @@ class WikiStore:
                         branch,
                         start,
                         end,
-                        compact(identity),
+                        compact(origin),
                         compact(sorted(fingerprints)),
                         compact(checkpoint) if index == len(batches) - 1 else "{}",
                         "[]",
@@ -313,9 +383,14 @@ class WikiStore:
             if cursor.retries:
                 covered = cursor.seen.union(withdrawn_fingerprints, *(fps for _, fps, _, _ in batches))
                 db.executemany(
-                    "UPDATE wiki_digests SET status='retried' WHERE id=? AND status='digest_retry'",
-                    [(rid,) for rid, fps in cursor.retries.items() if fps <= covered],
+                    "UPDATE wiki_digests SET status=? WHERE id=? AND status='digest_retry'",
+                    [("source_changed" if rid in cursor.expired_retries else "retried", rid)
+                     for rid, fps in cursor.retries.items() if fps <= covered],
                 )
+            # Only published claims can earn a citation receipt after the in-transaction filter.
+            if callable(input_receipts):
+                input_receipts = input_receipts(batches)
+            input_coverage.record(db, input_receipts, stamp)
             self._count_dropped(db, "digest", dropped_credentials)
             self._complete(db, key, observed, complete=complete)
         return True
@@ -386,8 +461,12 @@ class WikiStore:
             return rows
 
     def snapshot(self, digests, *, only_page=None) -> Snapshot:
-        new = [_claim(raw) for d in digests for raw in json.loads(d["claims"]) if raw["kind"] != "howto"]
-        claims = {c.id: c for c in new}
+        requested = [
+            raw["id"] for row in digests for raw in json.loads(row["claims"])
+            if raw.get("kind") != "howto" and digest_id(raw.get("id")) == row["id"]
+        ]
+        claims = {}
+        forgotten = set()
         heads = {}
         projects = {}
         with self.repo.core_transaction(write=False) as db:
@@ -399,19 +478,40 @@ class WikiStore:
                 record = self.repo._from_row(row)
                 page = record.metadata["page"]
                 heads[page["id"]] = record
-            refs = {cid for r in heads.values() for cid in page_claims(r.metadata["page"])}
-            source_ids = sorted({(int(cid[1:]) - 1) // 40 + 1 for cid in refs})
+            refs = set(requested) | {cid for r in heads.values() for cid in page_claims(r.metadata["page"])}
+            source_ids = sorted({digest_id(cid) for cid in refs} - {0})
+            withdrawn = forgotten_refs(db)
             for row in db.execute(
-                "SELECT claims FROM wiki_digests WHERE id IN (SELECT value FROM json_each(?))", (compact(source_ids),)
+                "SELECT id,session_key,claims FROM wiki_digests WHERE status IN ('pending','merged') "
+                "AND id IN (SELECT value FROM json_each(?))", (compact(source_ids),)
             ):
-                for raw in json.loads(row[0]):
-                    if raw["id"] in refs:
-                        claims[raw["id"]] = _claim(raw)
+                for raw in json.loads(row["claims"]):
+                    cid = raw.get("id")
+                    if (cid not in refs or digest_id(cid) != row["id"] or raw.get("session") != row["session_key"]
+                            or raw.get("kind") == "howto"):
+                        continue
+                    if claim := _claim(raw):
+                        if has_forgotten_source(claim, withdrawn):
+                            forgotten.add(cid)
+                        else:
+                            claims[cid] = claim
             next_page = int(self._meta(db, "wiki_next_page", 1))
-        for record in heads.values():
+        new = [claims[cid] for cid in requested if cid in claims]
+        # An update must be able to keep all existing citations. Leave an unverifiable page intact.
+        visible = set(requested)
+        for pid, record in list(heads.items()):
             page = record.metadata["page"]
+            cited = page_claims(page)
+            workspace = record.metadata.get("workspace_key")
+            if not cited <= claims.keys() or (page["scope"] == "project" and any(
+                claims[c].workspace != workspace for c in cited
+            )):
+                del heads[pid]
+                continue
+            visible.update(cited)
             if page["scope"] == "project":
                 projects[page["project"]] = record.metadata["workspace_key"]
+        claims = {cid: c for cid, c in claims.items() if cid in visible}
         names = {key: name for name, key in projects.items()}
         for c in sorted(claims.values(), key=lambda c: (c.workspace, c.project, c.id)):
             if not c.workspace:
@@ -427,7 +527,7 @@ class WikiStore:
         wiki = Wiki(claims, projects, single_line_headings=True)
         wiki.next_page = next_page
         wiki.pages = {pid: {"active": True, "versions": [r.metadata["page"]]} for pid, r in heads.items()}
-        return Snapshot(wiki, heads, new)
+        return Snapshot(wiki, heads, new, forgotten=forgotten)
 
     @staticmethod
     def _meta(db, key, default):
@@ -505,6 +605,7 @@ class WikiStore:
             assert pid is not None
             edits = snapshot.wiki.apply(operations, snapshot.new, local_day(finished), pid)
             next_page = self._meta(db, "wiki_next_page", 1)
+            forgotten = forgotten_refs(db)
             for index, edit in enumerate(edits):
                 repair_mark = {"repaired": True} if index in repaired else {}
                 if diagnostics and index in diagnostics:
@@ -539,6 +640,10 @@ class WikiStore:
                     conflict = "" if before is None and int(logical[1:]) >= next_page else "stale_snapshot"
                 else:
                     conflict = page_conflict(db, before) if before else "page_deleted"
+                if not conflict and action != "retire" and any(
+                    has_forgotten_source(snapshot.wiki.claims[cid], forgotten) for cid in page_claims(page)
+                ):
+                    conflict = "forgotten"
                 if logical in blocked or conflict:
                     entry["skipped"] = "expected_content"
                     entry["cause"] = conflict or "concurrent_change"
@@ -763,6 +868,7 @@ class WikiStore:
             for stage in ("digest", "merge"):
                 totals[stage + "_last"] = max(totals[stage + "_last"] or "", self._meta(db, "wiki_last_" + stage, ""))
             totals["last_error"] = self._meta(db, "wiki_last_error", {})
+            totals["recent_errors"] = self._meta(db, "wiki_recent_errors", {})
             totals["budget"] = self._meta(db, "wiki_budget:" + today, {})
             legacy = self._meta(db, "wiki_backoff", {})
             totals["backoffs"] = {
@@ -809,23 +915,25 @@ class WikiStore:
                                      "WHERE pass_id=? AND state='pending'", (supplement,))
                 if not changed.rowcount:
                     return False
-            self._set(db, "wiki_last_" + stage, iso(stamp))
             usage["requests"] += 1
             if recovery_id is not None:
                 db.execute("UPDATE wiki_recovery_runs SET requests=requests+1 WHERE id=?", (recovery_id,))
             self._set(db, key, budget)
         return True
 
-    def unreserve(self, stage, day, *, recovery_id=None):
+    def unreserve(self, stage, day, *, recovery_id=None, supplement=None):
         key = "wiki_budget:" + day
         with self.repo.core_transaction() as db:
             budget = self._meta(db, key, {})
             budget[stage]["requests"] -= 1
             if recovery_id is not None:
                 db.execute("UPDATE wiki_recovery_runs SET requests=requests-1 WHERE id=?", (recovery_id,))
+            if supplement is not None:
+                db.execute("UPDATE wiki_merge_coverage SET state='pending' "
+                           "WHERE pass_id=? AND state='sending'", (supplement,))
             self._set(db, key, budget)
 
-    def account(self, stage, day, cost, currency, unknown):
+    def account(self, stage, day, cost, currency, unknown, *, started):
         key = "wiki_budget:" + day
         with self.repo.core_transaction() as db:
             budget = self._meta(db, key, {})
@@ -833,11 +941,23 @@ class WikiStore:
             if cost is not None:
                 costs = usage["costs"]
                 costs[currency] = costs.get(currency, 0.0) + cost
+            elif not unknown:
+                usage["unpriced"] = usage.get("unpriced", 0) + 1
             usage["unknown"] += int(unknown)
+            # A cancelled reservation is not a dispatch. Publish this timestamp only on settlement.
+            self._set(db, "wiki_last_" + stage, iso(started))
             self._set(db, key, budget)
 
-    def _record_failure(self, db, stamp, error, code, *, stage, backoff, http=None, request=""):
+    def _note_error(self, db, stage, stamp, error, code, *, session=False):
+        # Preserve the pre-existing two-field summary for other clients. Keep just the
+        # latest failure per stage. No message, request body or session name is needed.
         self._set(db, "wiki_last_error", {"error": error, "code": code})
+        recent = self._meta(db, "wiki_recent_errors", {})
+        recent[stage or "scan"] = {"error": error, "at": iso(stamp), "session": session}
+        self._set(db, "wiki_recent_errors", recent)
+
+    def _record_failure(self, db, stamp, error, code, *, stage, backoff, http=None, request=""):
+        self._note_error(db, stage, stamp, error, code)
         if backoff:
             key = "wiki_backoff:" + stage if stage else "wiki_backoff"
             prior = self._meta(db, key, self._meta(db, "wiki_backoff", {}))
@@ -859,8 +979,17 @@ class WikiStore:
         with self.repo.core_transaction() as db:
             self._record_failure(db, stamp, error, code, stage=stage, backoff=backoff, http=http, request=request)
 
-    def success(self, stage):
+    def success(self, stage, recovered_at=None):
         with self.repo.core_transaction() as db:
+            recent = self._meta(db, "wiki_recent_errors", {})
+            failure = recent.get(stage)
+            if failure and recovered_at is not None and not failure.get("recovered_at"):
+                # A response for a different session cannot recover a quarantined one.
+                if not failure.get("session") or not db.execute(
+                    "SELECT 1 FROM wiki_session_work WHERE error=? LIMIT 1", (failure["error"],)
+                ).fetchone():
+                    failure["recovered_at"] = iso(recovered_at)
+                    self._set(db, "wiki_recent_errors", recent)
             # An old global cooldown has no stage information. Carry its remaining
             # deadline to the other stage only, then use separate records thereafter.
             legacy = self._meta(db, "wiki_backoff", {})

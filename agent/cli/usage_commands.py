@@ -64,9 +64,22 @@ def summary_text(summary: dict[str, Any], session: dict[str, int] | None = None)
             line += f"，约 {_money(entry['cost'], currency)}"
         lines.append(line)
     if summary["sources"]:
-        names = {"chat": "对话", "channel": "微信/QQ", "job": "定时任务", "memory": "记忆整理"}
+        names = {"chat": "对话", "channel": "微信/QQ", "job": "定时任务", "memory": "记忆整理", "wiki": "Wiki"}
         lines.append("来源：" + "，".join(f"{names.get(source, source)} {_tokens(tokens)}"
                                         for source, tokens in sorted(summary["sources"].items(), key=lambda item: -item[1])))
+    wiki = summary.get("wiki", {})
+    for stage, label in (("digest", "摘要"), ("merge", "合并"), ("supplement", "其中补合并")):
+        budget_row = summary.get("wiki_supplement") if stage == "supplement" else wiki.get(stage)
+        if not budget_row:
+            continue
+        costs = [f"{unit} {value:.6f}" for unit, value in sorted(budget_row["costs"].items())]
+        if budget_row["unknown"]:
+            costs.append(f"{budget_row['unknown']} 次计费未知")
+        if budget_row.get("unpriced"):
+            costs.append(f"{budget_row['unpriced']} 次有用量但未定价")
+        lines.append(" · ".join([f"Wiki {label} {budget_row['requests']} 次", *costs]))
+    if any(unit != currency for row in wiki.values() for unit in row["costs"]):
+        lines.append(f"Wiki 的其他币种费用单独列出，未计入 {currency} 总额和金额预算。")
     if session is not None and session["requests"]:
         lines.append(f"本会话：输入 {_tokens(session['prompt'])}，输出 {_tokens(session['completion'])}，"
                      f"{session['requests']} 次请求")

@@ -12,7 +12,8 @@ from typing import Any
 
 from agent.runtime import memory
 from agent.runtime.memory import CORE_FILES, MemoryStore, StandingSectionFull, default_memory_path
-from agent.runtime.memory_records import instant
+from agent.runtime.memory_proposals import evidence_date
+from agent.runtime.memory_records import instant, local_timestamp
 
 SAVED_LIMIT = 500
 _CORE_ORDER = ("user", "memory")
@@ -44,7 +45,7 @@ def memory_overview(*, history: bool = False) -> dict[str, Any]:
     saved = []
     records = store.record_store.list_records(status="" if history else "active", limit=5000)
     records = [record for record in records if record.record_id not in core_ids]
-    records.sort(key=lambda record: (record.valid_from or record.created_at, record.record_id), reverse=True)
+    records.sort(key=lambda record: (record.source_instant, record.record_id), reverse=True)
     for record in records[:SAVED_LIMIT]:
         recalls, reads, last_used = usage.get(record.record_id, (0, 0, ""))
         saved.append({
@@ -52,16 +53,17 @@ def memory_overview(*, history: bool = False) -> dict[str, Any]:
             "standing": record.metadata.get("standing") or "", "standing_shown": record.record_id in shown,
             "kind": record.kind, "status": record.status, "scope": str(record.metadata.get("scope") or "global"),
             "saved_by_astra": record.metadata.get("origin") == "memory_tool",
-            "created_at": record.valid_from or record.created_at, "valid_until": record.valid_until,
+            "created_at": local_timestamp(record.last_confirmed_at),
+            "valid_until": local_timestamp(record.valid_until),
             "supersedes": record.supersedes_id, "source_session": record.source_session_id,
-            "uses": recalls + reads, "last_used_at": last_used,
+            "uses": recalls + reads, "last_used_at": local_timestamp(last_used),
         })
     proposals = [{"id": item["id"], "action": item.get("action", ""), "summary": item.get("summary", ""),
                   "content": item.get("content", ""), "previous": item.get("previous", ""),
                   "memory_id": item.get("memory_id", ""), "reason": item.get("reason", ""),
                   **({"standing": item["standing"], "previous_standing": item.get("previous_standing", "")}
                      if item.get("action") == "standing" else {}),
-                  "evidence": [{"date": ref.get("date", ""), "text": ref.get("text", "")} for ref in item.get("evidence", [])]}
+                  "evidence": [{"date": evidence_date(ref), "text": ref.get("text", "")} for ref in item.get("evidence", [])]}
                  for item in store.record_store.proposals()]
     return {"core": core, "critical": critical, "standing_usage": standing_usage, "saved": saved, "proposals": proposals}
 

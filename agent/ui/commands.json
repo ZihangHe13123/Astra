@@ -458,6 +458,7 @@
         "description": "drop proposed memory changes · <n|all>",
         "completion": "/memory dismiss "
       },
+      {"command": "diagnostics", "description": "show local counts for memory, Wiki, skill reads and automatic reviews", "completion": "/memory diagnostics", "submitValue": "/memory diagnostics"},
       {"command": "wiki status", "description": "show Wiki models, permissions, limits and pending work", "completion": "/memory wiki status", "submitValue": "/memory wiki status"},
       {"command": "wiki pages", "description": "list Wiki pages and their IDs", "completion": "/memory wiki pages", "submitValue": "/memory wiki pages"},
       {"command": "wiki show", "description": "read a Wiki page and its sources · <page-id>", "completion": "/memory wiki show ", "argsRequired": true},

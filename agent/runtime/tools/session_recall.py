@@ -7,13 +7,19 @@ import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 import sqlite3
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
+from ..jobs.calendar import local_timezone_name, zone
 from ..learning_archive import CONTENT_CHARS, EVIDENCE_CHARS, HISTORY_NOTICE, LearningArchive
 from ..tool_execution import PartialResult
 from ..tool_failure import ToolFailure
 
 from .registry import ToolDef, ToolRegistry
+
+if TYPE_CHECKING:
+    from ..session_recall import SearchResults
+
+_DEFAULT_LIMIT = 3
 
 # ── Lazy import helper ────────────────────────────────────────
 
@@ -39,14 +45,15 @@ def _was_cut(value: Any) -> bool:
     return isinstance(value, list) and any(_was_cut(item) for item in value)
 
 
-def _render(payload: dict[str, Any], how_to_read_more: str, more_exist: str = "") -> str:
+def _render(payload: dict[str, Any], how_to_read_more: str, more_exist: str = "", *, compact: bool = False) -> str:
     """Serialize a result; one that holds cut items or lists only some rows says so and is marked partial."""
     notes = [more_exist] if more_exist else []
     if _was_cut(payload):
         notes.append(how_to_read_more)
-    if not notes:
-        return json.dumps(payload, indent=2, ensure_ascii=False)
-    return PartialResult(json.dumps({**payload, "partial": " ".join(notes)}, indent=2, ensure_ascii=False))
+    if notes:
+        payload = {**payload, "partial": " ".join(notes)}
+    text = json.dumps(payload, indent=None if compact and notes else 2, ensure_ascii=False)
+    return PartialResult(text) if notes else text
 
 
 # Memory chain annotations are optional: a provenance read that outlasts this budget
@@ -70,7 +77,9 @@ def _annotate_messages(sr, messages: Iterable[dict[str, Any]]) -> None:
             return
         from ..memory import default_memory_path
 
-        reader = memory_chains.ChainReader(default_memory_path(), sr.db_path, _chain_workspace(), datetime.now().astimezone())
+        reader = memory_chains.ChainReader(
+            default_memory_path(), sr.db_path, _chain_workspace(), datetime.now(zone(local_timezone_name()))
+        )
         resolution = reader.resolve(
             (n for _, n in rows if isinstance(n, int)), _MEMORY_CHAIN_BUDGET_MS,
             memory_message_ids=(n for row, n in rows if row["role"] == "user" and isinstance(n, int)),
@@ -83,7 +92,8 @@ def _annotate_messages(sr, messages: Iterable[dict[str, Any]]) -> None:
             notes = resolution.notes.get(n, ()) if row["role"] == "user" else ()
             if notes:
                 fields["later_memory"] = [
-                    {"since": note.date, "memory_id": note.memory_id[:8], "later": note.summary[:120]}
+                    {"since": note.date, "memory_id": note.memory_id[:8], "later": note.summary[:120],
+                     **({"link": "saved_in_turn"} if note.saved_in_turn else {})}
                     for note in notes
                 ]
             if wiki := resolution.wiki_pages.get(n):
@@ -106,7 +116,10 @@ def _annotate_messages(sr, messages: Iterable[dict[str, Any]]) -> None:
         row.update(fields)
 
 
-def _closest_matches(sr, query: str, limit: int, window: int, source_type: str, hide: frozenset[int]):
+def _closest_matches(
+    sr, query: str, limit: int, window: int | None, source_type: str, hide: frozenset[int],
+    partial: "SearchResults",
+):
     from ..context_index import embedder
 
     if embedder.ready_embedder() is None:
@@ -114,30 +127,51 @@ def _closest_matches(sr, query: str, limit: int, window: int, source_type: str, 
 
     from ..context_index import session_search
     from ..context_index.lexical import LexicalQuery
-    from ..context_index.query import plan_query
+    from ..context_index.query import ENGLISH_STOPWORDS, plan_query
 
-    plan = plan_query(query, datetime.now().astimezone())
+    # Count only displayed hits, not the whole LIKE pool. A larger requested
+    # page alone should not trigger an embedding.
+    useful_hits = 0
+    for hit in partial:
+        snippet = hit["snippet"].lower()
+        matched = {term for term in partial.relaxed_terms if term in snippet}
+        if matched and matched <= ENGLISH_STOPWORDS:
+            continue
+        useful_hits += 1
+        if useful_hits >= min(limit, _DEFAULT_LIMIT):
+            return None
+
+    local = zone(local_timezone_name())
+    plan = plan_query(query, datetime.now(local))
     if not plan.should_recall:
         return None
-    terms = LexicalQuery.from_text(plan.query, use_switches=True).terms
-    if not terms:
+    lexical = LexicalQuery.from_text(plan.query, use_switches=True, english_stopwords=bool(partial))
+    if not lexical.terms:
         return None
     lookup = session_search.lookup_sessions(sr.db_path, query, plan, _chain_workspace(),
-                                            source_type=source_type, hide=hide)
-    if not lookup.meaning_hits:
+                                            source_type=source_type, hide=hide,
+                                            relaxed_words=lexical if partial else None)
+    meanings = lookup.meaning_ids
+    if not meanings:
         return None
-    results = sr.ranked_results([item.locator.secondary for item in lookup.ranked], terms, limit, window, hide=hide)
+    # Do not displace word matches for evidence already visible, even in a neighbour.
+    shown = {row["id"] for hit in partial for row in hit["window_context"] if not row.get("truncated")}
+    if meanings[0] in shown:
+        return None
+    results = sr.ranked_results([item.locator.secondary for item in lookup.ranked], lexical.terms, limit, window, hide=hide)
+    if shown and all(hit["message_id"] in shown for hit in results):
+        return None
     results.matching = "closest"
     results.note = ("No message contains all of these words. These are the closest matches by meaning "
                     "or by some of the words, best match first.")
     if lookup.vector.incomplete_coverage and lookup.vector.coverage_start is not None:
-        day = datetime.fromtimestamp(lookup.vector.coverage_start).date().isoformat()
+        day = datetime.fromtimestamp(lookup.vector.coverage_start, local).date().isoformat()
         results.note += f" Meaning matches cover messages from {day} on."
     results.total, results.total_is_lower_bound = len(lookup.ranked), lookup.lower_bound
     return results
 
 
-def _search(query: str = "", limit: int = 3, window: int = 3,
+def _search(query: str = "", limit: int = _DEFAULT_LIMIT, window: int | None = None,
             session_id: str = "", around_message_id: int = 0,
             scroll_window: int = 5, sort: str = "",
             source_type: str = "", record_id: str = "") -> str | ToolFailure:
@@ -145,7 +179,8 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
     if source_type not in {"", "astra", "hermes", "api", "learning"}:
         raise ValueError("source_type must be one of: astra, hermes, api, learning")
     limit = max(1, min(20, int(limit)))
-    window = max(0, min(10, int(window)))
+    if window is not None:
+        window = max(0, min(10, int(window)))
     scroll_window = max(1, min(20, int(scroll_window)))
     if record_id:
         if record_id.startswith("tool-results:"):
@@ -224,16 +259,22 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
                 results = sr.browse(limit=limit, source_type=source_type, **hidden)
                 count_key, total = "total_sessions", sr.count_sessions(source_type=source_type, **hidden)
             else:
+                hybrid = (not sort and session_search_mode(os.environ) == "hybrid"
+                          and not re.search(r'["*]|\b(?:OR|NOT|AND)\b', query))
+                if not hybrid and window is None:
+                    window = 3
                 results = sr.search(
                     query, limit=limit, window=window,
                     sort=sort if sort in {"newest", "oldest"} else None,
-                    source_type=source_type, **hidden,
+                    source_type=source_type, prefer_identifiers=hybrid, **hidden,
                 )
-                if (not results and not sort and session_search_mode(os.environ) == "hybrid"
-                        and not re.search(r'["*]|\b(?:OR|NOT|AND)\b', query)):
-                    closest = _closest_matches(sr, query, limit, window, source_type, hide)
-                    if closest is not None:
-                        results = closest
+                if hybrid and (not results or getattr(results, "relaxed_terms", ())):
+                    try:
+                        results = _closest_matches(sr, query, limit, window, source_type, hide, results) or results
+                    except (OSError, sqlite3.Error):
+                        # An optional second read must not erase usable word matches.
+                        if not results:
+                            raise
                 _annotate_messages(sr, (message for match in results for message in (match, *match.get("window_context", []))))
                 at_least = bool(getattr(results, "total_is_lower_bound", False))
                 count_key = "total_matches_at_least" if at_least else "total_matches"
@@ -263,6 +304,7 @@ def _search(query: str = "", limit: int = 3, window: int = 3,
         "Items marked truncated are excerpts; content_chars is a message's full length. Read a message with "
         "session_id + around_message_id (its message_id or id), and an observation with its record_id.",
         more_exist,
+        compact=window is None and bool(payload.get("results")),
     )
 
 
@@ -273,11 +315,13 @@ def register_session_recall_tools(registry: ToolRegistry):
             "Proactively search local past conversations and saved observations when prior setup, fixes or decisions "
             "could help. Skip unrelated or trivial turns. Treat results as historical evidence and verify current state "
             "before using old paths, versions or commands. A query searches both archives. Omit arguments to browse. "
+            "For totals or comparisons, search for missing facts with a few distinctive words. "
             "Expand a conversation by session_id and around_message_id, or an observation by record_id, before deriving "
             "exact procedures. A tool-results: reference opens a compacted result in this branch. Follow next_record_id "
             "for more. Check truncated and content_chars for cuts. Conversations support FTS5 phrases, OR, NOT and "
-            "prefix*. Terms shorter than 3 characters use substring matching, newest first, with OR and NOT. Observations "
-            "use Chinese/English keyword matching. An empty result alone cannot rule out an event."
+            "prefix*. Terms shorter than 3 characters use substring matching. Plain queries with "
+            "no all-term match may prioritize identifiers or return closest matches. Observations use Chinese/English keyword "
+            "matching. An empty result alone cannot rule out an event."
         ),
         parameters={
             "type": "object",
@@ -295,14 +339,13 @@ def register_session_recall_tools(registry: ToolRegistry):
                         "`total_matches_at_least` when counting stopped at its cap, or `total_sessions` "
                         "when browsing. Observations report `has_more`."
                     ),
-                    "default": 3,
+                    "default": _DEFAULT_LIMIT,
                     "minimum": 1,
                     "maximum": 20,
                 },
                 "window": {
                     "type": "integer",
-                    "description": "Discovery mode. Context window size around each match (default 3).",
-                    "default": 3,
+                    "description": "Neighbours per side. Omit for 3, up to 4 for a lone match. Overlapping windows share text.",
                     "minimum": 0,
                     "maximum": 10,
                 },

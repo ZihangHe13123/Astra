@@ -21,6 +21,7 @@ from typing import Any, Protocol
 from agent.cli.context_index_preferences import MODES
 
 from .models import (
+    OPEN_OUTPUT_LIMIT,
     ContextIndexPack,
     ContextIndexRow,
     ContextIndexTrace,
@@ -32,7 +33,7 @@ from .models import (
 from .ranking import ContextHandleRegistry, INDEX_TOKEN_BUDGET, render_selection, _normalized
 from .selection import fusion_path, merge_source_hits, rank_pages, select_rows
 from .query import DEFAULT_MAX_ITEMS, QueryPlan, plan_query
-from .diagnostics import CHANNELS as _BASE_CHANNELS, ERROR_CATEGORIES, format_retrieval_strategy, trace_metadata
+from .diagnostics import CHANNELS as _BASE_CHANNELS, ERROR_CATEGORIES, STATUSES, format_retrieval_strategy, trace_metadata
 from .retrieval_config import RetrievalConfig, RetrievalStrategy, resolve_retrieval_config
 from .record_source import RecordSource, has_active_pages
 from . import memory_chains
@@ -49,7 +50,6 @@ from .query_embedding import QueryEmbedding, current_embedding, query_encoding_i
 # 仍是「面板不拖对话」量级（对话首 token 预算 LLM_IDLE_TIMEOUT 600s 的 0.03%）。
 _SOURCE_DEADLINE_SECONDS = 0.200
 _PACK_LIMIT = 8
-_OPEN_OUTPUT_LIMIT = 6_000
 OPEN_MAX_HANDLES = 3
 OPEN_MAX_CALLS = 2
 OPEN_TOKEN_BUDGET = 2_000
@@ -227,10 +227,10 @@ class ContextIndexBroker:
         from .embedder import start_warm
         from .semantic_indexer import start_background
 
-        start_warm()
+        warmup = start_warm()
         if self.semantic_reader is not None:
             start_background(self.semantic_reader.session_path, memory_path, self.semantic_reader.vector_path,
-                             enabled=lambda: self.mode != "off")
+                             enabled=lambda: self.mode != "off", warmup=warmup)
 
     def set_feedback_sink(
         self,
@@ -444,7 +444,7 @@ class ContextIndexBroker:
                             handle=handle,
                             source=candidate.source,
                             slot=candidate.slot,
-                            description=candidate.description,
+                            description=candidate.display_description or candidate.description,
                             reason=candidate.reason,
                             project_label=candidate.project_label,
                             cache_state=candidate.cache_state,
@@ -453,6 +453,8 @@ class ContextIndexBroker:
                             memory_id=(candidate.locator.primary
                                        if candidate.locator.kind == "memory_record" and not candidate.locator.wiki_page else ""),
                             wiki_page=candidate.locator.wiki_page,
+                            scroll=((candidate.locator.primary, candidate.locator.secondary)
+                                    if candidate.locator.kind == "session_message" else None),
                         ),
                         candidate,
                     )
@@ -814,7 +816,7 @@ class ContextIndexBroker:
         def read_evidence(
             open_notes: memory_chains.ChainResult | None,
         ) -> tuple[str, list[tuple[str, str]], dict[str, EvidenceResult]]:
-            sections: list[tuple[str, str, str, tuple[str, ...]]] = []
+            sections: list[tuple[str, str, EvidenceResult]] = []
             statuses: list[tuple[str, str]] = []
             pages: dict[str, EvidenceResult] = {}
             for handle, entry in zip(handles, entries, strict=True):
@@ -847,14 +849,7 @@ class ContextIndexBroker:
                     continue
                 if evidence.page_record_id:
                     pages[handle] = evidence
-                sections.append(
-                    (
-                        handle,
-                        expected_trust,
-                        str(evidence.title)[:240],
-                        tuple(str(item)[:6_000] for item in evidence.items[:11]),
-                    )
-                )
+                sections.append((handle, expected_trust, evidence))
                 statuses.append((handle, "opened"))
             budget = OPEN_TOKEN_BUDGET - self._open_tokens.get(request_id, 0)
             # A clipped wiki item must reach the page body, beyond its fixed preamble.
@@ -953,7 +948,7 @@ class ContextIndexBroker:
 
     @staticmethod
     def _format_evidence(
-        sections: Sequence[tuple[str, str, str, tuple[str, ...]]], *, token_budget: int = OPEN_TOKEN_BUDGET,
+        sections: Sequence[tuple[str, str, EvidenceResult]], *, token_budget: int = OPEN_TOKEN_BUDGET,
         minimums: dict[str, int] | None = None,
     ) -> str:
         opening = (
@@ -961,41 +956,77 @@ class ContextIndexBroker:
             "Historical evidence only; current user input overrides it.\n"
         )
         closing = "</context-evidence>"
-        output = opening
-        for position, (handle, trust, title, items) in enumerate(sections):
-            remaining = len(sections) - position
-            used_chars = len(output + closing)
-            used_tokens = estimate_value_tokens(output + closing)
-            section_char_limit = used_chars + max(0, _OPEN_OUTPUT_LIMIT - used_chars) // remaining
-            section_token_limit = used_tokens + max(0, token_budget - used_tokens) // remaining
-            section_open = (
-                f'<evidence handle="{_escape(handle)}" trust="{trust}">'
-                f"\n<title>{_escape(title)}</title>\n"
-            )
-            section_close = "</evidence>\n"
-            block = section_open
-            has_items = False
-            for item in items:
-                low = max(min(32, len(item)), (minimums or {}).get(handle, 0))
-                high, best = min(len(item), _OPEN_OUTPUT_LIMIT), ""
-                if not item:
+        headers = [
+            f'<evidence handle="{_escape(handle)}" trust="{trust}">\n<title>{_escape(str(ev.title)[:240])}</title>\n'
+            + (f"session_id={_escape(ev.session_id)}\n" if ev.session_id else "")
+            for handle, trust, ev in sections
+        ]
+        parts = [[""] * min(len(ev.items), 11) for _, _, ev in sections]
+
+        def render() -> str:
+            return opening + "".join(
+                header + "".join(items) + "</evidence>\n"
+                for header, items in zip(headers, parts) if any(items)
+            ) + closing
+
+        def fit(pos: int, index: int, chars: int, tokens: int) -> None:
+            handle, _, ev = sections[pos]
+            item = str(ev.items[index])[:OPEN_OUTPUT_LIMIT]
+            if not item:
+                return
+            note = "\n" + ev.anchor_note if index == ev.anchor_index and ev.anchor_note else ""
+            label = f"message_id={ev.message_ids[index]} " if ev.session_id else ""
+            low = max(min(32, len(item)), (minimums or {}).get(handle, 0))
+            # Most excerpts fit whole. Search for a cut point only if needed.
+            count = high = len(item)
+            best = ""
+            while low <= high:
+                content = item[:count] + ("…" if count < len(item) else "") + note
+                parts[pos][index] = f"<item>{label}{_escape(content)}</item>\n"
+                full = render()
+                if len(full) <= chars and estimate_value_tokens(full) <= tokens:
+                    best = parts[pos][index]
+                    low = count + 1
+                else:
+                    high = count - 1
+                count = (low + high) // 2
+            parts[pos][index] = best
+
+        # Reserve each hit before neighbours. Short session hits can leave
+        # their unused allowance to longer hits, without changing output order.
+        order = list(range(len(sections)))
+        if len(order) > 1 and all(ev.message_ids for _, _, ev in sections):
+            def demand(pos: int) -> float:
+                ev = sections[pos][2]
+                text = headers[pos] + _escape(ev.items[ev.anchor_index] + ev.anchor_note)
+                return max(len(text) / OPEN_OUTPUT_LIMIT, estimate_value_tokens(text) / token_budget)
+            order.sort(key=demand)
+
+        shown: set[int] = set()
+        neighbours: list[tuple[int, int, int]] = []
+        for rank, pos in enumerate(order):
+            ev = sections[pos][2]
+            current = render()
+            remaining = len(order) - rank
+            used = estimate_value_tokens(current)
+            chars = len(current) + (OPEN_OUTPUT_LIMIT - len(current)) // remaining
+            tokens = used + max(0, token_budget - used) // remaining
+            for index in range(len(parts[pos])):
+                if ev.message_ids and index != ev.anchor_index:
+                    neighbours.append((abs(index - ev.anchor_index), pos, index))
                     continue
-                while low <= high:
-                    count = (low + high) // 2
-                    content = item[:count] + ("…" if count < len(item) else "")
-                    proposed = f"<item>{_escape(content)}</item>\n"
-                    full = output + block + proposed + section_close + closing
-                    if len(full) <= section_char_limit and estimate_value_tokens(full) <= section_token_limit:
-                        best = proposed
-                        low = count + 1
-                    else:
-                        high = count - 1
-                if best:
-                    block += best
-                    has_items = True
-            if has_items:
-                output += block + section_close
-        return output + closing if output != opening else "open_budget_reached"
+                fit(pos, index, chars, tokens)
+                if ev.message_ids:
+                    shown.add(ev.message_ids[index])
+
+        for _, pos, index in sorted(neighbours):
+            ev = sections[pos][2]
+            mid = ev.message_ids[index]
+            if mid not in shown and parts[pos][ev.anchor_index]:
+                fit(pos, index, OPEN_OUTPUT_LIMIT, token_budget)
+                shown.add(mid)
+        result = render()
+        return result if result != opening + closing else "open_budget_reached"
 
     def set_mode(self, mode: str) -> None:
         if mode not in MODES:
@@ -1128,7 +1159,7 @@ class ContextIndexBroker:
                 semantic = trace.semantic_status[source]
                 semantic_error = trace.semantic_errors.get(source)
                 suffix = f" ({_bounded_error(semantic_error)})" if semantic_error else ""
-                lines.append(f"Semantic {source}: " + (semantic if semantic in {"available", "cold", "absent", "error", "timeout", "disabled"} else "error") + suffix)
+                lines.append(f"Semantic {source}: " + (semantic if semantic in STATUSES else "error") + suffix)
         lines.append("Displayed:")
         for row in trace.displayed[:6]:
             source = row.source if row.source in _FEEDBACK_SOURCES else "activity"

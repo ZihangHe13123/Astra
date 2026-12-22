@@ -10,7 +10,7 @@ from agent.runtime.hooks import HookRegistry
 from agent.runtime.project_instructions import ProjectInstructions
 from agent.runtime.react import ReActAgent
 from agent.runtime.skills import SkillStore
-from agent.runtime.tools.registry import ToolRegistry
+from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
 
 def test_project_instructions_layer_agents_and_match_path_rules(tmp_path):
@@ -53,6 +53,44 @@ def test_project_instruction_budget_is_bounded(tmp_path):
     (tmp_path / "AGENTS.md").write_text("X" * 10_000, encoding="utf-8")
     instructions = ProjectInstructions(tmp_path, max_bytes=256, trusted=True)
     assert len(instructions.base_prompt.encode("utf-8")) < 512
+
+
+def test_shell_result_survives_compound_home_cd(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "AGENTS.md").write_text("home project rule", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    registry = ToolRegistry()
+    registry.register(ToolDef(
+        "execute_shell", "Fixture for a completed shell call",
+        {"type": "object", "properties": {"command": {"type": "string"}}},
+        lambda command: "shell completed",
+    ))
+    agent = ReActAgent("agent", SimpleNamespace(config=SimpleNamespace(model="test")), registry)
+    guidance = ProjectInstructions(tmp_path, trusted=True)
+    agent._project_instructions = guidance
+
+    event = asyncio.run(agent._execute_tool_call({
+        "id": "shell-1", "name": "execute_shell", "arguments": '{"command":"cd ~; pwd"}',
+    }))
+
+    assert event["error"] == ""
+    assert event["output"] == "shell completed"
+    assert "home project rule" in guidance.discovered_prompt
+
+
+def test_worker_path_hints_preserve_quoted_semicolon_and_skip_unknown_home(tmp_path):
+    nested = tmp_path / "pkg;tools"
+    nested.mkdir()
+    (nested / "AGENTS.md").write_text("package rule", encoding="utf-8")
+    guidance = ProjectInstructions(tmp_path, trusted=True)
+    result = guidance.discover_tool_call({
+        "command": 'pushd "pkg;tools"; pwd',
+        "paths": ["~astra-nonexistent-project-hint/file"],
+    })
+    assert "package rule" in result
 
 
 def test_active_skill_contract_reloads_current_skill_file(tmp_path):

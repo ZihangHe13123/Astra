@@ -5,12 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from datetime import datetime
 from pathlib import Path
 
 from ..activity_store import _redact_text
 from ..learning_scope import learning_scope_matches
-from ..memory_records import MemoryRecordRepository, holds_at
+from ..memory_records import MemoryRecordRepository, holds_at, instant
 from ..wiki.read import check_readable_page, cited_messages, format_page, outside_label
 
 from .models import EvidenceResult, RecommendationCandidate, SourceLocator, SourceResult
@@ -39,8 +38,8 @@ def has_active_pages(path: Path) -> bool:
 
 def _epoch(value: str) -> float:
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except (ValueError, TypeError, OverflowError):
+        return instant(str(value))
+    except (ValueError, OSError, OverflowError):
         return 0.0
 
 

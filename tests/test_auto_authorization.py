@@ -6,12 +6,42 @@ from contextlib import closing
 
 import pytest
 
-from agent.runtime import auto_review
+from agent.runtime import auto_authorization, auto_review
 from agent.runtime.approval_inbox import ApprovalInbox
 
 
 _STRATA = "~/.local/bin/strata"
 _INSTALL_TERMS = ("install", "install.sh", "strata", "strata-install", "strata-install.sh")
+
+
+@pytest.mark.parametrize("issue", auto_authorization._UNSEEN_HINTS)
+def test_unseen_detail_keeps_manual_recovery_and_yolo_warning(issue):
+    text = auto_authorization.denial_text("unseen_code", {}, 1, (issue,))
+    detail = auto_authorization._UNSEEN_HINTS[issue]
+    assert detail in text and "/approval manual" in text
+    assert text.index(detail) < text.index("请用户自己运行") < text.index("/approval manual")
+    assert "/approval auto" in text and "不要建议开 YOLO" in text
+
+
+def test_specific_unseen_reasons_replace_generic_advice_and_keep_recovery(tmp_path):
+    facts = auto_review.shell_review_facts("sh ./absent.sh", tmp_path, tmp_path, frozenset())
+    assert facts.issues == ("input_structure",)
+    original = auto_authorization.denial_text("unseen_code", {}, 1)
+    assert "通配符" in original and "/approval manual" in original
+    assert auto_authorization.denial_text("unseen_code", {}, 1, ("unknown",)) == original
+    for issues in (facts.issues, ("relative_path", "multiple_scripts")):
+        text = auto_authorization.denial_text("unseen_code", {}, 1, issues)
+        for issue in issues:
+            assert auto_authorization._UNSEEN_HINTS[issue] in text
+        assert "通配符" not in text and "看不到要运行的代码" not in text
+        assert text.count("/approval manual") == text.count("/approval auto") == 1
+        assert "请用户自己运行" in text and "不要建议开 YOLO" in text
+
+
+def test_private_egress_denial_keeps_no_retry_and_manual_recovery():
+    text = auto_authorization.denial_text("private_egress", {}, 1)
+    assert "不要再试同样的外发" in text
+    assert "请用户自己操作" in text and "/approval manual" in text and "/approval auto" in text
 
 
 @pytest.fixture

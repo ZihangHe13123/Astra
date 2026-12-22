@@ -64,7 +64,7 @@ export function checkedCommand(value: unknown): Record<string, any> {
   };
   if (!Object.hasOwn(fields, c.type)) throw new Error("Unsupported command");
   const allowed = ["type", ...fields[c.type], ...(["response_regenerate", "response_select"].includes(c.type) ? ["revision"] : []), ...(c.type === "response_regenerate" ? ["source_ref"] : []), ...(c.type === "refresh_models" ? ["provider_id", "force"] : []),
-    ...(c.type === "user_question_response" ? ["answers"] : []),
+    ...(c.type === "user_question_response" ? ["answers", "move_id"] : []),
     ...(c.type === "user_question_editing" ? ["editing"] : [])];
   if (Object.keys(c).some(key => !allowed.includes(key))) throw new Error("Unexpected command field");
   for (const field of fields[c.type]) checkedString(c[field], field);

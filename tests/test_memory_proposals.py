@@ -22,6 +22,7 @@ from agent.runtime.memory_proposals import (
     FOLLOW_UP_SECONDS, IDLE_SECONDS, ConsolidationResult, ConsolidationScheduler, consolidate,
 )
 from agent.runtime.session_recall import SessionRecall
+from agent.runtime.time_utils import user_zone
 from agent.runtime.usage import UsageLedger, install_usage_ledger, installed_usage_ledger, report_usage
 
 
@@ -138,7 +139,7 @@ def test_proposal_listing_annotates_the_evidence_date(tmp_path):
     listing, error = execute_memory_command(store, ["proposals"], session_id="s")
 
     assert not error
-    assert f"前端项目用 pnpm（据 {evidence.astimezone():%m-%d} 的消息）" in listing
+    assert f"前端项目用 pnpm（据 {evidence.astimezone(user_zone()):%m-%d} 的消息）" in listing
 
 
 def test_future_evidence_is_capped_at_acceptance(tmp_path):

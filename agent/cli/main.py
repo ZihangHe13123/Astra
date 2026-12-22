@@ -22,6 +22,7 @@ from ..core.msg import Msg
 from ..core.bus import MessageBus
 from ..runtime.llm import LLMClient, LLMConfig
 from ..runtime.react import ReActAgent
+from ..runtime.interrupted_batch import recover_tool_batch
 from ..runtime.harness import build_health_report
 from ..runtime.mcp import initialize_mcp_tools
 from ..runtime.tracing import configure_tracing
@@ -208,7 +209,7 @@ async def cli_loop(bus: MessageBus, agent: ReActAgent):
             run = agent.task_store.start_run(
                 msg.metadata.get("request_id") or msg.id,
                 raw,
-                session_id=Path(agent.context.session_path).stem if agent.context.session_path else "",
+                session_id=agent.context.session_scope if agent.context.session_path else "",
                 model=agent.llm.config.model,
             )
             task_id = run["id"]
@@ -478,6 +479,7 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
                 agent.end_session("session_switch")
                 agent.reset_conversation()
                 agent.context.adopt_session(candidate)
+                recover_tool_batch(agent.context, agent.task_store)
                 notice = conversation_folder.apply_decision(agent.context, decision)
                 agent.begin_session()
 
@@ -544,6 +546,8 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
                 parts[1:],
                 session_id=Path(agent.context.session_path).stem or "default",
                 retainer=agent.memory_retainer,
+                skill_store=agent.skill_store if arg.lower() == "diagnostics" else None,
+                workspace=agent._source_tracking_workdir() if arg.lower() == "diagnostics" else None,
             )
             print(f"  {error or output}\n")
 
@@ -672,7 +676,7 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
             print("  Usage: /resume <task-id>\n")
         else:
             task = agent.task_store.get_task(arg)
-            current_session = Path(agent.context.session_path).stem if agent.context.session_path else ""
+            current_session = agent.context.session_scope if agent.context.session_path else ""
             if task is None:
                 print(f"  Unknown task: {arg}\n")
             elif task.get("session_id") and task["session_id"] != current_session:
@@ -689,7 +693,8 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
                         f"Original task: {resumed['input_text']}"
                     )
                     msg = Msg(sender="user", role="user", content=build_user_message_content(prompt))
-                    msg.metadata.update({"request_id": resumed["request_id"], "task_id": resumed["id"]})
+                    msg.metadata.update({"request_id": resumed["request_id"], "task_id": resumed["id"],
+                                         "skip_skill_evidence": True})
                     print(f"  Resuming task {arg} from checkpoint.\n")
                     return msg
 
@@ -910,7 +915,7 @@ async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str)
         tools, skill_store,
         workspace=lambda: agent_holder["agent"]._source_tracking_workdir() if agent_holder else Path.cwd(),
         learning_getter=lambda: agent_holder["agent"]._learning_store,
-        messages=lambda: list(agent_holder["agent"].context.messages) if agent_holder else [],
+        context_getter=lambda: agent_holder["agent"].context if agent_holder else None,
         session_id=lambda: Path(agent_holder["agent"].context.session_path).stem if agent_holder else "default",
     )
     register_session_recall_tools(tools)
@@ -1011,7 +1016,22 @@ async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str)
     agent.context.set_session(str(initial_session_path))
     bus.register(agent)
 
-    restored = agent.context.load()
+    # Opening a busy session must not advance its lifecycle journal. Only
+    # hold a lease while loading and repairing, never for the CLI lifetime.
+    from agent.ui.session_ownership import claim_session, SessionLeaseUnavailable
+    try:
+        opening_lease = claim_session(initial_session_path)
+    except SessionLeaseUnavailable:
+        restored = agent.context.load(readonly=True)
+        # Preserve the read boundary so later saves detect the owner's edits.
+        if restored and agent.context._session_store is not None:
+            agent.context._session_store.observe_staged_load()
+    else:
+        try:
+            restored = agent.context.load()
+            recover_tool_batch(agent.context, task_store)
+        finally:
+            del opening_lease
     notice = conversation_folder.apply_decision(agent.context, folder_decision)
     if notice:
         print(f"  \033[90m{notice}\033[0m\n")

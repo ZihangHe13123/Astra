@@ -44,6 +44,41 @@ export function completeApprovalDraft(value: unknown, maxUnits = Infinity): valu
 }
 type Card = { choices?: readonly string[]; consequential?: string; draft?: ApprovalDraft | null; [key: string]: unknown };
 
+export function exactMcpRequired(card: object): boolean {
+  return "kind" in card && card.kind === "mcp_side_effect" && "consequential" in card && !!card.consequential;
+}
+
+/** A recovered card can lose fields. Validate again, never reserialize the values for display. */
+export function mcpDisclosure(card: object) {
+  if (!("kind" in card) || card.kind !== "mcp_side_effect") return;
+  const request = card as Card;
+  const items = request.exact_arguments;
+  const incomplete = { complete: false, body: "", lines: ["有参数没有完整显示"] };
+  if (request.arguments_complete !== true || request.risk === "secret" || !Array.isArray(items) || items.length > 50) return incomplete;
+  const body = typeof request.draft?.text === "string" ? request.draft.text : "";
+  const names = new Set<string>();
+  const lines = [`全部参数（${items.length} 项）`];
+  let chars = 0;
+  for (const item of items) {
+    if (!item || typeof item !== "object" || Object.keys(item).length !== 2) return incomplete;
+    const { name, value } = item;
+    if (typeof name !== "string" || typeof value !== "string" || names.has(name) ||
+        Array.from(name).length > 120 || (chars += Array.from(name).length + Array.from(value).length) > 8000 ||
+        /[\u2028\u2029]/u.test(name + value) || escapeApprovalDisplayText(name) !== name ||
+        escapeApprovalDisplayText(value) !== value) return incomplete;
+    names.add(name);
+    try {
+      const same = JSON.parse(value) === body && !!body;
+      lines.push(`${name} = ${same ? `见上方正文（${Array.from(body).length} 字）` : value}`);
+    } catch { return incomplete; }
+  }
+  if (request.arguments && typeof request.arguments === "object") {
+    const preview = Object.keys(request.arguments);
+    if (preview.length !== names.size || preview.some(k => !names.has(k))) return incomplete;
+  }
+  return { complete: true, body, lines };
+}
+
 const saveAsLabels = { source: "源文档", directory: "保存到", filename: "文件名" } as const;
 
 /** Undefined for a different kind of card; empty when Save As disclosure is incomplete. */
@@ -77,12 +112,17 @@ export function nativeNetworkDisclosure(card: object): string[] | undefined {
 }
 
 export function needsApprovalDisclosure(card: object | undefined): boolean {
-  return !!card && ("guard_summary" in card || "draft" in card || saveAsIntentFacts(card) !== undefined ||
+  return !!card && (exactMcpRequired(card) || "guard_summary" in card || "draft" in card || saveAsIntentFacts(card) !== undefined ||
     nativeNetworkDisclosure(card) !== undefined);
 }
 
 /** The answers a card shows, in order; an old request without choices keeps the three it always had. */
 export function approvalChoices(card: Card): ApprovalChoice[] {
+  if (exactMcpRequired(card)) {
+    const disclosure = mcpDisclosure(card);
+    const once = card.choices === undefined || Array.isArray(card.choices) && card.choices.includes("once");
+    return once && disclosure?.complete && (card.body_required === false || disclosure.body) ? ["once", "deny"] : ["deny"];
+  }
   if (card.kind === "native_network") {
     if (!nativeNetworkDisclosure(card)?.length || !Array.isArray(card.choices)) return ["deny"];
     const scopes: ApprovalChoice[] = "guard_summary" in card || card.consequential ? ["once"] : ["once", "task", "session"];
@@ -106,7 +146,7 @@ export function approvalChoices(card: Card): ApprovalChoice[] {
 export function approvalChoiceLabel(choice: string, card: Card): string {
   if (choice === "session" && card.kind === "computer_write") return "允许此窗口，最多 2 分钟";
   if (choice === "session" && card.kind === "computer_foreground_takeover") return "借用此窗口，最多 2 分钟";
-  if ("draft" in card) {
+  if (card.kind === "mcp_side_effect" ? !!card.draft?.text : "draft" in card) {
     if (choice === "once") return "发送";
     if (choice === "deny") return "丢弃";
   }

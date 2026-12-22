@@ -383,3 +383,22 @@ test("a sent file's name keeps no folders or control characters, and stays short
   const long = uploadName("x".repeat(300) + ".pdf");
   assert.equal(long.length, 120); assert.ok(long.endsWith(".pdf"));
 });
+
+test("paired phone receives the exact move question and returns a label with the displayed offer identity", async () => {
+  const { devices, gateway, base, calls } = await setup();
+  try {
+    const { client, token } = await pairedClient(devices, base);
+    const stream = listen(client, token);
+    await until(() => stream.seen.length === 1, "ready");
+    const card = { type: "user_question_request", request_id: "q", move_id: "one", from_workspace: "/a/same",
+      questions: [{ id: "folder", question: "Switch?", multi_select: false,
+        options: [{ label: "B", move_to: "/b/two  spaces/same" }, { label: "C", move_to: "/c/same" }, { label: "stay" }] }] };
+    gateway.publish({ runtime: "w", revision: 3, event: card });
+    await until(() => stream.seen.length === 2, "question");
+    assert.deepEqual(stream.seen[1].data.event, card);
+    const reply = { type: "user_question_response", request_id: "q", move_id: "one", answers: [{ id: "folder", selected: ["B"] }] };
+    await client.invoke(token, "send", ["w", reply]);
+    assert.deepEqual(calls.at(-1)?.args, ["w", reply]);
+    stream.stop(); await stream.done;
+  } finally { await gateway.dispose(); }
+});

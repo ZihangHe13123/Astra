@@ -14,12 +14,16 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import PurePath
 from typing import Any
 
+import regex
+
 from ..computer_text import contains_credentials
+from ..unicode_guard import emoji_sequences, find_hidden_unicode
 
 LABELS = {"pay": "付款", "send": "发送", "delete": "删除", "publish": "发布"}
 
@@ -52,6 +56,12 @@ _PUBLISH_SUBCOMMANDS = {
 _WRAPPERS = {"sudo", "env", "time", "nohup", "nice", "command", "exec", "xargs", "doas"}
 
 
+_WRITES = {"email", "mail", "message", "dm", "notify", "reply", "comment", "tweet"}  # verbs that are themselves a message
+_HIDDEN_WORDS = {"token", "secret", "password", "passwd", "credential", "credentials", "cookie", "auth"}
+_HIDDEN_PARTS = ("api_key", "apikey", "access_key", "private_key")
+MAX_EXACT_ITEMS, MAX_EXACT_CHARS = 50, 8_000
+
+
 def label_category(text: str) -> str:
     """The category a button or link's visible name says it has, or ""."""
     for category, pattern in _LABEL_PATTERNS:
@@ -79,6 +89,7 @@ class ToolConsequence:
     artifact: bool = False
     # None for RPC-style operations; an HTTP route can have zero or more explicit bindings.
     path_names: frozenset[str] | None = None
+    message: bool = True  # What goes out is a text someone reads, so the card must show that text.
 
     @property
     def sends_content(self) -> bool:
@@ -97,7 +108,7 @@ def _http_operation(method: str, resource: str) -> ToolConsequence:
         return ToolConsequence("delete")
     obj = words[-1]  # /email-drafts is a draft resource, unlike /drafts/{id}/send.
     if obj in _ARTIFACT_RESOURCES | _ARTIFACT_ACTIONS:
-        return ToolConsequence("send" if obj in {"file", "files", "upload", "uploads"} else "publish", True, path_names)
+        return ToolConsequence("send" if obj in {"file", "files", "upload", "uploads"} else "publish", True, path_names, message=False)
     if obj in _MESSAGE_RESOURCES or obj in _VERBS["send"] | {"post", "publish"}:
         return ToolConsequence("publish" if obj in {"post", "posts", "tweet", "tweets", "publish"} else "send", path_names=path_names)
     return ToolConsequence()  # HTTP POST alone is not evidence of a message, or of read-only access.
@@ -143,7 +154,8 @@ def classify_mcp_operation(name: str, server: str = "") -> ToolConsequence:
         return ToolConsequence("publish" if objects & {"post", "posts", "tweet", "tweets"} else "send")
     category = next((k for k, verbs in _VERBS.items() if verb in verbs), "")
     artifact = verb in _ARTIFACT_ACTIONS or verb in {"send", "publish"} and bool(objects & _ARTIFACT_RESOURCES)
-    return ToolConsequence(category, artifact and not bool(objects & _MESSAGE_RESOURCES))
+    message = verb in _WRITES or not objects or bool(objects & (_MESSAGE_RESOURCES | {"sms", "dm", "text"}))
+    return ToolConsequence(category, artifact and not bool(objects & _MESSAGE_RESOURCES), message=message)
 
 
 def tool_category(name: str) -> str:
@@ -326,11 +338,108 @@ def complete_approval_draft(value: object) -> bool:
                 for key, item in value.items()))
 
 
+def exact_text(value: object) -> str:
+    """A value as it is sent: JSON, so 980 and "980" differ and nested values stay visible."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _hidden(text: str) -> set[str]:
+    """Formatting characters must not rearrange the approval text."""
+    found = {chr(hit.codepoint) for hit in find_hidden_unicode(text)}
+    return found | {c for c in set(text) if unicodedata.category(c) in {"Cc", "Zl", "Zp", "Cs", "Co", "Cn"}
+                    or unicodedata.category(c) == "Cf" and c != "\u200d"}
+
+
+def shown_text(value: object) -> str:
+    """Keep the exact JSON encoding, escaping only invisible characters outside whole emoji."""
+    text = exact_text(value)
+    hidden = _hidden(text)
+    if not hidden:
+        return text
+    escapes = {ord(c): json.dumps(c, ensure_ascii=True)[1:-1] for c in hidden}
+    return "".join(g if g in emoji_sequences() else g.translate(escapes) for g in regex.findall(r"\X", text))
+
+
+def _private_name(name: str) -> bool:
+    words = _name_words(name)
+    return bool(_HIDDEN_WORDS.intersection(words)) or any(k in "_".join(words) for k in _HIDDEN_PARTS)
+
+
+def _private_field(value: object) -> bool:
+    if isinstance(value, dict):
+        return any(not isinstance(k, str) or _private_name(k) or _private_field(v) for k, v in value.items())
+    return isinstance(value, (list, tuple)) and any(_private_field(v) for v in value)
+
+
+def exact_arguments(args: Mapping[str, Any], *, secret: bool = False) -> dict[str, Any]:
+    """Build the list from the call, never from the clipped string previews."""
+    items: list[dict[str, str]] = []
+    whole, used = not secret and len(args) <= MAX_EXACT_ITEMS, 0
+    for name, value in args.items():
+        if len(items) == MAX_EXACT_ITEMS:
+            break
+        row = {"name": name[:120]}
+        items.append(row)
+        if secret or len(name) > 120 or _private_name(name) or _hidden(name):
+            whole = False
+            continue
+        try:
+            text = "" if _private_field(value) else shown_text(value)
+        except (TypeError, ValueError, RecursionError):
+            text = ""
+        used += len(name) + len(text)
+        if not text or used > MAX_EXACT_CHARS:
+            whole = False
+            continue
+        row["value"] = text
+    return {"exact_arguments": items, "arguments_complete": whole}
+
+
+def whole_exact_arguments(request: Mapping[str, Any]) -> bool:
+    """Check provenance flags, types, size, unique names and coverage again on recovery."""
+    items = request.get("exact_arguments")
+    if (request.get("arguments_complete") is not True or request.get("risk") == "secret"
+            or not isinstance(items, list) or len(items) > MAX_EXACT_ITEMS):
+        return False
+    seen: set[str] = set()
+    used = 0
+    for item in items:
+        if not isinstance(item, Mapping) or set(item) != {"name", "value"}:
+            return False
+        name, value = item["name"], item["value"]
+        if (not isinstance(name, str) or not isinstance(value, str) or len(name) > 120
+                or name in seen or _private_name(name) or _hidden(name)):
+            return False
+        seen.add(name)
+        used += len(name) + len(value)
+        if used > MAX_EXACT_CHARS:
+            return False
+        try:
+            decoded = json.loads(value)
+            if _private_field(decoded) or shown_text(decoded) != value:
+                return False
+        except (ValueError, TypeError, RecursionError):
+            return False
+    # The preview is never a source of values. Its keys still detect a dropped list entry.
+    preview = request.get("arguments")
+    return not isinstance(preview, Mapping) or set(preview) == seen
+
+
+def needs_exact_arguments(request: Mapping[str, object]) -> bool:
+    return request.get("kind") == "mcp_side_effect" and bool(request.get("consequential"))
+
+
 def draft_approval_choices(request: Mapping[str, object]) -> list[str]:
-    """One exact human answer, or only refusal when this copy can't disclose the send."""
-    offered = request.get("choices")
-    if (request.get("risk") != "secret" and complete_approval_draft(request.get("draft"))
-            and (offered is None or isinstance(offered, (list, tuple)) and "once" in offered)):
+    """One exact human answer, or only refusal when this copy can't disclose the call."""
+    offered, draft = request.get("choices"), request.get("draft")
+    if needs_exact_arguments(request):
+        text = draft.get("text") if isinstance(draft, Mapping) else None
+        whole = whole_exact_arguments(request) and (
+            request.get("body_required") is False or isinstance(text, str) and bool(text)
+        )
+    else:
+        whole = complete_approval_draft(draft)
+    if request.get("risk") != "secret" and whole and (offered is None or isinstance(offered, (list, tuple)) and "once" in offered):
         return ["once", "deny"]
     return ["deny"]
 

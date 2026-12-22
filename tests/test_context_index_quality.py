@@ -24,6 +24,14 @@ def test_gold_metrics_penalize_omitted_evidence_and_unwanted_injection():
     assert scores["irrelevant_rows"] == 1
 
 
+def test_busy_encoders_count_once_per_case_and_separately_from_cold_or_failed():
+    row = QualityObservation("busy", "holdout", "lexical", frozenset({"a"}), ("a",),
+                             semantic_status={"session": "busy", "memory": "busy"})
+    scores = quality_metrics([row])
+    assert scores["semantic_busy_cases"] == 1
+    assert scores["semantic_cold_cases"] == scores["semantic_failure_cases"] == 0
+
+
 def test_duplicate_results_cannot_inflate_gold_recall():
     row = QualityObservation("one", "development", "lexical", frozenset({"a"}), ("a", "a", "a"))
     assert quality_metrics([row])["recall_at_4"] == 1.0

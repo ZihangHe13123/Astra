@@ -10,6 +10,7 @@ if TYPE_CHECKING:
 
 ContextSource = Literal["session", "activity", "habit", "memory"]
 TrustLabel = Literal["historical_context", "untrusted_observation", "inferred_pattern"]
+OPEN_OUTPUT_LIMIT = 6_000
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,8 @@ class RecommendationCandidate:
     available_at: float = 0.0
     utility: float = 0.0
     cited_messages: tuple[int, ...] = field(default=(), repr=False)
+    # A presentation-only alternative. Keep description intact for ranking and deduplication.
+    display_description: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,10 @@ class EvidenceResult:
     items: tuple[str, ...]
     page_record_id: str = field(default="", repr=False)
     outside_content: str = field(default="", repr=False)
+    anchor_index: int = 0
+    message_ids: tuple[int, ...] = field(default=(), repr=False)
+    anchor_note: str = field(default="", repr=False)
+    session_id: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -91,6 +98,11 @@ class MemoryChainNote:
     summary: str = ""
     revision: str = field(default="", repr=False)
     handle: str = ""
+    saved_in_turn: bool = False
+
+    @property
+    def link_description(self) -> str:
+        return "saved during this turn" if self.saved_in_turn else "saved from this message"
 
 
 @dataclass(frozen=True)
@@ -114,6 +126,7 @@ class ContextIndexRow:
     memory_id: str = ""
     memory_chain: tuple[MemoryChainNote, ...] = ()
     wiki_page: bool = False
+    scroll: tuple[str, int] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

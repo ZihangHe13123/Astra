@@ -142,6 +142,9 @@ class UsageLedger:
                     prompt INTEGER NOT NULL, completion INTEGER NOT NULL, cached INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS requests_day ON requests(day);
                 CREATE INDEX IF NOT EXISTS requests_session ON requests(session);
+                CREATE TABLE IF NOT EXISTS request_charges (
+                    request_id INTEGER PRIMARY KEY REFERENCES requests(id),
+                    currency TEXT NOT NULL, amount REAL, detail TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS over_budget (day TEXT PRIMARY KEY, at REAL NOT NULL);
             """)
 
@@ -153,18 +156,27 @@ class UsageLedger:
         return db
 
     def record(self, *, provider: str, model: str, usage: dict[str, Any], at: float | None = None,
-               source: str | None = None, session: str | None = None) -> None:
+               source: str | None = None, session: str | None = None,
+               charge: tuple[str, float | None] | None = None, detail: str = "") -> None:
+        """A caller with an independent bill can supply the settled cost or explicit unknown.
+
+        Ordinary token reports still use today's price settings. One request and its optional
+        charge commit together, including attempts that returned no token counts.
+        """
         prompt, completion = _count(usage, "prompt_tokens"), _count(usage, "completion_tokens")
-        if not prompt and not completion:
+        if not prompt and not completion and charge is None:
             return
         cached = min(prompt, _count(usage, "prompt_cache_hit_tokens"))
         at = time.time() if at is None else at
         day = _day(at)
         with closing(self._connect()) as db, db:
-            db.execute("INSERT INTO requests(at, day, source, session, provider, model, prompt, completion, cached) "
-                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (at, day, source or _SOURCE.get(), (session if session is not None else _SESSION.get())[:200],
-                        provider[:80], model[:200], prompt, completion, cached))
+            row = db.execute("INSERT INTO requests(at, day, source, session, provider, model, prompt, completion, cached) "
+                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (at, day, source or _SOURCE.get(), (session if session is not None else _SESSION.get())[:200],
+                              provider[:80], model[:200], prompt, completion, cached))
+            if charge is not None:
+                db.execute("INSERT INTO request_charges(request_id, currency, amount, detail) VALUES (?,?,?,?)",
+                           (row.lastrowid, *charge, detail))
         summary = self.day(day)
         if summary["over_budget"] and self.on_over_budget is not None and self._first_over(day, at):
             self.on_over_budget(summary)
@@ -177,11 +189,22 @@ class UsageLedger:
         """One day's tokens and cost by model and source, and how it stands against the budget."""
         day = day or _day(time.time())
         prices = self.preferences.prices() if self.preferences else {}
+        currency = self.preferences.currency() if self.preferences else "¥"
         with closing(self._connect()) as db:
-            rows = db.execute("SELECT model, source, SUM(prompt) p, SUM(completion) c, SUM(cached) h, COUNT(*) n "
-                              "FROM requests WHERE day=? GROUP BY model, source", (day,)).fetchall()
+            rows = db.execute("""
+                SELECT model, source, SUM(prompt) p, SUM(completion) c, SUM(cached) h, COUNT(*) n,
+                       CASE WHEN source='wiki' THEN session END stage,
+                       currency, detail, SUM(amount) charge, COUNT(amount) priced,
+                       SUM(amount IS NULL AND (prompt > 0 OR completion > 0)) unpriced
+                FROM requests r LEFT JOIN request_charges ON request_id=r.id
+                WHERE day=? GROUP BY model,source,stage,currency,detail
+            """, (day,)).fetchall()
         models: dict[str, dict[str, Any]] = {}
         sources: dict[str, int] = {}
+        wiki: dict[str, dict[str, Any]] = {}
+        supplement: dict[str, Any] = {"requests": 0, "costs": {}, "unknown": 0}
+        unpriced: dict[str, None] = {}
+        ordinary: dict[str, tuple[int, int, int]] = {}
         for row in rows:
             entry = models.setdefault(row["model"], {"model": row["model"], "prompt": 0, "completion": 0, "cached": 0,
                                                      "requests": 0, "cost": None})
@@ -190,18 +213,43 @@ class UsageLedger:
             entry["cached"] += row["h"]
             entry["requests"] += row["n"]
             sources[row["source"]] = sources.get(row["source"], 0) + row["p"] + row["c"]
-        for entry in models.values():
-            entry["cost"] = request_cost(prices.get(entry["model"], {}), entry["prompt"], entry["completion"],
-                                         entry["cached"])
+            if row["currency"] is None:
+                # Price ordinary reports once per model, as before. Rounding source
+                # subtotals separately can move a cost past a daily budget boundary.
+                p, c, h = ordinary.get(row["model"], (0, 0, 0))
+                ordinary[row["model"]] = p + row["p"], c + row["c"], h + row["h"]
+                continue
+            if row["currency"] == currency and row["charge"] is not None:
+                entry["cost"] = (entry["cost"] or 0.0) + row["charge"]
+            if row["unpriced"]:
+                unpriced[row["model"]] = None
+            if row["source"] == "wiki":
+                stage = row["stage"].removeprefix("wiki-")
+                report = wiki.setdefault(stage, {"requests": 0, "costs": {}, "unknown": 0})
+                # The supplement is a subset of merge, not another charge.
+                for subtotal in (report, supplement) if row["detail"] == "supplement" else (report,):
+                    subtotal["requests"] += row["n"]
+                    subtotal["unknown"] += row["n"] - row["priced"] - row["unpriced"]
+                    if row["unpriced"]:
+                        subtotal["unpriced"] = subtotal.get("unpriced", 0) + row["unpriced"]
+                    if row["charge"] is not None:
+                        costs = subtotal["costs"]
+                        costs[row["currency"]] = costs.get(row["currency"], 0.0) + row["charge"]
+        for model, counts in ordinary.items():
+            amount = request_cost(prices.get(model, {}), *counts)
+            if amount is None:
+                unpriced[model] = None
+            else:
+                models[model]["cost"] = (models[model]["cost"] or 0.0) + amount
         tokens = sum(entry["prompt"] + entry["completion"] for entry in models.values())
         priced = [entry["cost"] for entry in models.values() if entry["cost"] is not None]
         cost = sum(priced) if priced else None
         budget = self.preferences.budget() if self.preferences else {}
         over = bool(budget.get("daily_tokens") and tokens >= budget["daily_tokens"]) or bool(
             budget.get("daily_cost") and cost is not None and cost >= budget["daily_cost"])
-        return {"day": day, "tokens": tokens, "cost": cost, "unpriced": [entry["model"] for entry in models.values()
-                                                                         if entry["cost"] is None],
-                "currency": self.preferences.currency() if self.preferences else "¥",
+        return {"day": day, "tokens": tokens, "cost": cost, "unpriced": list(unpriced),
+                "currency": currency, **({"wiki": wiki} if wiki else {}),
+                **({"wiki_supplement": supplement} if supplement["requests"] else {}),
                 "models": sorted(models.values(), key=lambda entry: -(entry["prompt"] + entry["completion"])),
                 "sources": sources, "budget": budget, "over_budget": over}
 

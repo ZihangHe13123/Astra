@@ -14,7 +14,8 @@ from agent.channels.approvals import hide_credentials
 
 from ..token_estimator import estimate_messages_tokens, estimate_value_tokens
 from .clean import Evidence, Part
-from .common import GRADES, PAGE_SCOPES, PAGE_TYPES, SECTIONS, compact, local_day
+from .common import GRADES, PAGE_SCOPES, PAGE_TYPES, SECTIONS, compact
+from .evidence import EvidenceRef, evidence_day, select_evidence
 from .prompts import MERGE_PROMPT
 from .session import Session
 
@@ -50,6 +51,10 @@ class Claim:
         return asdict(self)
 
 
+def claim_evidence(refs: Iterable[Evidence]) -> EvidenceRef | None:
+    return select_evidence(EvidenceRef(r.grade, r.ts, r.ref) for r in refs if r.ref)
+
+
 def stage1_stats():
     return {
         "returned": 0,
@@ -83,6 +88,7 @@ def digest(session: Session, part: Part, items: list, claims: dict[str, Claim], 
         )
         reason = ""
         evidence = []
+        selected = None
         if i >= 40:
             reason = "limit"
         elif row.get("kind") not in ("state", "decision", "finding", "open", "howto"):
@@ -97,24 +103,24 @@ def digest(session: Session, part: Part, items: list, claims: dict[str, Claim], 
             reason = "invalid_cite"
         else:
             evidence = [session.clean.evidence[k] for k in cites if session.clean.evidence[k].ref is not None]
-            if not evidence:
+            selected = claim_evidence(evidence)
+            if selected is None:
                 reason = "unmapped"
-            elif any(ref.ts is None for ref in evidence):
+            elif selected.ts is None:
                 reason = "undated"
             elif any(hide_credentials(row[k]) != row[k] for k in ("subject", "text")):
                 reason = "secret"
         if reason:
             stats["dropped"][reason] += 1
         else:
-            moments = [v.ts for v in evidence if v.ts is not None]
-            grade = max((v.grade for v in evidence), key=GRADES.index)
+            assert selected is not None
             c = Claim(
                 f"c{len(claims) + 1}",
                 row["kind"],
                 row["subject"],
                 row["text"],
-                local_day(max(moments)),
-                grade,
+                evidence_day(selected.ts),
+                selected.grade,
                 session.key,
                 session.title,
                 session.project or "global",
@@ -124,7 +130,7 @@ def digest(session: Session, part: Part, items: list, claims: dict[str, Claim], 
             claims[c.id] = c
             kept.append(c)
             stats["kept"] += 1
-            stats["grades"][grade] += 1
+            stats["grades"][c.grade] += 1
             stats["howto"] += int(c.kind == "howto")
             accepted = Counter(v.short[0] for v in evidence)
             stats["cites_kept"].update(accepted)
@@ -208,13 +214,13 @@ def render(page, claims, *, rendered_lines=None):
     out.extend(["", "出处"])
     # Both the entries within each group and the groups themselves follow
     # first reference order, which is also the order of their numbers.
-    groups: dict[tuple[str, str], list[tuple[int, Claim]]] = defaultdict(list)
+    groups: dict[tuple[str, str, bool], list[tuple[int, Claim]]] = defaultdict(list)
     for cid, num in numbers.items():
         claim = claims[cid]
-        groups[(claim.session, claim.grade)].append((num, claim))
-    for (_, grade), group in groups.items():
+        groups[(claim.session, claim.grade, bool(claim.date))].append((num, claim))
+    for (_, grade, dated), group in groups.items():
         nums = _number_ranges(number for number, _ in group)
-        dates = _source_date_range([claim.date for _, claim in group])
+        dates = _source_date_range([claim.date for _, claim in group]) if dated else "日期未知"
         out.append(f"[{nums}] {dates}「{source_label(group[0][1])}」· {LABELS[grade]}")
     return "\n".join(out) + "\n"
 
@@ -316,7 +322,8 @@ class Wiki:
             project = (
                 "project " + c.project if c.workspace and self.projects.get(c.project) == c.workspace else "global"
             )
-            lines.append(f"{c.id} | {c.date} | {c.grade} | {project} | subject: {c.subject} | {c.kind} | {c.text}")
+            stamp = c.date or "unknown"
+            lines.append(f"{c.id} | {stamp} | {c.grade} | {project} | subject: {c.subject} | {c.kind} | {c.text}")
         requested = self.catalog.intersection(requested)
         if requested:
             lines.extend(["", "This is the single follow-up for the remaining claims. Reassess using the "

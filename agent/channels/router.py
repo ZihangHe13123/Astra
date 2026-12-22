@@ -23,6 +23,7 @@ from agent.runtime.usage import reset_usage_context, set_usage_context
 from agent.runtime.prompt_budget import prompt_token_budget
 from agent.runtime.prompts import channel_prompt_profile
 from agent.runtime.context import AgentContext
+from agent.runtime.interrupted_batch import recover_tool_batch
 from agent.runtime.context_compressor import ContextCompressor
 from agent.runtime.json_preferences import update_preferences
 from agent.runtime.jobs.store import note_interaction
@@ -265,6 +266,7 @@ class AgentChannelRouter:
         context.enforce_session_ownership = True
         context.set_session(str(self.session_root / f"{session_name}.json"))
         context.load()
+        recover_tool_batch(context, self.tasks, mark=True)
         conversation_folder.rebind_system_context(context, "channel")
         self._use_channel_persona(context, channel)
         self._contexts[session_name] = context
@@ -296,6 +298,7 @@ class AgentChannelRouter:
             context.enforce_session_ownership = True
             context.set_session(str(self.session_root / f"{session_name}.json"))
             context.load()
+            recover_tool_batch(context, self.tasks, mark=True)
             conversation_folder.rebind_system_context(context, "channel")
             self._contexts[session_name] = context
         return self._contexts[session_name]

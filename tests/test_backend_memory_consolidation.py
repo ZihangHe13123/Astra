@@ -795,6 +795,10 @@ def test_compatibility_fallback_requires_current_consent(review, key, provider, 
     server.review_release.set()
     result = run.completed()
     first_post = _review_post(server, post_path)
+    run.send(type="command", cmd="/memory diagnostics")
+    report = run.wait(lambda event: event["type"] == "tool_result" and event["name"] == "memory")
+    assert not report["error"]
+    assert f"手动 · 触发 1 · 请求 {len(server.reviews)} · 重试 {len(server.reviews) - 1}" in report["output"]
     assert consent["consent"] not in json.dumps(server.reviews)
     if revoke:
         review.effects([first_post])

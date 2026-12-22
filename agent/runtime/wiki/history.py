@@ -77,6 +77,18 @@ def timestamp(msg: dict) -> float | None:
     return float(ts) if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts) else None
 
 
+def _identity(m: dict) -> str:
+    canonical = json.dumps(
+        [msg_key(m), timestamp(m), m.get("provenance"), m.get("tool_calls")], sort_keys=True, separators=(",", ":")
+    )
+    return sha256(canonical.encode()).hexdigest()
+
+
+def private_notice(m: dict) -> bool:
+    meta = m.get("metadata")
+    return bool((isinstance(meta, dict) and meta.get("private")) or m.get("_request_local_result"))
+
+
 @dataclass
 class Entry:
     seq: int
@@ -85,6 +97,13 @@ class Entry:
     undone: bool = False
     cleared: bool = False
     fingerprint: str = ""
+    # An owner first observed in a rewritten suffix still requires an independent archive match.
+    needs_owner_proof: bool = False
+    repeated_reply: bool = False
+
+    @property
+    def compaction_summary(self) -> bool:
+        return self.generated and body(self.msg).startswith((SUMMARY_PREFIX, "[上下文摘要]"))
 
 
 @dataclass
@@ -92,6 +111,7 @@ class Turn:
     kind: str
     start: Entry
     messages: list[Entry] = field(default_factory=list)
+    interrupted: bool = False
 
     @property
     def ts(self):
@@ -104,16 +124,42 @@ def turns(entries: list[Entry]) -> tuple[list[Turn], int]:
     prev = {}
     outbound = 0
     for e in entries:
-        if e.generated or e.undone:
+        if e.undone:
             continue
         m = e.msg
         role = m.get("role")
+        if e.generated:
+            # A discarded wake is still a boundary. Otherwise the assistant's
+            # next append, even after a restart, could be attributed to its caller.
+            if (
+                current is not None
+                and role == "user"
+                and (
+                    kind(m) == "delivery"
+                    or private_notice(m)
+                    or e.needs_owner_proof
+                    or (isinstance(m.get("metadata"), dict) and m["metadata"].get("source") == "scheduled_job")
+                )
+            ):
+                current.interrupted = True
+                current = None
+                prev = {}
+            continue
         if role == "user":
             source = kind(m)
-            within_tool_step = prev.get("role") == "tool" or (
-                prev.get("role") == "assistant" and prev.get("tool_calls")
+            within_tool_step = (
+                prev.get("role") == "tool"
+                or (prev.get("role") == "assistant" and prev.get("tool_calls"))
+                or (prev.get("provenance") == m.get("provenance") == "tool_image")
             )
-            if source == "owner" or current is None or not within_tool_step:
+            meta = m.get("metadata")
+            scheduled = isinstance(meta, dict) and meta.get("source") == "scheduled_job"
+            # A new wake starts its own task even when the last tool has no final
+            # answer. Its disclosure rules also cover the reply that follows.
+            separate = source == "delivery" and (
+                m.get("provenance") in {"background_completion", "peer_message"} or private_notice(m)
+            )
+            if source == "owner" or current is None or not within_tool_step or scheduled or separate:
                 current = Turn(source, e)
                 result.append(current)
             current.messages.append(e)
@@ -196,6 +242,121 @@ def empty_reading() -> dict:
     }
 
 
+def _pending_calls(old: list[Entry], updated: list[dict]) -> set[str] | None:
+    """Verify the old tool step, including its arguments, before adopting new results."""
+    if not old or old[-1].generated or not old[-1].msg.get("tool_calls"):
+        return None
+    history, _ = turns(old)
+    if not history or history[-1].kind != "owner" or history[-1].interrupted:
+        return None
+    turn = history[-1]
+    calls = old[-1].msg["tool_calls"]
+    ids = {c["id"] for c in calls if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"]}
+    if len(ids) != len(calls) or turn.messages[-1] is not old[-1]:
+        return None
+    for entry, raw in zip(turn.messages, updated[len(old) - len(turn.messages) : len(old)]):
+        if entry.fingerprint.partition(":")[0] != _identity(raw):
+            return None
+        if raw.get("role") == "user" and (private_notice(raw) or kind(raw) != "owner"):
+            return None
+    turn.start.needs_owner_proof = True
+    return ids
+
+
+def _align_retained(old, before, current, after, updated, previous_end, restore):
+    """Resolve repeated text before checking order or linking a compacted task.
+
+    Only replace a FIFO match when all retained copies have distinct, exact
+    identities. New entries and their independent archive checks are unchanged.
+    """
+    duplicates = {k for k, n in Counter(before).items() if n > 1 and k[0] in {"user", "assistant", "tool"}}
+    positions = defaultdict(list)
+    for i, (key, entry) in enumerate(zip(after, current)):
+        if entry.seq <= previous_end and key in duplicates:
+            positions[key].append(i)
+    if not positions:
+        return
+    original = defaultdict(dict)
+    for key, entry in zip(before, old):
+        if key in positions:
+            identity = entry.fingerprint.partition(":")[0]
+            if not identity and restore:
+                identity = restore().get(entry.seq)
+            copies = original[key]
+            copies[identity] = entry if identity and identity not in copies else None
+    for key, indices in positions.items():
+        matches = [original[key].get(_identity(updated[i])) for i in indices]
+        if len({entry.seq for entry in matches if entry is not None}) == len(indices):
+            for i, entry in zip(indices, matches):
+                current[i] = entry
+
+
+def _replacement_tail(
+    current: list[Entry],
+    old: list[Entry],
+    previous_keys: list[tuple],
+    category: str,
+    repeated: set[int],
+    updated: list[dict],
+) -> None:
+    """Identify a new, contiguous owner suffix. Never promote an arbitrary change to history.
+
+    Entries retain their original sequence and fingerprint. The archive reader must still
+    prove every new owner before sending the turn or retaining its unfinished tool chain.
+    """
+    retained = {e.seq: i for i, e in enumerate(old)}
+    last, offset = -1, 0
+    for i, entry in enumerate(current):
+        if entry.seq in retained:
+            index = retained[entry.seq]
+            if index <= last:
+                return
+            last, offset = index, i + 1
+        elif category == "compaction" and body(entry.msg).startswith((SUMMARY_PREFIX, "[上下文摘要]")):
+            offset = i + 1
+    old_keys = set(previous_keys)
+    pending = None
+    if (
+        category == "other"
+        and offset == len(old)
+        and offset < len(current)
+        and current[offset].msg.get("role") == "tool"
+    ):
+        pending = _pending_calls(old, updated)
+    active = pending is not None
+    for entry in current[offset:]:
+        message = entry.msg
+        role = message.get("role")
+        meta = message.get("metadata")
+        if (
+            (msg_key(message) in old_keys and entry.seq not in repeated)
+            or body(message).lstrip().startswith(REPLACE_MARKERS)
+            or "_meta" in message
+            or (isinstance(meta, dict) and (meta.get("source") or meta.get("synthetic") or meta.get("private")))
+        ):
+            active = False
+            continue
+        if role == "user":
+            if message.get("provenance") == "tool_image":
+                continue
+            pending = None
+            active = kind(message) == "owner" and timestamp(message) is not None and bool(body(message).strip())
+            entry.needs_owner_proof = active
+        elif pending is not None:
+            key = message.get("tool_call_id")
+            if role == "tool" and isinstance(key, str) and key in pending:
+                pending.remove(key)
+            elif role != "assistant" or pending or message.get("tool_calls"):
+                active = False
+        elif role not in {"assistant", "tool"}:
+            active = False
+        if active:
+            entry.generated = False
+            entry.repeated_reply = role == "assistant" and entry.seq in repeated
+            if role == "assistant" and not message.get("tool_calls"):
+                active = False
+
+
 def base_file(store: SessionStore):
     return next((p for p in (store.snapshot_path, store.legacy_path) if p.is_file()), None)
 
@@ -232,10 +393,14 @@ class History:
 class JournalReplay:
     """First observations survive compaction. Resume using message keys, not private message bodies."""
 
-    def __init__(self, *, checkpoint=None):
+    def __init__(self, *, checkpoint=None, restore=None):
         state = checkpoint or {}
+        self.restore = restore
         self.sequence = state.get("sequence", 0)
         self.counts = Counter(state.get("counts", {}))
+        # A retained result may still refer to an opening compressed out of
+        # this branch. Only events already present before that rewrite qualify.
+        self.compacted: dict[int, int] = {}
         self.records: list[Entry] = []
         self.current: list[Entry] = []
         self.keys: list[tuple] = []
@@ -256,10 +421,7 @@ class JournalReplay:
         self.sequence += 1
         cleared = m.get("role") == "tool" and body(m).startswith(CLEARED)
         self.stats["cleared_before_read"] += int(cleared and not generated)
-        canonical = json.dumps(
-            [msg_key(m), timestamp(m), m.get("provenance"), m.get("tool_calls")], sort_keys=True, separators=(",", ":")
-        )
-        identity = sha256(canonical.encode()).hexdigest()
+        identity = _identity(m)
         self.counts[identity] += 1
         e = Entry(
             self.sequence, m, generated=generated, cleared=cleared, fingerprint=f"{identity}:{self.counts[identity]}"
@@ -309,10 +471,46 @@ class JournalReplay:
             pool = defaultdict(deque)
             for k, e in zip(before, self.current):
                 pool[k].append(e)
-            self.current = [
-                pool[k].popleft() if pool[k] else self.register(m, generated=category != "prefix_append")
-                for k, m in zip(after, new)
-            ]
+            prior = self.current
+            previous_end = self.sequence
+            recover = category == "compaction" or (category == "other" and bool(before) and prefix == len(before))
+            repeated = set()
+            self.current = []
+            for i, (k, m) in enumerate(zip(after, new)):
+                # msg_key deliberately ignores timestamps. Distinguish a newly
+                # recorded occurrence without changing any persisted fingerprints.
+                possible_repeat = (
+                    recover
+                    and i >= prefix
+                    and k in pool
+                    and m.get("role") in {"user", "assistant"}
+                    and not m.get("tool_calls")
+                    and timestamp(m) is not None
+                    and _identity(m) not in self.counts
+                )
+                if pool[k] and not possible_repeat:
+                    self.current.append(pool[k].popleft())
+                else:
+                    entry = self.register(m, generated=category != "prefix_append")
+                    if possible_repeat:
+                        repeated.add(entry.seq)
+                    self.current.append(entry)
+            if category == "compaction":
+                _align_retained(prior, before, self.current, after, new, previous_end, self.restore)
+                kept = {entry.seq for entry in self.current}
+                before_order = [entry.seq for entry in prior if entry.seq in kept]
+                if before_order == [entry.seq for entry in self.current if entry.seq <= previous_end]:
+                    for i, entry in enumerate(prior):
+                        if entry.seq in kept or entry.msg.get("role") != "user":
+                            continue
+                        # Removal must not hide a changed delivery or one moved before its owner.
+                        if entry.msg.get("provenance") == "background_completion" and (
+                            entry.msg != self.final[i] or any(e.seq < entry.seq for e in prior[i + 1 :])
+                        ):
+                            continue
+                        self.compacted[entry.seq] = previous_end
+            if recover:
+                _replacement_tail(self.current, prior, before, category, repeated, new)
             self.keys, self.final = after, list(new)
 
     def checkpoint(self, summarize):
@@ -321,7 +519,7 @@ class JournalReplay:
         if history:
             last = history[-1]
             end = last.messages[-1].msg
-            if end["role"] != "assistant" or end.get("tool_calls"):
+            if not last.interrupted and (end["role"] != "assistant" or end.get("tool_calls")):
                 # Preserve disclosure classes for a continuing tool step, never its raw arguments or results.
                 tail = [[e.seq, summarize(e), e.fingerprint] for e in last.messages]
         return {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 from .learning_scope import learning_scope, scope_key
@@ -19,6 +20,47 @@ def library_id(root: Path) -> str:
 def skill_scope(root: Path, workspace: Path | None) -> dict[str, str]:
     scope = learning_scope(workspace)
     return {"library": library_id(root), "scope": scope_key(scope), "platform": scope["platform"]}
+
+
+def maintenance_scope_issue(root: Path, meta: dict, current: dict[str, str]) -> str:
+    """Check a trusted automatic entry. Scope still identifies the original ledger."""
+    ledger = meta.get("scope")
+    if not isinstance(ledger, str) or not re.fullmatch("[0-9a-f]{64}", ledger):
+        return "incomplete"
+    local = ledger == scope_key(current)
+    if meta.get("shared") is not True:
+        return "" if local else "workspace"
+    system = current["platform"]
+    if not system:
+        return "platform"
+    if "platform" in meta:
+        # Includes invalid values and a contradiction even in the granting workspace.
+        return "" if meta["platform"] == system else "platform"
+    if local:
+        return ""
+    # For legacy grants the hash is the only proof. Only a standard Git library
+    # identifies another candidate checkout, never infer one from a custom path.
+    checkout = root.parent.parent
+    if (root == checkout / ".astra" / "skills" and (checkout / ".git").exists()
+            and scope_key(learning_scope(checkout)) == ledger):
+        return ""
+    return "unconfirmed"
+
+
+def shared_sources(meta: dict, source: dict, run_id: str) -> list[dict]:
+    """Keep foreign references separate from the granting ledger's evidence window."""
+    ledger = meta["scope"]
+    writer = source["scope"]
+    local = writer == ledger
+    entry = source if local else {"scope": writer, "run_id": run_id}
+    recent, retained = [], []
+    for previous in meta["sources"]:
+        same_ledger = previous.get("scope", ledger) == ledger
+        if same_ledger == local:
+            recent.append(previous)
+        else:
+            retained.append(previous)
+    return retained + recent[-7:] + [entry]
 
 
 def skill_stamp(root: Path, workspace: Path, name: str, path: str, version: str) -> dict:

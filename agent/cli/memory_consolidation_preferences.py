@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from agent.cli import connections
 from agent.runtime.json_preferences import update_preferences
-from agent.runtime.memory_proposals import CONSOLIDATION_MODES, ConsolidationModelStatus, ConsolidationRoute
+from agent.runtime.memory_proposals import CONSOLIDATION_MODES, ConsolidationModelStatus, ConsolidationRoute, note_review_dispatch
 from agent.runtime.paths import state_path
 
 if TYPE_CHECKING:
@@ -246,7 +246,13 @@ def consolidation_route() -> ConsolidationRoute:
             return "consent_revoked"
         return ""
 
-    return _client(selection, destination, send_guard=still_allowed), status.model_label, still_allowed
+    def before_send() -> str:
+        reason = still_allowed()
+        if not reason:
+            note_review_dispatch()
+        return reason
+
+    return _client(selection, destination, send_guard=before_send), status.model_label, still_allowed
 
 
 def consolidation_client() -> ConsolidationRoute:

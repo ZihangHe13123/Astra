@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from threading import Barrier
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
@@ -172,6 +173,10 @@ def test_change_and_delivery_use_commit_order(home, provider, monkeypatch, order
     run = claim(home, now)
     script_server(monkeypatch, provider, [SEARCH, dict(SUGGEST, action="publish")])
     assert worker(home, run)["detail"] == "prepared"
+    # The subprocess can take longer than the entire simulated delivery sequence.
+    # Start that sequence after settlement has queued both notifications.
+    now = time.time()
+    assert {p["target"] for p in home.jobs.due_pushes(now=now) if p["run_id"] == run["id"]} == {"thread", "desktop"}
     replace = order == "replace_while_writing"
     msg = home.record_message("weixin", "改成只看本地岗位" if replace else "校招先别查了", at=now+1)
     if order == "before":
@@ -410,13 +415,12 @@ def test_inflight_final_survives_research_cutoff_once(home, provider, monkeypatc
     from agent.runtime.followups import preparation, research_chat
     from agent.runtime.llm import LLMClient, LLMConfig
 
-    monkeypatch.setattr(research_chat, "work_seconds", lambda seconds: 1.0)
+    now = NOW
+    monkeypatch.setattr(time, "time", lambda: now)
     prefs.set_preference("assistance-web", "on")
-    now = time.time()
     assert propose(home, now)["assistance"] == "ready"
     run = claim(home, now)
     assert home.jobs.start(run["id"])
-    run["spec"]["timeout_seconds"] = 2 if reason == "hard" else 5
     if reason in ("rounds", "hard"):
         run["spec"]["max_iterations"] = 2
     if reason == "full":
@@ -435,13 +439,38 @@ def test_inflight_final_survives_research_cutoff_once(home, provider, monkeypatc
     script_server(monkeypatch, provider, requests, final_reply=lambda _: json.dumps(SUGGEST))
     calls = []
     stream = LLMClient.chat_stream
+    deadline = window = cutoff = None
+    crossed = asyncio.Event()
+
+    # Observe the supervisor's real timeout separately from the chat's work window.
+    def capture_deadline(delay):
+        nonlocal deadline
+        deadline = asyncio.timeout(delay)
+        return deadline
+
+    monkeypatch.setattr(preparation, "asyncio", Mock(wraps=asyncio, timeout=capture_deadline))
 
     async def slow_final(self, messages, tools=None, *args, **kwargs):
+        nonlocal now, window, cutoff
+        loop = asyncio.get_running_loop()
+        if tools and window is None:
+            window = self.work_window
+            cutoff = window.when()
+            loop.call_at(cutoff, crossed.set)
         if not tools:
             calls.append(messages)
+            # Synthesis disarms the work window. Advance past its original deadline
+            # without rearming it or waiting for a wall-clock race.
+            assert window is not None and self.work_window is window and window.when() is None
+            assert loop.time() < cutoff < deadline.when()
+            real_time = loop.time
+            offset = cutoff - real_time() + 1
+            monkeypatch.setattr(loop, "time", lambda: real_time() + offset)
+            now += research_chat.work_seconds(run["spec"]["timeout_seconds"]) + 1
+            await asyncio.wait_for(crossed.wait(), 5)
             if reason == "hard":
-                await asyncio.Event().wait()
-            await asyncio.sleep(1.1)
+                deadline.reschedule(loop.time())
+                await asyncio.wait_for(asyncio.Event().wait(), 5)
         async for event in stream(self, messages, tools, *args, **kwargs):
             yield event
 
@@ -452,6 +481,8 @@ def test_inflight_final_survives_research_cutoff_once(home, provider, monkeypatc
     asyncio.run(preparation.prepare(home.jobs, run, config, route.key, home.jobs.home / "test-progress"))
     home.jobs.deliver_pending()
     result = home.jobs.run(run["id"])
+    assert crossed.is_set() and not window.expired()
+    assert deadline.expired() == (reason == "hard")
     assert len(calls) == 1 and "JSON" in calls[0][-1]["content"]
     assert ("safety guard" in str(calls[0])) == (reason == "repeat")
     assert ("context_full" in str(calls[0])) == (reason == "full")
@@ -481,12 +512,14 @@ def test_worker_keeps_a_fenced_research_result(home, provider, monkeypatch):
 @pytest.mark.parametrize("revoke", [False, True])
 def test_deadline_synthesizes_only_completed_sources_if_authorized(home, provider, monkeypatch, native, revoke):
     from agent.runtime.followups import preparation, research_chat
+    from agent.runtime.followups.timing import local_zone
     from agent.runtime.llm import LLMConfig
 
     assert research_chat.work_seconds(900) == 810
-    monkeypatch.setattr(research_chat, "work_seconds", lambda seconds: 0.8)
+    # Keep the planner, authorization checks and delivery on the same calendar clock.
+    now = datetime(2026, 12, 4, 23, 59, 59, tzinfo=local_zone()).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
     prefs.set_preference("assistance-web", "on")
-    now = time.time()
     assert propose(home, now)["assistance"] == "ready"
     run = claim(home, now)
     assert home.jobs.start(run["id"])
@@ -494,9 +527,26 @@ def test_deadline_synthesizes_only_completed_sources_if_authorized(home, provide
     initial_search = PublicResearch._search
     cancelled = []
 
+    # Expire only the research window when the second lookup stalls. The first
+    # loopback request must not race a short timer on a slow machine.
+    work_seconds = research_chat.work_seconds(run["spec"]["timeout_seconds"])
+    window = None
+    timeout = asyncio.timeout
+
+    def capture_timeout(delay):
+        nonlocal window
+        timer = timeout(delay)
+        if delay == work_seconds:
+            window = timer
+        return timer
+
     async def stall_second(research, action):
+        nonlocal now
         if not research.sources:
             return await initial_search(research, action)
+        assert window is not None
+        now += work_seconds  # Cross midnight before synthesis and delivery.
+        window.reschedule(asyncio.get_running_loop().time())
         try:
             await asyncio.Event().wait()
         finally:
@@ -504,6 +554,7 @@ def test_deadline_synthesizes_only_completed_sources_if_authorized(home, provide
             if revoke:
                 prefs.set_preference("assistance-web", "off")
 
+    monkeypatch.setattr(asyncio, "timeout", capture_timeout)
     monkeypatch.setattr(PublicResearch, "_search", stall_second)
     route = prefs.executor().destination.entry
     config = LLMConfig(model=route.model_id, provider=route.profile.provider, base_url=route.base_url,
@@ -517,6 +568,7 @@ def test_deadline_synthesizes_only_completed_sources_if_authorized(home, provide
     asyncio.run(execute())
     home.jobs.deliver_pending()
     result = home.jobs.run(run["id"])
+    assert window is not None and window.expired()
     assert cancelled == [True] and len(provider.source_requests) == 1
     assert result["state"] == "completed" and bool(result["quiet"]) == revoke, result["detail"]
     assert len(provider.requests) == (2 if revoke else 3)

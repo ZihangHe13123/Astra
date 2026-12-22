@@ -88,7 +88,7 @@ from agent.cli.turn_changes_command import execute_changes_command
 from agent.cli import backend_commands, backend_protocol
 from agent.cli.stream_events import tool_progress_event, tool_result_event
 from agent.runtime.bar_mode import BAR_SCENE_TOOL_NAMES, BarModeController
-from agent.runtime import approval_time, conversation_edits, conversation_folder
+from agent.runtime import approval_time, conversation_edits, conversation_folder, conversation_move
 from agent.runtime.minimal_mode import MinimalModeController
 from agent.runtime.local_mode import load_local_mode
 from agent.runtime.harness import RequestLifecycle, build_health_report
@@ -101,6 +101,7 @@ from agent.runtime.task_store import (
 )
 from agent.runtime.approval_inbox import APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, ApprovalError, ApprovalInbox, ApprovalRecord
 from agent.runtime.context import AgentContext, _valid_message_timestamp
+from agent.runtime.interrupted_batch import recover_tool_batch
 from agent.runtime.idle_compaction import IdleCompactor
 from agent.cli.history import history_tool_results
 from agent.runtime.event_stream import RuntimeEventStream
@@ -380,9 +381,27 @@ def _session_recall_auto_logging_enabled(
 
 
 
+def _memory_setting_action(command: str) -> str:
+    """Keep installation-wide commands outside the conversation and working-memory refresh."""
+    parts = command.split(maxsplit=2)
+    if len(parts) < 2 or parts[0].lower() != "/memory":
+        return ""
+    if parts[1].lower() in {"consolidation", "wiki", "diagnostics"}:
+        return parts[1].lower()
+    # Quoted subcommands are also accepted by the shared memory parser.
+    if not any(symbol in parts[1] for symbol in "'\"\\"):
+        return ""
+    try:
+        args = shlex.split(command)
+        if len(args) >= 2 and args[1].lower() == "diagnostics":
+            return "diagnostics"
+    except ValueError:
+        pass
+    return ""
+
+
 def _is_memory_setting(command: str) -> bool:
-    """Installation-wide consolidation and wiki commands stay outside model history."""
-    return command.lower().split(maxsplit=2)[:2] in (["/memory", "consolidation"], ["/memory", "wiki"])
+    return bool(_memory_setting_action(command))
 
 
 def _is_setting_command(command: str) -> bool:
@@ -625,6 +644,9 @@ async def main():
     if startup_started is None:
         _handshake()
         startup_started = time.perf_counter()
+    # Only the launching desktop can opt in. Project configuration cannot grant this capability.
+    movable = os.environ.pop("ASTRA_CONVERSATION_MOVABLE", "") == "1" and os.getenv("ASTRA_UI_SURFACE") == "gui"
+    move_guard = os.environ.pop("ASTRA_CONVERSATION_MOVE_GUARD", "")
     load_project_env(PROJECT_ROOT)
     # The terminal interface starts this backend in the installation, not in the workspace.
     enter_workspace()
@@ -633,7 +655,7 @@ async def main():
         if profile is not None:
             lifetime.enter_context(profile.activate())
         try:
-            return await _main(startup_started, lifetime)
+            return await _main(startup_started, lifetime, movable=movable, move_guard=move_guard)
         finally:
             try:
                 if _event_writer is not None:
@@ -644,7 +666,7 @@ async def main():
                     await profile.close()
 
 
-async def _main(startup_started: float, lifetime: ExitStack):
+async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, move_guard=""):
     global _runtime_event_stream, _event_writer
     try:
         initial_session_path = startup_session_path()
@@ -657,6 +679,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
     gui_submissions = Submissions()
     wakeup_context: contextvars.ContextVar[dict | None] = contextvars.ContextVar("session_wakeup", default=None)
     latest_user_request = ""
+    latest_submission = ""
     exit_code = 0
     terminal_output_failed = False
     from agent.runtime.native_startup import prepare_native_dependencies
@@ -676,9 +699,10 @@ async def _main(startup_started: float, lifetime: ExitStack):
     _event_writer = OrderedEventWriter(_runtime_event_stream, _write_event)
 
     from agent.ui.session_ownership import claim_session
+    move_from = os.environ.pop("ASTRA_CONVERSATION_MOVE_FROM", "")
     folder_decision = conversation_folder.decide(
         initial_session_path, conversation_folder.current_folder(),
-        move_from=os.environ.get("ASTRA_CONVERSATION_MOVE_FROM", ""),
+        move_from=move_from,
         system=os.environ.get("ASTRA_PERSONAL_THREAD") == "1")
     if folder_decision.status == "refuse":
         _send({"type": "error", "code": folder_decision.code, "session": initial_session_path.stem,
@@ -689,6 +713,23 @@ async def _main(startup_started: float, lifetime: ExitStack):
     except OSError as exc:
         _send({"type": "error", "message": str(exc), "code": "session_unavailable"})
         return 1
+    transfer = None
+    if move_guard:
+        try:
+            transfer = json.loads(move_guard)
+            if not isinstance(transfer, dict):
+                raise ValueError("Invalid conversation transfer")
+            recovery = transfer.get("recover") is True
+            if (not movable or os.environ.get("ASTRA_PERSONAL_THREAD") == "1" or not folder_decision.folder
+                    or recovery and (move_from or folder_decision.rebind or folder_decision.folder != transfer["workspace"])
+                    or not recovery and (not folder_decision.rebind
+                                         or not conversation_folder.same_folder(move_from, folder_decision.folder)
+                                         or not conversation_folder.same_folder(move_from, transfer["from_workspace"]))):
+                raise ValueError("Expected a saved work conversation in the selected source folder")
+            conversation_move.verify_start(transfer, initial_session_path)
+        except (KeyError, TypeError, OSError, ValueError) as exc:
+            _send({"type": "error", "code": "move_expired", "message": f"无法核对原会话或目标目录，请重新选择。{exc}"})
+            return 1
     startup_session_id = initial_session_path.stem
     task_store: TaskStore | None = None
     try:
@@ -879,7 +920,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
         tools, skill_store,
         workspace=lambda: agent_holder["agent"]._source_tracking_workdir() if agent_holder else Path.cwd(),
         learning_getter=lambda: agent_holder["agent"]._learning_store,
-        messages=lambda: list(agent_holder["agent"].context.messages) if agent_holder else [],
+        context_getter=lambda: agent_holder["agent"].context if agent_holder else None,
         session_id=lambda: agent_holder["agent"].context.session_scope if agent_holder else "default",
     )
     from agent.runtime.tools.workspace_dependencies import register_workspace_dependency_tools
@@ -1277,7 +1318,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
         def committed_denial() -> ApprovalError:
             count = auto_denials.reject(scope, evidence.call_fingerprint)
             disposition.update(applied="auto_denied", card_reason=action.reason, sampled=False)
-            return ApprovalError("auto_review_denied", auto_authorization.denial_text(action.reason, prediction, count))
+            return ApprovalError("auto_review_denied", auto_authorization.denial_text(action.reason, prediction, count, evidence.local_reasons))
 
         try:
             if permitted():
@@ -1431,7 +1472,8 @@ async def _main(startup_started: float, lifetime: ExitStack):
             if trial_generation is not None and evidence is not None:
                 no_card = auto_no_card(shadow_reviewer.settings_path)
                 if reuse_task_read(request, evidence, scope, no_card):
-                    return approval_time.TimedApprovalDecision("once", source="auto_model")
+                    # Keep the original authority for privacy checks, without claiming a new review.
+                    return approval_time.TimedApprovalDecision("once", source="auto_model", reused_task_read=True)
                 if no_card and "once" in choices and auto_authorization.can_offer_read_card(evidence, request):
                     # A scheduler wakeup has the desktop handler too, but nobody waiting for a card.
                     if channel_name:
@@ -1490,7 +1532,10 @@ async def _main(startup_started: float, lifetime: ExitStack):
                         call = current()
                         if call is not None and shadow_reviewer is not None:
                             reviewer, access = shadow_reviewer, evidence.consent
-                            call.review_current = lambda: reviewer.current_route(access) is not None
+                            call.review_current = lambda: (reviewer.current_route(access) is not None
+                                                           and (not evidence.requires_long_script or (
+                                                               tools.approval_generation == trial_generation
+                                                               and not evidence.contains_private_egress())))
                     return decision
                 if read_fallback and card_reason == "reviewer_unavailable":
                     pending_yolo_approvals.discard(request_id)
@@ -1562,6 +1607,8 @@ async def _main(startup_started: float, lifetime: ExitStack):
 
     tools.set_approval_handler(request_tool_approval)
     tools.approval_snapshot_builder = capture_approval_snapshot
+    if approval_inbox is not None:
+        tools.local_check_counter = approval_inbox.count_local_check
     # "以后都允许" rules the person adds from a card (settings.json), and when a card may offer one.
     tools.grants.rules = AllowRules(model_settings_path())
     if approval_inbox is not None:
@@ -1620,7 +1667,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
     agent._sandbox = sandbox
     agent._mcp_manager = mcp_manager
     agent._learning_store = learning_store
-    skill_reviews = SkillReviewScheduler(agent, busy=lambda: _turn_busy() or restart.draining)
+    skill_reviews = SkillReviewScheduler(agent, busy=lambda: _turn_busy() or restart.draining, notify=_send)
     register_conversation_tools(agent, sandbox=sandbox, mcp_manager=mcp_manager,
                                 startup_profile=lambda: startup_profile_report, process_manager=process_manager)
     computer_state_emitter = ComputerStateEmitter(computer_runtime, _send)
@@ -2552,6 +2599,11 @@ async def _main(startup_started: float, lifetime: ExitStack):
                     await durable_io(task_store.finish_run, task_id, "completed")
                 task = await durable_io(task_store.get_task, task_id)
                 _send({"type": "task_status", "task": task})
+                move = conversation_move.active_move.get()
+                if (move and move.decision and turn_completed and not was_cancelled and not failed_message
+                        and not time_budget_exhausted and not write_conflicted and not terminal_output_failed
+                        and task and task["id"] == move.task and task["status"] == "completed"):
+                    move.completed = True
             elif runtime_task_id:
                 status = (
                     "cancelled" if was_cancelled else
@@ -2889,7 +2941,23 @@ async def _main(startup_started: float, lifetime: ExitStack):
     # Send the minimum state needed for the first useful frame before scanning
     # hundreds of historical session files for sidebar message counts.
     restored = agent.context.load()
+    if transfer and (not restored or transfer["branch_id"] != agent.context.branch_id):
+        _send({"type": "error", "code": "move_expired", "message": "无法恢复原会话及分支。"})
+        return 1
     startup_folder_notice = conversation_folder.apply_decision(agent.context, folder_decision)
+    if transfer:
+        try:
+            conversation_move.verify_start(transfer, initial_session_path)
+            if conversation_move.history_id(agent.context.messages) != transfer["history_id"]:
+                raise ValueError("Restored messages differ from the original session")
+            if not transfer.get("recover"):
+                await agent.context.save_async()
+            conversation_move.verify_start(transfer, initial_session_path, saved=True)
+        except Exception as exc:
+            _send({"type": "error", "code": "move_unconfirmed", "message": f"未能确认会话保存结果。{exc}"})
+            return 1
+    if restored:
+        await durable_io(recover_tool_batch, agent.context, task_store)
     startup_profiler.mark("session_restore")
     await _send_model_info()
     _send_session_info(notice=startup_folder_notice)
@@ -2960,7 +3028,8 @@ async def _main(startup_started: float, lifetime: ExitStack):
     _send_approval_tier()
     if os.getenv("ASTRA_UI_SURFACE") == "gui":
         _send({"type": "gui_ready", "workspace": str(Path(sandbox_workdir).resolve()),
-               "session_id": Path(agent.context.session_path).stem})
+               "session_id": Path(agent.context.session_path).stem,
+               **({"move_id": transfer["move_id"]} if transfer else {})})
 
     channel_models = ChannelModels(lambda: catalog, lambda: current_model_key,
                                    channels=functools.partial(channel_manager_holder.get, "manager"))
@@ -3146,9 +3215,14 @@ async def _main(startup_started: float, lifetime: ExitStack):
                               human_text: str | None = None, original_input: bool = False) -> bool:
         # Launching awaits before the turn starts; a background wake started meanwhile
         # would turn this message into steering for an automatic turn.
+        nonlocal latest_submission
         launching["messages"] += 1
         try:
+            if original_input:
+                latest_submission = msg.metadata.get("submission_id", "")
             accepted = await _launch_message_now(msg, input_text, resume_task, original_input=original_input)
+            if accepted and original_input:
+                question_broker.expire_move()
             if accepted and msg.sender == "user" and human_text is not None:
                 remember_human_message(_window().context, human_text, original_input=original_input)
             return accepted
@@ -3245,6 +3319,10 @@ async def _main(startup_started: float, lifetime: ExitStack):
         agent_holder["question_task_id"] = active_task_id
         msg.metadata["request_id"] = str(request_id)
         msg.metadata["goal_turn_generation"] = goal_turn_generation
+        # Retries and checkpoint continuations can replay input from a different
+        # project. Keep that input in the conversation without recertifying it.
+        if not original_input or resume_task is not None:
+            msg.metadata["skip_skill_evidence"] = True
         entered = False
         stopped = False
 
@@ -3292,8 +3370,45 @@ async def _main(startup_started: float, lifetime: ExitStack):
                     place = personal_turn_place(original_input, Path(window_context.session_path).stem,
                                                 channel_host=channel_host, personal_thread=personal_thread,
                                                 in_channel=bool(active_channel.get()))
-                    with followup_turn(place):
-                        await _stream_reply(msg, appshot_turn_owned=appshot_turn_owned, on_enter=enter_stream)
+                    move = None
+                    submission = msg.metadata.get("submission_id")
+                    if (movable and persisted and original_input and submission and resume_task is None
+                            and not personal_thread and not channel_host and not msg.metadata.get("source")
+                            and msg.sender == "user" and not msg.metadata.get("goal_round")
+                            and not msg.metadata.get("command_workflow") and not active_channel.get()):
+                        branch = window_context.branch_id
+                        owner = active_task_id
+                        owning_task = asyncio.current_task()
+
+                        def current_turn() -> bool:
+                            return (not (bar_mode.active or minimal_mode.active or local_mode.active or restart.draining
+                                         or active_channel.get() or _response_regenerating or waiting_inputs or steering_inputs)
+                                    and agent.context is window_context and window_context.session_path == context_path
+                                    and window_context.branch_id == branch and owner == active_task_id
+                                    and latest_submission == submission and active_task is owning_task
+                                    and owning_task is not None and not owning_task.cancelling()
+                                    and _response_head_current(notify=False))
+
+                        if current_turn():
+                            try:
+                                source = conversation_move.Directory.read(conversation_folder.current_folder())
+                                move = conversation_move.MoveTurn(Path(context_path), branch, owner, submission, source, current_turn)
+                            except ValueError:
+                                pass  # The turn still works without a transferable folder.
+                    token = conversation_move.active_move.set(move)
+                    try:
+                        with followup_turn(place):
+                            await _stream_reply(msg, appshot_turn_owned=appshot_turn_owned, on_enter=enter_stream)
+                        if move and move.completed and _event_writer is not None:
+                            try:
+                                event = await durable_io(move.finish)
+                            except (OSError, ValueError):
+                                _send({"type": "error", "code": "move_expired", "message": "目录或会话已变化，未移动。请重新选择。"})
+                            else:
+                                if event and move.current():
+                                    await _event_writer.send_async(event, private=True)
+                    finally:
+                        conversation_move.active_move.reset(token)
                 except (asyncio.CancelledError, Exception) as exc:
                     if streaming:
                         raise
@@ -3350,8 +3465,10 @@ async def _main(startup_started: float, lifetime: ExitStack):
         return await prepare_appshot_message(agent, msg)
 
     def _launch_appshot(msg: Msg, text: str) -> bool:
+        nonlocal latest_submission
         accepted = _start_message(msg, text, appshot_turn_owned=True, original_input=True)
         if accepted:
+            latest_submission = msg.metadata["submission_id"]
             remember_human_message(_window().context, text, original_input=True)
         return accepted
 
@@ -3799,12 +3916,13 @@ async def _main(startup_started: float, lifetime: ExitStack):
         _send({"type": "done"})
 
     def _memory_setting_command(c: str) -> None:
-        is_wiki = c.lower().split(maxsplit=2)[:2] == ["/memory", "wiki"]
+        action = _memory_setting_action(c)
         session_id = _current_memory_session()
-        if is_wiki:
+        if action in {"wiki", "diagnostics"}:
             issued_during_reply = _turn_busy()
+            workspace = agent._source_tracking_workdir() if action == "diagnostics" else None
 
-            async def wiki_command():
+            async def local_memory_command():
                 async with wiki_command_lock:
                     try:
                         output, error = await durable_io(
@@ -3813,18 +3931,21 @@ async def _main(startup_started: float, lifetime: ExitStack):
                             shlex.split(c)[1:],
                             session_id=session_id,
                             wiki=wiki,
+                            skill_store=skill_store,
+                            workspace=workspace,
                         )
                     except Exception as exc:
                         kind = type(exc).__name__
-                        logger.warning("Wiki command failed (%s)", kind)
-                        output, error = "", f"Wiki command failed ({kind})."
+                        label = "Wiki" if action == "wiki" else "Diagnostics"
+                        logger.warning("%s command failed (%s)", label, kind)
+                        output, error = "", f"{label} command failed ({kind})."
                     if issued_during_reply or _turn_busy():
                         _send({"type": "memory_notice", "event": "wiki_command", "message": error or output})
                     else:
                         _send({"type": "tool_result", "name": "memory", "output": output, "error": error, "code": ""})
                         _send({"type": "done"})
 
-            task = asyncio.create_task(wiki_command(), name="wiki-command")
+            task = asyncio.create_task(local_memory_command(), name=f"{action}-command")
             wiki_commands.add(task)
             task.add_done_callback(wiki_commands.discard)
             return
@@ -4744,6 +4865,7 @@ async def _main(startup_started: float, lifetime: ExitStack):
                         agent.end_session("session_switch")
                         agent.reset_conversation()
                         agent.context.adopt_session(candidate)
+                        await durable_io(recover_tool_batch, agent.context, task_store, mark=True)
                         notice = conversation_folder.apply_decision(agent.context, decision)
                         agent.begin_session()
                         if not session_exists(name):

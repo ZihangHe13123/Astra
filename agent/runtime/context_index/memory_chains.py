@@ -1,4 +1,4 @@
-"""Read consolidation provenance without treating an entire archive message as obsolete."""
+"""Link archived evidence and writing turns to subsequent memory revisions."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from time import perf_counter
 
 from ..memory import MemoryStore
 from ..memory_records import MemoryRecordRepository, holds_at, instant
+from ..session_recall import configured_session_recall_path, turn_receipts
 from ..wiki.read import logical_id
 from .models import MemoryChainNote, WikiCitationNote
 from .record_source import _eligible_metadata, _epoch, _revision, searchable_record
@@ -65,6 +66,16 @@ def _ineligible(row: sqlite3.Row, workspace: WorkspaceIdentity, cutoff: float) -
     return ""
 
 
+def _matches_turn(row: sqlite3.Row, receipt: str | None) -> bool:
+    if not receipt:
+        return False
+    try:
+        metadata = json.loads(row["metadata_json"])
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return isinstance(metadata, dict) and metadata.get("turn_receipt") == receipt
+
+
 @dataclass(frozen=True)
 class ChainReader:
     memory_path: Path
@@ -85,6 +96,9 @@ class ChainReader:
         deadline = perf_counter() + budget_ms / 1000
         try:
             keys = {f"archive:{n}": n for n in memory_ids}
+            # Context Index can point to a different archive with the same local IDs.
+            if memory_ids and self.archive_path.resolve() == configured_session_recall_path().resolve():
+                keys.update({f"turn-archive:{n}": n for n in memory_ids})
             with open_readonly_with_deadline(self.memory_path, remaining_read_ms(deadline), register_window=False) as (
                 db,
                 _,
@@ -96,10 +110,12 @@ class ChainReader:
                     (json.dumps(list(keys)),),
                 ).fetchall() if keys else []
                 anchors = {}
+                receipts = {}
                 if keys:
                     with open_readonly_with_deadline(
                         self.archive_path, remaining_read_ms(deadline), register_window=False
                     ) as (archive, _):
+                        archive.execute("BEGIN")
                         anchors = {
                             r["id"]: (r["origin"], r["timestamp"])
                             for r in archive.execute(
@@ -109,7 +125,12 @@ class ChainReader:
                                 (self.now.timestamp(), json.dumps(memory_ids)),
                             )
                         }
-                result = self._records(db, roots, keys, anchors, deadline) if keys else ChainResult()
+                        # Verify only actual foreground links, in the same snapshot
+                        # as the session and time checks. Never backfill missing proof.
+                        linked_turns = {keys[r["source_message_id"]] for r in roots
+                                        if r["source_message_id"].startswith("turn-archive:")}
+                        receipts = turn_receipts(archive, linked_turns.intersection(anchors))
+                result = self._records(db, roots, keys, anchors, receipts, deadline) if keys else ChainResult()
                 if include_wiki:
                     try:
                         remaining_read_ms(deadline)
@@ -159,6 +180,7 @@ class ChainReader:
         roots: list[sqlite3.Row],
         keys: dict[str, int],
         anchors: dict[int, tuple[str, float]],
+        receipts: dict[int, str],
         deadline: float,
     ) -> ChainResult:
         result = ChainResult()
@@ -174,7 +196,9 @@ class ChainReader:
                 created = instant(root["created_at"])
             except (ValueError, OSError, OverflowError):
                 created = float("nan")
-            if root["source_session_id"] != origin or not stamp <= created <= cutoff:
+            if (root["source_session_id"] != origin or not stamp <= created <= cutoff
+                    or (root["source_message_id"].startswith("turn-archive:")
+                        and not _matches_turn(root, receipts.get(n)))):
                 result.counts["invalid_origin"] += 1
                 continue
             linked.add(n)
@@ -182,7 +206,7 @@ class ChainReader:
                 result.counts["still_valid"] += 1
             else:
                 valid.append((n, root))
-        result.counts["unlinked"] = len(keys) - len(linked)
+        result.counts["unlinked"] = len(set(keys.values())) - len(linked)
         # Read all successors at each depth together, using the supersedes_id index.
         children: dict[str, list[sqlite3.Row]] = defaultdict(list)
         frontier = {r["id"] for _, r in valid}
@@ -199,23 +223,25 @@ class ChainReader:
             for row in found:
                 children[row["supersedes_id"]].append(row)
             frontier = {row["id"] for row in found if _epoch(row["created_at"]) <= cutoff} - seen
-        notes: dict[int, list[tuple[float, MemoryChainNote]]] = defaultdict(list)
+        notes: dict[int, dict[str, tuple[float, MemoryChainNote]]] = defaultdict(dict)
         for n, root in valid:
             try:
-                stamp, note, reason = self._follow(root, children)
+                stamp, note, reason = self._follow(root, children, keys, receipts.get(n))
             except (ValueError, OSError, OverflowError):
                 stamp, note, reason = 0, None, "broken_chain"
-            result.counts[reason] += 1
             if note is not None:
-                notes[n].append((stamp, note))
+                if note.memory_id in notes[n]:
+                    continue
+                notes[n][note.memory_id] = (stamp, note)
+            result.counts[reason] += 1
         result.notes = {
-            n: tuple(v for _, v in sorted(items, key=lambda x: (-x[0], x[1].memory_id))[:2])
+            n: tuple(v for _, v in sorted(items.values(), key=lambda x: (-x[0], x[1].memory_id))[:2])
             for n, items in notes.items()
         }
         return result
 
     def _follow(
-        self, root: sqlite3.Row, children: dict[str, list[sqlite3.Row]]
+        self, root: sqlite3.Row, children: dict[str, list[sqlite3.Row]], keys: dict[str, int], receipt: str | None
     ) -> tuple[float, MemoryChainNote | None, str]:
         end = root
         cutoff = self.now.timestamp()
@@ -237,10 +263,17 @@ class ChainReader:
         if reason:
             return 0, None, reason
         if end is not root and searchable_record(end, self.workspace, cutoff):
+            if (end["source_session_id"] == root["source_session_id"]
+                    and keys.get(end["source_message_id"]) == keys[root["source_message_id"]]
+                    and (not end["source_message_id"].startswith("turn-archive:") or _matches_turn(end, receipt))):
+                return 0, None, "same_turn"
             stamp = instant(end["valid_from"])
             date = datetime.fromtimestamp(stamp, self.now.tzinfo).date().isoformat()
             summary = MemoryStore.memory_summary(MemoryRecordRepository._from_row(end))
-            return stamp, MemoryChainNote("revised", date, end["id"], summary, _revision(end)), "revised"
+            return stamp, MemoryChainNote(
+                "revised", date, end["id"], summary, _revision(end),
+                saved_in_turn=root["source_message_id"].startswith("turn-archive:"),
+            ), "revised"
         if end["status"] in {"active", "expired"} and end["valid_until"] and not holds_at(end["valid_until"], cutoff):
             return 0, None, "ended"
         return 0, None, "broken_chain"
@@ -248,7 +281,7 @@ class ChainReader:
 
 def opened_lines(notes: Iterable[MemoryChainNote], pages: Iterable[WikiCitationNote] = ()) -> list[str]:
     return [
-        f"↳ A memory saved from this message changed on {note.date}; since then: {note.summary} (#{note.memory_id[:8]}). "
+        f"↳ A memory {note.link_description} changed on {note.date}; since then: {note.summary} (#{note.memory_id[:8]}). "
         "It covers only that memory; earlier times are unaffected."
         for note in notes
     ] + [f"↳ In wiki page #{note.page} 「{note.title}」." for note in pages]

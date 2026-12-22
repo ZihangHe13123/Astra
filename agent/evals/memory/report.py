@@ -100,6 +100,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         migration = "enabled" if report.get("migrate_core") else "disabled"
         lines.extend(["", f"## Live answers ({report.get('model', '?')})", "",
                       f"Core migration before each scenario is {migration}.", "", *live_tables(report["modes"])])
+        if "max_iterations" in report:
+            lines.extend(["", f"ReAct iteration limit per turn is {report['max_iterations'] or 'unlimited'}.", ""])
+            for mode, data in report["modes"].items():
+                hits = data["iteration_budget_hits"]
+                lines.append(f"- {mode} reached the iteration limit on {len(hits)} turns"
+                             + (f" ({', '.join(hits)})" if hits else "") + ".")
         if report.get("migrate_core"):
             for mode, data in report["modes"].items():
                 for failure in data.get("failures", []):

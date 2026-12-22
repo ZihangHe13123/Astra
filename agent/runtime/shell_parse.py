@@ -236,8 +236,12 @@ _QUOTED_VARIABLE = re.compile(r'"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0
 class Script:
     path: str
     text: str
-    shell: bool
+    kind: str
     cwd: Path | None
+
+    @property
+    def shell(self) -> bool:
+        return self.kind == "shell"
 
 
 @dataclass(frozen=True)

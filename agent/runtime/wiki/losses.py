@@ -16,17 +16,13 @@ from ..memory_records import MemoryRecord, holds_at
 from ..session_store import SessionStore
 from .clean import redact
 from .common import child, compact
+from .evidence import evidence_day
 from .history import JournalReplay, _base, turns
 from .model import contains_key
 from .pages import Claim, _leaks, page_claims, sorted_claim_ids
 from .read import readable_page
 from .source import eligible_key
-from .store import _claim, pass_state
-
-
-def digest_id(cid: str) -> int:
-    # save_digests reserves forty permanent slots per digest, including after credential removal.
-    return (int(cid[1:]) - 1) // 40 + 1
+from .store import _claim, digest_id, forgotten_refs, has_forgotten_source, pass_state
 
 
 def skipped_ids(op, digest_ids):
@@ -36,15 +32,6 @@ def skipped_ids(op, digest_ids):
         if isinstance(cid, str) and re.fullmatch(r"c[1-9]\d{0,17}", cid) and digest_id(cid) in digest_ids:
             keys.add(cid)
     return keys
-
-
-def forgotten_refs(db):
-    """A forgotten page can have several source references and no single source_message_id."""
-    return {row[0] for row in db.execute(
-        "SELECT source_message_id FROM memory_records WHERE status='forgotten' AND source_message_id!='' "
-        "UNION ALL SELECT json_extract(c.value,'$.ref') FROM memory_records r, "
-        "json_each(r.metadata_json,'$.citations') c "
-        "WHERE r.kind='page' AND r.status='forgotten' AND c.type='object'")}
 
 
 def normalized(text):
@@ -143,7 +130,7 @@ class SourceChecks:
             return active
         fingerprints = set(json.loads(row["fingerprints"]))
         for ref in claim.refs:
-            if not ref.ref or not ref.ts:
+            if not ref.ref or not evidence_day(ref.ts):
                 return "source_missing"
             short = re.fullmatch(r"([uat])(\d+)(?:\.\d+)?", ref.short)
             if not short or (active is not None and active.get(int(short[2])) not in fingerprints):
@@ -243,11 +230,8 @@ def _scan(store, db, now, keys, *, only=None):
         report.rows[row["id"]] = dict(row)
         for raw in json.loads(row["claims"]):
             if (raw["id"] in candidates or raw["id"] in used) and digest_id(raw["id"]) == row["id"]:
-                try:
-                    claims[raw["id"]] = _claim(raw)
-                except (TypeError, KeyError):
-                    # A partial historical record is not authority to reconstruct missing evidence.
-                    continue
+                if claim := _claim(raw):
+                    claims[claim.id] = claim
     exact = {(claims[c].workspace, claims[c].subject, claims[c].kind, normalized(claims[c].text))
              for c in used if c in claims}
     lines = set()
@@ -279,7 +263,7 @@ def _scan(store, db, now, keys, *, only=None):
         elif (row["status"] not in ("merged", "pending") or row["pass_id"] != parents.get(origin, origin)
               or claim.kind == "howto"):
             item.state = "withdrawn"
-        elif any(r.ref in withdrawn_refs or (r.ref or "").removeprefix("archive:") in withdrawn_refs for r in claim.refs):
+        elif has_forgotten_source(claim, withdrawn_refs):
             item.state = "forgotten"
         elif not head:
             item.state = "page_deleted" if page else "no_target"

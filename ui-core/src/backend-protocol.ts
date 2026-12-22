@@ -171,6 +171,27 @@ export class EventDeliveryState {
   }
 }
 
+function checkMove(event: PyEvent, envelope: Envelope) {
+  const path = (s: unknown) => typeof s === "string" && /^(?:\/|[a-z]:[\\/]|\\\\)/iu.test(s)
+    && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(s);
+  if (event.type === "user_question_request") {
+    const options = event.questions?.flatMap(q => q.options ?? []) ?? [];
+    if (!event.move_id && !options.some(o => Object.hasOwn(o, "move_to"))) return;
+    const paths = options.filter(o => Object.hasOwn(o, "move_to")).map(o => o.move_to);
+    if (event.questions.length !== 1 || event.questions[0].multi_select !== false || event.mode !== "blocking"
+        || !paths.length || paths.length >= options.length || !paths.every(path)
+        || new Set(paths).size !== paths.length || paths.includes(event.from_workspace)
+        || new Set(options.map(o => o.label)).size !== options.length || !event.session_id) throw new TypeError("Invalid move question");
+  } else if (event.type === "conversation_move") {
+    if (!event.session || !path(event.workspace) || !path(event.requested) || event.workspace === event.from_workspace
+        || ![event.directory_id, event.source_id].every(id => typeof id === "string" && /^\d+:\d+$/.test(id))
+        || typeof event.history_id !== "string" || !/^[a-f0-9]{64}$/.test(event.history_id)) throw new TypeError("Invalid move");
+  } else return;
+  if (envelope.replayed || !path(event.from_workspace)
+      || ![event.move_id, event.branch_id, event.request_id, event.task_id, event.submission_id]
+        .every(s => typeof s === "string" && s.length > 0)) throw new TypeError("Invalid move identity");
+}
+
 export function createBackendEventReceiver(
   handle: (event: PyEvent) => void,
   report: (diagnostic: ProtocolDiagnostic) => void,
@@ -204,6 +225,8 @@ export function createBackendEventReceiver(
       return;
     }
     const envelope = event as PyEvent & Envelope;
+    try { checkMove(event, envelope); }
+    catch (error) { failed("parse", event.type, error); return; }
     if (delivery.duplicate(envelope)) {
       // A completed turn supersedes its replayed transient controls, and a
       // resolution supersedes its request. Retire their failed delivery slots

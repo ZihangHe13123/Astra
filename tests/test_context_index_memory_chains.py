@@ -21,7 +21,7 @@ from agent.runtime.context_index.session_source import SessionRecommendationSour
 from agent.runtime.context_index.sqlite_reader import ReadDeadlineExceeded
 from agent.runtime.context_index.workspace import resolve_workspace
 from agent.runtime.memory import MemoryStore
-from agent.runtime.session_recall import SessionRecall
+from agent.runtime.session_recall import SessionRecall, hide_turn_messages, restore_turn_messages, turn_messages
 from agent.runtime.tools import session_recall as tools
 from agent.runtime.tools.memory import register_memory_tools
 from agent.runtime.tools.registry import ToolRegistry
@@ -84,7 +84,7 @@ class Archive:
             [self.mid], UNHURRIED_CHAIN_MS
         )
 
-    def build(self, query=ASK):
+    def build(self, query=ASK, *, needle="copper spring"):
         broker = ContextIndexBroker(
             "session",
             2000,
@@ -99,11 +99,27 @@ class Archive:
                 query, "request", "other-session", self.workspace, NOW, frozenset(), memory_path=self.paths.memory_db
             )
         )
-        old = next(row for row in pack.rows if row.source == "session" and "copper spring" in row.description)
+        old = next(row for row in pack.rows if row.source == "session" and needle in row.description)
         return broker, pack, old
 
     def search(self):
         return tools._search(query="carnelian metronome", source_type="astra", window=2)
+
+    def front(self, text, *, old=None, days=0, message=None, scope=None, archive=None):
+        registry = ToolRegistry()
+        register_memory_tools(
+            registry, self.store, session_id=lambda: scope or self.scope,
+            messages=lambda: [{"role": "user", "content": OLD if not days else NEW}],
+        )
+        args = dict(action="revise", memory_id=old) if old else dict(action="remember", kind="user_fact", scope="global")
+        token = hide_turn_messages(turn_messages(archive or self.archive, message or self.mid))
+        try:
+            with simulated_clock(START + timedelta(days=days, minutes=1)):
+                result = asyncio.run(registry.execute("memory", dict(args, summary=text, content=text)))
+            assert not result.get("error"), result
+        finally:
+            restore_turn_messages(token)
+        return next(r for r in self.store.record_store.list_records(status="active") if r.content == text)
 
 
 @pytest.fixture
@@ -118,7 +134,17 @@ def world(tmp_path, monkeypatch):
             w.archive.close()
 
 
-def test_consolidation_write_visible_in_all_three_entries(world):
+def test_long_anchor_cannot_crowd_out_its_correction(world):
+    with world.archive._get_conn() as ar:
+        ar.execute("UPDATE messages SET content=? WHERE id=?", (OLD + " extra detail" * 600, world.mid))
+    world.revised()
+    broker, _, row = world.build()
+    opened = broker.open([row.handle], 0)
+    assert opened.index(OLD) < opened.index("…") < opened.index(NEW)
+    assert "earlier times are unaffected." in opened
+
+
+def test_consolidation_write_visible_in_all_three_entries(world, monkeypatch):
     _, new = world.revised()
     broker, pack, row = world.build()
     (note,) = row.memory_chain
@@ -134,11 +160,13 @@ def test_consolidation_write_visible_in_all_three_entries(world):
         )
         < opened.index("repair receipt")
     )
+    # Session search uses the configured time zone for both the message and its later correction.
+    monkeypatch.setenv("AGENT_TIMEZONE", "Asia/Tokyo")
     matches = json.loads(world.search())["results"]
+    assert next(r for r in matches if r["message_id"] == world.mid)["timestamp"] == "2025-10-02 00:30"
     messages = [m for r in matches for m in (r, *r["window_context"])]
-    search_date = (START + timedelta(days=1)).astimezone(datetime.now().astimezone().tzinfo).date().isoformat()
     assert all(
-        m.get("later_memory") == [{"since": search_date, "memory_id": new[:8], "later": NEW}]
+        m.get("later_memory") == [{"since": "2025-10-03", "memory_id": new[:8], "later": NEW}]
         for m in messages
         if m.get("message_id", m.get("id")) == world.mid
     )
@@ -171,6 +199,237 @@ def test_memory_tool_context_index_provenance_is_never_an_archive_key(world):
     broker, pack, row = world.build()
     assert "↳" not in pack.rendered and "↳" not in broker.open([row.handle], 1)
     assert "later_memory" not in world.search()
+
+
+def test_front_turn_can_save_a_translation_and_show_a_later_edit_in_all_entries(world):
+    changes = []
+    world.store.on_change = changes.append
+    old = world.front("旧节拍器使用铜弹簧。")
+    assert "later_memory" not in world.search()
+    mid = world.archive.log_message(world.sid, "user", NEW, timestamp=(START + timedelta(days=1)).timestamp())
+    new = world.front("摆锤改用象牙配重。", old=old.record_id, days=1, message=mid)
+    assert [old.source_message_id, new.source_message_id] == [f"turn-archive:{world.mid}", f"turn-archive:{mid}"]
+    assert all("origin" not in change for change in changes)
+    assert "Saved during" in world.store.read_memory(old.record_id)
+    broker, pack, row = world.build()
+    assert "saved during this turn" in pack.rendered and "from that message" not in pack.rendered
+    assert new.content in pack.rendered
+    opened = broker.open([row.handle], 1)
+    assert "saved during this turn" in opened and new.content in opened
+    expected = [{"link": "saved_in_turn", "since": "2025-10-02", "memory_id": new.record_id[:8], "later": new.content}]
+    hit = json.loads(world.search())["results"][0]
+    assert hit["later_memory"] == expected
+    scroll = json.loads(tools._search(session_id=world.sid, around_message_id=world.mid))
+    assert next(m for m in scroll["window"] if m["id"] == world.mid)["later_memory"] == expected
+
+
+def test_same_message_edits_have_no_note_then_one_note_after_a_different_turn(world):
+    first = world.front("An earlier draft")
+    second = world.front("A second draft", old=first.record_id)
+    last = world.front("The saved draft", old=second.record_id)
+    broker, pack, row = world.build()
+    assert not row.memory_chain and "↳" not in pack.rendered and "↳" not in broker.open([row.handle], 1)
+    assert "later_memory" not in world.search()
+    mid = world.archive.log_message(world.sid, "user", NEW, timestamp=(START + timedelta(days=1)).timestamp())
+    new = world.proposal(NEW, old=last.record_id, message=mid, days=1)
+    (note,) = json.loads(world.search())["results"][0]["later_memory"]
+    assert note["memory_id"] == new[:8] and note["link"] == "saved_in_turn"
+    assert world.lookup().counts["unlinked"] == 0
+
+
+def test_same_message_consolidated_edits_do_not_imply_a_later_turn(world):
+    old = world.proposal("Original extraction")
+    world.proposal("Refined extraction", old=old)
+    assert not world.lookup().notes
+    assert "later_memory" not in world.search()
+
+
+def test_mixed_links_follow_the_old_version_not_the_writer_of_the_replacement(world):
+    first = world.front("The case is round.")
+    second = world.proposal("The spring is copper.")
+    mid = world.archive.log_message(world.sid, "user", NEW, timestamp=(START + timedelta(days=1)).timestamp())
+    world.proposal("The case is oval.", old=first.record_id, message=mid, days=1)
+    world.front("A steel spring.", old=second, message=mid, days=1)
+    broker, pack, row = world.build()
+    for text in (pack.rendered, broker.open([row.handle], 1)):
+        assert "saved during this turn" in text and "saved from this message" in text
+    notes = json.loads(world.search())["results"][0]["later_memory"]
+    assert {n["later"]: n.get("link") for n in notes} == {"The case is oval.": "saved_in_turn", "A steel spring.": None}
+    assert world.lookup().counts["unlinked"] == 0
+
+
+def test_turn_reference_requires_the_matching_archive_and_session(world):
+    other = SessionRecall(world.paths.home / "other.db")
+    other.init_db()
+    try:
+        other_mid = other.log_message(other.get_or_create_session(world.scope), "user", OLD, timestamp=START.timestamp())
+        assert other_mid == world.mid
+        assert world.front("Different archive", archive=other).source_message_id == "0"
+        old = world.front("Valid turn")
+        assert old.source_message_id == f"turn-archive:{world.mid}"
+        mid = world.archive.log_message(world.sid, "user", NEW, timestamp=(START + timedelta(days=1)).timestamp())
+        world.front(NEW, old=old.record_id, days=1, message=mid)
+        assert world.mid in world.lookup().notes
+        # Context Index can read a separate archive with identical local IDs and session keys.
+        reader = memory_chains.ChainReader(world.paths.memory_db, other.db_path, world.workspace, NOW)
+        assert not reader.resolve([other_mid], UNHURRIED_CHAIN_MS).notes
+    finally:
+        other.close()
+    assert world.front("Another session", scope="elsewhere").source_message_id == "0"
+    assert world.front("Other branch", scope="branch_123_alternate").source_message_id == "0"
+    assert world.front("Assistant message", message=world.mid + 1).source_message_id == "0"
+
+
+@pytest.mark.parametrize("swap", ["configure", "replace"])
+def test_turn_link_survives_reopen_but_not_another_archive_with_the_same_ids(world, monkeypatch, swap):
+    first = world.front("Instrument in box E.")
+    mid = world.archive.log_message(world.sid, "user", NEW, timestamp=(START + timedelta(days=1)).timestamp())
+    last = world.front("Instrument in box Q.", old=first.record_id, message=mid, days=1)
+    path = world.archive.db_path
+    world.archive.close()
+    other_path = world.paths.home / "independent.db"
+    other = SessionRecall(other_path)
+    other.init_db()
+    other_sid = other.get_or_create_session(world.scope, workspace_key=world.workspace.key)
+    question = "What is the weather for a glacier hike?"
+    assert other.log_message(other_sid, "user", question, timestamp=START.timestamp()) == world.mid
+    other.close()
+
+    def switch(target):
+        world.archive.close()
+        monkeypatch.setenv("ASTRA_SESSION_RECALL_DB", str(target))
+        world.archive = SessionRecall()
+        world.archive.init_db()
+        monkeypatch.setattr(tools, "_SR", world.archive)
+
+    backup = path.with_suffix(".original")
+    if swap == "replace":
+        path.rename(backup)
+        other_path.rename(path)
+    switch(path if swap == "replace" else other_path)
+    broker, pack, row = world.build(question, needle="glacier hike")
+    opened = broker.open([row.handle], 0)
+    search = tools._search(query="glacier hike", source_type="astra", window=1)
+    for text in (pack.rendered, opened, search):
+        assert "glacier hike" in text and last.content not in text
+    assert not row.memory_chain and "later_memory" not in search
+
+    world.archive.close()
+    if swap == "replace":
+        backup.replace(path)
+    switch(path)
+    assert world.lookup().notes[world.mid][0].memory_id == last.record_id
+    assert last.content in world.search()
+
+
+@pytest.mark.parametrize("change", ["archive", "message", "legacy", "invalid"])
+def test_turn_link_must_still_match_the_original_archive_and_message(world, change):
+    old = world.front("First cabinet")
+    mid = world.archive.log_message(world.sid, "user", NEW, timestamp=(START + timedelta(days=1)).timestamp())
+    new = world.front("Later cabinet", old=old.record_id, days=1, message=mid)
+    assert world.lookup().notes[world.mid][0].memory_id == new.record_id
+    if change == "archive":
+        # Leave even the archive's internal session id, time and text identical.
+        with world.archive._get_conn() as db:
+            db.execute("DELETE FROM recall_meta WHERE key='archive_id'")
+        world.archive.init_db()
+    elif change == "message":
+        with world.archive._get_conn() as db:
+            db.execute("UPDATE messages SET content=? WHERE id=?", (OLD + " corrected", world.mid))
+    else:
+        with world.store.record_store._connection() as db:
+            data = dict(old.metadata)
+            data.pop("turn_receipt", None)
+            if change == "invalid":
+                data["turn_receipt"] = {"bad": True}
+            db.execute("UPDATE memory_records SET metadata_json=? WHERE id=?", (json.dumps(data), old.record_id))
+    assert not world.lookup().notes
+    assert "later_memory" not in world.search()
+    assert world.store.resolve_record(new.record_id, active_only=True).content == new.content
+
+
+def test_turn_changed_before_tool_save_preserves_local_fallback(world):
+    token = hide_turn_messages(turn_messages(world.archive, world.mid))
+    try:
+        with world.archive._get_conn() as db:
+            db.execute("UPDATE messages SET content=? WHERE id=?", ("Different user request", world.mid))
+        registry = ToolRegistry()
+        register_memory_tools(registry, world.store, session_id=lambda: world.scope,
+                              messages=lambda: [{"role": "user", "content": OLD}])
+        result = asyncio.run(registry.execute("memory", {"action": "remember", "kind": "user_fact", "summary": OLD}))
+        assert not result["error"]
+        saved, = world.store.record_store.list_records(status="active")
+        assert saved.source_message_id == "0" and "turn_receipt" not in saved.metadata
+    finally:
+        restore_turn_messages(token)
+
+
+def test_archive_move_keeps_the_link_and_revisions_do_not_inherit_turn_receipts(world, monkeypatch):
+    first = world.front("First cabinet")
+    path = world.archive.db_path
+    moved = path.with_name("relocated.db")
+    world.archive.close()
+    path.rename(moved)
+    monkeypatch.setenv("ASTRA_SESSION_RECALL_DB", str(moved))
+    world.archive = SessionRecall()
+    world.archive.init_db()
+    monkeypatch.setattr(tools, "_SR", world.archive)
+    mid = world.archive.log_message(world.sid, "user", NEW, timestamp=(START + timedelta(days=1)).timestamp())
+    second = world.front("Second cabinet", old=first.record_id, message=mid, days=1)
+    assert first.metadata["turn_receipt"] != second.metadata["turn_receipt"]
+    assert world.lookup().notes[world.mid][0].memory_id == second.record_id
+    assert first.metadata["turn_receipt"] not in world.store.read_memory(first.record_id)
+    assert first.metadata["turn_receipt"] not in world.search()
+    assert OLD not in json.dumps(first.metadata)
+
+    # A correction proposed by consolidation uses its own evidence, never the
+    # preceding foreground turn's receipt.
+    last_mid = world.archive.log_message(
+        world.sid, "user", "Other cabinet", timestamp=(START + timedelta(days=2)).timestamp()
+    )
+    last = world.proposal("Third cabinet", old=second.record_id, message=last_mid, days=2)
+    saved = world.store.resolve_record(last, active_only=True)
+    assert saved.source_message_id == f"archive:{last_mid}" and "turn_receipt" not in saved.metadata
+    assert world.lookup().notes[world.mid][0].memory_id == last
+
+
+def test_turn_receipt_belongs_to_the_saved_version_even_if_a_later_archive_reuses_the_number(world, monkeypatch):
+    first = world.front("Original cabinet")
+    other = SessionRecall(world.paths.home / "separate.db")
+    other.init_db()
+    try:
+        other_mid = other.log_message(other.get_or_create_session(world.scope), "user", NEW,
+                                      timestamp=(START + timedelta(days=1)).timestamp())
+        assert other_mid == world.mid
+        with monkeypatch.context() as patch_env:
+            patch_env.setenv("ASTRA_SESSION_RECALL_DB", str(other.db_path))
+            revised = world.front("Moved cabinet", old=first.record_id, message=other_mid, days=1, archive=other)
+            reader = memory_chains.ChainReader(world.paths.memory_db, other.db_path, world.workspace, NOW)
+            assert not reader.resolve([other_mid], UNHURRIED_CHAIN_MS).notes
+        assert world.lookup().notes[world.mid][0].memory_id == revised.record_id
+    finally:
+        other.close()
+
+
+def test_front_turn_does_not_move_on_duplicate_save_or_enter_historical_redating(world):
+    from agent.cli.memory_redate import _plan
+
+    first = world.front("The dial is blue.")
+    mid = world.archive.log_message(world.sid, "user", "Keep that.", timestamp=(START + timedelta(days=1)).timestamp())
+    again = world.front(first.content, days=1, message=mid)
+    assert again.record_id == first.record_id and again.source_message_id == f"turn-archive:{world.mid}"
+    with world.store.record_store._connection() as db:
+        assert _plan(db, world.archive._get_conn()) == ([], [])
+
+
+def test_truncated_front_summary_keeps_link_kind_and_date(world):
+    first = world.front("First version")
+    mid = world.archive.log_message(world.sid, "user", NEW, timestamp=(START + timedelta(days=1)).timestamp())
+    world.front("座钟" * 50, old=first.record_id, days=1, message=mid)
+    _, pack, row = world.build()
+    (note,) = row.memory_chain
+    assert len(note.summary) < 100
+    assert "saved during this turn" in pack.rendered and note.date in pack.rendered
 
 
 def test_terminal_version_and_future_successor(world):

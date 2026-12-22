@@ -44,7 +44,7 @@ const optionHelp: Record<string, [string, string]> = {
   "/skills health": ["检查技能", "查看使用记录和疑似问题"],
   "/skills health --preview": ["只读盘点", "查看目录开销、附件和依赖"],
   "/learn undo": ["撤销技能更改", "填写变更 ID。若只撤销一项独立修订，在 ID 后加上技能名"],
-  "/learn background": ["后台复盘", "查看待核实标记的开关、模型、外发授权和预算"],
+  "/learn background": ["后台复盘", "查看待核实标记、自动整理、模型、外发授权和预算"],
   "/skills feedback": ["技能执行记录", "填写任务 ID 查看工具回执"],
   "/skills flag": ["报告疑似问题", "填写技能名和问题说明，保留正常使用"],
   "/skills resolve": ["解决问题", "填写技能名和问题编号"],

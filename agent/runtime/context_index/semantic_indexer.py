@@ -11,8 +11,8 @@ from collections.abc import Callable
 
 from ..instance_lock import InstanceAlreadyRunning, InstanceLock
 from . import embedder, semantic_index
-from .semantic_index import file_version, rebuild_source, warm_snapshot
-from .vector_index import default_vectors_db_path
+from .semantic_index import rebuild_source, warm_snapshot
+from .vector_index import default_vectors_db_path, file_version
 
 _log = logging.getLogger(__name__)
 _stop = threading.Event()
@@ -22,7 +22,8 @@ atexit.register(_stop.set)
 
 
 def start_background(session_path: Path, memory_path: Path, vectors_path: Path,
-                     *, enabled: Callable[[], bool] = lambda: True) -> threading.Thread | None:
+                     *, enabled: Callable[[], bool] = lambda: True,
+                     warmup: threading.Thread | None = None) -> threading.Thread | None:
     """Maintain already-enabled indexes; never bootstrap or download a model."""
     if not embedder._enabled() or not vectors_path.is_file():
         return None
@@ -35,6 +36,10 @@ def start_background(session_path: Path, memory_path: Path, vectors_path: Path,
             return None
 
         def work() -> None:
+            # Wait here, off the request path and before acquiring the writer
+            # lease, so a cold boot does not miss the first 30-second cycle.
+            if warmup is not None:
+                warmup.join()
             versions: dict[str, tuple] = {}
             owner = InstanceLock(vectors_path.with_suffix(vectors_path.suffix + ".memory-index.lock"))
 

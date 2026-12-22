@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 import hashlib
 from itertools import count
+import json
 from unittest.mock import patch
 
 from agent.evals.environment import temporary_environment
@@ -86,7 +87,22 @@ def capture(root):
 
 
 def test_three_default_outputs_match_main_bytes(tmp_path):
-    assert [hashlib.sha256(x.encode()).hexdigest() for x in capture(tmp_path)] == BASELINE
+    rendered, opened, search = capture(tmp_path)
+    # Check the new scroll coordinates, then compare every other byte to the
+    # original chain-off fixture, including the archived session's real title.
+    location = " · session_id=archive-fixture message_id=1"
+    assert rendered.count(location) == 1
+    rendered = rendered.replace(location, "")
+    location = "session_id=archive-fixture\n<item>message_id=1 "
+    assert opened.count(location) == 1
+    opened = opened.replace(location, "<item>")
+    # Default discovery now returns single-line JSON. Check its
+    # exact wire format, then restore the original indentation for byte parity.
+    assert isinstance(search, str)
+    payload = json.loads(search)
+    assert search == json.dumps(payload, ensure_ascii=False)
+    original = json.dumps(payload, ensure_ascii=False, indent=2)
+    assert [hashlib.sha256(x.encode()).hexdigest() for x in (rendered, opened, original)] == BASELINE
 
 
 BASELINE = [

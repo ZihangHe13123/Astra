@@ -1,4 +1,8 @@
 import sqlite3
+import time
+from contextlib import closing, contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -6,6 +10,7 @@ import pytest
 
 from agent.runtime.context_index import session_source as session_source_module
 from agent.runtime.context_index.models import SourceLocator
+from agent.runtime.context_index.query import plan_query
 from agent.runtime.context_index.session_source import (
     SessionRecommendationSource,
     active_context_fingerprints,
@@ -200,8 +205,9 @@ def test_session_channel_failure_preserves_other_channel(
     assert result.error_category == "database_error"
 
 
+@pytest.mark.parametrize("native", [False, True])
 def test_relevance_exhausting_total_deadline_keeps_completed_recency(
-    recall_db, monkeypatch
+    recall_db, monkeypatch, native
 ):
     source = SessionRecommendationSource(recall_db, deadline_ms=75)
     original_recency = source._recency_rows
@@ -228,9 +234,12 @@ def test_relevance_exhausting_total_deadline_keeps_completed_recency(
         progress_checkpoint(connection)
         return original_recency(connection, *args, **kwargs)
 
-    monkeypatch.setattr(source, "_relevance_rows", relevance_exhausts_budget)
+    target = "_native_relevance_rows" if native else "_relevance_rows"
+    monkeypatch.setattr(source, target, relevance_exhausts_budget)
     monkeypatch.setattr(source, "_recency_rows", checked_recency)
-    result = source.recommend("no matching words", WORKSPACE, "current", frozenset(), NOW)
+    query = "no matching words"
+    plan = replace(plan_query(query, datetime.fromtimestamp(NOW, UTC)), include_recent=True) if native else None
+    result = source.recommend(query, WORKSPACE, "current", frozenset(), NOW, plan)
 
     assert result.availability == "available"
     assert result.recency
@@ -1049,6 +1058,118 @@ def test_like_results_do_not_depend_on_fts_index_completeness(tmp_path):
     assert [item.locator.secondary for item in result.relevance] == ids[::-1]
 
 
+@pytest.mark.parametrize("index", ["current", "missing_row", "stale", "no_trigger", "case_sensitive", "no_meta"])
+def test_mixed_short_words_keep_literal_matches_and_filters(tmp_path, index):
+    path = tmp_path / "mixed.db"
+    with closing(SessionRecall(path)) as recall:
+        recall.init_db()
+        db = recall._get_conn()
+        if index == "case_sensitive":
+            db.execute("DROP TABLE messages_fts")
+            db.execute("CREATE VIRTUAL TABLE messages_fts USING fts5("
+                       "content, content=messages, content_rowid=id, tokenize='trigram case_sensitive 1')")
+        messages = [
+            ("user", "aa bb only short words", NOW - 5),
+            ("user", "AA KELVIN 会议 temperature", NOW - 4),
+            ("user", "aa Kelvin different spelling", NOW - 3),
+            ("user", "aa bb kelvin all terms", NOW - 2),
+            ("user", "aa bb kelvin future", NOW + 1),
+        ]
+        ids = _add_session(db, "mixed", "Mixed", WORKSPACE.key, messages)
+        if index == "missing_row":
+            db.execute("INSERT INTO messages_fts(messages_fts,rowid,content) VALUES ('delete',?,?)",
+                       (ids[1], messages[1][1]))
+        if index == "no_meta":
+            db.execute("DROP TABLE recall_meta")
+        if index == "stale":
+            db.execute("INSERT INTO recall_meta(key,value) VALUES('fts_stale','1')")
+        if index in {"stale", "no_trigger"}:
+            db.execute("DROP TRIGGER messages_au")
+            db.execute("UPDATE messages SET content='aa bb kelvin 会议 updated' WHERE id=?", (ids[0],))
+        db.commit()
+
+    reader = SessionRecommendationSource(path)
+    plan = plan_query("aa bb kelvin", datetime.fromtimestamp(NOW, UTC))
+    result = reader.recommend(plan.query, WORKSPACE, "current", frozenset(), NOW, plan)
+    assert not result.error_category
+    hits = {c.locator.secondary: c.native_query_rank for c in result.relevance}
+    assert set(hits) == {ids[0], ids[1], ids[3]}
+    updated = index in {"stale", "no_trigger"}
+    assert (hits[ids[0]] == hits[ids[3]]) == updated
+    assert hits[ids[3]] < hits[ids[1]]
+    search = reader.search(plan, WORKSPACE, "astra", frozenset({ids[3]}),
+                           deadline=time.perf_counter() + 5, limit=10)
+    assert {c.locator.secondary: c.native_query_rank for c in search.relevance} == {
+        ids[0]: hits[ids[0]], ids[1]: hits[ids[1]],
+    }
+    relaxed = reader.search(plan, WORKSPACE, "astra", frozenset({ids[3]}),
+                            deadline=time.perf_counter() + 5, limit=10, minimum=1)
+    assert {c.locator.secondary for c in relaxed.relevance} == set(ids[:3])
+    # With one short term, the long term is mandatory. An incomplete
+    # posting list cannot narrow the set of rows in this case either.
+    single = plan_query("aa kelvin", datetime.fromtimestamp(NOW, UTC))
+    result = reader.recommend(single.query, WORKSPACE, "current", frozenset(), NOW, single)
+    assert not result.error_category
+    assert {c.locator.secondary for c in result.relevance} == ({ids[0], ids[1], ids[3]} if updated else {ids[1], ids[3]})
+    # A CJK pair has its own posting list, but a mixed mask also depends
+    # on the long term's index. It must honor the same fallback.
+    pair = plan_query("会议 kelvin", datetime.fromtimestamp(NOW, UTC))
+    result = reader.recommend(pair.query, WORKSPACE, "current", frozenset(), NOW, pair)
+    assert not result.error_category
+    assert {c.locator.secondary for c in result.relevance} == ({ids[0], ids[1]} if updated else {ids[1]})
+
+
+@pytest.mark.parametrize("query", ["aa bb kelvin", "aa row kelvin"])
+def test_mixed_scan_does_not_check_every_long_literal_on_every_row(tmp_path, monkeypatch, query):
+    path = tmp_path / "mixed-cost.db"
+    with closing(SessionRecall(path)) as recall:
+        recall.init_db()
+        db = recall._get_conn()
+        messages = [("user", f"aa bb row {i}", NOW - 100 + i) for i in range(50)]
+        messages.append(("user", "aa bb kelvin row", NOW - 1))
+        ids = _add_session(db, "cost", "Cost", WORKSPACE.key, messages)
+        db.commit()
+
+    # Delegate to SQLite's literal matcher, counting only full-text checks.
+    checked = []
+
+    @contextmanager
+    def observe(*args, **kwargs):
+        with open_readonly(*args, **kwargs) as conn, closing(sqlite3.connect(":memory:")) as oracle:
+            def like(pattern, text, escape):
+                if pattern == "%kelvin%":
+                    checked.append(text)
+                return oracle.execute("SELECT ? LIKE ? ESCAPE ?", (text, pattern, escape)).fetchone()[0]
+            conn.create_function("like", 3, like, deterministic=True)
+            yield conn
+
+    monkeypatch.setattr(session_source_module, "open_readonly", observe)
+    plan = plan_query(query, datetime.fromtimestamp(NOW, UTC))
+    result = SessionRecommendationSource(path).recommend(plan.query, WORKSPACE, "current", frozenset(), NOW, plan)
+    assert not result.error_category
+    assert result.relevance[0].locator.secondary == ids[-1]
+    assert checked == ["aa bb kelvin row"]
+
+
+def test_short_targets_are_literal_identifiers_in_mixed_queries(tmp_path):
+    with closing(SessionRecall(tmp_path / "target.db")) as recall:
+        recall.init_db()
+        db = recall._get_conn()
+        ids = _add_session(db, "terms", "Terms", WORKSPACE.key, [
+            ("user", "mail 配置和调用步骤", NOW - 1),
+            ("user", "ai_log 配置和调用步骤", NOW - 2),
+            ("user", "mail 里的 AI配置", NOW - 3),
+            ("user", "PR 调用说明", NOW - 4),
+        ])
+        db.commit()
+        plan = plan_query("AI 配置和 PR 调用", datetime.fromtimestamp(NOW, UTC))
+        result = SessionRecommendationSource(recall.db_path).recommend(
+            plan.query, WORKSPACE, "current", frozenset(), NOW, plan,
+        )
+        assert not result.error_category
+        assert {c.locator.secondary for c in result.relevance} == set(ids[2:])
+
+
 def test_complete_like_pool_preserves_public_workspace_order(tmp_path):
     path = tmp_path / "like-seed-order.db"
     connection = _create_recall_database(path)
@@ -1524,9 +1645,9 @@ def test_open_validates_pair_and_bounds_neighbor_window_and_content(tmp_path):
         "Evidence title",
         WORKSPACE.key,
         [
-            ("user", "before", NOW - 3),
-            ("assistant", "A" * 700, NOW - 2),
-            ("user", "after", NOW - 1),
+            ("user", "B" * 700, NOW - 3),
+            ("assistant", "A" * 2300 + " closing detail", NOW - 2),
+            ("user", "C" * 700, NOW - 1),
         ],
     )
     _add_session(
@@ -1551,8 +1672,7 @@ def test_open_validates_pair_and_bounds_neighbor_window_and_content(tmp_path):
     assert evidence.trust_label == "historical_context"
     assert evidence.title == "Evidence title"
     assert len(evidence.items) == 3
-    assert "A" * 500 in evidence.items[1]
-    assert "A" * 501 not in evidence.items[1]
+    assert evidence.items == ("user: " + "B" * 500, "assistant: " + "A" * 2300 + " closing detail", "user: " + "C" * 500)
     assert mismatched.items == ()
 
 

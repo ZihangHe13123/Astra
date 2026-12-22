@@ -6,7 +6,7 @@ export const purposeLabels: Record<Purpose, string> = { auto: "正式审查", sh
 type Props = { review: ReviewStatus; scope: string; disabled: boolean; tier: string; call: PermissionCall; apply: PermissionCall;
   onDirty: (key: string, dirty: boolean) => void; open: boolean; setOpen: (value: boolean) => void; modelListRefresh: number;
   preview: PermissionReply["preview"]; setPreview: (value?: PermissionReply["preview"]) => void;
-  showPreview: (purpose: Purpose) => void };
+  showPreview: (purpose: Purpose, longScripts?: boolean) => void };
 
 export function ReviewSettings({review, scope, disabled, tier, call, apply, onDirty, open, setOpen, modelListRefresh, preview, setPreview, showPreview}: Props) {
   const [models, setModels] = useState<PermissionReply["models"]>();
@@ -56,11 +56,12 @@ export function ReviewSettings({review, scope, disabled, tier, call, apply, onDi
           {purpose === "shadow" ? <label className="option"><input type="checkbox" checked={review.shadow} disabled={disabled}
             onChange={e => void change({action:"shadow", value:e.target.checked, scope, version:row.version})}/>开启 shadow 预测</label>
             : <small>当前档位 · {tier === "auto" ? "自动审批" : tier === "yolo" ? "完全访问" : "按需审批"}</small>}
-          <p className="permission-path">{row.endpoint || "接收方不可用"} · {row.consented ? "已允许外发" : "外发待确认"}</p>
+          <p className="permission-path">{row.endpoint || "接收方不可用"} · {row.consented ? "已允许外发" : "外发待确认"}{row.longScripts ? " · 已含单份长脚本" : ""}</p>
           <label className="option"><input type="checkbox" checked={row.sendsPolicy} disabled={disabled}
             onChange={e => void change({action:"policy_scope", purpose, value:e.target.checked, version:row.version, scope})}/>此用途发送审查偏好</label>
           {row.tightening && !row.sendsPolicy && <small>{purpose === "auto" ? "有收紧要求，模型审查将交回人工或阻断。" : "有收紧要求，此用途将跳过预测。"}</small>}
           <div className="permission-actions"><button disabled={disabled || !row.canPreview} onClick={() => showPreview(purpose)}>预览{label}外发内容</button>
+            <button disabled={disabled || !row.canPreview} onClick={() => showPreview(purpose, true)}>预览含长脚本的{label}范围</button>
             {row.hasReceipt && <button disabled={disabled} onClick={() => void change({action:"revoke", purpose, version:row.version, scope})}>撤回{label}同意</button>}</div>
           {preview?.purpose === purpose && <div ref={previewBox} tabIndex={-1} className="permission-disclosure" role="group" aria-label={label + "外发预览"}>
             <pre>{preview.notice}</pre><small>调用可能产生费用，按接收方计价。撤回适用于之后的外发请求。</small>

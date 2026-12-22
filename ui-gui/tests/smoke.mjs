@@ -4,8 +4,8 @@ import { launchElectron } from './electron-launch.mjs';
 import { expect } from '@playwright/test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, statSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, mkdirSync, realpathSync, renameSync, writeFileSync, readFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,9 @@ const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const fixtureRoot = mkdtempSync(join(tmpdir(), 'astra-desktop-smoke-'));
 const folder = join(fixtureRoot, 'state'); mkdirSync(folder);
 const workspace = join(fixtureRoot, '工作区 with spaces'); mkdirSync(workspace);
+const moveTarget = join(realpathSync(fixtureRoot), 'new project');
+mkdirSync(moveTarget);
+writeFileSync(join(moveTarget,'AGENTS.md'), 'PROJECT_MOVE_TARGET_INSTRUCTION_937');
 const nativeReceipt = join(fixtureRoot, 'native-receipt.txt');
 const target = join(workspace, 'receipt.txt');
 const laterTarget = join(workspace, 'later-turn.txt');
@@ -38,6 +41,8 @@ const until = async (predicate, message, timeout = 20000) => {
     await new Promise(resolve => setTimeout(resolve, 50));
   }
 };
+let finishBackgroundMove;
+const backgroundMove = new Promise(resolve => { finishBackgroundMove = resolve; });
 const server = createServer(async (req, res) => {
   if (req.method === 'GET') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ data: [{ id: 'gui-test' }] })); return; }
   if (!req.url.endsWith('/chat/completions')) { res.writeHead(404); res.end(); return; }
@@ -46,6 +51,7 @@ const server = createServer(async (req, res) => {
   const lastUser = payload.messages.findLastIndex(m => m.role === 'user');
   const text = String(payload.messages[lastUser]?.content || '');
   const answered = payload.messages.slice(lastUser + 1).some(m => m.role === 'tool');
+  if (answered && text.includes("MOVE_PROJECT_back")) await backgroundMove;
   // Match the worker's initial task envelope, never a substring of inherited
   // context. Each child has fork_turns=none and cannot fan out recursively.
   const delegateGoal = payload.messages.flatMap(message => {
@@ -90,6 +96,11 @@ const server = createServer(async (req, res) => {
     : !answered && text.includes('重启恢复测试') ? ['read_file', { path: target }]
     : !answered && text.includes('第二个测试文件') ? ['write_file', { path: laterTarget, content: 'LATER_TURN_ONLY\n' }]
     : !answered && text.includes('测试文件') ? ['write_file', { path: target, content: 'apple\norange\ngrape\n' }]
+    : !answered && text.includes('MOVE_PROJECT_') ? ['ask_user_question', {questions:[{
+      id:'destination', question:'换到目标项目吗？', multi_select:false, options:[
+        {label:'leave', move_to:text.includes('MOVE_PROJECT_back') ? realpathSync(workspace) : moveTarget}, {label:'stay'},
+      ],
+    }]}]
     : !answered && text.includes('追问') ? ['ask_user_question', { questions: [{ id: 'choice', question: '使用哪种格式？', multi_select: false,
       options: [{ label: 'Markdown', description: '便于阅读' }, { label: 'JSON', description: '便于处理' }] }] }] : undefined;
   // Delegate turns use ordinary completions; the main conversation streams.
@@ -145,7 +156,7 @@ const env = { ...cleanEnv, ASTRA_GUI_DISABLE_APPSHOT:'1', ASTRA_DELEGATE_CONCURR
  AGENT_MODELS_FILE:join(folder,'models.yaml'), AGENT_USER_MODELS_FILE:join(folder,'missing-models.yaml'), AGENT_LOG_DIR:join(folder,'logs'),
  AGENT_MCP_CONFIG:join(folder,'missing-mcp.json'), AGENT_TOOL_POLICY:'locked', SANDBOX_DOCKER:'false', SANDBOX_WORKDIR:workspace, ASTRA_WORKSPACE:workspace, LEARNING_REVIEW_AUTO:'0',
  // The Native probe and fixture gateway must agree on a fixed, unused management port.
- ASTRA_PHONE_PORT:String(phonePort) };
+ ASTRA_TRUSTED_PROJECTS:moveTarget, ASTRA_PHONE_PORT:String(phonePort) };
 let app;
 const checks = [];
 const passed = name => { checks.push(name); console.log('PASS', name); };
@@ -155,6 +166,183 @@ async function bounded(promise,label,timeout) {
  try { return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error(`${label} timed out after ${timeout} ms`)),timeout);})]); }
  finally { clearTimeout(timer); }
 }
+async function verifyProjectMove(page) {
+ const current=()=>page.evaluate(async()=>{ const b=await window.astra.bootstrap();return b.sessions.find(s=>s.id===b.active); });
+ const ready=async()=>expect.poll(async()=>{ const s=await current();return s?.status==='ready'&&!s.busy&&!s.questions.length; },{timeout:30000}).toBe(true);
+ const input=page.getByRole('textbox',{name:'消息'});
+ const submit=async text=>{await input.fill(text);await page.getByRole('button',{name:'发送',exact:true}).click();};
+ const ask=async suffix=>{
+   await submit('MOVE_PROJECT_'+suffix);
+   const form=page.locator('form.interactive-card').filter({hasText:'换到目标项目吗？'});
+   await expect(form).toBeVisible({timeout:20000});
+   await expect(form).toContainText(suffix === "back" ? realpathSync(workspace) : moveTarget);
+   assert.equal(await form.locator('input:checked').count(),0);
+   return form;
+ };
+ const choose=async(form,move)=>{
+   await form.locator('label').filter({hasText:move?'移动到':'留在当前项目'}).click();
+   await form.getByRole('button',{name:'发送答复',exact:true}).click();
+   await expect(form).toHaveCount(0);
+ };
+ await page.locator('button.new-chat').click();
+ const waiting=await ask('steer');
+ const beforeSteering=await current();
+ const question=beforeSteering.questions[0];
+ await page.evaluate(id=>{
+   window.__moveEvents=[];
+   window.astra.onEvents(events=>{
+     for(const entry of events) if(entry.runtime===id && entry.event) {
+       const {type,name,state,request_id}=entry.event;
+       window.__moveEvents.push({type,name,state,request_id});
+     }
+   });
+ },beforeSteering.id);
+ await submit('项目不变，按补充信息继续。');
+ await expect(waiting).toHaveCount(0,{timeout:10000});
+ await ready();
+ const expired=await page.evaluate(()=>window.__moveEvents.filter(e=>e.type==='user_question_resolved'));
+ assert.deepEqual(expired.map(e=>[e.request_id,e.state]),[[question.request_id,'expired']]);
+ assert.equal((await current()).id,beforeSteering.id);
+ assert.equal((await current()).workspace,beforeSteering.workspace);
+ const late=await page.evaluate(async ({id,q})=>window.astra.send(id,{type:'user_question_response',
+   request_id:q.request_id,move_id:q.move_id,answers:[{id:q.questions[0].id,selected:['leave']}]})
+   .then(()=>false,()=>true),{id:beforeSteering.id,q:question});
+ assert.ok(late);
+ passed('accepted steering retires a blocking move card without a click and rejects a late answer');
+
+ await page.locator('button.new-chat').click();
+ await submit('PROJECT_ORIGINAL_HISTORY_937');
+ await page.getByText('你好，Astra 桌面连接成功。',{exact:true}).waitFor();
+ await ready();
+ const old=await current(), source=realpathSync(old.workspace);
+ const file=join(env.AGENT_SESSION_DIR,old.session+'.json');
+ const header=()=>JSON.parse(readFileSync(join(env.AGENT_SESSION_DIR,old.session+'.header.json'),'utf8'));
+ const n=requests.length;
+ const first=await ask('decline');
+ await expect(first).toContainText(source);
+ await page.evaluate(id=>{
+   window.__listedDuringMove=false;
+   window.astra.onEvents(events=>{
+     if(events.some(e=>e.runtime===id && e.event?.type==='tool_result' && e.event.name==='session'))
+       window.__listedDuringMove=true;
+   });
+ },old.id);
+ // An acknowledgement for the same submission must not invalidate this live card.
+ await page.evaluate(async id=>{
+   const s=(await window.astra.bootstrap()).sessions.find(s=>s.id===id);
+   await window.astra.send(id,{type:'message',text:'MOVE_PROJECT_decline',submission_id:s.questions[0].submission_id});
+ },old.id);
+ await submit('/session --all');
+ await page.waitForFunction(()=>window.__listedDuringMove);
+ await expect(first).toBeVisible();
+ await choose(first,false);await ready();
+ assert.equal((await current()).id,old.id);assert.equal(header().workspace,source);
+ assert.equal(requests.length,n+2);
+ passed('staying in the project keeps the original conversation and workspace');
+ // Hold the actual writer lease as soon as the original child exits. No second backend or lock deletion.
+ const second=await ask('lease');
+ const holder=spawn(env.AGENT_PYTHON,['-u','-c',[
+   'from agent.ui.session_ownership import claim_session, SessionLeaseUnavailable',
+   'import sys,time',
+   'print("waiting")',
+   'while True:',
+   ' try: lease=claim_session(sys.argv[1]);break',
+   ' except SessionLeaseUnavailable: time.sleep(.002)',
+   'print("held");sys.stdin.readline()',
+ ].join('\n'),file],{cwd:root,env:{...env,PYTHONPATH:root},stdio:['pipe','pipe','inherit']});
+ let lease='';holder.stdout.on('data',d=>{lease+=d;});
+ const exited=new Promise(resolve=>holder.once('close',resolve));
+ const recover=page.getByRole('button',{name:'按保存记录重新打开'});
+ try {
+   await until(()=>lease.includes('waiting'),'lease fixture');
+   await input.fill('未发送的移动草稿');
+   await choose(second,true);
+   await expect(recover).toBeVisible({timeout:35000});
+   assert.ok(lease.includes('held'));assert.equal(header().workspace,source);
+   await expect(page.getByText('已移到 new project，发消息继续',{exact:true})).toHaveCount(0);
+ } finally {
+   holder.stdin.end();
+   await bounded(exited,'release fixture lease',5000).catch(e=>{holder.kill();throw e;});
+ }
+ const recoveryCard=page.locator('.interactive-card').filter({has:recover});
+ await expect(recoveryCard.locator('.move-directory')).toHaveText(source);
+ const savedSource=join(realpathSync(fixtureRoot),'saved-source');
+ assert.equal(source,realpathSync(workspace));
+ renameSync(source,savedSource);
+ try {
+   mkdirSync(source);
+   assert.notEqual(statSync(savedSource).ino,statSync(source).ino);
+   await recover.click();
+   await expect(recoveryCard).toContainText('目录已被替换');
+   assert.equal((await current()).status,'disconnected');
+   assert.equal(header().workspace,source);
+   await expect(input).toHaveValue('未发送的移动草稿');
+   assert.equal(requests.length,n+4);
+ } finally {
+   if(existsSync(source)) renameSync(source,join(realpathSync(fixtureRoot),'replaced-source'));
+   renameSync(savedSource,source);
+ }
+ passed('recovery names the saved folder and refuses a same-path replacement while preserving the draft');
+ await recover.click();await ready();
+ assert.equal((await current()).session,old.session);
+ await expect(input).toHaveValue('未发送的移动草稿');
+ assert.equal(requests.length,n+4);
+ passed('lease conflict stops a move and recovery reopens recorded history without resending');
+ const third=await ask('accept');
+ await input.fill('移动后仍在的草稿');
+ await choose(third,true);
+ await expect(page.getByText('已移到 new project，发消息继续',{exact:true})).toBeVisible({timeout:35000});
+ await ready();
+ const after=await current();
+ assert.equal(after.session,old.session);assert.notEqual(after.id,old.id);
+ assert.equal(after.branchId,old.branchId);assert.equal(after.workspace,moveTarget);
+ assert.equal(header().workspace,moveTarget);assert.ok(existsSync(source));
+ await expect(input).toHaveValue('移动后仍在的草稿');
+ assert.ok(after.messages.some(m=>m.role==='user' && m.content==='PROJECT_ORIGINAL_HISTORY_937'));
+ // The first row may be outside the virtualized transcript after the three tool turns.
+ await expect.poll(async()=>{
+   await page.locator('.messages-scroll').evaluate(el=>{ el.scrollTop=0; });
+   return page.locator('.message.user').filter({hasText:'PROJECT_ORIGINAL_HISTORY_937'}).isVisible();
+ },{timeout:10000}).toBe(true);
+ assert.equal(after.tools.filter(t=>t.name==='ask_user_question' && t.historical).length,3);
+ assert.equal(requests.length,n+6);
+ const prior=requests.at(-1).messages;
+ assert.ok(!JSON.stringify(prior).includes('PROJECT_MOVE_TARGET_INSTRUCTION_937'));
+ await submit('CHECK_TARGET_INSTRUCTION_937');
+ await expect.poll(()=>requests.length).toBe(n+7); await ready();
+ const next=requests.at(-1).messages;
+ assert.equal(requests.length,n+7);
+ assert.ok(JSON.stringify(next).includes('PROJECT_MOVE_TARGET_INSTRUCTION_937'));
+ const results=messages=>messages.filter(m=>m.role==='tool').map(m=>[m.tool_call_id,m.content]);
+ assert.deepEqual(results(next),results(prior));
+ for (const [id] of results(next)) assert.equal(next.filter(m=>m.tool_calls?.some(c=>c.id===id)).length,1);
+ passed('same saved session, branch, tool results and draft move once; only the next message uses target guidance');
+ await page.evaluate(id=>{
+   window.__moveRestart=false;
+   window.astra.onEvents(events=>{
+     if (events.some(e=>e.runtime===id&&e.event?.type==='backend_hello')) window.__moveRestart=true;
+   });
+ },after.id);
+ await submit('/restart');
+ await page.waitForFunction(()=>window.__moveRestart);
+ await ready();
+ assert.equal((await current()).workspace,moveTarget);
+ assert.equal(requests.length,n+7);
+ passed('controlled restart cannot replay the one-use move startup guard');
+ const fourth=await ask('back');
+ await choose(fourth,true);
+ await page.locator('button.personal-entry').click();
+ await expect.poll(async()=>(await current())?.personal).toBe(true);
+ finishBackgroundMove();
+ await expect.poll(async()=>page.evaluate(async name=>
+   (await window.astra.bootstrap()).sessions.filter(s=>s.session===name).map(s=>[s.status,s.workspace]),old.session),
+   {timeout:35000}).toEqual([['ready',source]]);
+ assert.equal((await current()).personal,true);
+ assert.equal(header().workspace,source);
+ assert.equal(requests.length,n+9);
+ passed('moving the original session back while viewing another conversation keeps focus there');
+}
+
 function terminateFixture(app) {
  const child=app.process();
  if(child.exitCode!==null||child.signalCode!==null)return;
@@ -1284,6 +1472,8 @@ try {
  });
  assert.equal(requests.length,beforeRelaunch+2);
  passed('channel history stays read-only in the sidebar and on restore without a backend');
+ reopenedChannel.on('pageerror',e=>errors.push(e.message));
+ await verifyProjectMove(reopenedChannel);
  assert.deepEqual(errors, []); passed('no renderer exceptions');
  writeFileSync(join(output,'result.json'),JSON.stringify({checks,isolatedData:folder,historyMs:measurements,platform:process.platform},null,2));
  console.log('Artifacts:',output);
@@ -1296,6 +1486,7 @@ try {
  if (app) { try {const p=await app.firstWindow();await p.screenshot({path:join(output,'failure.png')});console.error((await p.locator('body').innerText()).slice(-6000));console.error('State',await p.evaluate(async()=>{const b=await window.astra.bootstrap();return b.sessions.map(s=>({status:s.status,info:Object.keys(s.info),notices:s.notices}));}));} catch {} }
  console.error('Isolated diagnostic data:',folder); process.exitCode=1;
 } finally {
+ finishBackgroundMove();
  for(const gate of delegateGates.values()) gate.release();
  if(app) {
    if(process.exitCode)await bounded(app.evaluate(({dialog})=>{

@@ -554,6 +554,25 @@ def test_receipt_is_one_shot_and_concurrent_calls_cannot_borrow_it(tmp_path, mon
     asyncio.run(go())
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX shell script handoff")
+def test_supervisor_rechecks_script_directory_after_cd(tmp_path, monkeypatch):
+    _, host, root, _ = install(tmp_path, monkeypatch)
+    directory = root / "jobdir"
+    directory.mkdir()
+    script = root / "input.sh"
+    script.write_text("echo ok\n#".ljust(5628, "z"))
+    source = "cd jobdir && /bin/sh " + shlex.quote(str(script))
+    context = execution.context_for(host, source, "posix")
+    plan = execution.inspect_host("shell", source, context, host.process_guard)
+    ticket = execution.transfer(plan, None)
+    (directory / "unrelated").touch()
+    execution.receive(host, "shell", source, "posix", ticket)
+    directory.rename(root / "original")
+    directory.mkdir()
+    with pytest.raises(HardlineDenied, match="changed in transit"):
+        execution.receive(host, "shell", source, "posix", ticket)
+
+
 @pytest.mark.parametrize("proof", ["missing", "forged", "wrong-child", "hard-refusal", "ordinary"])
 def test_independent_supervisor_checks_proof_and_floor_before_dispatch(tmp_path, monkeypatch, proof):
     import subprocess

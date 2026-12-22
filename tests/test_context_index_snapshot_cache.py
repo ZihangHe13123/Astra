@@ -15,7 +15,9 @@ import pytest
 
 from agent.cli.context_index_preferences import ContextIndexPreferences
 from agent.runtime.context_index import embedder, semantic_index, semantic_indexer, sqlite_reader
+from agent.runtime.context_index.activity_source import ActivityRecommendationReader
 from agent.runtime.context_index.factory import create_context_index_broker
+from agent.runtime.context_index.vector_index import VectorStore
 from agent.runtime.instance_lock import InstanceLock
 from tests.test_context_index_semantic import NOW, QUERY, TEXT, WORKSPACE, archive as archive
 from tests.test_context_index_session_source import _add_session
@@ -42,6 +44,139 @@ def run_worker(archive, **kwargs):
         thread.join(10)
         assert not thread.is_alive()
     return thread
+
+
+def test_first_maintenance_cycle_fills_snapshots_after_model_warmup(archive, monkeypatch):
+    started, release, ready = threading.Event(), threading.Event(), threading.Event()
+
+    def load(_factory):
+        started.set()
+        assert release.wait(5)
+        ready.set()
+        return embedder.Embedder(archive.encoder)
+
+    monkeypatch.setattr(embedder, "get_embedder", load)
+    monkeypatch.setattr(embedder, "ready_embedder", lambda: archive.encoder if ready.is_set() else None)
+    broker = create_context_index_broker(ContextIndexPreferences("all"), Path.cwd())
+    try:
+        broker.start_background(archive.memory.path)
+        assert started.wait(2)
+        (maintenance,) = semantic_indexer._threads.values()
+        maintenance.join(0.1)
+        assert not semantic_index._cache and not ready.is_set()
+    finally:
+        release.set()
+    maintenance.join(5)
+    assert not maintenance.is_alive()
+    assert {scope[1] for scope in semantic_index._cache} == {"memory", "session"}
+
+
+@pytest.mark.parametrize("wal", [False, True])
+def test_activity_commit_preserves_warm_evidence_snapshots(archive, wal):
+    sources = {"session": archive.session, "memory": archive.memory.path}
+    with closing(VectorStore(archive.vectors)) as writer:
+        if wal:
+            writer._connection.execute("PRAGMA journal_mode=WAL")
+        run_worker(archive)
+        before = {source: semantic_index.read_snapshot(archive.vectors, source, path)
+                  for source, path in sources.items()}
+        writer.upsert("activity", "first", [1.0, 0.0])
+        writer.upsert("activity", "second", [0.0, 1.0])
+        for source, path in sources.items():
+            assert semantic_index.read_snapshot(archive.vectors, source, path) is before[source]
+
+
+@pytest.mark.parametrize("source", ["session", "memory"])
+def test_reencoding_refreshes_only_the_changed_snapshot(archive, source):
+    import numpy as np
+
+    paths = {"session": archive.session, "memory": archive.memory.path}
+    other = "memory" if source == "session" else "session"
+    activity = ActivityRecommendationReader(archive.vectors.with_name("activity.db"))
+    with closing(VectorStore(archive.vectors)) as writer:
+        writer.upsert("activity", "first", [1.0, 0.0])
+        run_worker(archive)
+        _, initial, _, activity_norms = activity._vector_snapshot()
+        unchanged = semantic_index.read_snapshot(archive.vectors, other, paths[other])
+        before, matrix, old_norms = semantic_index.read_snapshot(archive.vectors, source, paths[source], with_norms=True)
+        changed = [0.0, 3.0] if matrix[0, 0] else [3.0, 0.0]
+        # A separate, older writer can update a vector without changing the item revision.
+        with closing(sqlite3.connect(archive.vectors)) as db, db:
+            db.execute("UPDATE context_memory_vectors SET vec=? WHERE source=?",
+                       (struct.pack("<2f", *changed), source))
+        assert activity._vector_snapshot()[1] is initial
+        assert activity._vector_snapshot()[3] is activity_norms
+        assert semantic_index.read_snapshot(archive.vectors, other, paths[other]) is unchanged
+        writer.upsert("activity", "second", [0.0, 4.0])
+        rows, updated, new_norms = semantic_index.read_snapshot(archive.vectors, source, paths[source], with_norms=True)
+        assert rows == before and updated[0].tolist() == changed
+        assert old_norms[0] == 1.0 and new_norms[0] == 3.0
+        np.testing.assert_array_equal(activity_norms, [1.0])
+        np.testing.assert_array_equal(activity._vector_snapshot()[3], [4.0])
+        assert activity._vector_snapshot()[2] == {"activity": "second"}
+
+
+def test_uncommitted_and_rolled_back_updates_leave_the_warm_snapshot_intact(archive):
+    def snapshot():
+        return semantic_index.read_snapshot(archive.vectors, "session", archive.session)
+
+    original = snapshot()
+    with closing(sqlite3.connect(archive.vectors)) as db:
+        db.execute("DELETE FROM context_memory_vectors WHERE source='session'")
+        assert snapshot() is original
+        db.rollback()
+        assert snapshot() is original
+        db.execute("DELETE FROM context_memory_vectors WHERE source='session'")
+        db.commit()
+    assert snapshot()[0] == ()
+
+
+def test_reopening_an_upgraded_index_does_not_need_a_write_lock(archive):
+    with closing(sqlite3.connect(archive.vectors)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        with closing(semantic_index.EvidenceVectorStore(archive.vectors)) as index:
+            assert index.revisions("session", semantic_index.archive_key(archive.session))
+
+
+def test_rebuilt_table_does_not_reuse_an_orphaned_generation(archive):
+    reader = ActivityRecommendationReader(archive.vectors.with_name("activity.db"))
+    idle_reader = ActivityRecommendationReader(archive.vectors.with_name("activity.db"))
+    with closing(VectorStore(archive.vectors)) as writer:
+        writer.upsert("before", "v1", [1.0, 0.0])
+    assert reader._vector_snapshot()[0] == idle_reader._vector_snapshot()[0] == ["before"]
+
+    # Rebuilding one table in place also drops its triggers, but leaves the
+    # rest of the index and its old generations intact.
+    with closing(sqlite3.connect(archive.vectors)) as db, db:
+        schema = db.execute("SELECT sql FROM sqlite_master WHERE name='context_index_vectors'").fetchone()[0]
+        db.execute("DROP TABLE context_index_vectors")
+        db.execute(schema)
+    assert reader._vector_snapshot()[0] == []
+
+    with closing(VectorStore(archive.vectors)) as writer:
+        assert idle_reader._vector_snapshot()[0] == []
+        writer.upsert("after", "v2", [0.0, 1.0])
+    assert reader._vector_snapshot()[0] == ["after"]
+    matrix = reader._vector_snapshot()[1]
+    with closing(sqlite3.connect(archive.vectors)) as db, db:
+        db.execute("UPDATE context_memory_vectors SET revision='unrelated'")
+    assert reader._vector_snapshot()[1] is matrix
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_warm_snapshot_cannot_cross_an_embedding_model_change(archive, monkeypatch, legacy):
+    activity = ActivityRecommendationReader(archive.vectors.with_name("activity.db"))
+    with closing(VectorStore(archive.vectors)) as writer:
+        writer.upsert("summary", "first", [1.0, 0.0])
+    run_worker(archive)
+    if legacy:
+        _remove_source_versions(archive.vectors)
+    assert activity._vector_snapshot()[0] == ["summary"]
+    monkeypatch.setenv("ASTRA_EMBEDDING_BACKEND", "mlx")
+    with pytest.raises(ValueError, match="embedding model"):
+        activity._vector_snapshot()
+    with pytest.raises(ValueError, match="model identity mismatch"):
+        semantic_index.read_snapshot(archive.vectors, "session", archive.session)
 
 
 @pytest.mark.parametrize("other_writer", [False, True])
@@ -302,7 +437,32 @@ def test_snapshot_sees_a_commit_that_leaves_every_file_stat_unchanged(archive, m
         assert snapshot_ids() < before
 
 
+def _remove_source_versions(path):
+    with closing(sqlite3.connect(path)) as db, db:
+        for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+            db.execute(f'DROP TRIGGER "{name}"')
+        db.execute("DROP TABLE vector_generations")
+
+
+def test_legacy_shared_revision_until_first_writer_upgrades_index(archive):
+    _remove_source_versions(archive.vectors)
+    initial = hashlib.sha256(archive.vectors.read_bytes()).digest()
+    before = semantic_index.read_snapshot(archive.vectors, "session", archive.session)
+    assert hashlib.sha256(archive.vectors.read_bytes()).digest() == initial
+    with closing(sqlite3.connect(archive.vectors)) as db, db:
+        db.execute("UPDATE context_memory_vectors SET revision='older-writer' WHERE source='session'")
+        db.execute("UPDATE vector_revision SET revision=revision+1")
+    legacy = semantic_index.read_snapshot(archive.vectors, "session", archive.session)
+    assert legacy is not before and legacy[0][0][1] == "older-writer"
+    with closing(semantic_index.EvidenceVectorStore(archive.vectors)) as writer:
+        after = semantic_index.read_snapshot(archive.vectors, "session", archive.session)
+        writer.upsert("activity", "first", [1.0, 0.0])
+    assert after[0] == legacy[0]
+    assert semantic_index.read_snapshot(archive.vectors, "session", archive.session) is after
+
+
 def test_legacy_index_without_a_revision_keeps_its_stat_cache(archive, monkeypatch):
+    _remove_source_versions(archive.vectors)
     with closing(sqlite3.connect(archive.vectors)) as db, db:
         db.execute("DROP TABLE vector_revision")
     first = semantic_index.read_snapshot(archive.vectors, "session", archive.session)
@@ -311,15 +471,15 @@ def test_legacy_index_without_a_revision_keeps_its_stat_cache(archive, monkeypat
 
 
 def test_rows_survive_a_writer_locking_the_version_recheck(archive, monkeypatch):
-    original, reads = semantic_index.read_vector_revision, []
+    original, reads = semantic_index.snapshot_version, []
 
-    def locked_on_recheck(path):
+    def locked_on_recheck(path, source):
         reads.append(path)
         if len(reads) == 2:
             raise sqlite3.OperationalError("database is locked")
-        return original(path)
+        return original(path, source)
 
-    monkeypatch.setattr(semantic_index, "read_vector_revision", locked_on_recheck)
+    monkeypatch.setattr(semantic_index, "snapshot_version", locked_on_recheck)
     rows, _matrix = semantic_index.read_snapshot(archive.vectors, "session", archive.session)
     assert rows and len(reads) == 2
     assert not semantic_index._cache

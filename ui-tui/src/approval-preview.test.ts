@@ -583,3 +583,15 @@ test("the expanded background computer-write shortcut names its bounded window g
   }, { width: 100, expanded: true });
   assert.match(view.shortcutHint, /\[A\] 允许此窗口，最多 2 分钟/);
 });
+
+test("full ordinary MCP values survive long facts and the detail limit", () => {
+  const value = JSON.stringify("宽".repeat(5900) + " END");
+  const lines = approvalRequestLines({
+    type: "tool_approval_request", request_id: "long", tool_name: "index_documents", kind: "mcp_side_effect",
+    risk: "write", reason: "review ".repeat(4200), arguments_complete: true,
+    exact_arguments: [{ name: "query", value }], arguments: { query: "old preview" },
+  }, 45);
+  assert.ok(lines.join("").includes("query = " + value));
+  assert.ok(!lines.join("").includes("old preview"));
+  assert.ok(lines.every(line => stringWidth(line) <= 45));
+});

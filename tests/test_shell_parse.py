@@ -237,11 +237,18 @@ def test_relative_read_checks_links_permission_size_and_executable_lookup(tmp_pa
     outside = tmp_path / "private.py"
     outside.write_text("print('outside')")
     (root / "link.py").symlink_to(outside)
-    (root / "large.py").write_text("a" * 4001)
+    (root / "large.py").write_text("a" * 8193)
+    (root / "extended.py").write_text("a" * 4001)
     ordinary = root / "task"
     ordinary.write_text("#!/bin/sh\nprintf ok\n", newline="\n")
     ordinary.chmod(0o755)
     ns = ScriptWorkspace.host(root, root)
+    # Local inspection can now bind this version. The reviewer still cannot
+    # receive a relative script, even with the expanded disclosure.
+    extended = assess_shell("python extended.py", "bash", ns)
+    assert [item.text for item in extended.local_scripts] == ["a" * 4001]
+    assert extended.facts and extended.facts.objects and not extended.facts.scripts
+    extended.verify_scripts()
     for src in ["python link.py", "python large.py", "task"]:
         assert not assess_shell(src, "bash", ns).local_scripts
     assert assess_shell("./task", "bash", ns).local_scripts[0].target == ordinary

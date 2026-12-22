@@ -104,7 +104,7 @@ def main() -> int:
         def encode(self, texts):
             return [[1.0, *([0.0] * 4095)]] * len(texts)
 
-    def candidate(query_vec, matrix, ids, *, k, norm_einsum=False, dot_einsum=False):
+    def candidate(query_vec, matrix, ids, *, k, include_nonpositive=False, norm_einsum=False, dot_einsum=False):
         query = np.asarray(query_vec, dtype=np.float32)
         query_norm = float(np.linalg.norm(query)) or 1.0
         norms = (np.sqrt(np.einsum("ij,ij->i", matrix, matrix, dtype=np.float64)) if norm_einsum
@@ -113,7 +113,8 @@ def main() -> int:
         dots = np.einsum("ij,j->i", matrix, query) if dot_einsum else matrix @ query
         scores = dots / (norms * query_norm)
         order = np.argsort(-scores)[:k]
-        return [(ids[int(index)], float(scores[int(index)])) for index in order if scores[int(index)] > 0.0]
+        return [(ids[int(index)], float(scores[int(index)])) for index in order
+                if include_nonpositive or scores[int(index)] > 0.0]
 
     # Also compare non-normalized, zero and negative rows: the fixed one-hot
     # performance fixture alone cannot establish general cosine equivalence.
@@ -139,12 +140,11 @@ def main() -> int:
             encoder = Encoder()
             patch.setattr(embedder, "ready_embedder", lambda: encoder)
             vectors = home / "vectors.db"
-            report = semantic_index.rebuild_source(session_db, vectors, "session", backend=encoder)
+            report = semantic_index.rebuild_source(session_db, vectors, "session", backend=encoder, max_encode=5000)
             assert report["encoded"] == 5000
-            original_open = semantic_index.open_readonly
-            with pytest.MonkeyPatch.context() as warmup:
-                warmup.setattr(semantic_index, "open_readonly", lambda path, **_kwargs: original_open(path, deadline_ms=10_000))
-                rows, matrix = semantic_index.read_snapshot(vectors, "session", session_db)
+            rows, matrix, cached_norms = semantic_index.read_snapshot(
+                vectors, "session", session_db, deadline_ms=10_000, with_norms=True,
+            )
             assert matrix.shape == (5000, 4096) and not matrix.flags.writeable
             summary["matrix"] = {"shape": list(matrix.shape), "dtype": str(matrix.dtype),
                                  "bytes": matrix.nbytes, "c_contiguous": bool(matrix.flags.c_contiguous),
@@ -187,22 +187,24 @@ def main() -> int:
                 finally:
                     current["stages_ms"][name] = (time.perf_counter_ns() - start) / 1_000_000
 
-            def search(query_vec, selected_matrix, ids, *, k):
+            def search(query_vec, selected_matrix, ids, *, k, norms, include_nonpositive):
                 name = current["variant"]
                 assert ids == [row[0] for row in rows]
                 # This fixture selects every row. Require the production
                 # no-copy fix so a hidden earlier copy cannot skew comparisons.
                 assert np.shares_memory(selected_matrix, matrix)
+                assert norms is cached_norms
                 if name == "production":
                     current["selection_ms"] = 0.0  # Included in the real search stage, not separately instrumented.
                     current["selection_copied"] = False
-                    return original_search(query_vec, selected_matrix, ids, k=k)
+                    return original_search(query_vec, selected_matrix, ids, k=k, norms=norms,
+                                           include_nonpositive=include_nonpositive)
                 started = time.perf_counter_ns()
                 copy = name not in {"no_copy", "no_copy_norm", "all"}
                 selected = matrix[indices] if copy else matrix
                 current["selection_ms"] = (time.perf_counter_ns() - started) / 1_000_000
                 current["selection_copied"] = copy
-                return candidate(query_vec, selected, ids, k=k,
+                return candidate(query_vec, selected, ids, k=k, include_nonpositive=include_nonpositive,
                                  norm_einsum=name in {"norm_einsum", "no_copy_norm", "all"},
                                  dot_einsum=name in {"dot_einsum", "all"})
 

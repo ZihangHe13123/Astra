@@ -19,7 +19,8 @@ from .skill_provenance import library_id
 from .skill_review_evidence import evidence, excerpt, local_session
 from .wiki.common import local_day
 
-HELP = """ /learn background [off|suggest]
+HELP = """ /learn background [off|suggest|auto]
+ /learn background resume <name>
  /learn background model <key|default>
  /learn background allow <destination-id> | revoke
  /learn background budget <daily-requests> [daily-cost]"""
@@ -47,7 +48,8 @@ class Review:
         update_preferences(self.path, change, keep_unreadable=True)
 
     def enabled(self, state):
-        return (state.get("mode") == "suggest" and self.learning is not None and self.learning.mode() != "off"
+        return (state.get("mode") in ("suggest", "auto") and self.learning is not None and self.learning.mode() != "off"
+                and self.skills is self.agent.skill_store and self.tasks is self.agent.task_store
                 and self.skills.can_read(self.workspace) and self.agent._source_tracking_workdir() == self.workspace)
 
     def rows(self):
@@ -63,9 +65,19 @@ class Review:
             raise ValueError("Project skills are disabled until the project is trusted.")
 
         def edit(data):
-            if args in (["off"], ["suggest"]):
-                if data.get("mode", "off") != args[0]:
+            if args in (["off"], ["suggest"], ["auto"]):
+                if "off" in (data.get("mode", "off"), args[0]):
                     data.update(mode=args[0], since=_now(), after=self.tasks.skill_review_runs()[0], watches=[])
+                else:
+                    data["mode"] = args[0]
+            elif args[0] == "resume" and len(args) == 2:
+                name = self.skills._validate_name(args[1])
+                with self.learned.locked():
+                    index = self.learned._state()
+                    paused = index.get("curation_paused", {}).get(self.scope, {})
+                    if not paused.pop(name, None):
+                        raise ValueError("该技能未暂停后台整理。")
+                    self.learned._json(self.learned.home / "index.json", index)
             elif args == ["revoke"]:
                 data.pop("egress", None)
             elif args[0] == "model" and len(args) == 2:
@@ -84,6 +96,7 @@ class Review:
                 if not dest.local:
                     route = route_for(selected)
                     data["egress"] = {**dest.fields, "consent": uuid4().hex, "route": route.destination.identifier,
+                                      "bodies": data.get("mode") == "auto",
                                       "key": selected.status.model}
             elif args[0] == "budget" and len(args) in (2, 3):
                 count = int(args[1])
@@ -98,13 +111,31 @@ class Review:
         if args:
             self.update(edit)
         data = self.state()
-        status = choose(data).status
+        selected = choose(data)
+        status = selected.status
         counters = data.get("usage", {})
         if counters.get("day") != local_day(datetime.now().timestamp()):
             counters = {}
-        reason = ("learning_off" if self.learning is None or self.learning.mode() == "off" else "off" if data.get("mode") != "suggest"
+        reason = ("learning_off" if self.learning is None or self.learning.mode() == "off" else "off" if not self.enabled(data)
                   else status.reason or data.get("pause") or "无")
         expired = sum(bool(f.get("expired") and not f.get("shown")) for r in self.rows().values() for f in self.flags(r))
+        notes = []
+        index = self.learned._state()
+        if data.get("mode") == "auto":
+            notes.append("auto 会自主改写、合并或归档模型维护的技能，可能误改。可用 /learn history 查看和撤销。")
+            notes.append("本模式下 allow 还授权发送 SKILL.md 正文、名称、描述和健康计数，不含附件正文或历史来源。")
+            if selected.destination and not selected.destination.local and data.get("egress", {}).get("bodies") is not True:
+                notes.append(f"正文整理暂停 (egress_scope)。授权请用 /learn background allow {status.destination_id}")
+            log = data.get("curation", {})
+            notes.append(f"今日整理 {int(bool(counters.get('curation')))}/1 · 上次整理 {log.get('last', '无')}")
+            notes.extend(f"{name} · {why}" for name, why in log.get("skipped", {}).items())
+            for name, item in log.get("versions", {}).items():
+                if (item.get("status") in ("failed", "solo")
+                        and item["digest"] == index["skills"].get(name, {}).get("digest")):
+                    notes.append(f"{name} · {item['status']} · {item['reason']}")
+        for name in index.get("curation_paused", {}).get(self.scope, {}):
+            notes.append(f"{name} 整理已暂停。恢复请用 /learn background resume {name}")
+        detail = "".join(note + "\n" for note in notes)
         return (f"技能复盘 {data.get('mode', 'off')} · 暂停原因 {reason}\n"
                 f"技能库 {self.skills.root} · 工作区 {self.workspace} · {learning_scope(self.workspace)['platform']}\n"
                 f"模型来源 {'单独指定' if data.get('model') else '跟随记忆整理'} · {model_key(data) or 'no_model'}\n"
@@ -114,7 +145,7 @@ class Review:
                 f"今日请求 {counters.get('requests', 0)}/{data.get('limit', 4)} · 费用 "
                 f"{'未知' if counters.get('unknown') else counters.get('spent', 0)} "
                 f"{counters.get('currency', '')} · 金额上限 {data.get('cost_limit') if data.get('cost_limit') is not None else '未设'}\n"
-                f"未展示即换版失效 {expired}\n{HELP}")
+                f"未展示即换版失效 {expired}\n{detail}{HELP}")
 
     def publish(self, anchor, proof, issues):
         """Only verified references and the model's hypothesis can become a flag."""

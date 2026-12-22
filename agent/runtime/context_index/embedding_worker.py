@@ -111,7 +111,11 @@ class Worker:
                         or sum(len(text) for text in texts) > 32000):
                     self.reply(400, {"state": "invalid"})
                     return
-                if worker.state != "ready" or not worker.encoding.acquire(blocking=False):
+                state = worker.state
+                if state != "ready":
+                    self.reply(503, {"state": state})
+                    return
+                if not worker.encoding.acquire(blocking=False):
                     self.reply(503, {"state": "busy"})
                     return
                 try:

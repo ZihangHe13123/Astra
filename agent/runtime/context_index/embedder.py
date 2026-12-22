@@ -34,7 +34,11 @@ _last_failure = float("-inf")
 
 
 class EmbeddingUnavailable(RuntimeError):
-    """Expected cold/busy runtime state; callers retain their lexical results."""
+    """Expose only a bounded reason to retrieval diagnostics."""
+
+    def __init__(self, message: str, *, reason: str = "encode_error"):
+        super().__init__(message)
+        self.reason = reason if reason in {"busy", "cold", "timeout"} else "encode_error"
 
 
 class _EmbeddingBackend(Protocol):
@@ -51,16 +55,28 @@ class Embedder:
         self._encode_lock = threading.Lock()
 
     def encode(self, texts: Sequence[str]) -> list[tuple[float, ...]] | None:
-        if not self._encode_lock.acquire(blocking=False):
-            return None
         try:
+            return self.encode_checked(texts)
+        except EmbeddingUnavailable:
+            return None
+
+    def encode_checked(self, texts: Sequence[str], *, wait_until: float | None = None) -> list[tuple[float, ...]]:
+        """Only an explicit search can opt into waiting on its existing deadline."""
+        wait = max(0.0, wait_until - time.perf_counter()) if wait_until is not None else 0.0
+        if not self._encode_lock.acquire(timeout=wait):
+            raise EmbeddingUnavailable("Encoder in use", reason="busy")
+        try:
+            if wait_until is not None and time.perf_counter() >= wait_until:
+                raise TimeoutError
             vectors = self._backend.encode(texts)
             return [tuple(float(x) for x in vector) for vector in vectors]
         except EmbeddingUnavailable:
-            return None
+            raise
+        except TimeoutError as exc:
+            raise EmbeddingUnavailable("Encoder timed out", reason="timeout") from exc
         except Exception:
-            logger.warning("embedding encode failed; channel degraded", exc_info=True)
-            return None
+            logger.warning("embedding encode failed; channel degraded")
+            raise EmbeddingUnavailable("Encoder failed") from None
         finally:
             self._encode_lock.release()
 
@@ -129,10 +145,14 @@ class _HttpBackend:
             return []
         key = os.getenv("ASTRA_EMBEDDING_API_KEY", "")
         headers = {"Authorization": f"Bearer {key}"} if key else {}
-        response = self.client.post(
-            self.url + "/embeddings", headers=headers,
-            json={"model": self.model, "input": list(texts), "encoding_format": "float"},
-        )
+        import httpx
+        try:
+            response = self.client.post(
+                self.url + "/embeddings", headers=headers,
+                json={"model": self.model, "input": list(texts), "encoding_format": "float"},
+            )
+        except httpx.TimeoutException as exc:
+            raise EmbeddingUnavailable("Embedding request timed out", reason="timeout") from exc
         response.raise_for_status()
         rows = sorted(response.json()["data"], key=lambda row: row["index"])
         if [row["index"] for row in rows] != list(range(len(texts))):

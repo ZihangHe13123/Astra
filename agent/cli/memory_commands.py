@@ -2,15 +2,17 @@
 
 import json
 import sqlite3
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from agent.runtime.memory import MemoryStore
-from agent.runtime.memory_records import MemoryRecord
+from agent.runtime.memory_records import MemoryRecord, local_timestamp
 from agent.runtime.wiki.commands import USAGE as WIKI_USAGE
 
 if TYPE_CHECKING:
     from agent.runtime.memory_proposals import ConsolidationScheduler
     from agent.runtime.memory_retainer import MemoryRetainer
+    from agent.runtime.skills import SkillStore
     from agent.runtime.wiki.writer import WikiScheduler
 
 
@@ -21,6 +23,7 @@ CONSOLIDATION_USAGE = (
 MEMORY_USAGE = (
     "Usage:\n"
     "  /memory\n"
+    "  /memory diagnostics     # local counts only\n"
     "  /memory review [query]   # discuss evidence and proposed corrections\n"
     "  /memory remember <text>\n"
     "  /memory remember-user <text>\n"
@@ -54,9 +57,9 @@ def _format_record(record: MemoryRecord) -> str:
         f"  content: {record.content}\n"
         f"  confidence: {record.confidence:.2f}; salience: {record.salience:.2f}\n"
         f"  lifecycle: maturity={maturity}; evidence={evidence}; conflict={conflict}\n"
-        f"  last_seen: {last_seen}; entity_key: {entity_key}\n"
+        f"  last_seen: {local_timestamp(last_seen)}; entity_key: {entity_key}\n"
         f"  source: session={source}; message={record.source_message_id or '(unknown)'}\n"
-        f"  created: {record.created_at}; valid_until: {record.valid_until or '(open)'}\n"
+        f"  created: {local_timestamp(record.created_at)}; valid_until: {local_timestamp(record.valid_until) or '(open)'}\n"
         f"  supersedes: {record.supersedes_id or '(none)'}; tags: {tags}"
     )
 
@@ -146,9 +149,16 @@ def execute_memory_command(
     retainer: "MemoryRetainer | None" = None,
     consolidation: "ConsolidationScheduler | None" = None,
     wiki: "WikiScheduler | None" = None,
+    skill_store: "SkillStore | None" = None,
+    workspace: Path | None = None,
 ) -> tuple[str, str]:
     action = args[0].lower() if args else "status"
     try:
+        if action == "diagnostics":
+            if len(args) != 1:
+                return "", "Usage: /memory diagnostics"
+            from .memory_diagnostics import describe
+            return describe(store, skill_store, workspace), ""
         if action == "wiki":
             from agent.runtime.paths import sessions_dir
             from agent.runtime.session_recall import configured_session_recall_path

@@ -1,4 +1,4 @@
-"""One explicitly requested, bounded model review of learned skills."""
+"""Snapshots and atomic changes shared by interactive and idle skill review."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from .async_io import durable_io
 from .provider_errors import format_provider_error
 from .skill_learning import LearnedSkills, _digest, _now
 from .learning_scope import learning_scope, scope_key
-from .skill_health import document_dependencies, health_report, inspect_skills, skill_dependencies
+from .skill_health import _references, document_dependencies, health_report, inspect_skills, skill_dependencies
 from .skill_provenance import automatic_names, can_route, read_visibility
 
 
@@ -65,27 +65,101 @@ omit them. Before responding, compare your action names against the checklist.
 """
 
 
+class ReviewRejected(ValueError):
+    """A bad action attributable to one skill, without parsing error messages."""
+
+    def __init__(self, reason, name):
+        super().__init__(reason)
+        self.name = name
+
+
+def _review_text(item, action, original):
+    content = item.get("content")
+    if "patches" in item:
+        patches = item["patches"]
+        if action != "rewrite" or content is not None or not isinstance(patches, list) or not 1 <= len(patches) <= 8:
+            raise ValueError("Use either content or 1-8 patches for a rewrite")
+        content = original
+        for patch in patches:
+            if not isinstance(patch, dict) or set(patch) != {"old_string", "new_string"}:
+                raise ValueError("Invalid skill patch")
+            old, new = patch["old_string"], patch["new_string"]
+            if (not isinstance(old, str) or not old or not isinstance(new, str)
+                    or old == new or content.count(old) != 1):
+                raise ValueError("Skill patch must match exactly once; no changes applied")
+            content = content.replace(old, new, 1)
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Rewrites require a complete skill or exact patches")
+    return content
+
+
+def public_document(text: str) -> str:
+    """Keep the local routing key out of model input and restore it through validate()."""
+    header, end, body = text.partition("\n---\n")
+    if not end:
+        raise ValueError("Incomplete skill header")
+    return "\n".join(line for line in header.splitlines() if not line.startswith("astra_learning_scope:")) + end + body
+
+
+def _check_rewrite(learned, name, original, text, workspace):
+    with_files = len(original) > 1
+    old = public_document(original["SKILL.md"])
+    first = learned.skills._frontmatter(old)
+    second = learned.skills._frontmatter(text)
+    if not with_files:
+        first.pop("description")
+        second.pop("description")
+    if first != second or not text.partition("\n---\n")[2].strip():
+        raise ReviewRejected("Protected header changed or empty body", name)
+    if with_files:
+        def links(document):
+            refs = set()
+            _references(document, "SKILL.md", learned._path(name).parent, workspace, None, refs)
+            return refs
+        if links(old) != links(text):
+            raise ReviewRejected("Supporting references changed", name)
+
+
 class SkillCurator:
     def __init__(self, llm: Any, learned: LearnedSkills):
         self.llm = llm
         self.learned = learned
 
     def prepare(self, *, name: str = "", workspace: Path | None = None, tools: Collection[str] | None = None,
-                task_db: Path | None = None) -> dict:
+                task_db: Path | None = None, background: bool = False) -> dict:
         state = self.learned._state()
         workspace = Path(workspace or Path.cwd()).resolve()
         scope = scope_key(learning_scope(workspace))
         health = health_report(self.learned.skills, workspace, tools, automatic_only=True, task_db=task_db, only_name=name)
-        names = [r["name"] for r in health if state["skills"][r["name"]].get("scope") == scope]
-        by_name = {r["name"]: r for r in health}
+        by_name = {r["name"]: r for r in health if state["skills"][r["name"]].get("scope") == scope}
+        names = list(by_name)
 
         def inspect(selected_name: str) -> tuple[dict, int]:
+            if selected_name not in by_name:
+                raise ValueError("No reviewable skill in this workspace or platform.")
             files = self.learned.owned(selected_name, state, workspace=workspace)
-            item = {"files": files, "sources": state["skills"][selected_name]["sources"]}
             signals = by_name[selected_name]
+            if background:
+                health = {"reads": signals["reads"], "writes": signals["writes"],
+                          "problems": sum(i["kind"] != "flag" for i in signals["issues"])}
+                return {"files": files, "health": health}, 0
+            meta = state["skills"][selected_name]
+            sources = [entry for entry in meta["sources"] if isinstance(entry, dict)
+                       and entry.get("scope", meta["scope"]) == scope]
+            item = {"files": files, "sources": sources}
             if signals["reads"] or signals["issues"] or signals["writes"]:
                 item["health"] = {"reads": signals["reads"], "writes": signals["writes"], "issues": signals["issues"][:6]}
             return item, len(json.dumps({selected_name: item}, ensure_ascii=False))
+
+        if background:
+            # The caller selects a bounded batch from local snapshots. Never send these directly.
+            items = {}
+            for candidate in names:
+                try:
+                    items[candidate] = inspect(candidate)[0]
+                except (ValueError, OSError):
+                    continue
+            return {"items": items, "state": state, "workspace": str(workspace), "background": scope}
 
         if name:
             item, size = inspect(name)
@@ -125,12 +199,15 @@ class SkillCurator:
                 "remaining": len(remaining) - len(visited), "scope": scope, "workspace": str(workspace),
                 "generation": progress.get("generation", 0), "covered": sorted(covered), "visited": visited}
 
-    def apply(self, batch: dict, parsed: dict) -> dict:
+    def apply(self, batch: dict, parsed: dict, *, run_id: str = "") -> dict:
         actions = parsed.get("actions")
         if not isinstance(actions, list):
             raise ValueError("Review result must contain an actions list; no changes applied")
         state = self.learned._state()
         workspace = Path(batch["workspace"]) if batch.get("workspace") else None
+        ledger = scope_key(learning_scope(workspace))
+        background = batch.get("background")
+        hidden = set()
         after: dict[str, dict[str, str]] = {}
         seen: set[str] = set()
         for item in actions:
@@ -148,33 +225,37 @@ class SkillCurator:
             for name in names:
                 if name not in batch["items"] or name in seen:
                     raise ValueError("Review referenced an unread or repeated skill")
-                if self.learned.owned(name, state, workspace=workspace) != batch["items"][name]["files"]:
+                if (state["skills"].get(name, {}).get("scope") != ledger
+                        or self.learned.owned(name, state, workspace=workspace) != batch["items"][name]["files"]):
                     raise ValueError(f"{name} changed during review; no changes applied")
+                if background and action in {"merge", "archive"} and len(batch["items"][name]["files"]) > 1:
+                    raise ReviewRejected("Skills with attachments cannot be merged or archived", name)
                 seen.add(name)
             if action == "keep":
                 continue
             target = names[0]
+            shared = state["skills"][target].get("shared") is True
+            if any((state["skills"][n].get("shared") is True) != shared for n in names[1:]):
+                raise ValueError("Shared and workspace-only skills cannot be merged")
             if action == "archive":
-                after[target] = {}
-                state["skills"].pop(target)
+                if background:
+                    hidden.add(target)
+                    after[target] = batch["items"][target]["files"]
+                else:
+                    after[target] = {}
+                    state["skills"].pop(target)
                 continue
             files = dict(batch["items"][target]["files"])
-            content = item.get("content")
-            if "patches" in item:
-                patches = item["patches"]
-                if action != "rewrite" or content is not None or not isinstance(patches, list) or not 1 <= len(patches) <= 8:
-                    raise ValueError("Use either content or 1-8 patches for a rewrite")
-                content = files["SKILL.md"]
-                for patch in patches:
-                    if not isinstance(patch, dict) or set(patch) != {"old_string", "new_string"}:
-                        raise ValueError("Invalid skill patch")
-                    old, new = patch["old_string"], patch["new_string"]
-                    if (not isinstance(old, str) or not old or not isinstance(new, str)
-                            or old == new or content.count(old) != 1):
-                        raise ValueError("Skill patch must match exactly once; no changes applied")
-                    content = content.replace(old, new, 1)
-            if not isinstance(content, str) or not content.strip():
-                raise ValueError("Rewrites require a complete skill or exact patches")
+            try:
+                original = files["SKILL.md"]
+                content = _review_text(item, action, public_document(original) if background else original)
+                if background:
+                    _check_rewrite(self.learned, target, files, content, workspace)
+                files["SKILL.md"] = self.learned.validate(target, content, workspace=workspace, shared=shared)
+            except (KeyError, ValueError) as exc:
+                raise ReviewRejected(str(exc), target) from exc
+            if background and action == "rewrite" and files == batch["items"][target]["files"]:
+                continue
             sources = list(state["skills"][target]["sources"])
             for name in names[1:]:
                 for relative, text in batch["items"][name]["files"].items():
@@ -184,24 +265,43 @@ class SkillCurator:
                         raise ValueError("Merge has conflicting supporting files; keep or rewrite separately")
                     files[relative] = text
                 sources.extend(state["skills"][name]["sources"])
-                state["skills"].pop(name)
-                after[name] = {}
-            files["SKILL.md"] = self.learned.validate(target, content, workspace=workspace)
+                if background:
+                    hidden.add(name)
+                    after[name] = batch["items"][name]["files"]
+                else:
+                    state["skills"].pop(name)
+                    after[name] = {}
             after[target] = files
             state["skills"][target] = {**state["skills"][target], "digest": _digest(files), "sources": sources}
         if seen != set(batch["items"]):
             raise ValueError("Review omitted skills; no changes applied")
         merged = {name for item in actions if item["action"] == "merge" for name in item["names"][1:]}
-        if merged:
+        if merged or hidden:
             # A dormant or user-maintained skill can still depend on the old name.
             root = workspace or Path.cwd()
-            _, rows, _ = inspect_skills(self.learned.skills, root, management=True)
+            _, rows, skipped = inspect_skills(self.learned.skills, root, management=True)
+            if background and (set(skipped) - {"scope or access denied"} or any(not r.get("digest") for r in rows)):
+                raise ValueError("Incomplete dependency check")
             for row in rows:
                 name = row["name"]
+                if name in hidden:
+                    continue
                 refs = (document_dependencies(after[name], self.learned._path(name).parent, root)
                         if name in after else skill_dependencies(row.get("references", [])))
+                if linked := hidden.intersection(refs):
+                    raise ReviewRejected("Another skill still depends on this name", sorted(linked)[0])
                 if linked := merged.intersection(refs):
                     raise ValueError(f"Update references before merging: {', '.join(sorted(linked))}")
+        if background:
+            if not after:
+                return {}
+            before = {n: batch["visibility"].get(n) for n in after}
+            entries = dict(before)
+            for n in hidden:
+                entries[n] = {"visibility": "archived", "digest": _digest(after[n]), "broken": False, "background": True}
+            return self.learned.commit(kind="background_review", run_id=run_id, state=state, after=after,
+                                       actions=actions, expected={n: batch["items"][n]["files"] for n in after},
+                                       visibility={"scope": background, "before": before, "after": entries})
         remaining = batch["remaining"]
         if scope := batch.get("scope"):
             passes = state.setdefault("review_coverage", {})
@@ -222,10 +322,11 @@ class SkillCurator:
                     state["cursor"] = batch["cursor"]
             else:
                 remaining = len(live - set(progress["seen"]))
+        state["last_review_scope"] = ledger
         state["last_review"] = {"time": _now(), "checked": len(seen), "remaining": remaining,
                                 "counts": dict(Counter(item["action"] for item in actions)),
                                 "skipped": [{"name": r["name"], "reason": r["reason"]} for r in batch["skipped"]]}
-        return self.learned.commit(kind="review", state=state, after=after,
+        return self.learned.commit(kind="review", state=state, after=after, ledger_scope=ledger,
                                    actions=actions, source={"review": state["last_review"]},
                                    expected={name: batch["items"][name]["files"] for name in after})
 
@@ -243,7 +344,8 @@ class SkillCurator:
                 if limited is None or (provider is not None and not callable(getattr(provider, "chat_limited", None))):
                     raise ValueError("This provider does not support bounded skill review")
                 catalog = [{"name": item["name"], "description": item["description"][:120]}
-                           for item in self.learned.skills.list() if item["origin"] == "auto"][:100]
+                           for item in self.learned.skills.list() if item["origin"] == "auto"
+                           and batch["state"]["skills"].get(item["name"], {}).get("scope") == batch["scope"]][:100]
                 payload = json.dumps({"items": batch["items"], "catalog": catalog}, ensure_ascii=False)
                 checklist = json.dumps(list(batch["items"]), ensure_ascii=False)
                 prompt = [{"role": "system", "content": REVIEW_PROMPT},

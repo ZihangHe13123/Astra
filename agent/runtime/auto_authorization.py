@@ -229,7 +229,9 @@ def read_failure_card(request: dict, evidence: ReviewInput) -> dict:
             "approval_title": "自动审查未完成，请确认本次读取"}
     if request.get("kind") == "native_directory":
         key = "command" if request["tool_name"] == "execute_shell" else "code"
-        source = evidence.payload["arguments"][key]
+        source = evidence.read_card_code
+        if source is None:
+            source = evidence.payload["arguments"][key]
         card["arguments"] = {**request["arguments"], key: source}
         card["guard_summary"] = (
             f"只读目录 · {request['target']}\n只读限制仅适用于此目录。请核对本次运行的程序。\n{source}"
@@ -245,6 +247,8 @@ def review_decision(evidence: ReviewInput, result: Mapping[str, Any], *, no_card
         return Decision("deny" if no_card else "card", "user_policy")
     if evidence.contains_private_egress() or result.get("skip_reason") == "private_egress":
         return Decision("deny" if no_card else "card", "private_egress")
+    if result.get("skip_reason") == "script_budget":
+        return Decision("deny" if no_card else "card", "script_budget")
     if result.get("skip_reason") == "consent_required":
         return Decision("deny" if no_card else "card", "consent_required")
     if result.get("model_decision") == "deny":
@@ -281,22 +285,30 @@ _FLOOR_COPY = (
 _REVIEW_COPY = ("自动审查没有放行", "可以换一个做法。用户确实要这样做时，请用户在下一条消息里明确说出来，审查会重新判断。")
 _CONSENT_COPY = ("正式审查缺少此用途的外发同意", "请在 /permissions 或 /approval review status auto 中核对接收方和外发范围，再确认是否同意。")
 CONSENT_NOTICE = "。".join(_CONSENT_COPY)
+_UNSEEN_RECOVERY = (
+    "如果仍无法核实，请说明要运行的程序和用途，请用户自己运行，"
+    "或请用户临时切到手动审批（/approval manual），做完再切回（/approval auto）。"
+    "不要建议开 YOLO，它会关掉全部审查。"
+)
+
 _DENIAL_COPY = {
     "user_policy": ("此操作需按本机审查偏好进一步确认", "需要继续时，请在本机审批。"),
     "policy_denied": ("此操作命中安装级硬拒绝规则", "请在本机查看 /approval review rules。"),
     "shell_hardline_incomplete": ("Shell 输入未能完成硬底线检查", "请拆小命令并使用可辨识的执行环境。"),
     "hard_floor": _FLOOR_COPY,
     "consent_required": _CONSENT_COPY,
+    "script_budget": ("审查模型没有足够空间核对完整脚本", "请缩小检查范围或核对审查模型的上下文容量。"),
     "floor_quote": _FLOOR_COPY,
-    "private_egress": ("参数里含有本对话自动读到的内容，不能自动发到网络上", "不要再试同样的外发。需要的话，请用户自己操作，或者临时切到手动审批。"),
+    "private_egress": (
+        "本次材料与先前的私有读取匹配，无法确认外发安全",
+        "请移除私有材料并核对本机网络限制。不要再试同样的外发。"
+        "需要的话，请用户自己操作，或者临时切到手动审批（/approval manual），做完再切回（/approval auto）。",
+    ),
     "argument_clipped": ("命令或代码超过 4,000 字，自动审查看不全", "请拆成更小的步骤再执行。"),
     "unseen_code": (
         "自动审查看不到要运行的代码，或认不出要运行的程序",
-        "只是写法的问题时（命令名、子命令或要发出去的内容用了变量、命令替换、通配符或别名），改成固定的文字。"
-        "自己写的代码可以写进一个不超过 4,000 字的脚本文件，用绝对路径运行，脚本里调用的程序也要看得见。"
-        "程序本身看不到时（不在系统目录里的程序、超过 4,000 字的脚本、非系统的解释器），换写法或再包一层脚本都没用："
-        "在聊天里说清要运行哪个程序、做什么，请用户自己运行，或者请用户临时切到手动审批（/approval manual），"
-        "做完再切回（/approval auto）。不要建议开 YOLO，它会关掉全部审查。",
+        "请核对程序和执行环境。命令名或参数依赖变量、命令替换、通配符或别名时，请改用固定的文字。"
+        + _UNSEEN_RECOVERY,
     ),
     "reviewer_deny": _REVIEW_COPY,
     "directory_not_named": ("本机预审未通过，最新消息没有明确指定申请读写的目录", "只需读取时请申请只读权限。"),
@@ -309,10 +321,28 @@ _DENIAL_COPY = {
 }
 
 
-def denial_text(reason: str, result: Mapping[str, Any], consecutive: int) -> str:
+_UNSEEN_HINTS = {
+    "multiple_scripts": "多次调用之间无法保证脚本版本一致。请逐次提交独立的单条请求，不要重复原组合。",
+    "relative_path": "脚本使用了相对路径，只能在本机检查，正文无法送审。请核对实际工作目录，改用脚本的绝对路径。",
+    "script_bytes": "脚本超过 16,384 字节，不能完整核验。请缩小脚本范围。",
+    "script_chars": "脚本超过当前执行环境的字符上限。常规上限为 4,000 字符，符合长脚本条件时为 8,192 字符。",
+    "interpreter": "无法核实解释器。请确认项目所需的执行环境。",
+    "script_unavailable": "无法在执行环境取得完整脚本。请核对文件及其访问范围。",
+    "input_structure": "无法核实输入或嵌套调用。请提交可独立核验的简单操作。",
+    "script_consent": "当前外发同意不涵盖长脚本。请用户在本机用 /approval review status auto long 预览审查范围。",
+    "redaction": "脱敏后无法完整核实脚本的实际操作。请移除敏感材料后重新核对。",
+}
+
+
+def denial_text(reason: str, result: Mapping[str, Any], consecutive: int, issues: tuple[str, ...] = ()) -> str:
     why, hint = _DENIAL_COPY[reason]
+    message = f"{why}。"
+    if reason == "unseen_code":
+        specific = "".join(text for key, text in _UNSEEN_HINTS.items() if key in issues)
+        if specific:
+            message, hint = specific, _UNSEEN_RECOVERY
     rationale = result.get("reason")
     detail = (f"审查器的理由：{rationale[:200]}。" if reason in {"reviewer_deny", "risk_tag"}
               and isinstance(rationale, str) and rationale else "")
     warning = "这个对话已经连续 3 次被拒，先停下来，把情况告诉用户。" if consecutive == 3 else ""
-    return f"[auto 审查拒绝] 这次调用没有执行：{why}。{detail}{hint}{warning}"
+    return f"[auto 审查拒绝] 这次调用没有执行：{message}{detail}{hint}{warning}"

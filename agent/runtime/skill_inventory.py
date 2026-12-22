@@ -9,7 +9,6 @@ from collections.abc import Collection
 from contextlib import nullcontext
 from pathlib import Path
 
-from .instance_lock import InstanceLock
 from .learning_scope import learning_scope, scope_key
 from .skill_health import format_health, inspect_skills, skill_dependencies
 from .skill_learning import LearnedSkills
@@ -80,8 +79,7 @@ def change_visibility(store: SkillStore, workspace: Path, action: str, args: lis
         raise PermissionError("Project skills are disabled until the project is trusted")
     scope = scope_key(learning_scope(workspace))
     learned = LearnedSkills(store, recover=False)
-    lock = InstanceLock(learned._state_path(learned.home / "maintenance.lock"))
-    with lock if confirm is not None else nullcontext():
+    with learned.locked() if confirm is not None else nullcontext():
         before = read_visibility(store.root, scope)
         after = dict(before)
         catalog, rows, skipped = inspect_skills(store, workspace, tools, management=True)
@@ -104,6 +102,8 @@ def change_visibility(store: SkillStore, workspace: Path, action: str, args: lis
             else:
                 entry = {"visibility": old.get("visibility", "active"), "digest": row["digest"],
                          "broken": old.get("broken", False)}
+                if old.get("background"):
+                    entry["background"] = True
                 if action == "broken":
                     entry["broken"] = True
                 elif action == "archive":
@@ -145,6 +145,14 @@ def change_visibility(store: SkillStore, workspace: Path, action: str, args: lis
             lines.append("Preview only. Confirm this selection with")
             lines.append(f"/skills {action} {' '.join(selected)} --confirm {token}")
         else:
+            restored = [n for n in selected if action == "restore" and before.get(n, {}).get("background")]
+            if restored:
+                # A crash between files must leave the skill paused, never active and unprotected.
+                index = learned._state()
+                paused = index.setdefault("curation_paused", {}).setdefault(scope, {})
+                paused.update(dict.fromkeys(restored, "restore"))
+                learned._json(learned.home / "index.json", index)
+                lines.extend(f"{n} 的后台整理已暂停。恢复请用 /learn background resume {n}" for n in restored)
             learned._json(visibility_path(store.root, scope), after)
             lines.append("Saved. The catalog updates in new conversations or with /guidance refresh --now.")
         return "\n".join(lines)

@@ -598,11 +598,16 @@ def inspect_host(
                         findings.add(cat, guarded_excerpt(script.requested) + " · " + text)
                     findings.bind_paths(seen.bound_paths)
                     findings.versions.extend(seen.versions)
-                    findings.versions.append((str(script.target), script.identity, script.sha256, str(script.cwd)))
+                    findings.versions.append((str(script.target), script.identity, script.sha256, str(script.cwd),
+                                              script.cwd_identity, script.interpreter, script.link_identity))
 
                 return frozenset(live_paths.delete_operands) if live_paths else None
 
             shell = scanner(source, context.dialect, ns, safety_paths=extra, stop=stop, check_hard=hard)
+            if rewritten and shell.facts is not None:
+                # An encoding declaration or transformed script can differ from
+                # the original UTF-8 text. Do not expand its review authority.
+                shell = dataclasses.replace(shell, facts=dataclasses.replace(shell.facts, issues=("input_structure",)))
             if live_paths is not None and shell.facts is not None:
                 scopes = tuple(sorted(live_paths.delete_scopes))
                 facts = dataclasses.replace(shell.facts, mounted_delete_scopes=scopes)

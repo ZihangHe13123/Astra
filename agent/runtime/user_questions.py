@@ -13,7 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .tools.user_questions import UserQuestionCancelled, UserQuestionUnavailable, normalize_answers
+from .conversation_move import active_move, has_move
+from .tools.user_questions import UserQuestionCancelled, UserQuestionUnavailable, normalize_answers, validate_move_question
 
 MAX_REASON_CHARS = 500
 _STALE_REASON = "Question request is no longer pending."
@@ -86,13 +87,24 @@ class UserQuestionBroker:
             identity["call_id"] = call_id
         pending = _PendingQuestion(uuid.uuid4().hex, questions,
                                    asyncio.get_running_loop().create_future(), identity, mode)
+        offer = {}
+        turn = active_move.get() if has_move(questions) else None
+        choices = {}
+        if has_move(questions):
+            validate_move_question(questions, mode=mode, optional=optional)
+            if turn is None:
+                if os.getenv("ASTRA_UI_SURFACE") == "tui":
+                    name = identity.get("session_id") or "<session>"
+                    raise UserQuestionUnavailable(f"Start in the target directory and use /session {name} --here.")
+                raise UserQuestionUnavailable("Open a new work conversation in the target project.")
+            offer, choices = turn.offer(questions, pending.request_id, identity)
         self._pending = pending
         emitted = False
         detached = False
         try:
             self._record(pending.request_id, {**identity, "state": "waiting"})
             self._emit({"type": "user_question_request", "request_id": pending.request_id,
-                        "questions": questions, "mode": mode, "state": "waiting", **identity})
+                        "questions": questions, "mode": mode, "state": "waiting", **identity, **offer})
             emitted = True
             if mode == "timed":
                 deadline = asyncio.get_running_loop().time() + timeout_seconds
@@ -112,7 +124,14 @@ class UserQuestionBroker:
                     await asyncio.wait({pending.future}, timeout=min(remaining, 0.25))
             answer = await pending.future
             pending.state = "answered"
-            return answer
+            if turn is None:
+                return answer
+            try:
+                return turn.choose(offer, choices, answer)
+            except ValueError as exc:
+                pending.state = "expired"
+                pending.reason = "原会话或目录已变化，未移动。请重新选择。"
+                raise UserQuestionCancelled(pending.reason) from exc
         finally:
             if not detached:
                 if self._pending is pending:
@@ -186,6 +205,12 @@ class UserQuestionBroker:
             pending.state = state
             pending.future.set_exception(UserQuestionCancelled(pending.reason))
         return True, ""
+
+    def expire_move(self) -> None:
+        """Wake the blocking tool after a new user submission, leaving ordinary questions alone."""
+        pending = self._pending
+        if pending is not None and has_move(pending.questions):
+            self.cancel(pending.request_id, "已收到新消息，原移动问题已失效。需要换项目时请重新确认。", expired=True)
 
     def expire_other_sessions(self, session_id: str, session_scope: str = "") -> None:
         pending = self._pending

@@ -13,7 +13,7 @@ from collections.abc import Iterable
 from contextlib import closing
 from datetime import date, datetime
 
-from agent.runtime.approval_inbox import approval_db_path
+from agent.runtime.approval_inbox import LOCAL_CHECKS, REVIEW_REASONS, approval_db_path
 from agent.runtime.approval_policy import safe_id
 from agent.runtime.auto_authorization import REVIEWER_REFUSAL_ERROR
 from agent.runtime.jobs.calendar import local_timezone_name, zone
@@ -97,9 +97,19 @@ def _trial_report(rows: list[sqlite3.Row]) -> dict:
     unseen = [row for row in rows if row["unseen_code"] == 1]
     named = Counter(row["unseen_named"] or "none" for row in unseen)
     reviewed = [row for row in unseen if row["model_decision"] in {"allow", "deny"}]
+    reasons_local = Counter()
+    for row in rows:
+        try:
+            labels = json.loads(row["local_reasons"])
+            if not isinstance(labels, list):
+                raise ValueError
+            reasons_local.update(REVIEW_REASONS.intersection(labels))
+        except (TypeError, ValueError):
+            reasons_local["unknown"] += 1
     reviewed_cards = [row for row in reviewed if row["applied"] == "card"]
     allowed_cards = [row for row in reviewed_cards if row["final_verdict"] == "allow"]
     return {
+        "local_reasons": dict(reasons_local),
         "unseen": {
             "count": len(unseen), "named": {key: named[key] for key in ("latest", "earlier", "none")},
             "shadow_reviews": len(reviewed), "shadow_allows": sum(row["final_verdict"] == "allow" for row in reviewed),
@@ -140,6 +150,7 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
     columns = {column["name"] for column in db.execute("PRAGMA table_info(auto_review_shadow)")}
     trial_fields = ("s.mode, s.applied, s.card_reason" if {"mode", "applied", "card_reason"} <= columns
                     else "'shadow' AS mode, NULL AS applied, NULL AS card_reason")
+    local_reasons = "s.local_reasons" if "local_reasons" in columns else "NULL AS local_reasons"
     unseen_code = "s.unseen_code" if "unseen_code" in columns else "0 AS unseen_code"
     unseen_named = "s.unseen_named" if "unseen_named" in columns else "'' AS unseen_named"
     matched = "s.matched_policy" if "matched_policy" in columns else "'[]' AS matched_policy"
@@ -147,7 +158,7 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
     reasoning = "s.reasoning_tokens" if "reasoning_tokens" in columns else "NULL AS reasoning_tokens"
     rows = db.execute(f"""
         SELECT s.request_id, s.created_at, s.completed_at, s.tool, s.rule_verdict, s.hard_floor_kind,
-               s.quote_verified, s.model_decision, {unseen_code}, {unseen_named}, {matched},
+               s.quote_verified, s.model_decision, {unseen_code}, {unseen_named}, {local_reasons}, {matched},
                s.final_verdict, s.error, {finish}, {reasoning}, s.reason = 'reviewer_unavailable' AS unavailable,
                s.latency_ms, s.cost_usd, s.sent_at, a.state, a.decision, {decision_source} AS decision_source,
                {trial_fields}
@@ -156,6 +167,11 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
     """).fetchall() if available else []
     rows = [row for row in rows if not since or _day(row["created_at"]) >= since]
     auto = _trial_report([row for row in rows if row["mode"] == "auto"])
+    auto["local_checks"] = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_local_checks'").fetchone():
+        auto["local_checks"] = {reason: total for reason, total in db.execute(
+            "SELECT reason, sum(total) FROM review_local_checks WHERE day >= ? GROUP BY reason", (since,)
+        ) if reason in LOCAL_CHECKS}
     unreviewed_ids = []
     if has_decision_source:
         finished = "s.completed_at IS NOT NULL"

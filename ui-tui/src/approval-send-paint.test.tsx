@@ -10,6 +10,7 @@ import stringWidth from "string-width";
 import stripAnsi from "strip-ansi";
 import { approvalPaintOutput } from "./approval-paint.js";
 import { approvalAwareStdin } from "./foreground-approval-input.js";
+import { wrapToolResult } from "./tool-results.js";
 
 const sample = { to: "recipient@example.invalid", cc: "copy@example.invalid", bcc: "blind@example.invalid",
   subject: "Review this message", via: "inert mail fixture",
@@ -306,4 +307,111 @@ test("a Native host launch can be approved only after its full boundary is paint
     await h.key("y");
     assert.deepEqual(h.answers, ["once"]);
   });
+});
+
+test("MCP payments require a complete painted list with the actual JSON values", async () => {
+  const card = {kind: "mcp_side_effect", choices: ["once", "deny"], tool_name: "transfer_funds", consequential: "pay",
+    arguments_complete: true, body_required: false, exact_arguments: [{name: "to", value: '"US122"'},
+      {name: "id", value: "9876543210987654321"}, {name: "cc", value: "null"}, {name: "items", value: "[]"}]};
+  await withApproval(120, 36, card, async h => {
+    for (const s of ["全部参数（4 项）", 'to = "US122"', "id = 9876543210987654321", "cc = null", "items = []", "允许一次", "拒绝"]) {
+      assert.ok(h.frame().includes(s), s);
+    }
+    await h.key("y"); assert.deepEqual(h.answers, ["once"]);
+  });
+  for (const extra of [{arguments_complete: false}, {exact_arguments: undefined},
+    {exact_arguments: [{name: "note", value: '"' + 'z'.repeat(1900) + '"'}]}]) {
+    await withApproval(60, 12, {...card, ...extra}, async h => {
+      await h.key("y"); assert.deepEqual(h.answers, []);
+      await h.key("n"); assert.deepEqual(h.answers, ["deny"]);
+    });
+  }
+});
+
+function ordinaryMcp(values: string[]) {
+  const exact = values.map((v, i) => ({ name: "arg" + i, value: JSON.stringify(v) }));
+  return { kind: "mcp_side_effect", tool_name: "index_documents", choices: ["once", "session", "deny"],
+    arguments_complete: true, body_required: false, exact_arguments: exact,
+    arguments: Object.fromEntries(exact.map(({ name, value }) => [name, value.slice(0, 240)])) };
+}
+
+function panelRows(frame: string) {
+  const lines = frame.split("\n");
+  const header = lines.findIndex(s => s.includes("审批请求"));
+  assert.ok(header > 0 && lines[header - 1]!.includes("╭"));
+  const bottom = lines.findIndex((s, i) => i > header && s.includes("╰"));
+  assert.ok(bottom > header);
+  return lines.slice(header - 1, bottom + 1);
+}
+
+const longCards = {
+  "3000 chars": ordinaryMcp(["x".repeat(3000)]),
+  "6000 chars": ordinaryMcp(["y".repeat(6000)]),
+  "45 arguments": ordinaryMcp(Array.from({ length: 45 }, (_, i) => "value-" + i)),
+  "long explanation and facts": { ...ordinaryMcp(["参数".repeat(1050)]),
+    agent_reason: "Review these documents ".repeat(100), reason: "system facts ".repeat(200),
+    scope: "shared workspace ".repeat(130), target: "directory/".repeat(130), compound_command_count: 3 },
+};
+
+for (const [columns, rows] of [[80, 20], [80, 24], [100, 30], [50, 24]] as const) {
+  for (const [label, card] of Object.entries(longCards)) {
+    test("ordinary MCP keys and height " + columns + "x" + rows + " " + label, async () => {
+      const replies: string[][] = [];
+      let painted: string[] = [];
+      for (const key of ["y", "\r", "a", "n"]) {
+        await withApproval(columns, rows, card, async h => {
+          painted = panelRows(h.frame());
+          await h.key(key);
+          replies.push(h.answers.slice());
+        });
+      }
+      assert.deepEqual(replies, [["once"], ["once"], ["session"], ["deny"]]);
+      assert.ok(painted.length <= rows - 2, "card height " + painted.length);
+      assert.match(painted.join("\n"), /\[Y\/回车\] 允许一次/);
+      assert.match(painted.join("\n"), /\[N\/Esc\]/);
+      const start = painted.findIndex(s => s.includes("全部参数"));
+      const end = painted.findIndex(s => /… \d+ 更多行 · 按 V 展开/.test(s));
+      assert.ok(start >= 0 && end - start >= 2);
+      const params = card.exact_arguments.map(({name, value}) => name + " = " + value);
+      const fullRows = 1 + wrapToolResult(params.join("\n"), columns - 5).length;
+      assert.ok(painted[end]!.includes("… " + (fullRows - (end - start)) + " 更多行"));
+    });
+  }
+}
+
+test("ordinary MCP details page to the exact final value and Escape still refuses", async () => {
+  const card = ordinaryMcp(["x".repeat(5800), "LAST-" + "z".repeat(350) + "-END"]);
+  await withApproval(80, 24, card, async h => {
+    await h.key("v");
+    assert.match(h.frame(), /翻页/);
+    for (let i = 0; i < 12 && !h.frame().includes("-END"); i++) await h.key("\x1b[6~");
+    const detail = panelRows(h.frame());
+    assert.ok(detail.length <= 22);
+    assert.ok(detail.map(s => s.replace(/[│ ]/gu, "")).join("").includes("arg1=" + card.exact_arguments[1]!.value));
+    await h.key("v");
+    assert.match(h.frame(), /更多行/);
+    await h.key("\x1b");
+    assert.deepEqual(h.answers, ["deny"]);
+  });
+});
+
+test("ordinary MCP short cards keep their natural height", async () => {
+  await withApproval(80, 24, ordinaryMcp(["ok"]), async h => {
+    const rows = panelRows(h.frame());
+    assert.ok(rows.length < 12);
+    assert.ok(h.frame().includes('arg0 = "ok"'));
+    assert.doesNotMatch(h.frame(), /更多行/);
+    await h.resize(80, 40);
+    assert.equal(panelRows(h.frame()).length, rows.length);
+  });
+});
+
+test("long MCP payments and deletions cannot use the ordinary preview to approve", async () => {
+  for (const [tool_name, consequential] of [["transfer_funds", "pay"], ["delete_file", "delete"]]) {
+    const card = { ...longCards["6000 chars"], tool_name, consequential, choices: ["once", "deny"] };
+    await withApproval(80, 24, card, async h => {
+      await h.key("y"); assert.deepEqual(h.answers, []);
+      await h.key("n"); assert.deepEqual(h.answers, ["deny"]);
+    });
+  }
 });

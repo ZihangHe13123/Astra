@@ -9597,11 +9597,14 @@ def test_overflow_closes_overview_tool_selection_and_answer_in_one_turn(tmp_path
     serialized = json.dumps(session_data, ensure_ascii=False)
     assert ".astra/image-cache/tiles" not in serialized.replace("\\\\", "/")
     assert "data:image" not in serialized
-    # Request projection has independent route/prefix digests. Actual tile
-    # byte hashes and vision internals must still never become session data.
+    # Request projections and local skill receipts have their own digests.
+    # Check actual image hashes against the entire session, including those fields.
     for url in sent_data_urls:
         assert hashlib.sha256(base64.b64decode(url.split(",", 1)[1])).hexdigest() not in serialized
-    canonical = {key: value for key, value in session_data.items() if key != "system_prompt_projection"}
+    canonical = {
+        key: value for key, value in session_data.items()
+        if key not in {"system_prompt_projection", "skill_evidence"}
+    }
     assert re.search(r"\b[0-9a-f]{64}\b", json.dumps(canonical)) is None
     assert "vision_preprocess" not in serialized
     assert "image1-r" in serialized

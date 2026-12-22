@@ -135,10 +135,10 @@ def _authorize(request: Request) -> JSONResponse | None:
 
 
 def _current_memory_session() -> str:
-    """Return the durable session stem currently mounted on the API agent."""
+    """Match the backend's branch-specific memory scope."""
     if _agent is None:
         return ""
-    return Path(_agent.context.session_path).stem
+    return _agent.context.session_scope
 
 
 def _api_session_recall():

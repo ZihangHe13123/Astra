@@ -442,6 +442,9 @@ class SessionStore:
         # Two readers can see the same journal length on opposite sides of
         # publication. A pending view must be reopened before editing the commit.
         self._pending_view = header.pop(_PENDING, None)
+        # Only the committed header attests the current evidence window. A
+        # legacy or missing header must not resurrect a stale snapshot's proof.
+        data.pop("skill_evidence", None)
         if header:
             data.update(header)
 
@@ -888,6 +891,7 @@ class SessionStore:
             "plan_projection": data.get("plan_projection", {}),
             "guidance_snapshot": data.get("guidance_snapshot", {}),
             "workspace": data.get("workspace", ""),
+            "skill_evidence": data.get("skill_evidence", []),
             "persona_id": data.get("persona_id", ""),
             "persona_definition_version": data.get("persona_definition_version", 0),
             "persona_state_revision": data.get("persona_state_revision", 0),

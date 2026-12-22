@@ -6,7 +6,7 @@ export type CreateSessionOptions = { session?: string; mode?: string; workspace?
 export type Preferences = { theme: string; drafts: Record<string, string>; attachments: Record<string, string[]>; workspaces: Record<string, string>; pinned: string[]; projects: string[]; titles: Record<string, string>; timeline: boolean; detailWidth?: number; lastSession?: { session: string; mode: string; workspace: string } | null };
 export type DesktopEvent = { removed: string } | { runtime: string; revision: number; event: UIEvent } | { refresh: true } | { appshot: { connection: string; enabled: boolean } }
   /** A session the window did not open: the personal thread, started (again) by the background host. */
-  | { opened: SessionState }
+  | { opened: SessionState; replaces?: string; moveNotice?: string }
   | { locatePersonal: string }
   /** On a phone: whether the Mac can be reached (it may be asleep, closed, or off the tailnet). */
   | { link: "online" | "offline" };

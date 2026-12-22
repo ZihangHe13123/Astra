@@ -10,6 +10,8 @@ from hashlib import sha256
 from itertools import groupby
 from pathlib import Path
 import json
+import logging
+import sqlite3
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -19,8 +21,9 @@ import httpx
 from ..instance_lock import InstanceAlreadyRunning, InstanceLock
 from ..memory_records import MemoryRecordRepository
 from ..review_routes import InvalidReviewOutput, ReviewRoute, review_http_client, send_bounded
-from ..usage import budget_exceeded
+from ..usage import budget_exceeded, installed_usage_ledger
 from .common import compact, local_day
+from .input_coverage import published_inputs
 from .coverage import Coverage, Supplement
 from .model import (
     RETRYABLE_REFUSALS,
@@ -96,6 +99,7 @@ class StageRun:
     consecutive_deferred: int = 0
     recovery_id: int | None = None
     recovery_check: Callable[[bool], None] | None = None
+    supplemental: bool = False
 
     def check_request(self, *, sending: bool = False) -> None:
         self.access.still_allowed()
@@ -267,12 +271,69 @@ class WikiScheduler:
             raise CredentialInInput
         return keys, headers, body
 
+    def _settle_attempt(self, stage, run, started, field, outcome: Attempt | tuple[int, bytes]) -> Attempt:
+        """One accounting point per dispatch, before retries, staging or post-response checks."""
+        access = run.access
+        route = access.route
+        day = local_day(started)
+        result = outcome if isinstance(outcome, Attempt) else response_attempt(
+            route, *outcome, field, require_model_message=True
+        )
+        # A timed-out or unreadable reply may still have been billed. Conversely,
+        # a connection failure or a rate limit costs zero even without token prices.
+        unknown = result.billing_unknown or result.status == "invalid_response" or result.http == 408
+        cost = attempt_cost(route, result.status, result.http, result.usage, unknown)
+        has_tokens = bool(result.usage.get("input_tokens") or result.usage.get("output_tokens"))
+        self.storage.account(stage, day, cost, access.currency, cost is None and not has_tokens, started=started)
+        ledger = installed_usage_ledger()
+        if ledger:
+            try:
+                ledger.record(
+                    provider=route.connection, model=access.key, at=started,
+                    source="wiki", session="wiki-" + stage, charge=(access.currency, cost),
+                    detail="supplement" if run.supplemental else "",
+                    usage={"prompt_tokens": result.usage.get("input_tokens", 0),
+                           "completion_tokens": result.usage.get("output_tokens", 0),
+                           "prompt_cache_hit_tokens": result.usage.get("cached_tokens", 0)},
+                )
+            except Exception as exc:
+                # A reporting failure must never re-issue an already paid request.
+                logging.getLogger(__name__).warning("Wiki %s usage ledger unavailable: %s", stage, type(exc).__name__)
+        return result
+
     async def _ask(self, stage, run, system, text, field, reservation=None, *, single=False, supplement=None,
-                   claims=()):
+                   claims=(), batch: Batch | None = None):
         access = run.access
         route = access.route
         retry = Retries()
         previous_failure = None
+
+        def reserve(day, started, held):
+            # _io waits for the worker on cancellation, then re-raises
+            # instead of returning its result. Keep the commit decision.
+            nonlocal reserved
+            reserved = self.storage.reserve(stage, day, LIMIT[stage], started, held=held,
+                                            recovery_id=run.recovery_id, supplement=supplement)
+
+        def before_send():
+            run.check_request(sending=True)
+            if batch is not None:
+                # Parts use the same immutable journal prefix. Verify the archive and
+                # scope for each send, and rehash any growing journal once at commit.
+                try:
+                    if not self.source.matches_archive(batch):
+                        raise SourceChanged
+                except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                    raise SourceChanged from exc
+
+        async def trace(event, info):
+            nonlocal dispatched
+            if event.endswith("send_request_headers.started"):
+                # The transport has not yet sent the headers at this hook.
+                dispatched = False
+                await _io(before_send)
+                dispatched = True
+
         await _io(run.check_request)
         client = await _io(review_http_client, route, transport=self.transport, timeout=300)
         async with client:
@@ -281,46 +342,35 @@ class WikiScheduler:
                 if run.recovery_check is not None and await _io(budget_exceeded):
                     raise Paused("usage_budget")
                 keys, headers, body = await _io(self._packet, run, system, text)
-                day = local_day(self.clock())
+                started = self.clock()
+                day = local_day(started)
                 held = reservation.remaining if reservation else 0
-                if not await _io(self.storage.reserve, stage, day, LIMIT[stage], self.clock(), held=held,
-                                 recovery_id=run.recovery_id, supplement=supplement):
-                    if previous_failure is not None and previous_failure.route_failure:
-                        previous_failure.quota_limited = True
-                        raise previous_failure
-                    raise Paused(stage + "_daily_limit")
-
-                async def trace(event, info):
-                    if event.endswith("send_request_headers.started"):
-                        await _io(run.check_request, sending=True)
-
+                reserved = dispatched = False
                 try:
-                    await _io(run.check_request, sending=True)
-                    status, raw = await send_bounded(
+                    await _io(reserve, day, started, held)
+                    if not reserved:
+                        if previous_failure is not None and previous_failure.route_failure:
+                            previous_failure.quota_limited = True
+                            raise previous_failure
+                        raise Paused(stage + "_daily_limit")
+                    await _io(before_send)
+                    dispatched = True
+                    outcome = await send_bounded(
                         client, route.url(), headers, body, limit=RESPONSE_BYTES, trace=trace, read_other_statuses=True
                     )
-                except Paused:
-                    await _io(self.storage.unreserve, stage, day, recovery_id=run.recovery_id)
-                    raise
-                except asyncio.CancelledError:
-                    await _io(self.storage.account, stage, day, None, access.currency, True)
+                except (Paused, SourceChanged, JournalAdvanced, asyncio.CancelledError):
+                    if dispatched:
+                        await _io(self._settle_attempt, stage, run, started, field, Attempt("transport_error"))
+                    elif reserved:
+                        await _io(self.storage.unreserve, stage, day, recovery_id=run.recovery_id,
+                                  supplement=supplement)
                     raise
                 except httpx.RequestError as exc:
-                    result = transport_failure(exc)
+                    outcome = transport_failure(exc)
                 except InvalidReviewOutput as exc:
                     # The bounded reader could not supply an envelope to verify.
-                    result = Attempt("invalid_response", error={"code": str(exc)})
-                else:
-                    result = await _io(response_attempt, route, status, raw, field, require_model_message=True)
-                cost = attempt_cost(route, result.status, result.http, result.usage, result.billing_unknown)
-                await _io(
-                    self.storage.account,
-                    stage,
-                    day,
-                    cost if route.prices else None,
-                    access.currency,
-                    result.billing_unknown,
-                )
+                    outcome = Attempt("invalid_response", error={"code": str(exc)})
+                result = await _io(self._settle_attempt, stage, run, started, field, outcome)
                 run.answered |= result.has_model_message
                 if stage == "digest" and result.items is not None:
                     # A completed digest may be staged after only the merge grant changed.
@@ -380,7 +430,16 @@ class WikiScheduler:
             return sha256(compact(fields).encode()).hexdigest()
 
         identity = batch_id(batch.identity)
+        evidence = batch.evidence
+        if cached and cached.get("evidence", evidence) != evidence:
+            self.storage.discard_staged(candidate.key)
+            cached = {}
         if cached:
+            if "evidence" not in cached:
+                # Keep paid parts from earlier versions, without retroactively
+                # attesting their input against the archive currently installed.
+                cached["unverified"] = list(cached["parts"])
+                cached["evidence"] = evidence
             previous_id = cached.get("identity")
             if previous_id == identity:
                 return batch, cached
@@ -397,6 +456,7 @@ class WikiScheduler:
         return batch, {
             "stamp": batch.read_stamp,
             "identity": identity,
+            "evidence": evidence,
             "prefix": batch.identity["segments"],
             "base_hash": batch.identity["base_hash"],
             "authorization": access.authorization,
@@ -436,7 +496,7 @@ class WikiScheduler:
             claims = []
             dropped = 0
             try:
-                answer = await self._ask("digest", run, DIGEST_PROMPT, part.text, "claims", reservation)
+                answer = await self._ask("digest", run, DIGEST_PROMPT, part.text, "claims", reservation, batch=batch)
                 claims, dropped = await _io(_digest_claims, batch.session, part, answer)
             except ModelFailure as exc:
                 if isinstance(exc, CredentialInInput):
@@ -486,10 +546,14 @@ class WikiScheduler:
             for index, fps in enumerate(batch.fingerprints):
                 entry = saved.get(str(index), {"claims": [], "status": ""})
                 # A resumed paid block can predate a change to the other stage's key.
-                claims = [_claim(raw) for raw in entry["claims"] if not contains_key(raw, current_keys)]
-                dropped += entry.get("dropped_credentials", 0) + len(entry["claims"]) - len(claims)
-                day = min((c.date for c in claims if c.kind != "howto"), default=batch.day)
-                batches.append((claims, fps, day, entry["status"]))
+                claims = []
+                dropped += entry.get("dropped_credentials", 0)
+                for raw in entry["claims"]:
+                    if contains_key(raw, current_keys):
+                        dropped += 1
+                    elif (claim := _claim(raw)) and claim.date:
+                        claims.append(claim)
+                batches.append((claims, fps, batch.day, entry["status"]))
             self.storage.save_digests(
                 key=candidate.key,
                 branch=candidate.store.branch_id,
@@ -499,6 +563,8 @@ class WikiScheduler:
                 identity=batch.identity,
                 checkpoint=batch.checkpoint,
                 batches=batches,
+                input_receipts=lambda published: published_inputs(batch, published, stage.get("unverified", ())),
+                retry_guard={"users": sorted(batch.receipts), "evidence": batch.evidence},
                 dropped_credentials=dropped,
                 withdrawn_fingerprints=batch.withdrawn_fingerprints,
                 model=access.key,
@@ -718,7 +784,7 @@ class WikiScheduler:
             await _io(batch.set_state, "authorization_changed")
             return
         # Bind sends, address confirmations, repairs and the final transaction to the same sources.
-        guarded = replace(run, recovery_check=batch.validate)
+        guarded = replace(run, recovery_check=batch.validate, supplemental=True)
         try:
             _, keys = await _io(run.credentials)
             snapshot = await _io(batch.prepare, keys)
@@ -729,6 +795,7 @@ class WikiScheduler:
             reply = await self._ask("merge", guarded, MERGE_PROMPT, prompt, "operations",
                                     single=True, supplement=batch.parent, claims={c.id for c in snapshot.new})
             run.answered = True
+            run.accept_reply()
             await self._commit_merge(guarded, snapshot, batch.block, today, number, started, prompt, reply, changed, batch)
         except MergeTooLarge:
             await _io(batch.set_state, "merge_input_limit")
@@ -892,7 +959,7 @@ class WikiScheduler:
             self.pause = "backoff" if stage == "merge" else type(exc).__name__
         else:
             if run.answered:
-                await _io(self.storage.success, stage)
+                await _io(self.storage.success, stage, self.clock() if run.succeeded else None)
         finally:
             await _io(self.storage.note_deferred, stage, run.deferred)
 

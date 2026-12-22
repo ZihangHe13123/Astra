@@ -75,6 +75,7 @@ class ReviewRoute:
     token_limit: int = REVIEW_TOKEN_LIMIT
     connection_generation: str = ""
     config_revision: str = ""
+    context_limit: int = 0
 
     @property
     def destination(self) -> ReviewDestination:
@@ -245,6 +246,7 @@ def _route_for_entry(
         limit,
         revision,
         config_revision,
+        known.context_limit,
     )
 
 
@@ -258,7 +260,7 @@ def unique_keys(pairs):
     return dict(pairs)
 
 
-def review_http_client(route: ReviewRoute, *, transport: httpx.AsyncBaseTransport | None, timeout: float) -> httpx.AsyncClient:
+def review_http_client(route: ReviewRoute, *, transport: httpx.AsyncBaseTransport | None, timeout: float | httpx.Timeout) -> httpx.AsyncClient:
     proxy = None
     if transport is None:
         proxy = (_request_proxy_for_url if route.protocol == "anthropic_messages" else active_proxy_for_url)(route.url())
@@ -442,7 +444,7 @@ def final_text(protocol: str, body: object) -> str:
     return text
 
 
-def usage_fields(route: ReviewRoute, body: Mapping) -> dict:
+def usage_fields(route: ReviewRoute, body: Mapping, *, include_cached: bool = False) -> dict:
     gemini = route.protocol == "gemini_generate"
     usage = body.get("usageMetadata" if gemini else "usage")
     if not isinstance(usage, dict):
@@ -481,6 +483,7 @@ def usage_fields(route: ReviewRoute, body: Mapping) -> dict:
     return {
         "input_tokens": prompt,
         "output_tokens": completion,
+        **({"cached_tokens": cached} if include_cached else {}),
         "reasoning_tokens": reasoning if type(reasoning) is int and 0 <= reasoning <= completion else None,
         "cost_usd": request_cost(route.prices, prompt, completion, cached),
     }

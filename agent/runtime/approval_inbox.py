@@ -7,7 +7,7 @@ from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
 from agent.runtime.paths import sessions_dir, state_path
 from agent.runtime.session_store import SessionStore
 from agent.runtime.sqlite_wal import enable_wal
-from agent.runtime.tools.consequence import DRAFT_TEXT_FIELDS, draft_approval_choices
+from agent.runtime.tools.consequence import DRAFT_TEXT_FIELDS, draft_approval_choices, needs_exact_arguments, whole_exact_arguments
 
 import hashlib
 import json
@@ -25,6 +25,14 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+# Diagnostics are a closed vocabulary. Never derive labels from exceptions or arguments.
+REVIEW_REASONS = frozenset({
+    "script_chars", "script_bytes", "relative_path", "multiple_scripts", "interpreter",
+    "input_structure", "script_unavailable", "privacy_match", "script_consent", "script_budget", "redaction",
+})
+LOCAL_CHECKS = frozenset({"hard_budget", "input_structure", "binding_incomplete", "snapshot_changed"})
 
 
 class ApprovalError(Exception):
@@ -217,7 +225,12 @@ def safe_approval_request(request: Mapping[str, Any]) -> dict[str, Any]:
             safe_draft["truncated"] = True
         result["draft"] = safe_draft
 
-    if "draft" in result:
+    if result.get("kind") == "mcp_side_effect":
+        whole = whole_exact_arguments(request)
+        result["exact_arguments"] = [dict(item) for item in request["exact_arguments"]] if whole else []
+        result["arguments_complete"] = whole
+        result["body_required"] = request.get("body_required") is not False
+    if "draft" in result or needs_exact_arguments(result):
         # Sanitizing a malformed offer must not turn it into a legacy card with no offer.
         result["choices"] = draft_approval_choices({**result, "choices": request.get("choices")})
 
@@ -314,6 +327,10 @@ class ApprovalInbox:
                     updated_at TEXT NOT NULL,
                     resolved_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS review_local_checks (
+                    day TEXT NOT NULL, reason TEXT NOT NULL, total INTEGER NOT NULL,
+                    PRIMARY KEY (day, reason)
+                );
                 CREATE INDEX IF NOT EXISTS idx_approval_state_created
                     ON approval_requests(state, created_at DESC);
                 """
@@ -337,6 +354,7 @@ class ApprovalInbox:
                 "applied": "TEXT",
                 "card_reason": "TEXT",
                 "sampled": "INTEGER NOT NULL DEFAULT 0",
+                "local_reasons": "TEXT",
                 "unseen_code": "INTEGER NOT NULL DEFAULT 0",
                 "unseen_named": "TEXT NOT NULL DEFAULT ''",
                 "unseen_terms": "TEXT NOT NULL DEFAULT '[]'",
@@ -388,19 +406,31 @@ class ApprovalInbox:
                     if name not in present:
                         db.execute(f"ALTER TABLE auto_review_shadow ADD COLUMN {name} {sql_type}")
 
+    def count_local_check(self, reason: str) -> None:
+        """Count preflight/dispatch failures separately. No approval event is implied."""
+        if reason not in LOCAL_CHECKS:
+            return
+        with self._connection() as db:
+            db.execute(
+                "INSERT INTO review_local_checks VALUES (?, ?, 1) "
+                "ON CONFLICT(day, reason) DO UPDATE SET total=total+1",
+                (datetime.now().date().isoformat(), reason),
+            )
+
     def start_shadow_review(self, request_id: str, created_at: str, tool: str, *,
                             rule_verdict: str, hard_floor_kind: str | None, prompt_version: str,
                             snippet_metadata: str, redaction_counts: str, input_chars: int,
                             mode: str = "shadow", unseen_code: bool = False, unseen_named: str = "",
-                            unseen_terms: str = "[]") -> bool:
+                            unseen_terms: str = "[]", local_reasons: tuple[str, ...] = ()) -> bool:
         """Reserve a review once, without rewriting the human approval row."""
         with self._connection() as db:
             cursor = db.execute(
                 "INSERT OR IGNORE INTO auto_review_shadow (request_id, created_at, tool, rule_verdict, "
                 "hard_floor_kind, prompt_version, snippet_metadata, redaction_counts, input_chars, mode, "
-                "unseen_code, unseen_named, unseen_terms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "unseen_code, unseen_named, unseen_terms, local_reasons) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (request_id, created_at, tool, rule_verdict, hard_floor_kind, prompt_version,
-                 snippet_metadata, redaction_counts, input_chars, mode, int(unseen_code), unseen_named, unseen_terms),
+                 snippet_metadata, redaction_counts, input_chars, mode, int(unseen_code), unseen_named, unseen_terms,
+                 json.dumps(sorted(REVIEW_REASONS.intersection(local_reasons)))),
             )
             return cursor.rowcount == 1
 
@@ -452,6 +482,10 @@ class ApprovalInbox:
     def _record(row: sqlite3.Row) -> ApprovalRecord:
         request = json.loads(row["request_json"])
         offered_choices = request.pop("offered_choices", None)
+        if needs_exact_arguments(request):
+            request = safe_approval_request(request)
+            if offered_choices is not None:
+                offered_choices = [c for c in request["choices"] if c == "deny" or c in offered_choices]
         return ApprovalRecord(
             request_id=str(row["request_id"]),
             session_id=str(row["session_id"]),

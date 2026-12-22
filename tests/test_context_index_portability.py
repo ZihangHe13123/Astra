@@ -68,7 +68,11 @@ def test_http_timeout_degrades(monkeypatch):
         raise httpx.ReadTimeout('test timeout', request=request)
     backend, _ = http_backend(monkeypatch, handler)
     try:
-        assert embedder.Embedder(backend).encode(['one']) is None
+        client = embedder.Embedder(backend)
+        assert client.encode(['one']) is None
+        with pytest.raises(embedder.EmbeddingUnavailable) as failure:
+            client.encode_checked(['one'])
+        assert failure.value.reason == 'timeout'
     finally:
         backend.client.close()
 
