@@ -266,6 +266,8 @@ async function verifyProjectMove(page) {
  }
  const recoveryCard=page.locator('.interactive-card').filter({has:recover});
  await expect(recoveryCard.locator('.move-directory')).toHaveText(source);
+ // Windows cannot rename a folder that another open conversation works in.
+ await page.evaluate(id=>window.astra.close(id),beforeSteering.id);
  const savedSource=join(realpathSync.native(fixtureRoot),'saved-source');
  assert.equal(source,realpathSync.native(workspace));
  renameSync(source,savedSource);

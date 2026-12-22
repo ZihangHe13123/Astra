@@ -1,6 +1,7 @@
 """Real idle scheduler, ledger, inventory and undo with a controlled HTTP peer."""
 
 import asyncio
+from datetime import datetime
 from dataclasses import replace
 import json
 from math import ceil
@@ -337,7 +338,8 @@ def test_split_once_solo_priority_then_no_loop(auto, failure):
 def test_retryable_refusal_does_not_freeze_or_split(auto, refusal):
     h = auto
     add(h, "guide")
-    h.now += DAY
+    # Start at noon: the check an hour later must stay on the same local day.
+    h.now = datetime.fromtimestamp(h.now + 2 * DAY).replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
     def refuse(*_):
         if refusal == "connect":
             raise httpx.ConnectError("offline")
