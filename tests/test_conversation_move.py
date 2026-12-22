@@ -1,5 +1,6 @@
 """Temporary desktop backend with a scripted tool request, real history and task storage."""
 import json
+import os
 from contextlib import contextmanager
 
 import pytest
@@ -18,7 +19,8 @@ def proposal(target):
 
 @contextmanager
 def desktop(root, *, env=None, repeat=False, bootstrap=None):
-    current, target = root / "source", root / "new  project "
+    # Windows drops a trailing space from a folder name.
+    current, target = root / "source", root / ("new  project" if os.name == "nt" else "new  project ")
     current.mkdir()
     target.mkdir()
     script = [("ask_user_question", {"questions": proposal(target)})]

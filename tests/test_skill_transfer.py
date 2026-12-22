@@ -32,6 +32,7 @@ def test_grant_stays_at_original_path_and_preserves_read_scope(tmp_path, monkeyp
     store.create("original", skill("original", "Step one."), category)
     store.write_file("original", "references/guide.md", "Appendix")
     path = store.root / category / "original" / "SKILL.md"
+    path.write_bytes(path.read_text().encode())  # Undo restores LF; Windows text writes start with CRLF.
     before = path.read_bytes(), path.stat().st_mtime_ns
     files = {"SKILL.md": path.read_text(), "references/guide.md": "Appendix"}
     grant = learned.transfer_maintenance({"original": _digest(files)}, workspace=tmp_path)

@@ -10,7 +10,8 @@ import { awaitMoveExit, awaitRestore, ConversationMoves, type Owner, type Transf
 
 const tick = () => new Promise<void>(done => setImmediate(done));
 function setup(t: TestContext) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "astra-move-")));
+  // The native form expands a short Windows name such as RUNNER~1, as the backend does.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "astra-move-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, "source"), target = join(root, "new");
   mkdirSync(source); mkdirSync(target);

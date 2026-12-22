@@ -2,6 +2,7 @@
 from contextlib import closing
 import json
 import os
+import re
 import shlex
 import sqlite3
 import time
@@ -309,7 +310,8 @@ def test_long_review_binds_script_working_directory(tmp_path, change):
         grant_long(run)
         run.start()
         _poll(lambda: run.server.posts)
-        assert _user_payload(run.server.posts[0][1])["scripts"][0]["text"] == source
+        # The reviewer sees a macOS home folder as "~", wherever the temporary directory is.
+        assert _user_payload(run.server.posts[0][1])["scripts"][0]["text"] == re.sub(r"/Users/[^/]+", "~", source)
         if change == "child":
             (directory / "unrelated").touch()
         elif change == "replace":

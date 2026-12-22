@@ -152,8 +152,10 @@ def test_standing_order_and_hidden_marker_match_the_rendered_section(world, monk
 @pytest.mark.parametrize("width", [12, 160])
 def test_list_pagination_obeys_both_limits_and_never_loses_group_headings(world, width):
     store, registry = world
+    # Explicit source times: a coarse clock gives records saved together the same one.
+    times = [f"2026-02-03T00:{i:02d}:00+00:00" for i in range(45)]
     records = [store.add_record(kind="observation", content=f"Fact {i:02d}".ljust(width, "文"),
-                                valid_from=f"2026-02-03T00:{i:02d}:00+00:00") for i in range(45)]
+                                valid_from=at, last_confirmed_at=at) for i, at in enumerate(times)]
     later = store.add_record(kind="episode", content="A single episode")
     first, second = listing(registry), listing(registry, page=2)
     assert first.endswith('Page 1/2. Next: memory(action="list", page=2)') and second.endswith("Page 2/2.")

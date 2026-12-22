@@ -14,7 +14,7 @@ const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const fixtureRoot = mkdtempSync(join(tmpdir(), 'astra-desktop-smoke-'));
 const folder = join(fixtureRoot, 'state'); mkdirSync(folder);
 const workspace = join(fixtureRoot, '工作区 with spaces'); mkdirSync(workspace);
-const moveTarget = join(realpathSync(fixtureRoot), 'new project');
+const moveTarget = join(realpathSync.native(fixtureRoot), 'new project');
 mkdirSync(moveTarget);
 writeFileSync(join(moveTarget,'AGENTS.md'), 'PROJECT_MOVE_TARGET_INSTRUCTION_937');
 const nativeReceipt = join(fixtureRoot, 'native-receipt.txt');
@@ -98,7 +98,7 @@ const server = createServer(async (req, res) => {
     : !answered && text.includes('测试文件') ? ['write_file', { path: target, content: 'apple\norange\ngrape\n' }]
     : !answered && text.includes('MOVE_PROJECT_') ? ['ask_user_question', {questions:[{
       id:'destination', question:'换到目标项目吗？', multi_select:false, options:[
-        {label:'leave', move_to:text.includes('MOVE_PROJECT_back') ? realpathSync(workspace) : moveTarget}, {label:'stay'},
+        {label:'leave', move_to:text.includes('MOVE_PROJECT_back') ? realpathSync.native(workspace) : moveTarget}, {label:'stay'},
       ],
     }]}]
     : !answered && text.includes('追问') ? ['ask_user_question', { questions: [{ id: 'choice', question: '使用哪种格式？', multi_select: false,
@@ -175,7 +175,7 @@ async function verifyProjectMove(page) {
    await submit('MOVE_PROJECT_'+suffix);
    const form=page.locator('form.interactive-card').filter({hasText:'换到目标项目吗？'});
    await expect(form).toBeVisible({timeout:20000});
-   await expect(form).toContainText(suffix === "back" ? realpathSync(workspace) : moveTarget);
+   await expect(form).toContainText(suffix === "back" ? realpathSync.native(workspace) : moveTarget);
    assert.equal(await form.locator('input:checked').count(),0);
    return form;
  };
@@ -214,7 +214,7 @@ async function verifyProjectMove(page) {
  await submit('PROJECT_ORIGINAL_HISTORY_937');
  await page.getByText('你好，Astra 桌面连接成功。',{exact:true}).waitFor();
  await ready();
- const old=await current(), source=realpathSync(old.workspace);
+ const old=await current(), source=realpathSync.native(old.workspace);
  const file=join(env.AGENT_SESSION_DIR,old.session+'.json');
  const header=()=>JSON.parse(readFileSync(join(env.AGENT_SESSION_DIR,old.session+'.header.json'),'utf8'));
  const n=requests.length;
@@ -266,8 +266,8 @@ async function verifyProjectMove(page) {
  }
  const recoveryCard=page.locator('.interactive-card').filter({has:recover});
  await expect(recoveryCard.locator('.move-directory')).toHaveText(source);
- const savedSource=join(realpathSync(fixtureRoot),'saved-source');
- assert.equal(source,realpathSync(workspace));
+ const savedSource=join(realpathSync.native(fixtureRoot),'saved-source');
+ assert.equal(source,realpathSync.native(workspace));
  renameSync(source,savedSource);
  try {
    mkdirSync(source);
@@ -279,7 +279,7 @@ async function verifyProjectMove(page) {
    await expect(input).toHaveValue('未发送的移动草稿');
    assert.equal(requests.length,n+4);
  } finally {
-   if(existsSync(source)) renameSync(source,join(realpathSync(fixtureRoot),'replaced-source'));
+   if(existsSync(source)) renameSync(source,join(realpathSync.native(fixtureRoot),'replaced-source'));
    renameSync(savedSource,source);
  }
  passed('recovery names the saved folder and refuses a same-path replacement while preserving the draft');

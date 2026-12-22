@@ -466,8 +466,9 @@ def test_search_merges_overlaps_and_fills_from_other_matches(monkeypatch, tmp_pa
     recall, call = _search_tool(monkeypatch, tmp_path)
     first = recall.create_session("first")
     other = recall.create_session("other")
-    elsewhere = recall.log_message(other, "user", query + " another decision " * 15)
-    clustered = [recall.log_message(first, "user", query) for _ in range(4)]
+    # Explicit times: a coarse clock gives messages logged together the same one.
+    elsewhere = recall.log_message(other, "user", query + " another decision " * 15, timestamp=1000)
+    clustered = [recall.log_message(first, "user", query, timestamp=1001 + i) for i in range(4)]
     _, found = call(query=query)
     assert found["returned"] == 3 and found["total_matches"] == 5
     results = found["results"]
