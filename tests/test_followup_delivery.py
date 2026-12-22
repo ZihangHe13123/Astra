@@ -249,7 +249,7 @@ def test_window_launcher_sets_and_restores_provenance_for_each_turn(store, tmp_p
                                                           session_scope=session),
                                                 SimpleNamespace(config=SimpleNamespace(connection_required=False)))
     mode = SimpleNamespace(active=False)
-    ns = dict(vars(backend), channel_host=True, personal_thread=True,
+    ns = dict(vars(backend), channel_host=True, personal_thread=True, movable=False,
               _window=lambda: view, _stream_reply=stream, _response_head_current=lambda: True,
               _response_regenerating=False, _task_tracking_enabled=lambda: False, _send=Mock(), agent=Mock(),
               agent_holder={}, task_store=None, question_broker=Mock(queued_request_ids=[]), question_followups=set(),
