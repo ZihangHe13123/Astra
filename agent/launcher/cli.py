@@ -120,6 +120,8 @@ def launch(install: Installation, *, cli: bool = False, activity: list[str] | No
     workspace = Path.cwd()
     env = runtime_environment(install, workspace)
     env["ASTRA_LAUNCHER_PID"] = str(os.getpid())
+    for key in ("ASTRA_CONVERSATION_MOVABLE", "ASTRA_CONVERSATION_MOVE_FROM", "ASTRA_CONVERSATION_MOVE_GUARD"):
+        env.pop(key, None)
     if cli or activity is not None:
         command = [str(install.python), "-m", "agent.cli.main"]
         command.extend(["activity", *(activity or [])] if activity is not None else [])
@@ -285,6 +287,8 @@ def backend() -> int:
     # Installed console entrypoints must lease before loading native libraries.
     from .locking import protect_backend
     protect_backend()
+    os.environ.pop("ASTRA_CONVERSATION_MOVABLE", None)
+    os.environ.pop("ASTRA_CONVERSATION_MOVE_GUARD", None)
     from agent.cli.backend import run
     return run()
 

@@ -12,12 +12,32 @@ from typing import TYPE_CHECKING
 from .. import review_sources
 from ..skills import BUILTIN_SKILL_NAMES, SkillStore
 from ..skill_provenance import skill_stamp
-from ..skill_learning import LearnedSkills
+from ..skill_learning import LearnedSkills, Maintenance, MaintenanceDenied
 from ..learning_evidence import evidence_messages
 from .registry import ToolDef, ToolRegistry, approval_justification_schema
 
 if TYPE_CHECKING:
+    from ..context import AgentContext
     from ..learning import LearningStore
+
+
+_ADVICE = {
+    "platform": "维护平台不符或平台记录无效",
+    "unconfirmed": "旧记录的维护平台未确认，请用户在原工作区确认维护权",
+    "workspace": "仅原工作区和平台可维护，或文件头范围与记录不符",
+    "external": "文件已在学习流程外部修改，需先核对改动",
+    "pinned": "技能已固定",
+    "incomplete": "维护记录或来源不完整",
+    "location": "技能位置与维护记录冲突",
+    "hidden": "技能已归档或标为失效，可用 /skills 查看状态",
+    "untrusted": "当前项目未受信任",
+    "off": "学习已关闭，可用 /learn mode review 开启",
+    "unknown": "无法确认当前维护权限，请检查学习记录和设置",
+}
+
+
+def _advice(reason: str) -> str:
+    return _ADVICE.get(reason, _ADVICE["unknown"]) + "。可向用户提出具体修订建议。"
 
 
 def register_skill_tools(
@@ -25,6 +45,7 @@ def register_skill_tools(
     learning_getter: Callable[[], LearningStore] | None = None,
     session_id: Callable[[], str] = lambda: "default",
     messages: Callable[[], list[dict]] = lambda: [],
+    context_getter: Callable[[], AgentContext | None] | None = None,
     workspace: Callable[[], Path] = Path.cwd,
 ) -> None:
     from ..skill_health import mark_problem, note_use
@@ -33,6 +54,25 @@ def register_skill_tools(
         # Workers share tool definitions with their parent but may run in another checkout.
         context = review_sources.current_context()
         return Path(context.workspace) if isinstance(context, review_sources.WorkerHistory) else workspace()
+
+    def learning_issue() -> str:
+        from ..learning import LearningStore, default_learning_path
+
+        try:
+            if learning_getter is not None:
+                mode = learning_getter().mode(preview=True)
+            else:
+                path = store.root.parent / "learning.db" if store._explicit_root else default_learning_path()
+                mode = LearningStore.preview_mode(path)
+        except (AttributeError, KeyError, OSError, ValueError, RuntimeError, sqlite3.Error):
+            return "unknown"
+        return "off" if mode == "off" else ""
+
+    def foreground(name: str, root: Path) -> Maintenance:
+        decision = LearnedSkills(store, recover=False).maintenance(name, workspace=root)
+        if decision.changeable and (reason := learning_issue()):
+            return Maintenance(decision.owner, False, reason, decision.shared)
+        return decision
 
     def _list(query: str = "") -> str:
         query = query.strip().casefold()
@@ -61,15 +101,18 @@ def register_skill_tools(
             if call:
                 call.skill_read = skill_stamp(store.root, root, normalized, file_path, version)
             else:
-                note_use(store, normalized, "read", root)
+                note_use(store, normalized, "read", root, file_path=file_path)
         if file_path != "SKILL.md" or normalized in BUILTIN_SKILL_NAMES:
             return body
-        try:
-            changeable = LearnedSkills(store, recover=False).changeable(normalized, workspace=root)
-        except Exception:  # noqa: BLE001
-            changeable = False
-        if changeable:
+        decision = foreground(normalized, root)
+        if decision.changeable:
             line = f"[技能 {normalized} · 模型维护] 可用 skill_manage（origin=auto）修正已确认的错漏。"
+            if decision.shared:
+                line += " 该技能跨工作区共享，只写通用步骤，不写入项目私有内容。"
+        elif decision.owner == "auto":
+            line = f"[技能 {normalized} · 模型维护，此处不能改] " + _advice(decision.reason)
+        elif decision.owner == "unknown":
+            line = f"[技能 {normalized} · 维护方未知] " + _advice(decision.reason)
         else:
             line = f"[技能 {normalized} · 用户维护] 未经用户授权不可修改，可提出修订建议。"
         extra = ""
@@ -94,7 +137,6 @@ def register_skill_tools(
         note: str = "",
         issue_id: str = "",
     ) -> str:
-        from ..learning import LearningStore
         from ..skill_provenance import automatic_names, read_learning_state
 
         name = store._validate_name(name)
@@ -117,14 +159,22 @@ def register_skill_tools(
             return json.dumps({"name": name, "issue_id": issue, "status": "flagged"})
         if origin not in {"auto", "user"}:
             raise ValueError("Skill origin must be auto or user")
-        # A skill keeps the origin it was created with. A refusal names the
-        # origin that works for this skill, so the model does not have to guess.
+        # Only recommend switching origin when the other path is actually available.
         existing = next((item for item in store.list(workspace=root, include_dormant=True)
                          if item["name"] == name), None)
-        learned = (name in automatic_names(read_learning_state(store.root))
-                   or bool(existing and existing["origin"] == "auto"))
+        try:
+            learned = (name in automatic_names(read_learning_state(store.root))
+                       or bool(existing and existing["origin"] == "auto"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(_advice("unknown")) from exc
         if existing and existing["origin"] == "builtin":
             raise ValueError(f"Skill origins are fixed: {name} is a built-in skill and skill_manage cannot change it")
+        if learned and action == "create" and existing is None:
+            raise ValueError("Skill origins are fixed. Choose a different name for this skill.")
+        if learned and action in {"patch", "write_file"} and origin == "user":
+            decision = foreground(name, root)
+            if not decision.changeable:
+                raise ValueError("Skill origins are fixed. " + _advice(decision.reason))
         if origin == "user":
             # The model can install/edit a skill at the user's request without
             # turning supplied content into an automatic learning target.
@@ -156,17 +206,28 @@ def register_skill_tools(
                 )
             if store.read_allowed and store._existing_skill_dir(name) is None:
                 raise ValueError(f"Skill not found: {name}. Create it with action=create, or check the name in the skill catalog.")
-        mode = (learning_getter().mode() if learning_getter is not None
-                else LearningStore(store.root.parent / "learning.db").mode())
-        if mode == "off":
-            raise ValueError("Learning is off; use /learn mode review to enable saving skills")
-        sources = [{"role": item["role"], "excerpt": item["content"][-600:]}
-                   for item in evidence_messages(worker.messages if worker else messages())
-                   if isinstance(item.get("content"), str)][-3:]
-        result = LearnedSkills(store).manage(action, name, content=content, file_path=file_path,
-                                             old_string=old_string, new_string=new_string,
-                                             source={"session_id": worker.session_path if worker else session_id(),
-                                                     "excerpts": sources}, workspace=root)
+
+        def source(writer: str) -> dict:
+            if worker:
+                evidence = evidence_messages(worker.messages)
+            elif context_getter is not None:
+                conversation = context_getter()
+                evidence = conversation.skill_evidence.select(writer, conversation.messages) if conversation else []
+            else:
+                # Standalone callers supply their own workspace-local sources.
+                evidence = evidence_messages(messages())
+            excerpts = [{"role": item["role"], "excerpt": item["content"][-600:]}
+                        for item in evidence if isinstance(item.get("content"), str)][-3:]
+            return {"session_id": worker.session_path if worker else session_id(), "excerpts": excerpts}
+
+        try:
+            result = LearnedSkills(store).manage(
+                action, name, content=content, file_path=file_path, old_string=old_string,
+                new_string=new_string, workspace=root, learning_issue=learning_issue,
+                source=source,
+            )
+        except MaintenanceDenied as exc:
+            raise ValueError(("Learning is off. " if exc.reason == "off" else "") + _advice(exc.reason)) from exc
         note_use(store, name, "write", root)
         return json.dumps(result, ensure_ascii=False)
 

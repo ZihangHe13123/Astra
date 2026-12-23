@@ -23,6 +23,7 @@ from .shell_parse import (
 
 _EXECUTION_LIMIT = 4_000
 _SCRIPT_BYTE_LIMIT = 16_384
+_SCRIPT_CHAR_LIMIT = 8_192
 _DIRECTORY_COMMANDS = frozenset({"cd", "pushd", "popd"})
 _DIRECTORY_FLAGS = re.compile(r"-[LPe@qs]+")
 _DIRECTORY_STACK_ENTRY = re.compile(r"[+-][0-9]+")
@@ -202,6 +203,10 @@ class LocalScript:
     identity: tuple[int, int, int, int, int]
     cwd: PurePath | None = None
     original_path: Path | None = None
+    # A login shell can resolve bare program names differently from the parent.
+    interpreter: tuple[str, ...] = ()
+    link_identity: tuple[int, ...] = ()
+    cwd_identity: tuple[int, ...] | None = None
 
 
 def _identity(info: os.stat_result, *, bind_handle: bool = False) -> tuple[int, int, int, int, int]:
@@ -221,13 +226,19 @@ def _read_regular(
     root: Path | None,
     pipe_filters: bool = True,
     dialect: Dialect | None = None,
+    issues: set[str] | None = None,
+    char_limit: int = _EXECUTION_LIMIT,
 ) -> tuple[LocalScript | None, str | None]:
     try:
         target = path.resolve(strict=True)
         if root is not None and not target.is_relative_to(root):
             return None, None
         initial = target.stat()
-        if not stat.S_ISREG(initial.st_mode) or initial.st_size > _SCRIPT_BYTE_LIMIT:
+        if not stat.S_ISREG(initial.st_mode):
+            return None, None
+        if initial.st_size > _SCRIPT_BYTE_LIMIT:
+            if issues is not None:
+                issues.add("script_bytes")
             return None, None
         if kind == "shebang" and (_venv_program(target) or not os.access(target, os.X_OK)):
             return None, None
@@ -262,7 +273,9 @@ def _read_regular(
         if len(data) != info.st_size or len(data) > _SCRIPT_BYTE_LIMIT or b"\x00" in data:
             return None, None
         text = data.decode("utf-8")
-        if len(text) > _EXECUTION_LIMIT:
+        if len(text) > char_limit:
+            if issues is not None:
+                issues.add("script_chars")
             return None, None
         return LocalScript(
             requested, target, text, kind, dialect, hashlib.sha256(data).hexdigest(), _identity(info), original_path=path
@@ -279,7 +292,7 @@ def read_review_script(
     if not path.is_absolute():
         return None, None
     result, blocker = _read_regular(raw, path, kind, root=root, pipe_filters=pipe_filters)
-    return (Script(raw, result.text, result.kind == "shell", cwd) if result else None), blocker
+    return (Script(raw, result.text, result.kind, cwd) if result else None), blocker
 
 
 @dataclass(frozen=True)
@@ -295,6 +308,23 @@ class ScriptWorkspace:
 
     def script_root(self, path: Path) -> Path:
         return self.host_root
+
+    def host_script_directory_id(self, cwd: PurePath | None) -> tuple[int, ...] | None:
+        """Bind the directory reached by this command, including a final cd symlink."""
+        if not self.host_home or cwd is None or not cwd.is_absolute():
+            return None  # Never interpret a guest path as a host directory.
+        try:
+            path = Path(cwd)
+            entry = path.lstat()
+            link = stat.S_ISLNK(entry.st_mode)
+            target = path.stat() if link else entry
+        except OSError:
+            return None
+        if not stat.S_ISDIR(target.st_mode) or not target.st_ino:
+            return None
+        # Child edits change directory timestamps and size without replacing it.
+        identity = (target.st_dev, target.st_ino, getattr(target, "st_birthtime_ns", 0))
+        return identity + _identity(entry) if link else identity
 
     def directory_ids(self) -> tuple[tuple[int, int] | None, ...]:
         paths = [self.host_root]
@@ -419,6 +449,7 @@ class ScriptWorkspace:
 class ScriptInspection:
     inputs: tuple[LocalScript, ...]
     has_candidates: bool
+    issues: tuple[str, ...] = ()
 
 
 def commands_in_workspace(
@@ -525,30 +556,71 @@ def commands_in_workspace(
     yield from visit(tree, workspace.cwd if workspace else None)
 
 
+def _interpreter(snapshot: LocalScript, program: str, direct: bool) -> tuple[str, ...]:
+    """Bind a system interpreter without consulting a different process's PATH."""
+    if direct:
+        program = snapshot.text.partition("\n")[0][2:].strip().split()[0]
+    if not Path(program).is_absolute() or program == "/usr/bin/env" or not _trusted_script_program(program):
+        return ()
+    try:
+        path = Path(program)
+        target = path.resolve(strict=True)
+        info = target.stat()
+        if not stat.S_ISREG(info.st_mode) or not os.access(target, os.X_OK):
+            return ()
+        return program, str(target), str(_identity(info)), str(_identity(path.lstat()))
+    except (OSError, RuntimeError):
+        return ()
+
+
 def inspect_local_scripts(tree: ShellText, workspace: ScriptWorkspace, *, required: bool = False) -> ScriptInspection:
     """Additional local evidence stays inside the execution boundary."""
     found: list[LocalScript] = []
-    has_candidates = False
+    issues: set[str] = set()
+    candidates = 0
     for cmd, inv, here, dialect in commands_in_workspace(tree, workspace):
         candidate = script_invocation(inv, local=True)
         if candidate:
-            has_candidates = True
+            candidates += 1
             raw, kind = candidate
+            if not raw.startswith("~") and not Path(raw).is_absolute():
+                issues.add("relative_path")
+            if kind != "shebang" and not _trusted_script_program(inv.words[0]):
+                issues.add("interpreter")
             result = workspace.locate_operand(raw, here, cmd, dialect)
             snap = None
             if result is not None:
-                snap, _ = _read_regular(
+                snap, blocker = _read_regular(
                     raw,
                     result[1],
                     kind,
                     root=workspace.script_root(result[1]),
                     dialect=_script_dialect(kind, inv.program),
+                    issues=issues,
+                    char_limit=_SCRIPT_CHAR_LIMIT if workspace.host_home and dialect in {"sh", "bash"} else _EXECUTION_LIMIT,
                 )
+                if blocker == "R1":
+                    issues.add("interpreter")
             if snap is not None:
-                found.append(replace(snap, cwd=here))
+                identity = _interpreter(snap, inv.words[0], kind == "shebang") if workspace.host_home else ()
+                if not identity and len(snap.text) > _EXECUTION_LIMIT:
+                    issues.add("interpreter")
+                link = _identity(result[1].lstat()) if result is not None and workspace.host_home else ()
+                found.append(replace(
+                    snap, cwd=here, cwd_identity=workspace.host_script_directory_id(here),
+                    interpreter=identity, link_identity=link,
+                ))
             elif required:
                 raise ValueError("Required local script is unavailable in the bound workspace")
-    return ScriptInspection(tuple(found), has_candidates)
+    if candidates > 1:
+        issues.add("multiple_scripts")
+    if issues and any(len(s.text) > _EXECUTION_LIMIT for s in found):
+        # These scripts were read in full. Keep the size statistic separate
+        # from a real character limit failure reported by _read_regular.
+        issues.add("long_script")
+    if candidates > len(found) and not issues.intersection({"interpreter", "script_bytes", "script_chars"}):
+        issues.add("script_unavailable")
+    return ScriptInspection(tuple(found), bool(candidates), tuple(sorted(issues)))
 
 
 def local_script_inputs(

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from agent.runtime.async_io import durable_io
 from agent.runtime.learning import LearningStore
+from agent.runtime.learning_scope import learning_scope, scope_key
 from agent.runtime.skill_learning import LearnedSkills
 from agent.runtime.skill_provenance import automatic_names
 from agent.runtime.skills import SkillStore
@@ -35,10 +36,15 @@ async def execute_learning_command(store: LearningStore, skills: SkillStore, arg
             if getattr(agent, "task_store", None) is None:
                 return "", "Skill review requires task persistence."
             return await durable_io(Review(agent).command, args[1:]), ""
-        learned = LearnedSkills(skills)
+        learned = LearnedSkills(skills, recover=action not in {"status", "history"})
+        # Only internal maintenance can request an unscoped raw journal.
+        workspace = Path(getattr(agent, "_source_tracking_workdir", Path.cwd)())
         if action == "status":
             state = await durable_io(learned._state)
-            rows = await durable_io(health_report, skills, getattr(agent, "_source_tracking_workdir", Path.cwd)(),
+            # Skipped names and reasons in the last review belong to its original ledger.
+            local = state.get("last_review_scope") == scope_key(learning_scope(workspace))
+            last = state["last_review"] if local and skills.can_read(workspace) else None
+            rows = await durable_io(health_report, skills, workspace,
                                     getattr(getattr(agent, "tools", None), "tool_names", None),
                                     task_db=getattr(getattr(agent, "task_store", None), "path", None))
             migrated = state.get("legacy_migrations", {})
@@ -46,9 +52,9 @@ async def execute_learning_command(store: LearningStore, skills: SkillStore, arg
             return (f"Direct skill learning: {store.mode()}\n"
                     f"Learned skills: {len(automatic_names(state))}\n"
                     f"Skill health: {sum(bool(r['issues']) for r in rows)} of {len(rows)} have findings (/skills health).\n"
-                    "Review scope: automatic summaries only; user-added and built-in skills are excluded.\n"
+                    "Review covers model-maintained skills in their original workspace and platform.\n"
                     "Manual review: /learn review. Idle review and permissions: /learn background.\n"
-                    f"Last review: {json.dumps(state['last_review'], ensure_ascii=False)}\n"
+                    f"Last review: {json.dumps(last, ensure_ascii=False)}\n"
                     f"Legacy migration: {sum(item.get('destination') == 'auto' for item in migrated.values())} imported, "
                     f"{sum(item.get('destination') == 'history' for item in migrated.values())} history-only, "
                     f"{sum(row['id'] not in migrated for row in pending)} not yet migrated (/learn migrate). "
@@ -61,16 +67,15 @@ async def execute_learning_command(store: LearningStore, skills: SkillStore, arg
         if action == "review" and len(args) == 1:
             return "", "Review now starts a conversation. Use /learn review in the active chat; no changes applied."
         if action == "history" and len(args) <= 2:
-            workspace = getattr(agent, "_source_tracking_workdir", Path.cwd)()
             records = await durable_io(learned.history, args[1] if len(args) == 2 else "", workspace=workspace)
-            public = [{key: item[key] for key in ("id", "time", "kind", "status", "actions", "source")}
-                      for item in records]
-            return json.dumps(public, ensure_ascii=False, indent=2) if public else "No skill learning changes yet.", ""
+            return json.dumps(records, ensure_ascii=False, indent=2) if records else "No skill learning changes yet.", ""
         if action == "undo" and len(args) in (2, 3):
             name = args[2] if len(args) == 3 else ""
-            workspace = getattr(agent, "_source_tracking_workdir", Path.cwd)()
             result = await durable_io(learned.undo, args[1], name, workspace=workspace)
-            return f"Restored {name or 'changes'} from {args[1]}. Record: {result['id']}", ""
+            notice = f"Restored {name or 'changes'} from {args[1]}. Record: {result['id']}"
+            for target in result["actions"][0].get("paused", []):
+                notice += f"\n{target} 的后台整理已暂停。恢复请用 /learn background resume {target}"
+            return notice, ""
         if action == "mode" and len(args) == 2:
             mode = store.set_mode(args[1])
             background = ""

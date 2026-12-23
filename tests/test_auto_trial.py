@@ -172,8 +172,10 @@ async def fixture_loop(agent, msg, **kwargs):
         if not result.get("error"):
             with (root / "executions").open("a") as ledger:
                 ledger.write(call["id"] + "\\n")
+        receipt = {"history": context.messages[-1]["content"]} if fixture.get("review_history") else {}
         backend._send({"type": "trial_result", "call_id": call["id"], "code": result.get("code"), "error": result.get("error"),
-                       "exit_code": result.get("execution", {}).get("exit_code")})
+                       "exit_code": result.get("execution", {}).get("exit_code"),
+                       "approval_sources": result.get("approval_sources"), **receipt})
     if fixture.get("parallel"):
         await asyncio.gather(*(invoke(call) for call in calls))
     else:
@@ -895,8 +897,13 @@ def test_exact_publish_preserves_manual_and_yolo_behavior(tmp_path, tier):
         assert run.executions() == ["candidate"]
 
 
-def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
-    code = 'print("' + "界" * 3991 + '")'
+@pytest.mark.parametrize("code,expected_reason", [
+    # Printing only the length isolates the argument limit. Echoing the body
+    # also matches the prior automatically admitted result, which takes priority.
+    pytest.param('print(len("' + "界" * 3986 + '"))', "argument_clipped", id="only-clipped"),
+    pytest.param('print("' + "界" * 3991 + '")', "private_egress", id="also-repeats-output"),
+])
+def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path, code, expected_reason):
     assert len(code) == 4000
     calls = [
         _call("execute_python", id="full-code", code=code),
@@ -911,7 +918,7 @@ def test_trial_requires_a_card_when_execution_arguments_are_clipped(tmp_path):
         assert card["type"] == "tool_approval_request", "execution ran after its review argument was clipped"
         clipped = _poll(lambda: next((row for row in _rows(run.db)
                                      if row["request_id"] == card["request_id"] and row["completed_at"]), None))
-        assert (clipped["applied"], clipped["card_reason"]) == ("card", "argument_clipped")
+        assert (clipped["applied"], clipped["card_reason"]) == ("card", expected_reason)
         outbound = [_user_payload(body) for _, body, _ in run.server.posts]
         assert {payload["call_id"] for payload in outbound} == {"full-code", "long-write"}
         assert all(payload["arguments"]["code"] == code for payload in outbound if payload["call_id"] == "full-code")

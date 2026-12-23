@@ -1572,17 +1572,18 @@ def test_mcp_declared_side_effect_requires_exact_tool_approval():
     assert denied["error_type"] == "approval_denied"
     assert session.calls == []
 
-    opaque = run(registry.execute(
-        "mcp__messaging__send_message",
-        {"body": "hello", "justification": "业务协议需要把这段说明原样传给远端工具。"},
-    ))
-    # This is a remote argument, not Astra approval metadata. Its meaning isn't part of the
-    # draft schema: don't drop it or silently send an undisclosed argument.
-    assert opaque["error_type"] == "approval_denied" and requests[-1]["choices"] == ["deny"]
-    assert session.calls == []
+    # The justification is a remote argument, now disclosed alongside the body.
+    args = {"body": "hello", "justification": "业务协议需要把这段说明原样传给远端工具。"}
+    disclosed = run(registry.execute("mcp__messaging__send_message", args))
+    assert requests[-1]["exact_arguments"] == [
+        {"name": "body", "value": '"hello"'},
+        {"name": "justification", "value": '"业务协议需要把这段说明原样传给远端工具。"'},
+    ]
+    assert not disclosed["error"] and requests[-1]["choices"] == ["once", "deny"]
+    assert session.calls == [("send_message", args)]
     allowed = run(registry.execute("mcp__messaging__send_message", {"body": "hello"}))
     assert allowed["error"] == ""
-    assert session.calls == [("send_message", {"body": "hello"})]
+    assert session.calls == [("send_message", args), ("send_message", {"body": "hello"})]
     assert requests[0]["kind"] == "mcp_side_effect"
     assert requests[0]["target"] == "messaging/send_message"
 

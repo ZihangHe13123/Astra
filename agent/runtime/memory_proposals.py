@@ -25,6 +25,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from contextlib import closing
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -39,8 +40,9 @@ from .memory import (
     MEMORY_KINDS, MEMORY_SCOPES, MEMORY_SUMMARY_CHARS, STANDING_GROUPS, STANDING_LABELS, STANDING_SECTION_CHARS,
     MemoryStore, StandingSectionFull, _safe_memory_text, current_workspace_key,
 )
-from .memory_records import MemoryRecord, holds_at, instant
+from .memory_records import MemoryRecord, holds_at, instant, local_date
 from .session_recall import configured_session_recall_path
+from .time_utils import user_zone
 from .usage import usage_context
 
 logger = logging.getLogger(__name__)
@@ -176,7 +178,7 @@ class ArchiveMessage:
 
     @property
     def date(self) -> str:
-        return self.at.astimezone().date().isoformat()
+        return self.at.astimezone(user_zone()).date().isoformat()
 
 
 @dataclass
@@ -324,11 +326,11 @@ def _project_labels(keys: Iterable[str]) -> dict[str, str]:
 
 def _saved_memories(memories: dict[str, MemoryRecord], store: MemoryStore, labels: dict[str, str]) -> list[dict]:
     return [{
-        "id": key, "date": (record.valid_from or record.created_at)[:10], "kind": record.kind,
+        "id": key, "date": local_date(record.valid_from or record.created_at), "kind": record.kind,
         "scope": str(record.metadata.get("scope") or "global"),
         "project": labels.get(str(record.metadata.get("workspace_key") or ""), "")
         if record.metadata.get("scope") == "project" else "", "summary": store.memory_summary(record),
-        **({"standing": record.metadata["standing"], "confirmed": record.last_confirmed_at[:10]}
+        **({"standing": record.metadata["standing"], "confirmed": local_date(record.last_confirmed_at)}
            if record.metadata.get("standing") in STANDING_GROUPS and record.kind != "episode" else {}),
     } for key, record in memories.items()]
 
@@ -371,17 +373,19 @@ def _proposal_items(reply: str) -> list | None:
 
 
 def _standing_proposals(items: list, memories: dict[str, MemoryRecord], targeted: set[str],
-                        now: datetime, *, backfill: bool = False) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
+                        now: datetime, *, counts: Counter[str],
+                        backfill: bool = False) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
     changes: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     for item in items:
         if not isinstance(item, dict) or item.get("action") != "standing":
             continue
         target = memories.get(str(item.get("memory_id", "")).lstrip("#")[:8])
         group = item.get("standing")
-        if target is None or target.record_id in targeted or target.kind == "episode" or group not in (*STANDING_GROUPS, "none"):
+        if target is None or target.kind == "episode" or group not in (*STANDING_GROUPS, "none"):
             continue
         previous = target.metadata.get("standing") or "none"
-        if previous == group:
+        if target.record_id in targeted or previous == group:
+            counts["duplicates"] += 1
             continue
         try:
             if not backfill:
@@ -405,12 +409,15 @@ def _standing_proposals(items: list, memories: dict[str, MemoryRecord], targeted
 
 def parse_proposals(
     reply: str, memories: dict[str, MemoryRecord], messages: list[ArchiveMessage], store: MemoryStore,
-    *, now: datetime | None = None,
+    *, now: datetime | None = None, counts: Counter[str] | None = None,
 ) -> list[tuple[dict[str, Any], list[dict[str, Any]]]] | None:
     """Validate evidence-bearing changes first, then independent standing changes."""
     items = _proposal_items(reply)
     if items is None:
         return None
+    if counts is None:
+        counts = Counter()
+    counts["items"] = len(items)
     users = {item.id: item for item in messages if item.role == "user"}
     active = store.record_store.list_records(status="active", limit=None)
     pending = store.record_store.proposals()
@@ -442,8 +449,10 @@ def parse_proposals(
                 folded = summary.casefold()
                 if any(folded == saved_summary and _proposal_applies(saved_scope, saved_project, workspace)
                        for saved_scope, saved_project, saved_summary in pending_summaries):
+                    counts["duplicates"] += 1
                     continue
                 if _known(summary, (record for record in active if store._in_scope(record, workspace)), store):
+                    counts["duplicates"] += 1
                     continue
                 payload.update(kind=kind, scope=scope, workspace_key=workspace,
                                summary=summary, content=_clean(item.get("content"), 4000) or summary)
@@ -452,7 +461,10 @@ def parse_proposals(
                 pending_summaries.append((scope, workspace, folded))
             else:
                 target = memories.get(str(item.get("memory_id", "")).lstrip("#")[:8])
-                if target is None or target.record_id in targeted:
+                if target is None:
+                    continue
+                if target.record_id in targeted:
+                    counts["duplicates"] += 1
                     continue
                 if not all(store._in_scope(target, ref.workspace_key) for ref in evidence):
                     continue
@@ -470,11 +482,38 @@ def parse_proposals(
         accepted.append((payload, [{"message_id": ref.id, "session": ref.session, "date": ref.date,
                                     "at": ref.at.isoformat(),
                                     "text": ref.text[:200]} for ref in evidence]))
-    return accepted + _standing_proposals(items, memories, targeted, now or datetime.now(timezone.utc))
+    return accepted + _standing_proposals(items, memories, targeted, now or datetime.now(timezone.utc), counts=counts)
+
+
+# Only the authorized transport hook increments this. A route's preflight
+# check is not a dispatch. The same chat call can send a compatibility retry.
+_dispatches: ContextVar[Counter[str] | None] = ContextVar("memory_dispatches", default=None)
+
+
+def note_review_dispatch() -> None:
+    if (counts := _dispatches.get()) is not None:
+        counts["requests"] += 1
+
+
+def _finish_counts(store: MemoryStore, current: datetime, source: str, counts: Counter[str]) -> None:
+    if not counts:
+        return
+    # An eligible batch can still lose its route or authorization before
+    # transport. Multiple dispatches for a retry are one triggered batch.
+    if counts["requests"]:
+        counts["triggered"] = 1
+        counts.pop("unrouted", None)
+    if "items" in counts:
+        counts["empty"] = int(not counts["items"])
+        counts["filtered"] = counts["items"] - counts["duplicates"] - counts["valid"]
+    try:
+        store.record_store.count_review(current.astimezone().date(), source, counts)
+    except sqlite3.Error:
+        logger.warning("Could not record memory review counts")
 
 
 async def _review_reply(route: ConsolidationRoute | tuple[ChatClient | None, str], request: list[dict],
-                        reasoning: str) -> str | ConsolidationResult:
+                        reasoning: str, counts: Counter[str], *, retry: bool = False) -> str | ConsolidationResult:
     from .llm import LLMRequestBlocked
 
     llm = route[0]
@@ -483,7 +522,12 @@ async def _review_reply(route: ConsolidationRoute | tuple[ChatClient | None, str
     with usage_context(source="memory", session="memory-consolidation"):
         if len(route) == 3 and callable(route[2]) and (reason := route[2]()):
             return ConsolidationResult(skipped=reason)
+        guarded = bool(getattr(getattr(llm, "config", None), "send_guard", None))
+        token = _dispatches.set(counts)
         try:
+            # Injected clients without a transport hook have a single dispatch boundary.
+            if not guarded:
+                note_review_dispatch()
             if reasoning == "high":
                 reply = await llm.chat_limited(request, max_tokens=1500, temperature=0.1, disable_thinking=False,
                                                reasoning_effort="high", request_timeout=300, max_retries=0)
@@ -491,7 +535,12 @@ async def _review_reply(route: ConsolidationRoute | tuple[ChatClient | None, str
                 reply = await llm.chat_limited(request, max_tokens=1500, temperature=0.1, disable_thinking=True,
                                                request_timeout=90, max_retries=0)
         except LLMRequestBlocked as exc:
+            if not guarded:
+                counts["requests"] = 0
             return ConsolidationResult(skipped=str(exc))
+        finally:
+            _dispatches.reset(token)
+            counts["retries"] = max(0, counts["requests"] - (0 if retry else 1))
     return str(reply.get("content", "") if isinstance(reply, dict) else reply)
 
 
@@ -501,6 +550,7 @@ async def consolidate(
 ) -> ConsolidationResult:
     """One pass over the next batch of new messages; the watermark moves only after a usable reply."""
     current = now or datetime.now(timezone.utc)
+    counts: Counter[str] = Counter()
     owner = InstanceLock(store.path.with_name(store.path.name + ".consolidation.lock"))
     try:
         owner.acquire()
@@ -517,29 +567,38 @@ async def consolidate(
         through = int(raw) if raw else await asyncio.to_thread(_starting_point, archive, current)
         messages, waiting, more = await asyncio.to_thread(pending_messages, archive, through)
         if not messages or (waiting < MIN_USER_MESSAGES and not force):
+            counts["below"] = 1
             return ConsolidationResult(skipped=f"{waiting} new messages from you since the last review")
+        counts["unrouted"] = 1
         route = client()
         llm, model = route[0], route[1]
         if llm is None:
             return ConsolidationResult(skipped=model)
         memories = await asyncio.to_thread(reviewed_memories, store, messages)
         request = build_request(memories, messages, store)
-        def wait_before_retry():
+        def wait_before_retry() -> float:
             finished = now.timestamp() if now else time.time()
-            store.record_store.set_meta(_RETRY_AT, str(finished + INTERVAL_SECONDS))
+            retry_at = finished + INTERVAL_SECONDS
+            store.record_store.set_meta(_RETRY_AT, str(retry_at))
+            return retry_at
 
         try:
-            content = await _review_reply(route, request, reasoning)
+            content = await _review_reply(route, request, reasoning, counts, retry=bool(retry_at))
         except Exception:
             wait_before_retry()
             raise
         if isinstance(content, ConsolidationResult):
             return content
-        proposals = parse_proposals(content, memories, messages, store, now=current)
+        proposals = parse_proposals(content, memories, messages, store, now=current, counts=counts)
         if proposals is None:
-            wait_before_retry()
+            counts["invalid"] = 1
+            retry_at = wait_before_retry()
+            logger.warning("memory consolidation: invalid_reply at=%s retry_at=%s",
+                           datetime.fromtimestamp(retry_at - INTERVAL_SECONDS, timezone.utc).isoformat(),
+                           datetime.fromtimestamp(retry_at, timezone.utc).isoformat())
             return ConsolidationResult(skipped="the review model's reply could not be read")
         ids = store.record_store.add_proposals(proposals, model=model)
+        counts["valid"] = len(ids)
         store.record_store.set_meta(_THROUGH, str(messages[-1].id))
         store.record_store.set_meta(_LAST_RUN, current.isoformat())
         if retry_at:
@@ -547,6 +606,7 @@ async def consolidate(
         return ConsolidationResult([{"id": pid, **payload} for pid, (payload, _) in zip(ids, proposals)], more=more)
     finally:
         owner.release()
+        _finish_counts(store, current, "manual" if force else "background", counts)
 
 
 def _standing_review_memories(store: MemoryStore, now: datetime) -> dict[str, MemoryRecord]:
@@ -576,11 +636,13 @@ async def review_standing(store: MemoryStore, client: ClientFactory, *, reasonin
         owner.acquire()
     except InstanceAlreadyRunning:
         return ConsolidationResult(skipped="another Astra is reviewing memories")
+    counts: Counter[str] = Counter()
+    current = now or datetime.now(timezone.utc)
     try:
         route = client()
         if route[0] is None:
+            counts["unrouted"] = 1
             return ConsolidationResult(skipped=route[1])
-        current = now or datetime.now(timezone.utc)
         memories = await asyncio.to_thread(_standing_review_memories, store, current)
         if not memories:
             return ConsolidationResult(skipped="no saved memories to review")
@@ -588,18 +650,24 @@ async def review_standing(store: MemoryStore, client: ClientFactory, *, reasonin
         payload = {"saved_memories": _saved_memories(memories, store, labels)}
         request = [{"role": "system", "content": _STANDING_REVIEW_INSTRUCTIONS},
                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
-        reply = await _review_reply(route, request, reasoning)
+        counts["unrouted"] = 1
+        reply = await _review_reply(route, request, reasoning, counts)
         if isinstance(reply, ConsolidationResult):
             return reply
         items = _proposal_items(reply)
         if items is None:
+            counts["invalid"] = 1
+            logger.warning("memory standing review: invalid_reply at=%s (manual review)", current.isoformat())
             return ConsolidationResult(skipped="the review model's reply could not be read")
         targeted = {str(p.get("memory_id", "")) for p in store.record_store.proposals()}
-        proposals = _standing_proposals(items, memories, targeted, current, backfill=True)
+        counts["items"] = len(items)
+        proposals = _standing_proposals(items, memories, targeted, current, counts=counts, backfill=True)
         ids = store.record_store.add_proposals(proposals, model=route[1])
+        counts["valid"] = len(ids)
         return ConsolidationResult([{"id": pid, **p} for pid, (p, _) in zip(ids, proposals)])
     finally:
         owner.release()
+        _finish_counts(store, current, "standing", counts)
 
 
 def archived_message_time(db: sqlite3.Connection, message_id: int) -> datetime | None:
@@ -641,7 +709,8 @@ def evidence_dates(action: str, times: list[datetime], *, now: datetime) -> tupl
     return start.isoformat(), latest.isoformat()
 
 
-def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Path | None = None) -> str:
+def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Path | None = None,
+                    automatic: bool = False) -> str:
     """Apply one pending proposal through the ordinary memory operations."""
     evidence = proposal.get("evidence") or []
     first = evidence[0] if evidence else {}
@@ -691,13 +760,18 @@ def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Pa
     else:
         store.forget_record(proposal["memory_id"])
         result = f"Forgot #{proposal['memory_id'][:8]}: {proposal.get('previous', '')}"
-    store.record_store.decide_proposal(proposal["id"], "accepted")
+    store.record_store.decide_proposal(proposal["id"], "accepted", automatic=automatic)
     return result
 
 
 def _standing_description(proposal: dict[str, Any]) -> str:
     return (f'standing #{proposal["memory_id"][:8]} "{proposal.get("previous", "")}" '
             f'→ {STANDING_LABELS[proposal["standing"]]}')
+
+
+def evidence_date(ref: dict[str, Any]) -> str:
+    """Older proposals may have only the calendar date recorded at review time."""
+    return local_date(str(ref.get("at") or "")) or str(ref.get("date") or "")
 
 
 def format_proposals(proposals: list[dict[str, Any]]) -> str:
@@ -714,11 +788,11 @@ def format_proposals(proposals: list[dict[str, Any]]) -> str:
         else:
             head = f"forget #{item['memory_id'][:8]} \"{item.get('previous', '')}\""
         evidence = item.get("evidence", [])
-        latest_date = max((str(ref.get("date") or "") for ref in evidence), default="")
+        latest_date = max(map(evidence_date, evidence), default="")
         date_note = f"（据 {latest_date[5:]} 的消息）" if latest_date else ""
         lines.append(f"P{item['id']} {head}{date_note}")
         for ref in evidence:
-            lines.append(f"   {ref.get('date', '')} you said: {ref.get('text', '')}")
+            lines.append(f"   {evidence_date(ref)} you said: {ref.get('text', '')}")
         if item.get("reason"):
             lines.append(f"   why: {item['reason']}")
     return "\n".join(lines)
@@ -840,7 +914,7 @@ class ConsolidationScheduler:
                 if self.mode != "auto":
                     break
                 # Each change reaches the conversation as an ordinary memory notice.
-                accept_proposal(self.store, proposal, archive=self.archive)
+                accept_proposal(self.store, proposal, archive=self.archive, automatic=True)
             except Exception as exc:  # A proposal that cannot apply stays for the user to decide.
                 logger.warning("memory proposal P%s was not applied: %s", proposal["id"], exc)
         still = {item["id"] for item in self.store.record_store.proposals()}

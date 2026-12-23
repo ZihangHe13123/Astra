@@ -21,7 +21,7 @@ from .tool_execution import PartialResult
 from .tool_failure import ToolFailure
 from .process_env import mark_agent_environment
 from .tools.approval import ScopedApprovalStore
-from .tools.consequence import classify_mcp_operation, mcp_draft
+from .tools.consequence import classify_mcp_operation, mcp_draft, exact_arguments
 from .tools.registry import ToolDef, ToolRegistry
 from .project_trust import ProjectTrust
 
@@ -970,6 +970,7 @@ class MCPManager:
                 _operation=operation,
             ) -> dict | None:
                 _category = _operation.category
+                public = {key: value for key, value in args.items() if key not in _PERMISSION_METADATA}
                 if _category:
                     # A tool named for sending, paying, deleting or publishing: asked per call, whatever risk
                     # its server declares, with what it would send shown as a draft.
@@ -979,7 +980,8 @@ class MCPManager:
                         operation=f"Call MCP tool {_remote_name}", target=f"{_server}/{_remote_name}",
                         reason=f"{_remote_name} may {_category} on your behalf", consequential=_category,
                         detail="Asked for every call: no earlier approval covers it.")
-                    public = {key: value for key, value in args.items() if key not in _PERMISSION_METADATA}
+                    request |= exact_arguments(public, secret=_risk == "secret")
+                    request["body_required"] = _operation.sends_content and _operation.message
                     if _risk == "secret":
                         request["arguments"] = {key: "<redacted>" for key in public}
                     draft = mcp_draft(_operation, public, secret=_risk == "secret")
@@ -996,7 +998,7 @@ class MCPManager:
                         str(key): "<redacted>"
                         for key in args
                     }
-                return side_effect_approvals.request(
+                ordinary = side_effect_approvals.request(
                     scope=_scope,
                     kind="mcp_side_effect",
                     operation=f"Call MCP tool {_remote_name}",
@@ -1008,6 +1010,10 @@ class MCPManager:
                     ),
                     arguments=argument_preview,
                 )
+                if ordinary is not None:
+                    ordinary.update(exact_arguments(public, secret=_risk == "secret"))
+                    ordinary["body_required"] = False
+                return ordinary
 
             definitions.append(ToolDef(
                 name=local_name,

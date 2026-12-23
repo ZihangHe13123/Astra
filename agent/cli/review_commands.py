@@ -100,8 +100,8 @@ def review_command(path, command, *, resolve=resolve_review_route):
         return f"已撤回 {args[1]} 的外发同意。"
     if not args or args == ["status"]:
         return "\n\n".join(review_consent.describe(path, resolve, purpose) for purpose in review_consent.PURPOSES)
-    if len(args) == 2 and args[0] == "status":
-        return review_consent.describe(path, resolve, args[1])
+    if (len(args) == 2 or len(args) == 3 and args[2] == "long") and args[0] == "status":
+        return review_consent.describe(path, resolve, args[1], long_scripts=len(args) == 3)
     raise ValueError(
-        "Usage: /approval review model <provider::model> | returns none|tiered | status [auto|shadow] | allow <purpose> <ID> | revoke <purpose>"
+        "Usage: /approval review model <provider::model> | returns none|tiered | status [auto|shadow] [long] | allow <purpose> <ID> | revoke <purpose>"
     )

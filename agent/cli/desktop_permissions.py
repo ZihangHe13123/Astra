@@ -150,6 +150,7 @@ class DesktopPermissions:
             dest = access.destination
             purposes[purpose] = {
                 "consented": access.reason in ("", "shadow_disabled"), "reason": access.reason,
+                "longScripts": access.long_scripts and access.reason in ("", "shadow_disabled"),
                 "canPreview": bool(dest and access.reason != "scope_unavailable"),
                 "hasReceipt": bool(review_consent.record_for(data, purpose).get("accepted_at")),
                 "sendsPolicy": access.sends_policy, "tightening": access.tightening_required,
@@ -188,7 +189,9 @@ class DesktopPermissions:
         if action == "models":
             return {"models": self.models()}
         if action == "preview":
-            notice, ticket = review_consent.disclosure_from_settings(settings_at(self.settings), self.resolve, purpose)
+            notice, ticket = review_consent.disclosure_from_settings(
+                settings_at(self.settings), self.resolve, purpose, long_scripts=request.get("longScripts") is True,
+            )
             return {"preview": {"purpose": purpose, "notice": "\n".join(display(line) for line in notice.split("\n")),
                                 "ticket": ticket}}
         if action == "allow":

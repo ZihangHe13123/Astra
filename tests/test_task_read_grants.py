@@ -33,14 +33,16 @@ def test_read_grants_are_exact_and_expire_with_the_task(tmp_path):
     turns = {"inspect": calls, "continue": [_call("read_file", id="new", path=path)]}
     with _trial(tmp_path, turns=turns, no_card=True) as run:
         run.start("inspect")
-        for call in calls:
-            assert not run.result(call["id"])["error"]
+        results = {call["id"]: run.result(call["id"]) for call in calls}
+        assert all(not result["error"] for result in results.values())
         run.wait(lambda e: e.get("type") == "done")
         run.start("continue")
         assert not run.result("new")["error"]
         assert run.posted_call_ids() == {"first", "stat", "files", "more", "text", "wider", "child", "other", "new"}
         assert len(run.decisions()) == len(run.server.posts)
         assert not run.card_ids()
+        for name, result in results.items():
+            assert result["approval_sources"] == (["auto_model"] if name in run.posted_call_ids() else ["task_grant"])
 
 
 def test_sensitive_and_risk_tagged_reads_do_not_seed_grants(tmp_path):
@@ -80,6 +82,9 @@ def test_task_reads_do_not_cross_delegate_workspaces(tmp_path):
         for call in calls:
             assert not run.result(call["id"])["error"]
         assert run.posted_call_ids() == {"parent", "worker"}
+        assert [e["approval_sources"] for e in run.seen if e.get("type") == "trial_result"] == [
+            ["auto_model"], ["auto_model"], ["task_grant"], ["task_grant"],
+        ]
 
 
 def test_read_grant_never_covers_write(tmp_path):

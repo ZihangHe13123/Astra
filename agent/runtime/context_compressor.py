@@ -10,7 +10,6 @@ Algorithm:
 
 import json
 import logging
-import re
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from typing import Any, NamedTuple
 
 from .llm import LLMClient
 from .token_estimator import estimate_value_tokens
+from .tool_execution import TOOL_RESULT_HEADER
 
 logger = logging.getLogger(__name__)
 
@@ -142,8 +142,6 @@ _FALLBACK_PREFIX = "Summary unavailable. "
 _EARLIER_SUMMARY_HEADING = "## Earlier Summary (carried forward unchanged)"
 _SPLIT_TURN_HEADING = "## Split Turn Context"
 _SPLIT_TURN_SEPARATOR = f"\n\n---\n\n{_SPLIT_TURN_HEADING}\n"
-# ReActAgent._tool_result_context in agent/runtime/react.py writes this first line.
-_TOOL_RESULT_HEADER = re.compile(r"^\[Tool result: (?P<name>[^|\]\n]*?) \| status: (?P<status>[^\]\n]*)\]")
 
 
 def _summary_sections(text: str) -> Iterator[tuple[str, str]]:
@@ -922,11 +920,15 @@ class ContextCompressor:
             content = str(content).strip() if content else ""
 
             if role == "tool":
-                header = _TOOL_RESULT_HEADER.match(content)
+                header = TOOL_RESULT_HEADER.match(content)
                 if header:
                     name, status = header.group("name", "status")
+                    if header["upstream"]:
+                        status += header["upstream"]
+                    approval = f" [Approval source: {header['sources']}]" if header["sources"] else ""
                     body = content[header.end():].strip()
-                    lines.append(f"[tool] {name} ({status}): " + _head_tail(body, 400 if status == "success" else 1_200))
+                    limit = 400 if status == "success" else 1_200
+                    lines.append(f"[tool] {name} ({status}){approval}: " + _head_tail(body, limit))
                 else:
                     name = msg.get("name") or msg.get("tool_name") or "tool"
                     lines.append(f"[tool] {name}: " + _head_tail(content, 400))

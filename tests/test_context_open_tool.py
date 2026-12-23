@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -23,6 +23,11 @@ from agent.runtime.tools.registry import ToolRegistry
 
 NOW = datetime(2026, 8, 31, 9, 5, tzinfo=UTC)
 WORKSPACE = WorkspaceIdentity("workspace", "/private/workspace", "astra-master")
+
+
+def _after_writes() -> datetime:
+    """A time after every message just written: on Windows the clock can still read the same tick."""
+    return datetime.now(UTC) + timedelta(seconds=1)
 
 
 class SpyBroker:
@@ -553,6 +558,127 @@ def test_persistence_keeps_literal_handles_but_not_expanded_evidence() -> None:
     assert evidence not in result["output"]
     assert durable_args == args
     assert "expanded private evidence" not in durable_text
+
+
+@pytest.mark.parametrize("custom_title", ["", "Coral repair notes"])
+def test_session_coordinates_in_preview_open_and_search_scroll_the_same_message(tmp_path, monkeypatch, custom_title):
+    from agent.runtime.context_index.session_source import SessionRecommendationSource
+    from agent.runtime.session_recall import SessionRecall
+    from agent.runtime.tools import session_recall as search
+
+    path = tmp_path / "sessions.db"
+    recall = SessionRecall(path)
+    recall.init_db()
+    monkeypatch.setattr(search, "_SR", recall)
+    source = "session_20260109_140000_12345"
+    sid = recall.get_or_create_session(source, title=custom_title or source)
+    before = recall.log_message(sid, "user", "Earlier note")
+    mid = recall.log_message(sid, "assistant", "coralwidget needs a brass clip")
+    broker = ContextIndexBroker("session", 900, SessionRecommendationSource(path),
+                                EvidenceSource("activity", SourceResult("absent")), source_deadline_seconds=5)
+    registry = ToolRegistry()
+    search.register_session_recall_tools(registry)
+    try:
+        pack = asyncio.run(broker.build("coralwidget", "open-test", "here", WORKSPACE, _after_writes(), frozenset()))
+        anchor = next(row for row in pack.rows if "coralwidget" in row.description)
+        line = next(text for text in pack.rendered.splitlines() if anchor.handle in text)
+        opened = _open_through_registry(broker, [anchor.handle], 1)
+        fresh = opened["fresh_output"]
+        for text in (line, fresh):
+            assert f"session_id={sid}" in text and f"message_id={mid}" in text
+            assert source not in text
+            if custom_title:
+                assert custom_title in text
+        assert f"message_id={before}" in fresh
+        assert sid not in opened["output"]
+        hit = json.loads(search._search(query="coralwidget"))["results"][0]
+        assert hit["session_title"] == custom_title
+        assert (hit["session_id"], hit["message_id"]) == (sid, mid)
+        result = asyncio.run(registry.execute("session_search", {"session_id": sid, "around_message_id": mid}))
+        assert not result.get("error") and "brass clip" in result["output"]
+        wrong = asyncio.run(registry.execute("session_search", {"session_id": source, "around_message_id": mid}))
+        assert wrong.get("error")
+    finally:
+        recall.close()
+
+
+def test_source_titles_distinguish_sessions_until_previews_are_rendered(tmp_path):
+    from agent.runtime.context_index.session_source import SessionRecommendationSource
+    from agent.runtime.session_recall import SessionRecall
+
+    path = tmp_path / "sessions.db"
+    recall = SessionRecall(path)
+    recall.init_db()
+    common = "coralwidget notebook entry. " * 8
+    sources = ["session_20261124_081000_abcde", "session_20261124_081001_abcde"]
+    tails = ["Cabinet shelf pin to collect at the ship yard.", "Evening shift lemon cake delivery by the bridge."]
+    targets = set()
+    try:
+        for source, tail in zip(sources, tails, strict=True):
+            sid = recall.get_or_create_session(source, title=source, workspace_key=WORKSPACE.key)
+            mid = recall.log_message(sid, "user", common + tail)
+            targets.add((sid, mid))
+    finally:
+        recall.close()
+    broker = ContextIndexBroker("session", 900, SessionRecommendationSource(path),
+                                EvidenceSource("activity", SourceResult("absent")), source_deadline_seconds=5)
+    pack = asyncio.run(broker.build("coralwidget", "two", "here", WORKSPACE, _after_writes(), frozenset()))
+    assert {row.scroll for row in pack.rows} == targets
+    assert all(source not in pack.rendered for source in sources)
+
+
+def test_open_reserves_the_matched_message_before_neighbours(tmp_path) -> None:
+    from agent.runtime.context_index.broker import OPEN_TOKEN_BUDGET
+    from agent.runtime.context_index.session_source import SessionRecommendationSource
+    from agent.runtime.session_recall import SessionRecall
+    from agent.runtime.token_estimator import estimate_value_tokens
+
+    recall = SessionRecall(tmp_path / "recall.db")
+    recall.init_db()
+    sid = recall.create_session("Archived discussion")
+    for i in range(5):
+        recall.log_message(sid, "user", f"earlier {i} " + "背景" * 300)
+    recall.log_message(sid, "assistant", "anchorword " + "long report " * 270 + "tail </item>")
+    recall.log_message(sid, "user", "after the report")
+    recall.close()
+    broker = ContextIndexBroker(
+        "session", 900, SessionRecommendationSource(tmp_path / "recall.db"),
+        EvidenceSource("activity", SourceResult("absent")), source_deadline_seconds=5,
+    )
+    pack = asyncio.run(broker.build("anchorword", "open-test", "here", WORKSPACE, _after_writes(), frozenset()))
+    handle = next(r.handle for r in pack.rows if "anchorword" in r.description)
+    result = _open_through_registry(broker, [handle], 5)
+    text = result["fresh_output"]
+    assert "tail &lt;/item&gt;" in text and "tail" not in result["output"]
+    assert text.index("earlier 4") < text.index("anchorword") < text.index("after the report")
+    assert len(text) <= 6000 and estimate_value_tokens(text) <= OPEN_TOKEN_BUDGET
+
+
+@pytest.mark.parametrize("repeat", [375, 410])
+def test_open_keeps_each_hit_under_its_own_handle_and_shares_neighbours(tmp_path, repeat) -> None:
+    from agent.runtime.context_index.session_source import SessionRecommendationSource
+    from agent.runtime.session_recall import SessionRecall
+
+    recall = SessionRecall(tmp_path / "recall.db")
+    recall.init_db()
+    sid = recall.create_session("Archived discussion")
+    recall.log_message(sid, "user", "windmill plan for the workshop " + "filler " * repeat + "end of plan")
+    reply = "noted " + "middle " * 65 + "critical detail"
+    recall.log_message(sid, "assistant", reply)
+    recall.log_message(sid, "user", "windmill budget for next year")
+    recall.log_message(sid, "assistant", reply)
+    recall.close()
+    broker = ContextIndexBroker(
+        "session", 900, SessionRecommendationSource(tmp_path / "recall.db"),
+        EvidenceSource("activity", SourceResult("absent")), source_deadline_seconds=5,
+    )
+    for words in (("workshop", "budget"), ("budget", "workshop")):
+        pack = asyncio.run(broker.build("windmill", words[0], "here", WORKSPACE, _after_writes(), frozenset()))
+        handles = [next(r.handle for r in pack.rows if word in r.description) for word in words]
+        text = _open_through_registry(broker, handles, 1)["fresh_output"]
+        assert text.count("windmill") == 2 and text.count("assistant: noted") == 2
+        assert text.count("critical detail") == 2 and "end of plan" in text
+        assert text.index(handles[0]) < text.index(words[0]) < text.index(handles[1]) < text.index(words[1])
 
 
 def test_react_runtime_enforces_two_context_open_calls_per_turn() -> None:

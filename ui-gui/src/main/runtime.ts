@@ -1,4 +1,5 @@
 import type { PermissionRequest, PermissionReply } from "../permissions-protocol.js";
+import { awaitMoveExit, awaitRestore, type Transfer } from "./conversation-move.js";
 import { ResponseOperations } from "./response-operations.js";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -34,7 +35,27 @@ export class Runtime {
   private hasPermissions = false;
   private queries = new Map<string, { reply: string; resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private submissions = new Map<string, { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  generation = 0;
+  private restoreWatch?: (e: UIEvent) => void;
+  private exitError = "";
   get isClosing() { return this.closing; }
+  get hasChild() { return !!this.child; }
+  get inFlight() {
+    return !!(this.submissions.size || this.waiters.size || this.modelSelection || this.responseOperations.active
+      || this.queries.size || this.state.info.connection_pending?.status === "pending");
+  }
+  waitForRestore(expected: Transfer) {
+    return awaitRestore(expected, watch => {
+      this.restoreWatch = watch;
+      return () => { this.restoreWatch = undefined; };
+    });
+  }
+  async closeForMove() {
+    if (this.isClosing || !this.child || this.inFlight) throw new Error("原会话仍在处理其他操作。");
+    this.closing = true;
+    await awaitMoveExit(this.child, () => this.write({ type: "exit" }));
+    if (this.exitError) throw new Error(this.exitError);
+  }
   constructor(readonly root: string, readonly python: string, readonly workspace: string,
               readonly session: string, readonly mode: string,
               private emit: (runtime: Runtime, event: UIEvent) => void,
@@ -44,12 +65,19 @@ export class Runtime {
     this.start();
   }
   private start() {
-    const env = { ...process.env, ASTRA_WORKSPACE: this.workspace, SANDBOX_WORKDIR: this.workspace,
+    this.generation++;
+    const env: NodeJS.ProcessEnv = { ...process.env, ASTRA_WORKSPACE: this.workspace, SANDBOX_WORKDIR: this.workspace,
       PYTHONPATH: [this.root, process.env.PYTHONPATH].filter(Boolean).join(delimiter),
       AGENT_SESSION: this.restartSession || this.session,
       ASTRA_UI_SURFACE: "gui", ASTRA_TUI_PID: String(process.pid), ASTRA_TUI_RESTART: "1", ASTRA_EVENT_SCOPE: this.scope,
       ASTRA_PROFILE_QUERY: process.env.ASTRA_PROFILE_QUERY ?? "1",
       PYTHONUNBUFFERED: "1", ...this.extraEnv };
+    const work = this.mode === "work" && this.extraEnv.ASTRA_PERSONAL_THREAD !== "1";
+    for (const key of ["ASTRA_PERSONAL_THREAD", "ASTRA_CHANNEL_HOST", "ASTRA_CONVERSATION_MOVE_FROM", "ASTRA_CONVERSATION_MOVE_GUARD"]) {
+      if (!this.extraEnv[key] || this.generation > 1 && key.startsWith("ASTRA_CONVERSATION_")) delete env[key];
+    }
+    if (work) env.ASTRA_CONVERSATION_MOVABLE = "1";
+    else delete env.ASTRA_CONVERSATION_MOVABLE;
     const child = spawn(this.python, [...(process.env.ASTRA_DESKTOP_RUNTIME === "1" ? ["-P"] : []), "-m", "agent.cli.backend"], { cwd: this.workspace, env, windowsHide: true });
     this.child = child;
     this.hasPermissions = false;
@@ -67,6 +95,12 @@ export class Runtime {
     const receiver = createBackendEventReceiver(event => {
       handshake();
       const e = event as UIEvent;
+      if (child !== this.child || e.type === "gui_move_status") return;
+      if (e.type === "conversation_move") {
+        if (!this.closing && !e.replayed && work) this.emit(this, e);
+        return;
+      }
+      if (this.closing && e.type === "error") this.exitError = e.message || "原会话保存失败。";
       if (e.type === "backend_hello" && !e.capabilities?.includes("ui_queries")) {
         this.accept({ type: "error", message: "后端版本与 GUI 不兼容，请运行 astra setup --gui。" });
         child.kill();
@@ -173,6 +207,7 @@ export class Runtime {
     }
     this.state = projectEvent(this.state, event);
     if (this.state.status === "ready") { for (const waiter of this.waiters) waiter.resolve(); this.waiters.clear(); }
+    this.restoreWatch?.(event);
     this.emit(this, event);
   }
   async send(command: UIEvent): Promise<void> {

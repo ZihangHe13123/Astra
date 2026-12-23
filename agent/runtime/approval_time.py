@@ -62,18 +62,32 @@ def _is_allow(answer: str) -> bool:
 class TimedApprovalDecision(str):
     """The backend's in-process answer; neither time nor frontmost PID comes from the frontend."""
 
-    __slots__ = ("private_decided_at", "private_frontmost_pid", "source")
+    __slots__ = ("private_decided_at", "private_frontmost_pid", "source", "reused_task_read")
     private_decided_at: float
     private_frontmost_pid: int | None
     source: str
+    reused_task_read: bool
 
-    def __new__(cls, decision: str, *, foreground: bool = False, source: str = "") -> TimedApprovalDecision:
+    def __new__(cls, decision: str, *, foreground: bool = False, source: str = "",
+                reused_task_read: bool = False) -> TimedApprovalDecision:
         answer = super().__new__(cls, decision)
         answer.source = source
+        answer.reused_task_read = reused_task_read
         # Input during a potentially blocking PID lookup must be later than the decision.
         answer.private_decided_at = continuous_now()
         answer.private_frontmost_pid = frontmost_pid_now() if foreground and _is_allow(decision) else None
         return answer
+
+    @property
+    def receipt_source(self) -> str:
+        """Only release the kind of decision, never a channel, reviewer or free-form label."""
+        if self.reused_task_read:
+            return "task_grant"
+        if self.source in ("gui", "tui", "weixin", "qq"):
+            return "human"
+        if self.source in ("auto_model", "auto_rule", "policy", "yolo"):
+            return self.source
+        return "unknown"
 
 
 def _valid_seconds(value: object) -> TypeGuard[float]:

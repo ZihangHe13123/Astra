@@ -27,7 +27,11 @@ def tool_paths(args: dict) -> set[str]:
     command = args.get("command")
     if isinstance(command, str) and len(command) <= 16_384:
         try:
-            tokens = shlex.split(command, posix=os.name != "nt")
+            # Keep unquoted shell operators out of paths such as `cd ~; pwd`.
+            lexer = shlex.shlex(command, posix=os.name != "nt", punctuation_chars=True)
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            tokens = list(lexer)
         except ValueError:
             tokens = []
         paths.update(tokens[i + 1].strip("\"'") for i, token in enumerate(tokens[:-1]) if token in {"cd", "pushd"})
@@ -247,7 +251,11 @@ class ProjectInstructions:
         for value in sorted(paths)[:128]:
             if not value or "://" in value:
                 continue
-            path = Path(value).expanduser()
+            try:
+                path = Path(value).expanduser()
+            except (OSError, RuntimeError, ValueError):
+                # An unresolvable home in a path hint must not discard a finished tool result.
+                continue
             path = path if path.is_absolute() else self.workdir / path
             if not self._safe_path(path):
                 continue

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from agent.core.msg import ContentBlock, Msg
 from agent.runtime.memory import MEMORY_INDEX_LINES, MemoryStore
 from agent.runtime.react import ReActAgent
+from agent.runtime.time_utils import user_zone
 from agent.runtime.tools.memory import register_memory_tools
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
@@ -37,10 +38,12 @@ def test_a_remembered_preference_is_saved_with_provenance_and_listed_with_its_da
     assert not result["error"], result["error"]
     [record] = store.record_store.list_records(status="active")
     assert record.valid_from == record.last_confirmed_at == record.created_at
-    assert before <= datetime.fromisoformat(record.created_at) <= datetime.now(timezone.utc)
+    created = datetime.fromisoformat(record.created_at)
+    assert before <= created <= datetime.now(timezone.utc)
     assert record.source_session_id == "session-1" and record.source_message_id == "0"
     assert record.metadata["summary"] == "Cite file:line in answers" and record.metadata["scope"] == "global"
-    assert f"#{record.record_id[:8]} {record.created_at[:10]} preference: Cite file:line in answers" in _index(store)
+    saved_day = created.astimezone(user_zone()).date()
+    assert f"#{record.record_id[:8]} {saved_day} preference: Cite file:line in answers" in _index(store)
     assert changes == [{"event": "saved", "memory_id": record.record_id, "summary": "Cite file:line in answers",
                         "kind": "preference", "scope": "global"}]
     again = _call(registry, action="remember", kind="preference", summary="cite FILE:line in answers")
@@ -150,7 +153,7 @@ def test_the_index_lists_older_kinds_selectively_skips_expired_and_stays_within_
     for number in range(MEMORY_INDEX_LINES + 5):
         _call(registry, action="remember", kind="observation", summary=f"Fact number {number}")
     lines = [line for line in _index(store).splitlines() if line.startswith("- #")]
-    assert len(lines) == MEMORY_INDEX_LINES and "not saved or used recently are not listed" in _index(store)
+    assert len(lines) == MEMORY_INDEX_LINES and '6 saved memories omitted. Find them with memory(action="search")' in _index(store)
 
 
 class SavingLLM:

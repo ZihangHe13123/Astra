@@ -8,13 +8,17 @@ can answer during that window and while the card is queued.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from agent.runtime.tools.consequence import DRAFT_TEXT_FIELDS, LABELS, complete_approval_draft
+from agent.runtime.tools.consequence import (
+    DRAFT_TEXT_FIELDS, LABELS, complete_approval_draft, draft_approval_choices, needs_exact_arguments,
+    whole_exact_arguments,
+)
 from agent.channels.approval_display import visible_approval_text
 from agent.channels.base import ChannelMessage
 from agent.runtime.approval_inbox import ApprovalError
@@ -305,11 +309,13 @@ def _mask_assignment_values(text, pattern, replacement):
     return masked, matches - kept
 
 
-def hide_credentials(text: str, *, counts: dict[str, int] | None = None) -> str:
+def hide_credentials(text: str, *, counts: dict[str, int] | None = None, language: str = "") -> str:
     text, hits = _hide_curl_users(text)
     if counts is not None and hits:
         counts["curl_user"] = counts.get("curl_user", 0) + hits
     for category, pattern, replacement in _HIDE:
+        if language == "python" and category in {"shell_assignment", "shell_export", "dotenv"}:
+            continue
         if category in {"shell_assignment", "dotenv"}:
             text, matched = _mask_assignment_values(text, pattern, replacement)
         else:
@@ -400,13 +406,42 @@ def approval_prompt(request: Mapping[str, Any], timeout: float, *, reply_code: s
     return _chat_offer(request, timeout, private=True, limit=_CHAT_PROMPT_BYTES, reply_code=reply_code)[0]
 
 
+def _mcp_lines(request: Mapping[str, Any]) -> list[str] | None:
+    """A chat may only accept a consequential call after displaying the original values."""
+    if needs_exact_arguments(request) and "once" not in draft_approval_choices(request):
+        return None
+    if not whole_exact_arguments(request):
+        return ["有参数没有完整显示"]
+    items = request["exact_arguments"]
+    draft = request.get("draft")
+    text = draft.get("text") if isinstance(draft, Mapping) else None
+    lines = []
+    if isinstance(text, str) and text:
+        if any(_display(line) != line for line in text.split("\n")):
+            return None
+        lines.extend(["正文：", text])
+    lines.append(f"全部参数（{len(items)} 项）")
+    for item in items:
+        name, value = item["name"], item["value"]
+        if _display(name) != name or _display(value) != value:
+            return None
+        if text and json.loads(value) == text:
+            value = f"见上方正文（{len(text)} 字）"
+        lines.append(f"{name} = {value}")
+    return lines
+
+
 def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, limit: int,
                 reply_code: str = "") -> tuple[str, bool]:
     footer = f"\n卡号 #{reply_code}" if reply_code else ""
     warning = _CREDENTIAL_WARNING if request.get("credential_outbound") is True else ""
     desktop_draft = _DESKTOP_DRAFT + ("\n" + warning if warning else "") + footer
-    draft = request.get("draft")
-    if "draft" in request:
+    mcp = request.get("kind") == "mcp_side_effect"
+    exact = needs_exact_arguments(request)
+    if exact:
+        desktop_draft = "请在桌面端核对，或回复“拒绝”。" + footer
+    draft = None if mcp else request.get("draft")
+    if not mcp and "draft" in request:
         if (not private or request.get("risk") == "secret" or not isinstance(draft, Mapping)
                 or not complete_approval_draft(draft)):
             return desktop_draft, False
@@ -427,6 +462,8 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
             and isinstance(arguments.get("command"), str) and arguments["command"]):
         target_value = arguments["command"]
     target = _display(target_value)
+    if exact and (not private or target != str(target_value) or len(target) > _TARGET_CHARS):
+        return desktop_draft, False
     if len(target) > _TARGET_CHARS:
         half = _TARGET_CHARS // 2
         target = f"{target[:half]}〔预览省略 {len(target) - 2 * half} 字〕{target[-half:]}"
@@ -451,13 +488,18 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
         lines.append(f"将点击：{_display(request['action_label'])}")
     if target:
         lines.append(target)
+    if mcp:
+        details = _mcp_lines(request) if private else None
+        if exact and not details:
+            return desktop_draft, False
+        lines.extend(details or ["有参数没有完整显示"])
     if reason:
         lines.append(f"原因：{reason}")
     minutes = max(1, round(timeout / 60))
     raw_choices = request.get("choices")
     choices = [str(choice) for choice in raw_choices] if isinstance(raw_choices, (list, tuple)) and raw_choices \
         else ["once", "deny"]
-    if draft is not None:
+    if draft is not None or exact:
         if "once" not in choices:
             return desktop_draft, False
         choices = ["once", "deny"]
@@ -501,7 +543,7 @@ def _chat_offer(request: Mapping[str, Any], timeout: float, *, private: bool, li
     body = "\n".join(lines)
     prompt = body + ending
     if len(prompt) > limit or len(prompt.encode("utf-8")) > _CHAT_PROMPT_BYTES:
-        if draft is not None:
+        if draft is not None or exact:
             return desktop_draft, False
         # Keep the warning, voting instructions and card number together after escaping.
         marker = "〔预览已截断，完整内容见桌面〕"
@@ -559,7 +601,7 @@ async def await_chat_approval(
     owner = None
     if approver is not None and message is not None and not decision.done():
         network = request.get("kind") == "native_network"
-        requires_disclosure = "draft" in request or "guard_summary" in request or network
+        requires_disclosure = "draft" in request or "guard_summary" in request or network or needs_exact_arguments(request)
         can_send = False
 
         def answer(choice: str, delivery_id: str = "") -> object:

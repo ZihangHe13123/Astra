@@ -6,10 +6,10 @@ from dataclasses import dataclass, field
 import json
 
 from .common import compact
-from .losses import Loss, SourceChecks, forgotten_refs
+from .losses import Loss, SourceChecks
 from .pages import is_merge_note, sorted_claim_ids
 from .preferences import Paused
-from .store import page_conflict
+from .store import forgotten_refs, has_forgotten_source, page_conflict
 
 
 @dataclass
@@ -113,7 +113,8 @@ class Supplement(Coverage):
         # Exclude withdrawn sources individually. No content or source excerpts go in coverage.
         with self.store.repo.core_transaction(write=False) as db:
             self.unavailable = self._blocked(db)
-        self.unavailable.update(dict.fromkeys(self.remaining.keys() - {c.id for c in snapshot.new}, "source_changed"))
+        for cid in self.remaining.keys() - {c.id for c in snapshot.new}:
+            self.unavailable[cid] = "forgotten" if cid in snapshot.forgotten else "source_changed"
         snapshot.new = [c for c in snapshot.new if c.id not in self.unavailable]
         if not snapshot.new:
             raise Paused(next(iter(self.unavailable.values()), "source_changed"))
@@ -137,7 +138,7 @@ class Supplement(Coverage):
             conflicts[pid] = page_conflict(db, head) if head else "page_deleted"
         for item in entries:
             assert item.claim is not None
-            if any(r.ref in forgotten or (r.ref or "").removeprefix("archive:") in forgotten for r in item.claim.refs):
+            if has_forgotten_source(item.claim, forgotten):
                 item.state = "forgotten"
             elif reason := conflicts.get(item.page):
                 item.state = reason

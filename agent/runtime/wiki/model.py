@@ -157,7 +157,7 @@ def response_attempt(
         return Attempt("http_error", status, error=error)
     if require_model_message and not _has_model_message(route.protocol, payload):
         return Attempt("invalid_response", status, error=error)
-    usage = usage_fields(route, payload) if isinstance(payload, dict) else {}
+    usage = usage_fields(route, payload, include_cached=True) if isinstance(payload, dict) else {}
     try:
         items = parse_items(route, payload, field_name, on_fence)
     except InvalidReviewOutput:

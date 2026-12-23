@@ -21,6 +21,16 @@ from urllib.parse import quote
 
 ENV_DB_PATH = "ASTRA_CONTEXT_INDEX_VECTORS_DB"
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+_CHANGES = {"INSERT": "NEW.source", "DELETE": "OLD.source", "UPDATE": "OLD.source, NEW.source"}
+
+
+def _tracks_changes(connection: sqlite3.Connection, table: str) -> bool:
+    # A table rebuild can leave an old generation behind without its triggers.
+    names = {name for (name,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE (type='table' AND name='vector_generations') "
+        "OR (type='trigger' AND tbl_name=?)", (table,),
+    )}
+    return "vector_generations" in names and all(f"{table}_{action}" in names for action in _CHANGES)
 
 
 def default_vectors_db_path() -> Path:
@@ -66,6 +76,32 @@ class VectorStore:
                     raise ValueError("Legacy vectors belong to MLX; build a separate vector index")
             self._connection.execute("INSERT INTO embedding_metadata VALUES (?)", (embedding_identity(),))
             self._connection.commit()
+
+        self._connection.execute(
+            "CREATE TABLE IF NOT EXISTS vector_generations (source TEXT PRIMARY KEY, token BLOB NOT NULL)"
+        )
+        self._track_changes("context_index_vectors")
+
+    def _track_changes(self, table: str) -> None:
+        # Other processes (including older writers) may commit to this file.
+        # Invalidate only the sources they change, in the same transaction.
+        activity = table == "context_index_vectors"
+        sources = ("activity",) if activity else ("session", "memory")
+        # Even INSERT OR IGNORE would take a writer lock on every reopen.
+        existing = {row[0] for row in self._connection.execute("SELECT source FROM vector_generations")}
+        if existing.issuperset(sources) and _tracks_changes(self._connection, table):
+            return
+        with self._connection:
+            self._connection.executemany(
+                "INSERT OR REPLACE INTO vector_generations VALUES (?, randomblob(16))",
+                [(source,) for source in sources],
+            )
+            for action, affected in _CHANGES.items():
+                targets = "'activity'" if activity else affected
+                self._connection.execute(
+                    f"CREATE TRIGGER IF NOT EXISTS {table}_{action} AFTER {action} ON {table} "
+                    f"BEGIN UPDATE vector_generations SET token=randomblob(16) WHERE source IN ({targets}); END"
+                )
 
     def close(self) -> None:
         self._connection.close()
@@ -123,14 +159,41 @@ def matrix_from_blobs(blobs: Sequence[bytes]):
     return matrix
 
 
-def read_vector_revision(path: Path) -> int | None:
-    """A transaction-visible revision, without retaining handles that prevent replacement on Windows.
+def file_version(path: Path) -> tuple:
+    def stat(candidate: Path) -> tuple:
+        try:
+            info = candidate.stat()
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        except OSError:
+            return ()
+    return stat(path), stat(Path(str(path) + "-wal"))
 
-    Legacy indexes have no revision; readers conservatively refresh until a writer upgrades them.
-    """
+
+def snapshot_version(path: Path, source: str) -> tuple:
+    stats = file_version(path)
+    if not stats[0]:
+        return (), None
+    revision = read_vector_revision(path, source=source)
+    # A source token covers writes, including WAL and same-size updates. Still
+    # distinguish file replacement. Older indexes need the full stat signature.
+    return (stats[0][:2] if isinstance(revision, bytes) else stats), revision
+
+
+def read_vector_revision(path: Path, *, source: str = "") -> int | bytes | None:
+    """Read a source generation when present, otherwise the shared legacy revision."""
     uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=0.05)
     try:
+        table = "context_index_vectors" if source == "activity" else "context_memory_vectors"
+        if source and _tracks_changes(connection, table):
+            from .embedder import embedding_identity
+
+            row = connection.execute(
+                "SELECT token FROM vector_generations, embedding_metadata WHERE source=? AND identity=? LIMIT 1",
+                (source, embedding_identity()),
+            ).fetchone()
+            if row:
+                return row[0]
         present = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vector_revision'").fetchone()
         row = connection.execute("SELECT revision FROM vector_revision LIMIT 1").fetchone() if present else None
         return int(row[0]) if row else None
@@ -169,6 +232,21 @@ def truncate_mrl(vec: Sequence[float], dim: int) -> list[float]:
     return [value / norm for value in head] if norm else head
 
 
+def row_norms(matrix):
+    """Cosine denominators in row order, reusable for an immutable snapshot."""
+    import numpy as np
+
+    # Accumulate float32 storage in float64: a wide row with mixed scales can
+    # otherwise cross the similarity cutoff through reduction error. This
+    # still avoids a full matrix of squares or a full float64 conversion.
+    norms = (np.sqrt(np.einsum("ij,ij->i", matrix, matrix, dtype=np.float64))
+             if matrix.ndim == 2 and matrix.dtype == np.float32
+             else np.linalg.norm(matrix, axis=1))
+    norms = np.where(norms == 0, 1.0, norms)
+    norms.flags.writeable = False
+    return norms
+
+
 def vector_search(
     query_vec: Sequence[float],
     matrix: "object",
@@ -176,6 +254,7 @@ def vector_search(
     *,
     k: int,
     include_nonpositive: bool = False,
+    norms: object | None = None,
 ) -> list[tuple[str, float]]:
     """Cosine top-k, descending."""
     import numpy as np
@@ -186,13 +265,10 @@ def vector_search(
         return []
     query = np.asarray(query_vec, dtype=np.float32)
     query_norm = float(np.linalg.norm(query)) or 1.0
-    # Accumulate float32 storage in float64: a wide row with mixed scales can
-    # otherwise cross the similarity cutoff through reduction error. This
-    # still avoids a full matrix of squares or a full float64 conversion.
-    norms = (np.sqrt(np.einsum("ij,ij->i", matrix, matrix, dtype=np.float64))
-             if matrix.ndim == 2 and matrix.dtype == np.float32
-             else np.linalg.norm(matrix, axis=1))
-    norms = np.where(norms == 0, 1.0, norms)
+    if norms is None:
+        norms = row_norms(matrix)
+    elif not isinstance(norms, np.ndarray) or norms.shape != (matrix.shape[0],):
+        raise ValueError("Vector norms must match the selected rows")
     scores = (matrix @ query) / (norms * query_norm)
     order = np.argsort(-scores)[:k]
     return [

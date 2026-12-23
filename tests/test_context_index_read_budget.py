@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.runtime.activity_store import ActivityStore
 from agent.runtime.context_index import sqlite_reader
 from agent.runtime.context_index.activity_source import ActivityRecommendationReader, _normalized_tokens, _workspace_tier
 from agent.runtime.context_index.diagnostics import trace_metadata
@@ -107,9 +108,34 @@ def test_activity_ranks_independent_coverage_before_limit_and_excludes_future(tm
     assert all(item.locator.primary != "81" for item in result.relevance)
 
 
-@pytest.mark.parametrize("text", ["NUS 课程", "sinus 课程", "NUS2 课程", "_NUS_", "NUS", "a-b", "İnus", "ſnus", "NUS\n课程", "zz NUS zz"])
-def test_bound_anchor_predicate_preserves_sqlite_ascii_boundaries(text):
-    lexical = LexicalQuery.from_text("NUS a-b 课程")
+@pytest.mark.usefixtures("unhurried_context_readers")
+@pytest.mark.parametrize("partial", [False, True])
+def test_mixed_activity_summary_checks_long_hits_without_losing_short_only_rows(tmp_path, monkeypatch, partial):
+    path = tmp_path / "activity.db"
+    db = ActivityStore(path).connection
+    try:
+        _add_summary(db, "short", "aa bb two short terms", seconds_before_now=30)
+        _add_summary(db, "long", "aa KELVIN temperature", seconds_before_now=20)
+        _add_summary(db, "different", "aa Kelvin spelling", seconds_before_now=10)
+        if partial:
+            db.execute("INSERT INTO activity_summaries_fts(activity_summaries_fts, rowid, content) "
+                       "SELECT 'delete', rowid, content FROM activity_summaries WHERE summary_id='long'")
+        db.commit()
+    finally:
+        db.close()
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_EMBEDDING", "off")
+    for query, expected in (("aa bb kelvin", {"short", "long"}), ("aa kelvin", {"long"})):
+        plan = plan_query(query, NOW_DT)
+        result = ActivityRecommendationReader(path).recommend(plan.query, WORKSPACE, NOW_DT, plan)
+        assert not result.error_category
+        assert {item.locator.primary for item in result.relevance} == expected
+
+
+@pytest.mark.parametrize("text", ["NUS 课程", "sinus 课程", "NUS2 课程", "_NUS_", "NUS", "a-b", "İnus", "ſnus", "NUS\n课程", "zz NUS zz",
+                                  "sinus / NUS课程", "a-b_a-b", "a-b-a-b", "NUS２", "µNus", "nUs."])
+@pytest.mark.parametrize("query", ["NUS a-b 课程", "NUS 课程"])
+def test_bound_anchor_predicate_preserves_sqlite_ascii_boundaries(text, query):
+    lexical = LexicalQuery.from_text(query)
     with sqlite3.connect(":memory:") as db:
         old, params = lexical.anchor_sql("content")
         new = lexical.bind_anchor_sql(db, "content")

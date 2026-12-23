@@ -9,6 +9,7 @@ GRADES = ("assistant", "external", "verified")
 SECTIONS = ("current", "history", "open")
 PAGE_TYPES = ("project", "topic", "environment")
 PAGE_SCOPES = ("project", "global")
+ARCHIVE_SKEW = 3600  # The journal and Recall timestamp the same input independently.
 
 
 class InputError(ValueError):

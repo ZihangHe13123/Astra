@@ -839,3 +839,7 @@ html[data-remote=phone] .chat-view .interactive-card button { min-height: 40px; 
 .managed-row { margin: 6px 0 14px 36px; }
 .managed-head { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: var(--fs-small); }
 .managed-head .text-button { margin-left: auto; }
+
+.move-question { display: block; min-width: 0; }
+.move-question bdi, .move-directory { display: block; white-space: break-spaces; overflow-wrap: anywhere; font-family: var(--mono, monospace); }
+.interactive-card .option:has(.move-question) > span { min-width: 0; flex: 1; }

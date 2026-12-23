@@ -22,6 +22,7 @@ def tool_result_event(event: dict) -> dict:
         "details",
         "artifact_ref",
         "computer_receipt",
+        "approval_sources",
     ):
         if key in event:
             tool_result_event[key] = event[key]

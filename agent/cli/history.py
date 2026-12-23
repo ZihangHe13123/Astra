@@ -4,13 +4,27 @@ import math
 import re
 from collections import defaultdict, deque
 
+from agent.runtime.tool_execution import TOOL_RESULT_HEADER, approval_sources
 
-# Any status other than "error" belongs to a call that returned its text
-# normally: success, or an execution state such as failed, timed_out or running.
-_RESULT_HEADER = re.compile(r"^\[Tool result: ([^\n|]+) \| status: ([a-z_]+)\]\n")
 _RESULT_END = "\n[End tool result. Continue the current user request from this result; do not restart from assumptions made before the tool call.]"
 # Model-facing notices the result envelope may add after the tool's own text.
 _RESULT_NOTICES = re.compile(r"(?:\n(?:Repeated call|Repeat limit|Result completeness): [^\n]*)+\Z")
+
+
+def _stored_result(content: str, header: re.Match[str], receipt: object) -> tuple[str, list[str]]:
+    """Recover the visible output without interpreting any of it as a vote."""
+    sources = []
+    if isinstance(receipt, dict) and header["status"] in ("success", "completed"):
+        recorded = approval_sources(receipt.get("approval_sources"))
+        if recorded and header["sources"] == ", ".join(recorded):
+            sources = recorded
+            span = receipt.get("output_span")
+            if (isinstance(span, list) and len(span) == 2 and all(type(i) is int for i in span)
+                    and header.end() <= span[0] <= span[1] <= len(content)):
+                return content[span[0]:span[1]], sources
+    # A standalone approval line in older sessions could be original file text.
+    body = _RESULT_NOTICES.sub("", content[header.end():].removesuffix(_RESULT_END))
+    return body, sources
 
 
 def history_tool_results(messages: list[dict], saved_results: list[dict], limit: int = 100,
@@ -51,12 +65,15 @@ def history_tool_results(messages: list[dict], saved_results: list[dict], limit:
     for message in reversed(recent):
         call_id = str(message.get("tool_call_id") or "")
         content = str(message.get("content") or "")
-        header = _RESULT_HEADER.match(content)
+        header = TOOL_RESULT_HEADER.match(content)
         call, batch = asked[id(message)]
         candidates = saved_by_id.get(call_id, [])
         saved_order, saved = candidates.pop() if candidates else (None, None)
+        sources = []
         if saved is not None:
             result: dict[str, object] = {key: str(saved.get(key) or "") for key in ("name", "output", "error")}
+            if not saved.get("cached") and not result["error"]:
+                sources = approval_sources(saved.get("approval_sources"))
             duration = saved.get("duration_ms")
             if isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(duration) and duration >= 0:
                 result["duration_ms"] = duration
@@ -65,15 +82,17 @@ def history_tool_results(messages: list[dict], saved_results: list[dict], limit:
             if saved.get("output_truncated"):
                 result["output_truncated"] = True
         elif header:
-            body = _RESULT_NOTICES.sub("", content[header.end():].removesuffix(_RESULT_END))
-            failed = header[2] == "error"
-            result = {"name": header[1], "output": "" if failed else body, "error": body if failed else ""}
+            body, sources = _stored_result(content, header, message.get("_tool_receipt"))
+            failed = header["status"] == "error"
+            result = {"name": header["name"], "output": "" if failed else body, "error": body if failed else ""}
         elif content == "[Atomic interaction committed successfully.]" and call.get("name"):
             result = {"name": call["name"], "output": content, "error": ""}
         else:
             # Older arbitrary tool text has no reliable completion status.
             continue
         if result["name"]:
+            if sources:
+                result["approval_sources"] = sources
             if call_id:
                 result["call_id"] = call_id
             arguments = call.get("arguments")

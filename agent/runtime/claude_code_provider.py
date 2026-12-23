@@ -37,6 +37,7 @@ from .llm import LLMIdleTimeout, LLMResponseError, _messages_for_capabilities
 from .query_profiler import PROVIDER_PHASES_KEY
 from .prompt_budget import CACHED_PREFIX_ONLY
 from .token_estimator import estimate_messages_tokens
+from .tool_execution import TOOL_RESULT_HEADER
 from .tool_preparation import with_tool_preparation
 
 logger = logging.getLogger(__name__)
@@ -57,8 +58,6 @@ TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,%d}" % NAME_LIMIT)
 # Claude Code shortens an MCP tool description longer than this before Claude reads it (2,048
 # characters as reported for current CLIs, more in newer ones). Astra sends descriptions whole.
 DESCRIPTION_LIMIT = 2048
-# The first line ReActAgent puts on each tool result it stores: the tool and how the call went.
-RESULT_HEADER = re.compile(r"\[Tool result: [^\n|]+ \| status: ([a-z_]+)\]\n")
 # What the runtime stores, without that line, for a call it refused to run before ending the turn.
 NOT_RUN = ("[ToolCircuitOpen] ", "[ToolBudgetExhausted] ")
 # Dropped from the CLI's environment: anything that would move billing, routing or model aliases
@@ -304,9 +303,9 @@ def _is_error(content) -> bool:
     A result without that line is a failure when it is a call the runtime refused to run, or a
     worker's result (the registry's JSON) whose `error` is not empty."""
     text = _text(content)
-    header = RESULT_HEADER.match(text)
+    header = TOOL_RESULT_HEADER.match(text)
     if header:
-        return header[1] == "error"
+        return header["status"] == "error"
     if text.startswith(NOT_RUN):
         return True
     if not text.startswith("{"):

@@ -60,9 +60,14 @@ class SessionLookup:
                 or self.vector.complete is False or self.vector.incomplete_coverage)
 
     @property
+    def meaning_ids(self) -> tuple[int, ...]:
+        """Final archive IDs with a revalidated vector vote, in result order."""
+        return tuple(item.locator.secondary for item in self.ranked
+                     if any(channel == "session-vector" for channel, _ in item.channel_ranks))
+
+    @property
     def meaning_hits(self) -> int:
-        """Count final candidates with a revalidated vector vote."""
-        return sum(any(channel == "session-vector" for channel, _ in item.channel_ranks) for item in self.ranked)
+        return len(self.meaning_ids)
 
 
 session_search_observer: ContextVar[Callable[[SessionLookup], None] | None] = ContextVar(
@@ -85,7 +90,7 @@ def _validate_sessions(
             "WHERE m.role IN ('user', 'assistant') AND length(trim(m.content)) > 1 "
             "ORDER BY m.timestamp, m.id LIMIT 1"
         ).fetchone()
-        sql = reader._base_select("0", has_workspace_key="workspace_key" in columns).format(from_clause="messages m")
+        sql = reader._base_select("0", columns=columns).format(from_clause="messages m")
         guards, _ = reader._pool_guards()
         filters, hidden = reader._search_filters(source_type, hide)
         for start in range(0, len(scan.hits), 64):
@@ -136,7 +141,10 @@ def _read_vectors(
         if identity != embedder.embedding_identity():
             return _degraded("model_mismatch")
         try:
-            encoded = encode_search_query(backend, query.strip(), deadline)
+            encoded = encode_search_query(backend, query.strip(), deadline,
+                                          wait_until=deadline - semantic_index.SESSION_VALIDATION_SECONDS)
+        except embedder.EmbeddingUnavailable as exc:
+            return _degraded("loading" if exc.reason == "cold" else exc.reason)
         except TimeoutError:
             raise
         except Exception:
@@ -170,6 +178,7 @@ def _read_vectors(
 def lookup_sessions(
     path: Path, query: str, plan: QueryPlan, workspace: WorkspaceIdentity, *,
     source_type: str = "", hide: frozenset[int] = frozenset(), deadline: float | None = None,
+    relaxed_words: LexicalQuery | None = None,
 ) -> SessionLookup:
     started = perf_counter()
     until = started + DEADLINE_MS / 1000 if deadline is None else deadline
@@ -186,10 +195,12 @@ def lookup_sessions(
     context = copy_context()
     Thread(target=context.run, args=(vectors,), name="session-search-vector", daemon=True).start()
     reader = SessionRecommendationSource(path)
-    relaxed = False
+    # A substring search that already fell back to any term needs only one word pass.
+    relaxed = relaxed_words is not None
     try:
-        words = reader.search(plan, workspace, source_type, hide, deadline=until, limit=POOL_LIMIT)
-        if not words.relevance:
+        words = reader.search(plan, workspace, source_type, hide, deadline=until, limit=POOL_LIMIT,
+                              minimum=1 if relaxed else None, lexical=relaxed_words)
+        if not relaxed and not words.relevance:
             relaxed = True
             words = reader.search(plan, workspace, source_type, hide, deadline=until, limit=POOL_LIMIT, minimum=1)
     except FileNotFoundError:

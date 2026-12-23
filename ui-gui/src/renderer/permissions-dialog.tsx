@@ -102,11 +102,11 @@ export function PermissionsDialog({ state, contextLabel, connect, close, command
     if (dirty) setDiscard(() => next); else next();
   };
   const clearPreview = () => { previewRequest.current++; setPreview(undefined); };
-  const showPreview = async (purpose: Purpose) => {
+  const showPreview = async (purpose: Purpose, longScripts = false) => {
     if (!data.scope) return;
     clearPreview(); setReviewOpen(true);
     const seq = previewRequest.current;
-    const res = await call({action:"preview", purpose, scope:data.scope});
+    const res = await call({action:"preview", purpose, scope:data.scope, longScripts});
     if (res?.preview && seq === previewRequest.current) setPreview(res.preview);
   };
   const chooseTier = async (option: typeof approvalTierChoices[number]) => {

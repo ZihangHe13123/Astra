@@ -1826,6 +1826,8 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
         stdio: ["pipe", "pipe", "pipe"],
         cwd: backendCwd,
         env: { ...process.env, PYTHONUNBUFFERED: "1", ASTRA_EVENT_SCOPE: eventScopeRef.current,
+          ASTRA_UI_SURFACE: "tui", ASTRA_CONVERSATION_MOVABLE: undefined, ASTRA_CONVERSATION_MOVE_FROM: undefined,
+          ASTRA_CONVERSATION_MOVE_GUARD: undefined,
           ASTRA_TUI_PID: String(process.pid), ASTRA_TUI_RESTART: "1",
           ...(restartSession ? { AGENT_SESSION: restartSession } : {}) },
       });

@@ -13,9 +13,9 @@
   },
   "ask_user_question": {
     "sha256": [
-      "5f5f676216cd79e1"
+      "44ecbd3427bb4b44"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "Desktop work conversations can offer an optional move_to directory on one blocking single-select question. All platforms use the same schema."
   },
   "browser_check": {
     "sha256": [
@@ -410,9 +410,9 @@
   },
   "memory": {
     "sha256": [
-      "919e1fed9c649443"
+      "806de0bb6fad5152"
     ],
-    "reason": "2026-12-12: omit legacy plan fields where plan_update is available and condense memory guidance while preserving consent and evidence requirements."
+    "reason": "2026-12-21: prefer global for project facts unless the user requests folder-only use, and explain that omitting scope on revise preserves the existing scope."
   },
   "memory_correct": {
     "sha256": [
@@ -578,9 +578,9 @@
   },
   "session_search": {
     "sha256": [
-      "2f1fdd64a0e80782"
+      "3af1a46b22529eb2"
     ],
-    "reason": "2026-12-12: keep search syntax, evidence expansion and historical trust in the summary, with scrolling and paging details in the parameter descriptions."
+    "reason": "Describe identifier priority when a plain query falls back to individual terms."
   },
   "skill_manage": {
     "sha256": [

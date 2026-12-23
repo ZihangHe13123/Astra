@@ -29,7 +29,7 @@ from ..metrics import runtime_metrics
 from ..tool_failure import ToolFailure
 from ..tool_execution import ExecutionFailure, ExecutionResult, OutsideContentResult, PartialResult, StateChanged
 from ..tracing import trace_span
-from .consequence import draft_approval_choices, shell_may_send_credentials
+from .consequence import draft_approval_choices, exact_text, needs_exact_arguments, shell_may_send_credentials
 from .disclosure import CODE_CONTROLS, CORE_TOOLS, DISPATCH_TOOLS, LATER_CORE, SEARCH_TOOL, DisclosureResult, catalog, disclosure_mode
 from .grants import DECISIONS, GrantLedger, granted_keys, request_keys, rule_key
 from .policy import VALID_RISKS, ToolPolicy, evaluate_for_dispatch, legacy_ask_denied, policy_call_scope
@@ -499,6 +499,7 @@ class ToolRegistry:
         self.interactive_guard_handler: ApprovalHandler | None = None
         self.approval_audit_handler: ApprovalAuditHandler | None = None
         self.approval_snapshot_builder: ApprovalSnapshotBuilder | None = None
+        self.local_check_counter: Callable[[str], None] | None = None
         # Resolved filesystem policy of the registered file tools; runtime
         # bookkeeping uses it to resolve tool-reported paths to the stable
         # identity the capture chain records (M2 review P2).
@@ -548,6 +549,13 @@ class ToolRegistry:
 
     def set_approval_audit_handler(self, handler: ApprovalAuditHandler | None) -> None:
         self.approval_audit_handler = handler
+
+    async def _count_local_check(self, reason: str) -> None:
+        if self.local_check_counter and self.approval_tier == "auto":
+            try:
+                await asyncio.to_thread(self.local_check_counter, reason)
+            except Exception:
+                logger.warning("Could not record local check count")
 
     async def _audit_approval(self, event: dict[str, Any]) -> None:
         if self.approval_audit_handler is None:
@@ -645,6 +653,7 @@ class ToolRegistry:
         self.interactive_guard_handler = parent.interactive_guard_handler
         self.approval_handler = parent.approval_handler
         self.approval_snapshot_builder = parent.approval_snapshot_builder
+        self.local_check_counter = parent.local_check_counter
         self.approval_audit_handler = parent.approval_audit_handler
         # Delegates observe the parent's live switch, including revocation.
         self._approval_tier_state = parent._approval_tier_state
@@ -665,6 +674,7 @@ class ToolRegistry:
         tool: ToolDef,
         args: dict,
         reason: str,
+        approval_sources: list[str],
         task_id: str = "",
         agent_reason: str = "",
         request: dict[str, Any] | None = None,
@@ -678,6 +688,7 @@ class ToolRegistry:
         on_decision_source: Callable[[str], None] | None = None,
     ) -> str | ApprovalError | None:
         if self.yolo and bypass_yolo:
+            approval_sources.append("yolo")
             return "once"
         active_call = approval_policy.current()
         request_id = uuid.uuid4().hex
@@ -698,9 +709,14 @@ class ToolRegistry:
         snapshot = None
         if self.approval_handler is not None and self.approval_snapshot_builder is not None:
             try:
+                review_request = request or {}
+                if review_request.get("kind") == "mcp_side_effect":
+                    # The exact list belongs to the local card, never the reviewer.
+                    review_request = {k: v for k, v in review_request.items()
+                                      if k not in {"exact_arguments", "arguments_complete", "body_required"}}
                 snapshot = self.approval_snapshot_builder({
                     "request_id": request_id, "call_id": call_id, "tool_name": tool.name, "risk": tool.risk,
-                    "kind": "tool_policy", **descriptor, **(request or {}),
+                    "kind": "tool_policy", **descriptor, **review_request,
                     "_private_egress": private_egress,
                     "_private_check": private_check,
                     "_installation_check": (lambda: active_call.check(args)) if active_call is not None else None,
@@ -824,6 +840,11 @@ class ToolRegistry:
                 "error_type": type(exc).__name__,
             })
             raise
+        if decision != "deny":
+            if isinstance(answer, TimedApprovalDecision):
+                approval_sources.append(answer.receipt_source)
+            else:
+                approval_sources.append("human" if handler is self.interactive_guard_handler else "unknown")
         await self._audit_approval({
             "type": "approval_decided",
             "request_id": request_id,
@@ -890,7 +911,7 @@ class ToolRegistry:
                           consequential: bool, rule: str, hook_ask: bool = False) -> list[str]:
         """What the card offers. A consequential request, or one a hook insists on, is decided per call."""
         declared = request.get("choices") if isinstance(request, dict) else None
-        if request is not None and "draft" in request:
+        if request is not None and ("draft" in request or needs_exact_arguments(request)):
             return draft_approval_choices({**request, "risk": tool.risk})
         if tool.owns_session_grants:
             known = [choice for choice in (declared or ("once", "session", "deny"))
@@ -1276,6 +1297,7 @@ class ToolRegistry:
             "verified",
             "verification_detail",
             "execution",
+            "approval_sources",
         }
         safe = {
             key: copy.deepcopy(value)
@@ -1676,6 +1698,7 @@ class ToolRegistry:
         # that point is a refusal: nothing the tool does can have happened.
         handler_started = False
         guarded_args: dict[str, Any] | None = None
+        approved_text: str | None = None
         guard_ready = False
         # When the current timed attempt began, to tell this registry's own
         # deadline from a TimeoutError raised by a shorter wait inside the tool.
@@ -1685,6 +1708,9 @@ class ToolRegistry:
         # A human message detaches it from the shared parent/worker map.
         turn = self._private_reads.setdefault(conversation, _PrivateReadState())
         private_approval: _PrivateReadState | None = None
+        # One call can require both policy and resource decisions. The receipt
+        # is observational and must never influence approval or grant reuse.
+        approval_sources: list[str] = []
         approved_read = None
         approved_file: tuple | None = None
 
@@ -1720,6 +1746,13 @@ class ToolRegistry:
                     logger.exception("tool completion finalizer failed name=%s", name)
                 if not handler_started or result.get("committed_no_replay") is not True:
                     result.pop("committed_no_replay", None)
+            result.pop("approval_sources", None)
+            execution = result.get("execution")
+            if (approval_sources and handler_started and not result.get("error")
+                    and (not execution or (execution.get("status") == "completed" and execution.get("exit_code") == 0))):
+                # Workers bound the serialized JSON from the front. Keep the
+                # receipt ahead of a large output without changing that output.
+                result = {"approval_sources": list(dict.fromkeys(approval_sources)), **result}
             self.hooks.dispatch_tool_result(
                 name,
                 self.persistence_safe_args(tool, args),
@@ -1793,7 +1826,7 @@ class ToolRegistry:
                 })
 
             async def authorize_validated_call() -> dict | None:
-                nonlocal permission_args, permission_cleanup, policy_reason, guarded_args, private_approval
+                nonlocal permission_args, permission_cleanup, policy_reason, guarded_args, private_approval, approved_text
                 nonlocal approved_read, approved_file
                 interactive_decision: str | None = None
                 decision_source = ""
@@ -1819,6 +1852,8 @@ class ToolRegistry:
                     if checked_revision != turn.revision:
                         checked_revision = turn.revision
                         matched = turn.occurs_in(args)
+                        if not matched and plan is not None and plan.shell is not None:
+                            matched = turn.occurs_in({"scripts": [s.text for s in plan.shell.local_scripts]})
                     return matched
 
                 offered_file = None
@@ -1856,7 +1891,7 @@ class ToolRegistry:
                         private_egress=private_check is not None and private_check(),
                         private_read=private_read,
                         private_check=private_check,
-                        on_decision_source=observe_source, **options,
+                        on_decision_source=observe_source, approval_sources=approval_sources, **options,
                     )
 
                 policy_decision = evaluate_for_dispatch(self.policy, name, tool.risk, tool.approval, args=args)
@@ -1897,7 +1932,11 @@ class ToolRegistry:
                 private_read = self.approval_tier == "auto" and turn.marked
                 network = permission_args.native_network
                 can_send = tool.risk == "network" or network is not None
-                private_check = private_match if can_send else None
+                # Inline Python can send source to the reviewer even if the
+                # program itself has no network effects. Keep execution policy separate.
+                private_check = private_match if can_send or name == "execute_python" else None
+                if plan is not None and plan.shell is not None and plan.shell.local_scripts:
+                    private_check = private_match
                 if plan is not None and plan.findings.policy_effects.may_use_network():
                     # Even when isolation prevents egress, a separately required review may send the candidate.
                     private_check = private_match
@@ -1922,6 +1961,8 @@ class ToolRegistry:
                         raise ToolPreparationError(ToolFailure("approval_expired", str(exc), False)) from exc
                     if not isinstance(answer, str) or answer == "deny":
                         return await approval_failure(answer, "Native network access requires human approval.", "")
+                    if not approval_asked and answer in ("task", "session"):
+                        approval_sources.append(f"{answer}_grant")
                     return None
                 if exact_permission_request and (exact_permission_request.get("guard_summary")
                                                  or exact_permission_request.get("kind") == "script_ui_control"):
@@ -1935,6 +1976,7 @@ class ToolRegistry:
                         policy_reason = f"{policy_reason}; exact permission is authoritative"
                     elif covered:
                         # Allowed earlier for this task, this conversation or always; still one call at a time.
+                        approval_sources.append(f"{covered}_grant")
                         policy_reason = f"{covered} approval"
                         report("approved", message=policy_reason)
                     else:
@@ -1975,6 +2017,11 @@ class ToolRegistry:
                     if permission_request is not None:
                         reason = str(permission_request.get("reason") or f"{name} requires approval")
                         has_draft = "draft" in permission_request
+                        if permission_request.get("kind") == "mcp_side_effect" and "exact_arguments" in permission_request:
+                            try:
+                                approved_text = exact_text(args)
+                            except (TypeError, ValueError, RecursionError):
+                                approved_text = ""  # No serializable call can match this value.
                         yolo_eligible = self._yolo_eligible(tool, permission_request, authoritative)
                         auto_grant = self.yolo and authoritative and yolo_eligible
                         # Sending, paying, deleting, publishing: decided per call, whatever was allowed before.
@@ -1989,6 +2036,10 @@ class ToolRegistry:
                         )
                         if reuse.covered_by is None:
                             report("awaiting_approval", message=reason)
+                        elif auto_grant:
+                            approval_sources.append("yolo")
+                        else:
+                            approval_sources.append(f"{reuse.covered_by}_grant")
                         decision = reuse.decision
                         if decision is None:
                             approval_started = time.perf_counter()
@@ -2026,6 +2077,8 @@ class ToolRegistry:
                     covered = directory.previous(task_id)
                     if exact_permission_request is not None:
                         covered = "once"
+                    elif covered:
+                        approval_sources.append(f"{covered}_grant")
                     if covered:
                         decision = covered
                     else:
@@ -2136,11 +2189,22 @@ class ToolRegistry:
                                     return ToolFailure("approval_expired", "The approved input changed or the approval was consumed.",
                                                        False, "Submit a fresh tool call for the intended action.")
                                 guard_ready = False
+                            if approved_text is not None:
+                                try:
+                                    # Freeze what will actually go on the wire, including nested values.
+                                    bound_call_args = copy.deepcopy(bound_call_args)
+                                    unchanged = exact_text(args) == approved_text == exact_text(bound_call_args)
+                                except (TypeError, ValueError, RecursionError):
+                                    unchanged = False
+                                if not unchanged:
+                                    return ToolFailure("approval_expired", "The approved input changed.", False,
+                                                       "Submit a fresh tool call for the intended action.")
 
                             if permission_args is not None and permission_args.verify_execution:
                                 try:
                                     await asyncio.to_thread(permission_args.verify_execution)
                                 except (OSError, ValueError) as exc:
+                                    await self._count_local_check("snapshot_changed")
                                     return ToolFailure("approval_expired", str(exc), False,
                                                        "Submit a fresh call for the current script.")
                             if "_read_intent" in params:
@@ -2240,6 +2304,14 @@ class ToolRegistry:
                                    "details": exc.failure().details, "recoverable": False})
         except ToolPreparationError as exc:
             failure = exc.failure
+            if failure.code == "shell_hardline_incomplete":
+                from ..shell_parse import ParserBudgetExceeded
+                from ..shell_preflight import IncompleteShellScan
+                cause = exc.__cause__
+                original = cause.__cause__ if cause and cause.__cause__ else cause
+                reason = ("hard_budget" if isinstance(original, ParserBudgetExceeded) else
+                          "input_structure" if isinstance(original, IncompleteShellScan) else "binding_incomplete")
+                await self._count_local_check(reason)
             report("failed", status="failed", message=failure.message)
             return await finalize({
                 "output": "", "error": failure.message, "code": failure.code, "error_type": failure.code,

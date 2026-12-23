@@ -13,8 +13,8 @@ from agent.channels.approvals import hide_credentials
 from agent.runtime.context_index.session_source import content_fingerprint
 from agent.runtime.tools.registry import _REQUEST_LOCAL_RESULT_PLACEHOLDER
 
-from .common import InputError, compact
-from .history import DELIVERED, Entry, History, body, kind, timestamp
+from .common import ARCHIVE_SKEW, InputError, compact
+from .history import DELIVERED, Entry, History, body, kind, private_notice, timestamp
 
 SKIP = {
     "mail",
@@ -151,10 +151,14 @@ def continuation_entry(entry: Entry) -> dict:
         source = kind(m)
         if source == "delivery":
             saved["provenance"] = m.get("provenance") or "delegate"
+            if private_notice(m):
+                saved["_request_local_result"] = True
         elif m.get("provenance") == "user_question_answer":
             saved["provenance"] = "user_question_answer"
         elif source == "runtime":
             saved["_meta"] = True
+            if m.get("provenance") == "tool_image":
+                saved["provenance"] = "tool_image"
             if isinstance(m.get("metadata"), dict) and m["metadata"].get("source") == "scheduled_job":
                 saved["metadata"] = {"source": "scheduled_job"}
     if m.get("tool_calls"):
@@ -252,6 +256,7 @@ class CleanSession:
     evidence: dict[str, Evidence]
     stats: dict
     mapping: dict
+    clipped_users: set[str] = field(default_factory=set)
 
 
 def _mapping(history: History, archived, exclude_seqs):
@@ -260,11 +265,13 @@ def _mapping(history: History, archived, exclude_seqs):
     for row in archived:
         rid, role, text, ts = row
         if role == "user":
-            user_rows[content_fingerprint(text)].append((ts, rid))
+            user_rows[content_fingerprint(text)].append((ts, rid, text))
         elif role == "assistant":
-            assistants.append((ts, rid, " ".join(text.casefold().split())))
+            assistants.append((ts, rid, " ".join(text.casefold().split()), text))
     assistants.sort()
     users = []
+    rewritten = set()
+    repeated = []
     matches = {}
     for turn in history.turns:
         for e in turn.messages:
@@ -276,9 +283,13 @@ def _mapping(history: History, archived, exclude_seqs):
             if ts is None or not text:
                 continue
             if e.msg["role"] == "assistant":
+                if e.repeated_reply:
+                    repeated.append((turn, e.seq, ts, text))
+                    continue
                 needle = " ".join(text.casefold().split())
                 match = next(
-                    (rid for at, rid, s in assistants if ts - 120 <= at <= ts + 21600 and needle and needle in s), None
+                    (rid for at, rid, s, _ in assistants if ts - 120 <= at <= ts + 21600 and needle and needle in s),
+                    None,
                 )
                 if match is not None:
                     matches[e.seq] = match
@@ -286,16 +297,53 @@ def _mapping(history: History, archived, exclude_seqs):
                 (e == turn.start and turn.kind == "owner")
                 or (e != turn.start and e.msg.get("provenance") == "user_question_answer")
             ):
-                users.append((ts, e.seq, content_fingerprint(text)))
+                users.append((ts, e.seq, text))
+                if e.needs_owner_proof:
+                    rewritten.add(text)
+    occurrences = Counter(text for _, _, text in users)
+    moments = Counter((ts, text) for ts, _, text in users)
     used = set()
-    for ts, seq, fp in sorted(users):
-        nearest = min(
-            ((abs(ts - at), at, rid) for at, rid in user_rows[fp] if abs(ts - at) <= 3600 and rid not in used),
-            default=None,
-        )
+    for ts, seq, text in sorted(users):
+        # An ordinary append cannot claim a rewritten owner's only exact
+        # match through case or whitespace normalization.
+        needs_proof = text in rewritten
+        candidates = [
+            (abs(ts - at), at, rid)
+            for at, rid, raw in user_rows[content_fingerprint(text)]
+            if abs(ts - at) <= ARCHIVE_SKEW and (raw == text or (not needs_proof and raw not in rewritten))
+        ]
+        # For repeated words in a rewritten suffix, require an exact timestamp
+        # unique on both sides. Consuming one row must not break a tie for another.
+        if needs_proof:
+            if occurrences[text] > 1 or len(candidates) > 1:
+                candidates = [c for c in candidates if c[1] == ts]
+            if moments[ts, text] != 1 or len(candidates) != 1:
+                continue
+        nearest = min((c for c in candidates if c[2] not in used), default=None)
         if nearest:
             matches[seq] = nearest[2]
             used.add(nearest[2])
+    if repeated:
+        # Times may tie across turns. A repeated reply must follow its own
+        # archived owner and precede the next one in this session's write order.
+        owners = sorted(rid for rows in user_rows.values() for _, rid, _ in rows)
+        following = dict(zip(owners, owners[1:]))
+        for turn, seq, ts, text in repeated:
+            owner = matches.get(turn.start.seq)
+            if owner is None or turn.ts is None:
+                continue
+            end = following.get(owner)
+            exact = [
+                rid
+                for at, rid, _, raw in assistants
+                if rid > owner
+                and (end is None or rid < end)
+                and at >= turn.ts
+                and ts - 120 <= at <= ts + 21600
+                and raw == text
+            ]
+            if len(exact) == 1:
+                matches[seq] = exact[0]
     return matches
 
 
@@ -313,7 +361,12 @@ def clean_session(
     counts = {"owner": {"total": 0, "matched": 0}, "final": {"total": 0, "matched": 0}}
     refs = {}
     cleaned = []
+    clipped_users = set()
     for turn in history.turns:
+        if turn.start.needs_owner_proof and turn.start.seq not in mapping and turn.start.seq not in exclude_seqs:
+            continue
+        if turn.kind == "delivery" and private_notice(turn.start.msg):
+            continue
         calls_at = defaultdict(list)
         by_id = {}
         result_at = {}
@@ -337,7 +390,7 @@ def clean_session(
         blocks = []
         final_answer = None
         for e in turn.messages:
-            if e.seq in exclude_seqs:
+            if e.seq in exclude_seqs or (e.repeated_reply and e.seq not in mapping):
                 continue
             start = len(blocks)
             m, text = e.msg, body(e.msg)
@@ -394,7 +447,10 @@ def clean_session(
                 grade = "verified" if role == "user" else "assistant"
                 ref = f"archive:{mapping[e.seq]}" if e.seq in mapping else None
                 safe_text = redact(text, stats["redactions"])
-                safe = redact(clip(safe_text, 4000, 1000, limit=6000), stats["redactions"])
+                clipped = clip(safe_text, 4000, 1000, limit=6000)
+                if role == "user" and clipped != safe_text:
+                    clipped_users.add(short)
+                safe = redact(clipped, stats["redactions"])
                 refs[short] = Evidence(short, grade, ts, ref, safe[:200])
                 blocks.append(Block(f"[{short} {_dated(e)}] {safe}", [short]))
                 if role == "assistant":
@@ -419,7 +475,7 @@ def clean_session(
             counts["final"]["matched"] += int(final_answer in mapping)
         assert turn.ts is not None
         cleaned.append(CleanTurn(turn.kind, turn.ts, blocks))
-    return CleanSession(cleaned, refs, stats, counts)
+    return CleanSession(cleaned, refs, stats, counts, clipped_users)
 
 
 @dataclass

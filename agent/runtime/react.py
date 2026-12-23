@@ -50,6 +50,7 @@ from .context_open_history import (
 from .core_rules import CORE_SKILL_NAME
 from .agent_team import MESSAGE_ENVELOPE_START
 from .deepseek import DEEPSEEK_VISION_MODELS
+from .jobs.calendar import local_timezone_name, zone
 from .llm import LLMClient, LLMIdleTimeout, LLMOverallTimeout, LLMResponseError
 from .turn_budget import (
     TurnBudgetExceeded,
@@ -76,6 +77,7 @@ from .query_profiler import PROVIDER_PHASES_KEY, QueryProfiler
 from .session_journal import SessionWriteConflict
 from .skills import BUILTIN_SKILL_NAMES
 from .skill_provenance import context_changes, skill_scope, skill_stamp
+from .tool_execution import approval_sources
 from .tool_failure import ToolFailure
 from .tools.disclosure import (
     CALL_TOOL, DISPATCH_TOOLS, SEARCH_TOOL, loaded_result, register_dispatch_tools,
@@ -258,6 +260,7 @@ class ToolArgumentError(ValueError):
 # to stop and say what fails; at the limit the turn ends, like the same-signature circuit.
 FAILURE_STREAK_NOTICE = 3
 FAILURE_STREAK_LIMIT = 5
+DIRECT_TOOL_RESULT = "[Atomic interaction committed successfully.]"
 # Identical calls (same tool, same arguments) allowed in one turn. The last allowed one carries a warning;
 # one more ends the turn as a loop. Tools whose answer changes on its own opt out (ToolDef.repeat_guard).
 REPEATED_CALLS_PER_TURN = 3
@@ -429,8 +432,9 @@ class ReActAgent(AgentBase):
         self._turn_change_store_session: str | None = None
         self._turn_changes_ready: dict | None = None
         self.failure_threshold = max(1, failure_threshold or self._int_env("TOOL_FAILURE_THRESHOLD", 3))
-        # Failures of one tool in a row this turn, whatever its arguments (reset each turn).
-        self._failure_streaks: dict[str, int] = {}
+        # Tool -> (consecutive failed rounds, last round counted) in this turn.
+        self._failure_streaks: dict[str, tuple[int, int]] = {}
+        self._failure_round = 0
         # Runtime-owned resources are attached by the CLI entrypoints and
         # retained here so cleanup/diagnostics do not rely on dynamic attrs.
         self._sandbox: Any | None = None
@@ -2172,6 +2176,7 @@ class ReActAgent(AgentBase):
             if text:
                 self.context.add_user(f"[通知 {obs.sender}]: {text}", provenance="notification")
         user_index = len(self.context.messages)
+        skill_source = not msg.metadata.get("skip_skill_evidence")
         chat_content = msg.to_chat_content()
         storage_content = msg.to_storage_content()
         vision_event = None
@@ -2207,7 +2212,7 @@ class ReActAgent(AgentBase):
             except _vision_preprocess_error_types():
                 # The provider-facing bundle is fail-closed, but the user's
                 # original attachment placeholder remains durable and retryable.
-                self.context.add_user(storage_content)
+                self.context.add_user(storage_content, skill_source=skill_source)
                 await self.context.save_async()
                 raise
             chat_msg = Msg(
@@ -2232,7 +2237,7 @@ class ReActAgent(AgentBase):
                 "unprotected_external_images": bundle.unprotected_external_images,
             }
         canonical_content = storage_content if storage_content != chat_content else chat_content
-        self.context.add_user(canonical_content, provenance=(
+        self.context.add_user(canonical_content, skill_source=skill_source, provenance=(
             str(msg.metadata["source"]) if msg.metadata.get("source") in {
                 "session_wakeup", "command_workflow", "peer_message", "background_completion"}
             else "goal_continuation" if msg.metadata.get("goal_round") else ""
@@ -3037,7 +3042,7 @@ class ReActAgent(AgentBase):
                             request_id=cache_key,
                             session_id=session_id,
                             workspace=resolve_workspace(Path.cwd()),
-                            now=datetime.now().astimezone(),
+                            now=datetime.now(zone(local_timezone_name())),
                             active_fingerprints=active_context_fingerprints(
                                 self.context.messages
                             ),
@@ -3379,6 +3384,14 @@ class ReActAgent(AgentBase):
             }
         if name == "read_image_tiles" and not self._vision_tile_tool_enabled():
             return self._vision_tile_unavailable_result(str(tc.get("id") or ""), name)
+        if name == "ask_user_question":
+            from .conversation_move import has_move, offers_move
+            applied = self._applied_tool_schemas()
+            if has_move(args.get("questions")) and applied is not None and not offers_move(applied):
+                message = "This conversation does not offer move_to. Explicitly refresh tools when idle or start a new session."
+                return {"type": "tool_result", "id": tc["id"], "name": name, "args": {}, "output": "",
+                        "error": message, "code": "invalid_arguments", "tool_output": message,
+                        "duration_ms": 0, "error_type": "invalid_input", "recoverable": True}
         if name in {"execute_shell", "execute_python"} and ("unsandboxed" in args or "network_access" in args):
             applied = self._applied_tool_schemas()
             for option in ("unsandboxed", "network_access"):
@@ -3469,6 +3482,7 @@ class ReActAgent(AgentBase):
                     # each model-issued call distinct while preserving resume
                     # protection for the same call id.
                     invocation_id=invocation_id,
+                    model_call_id=str(tc.get("id") or ""),
                     replay=tool.replay if tool is not None else "never",
                     # A failed observation is safe to run again; answering a
                     # retry with the old failure would make a transient error
@@ -3480,6 +3494,7 @@ class ReActAgent(AgentBase):
                     if tool and (denied := await self._cached_policy_failure(tc, tool, args, claim.output)):
                         return denied
                     cached = dict(claim.output)
+                    cached.pop("approval_sources", None)
                     cached["id"] = tc["id"]
                     cached["cached"] = True
                     cached["persistent_cache"] = True
@@ -3780,6 +3795,7 @@ class ReActAgent(AgentBase):
             "artifact_ref",
             "mutation_tracking_warning",
             "execution",
+            "approval_sources",
             "request_local_placeholder",
             "_private_result",
             "_tool_disclosures",
@@ -3798,6 +3814,8 @@ class ReActAgent(AgentBase):
             try:
                 tool_phase("persisting_result")
                 stored = self._public_tool_event(event)
+                if tool is not None and tool.return_direct:
+                    stored["_return_direct"] = True
                 if source.skill_read is not None and not error:
                     stored["_skill_read"] = source.skill_read
                     if result.get("output_truncated") and result.get("fresh_output") is None:
@@ -3989,18 +4007,22 @@ class ReActAgent(AgentBase):
                 tool_signature_counts.pop(call_signatures.get(call_id, ""), None)
 
     def _note_failure_streak(self, tc: dict, event: dict, refusals: dict | None) -> None:
-        """Count one tool's failures in a row this turn; the third is flagged to the model."""
+        """Count at most one failure per tool per assistant decision."""
         name = str(tc.get("name") or "")
         if (not name or name == self.tools.ACTIVATE_GROUP_TOOL or str(tc.get("id") or "") in (refusals or {})
-                or event.get("dispatch_refused")):
+                or event.get("dispatch_refused") or event.get("not_executed")):
             return
         streaks = self._failure_streaks
         if not event.get("error") or event.get("committed_no_replay") is True:
             streaks.pop(name, None)
             return
-        streaks[name] = streaks.get(name, 0) + 1
-        if streaks[name] == FAILURE_STREAK_NOTICE:
-            event["_failure_streak"] = streaks[name]
+        count, last_round = streaks.get(name, (0, -1))
+        if last_round == self._failure_round:
+            return
+        count += 1
+        streaks[name] = (count, self._failure_round)
+        if count == FAILURE_STREAK_NOTICE:
+            event["_failure_streak"] = count
 
     def _steps_that_may_change_state(self, task_id: str) -> int:
         """Count this task's recorded steps that were not repeatable observations."""
@@ -4033,6 +4055,7 @@ class ReActAgent(AgentBase):
         the registry. ``dispatch_refusals`` are call_tool calls (or direct calls
         of deferred tools) that cannot run, with their results.
         """
+        self._failure_round += 1
         turn_tool_cache = turn_tool_cache if turn_tool_cache is not None else {}
         # Which calls entered their tool function (after policy, approval and
         # argument checks) and which returned, so an interrupted batch can
@@ -4127,6 +4150,7 @@ class ReActAgent(AgentBase):
                         "status": "completed",
                     })
                 event = dict(cached)
+                event.pop("approval_sources", None)
                 event["id"] = tc["id"]
                 event["cached"] = True
                 return event
@@ -4235,15 +4259,22 @@ class ReActAgent(AgentBase):
     ) -> None:
         """Append one call's result to history, in the model's call order."""
         tool_def = self.tools.get(str(tc.get("name") or ""))
+        receipt: dict[str, Any] | None = None
         if tool_def is not None and tool_def.return_direct and not event.get("error"):
-            context_result = "[Atomic interaction committed successfully.]"
+            context_result = DIRECT_TOOL_RESULT
         else:
             if str(tc.get("id") or "") in repeat_notice_ids:
                 event["_repeat_limit_reached"] = True
             self._note_failure_streak(tc, event, refusals)
-            context_result = self._tool_result_context(event)
+            if event.get("approval_sources"):
+                receipt = {}
+                context_result = self._tool_result_context(event, receipt=receipt)
+            else:
+                context_result = self._tool_result_context(event)
         source = event.pop("_review_source", None)
         self.context.add_tool(tc["id"], context_result, review_source=None if event.get("cached") else source)
+        if receipt:
+            self.context.messages[-1]["_tool_receipt"] = receipt
         if tc.get("name") == "plan_update" and self.memory_store is not None:
             # Only a fresh, successful call supplies the committed checklist.
             private = {} if event.get("cached") or event.get("error") else event.get("_private_result") or {}
@@ -4368,7 +4399,7 @@ class ReActAgent(AgentBase):
         }
 
     @staticmethod
-    def _tool_result_context(event: dict) -> str:
+    def _tool_result_context(event: dict, *, receipt: dict[str, Any] | None = None) -> str:
         """Make a completed tool result salient to the next model iteration.
 
         Some OpenAI-compatible models otherwise continue the assistant text
@@ -4406,9 +4437,14 @@ class ReActAgent(AgentBase):
                     },
                     ensure_ascii=False,
                 )
-        lines = [f"[Tool result: {name} | status: {status}]"]
-        if status == "success" and execution.get("pipeline_upstream") == "unverified":
-            lines[0] = f"[Tool result: {name} | status: completed | upstream: unverified]"
+        unverified = status == "success" and execution.get("pipeline_upstream") == "unverified"
+        label = "completed | upstream: unverified" if unverified else status
+        header = f"[Tool result: {name} | status: {label}]"
+        sources = approval_sources(event.get("approval_sources")) if status == "success" and not event.get("cached") else []
+        if sources:
+            header += f" [Approval source: {', '.join(sources)}]"
+        lines = [header]
+        if unverified:
             lines.append(
                 "With pipefail disabled, exit 0 can hide a failed command or test collection. "
                 "Check the producer's exit status before claiming tests passed. For tests, "
@@ -4416,11 +4452,19 @@ class ReActAgent(AgentBase):
             )
         if name == "computer_act" and isinstance(event.get("computer_receipt"), dict):
             from .computer_feedback import receipt_instruction, safe_action_receipt
-            receipt = safe_action_receipt(event["computer_receipt"])
-            lines.append("Computer receipt: " + json.dumps(receipt, ensure_ascii=False, separators=(",", ":")))
-            instruction = receipt_instruction(receipt, fresh_result=not event.get("request_local_placeholder"))
+            action = safe_action_receipt(event["computer_receipt"])
+            lines.append("Computer receipt: " + json.dumps(action, ensure_ascii=False, separators=(",", ":")))
+            instruction = receipt_instruction(action, fresh_result=not event.get("request_local_placeholder"))
             if instruction:
                 lines.append("Next step: " + instruction)
+        if sources and receipt is not None:
+            # Store only host facts and the visible output's position. This also
+            # distinguishes real file text from notices appended for the model.
+            receipt["approval_sources"] = sources
+            raw = event.get("output")
+            if isinstance(raw, str) and output.startswith(raw):
+                start = sum(len(line) + 1 for line in lines)
+                receipt["output_span"] = [start, start + len(raw)]
         lines.append(output)
         if error:
             code = str(event.get("code") or event.get("error_type") or "").strip()
@@ -4659,8 +4703,10 @@ class ReActAgent(AgentBase):
             return
         if emit_events and msg.metadata.get("submission_id") and user_index is not None:
             bind_source({"submission_id": msg.metadata["submission_id"]}, self.context.messages[user_index])
+        # The first request may never return. Commit the canonical user input
+        # before it, even for a conversation without a task journal.
+        await self.context.save_async()
         if msg.metadata.get("source") == "user_question_answer" and msg.metadata.get("question_request_id"):
-            await self.context.save_async()
             self._consumed_user_question_answers.add(str(msg.metadata["question_request_id"]))
         if emit_events and vision_event is not None:
             yield with_request(vision_event)
@@ -4685,6 +4731,7 @@ class ReActAgent(AgentBase):
         # model and FAILURE_STREAK_LIMIT end the turn.
         failure_state: dict[str, tuple[str, int]] = {}
         self._failure_streaks = {}
+        self._failure_round = 0
         failed_tool_signatures: set[str] = set()
         tool_recovery_counts: dict[str, int] = {}
         tool_recovery_total = 0
@@ -4764,6 +4811,10 @@ class ReActAgent(AgentBase):
                     self._consumed_user_question_answers.add(question_request_id)
                     self._user_question_answers.pop(question_request_id, None)
             steering = self._steering_overlays(str(request_id), take=True)
+            if steering or question_answers:
+                from .session_recall import mark_turn_ambiguous
+
+                mark_turn_ambiguous()
             transient_messages.extend(steering)
             if recovery_overlay:
                 transient_messages.append({
@@ -5307,17 +5358,22 @@ class ReActAgent(AgentBase):
                         "recoverable": True,
                     })
                     break
+            if tool_calls and task_id and self.task_store is not None and self.context.has_unsaved_messages:
+                # Commit intervening messages or a compacted prefix before adding the incomplete batch.
+                await self.context.save_async()
             append_assistant(
                 self._assistant_message("" if forced_tool else full_content, tool_calls, full_reasoning, provider_state)
             )
             if task_id and self.task_store is not None:
-                # An assistant tool_call is intentionally incomplete until its
-                # tool result is appended. Saving it here would invoke orphan
-                # cleanup and delete the call before the model can see the
-                # result on the next iteration.
-                if not tool_calls:
+                checkpoint: dict[str, Any] = {"phase": "after_llm", "iteration": step}
+                if tool_calls:
+                    # Session history accepts only complete batches. Keep this
+                    # canonical assistant in the task journal until then.
+                    checkpoint["assistant"] = self.context.messages[-1]
+                    checkpoint["saved_prefix"] = self.context.saved_prefix()
+                else:
                     await self.context.save_async()
-                await durable_io(self.task_store.checkpoint, task_id, {"phase": "after_llm", "iteration": step})
+                await durable_io(self.task_store.checkpoint, task_id, checkpoint)
 
             if full_content and not forced_tool:
                 last_text = full_content
@@ -5514,7 +5570,7 @@ class ReActAgent(AgentBase):
                         blocked_tools.add(name)
                         circuit = (name, fingerprint, count)
                         break
-                    streak = self._failure_streaks.get(name, 0)
+                    streak, _ = self._failure_streaks.get(name, (0, -1))
                     if streak >= FAILURE_STREAK_LIMIT:
                         blocked_tools.add(name)
                         circuit = (name, fingerprint, streak)

@@ -136,6 +136,10 @@ def _vector_read(
             return SourceResult("absent")
         try:
             encoded = encode_search_query(backend, query, deadline)
+        except embedder.EmbeddingUnavailable as exc:
+            if exc.reason in {"busy", "cold"}:
+                return SourceResult(exc.reason)
+            return SourceResult("error", error_category=exc.reason)
         except TimeoutError:
             raise
         except Exception:

@@ -84,8 +84,9 @@ def test_loading_worker_keeps_health_responsive_and_owns_model_exclusively(tmp_p
     state = runtime.read_state(tmp_path)
     try:
         assert runtime.request(state, "/health")["state"] == "loading"
-        with pytest.raises(embedder.EmbeddingUnavailable):
+        with pytest.raises(embedder.EmbeddingUnavailable) as failure:
             runtime.request(state, "/encode", {"texts": ["query"]})
+        assert failure.value.reason == "cold"
         other = Backend()
         assert serve(tmp_path, other) == 0
         assert other.loads == 0
@@ -103,8 +104,9 @@ def test_busy_worker_declines_without_queueing_another_model_job(worker):
     try:
         assert worker.backend.started.wait(1)
         started = time.monotonic()
-        with pytest.raises(RuntimeError, match="unavailable"):
+        with pytest.raises(embedder.EmbeddingUnavailable, match="unavailable") as failure:
             runtime.request(worker.state, "/encode", {"texts": ["another"]})
+        assert failure.value.reason == "busy"
         assert time.monotonic() - started < 0.5
         assert ["another"] not in worker.backend.calls
         with pytest.raises(embedder.EmbeddingUnavailable):
@@ -258,7 +260,8 @@ def test_encode_requests_keep_the_model_loaded(tmp_path):
         thread.join(3)
 
 
-def test_an_idle_client_lets_the_worker_go_until_a_vector_is_needed(worker, monkeypatch):
+@pytest.mark.parametrize("demand", ["query", "warmup"])
+def test_an_idle_client_lets_the_worker_go_until_a_vector_is_needed(worker, monkeypatch, demand):
     monkeypatch.setenv("ASTRA_EMBEDDING_RUNTIME_DIR", str(worker.directory))
     monkeypatch.setenv("ASTRA_CONTEXT_INDEX_EMBEDDING", "on")
     client = runtime.SharedMlxBackend()
@@ -273,12 +276,23 @@ def test_an_idle_client_lets_the_worker_go_until_a_vector_is_needed(worker, monk
         while client._state is not None and time.monotonic() < until:
             time.sleep(0.01)
         assert client._state is None and not restarts  # idle: no restart, model may unload
-        # A query finds it cold, keeps its lexical results, and wakes a background restart.
-        assert embedder.Embedder(client).encode(["query"]) is None
+        if demand == "query":
+            # A cold query keeps its lexical results and wakes a background restart.
+            assert embedder.Embedder(client).encode(["query"]) is None
+        else:
+            vectors = worker.directory / "vectors.db"
+            vectors.touch()
+            monkeypatch.setenv("ASTRA_CONTEXT_INDEX_VECTORS_DB", str(vectors))
+            monkeypatch.setattr(embedder, "_instance", embedder.Embedder(client))
+            warmup = embedder.start_warm()
+            assert warmup is not None
+            warmup.join(2)
         until = time.monotonic() + 2
         while client._state is None and time.monotonic() < until:
             time.sleep(0.01)
         assert restarts and client._state == worker.state
+        assert worker.backend.calls == [["context index warm up"]]
+        assert client.encode(["query"]) == [[5.0, 1.0]]
     finally:
         client.close()
 

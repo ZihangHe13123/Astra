@@ -4,7 +4,7 @@ import { names } from "./command-help.js";
 import { approvalPreview, approvalText, MAX_PREVIEW } from "./approval-preview.js";
 import { approvalKeys } from "./approval-keys.js";
 import { bindApprovalKeyboard } from "./approval-keyboard.js";
-import { approvalChoiceLabel, approvalChoices, completeApprovalDraft, consequenceNote, draftLabels } from "@astra/ui-core/approval-choices";
+import { approvalChoiceLabel, approvalChoices, completeApprovalDraft, consequenceNote, draftLabels, mcpDisclosure } from "@astra/ui-core/approval-choices";
 import { escapeApprovalDisplayText } from "@astra/ui-core/approval-display";
 import React, { useState } from "react";
 import { X, Check, ChevronRight, ExternalLink, LoaderCircle } from "lucide-react";
@@ -222,8 +222,9 @@ const CHANNEL_NAMES: Record<string, string> = { weixin: "微信", qq: "QQ", oneb
 export function Approval({ event, send, windowKeys = false }: { event: UIEvent; send: (c: UIEvent) => Promise<void>; windowKeys?: boolean }) {
   const [pending, setPending] = useState(false);
   const sending = React.useRef(false);
-  const hasDraft = "draft" in event;
-  const draft = event.risk !== "secret" && completeApprovalDraft(event.draft, MAX_PREVIEW) ? event.draft : undefined;
+  const mcp = mcpDisclosure(event);
+  const hasDraft = !mcp && "draft" in event;
+  const draft = hasDraft && event.risk !== "secret" && completeApprovalDraft(event.draft, MAX_PREVIEW) ? event.draft : undefined;
   const choices: string[] = hasDraft && !draft ? ["deny"] : approvalChoices(event);
   const preview = approvalPreview(event);
   const note = consequenceNote(event);
@@ -246,7 +247,7 @@ export function Approval({ event, send, windowKeys = false }: { event: UIEvent; 
   const caps = (text: string) => text.split(" ").map((key, index) => <React.Fragment key={index}>{index > 0 && " "}<kbd>{key}</kbd></React.Fragment>);
   // Escape controls *and* literal backslashes distinctly; preserve body line breaks and whitespace.
   const fieldText = (s: string) => escapeApprovalDisplayText(s.replaceAll("\\", "\\\\")).replaceAll("\u2028", "\\u{2028}").replaceAll("\u2029", "\\u{2029}");
-  return <section ref={bind} className={`approval interactive-card${note ? " consequential" : ""}`} tabIndex={0} aria-label={`需要你的许可：${preview.title}`}><span className="eyebrow">{hasDraft ? "要发出去的内容" : "需要你的许可"}{event.channel ? `：来自${CHANNEL_NAMES[event.channel] ?? event.channel}的对话` : ""}</span><h3>{preview.title}{preview.subject && <code className="approval-subject">{preview.subject}</code>}</h3>
+  return <section ref={bind} className={`approval interactive-card${note ? " consequential" : ""}`} tabIndex={0} aria-label={`需要你的许可：${preview.title}`}><span className="eyebrow">{hasDraft || mcp?.body ? "要发出去的内容" : "需要你的许可"}{event.channel ? `：来自${CHANNEL_NAMES[event.channel] ?? event.channel}的对话` : ""}</span><h3>{preview.title}{preview.subject && <code className="approval-subject">{preview.subject}</code>}</h3>
     {note && <p className="approval-consequence" role="note">{note}</p>}
     {event.kind === "computer_foreground_takeover" && event.arguments?.present_result === true &&
       <p>仅限本次操作：成功后将结果窗口保留在前台。</p>}
@@ -260,6 +261,10 @@ export function Approval({ event, send, windowKeys = false }: { event: UIEvent; 
     {preview.explanation && <p>{preview.explanationLabel}：{preview.explanation}</p>}
     {event.guard_summary ? <pre role="note">{event.guard_summary.split("\n").map(fieldText).join("\n")}</pre> : preview.summary && <p>{preview.summary}</p>}
     {preview.target && <><p className="small muted approval-label">{preview.targetLabel}</p><pre>{preview.target}</pre></>}
+    {mcp && <div className="approval-draft">
+      {mcp.body && <><strong>正文：</strong><pre className="draft-text">{mcp.body.split("\n").map(fieldText).join("\n")}</pre></>}
+      <pre>{mcp.lines.join("\n")}</pre>
+    </div>}
     <dl className="approval-facts">{preview.facts.map(fact => <React.Fragment key={fact.label}><dt>{fact.label}</dt><dd>{fact.value}</dd></React.Fragment>)}</dl>
     <details><summary>查看原始审批数据</summary><pre>{preview.details}</pre></details>
     <div className="actions">{choices.map((decision: string) => <button key={decision} data-approval-choice={decision} disabled={pending} className={decision === "once" ? "primary" : decision === "deny" ? "deny" : ""} onClick={() => decide(decision)}>{approvalChoiceLabel(decision, event)}</button>)}</div>
@@ -293,14 +298,18 @@ export function Question({ event, send }: { event: UIEvent; send: (c: UIEvent) =
     onBlurCapture={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setEditing(false); }}
     onSubmit={e => { e.preventDefault(); if (pending) return; setPending(true); setEditing(false);
       void send({ type: "user_question_response", request_id: event.request_id,
+        ...(event.move_id ? { move_id: event.move_id } : {}),
         answers: event.questions.map((q: UIEvent) => ({ id: q.id, selected: answers[q.id]?.selected || [], custom: answers[q.id]?.custom || "" })) }).catch(() => setPending(false)); }}>
     <span className="eyebrow">{event.state === "pending" ? "可稍后回答 · 工作继续进行" : "需要你的意见"}</span>
+    {event.move_id && <div className="move-question"><strong>当前项目</strong><bdi>{event.from_workspace}</bdi>
+      <p>移动后会保留历史，下一次消息使用目标项目的指令。不会自动发送消息或转移项目权限。</p></div>}
     {event.mode === "timed" && <p>可选问题；未回答不表示同意。重启或开始新任务后问题失效。</p>}
     {event.rejection && <p role="alert">{event.rejection.reason}</p>}
     {event.questions.map((q: UIEvent) => <fieldset key={q.id} disabled={pending}><legend>{q.question}</legend>
       {(q.options || []).map((o: UIEvent) => <label className="option" key={o.label}><input type={q.multi_select ? "checkbox" : "radio"} name={q.id} checked={answers[q.id]?.selected?.includes(o.label) || false}
         onChange={e => setAnswers(old => ({ ...old, [q.id]: { custom: q.multi_select ? old[q.id]?.custom : "", selected: q.multi_select ? e.target.checked ? [...(old[q.id]?.selected || []), o.label] : (old[q.id]?.selected || []).filter(x => x !== o.label) : [o.label] } }))}/>
-        <span>{o.label}{o.description && <small>{o.description}</small>}</span></label>)}
+        <span>{event.move_id ? <span className="move-question"><strong>{o.move_to ? "移动到" : "留在当前项目"}</strong>
+          {o.move_to && <bdi>{o.move_to}</bdi>}</span> : o.label}{!event.move_id && o.description && <small>{o.description}</small>}</span></label>)}
       <textarea rows={2} placeholder="也可以直接输入你的想法" value={answers[q.id]?.custom || ""} onChange={e => setAnswers(old => ({ ...old, [q.id]: { selected: q.multi_select ? old[q.id]?.selected || [] : [], custom: e.target.value } }))}/>
     </fieldset>)}<div className="actions"><button className="primary" disabled={pending}>发送答复</button><button type="button" disabled={pending} onClick={() => { setPending(true); setEditing(false); void send({ type: "user_question_cancel", request_id: event.request_id }).catch(() => setPending(false)); }}>取消</button></div>
   </form>;

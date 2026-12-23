@@ -77,3 +77,23 @@ test("background Save As has the same exact path disclosure and once-or-deny cho
   assert.deepEqual(approvalChoices(card), ["once", "deny"]);
   assert.deepEqual(approvalChoices({ ...card, arguments: { save_as_intent: { ...saveAs, filename: "" } } }), ["deny"]);
 });
+
+test("consequential MCP cards require a complete typed list and an explicit body policy", () => {
+  const card = { kind: "mcp_side_effect", consequential: "send", choices: ["once", "deny"], body_required: false,
+    arguments: {id: "1"}, arguments_complete: true, exact_arguments: [{name: "id", value: "1"}], draft: {truncated: true} };
+  assert.ok(needsApprovalDisclosure({...card, draft: undefined}));
+  const {draft: _draft, ...payment} = {...card, consequential: "pay"};
+  assert.ok(needsApprovalDisclosure(payment));
+  for (const sample of [card, payment]) {
+    assert.deepEqual(approvalChoices(sample), ["once", "deny"]);
+    assert.deepEqual(approvalChoices(sample).map(v => approvalChoiceLabel(v, sample)), ["允许一次", "拒绝"]);
+    for (const damaged of [{arguments_complete: false}, {exact_arguments: undefined}, {exact_arguments: []},
+      {exact_arguments: [{name: "id", value: 1}]}, {exact_arguments: [{name: "id", value: "not-json"}]},
+      {body_required: true}, {risk: "secret"}]) {
+      assert.deepEqual(approvalChoices({...sample, ...damaged}), ["deny"]);
+    }
+  }
+  const ordinary = {kind: "mcp_side_effect", choices: ["once", "session", "deny"], arguments_complete: false};
+  assert.deepEqual(approvalChoices(ordinary), ordinary.choices);
+  assert.equal(needsApprovalDisclosure(ordinary), false);
+});

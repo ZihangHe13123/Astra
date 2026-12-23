@@ -63,7 +63,7 @@ files. If a saved `SKILL.md` exceeds the suggested 6,000 characters,
 
 | Source | Meaning | Included in `/learn review` |
 | --- | --- | --- |
-| `auto` | A method summarized and maintained by the model | Yes |
+| `auto` | A skill the model learned or the user explicitly delegated to it | In its original workspace and platform |
 | `user` | A skill added, installed or edited on the user's behalf | No |
 | `builtin` | Packaged core rules | No |
 
@@ -73,7 +73,35 @@ another library. Ownership comes from the writer's provenance record, not a
 claim in the skill text or the directory name. Unknown ownership is protected
 as user content. `/skills` shows ownership and category.
 
-When the model reads the `SKILL.md` of a skill that is not built in, the result starts with one line that says who maintains the skill and whether the model may change it now. The model corrects an automatic skill that the learning journal still recognizes before it finishes the task, and gives you a concrete revision instead when it cannot save (for example, while learning is off); for any other skill it gives you a concrete revision instead of editing it or creating a replacement. When the model saves or changes a skill, its final reply says which skill and what changed; every automatic save is in `/learn history` and can be undone with `/learn undo`.
+A local operator can use `LearnedSkills.transfer_maintenance` to delegate
+specific installed skills by name and file digest. The model cannot grant
+itself access. Built-ins stay read-only. The transfer preserves all files,
+paths and read access. Use `/learn undo <run-id> [skill-name]` in the original
+workspace to undo a whole transfer or a single entry. Later edits block undo.
+
+| Skill | Read access | Automatic edits |
+| --- | --- | --- |
+| Delegated shared skill | Trusted workspaces using the same library, subject to local visibility | Ordinary patches and supporting file writes on the recorded OS platform |
+| Workspace-only skill, including a newly learned skill | Original workspace and platform | Original workspace and platform |
+| User or built-in skill | Existing read rules | None |
+
+The first line of a `skill_view` document identifies the maintainer. If the
+model cannot save a change, it explains what blocks it and can suggest a
+specific revision. For example, `/learn mode review` enables saving when
+learning is off. Attachments and built-ins are returned verbatim. Shared
+files must contain only reusable instructions. Keep private project facts
+and conversation excerpts out of those files. When the model corrects a
+confirmed issue, it names the skill and summarizes its changes in the final
+reply. If a skill is protected, the model should propose the change and
+leave the installed skill in place without creating a replacement.
+
+For older grants without a platform, Astra compares the original scope hash
+with the current workspace and OS. A library at `<checkout>/.astra/skills`
+can also prove a match using that Git root and the current OS. For a custom
+library with no match, an operator can repeat `transfer_maintenance` on the
+same version in the original workspace. Confirmation is logged and reversible.
+A verified ordinary edit also records the platform. Reading alone changes
+neither the grant nor the files.
 
 Skills should explain when to use a method, its steps, limitations and source.
 They are listed in the normal skill catalog and read through `skill_view` when
@@ -91,14 +119,35 @@ on another machine or version.
 /learn undo <run-id> <skill-name>
 ```
 
+In a trusted workspace with maintenance access to a shared skill,
+`/learn history` and `/learn history <run-id>` include ordinary shared edits.
+Only the workspace that wrote an edit can see its session and excerpts.
+Other workspaces see the ID, time, status, action, skill and relative file.
+Use `/learn undo <run-id>` to revert a single ordinary patch or file write.
+If the current files or ownership record have changed, undo stops.
+
+Moving a conversation preserves its full history. Skill edits can quote only
+user messages and tool results verified for the current workspace and platform.
+The session header stores fingerprints for up to three recent candidates.
+Messages without provenance in older sessions and requests replayed on retry
+or resume are skipped. Older whole-message fingerprints expire on upgrade,
+so excerpts may be sparse until new messages arrive. Existing skill change
+records remain unchanged.
+
+The granting workspace retains transfers, manual and idle reviews, merges,
+migrations and their undo records, including the reverse record for a shared
+edit. Review snapshots exclude evidence from other workspaces. Usage,
+visibility, idle review permissions and budgets stay local. A review in the
+granting workspace does not count uses in another project.
+
 If a batch independently revised A and B and B was edited again, specify A
 to undo just its revision. Later changes to the target block the undo.
 Linked revisions and merges must stay together. Use `/skills restore` to
 return a hidden skill to the active catalog.
 
 `/learn review [skill-name]` starts an ordinary conversation using the current
-model and reasoning effort. The first turn reads automatic skills and their
-sources, proposes concrete changes, and describes useful verification. It is
+model and reasoning effort. The first turn reads eligible automatic skills and their
+local sources, proposes concrete changes, and describes useful verification. It is
 read-only: the model cannot save edits or execute procedures in that turn.
 User-owned skills remain protected review targets.
 
@@ -166,7 +215,8 @@ the maintainer line. Only the original conversation can see the redacted
 quote. Other conversations of the same owner in scope see a feedback notice.
 Inaccessible sources and other owners or scopes see no flag. The foreground
 model checks relevant steps read-only, corrects model-maintained skills or
-suggests user edits. Idle review never executes or modifies a skill.
+suggests user edits. The `suggest` mode leaves files unchanged. Idle review
+never runs a skill.
 
 To dismiss a false alarm the model calls `skill_manage` with action `resolve`,
 the skill name, a verification note and the displayed `issue_id`. Only IDs
@@ -174,6 +224,40 @@ shown in this task qualify. The ID is optional for a single flag. Resolving
 does not edit the skill. Old flags disappear after a version change. If a
 frozen tool list lacks the action, refresh with `/guidance refresh --now`
 while idle or use `/skills resolve <name> <id>` manually.
+
+## Idle library maintenance (candidate build)
+
+`/learn background auto` keeps the flags and lets the reviewer rewrite,
+merge or archive model-maintained skills without individual confirmation.
+The model can make mistakes and does not test procedures. Switch back to
+`suggest` to stop maintenance while retaining flags. Changing modes or
+revoking permission invalidates decisions in flight.
+
+Check the model and destination with `/learn background`. Earlier external
+grants cover flag evidence only. When paused for `egress_scope`, running
+`/learn background allow <destination-id>` in `auto` also authorizes full
+`SKILL.md` documents, names, descriptions, attachment presence and health
+counts. Attachments, flag text, source excerpts and conversations stay local
+during maintenance. A document requiring redaction is skipped in full.
+
+After ten idle minutes, task feedback takes priority. Each scope gets at most
+one maintenance request per day for up to four skills within the shared budget.
+Only active, unpinned skills qualify. Valid flags on any file and edits to
+`SKILL.md` within 24 hours defer review. With attachments, the reviewer can
+only revise the body while preserving the description and references. The
+entire batch must validate before saving. One identifiable error pauses only
+that version. Ambiguous batch failures get priority as separate reviews.
+
+Archived skills stay on disk and immediately stop serving ordinary reads.
+The catalog updates in new conversations or after `/guidance refresh --now`
+while idle. Changes appear in a UI notice and in `/learn history <run-id>`.
+
+- `/learn undo <run-id>` restores content, provenance and visibility together.
+  Append a skill name only for an independent rewrite. Later edits block undo.
+- `/skills restore <name>` restores visibility alone. Use undo for a full merge.
+- Undoing a background change or restoring a background archive pauses the
+  affected skills. Resume with `/learn background resume <name>`. Undoing a
+  foreground save does not pause maintenance.
 
 ## Migrate an older library
 

@@ -45,7 +45,8 @@ accidental promotion of historical notes into current, authoritative memory.
 Observation matching uses the existing bounded lexical matcher, including
 Chinese terms and English identifiers. It is keyword retrieval, not semantic
 search. Conversation queries support FTS5 syntax. A plain conversation query
-may return closest matches when the word search is empty. Observation queries
+may return closest matches if word search is empty or substring search falls
+back to individual terms. Observation queries
 use plain keywords. See [Explicit session search](context-index-platforms.md#explicit-session-search).
 
 ## Historical evidence boundary

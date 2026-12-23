@@ -7,6 +7,7 @@ the stored proposals.
 from __future__ import annotations
 
 from agent.runtime.paths import state_path
+from agent.runtime.sqlite_snapshot import preview_sqlite
 from agent.runtime.sqlite_wal import enable_wal
 
 import json
@@ -90,11 +91,24 @@ class LearningStore:
         finally:
             db.close()
 
-    def mode(self) -> str:
-        with self._lock, self._connection() as db:
-            row = db.execute("SELECT value FROM learning_settings WHERE key='mode'").fetchone()
-        value = row["value"] if row else os.getenv("LEARNING_REVIEW_MODE", "review")
+    @staticmethod
+    def _read_mode(db: sqlite3.Connection | None) -> str:
+        row = db.execute("SELECT value FROM learning_settings WHERE key='mode'").fetchone() if db else None
+        value = row[0] if row else os.getenv("LEARNING_REVIEW_MODE", "review")
         return value if value in LEARNING_MODES else "review"
+
+    @staticmethod
+    def preview_mode(path: Path) -> str:
+        """Check an uninitialized store without creating a database or SQLite sidecars."""
+        with preview_sqlite(path.absolute()) as db:
+            return LearningStore._read_mode(db)
+
+    def mode(self, *, preview: bool = False) -> str:
+        with self._lock:
+            if preview:
+                return self.preview_mode(self.path)
+            with self._connection() as db:
+                return self._read_mode(db)
 
     def review_since(self) -> str:
         """A new learning period never takes evidence from a disabled period."""

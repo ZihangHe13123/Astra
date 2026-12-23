@@ -217,6 +217,8 @@ class TaskStore:
                 """
             )
             db.execute("BEGIN IMMEDIATE")
+            if "model_call_id" not in {row["name"] for row in db.execute("PRAGMA table_info(steps)")}:
+                db.execute("ALTER TABLE steps ADD COLUMN model_call_id TEXT")
             goal_columns = {row["name"] for row in db.execute("PRAGMA table_info(session_goals)")}
             for name, default in (("checks_json", "[]"), ("workspace", ""), ("check_receipts_json", "[]"), ("check_token", "")):
                 if name not in goal_columns:
@@ -343,6 +345,7 @@ class TaskStore:
         invocation_id: str | None = None,
         replay: str = "never",
         rerun_failed: bool = False,
+        model_call_id: str | None = None,
     ) -> ToolClaim:
         """Claim one tool step.
 
@@ -381,8 +384,8 @@ class TaskStore:
                     now = _now()
                     db.execute(
                         """UPDATE steps SET status='running', attempt=attempt+1,
-                           error='', finished_at=NULL, started_at=? WHERE id=?""",
-                        (now, step["id"]),
+                           error='', finished_at=NULL, started_at=?, model_call_id=? WHERE id=?""",
+                        (now, model_call_id, step["id"]),
                     )
                     replay_step_id = str(step["id"])
                     replay_attempt = int(step.get("attempt") or 1) + 1
@@ -409,9 +412,9 @@ class TaskStore:
                 ).fetchone()[0])
                 db.execute(
                     """INSERT INTO steps
-                       (id, run_id, step_key, ordinal, kind, name, risk, status, input_hash, input_json, started_at)
-                       VALUES (?, ?, ?, ?, 'tool', ?, ?, 'running', ?, ?, ?)""",
-                    (step_id, run_id, step_key, ordinal, name, risk, input_hash, payload, now),
+                       (id, run_id, step_key, ordinal, kind, name, risk, status, input_hash, input_json, started_at, model_call_id)
+                       VALUES (?, ?, ?, ?, 'tool', ?, ?, 'running', ?, ?, ?, ?)""",
+                    (step_id, run_id, step_key, ordinal, name, risk, input_hash, payload, now, model_call_id),
                 )
                 event_kind = "step_started"
                 event_key = f"step:{step_id}:started"
@@ -490,8 +493,11 @@ class TaskStore:
                 "UPDATE task_runs SET checkpoint_json=?, updated_at=? WHERE id=?",
                 (_json(data), now, run_id),
             )
+        # The replay payload belongs only to the replaceable checkpoint, not
+        # the event log (which would retain reasoning after a successful turn).
+        event = {k: v for k, v in data.items() if k not in {"assistant", "saved_prefix"}}
         self.append_event(run_id, f"checkpoint:{data.get('iteration', 0)}:{data.get('phase', '')}",
-                          "checkpoint", data)
+                          "checkpoint", event)
 
     def finish_run(self, run_id: str, status: str, error: str = "") -> None:
         now = _now()

@@ -240,7 +240,7 @@ def test_model_selection_and_external_grant_are_independent_of_memory_and_wiki(c
 
     h = case
     assert "no_model" in command(h, "suggest")
-    assert command(h, "auto", fail=True)
+    assert command(h, "on", fail=True)
     prefs.save_consolidation_model(DS)
     prefs.allow_consolidation_egress(choose(h.book.state()).status.destination_id)
     h.on()
@@ -659,7 +659,7 @@ def test_real_backend_manages_modes_without_editing_the_catalog_or_using_a_model
         assert "0/2" in send("/learn background budget 2 1.5")["output"]
         assert "suggest (paused)" in send("/learn mode off")["output"]
         assert "suggest" in send("/learn mode review")["output"]
-        assert send("/learn background auto")["error"]
+        assert "复盘 auto" in send("/learn background auto")["output"]
         assert "复盘 off" in send("/learn background off")["output"]
         assert not any(e["type"] == "task_started" for e in seen)
     finally:

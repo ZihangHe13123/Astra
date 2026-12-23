@@ -27,6 +27,7 @@ from .harness import (
     RequestRecorder,
     build_agent,
     evaluate_conversation,
+    iteration_limit,
     run_turn,
     start_new_session,
 )
@@ -146,6 +147,10 @@ async def _live_scenario(
     finally:
         bundle.close()
     result = evaluate_conversation(world, turns, recorder.requests, mode)
+    result["iteration_budget_hits"] = [
+        turn.id or f"{scenario.id}/turn-{index}" for index, (turn, outcome) in enumerate(turns, 1)
+        if "iteration_budget" in outcome["errors"]
+    ]
     by_id = {turn.id: turn for turn, _outcome in turns if turn.is_probe}
     for probe in result["probes"]:
         probe["answer"] = score_answer(by_id[probe["id"]].live, probe["reply"], world.archive_dates)
@@ -217,12 +222,13 @@ def run_live(
     state_root: Path,
     *,
     model_key: str | None = None,
-    max_iterations: int = 8,
+    max_iterations: int | None = None,
     include_write_path: bool = True,
     migrate_core: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     config, resolved = resolve_live_config(model_key)
+    max_iterations = iteration_limit(max_iterations)
     return asyncio.run(_run_live(
         fixture, modes, Path(state_root).resolve(), config, resolved,
         max_iterations=max_iterations, include_write_path=include_write_path, migrate_core=migrate_core, progress=progress,
@@ -247,7 +253,8 @@ async def _run_live(
 
     client = LLMClient(config)
     now = datetime.now().astimezone()
-    report: dict[str, Any] = {"model": model, "migrate_core": migrate_core, "modes": {}, "isolation": {"violations": []}}
+    report: dict[str, Any] = {"model": model, "max_iterations": max_iterations, "migrate_core": migrate_core,
+                              "modes": {}, "isolation": {"violations": []}}
     for mode in modes:
         scenarios: list[dict[str, Any]] = []
         write_path: list[dict[str, Any]] = []
@@ -271,7 +278,14 @@ async def _run_live(
             if progress is not None:
                 progress(f"[live/{mode}] {job.id}")
         probes = [probe for scenario in scenarios for probe in scenario["probes"]]
+        hits = [hit for scenario in scenarios for hit in scenario["iteration_budget_hits"]]
+        for item in write_path:
+            hits.extend(f"{item['id']}/teach-{i}" for i, turn in enumerate(item["teach"], 1)
+                        if "iteration_budget" in turn["errors"])
+            if "iteration_budget" in item["errors"]:
+                hits.append(item["id"])
         report["modes"][mode] = {
+            "iteration_budget_hits": hits,
             "summary": summarize_mode(scenarios),
             "answers": _answer_summary(probes),
             "write_path": {

@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import math
 from pathlib import Path
 import sqlite3
+import struct
 import threading
 import time
 from types import SimpleNamespace
@@ -169,16 +170,17 @@ def test_full_semantic_selection_reuses_immutable_snapshot(archive, monkeypatch,
     from agent.runtime.context_index import semantic_reader
 
     path = archive.session if source == "session" else archive.memory.path
-    rows, matrix = read_snapshot(archive.vectors, source, path)
+    rows, matrix, cached = read_snapshot(archive.vectors, source, path, with_norms=True)
     original = semantic_reader.vector_search
     seen = []
 
-    def search(query, selected, ids, *, k, include_nonpositive=False):
+    def search(query, selected, ids, *, k, norms, include_nonpositive=False):
         seen.append(True)
         assert ids == [row[0] for row in rows]
         assert np.shares_memory(selected, matrix)
         assert not selected.flags.writeable
-        return original(query, selected, ids, k=k, include_nonpositive=include_nonpositive)
+        assert norms is cached and not norms.flags.writeable
+        return original(query, selected, ids, k=k, norms=norms, include_nonpositive=include_nonpositive)
 
     monkeypatch.setattr(semantic_reader, "vector_search", search)
     assert [item.private_text for item in recommend(archive, source).relevance] == [TEXT]
@@ -226,6 +228,10 @@ def test_partial_semantic_selection_keeps_vector_ids_and_time_scope(archive, mon
         )
         ids_by_text = dict(db.execute("SELECT content, CAST(id AS TEXT) FROM messages"))
     rebuild_source(archive.session, archive.vectors, "session", backend=archive.encoder)
+    # Unequal magnitudes expose a norm taken from the wrong row after filtering.
+    with sqlite3.connect(archive.vectors) as db:
+        db.executemany("UPDATE context_memory_vectors SET vec=? WHERE source='session' AND item_id=?",
+                       [(struct.pack("<2f", float(key) + 1, 0), key) for key in ids_by_text.values()])
     plan = plan_query(QUERY, NOW)
     if filter_kind == "window":
         plan = replace(plan, time_start=NOW.timestamp() - 90, time_end=NOW.timestamp() - 45)
@@ -239,10 +245,13 @@ def test_partial_semantic_selection_keeps_vector_ids_and_time_scope(archive, mon
     original = semantic_reader.vector_search
     seen = []
 
-    def search(query, matrix, ids, *, k, include_nonpositive=False):
+    def search(query, matrix, ids, *, k, norms, include_nonpositive=False):
         seen.append(True)
         assert set(ids) == expected_ids and matrix.shape[0] == len(expected_ids)
-        return original(query, matrix, ids, k=k, include_nonpositive=include_nonpositive)
+        assert len(norms) == len(expected_ids)
+        hits = original(query, matrix, ids, k=k, norms=norms, include_nonpositive=include_nonpositive)
+        assert hits == original(query, matrix, ids, k=k, include_nonpositive=include_nonpositive)
+        return hits
 
     monkeypatch.setattr(semantic_reader, "vector_search", search)
     result = recommend(archive, "session", plan=plan)
@@ -308,6 +317,66 @@ def test_cold_backend_preserves_lexical_results_and_never_loads(archive, monkeyp
     broker = create_context_index_broker(SimpleNamespace(mode="session", char_budget=900), Path.cwd())
     pack = asyncio.run(broker.build("下班后发邮件", "cold", "current", WORKSPACE, NOW, frozenset()))
     assert pack.rows and TEXT in pack.rendered
+    assert broker.last_trace is not None
+    assert broker.last_trace.semantic_status["session"] == "cold"
+
+
+@pytest.mark.parametrize("outcome", ["busy", "cold", "timeout", "encode_error"])
+def test_encoding_outcome_is_shared_and_does_not_replace_text_results(archive, monkeypatch, outcome):
+    from agent.cli.context_index_preferences import ContextIndexPreferences
+    from agent.runtime.context_index.diagnostics import trace_metadata
+
+    calls = []
+
+    class Backend:
+        def load(self):
+            pytest.fail("no query-time model load")
+
+        def encode(self, texts):
+            calls.append(texts)
+            if outcome == "timeout":
+                raise TimeoutError("private backend timeout")
+            if outcome == "cold":
+                raise embedder.EmbeddingUnavailable("private model state", reason="cold")
+            raise RuntimeError("private backend failure")
+
+    client = embedder.Embedder(Backend())
+    monkeypatch.setattr(embedder, "ready_embedder", lambda: client)
+    monkeypatch.setenv("ASTRA_CONTEXT_INDEX_SOURCE_MS", "2000")
+    broker = create_context_index_broker(ContextIndexPreferences("session"), Path.cwd())
+    if outcome == "busy":
+        client._encode_lock.acquire()
+    try:
+        pack = asyncio.run(broker.build("下班后发邮件", "q", "current", WORKSPACE, NOW,
+                                        frozenset(), memory_path=archive.memory.path))
+    finally:
+        if outcome == "busy":
+            client._encode_lock.release()
+    expected = "error" if outcome == "encode_error" else outcome
+    assert pack.rows and TEXT in pack.rendered
+    assert len(calls) == (0 if outcome == "busy" else 1)
+    assert broker.last_trace is not None
+    trace = trace_metadata(broker.last_trace)
+    assert trace["semantic_status"] == {"session": expected, "memory": expected}
+    if outcome == "encode_error":
+        assert trace["semantic_errors"] == {"session": "encode_error", "memory": "encode_error"}
+    assert f"Semantic session: {expected}" in broker.format_last_trace()
+    assert "private" not in str(trace) + broker.format_last_trace()
+
+
+def test_expired_snapshot_reader_does_not_start_a_new_encoding(archive):
+    reader = SemanticReader(archive.session, archive.vectors)
+    expired = QueryEmbedding(QUERY, budget_seconds=0)
+    token = current_embedding.set(expired)
+    try:
+        result = reader.recommend("session", archive.session, plan_query(QUERY, NOW), WORKSPACE, "", frozenset())
+    finally:
+        current_embedding.reset(token)
+    assert not archive.encoder.calls
+    assert result.availability == "timeout" and result.error_category == "source_timeout"
+    assert expired.get() is None
+    assert recommend(archive, "session").relevance
+    assert archive.encoder.calls == [(QUERY,)]
 
 
 def test_slow_semantics_cannot_discard_completed_lexical_results(archive, monkeypatch):

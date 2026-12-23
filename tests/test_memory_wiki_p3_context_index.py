@@ -3,9 +3,11 @@
 import asyncio
 from contextlib import closing
 from dataclasses import replace
+import os
 from datetime import datetime, timezone
 import sqlite3
 from time import perf_counter
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -34,7 +36,7 @@ WS = WorkspaceIdentity("/synthetic/project", "/synthetic/project", "cobalt")
 CONFIG = RetrievalConfig("wiki-test", 0.2, "rrf", 0.7, 0.0)
 
 
-def make_broker(h, workspace=WS, *, query="cobalt project evidence", events=None, semantic_reader=None):
+def make_broker(h, workspace=WS, *, query="cobalt project evidence", events=None, semantic_reader=None, zone=timezone.utc):
     broker = ContextIndexBroker(
         "all", 2000, SessionRecommendationSource(h.archive), ActivityRecommendationReader(h.root / "absent.db"),
         source_deadline_seconds=2, semantic_reader=semantic_reader,
@@ -42,7 +44,7 @@ def make_broker(h, workspace=WS, *, query="cobalt project evidence", events=None
     if events is not None:
         broker.set_feedback_sink(events.append)
     pack = asyncio.run(broker.build(
-        query, "request", "active", workspace, datetime.fromtimestamp(h.now, timezone.utc), frozenset(),
+        query, "request", "active", workspace, datetime.fromtimestamp(h.now, zone), frozenset(),
         memory_path=h.memory.path,
     ))
     return broker, pack
@@ -346,3 +348,108 @@ def test_page_vectors_do_not_displace_memory_at_the_archive_limit(wiki_home, mon
     assert rebuilt == {"encoded": 2, "pending": 0, "removed": 0, "retained": 4}
     assert recommend() == before
     assert len(recommend(pages_only=True)) == 2
+
+
+def test_recall_and_day_filter_use_local_source_day(wiki_home, monkeypatch):
+    from agent.runtime import memory_records
+
+    h = wiki_home
+    monkeypatch.setenv("AGENT_TIMEZONE", "Asia/Shanghai")
+    monkeypatch.setattr(memory_records, "_now", lambda: "2024-03-10T16:30:00+00:00")
+    record = h.memory.add_record(kind="observation", content="Cobalt project evidence confirms star charts",
+                                 valid_from="2024-02-25", last_confirmed_at="2024-03-05T18:30:00Z")
+    _, pack = make_broker(h)
+    [row] = [r for r in pack.rows if r.memory_id == record.record_id]
+    [line] = [line for line in pack.rendered.splitlines() if row.handle in line]
+    assert "2024-03-06" in line and "2024-03-11" not in line and "page saved" not in line
+    _, match = make_broker(h, zone=ZoneInfo("Asia/Shanghai"), query="2024-03-06 cobalt project evidence")
+    assert any(r.memory_id == record.record_id for r in match.rows)
+    _, miss = make_broker(h, zone=ZoneInfo("Asia/Shanghai"), query="2024-03-11 cobalt project evidence")
+    assert not any(r.memory_id == record.record_id for r in miss.rows)
+
+
+@pytest.mark.parametrize("foreground", [False, True], ids=["late-csv-proposal", "weixin-correction"])
+def test_memory_source_and_page_save_dates_across_real_reads(wiki_home, monkeypatch, foreground):
+    from wiki_p2_support import msg
+    from agent.channels.router import active_channel
+    from agent.runtime import memory_records, memory_proposals
+    from agent.runtime.session_recall import SessionRecall, hide_turn_messages, restore_turn_messages, turn_messages
+    from agent.runtime.tools.memory import register_memory_tools
+
+    h = wiki_home
+    monkeypatch.setenv("AGENT_TIMEZONE", "Asia/Shanghai")
+
+    def at(day):
+        return datetime(2026, 12, day, 4, tzinfo=timezone.utc)
+
+    source_day, saved_day, cited_day = (20, 20, 11) if foreground else (3, 19, 15)
+    session = "weixin_date" if foreground else "desktop_date"
+    registry = ToolRegistry()
+    register_memory_tools(registry, h.memory, session_id=lambda: session, workspace_key=lambda: WS.key)
+    h.now = at(16).timestamp()
+    monkeypatch.setattr(memory_records, "_now", at(16).isoformat)
+    wiki = "Cobalt export format is CSV" if foreground else "Cobalt export format is JSON Lines"
+    h.session(messages=[msg("user", wiki, at(cited_day).timestamp()), msg("assistant", "OK", at(cited_day).timestamp() + 1)])
+    for path in h.directory.rglob("*"):
+        if path.is_file():
+            os.utime(path, (h.now - 7200, h.now - 7200))
+
+    def answer(request, packet):
+        reply = h.answer(request, packet)
+        if "claims" in reply:
+            reply["claims"][0].update(subject="Export format", text=wiki)
+        else:
+            op = reply["operations"][0]
+            op.update(title="Cobalt export format guide", summary="Project format decisions")
+            op["current"][0]["text"] = wiki
+        return reply
+
+    h.on()
+    h.handler = answer
+    h.run(manual=True)
+    [page] = h.writer.storage.pages()
+    monkeypatch.setattr(memory_records, "_now", at(saved_day).isoformat)
+    text = "Cobalt export format is JSON Lines" if foreground else "Cobalt export format is CSV"
+    with closing(SessionRecall(h.archive)) as sr:
+        sr.init_db()
+        sid = sr.get_or_create_session(session, workspace_key=WS.key, workspace_root=WS.root)
+        original = "请更正，这个项目改导出 JSON Lines。" if foreground else "导出文件用 CSV。"
+        mid = sr.log_message(sid, "user", original, timestamp=at(source_day).timestamp())
+        args = dict(action="remember", kind="observation", scope="global", summary=text, content=text, standing="notes")
+        if foreground:
+            token = hide_turn_messages(turn_messages(sr, mid))
+            channel = active_channel.set("weixin")
+            try:
+                assert not tool(registry, "memory", **args)["error"]
+            finally:
+                active_channel.reset(channel)
+                restore_turn_messages(token)
+        else:
+            ref = dict(message_id=mid, session=sid, role="user", at=at(3).isoformat())
+            h.memory.record_store.add_proposals([(args, [ref])], model="fixture")
+            [proposal] = h.memory.record_store.proposals()
+            memory_proposals.accept_proposal(h.memory, proposal, archive=h.archive)
+    [record] = h.memory.record_store.list_records(status="active")
+    h.now = at(22).timestamp()
+    _, pack = make_broker(h, query="Cobalt export format")
+    assert any(r.memory_id == record.record_id for r in pack.rows), pack.rendered
+    [note] = [r for r in pack.rows if r.memory_id == record.record_id]
+    [wiki_row] = [r for r in pack.rows if r.wiki_page]
+    [line] = [s for s in pack.rendered.splitlines() if note.handle in s]
+    assert "page saved" not in line
+    assert any(wiki_row.handle in s and "page saved 2026-12-16" in s for s in pack.rendered.splitlines())
+    for block in (line, h.memory.standing_block()[0], h.memory.memory_index(),
+                  tool(registry, "memory", action="list")["output"],
+                  tool(registry, "memory", action="search", query="Cobalt export format")["output"]):
+        [found] = [s for s in block.splitlines() if text in s]
+        assert f"2026-12-{source_day:02d}" in found
+    detail = tool(registry, "memory", action="read", memory_id=record.record_id)["output"]
+    assert f"Saved 2026-12-{saved_day}" in detail and "unknown" not in detail
+    if foreground:
+        assert record.source_message_id == f"turn-archive:{mid}" and record.metadata["turn_receipt"]
+        assert f"Saved during session {session}, turn at message {mid}" in detail
+        assert "Latest cited" not in detail
+    else:
+        assert f"Latest cited user message: 2026-12-03. First source: session {sid}, message {mid}" in detail
+    view = tool(registry, "memory", action="read", memory_id="p1")["output"]
+    assert page.content.strip() in view and f"user 2026-12-{cited_day}" in view

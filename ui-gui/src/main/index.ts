@@ -8,7 +8,8 @@ import { basename, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 import { PERSONAL_SESSION, channelSessionLabel, type CreateSessionOptions, type DesktopEvent, type Preferences } from "../bridge.js";
-import type { SessionState } from "@astra/ui-core/session-state";
+import type { SessionState, UIEvent } from "@astra/ui-core/session-state";
+import { ConversationMoves, verifyFolders, type Transfer } from "./conversation-move.js";
 import { Runtime } from "./runtime.js";
 import { ChannelHost, type HostedBackend } from "./channel-host.js";
 import { projectFolder } from "./conversation-folder.js";
@@ -63,7 +64,7 @@ const previewRequests = new Map<string, AbortController>();
 let desktopLease: { close(): Promise<void> } | undefined;
 let queries = new QueryClient(root, python);
 const appshot = new DesktopAppshot(() => active,
-  id => process.env.ASTRA_GUI_DISABLE_APPSHOT !== "1" && !!runtimes.get(id) && runtimes.get(id)?.state.status !== "disconnected",
+  id => process.env.ASTRA_GUI_DISABLE_APPSHOT !== "1" && !!runtimes.get(id) && !runtimes.get(id)?.isClosing && runtimes.get(id)?.state.status !== "disconnected",
   (id, event) => runtimes.get(id)?.accept(event));
 appshot.client.on("change", () => broadcast({ appshot: { connection: appshot.client.state.connection, enabled: appshot.client.state.enabled } }));
 const selectedFiles = new Set<string>();
@@ -165,7 +166,7 @@ function phoneState(state: SessionState): SessionState {
 function broadcast(event: DesktopEvent) {
   if ("locatePersonal" in event || ("event" in event && event.event.type === "job_notification" && event.event.personal_result)) {
     // Local notification and navigation only. The personal message itself syncs normally.
-  } else if ("opened" in event) phone.publish({ opened: phoneState(event.opened) });
+  } else if ("opened" in event) phone.publish({ ...event, opened: phoneState(event.opened) });
   else if ("event" in event && event.event.type === "approval_shadow_status")
     phone.publish({ ...event, event: { type: "approval_shadow_status", message: "", error: "" } });
   else phone.publish(event);
@@ -217,7 +218,8 @@ register("bootstrap", () => {
     ...(target ? { locatePersonal: target } : {}), ...(notice ? { notice } : {}) };
 });
 /** Opens a session or a fresh draft. The window's call selects it; a phone's call leaves the window's selection alone. */
-function openSession(options: CreateSessionOptions = {}, select = true): SessionState | { missingWorkspace: string } {
+type StagedOpen = { guard: Transfer; runtime?: Runtime; published?: boolean };
+function openSession(options: CreateSessionOptions = {}, select = true, staged?: StagedOpen): SessionState | { missingWorkspace: string } {
   if (!options || typeof options !== "object") throw new Error("Invalid session options");
   if (wiping) throw new Error("正在清除数据，请稍候。");
   if (channelSessionLabel(options.session)) throw new Error("这是微信/QQ 对话，只能在对应渠道里回复；可以在桌面只读查看历史");
@@ -241,7 +243,7 @@ function openSession(options: CreateSessionOptions = {}, select = true): Session
   }
   const name = options.session || `session_${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}_${randomUUID().slice(0, 8)}`;
   if (!/^[\p{L}\p{N}_.-]+$/u.test(name) || [".", ".."].includes(name) || name.length > 200) throw new Error("Invalid session name");
-  if (sessionOperations.has(`${mode}:${name}`)) throw new Error("该会话的操作尚未完成，请稍后再打开。");
+  if (!staged && sessionOperations.has(`${mode}:${name}`)) throw new Error("该会话的操作尚未完成，请稍后再打开。");
   if (name === PERSONAL_SESSION && mode === "work") {
     // One owner: the background host. Opening it again would start a second writer on the same conversation.
     if (!personal) throw new Error("个人对话还没有启动，请稍候。");
@@ -250,21 +252,28 @@ function openSession(options: CreateSessionOptions = {}, select = true): Session
   }
   const existing = [...runtimes.values()].find(r => r.state.session === name && r.state.mode === mode && r.state.status !== "disconnected");
   if (existing) {
+    if (staged) throw new Error("同名会话已被打开，未接管它的写入权限。");
     if (existing.isClosing) throw new Error("会话正在关闭，请稍后再打开。");
     if (select) active = existing.id;
     return existing.state;
   }
   const rt = new Runtime(root, python, work, mode === "work" ? name : `gui_${randomUUID().replaceAll("-", "")}`, mode,
-    (r, event) => { broadcast({ runtime: r.id, revision: r.state.revision, event }); appshot.handle(r.id, event);
+    (r, event) => {
+      if (staged && !staged.published) return;
+      if (event.type === "conversation_move") { moves.observe(r, event); return; }
+      broadcast({ runtime: r.id, revision: r.state.revision, event }); appshot.handle(r.id, event);
+      moves.observe(r, event);
       notify(attention.session(r.id, "", r.state.busy, event));
       if (event.type === "backend_hello") voiceRoutes.delete(r.id);
       if (event.type === "gui_ready") appshot.update(); },
-    moveFrom === undefined ? undefined : { ASTRA_CONVERSATION_MOVE_FROM: resolve(moveFrom) });
+    { ...(moveFrom === undefined ? {} : { ASTRA_CONVERSATION_MOVE_FROM: resolve(moveFrom) }),
+      ...(staged ? { ASTRA_CONVERSATION_MOVE_GUARD: JSON.stringify(staged.guard) } : {}) });
   // Special modes enter their separate namespace after the Work backend is ready.
   if (mode !== "work") rt.initialModeSession = name;
   // The backend reads what it is allowed to on its own; the page it names is only drawn here, in isolation.
   rt.pageSnapshot = (path, options) => snapshots.capture(path, options);
   rt.state.isDraft = !options.session && mode === "work";
+  if (staged) { staged.runtime = rt; return rt.state; }
   runtimes.set(rt.id, rt);
   if (select) { active = rt.id; appshot.update(); }
   // Opened for a phone or the personal thread: the window learns of it here, not from its own call.
@@ -291,12 +300,19 @@ function forgetRuntime(rt: Runtime) {
 async function closeSession(id: unknown) {
   const rt = runtime(id);
   if (rt.state.personal) throw new Error("个人对话一直开着，不能关闭。");
+  if (sessionOperations.has(rt.state.mode + ":" + rt.state.session)) throw new Error("会话操作尚未完成。");
   if (hasOngoingWork(rt.state)) throw new Error("该会话仍有任务或提醒，请先停止后再关闭。");
   await rt.close(); forgetRuntime(rt);
 }
 register("close", closeSession);
 register("send", async (id, value) => {
-  const rt = runtime(id); const command = checkedCommand(value);
+  const rt = runtime(id);
+  if (value?.type === "gui_move_action") {
+    if (!["cancel", "move", "recover"].includes(value.action)) throw new Error("无效的移动操作。");
+    return moves.act(rt, value.move_id, value.action);
+  }
+  const command = checkedCommand(value);
+  moves.sending(rt, command as UIEvent);
   if (command.type === "image") authorizedFile(id, command.path);
   clipboardFiles.sent(command);
   await routeVoice(rt, command, "mac");
@@ -484,6 +500,45 @@ async function runData(action: unknown, confirmation?: unknown, browserData?: un
 }
 register("data", runData);
 const sessionOperations = new Set<string>();
+const moves = new ConversationMoves<Runtime>({
+  operations: sessionOperations,
+  owns: rt => !wiping && !quitting && !leaseLost && runtimes.get(rt.id) === rt,
+  async recordedFolder(session) {
+    const rows: import("../bridge.js").SessionEntry[] = await queries.query("sessions", {});
+    const row = rows.find(s => s.mode === "work" && s.name === session);
+    if (row?.workspace_source !== "recorded" || !row.workspace) throw new Error("找不到已保存的会话目录。");
+    return row.workspace;
+  },
+  async reopen(old, guard) {
+    const staged: StagedOpen = { guard };
+    openSession({ session: guard.session, mode: "work", workspace: guard.workspace,
+      ...(guard.recover ? {} : { moveFrom: guard.from_workspace }) }, false, staged);
+    const rt = staged.runtime;
+    if (!rt) throw new Error("目标目录已无法打开。");
+    try {
+      await rt.waitForRestore(guard);
+      verifyFolders(guard, guard.recover ? guard.workspace : undefined);
+      if (rt.state.status !== "ready" || !rt.hasChild || rt.state.branchId !== guard.branch_id
+          || rt.state.session !== guard.session || rt.state.workspace !== guard.workspace
+          || !this.owns(old) || rt.generation !== 1) throw new Error("会话恢复时发生变化。");
+    } catch (error) {
+      await rt.close();
+      throw error;
+    }
+    staged.published = true;
+    runtimes.set(rt.id, rt);
+    if (active === old.id) {
+      active = rt.id; workspace = guard.workspace;
+      preferences.lastSession = { mode: "work", session: guard.session, workspace };
+    }
+    preferences.workspaces["work:" + guard.session] = guard.workspace;
+    if (!preferences.projects.includes(guard.workspace)) preferences.projects.push(guard.workspace);
+    savePreferences();
+    const moveNotice = guard.recover ? "已按保存记录重新打开对话。" : "已移到 " + basename(guard.workspace) + "，发消息继续";
+    broadcast({ opened: rt.state, replaces: old.id, moveNotice });
+    forgetRuntime(old); appshot.update(); broadcast({ refresh: true });
+  },
+});
 async function runSessionAction(action: any, entry: any) {
   if (!["export", "delete"].includes(action) || !entry || typeof entry !== "object") throw new Error("Invalid session action");
   const name = checkedString(entry.name, "session", 200);
@@ -544,6 +599,7 @@ async function phoneInvoke(device: string, method: PhoneInvokeMethod, args: any[
   if (method === "close") { phoneAudit(device, { method, runtime: String(args[0]) }); return closeSession(args[0]); }
   if (method === "deleteSession") { phoneAudit(device, { method, session: args[0]?.name, mode: args[0]?.mode }); return runSessionAction("delete", args[0]); }
   const rt = runtime(args[0]); const command = checkedCommand(args[1]);
+  moves.sending(rt, command as UIEvent);
   if (command.type === "command") {
     const text = command.cmd.trim().toLowerCase();
     const ordinaryTier = /^\/approval(?:\s+(?:manual|auto|yolo|status))?$/.test(text);

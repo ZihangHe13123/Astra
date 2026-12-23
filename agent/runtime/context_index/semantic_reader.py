@@ -66,10 +66,10 @@ class SemanticReader:
         try:
             with observe_stage(stages, "snapshot"):
                 if deadline is None:
-                    rows, matrix = read_snapshot(self.vector_path, source, path)
+                    rows, matrix, norms = read_snapshot(self.vector_path, source, path, with_norms=True)
                 else:
-                    rows, matrix = read_snapshot(
-                        self.vector_path, source, path, deadline_ms=remaining_read_ms(deadline),
+                    rows, matrix, norms = read_snapshot(
+                        self.vector_path, source, path, with_norms=True, deadline_ms=remaining_read_ms(deadline),
                         cancelled=lambda: time.perf_counter() >= deadline,
                     )
             if not rows:
@@ -90,9 +90,13 @@ class SemanticReader:
                 if query is None:
                     return SourceResult("cold")
                 with observe_stage(stages, "encode"):
-                    encoded = query.get()
+                    encoded, reason = query.result()
                 if encoded is None:
-                    return SourceResult("cold")
+                    if reason == "timeout":
+                        return SourceResult("timeout", error_category="source_timeout")
+                    if reason == "encode_error":
+                        return SourceResult("error", error_category=reason)
+                    return SourceResult(reason)
             if config.fusion == "score":
                 vector_scores = {}
             # Drop out-of-window vectors before top-k; later canonical checks also
@@ -103,12 +107,12 @@ class SemanticReader:
             with observe_stage(stages, "search"):
                 # The ordered filter selects every row on ordinary unbounded
                 # recall. Reuse the immutable snapshot instead of copying it.
-                subset = matrix if len(indices) == len(rows) else matrix[indices]
+                if len(indices) != len(rows):
+                    matrix, norms = matrix[indices], norms[indices]
                 metadata = {rows[i][0]: rows[i][1] for i in indices}
-                if vector_scores is None:
-                    hits = vector_search(encoded, subset, list(metadata), k=len(metadata))
-                else:
-                    hits = vector_search(encoded, subset, list(metadata), k=len(metadata), include_nonpositive=True)
+                hits = vector_search(encoded, matrix, list(metadata), k=len(metadata), norms=norms,
+                                     include_nonpositive=vector_scores is not None)
+                if vector_scores is not None:
                     vector_scores.update((key, (metadata[key], similarity)) for key, similarity in hits)
             hits = [(key, score) for key, score in hits if score >= config.minimum_similarity]
             lexical = LexicalQuery.from_text(plan.query, use_switches=True)
@@ -152,7 +156,7 @@ class SemanticReader:
                 if time.perf_counter() >= until:
                     break
                 batch = hits[offset:offset + 64]
-                sql = reader._base_select("0", has_workspace_key="workspace_key" in columns).format(from_clause="messages m")
+                sql = reader._base_select("0", columns=columns).format(from_clause="messages m")
                 rows = db.execute(sql + " WHERE m.id IN (" + ",".join("?" for _ in batch) + ") "
                                   "AND m.role IN ('user', 'assistant') " + guards,
                                   [key for key, _ in batch]).fetchall()

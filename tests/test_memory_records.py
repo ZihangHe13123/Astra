@@ -8,6 +8,7 @@ import pytest
 from agent.runtime.memory import MemoryStore
 from agent.runtime.memory_provider import BuiltinMemoryProvider
 from agent.runtime.memory_records import MemoryRecordRepository
+from agent.runtime.time_utils import user_zone
 
 
 def make_store(tmp_path):
@@ -297,7 +298,8 @@ def test_structured_record_retains_provenance_and_is_not_blindly_injected(tmp_pa
     # Not pinned: a user fact is a dated line in the saved-memory index.
     prompt = store.format_prompt("session-1")
     index = prompt[prompt.index("<memory-index>"):prompt.index("</memory-index>")]
-    assert "Northstar University" in index and record.created_at[:10] in index
+    day = datetime.fromisoformat(record.created_at).astimezone(user_zone()).date().isoformat()
+    assert "Northstar University" in index and day in index
     assert "[USER.md]" not in prompt
 
 

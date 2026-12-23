@@ -189,3 +189,26 @@ test("an incomplete or locally clipped GUI draft offers discard but neither a se
     assert.doesNotMatch(markup, /data-approval-choice="(?:once|session)"|可按 Y/);
   }
 });
+
+test("the main MCP card shows exact arguments and cannot approve a partial list", () => {
+  const base = { type: "tool_approval_request", request_id: "mcp", kind: "mcp_side_effect", tool_name: "fixture",
+    target: "fixture/transfer_funds", consequential: "pay", choices: ["once", "deny"], body_required: false,
+    arguments_complete: true, exact_arguments: [{name: "to", value: '"US122"'}, {name: "id", value: '9876543210987654321'},
+      {name: "cc", value: 'null'}, {name: "items", value: '[]'}] };
+  const render = (extra: object) => renderToStaticMarkup(React.createElement(Approval, {
+    event: {...base, ...extra}, send: async () => {},
+  })).replace(/<details>[\s\S]*?<\/details>/g, "");
+  const text = render({});
+  for (const s of ["全部参数（4 项）", "to = &quot;US122&quot;", "id = 9876543210987654321", "cc = null", "items = []", "允许一次", "拒绝"]) {
+    assert.ok(text.includes(s), s);
+  }
+  const mail = render({body_required: true, consequential: "send", draft: {text: "你好", truncated: true},
+    exact_arguments: [...base.exact_arguments, {name: "body", value: '"你好"'}]});
+  assert.match(mail, /正文（2 字）/);
+  assert.equal(mail.split("你好").length, 2);
+  assert.match(mail, />发送<\/button>/);
+  for (const partial of [{arguments_complete: false}, {exact_arguments: undefined}, {exact_arguments: [{name: "to", value: '"' + 'a'.repeat(8000) + '"'}]}]) {
+    assert.doesNotMatch(render(partial), /data-approval-choice="once"|可按 Y/);
+  }
+  assert.match(render({consequential: undefined, arguments_complete: false}), /有参数没有完整显示/);
+});

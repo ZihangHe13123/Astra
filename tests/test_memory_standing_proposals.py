@@ -7,6 +7,7 @@ import pytest
 from agent.cli.memory_commands import execute_memory_command
 from agent.runtime import memory_proposals as mp
 from agent.runtime.memory import STANDING_SECTION_CHARS, MemoryStore
+from agent.runtime.time_utils import user_zone
 from test_memory_proposals import ScriptedModel, _world
 
 
@@ -64,7 +65,7 @@ def test_request_standing_fields_prompt_and_full_content_overflow(tmp_path):
     for r in marked:
         assert (saved[r.record_id[:8]]["standing"], saved[r.record_id[:8]]["confirmed"]) == (
             "notes",
-            r.last_confirmed_at[:10],
+            datetime.fromisoformat(r.last_confirmed_at).astimezone(user_zone()).date().isoformat(),
         )
     assert set(saved[ordinary.record_id[:8]]).isdisjoint({"standing", "confirmed"})
     store.forget_record(marked[0].record_id)

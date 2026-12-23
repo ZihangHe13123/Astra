@@ -91,6 +91,8 @@ def test_vector_search_keeps_empty_and_invalid_dimension_behavior():
         mod.vector_search([1, 0], matrix, ["a", "b"], k=2)
     with pytest.raises(ValueError):
         mod.vector_search([1, 0, 0], matrix[0], ["a"], k=1)
+    with pytest.raises(ValueError, match="norms"):
+        mod.vector_search([1, 0, 0], matrix, ["a", "b"], k=1, norms=mod.row_norms(matrix[:1]))
 
 
 @pytest.mark.parametrize("target", [0.749995, 0.750005])
@@ -113,6 +115,12 @@ def test_wide_vector_cosine_keeps_threshold_side_with_nonuniform_scales(target, 
         math.hypot(*map(float, row)) * math.hypot(*map(float, query)))
 
     hits = mod.vector_search(query.tolist(), matrix, ids, k=len(ids))
+    norms = mod.row_norms(matrix)
+    assert not norms.flags.writeable
+    assert mod.vector_search(query.tolist(), matrix, ids, k=len(ids), norms=norms) == hits
+    assert mod.vector_search(query.tolist(), matrix, ids, k=len(ids), norms=norms, include_nonpositive=True) == (
+        mod.vector_search(query.tolist(), matrix, ids, k=len(ids), include_nonpositive=True)
+    )
     assert [identity for identity, _score in hits] == [expected_id]
     assert hits[0][1] == pytest.approx(reference, rel=2e-7, abs=2e-7)
     assert (hits[0][1] >= .75) == (reference >= .75)

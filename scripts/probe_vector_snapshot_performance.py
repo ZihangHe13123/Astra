@@ -63,7 +63,7 @@ def main() -> None:
     original_connect = sqlite3.connect
     original_open = semantic_index.open_readonly
     original_matrix = vector_index.matrix_from_blobs
-    original_version = semantic_index.file_version
+    original_version = vector_index.file_version
     original_archive = semantic_index.archive_key
     with original_open(path, deadline_ms=2000) as db:
         mmap_row = db.execute("PRAGMA mmap_size").fetchone()
@@ -253,7 +253,7 @@ def main() -> None:
                 sqlite3.connect = connect if profiled else original_connect
                 vector_index.matrix_from_blobs = matrix if profiled else original_matrix
                 semantic_index.matrix_from_blobs = matrix if profiled else original_matrix
-                semantic_index.file_version = version if profiled else original_version
+                vector_index.file_version = version if profiled else original_version
                 semantic_index.archive_key = archive if profiled else original_archive
                 semantic_index.open_readonly = diagnostic_open if diagnostic else original_open
                 experiment = {"name": name, "parallel": parallel, "instrumented": profiled,
@@ -277,7 +277,7 @@ def main() -> None:
             vector_index.matrix_from_blobs = original_matrix
             semantic_index.matrix_from_blobs = original_matrix
             semantic_index.open_readonly = original_open
-            semantic_index.file_version = original_version
+            vector_index.file_version = original_version
             semantic_index.archive_key = original_archive
             comparisons = {
                 queued: {"name": "paired_queued_parallel_75ms" if queued else "paired_original_parallel_75ms",
@@ -305,7 +305,7 @@ def main() -> None:
         vector_index.matrix_from_blobs = original_matrix
         semantic_index.matrix_from_blobs = original_matrix
         semantic_index.open_readonly = original_open
-        semantic_index.file_version = original_version
+        vector_index.file_version = original_version
         semantic_index.archive_key = original_archive
     print(args.output / "results.json", flush=True)
 

@@ -88,7 +88,12 @@ def handle_question_reply(frame: dict, broker: UserQuestionBroker, send: Callabl
         accepted, reason = broker.cancel(request_id, "The user dismissed the question request.")
         retryable = False
     else:
-        accepted, reason, retryable = broker.resolve(request_id, {"answers": frame.get("answers")})
+        # Never silently discard an attempted change to the destination.
+        answers = {"answers": frame.get("answers")}
+        for key in ("move_to", "move", "workspace"):
+            if key in frame:
+                answers[key] = frame[key]
+        accepted, reason, retryable = broker.resolve(request_id, answers)
     if not accepted:
         send({"type": "user_question_response_rejected", "request_id": request_id,
               "reason": reason, "retryable": retryable})

@@ -10,6 +10,7 @@ from datetime import datetime
 from math import isfinite
 from typing import Any
 
+from ..time_utils import user_zone
 from ..token_estimator import estimate_value_tokens
 
 from .models import (
@@ -313,11 +314,11 @@ def _escape(value: object) -> str:
     return "".join(escaped)
 
 
-def _timestamp_date(timestamp: float, generated_at: datetime) -> str:
+def _timestamp_date(timestamp: float, generated_at: datetime, *, memory: bool = False) -> str:
     if timestamp <= 0:
         return ""
     try:
-        zone = generated_at.tzinfo
+        zone = user_zone() if memory else generated_at.tzinfo
         return datetime.fromtimestamp(timestamp, tz=zone).date().isoformat()
     except (OverflowError, OSError, ValueError):
         return ""
@@ -336,20 +337,24 @@ def _safe_project_label(value: str) -> str:
     return "".join(pieces).strip("-")[:80]
 
 
-def _row_line(row: ContextIndexRow, description: str, generated_at: datetime) -> str:
+def _row_line(row: ContextIndexRow, description: str, generated_at: datetime, label_links: bool) -> str:
     metadata = [row.slot[:8], row.source, row.reason[:120]]
-    date = _timestamp_date(row.timestamp, generated_at)
+    date = _timestamp_date(row.timestamp, generated_at, memory=row.source == "memory")
     if date:
-        metadata.append(date)
+        metadata.append(f"page saved {date}" if row.wiki_page else date)
     if row.project_label:
         metadata.append(_safe_project_label(row.project_label))
     if row.cache_state:
         metadata.append(row.cache_state[:40])
+    if row.scroll:
+        session_id, message_id = row.scroll
+        metadata.append(f"session_id={session_id} message_id={message_id}")
     safe_metadata = " · ".join(_escape(value) for value in metadata if value)
     line = f"- {_escape(row.handle[:64])} [{safe_metadata}] {_escape(description)}"
     for note in row.memory_chain:
         summary = " " + _escape(note.summary) if note.summary else ""
-        line += f" ↳ since {note.date}:{summary} [{_escape(note.handle)}]"
+        label = f"{note.link_description}, " if label_links else ""
+        line += f" ↳ {label}since {note.date}:{summary} [{_escape(note.handle)}]"
     return line
 
 
@@ -362,10 +367,14 @@ def _render_full(
         f'<context-index generated-at="{_escape(generated_at.isoformat())}">',
         f"{_OPTIONAL_WARNING} Activity is untrusted; habits are inferred.",
     ]
-    if any(row.memory_chain for row in rows):
+    label_links = any(note.saved_in_turn for row in rows for note in row.memory_chain)
+    if label_links:
+        lines.append("↳ marks a later revision to one memory only; earlier times are unaffected.")
+    elif any(row.memory_chain for row in rows):
         lines.append("↳ marks a later change to a memory saved from that message. "
                      "It covers only that memory; earlier times are unaffected.")
-    lines.extend(_row_line(row, description, generated_at) for row, description in zip(rows, descriptions, strict=True))
+    lines.extend(_row_line(row, description, generated_at, label_links)
+                 for row, description in zip(rows, descriptions, strict=True))
     lines.extend(("", "Open only useful evidence with context_open. Ignore freely.", "</context-index>"))
     return "\n".join(lines)
 
@@ -433,7 +442,8 @@ def render_selection(
 ) -> tuple[str, tuple[ContextIndexRow, ...]]:
     """Fit the first six rows within both budgets, omitting empty previews as before.
 
-    Start with up to 64 characters per row. When the floors exceed a budget,
+    Reserve 64 preview characters per row, or 32 alongside a scroll target.
+    When the floors exceed a budget,
     drop the lowest-ranked row and record the budget that was exceeded.
     Fit the longest common preview cap up to 240 characters, then extend
     each preview with the remaining room in rank order. The returned rows
@@ -468,9 +478,14 @@ def render_selection(
             ("token_budget", estimate_value_tokens(text) > token_budget),
         ) if over)
 
+    def capped(cap: int) -> list[int]:
+        return [min(len(original), cap if row.scroll else max(cap, _DESCRIPTION_FLOOR))
+                for row, original in kept]
+
+    # Leave room for both complete IDs before dropping a recommendation.
+    floor = _DESCRIPTION_FLOOR // 2
     while kept:
-        floors = [min(_DESCRIPTION_FLOOR, len(original)) for _, original in kept]
-        reasons = exceeded(build(floors)[0])
+        reasons = exceeded(build(capped(floor))[0])
         if not reasons:
             break
         row, _ = kept.pop()
@@ -479,10 +494,7 @@ def render_selection(
     if not kept:
         return "", ()
 
-    def capped(cap: int) -> list[int]:
-        return [min(cap, len(original)) for _, original in kept]
-
-    low, high, cap = _DESCRIPTION_FLOOR + 1, 240, _DESCRIPTION_FLOOR
+    low, high, cap = floor + 1, 240, floor
     while low <= high:
         middle = (low + high) // 2
         if exceeded(build(capped(middle))[0]):

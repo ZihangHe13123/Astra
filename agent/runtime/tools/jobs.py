@@ -116,15 +116,39 @@ def _answers(content: str) -> list[str]:
     return words
 
 
+def _ordinary_question(function: dict) -> bool:
+    # A move card shows fixed actions and project paths. Its model-supplied
+    # labels were not the words the person saw or chose for a scheduled job.
+    if function.get("name") != "ask_user_question":
+        return False
+    from ..conversation_move import has_move
+
+    args = function.get("arguments", {})
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return False
+    return isinstance(args, dict) and not has_move(args.get("questions"))
+
+
 def person_words(messages: list[dict]) -> str:
     """The person's own words behind the current turn: their last message and the questions they answered
     since, in order. Text the model wrote never counts."""
-    asked = {call.get("id") for message in messages if message.get("role") == "assistant"
-             for call in message.get("tool_calls") or [] if (call.get("function") or {}).get("name") == "ask_user_question"}
+    # Call IDs may be reused in later batches; pair each reply with its own request.
+    asked: dict[str, bool] = {}
+    answers: set[int] = set()
+    for index, message in enumerate(messages):
+        if message.get("role") == "assistant":
+            asked = {call["id"]: _ordinary_question(call.get("function") or {})
+                     for call in message.get("tool_calls") or [] if call.get("id")}
+        elif message.get("role") == "tool" and asked.get(message.get("tool_call_id", "")):
+            answers.add(index)
     found: list[str] = []
-    for message in reversed(messages):
+    for index in reversed(range(len(messages))):
+        message = messages[index]
         role = message.get("role")
-        if role == "tool" and message.get("tool_call_id") in asked:
+        if index in answers:
             found += reversed(_answers(_text(message.get("content"))))
         elif role == "user" and message.get("provenance") == "user_question_answer":
             found.append(_text(message.get("content")))

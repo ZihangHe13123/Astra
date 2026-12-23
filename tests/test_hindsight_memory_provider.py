@@ -3,6 +3,7 @@ import json
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -130,7 +131,8 @@ def test_memory_search_keeps_builtin_results_when_hindsight_fails_or_is_slow(tmp
         assert "Hindsight did not answer (TimeoutError" in output
 
 
-def test_memory_search_lists_builtin_first_and_drops_hindsight_repeats(tmp_path):
+def test_memory_search_lists_builtin_first_and_drops_hindsight_repeats(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_TIMEZONE", "America/Los_Angeles")
     store = MemoryStore(tmp_path / "memory.db", core_dir=tmp_path / "memory")
     store.add_record(kind="user_fact", content="Test user lives in Example City", source_session_id="session-a")
     client = FakeRecallClient([
@@ -146,7 +148,7 @@ def test_memory_search_lists_builtin_first_and_drops_hindsight_repeats(tmp_path)
 
     assert output.count("Test user lives in Example City") == 1
     assert output.index("Test user lives in Example City") < output.index("Hindsight (historical, non-authoritative")
-    assert "- 2026-05-02 [observation] Test user previously discussed opening a library account" in output
+    assert "- 2026-05-01 [observation] Test user previously discussed opening a library account" in output
     assert client.calls[0]["query"] == "Example City account"
 
 
@@ -180,13 +182,15 @@ def test_react_keeps_builtin_authority_and_offers_optional_hindsight(tmp_path, m
     assert isinstance(agent.memory_retainer.provider, BuiltinMemoryProvider)
 
 
-def test_memory_search_shows_a_hindsight_date_only_when_hindsight_has_one(tmp_path):
+def test_memory_search_shows_a_hindsight_date_only_when_hindsight_has_one(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_TIMEZONE", "Asia/Shanghai")
+
     def memory(identifier, text, occurred):
         return SimpleNamespace(id=identifier, text=text, type="observation", occurred_start=occurred,
                                mentioned_at=None, document_id="doc", metadata={}, tags=[])
 
     client = FakeRecallClient([
-        memory("dated", "Moved the NAS to the new rack", "2026-03-04T09:30:00Z"),
+        memory("dated", "Moved the NAS to the new rack", "2026-03-04T19:30:00Z"),
         memory("undated", "Prefers short summaries", None),
     ])
     provider = HindsightMemoryProvider(base_url="http://127.0.0.1:8888", bank_id="main-v2", client=client)
@@ -195,7 +199,7 @@ def test_memory_search_shows_a_hindsight_date_only_when_hindsight_has_one(tmp_pa
     output = _search_with(store, provider, "NAS rack setup")
 
     assert output.splitlines()[-2:] == [
-        "- 2026-03-04 [observation] Moved the NAS to the new rack",
+        "- 2026-03-05 [observation] Moved the NAS to the new rack",
         "- [observation] Prefers short summaries",
     ]
 
@@ -225,7 +229,10 @@ def test_hindsight_provider_keeps_an_undated_memory_undated():
     assert records["undated"].to_dict()["created_at"] == ""
 
 
-def test_memory_search_keeps_the_date_of_a_hindsight_memory_dated_during_the_call(tmp_path):
+@pytest.mark.parametrize("display_zone", ["UTC", "Asia/Shanghai", "America/Los_Angeles"])
+def test_memory_search_keeps_the_date_of_a_hindsight_memory_dated_during_the_call(tmp_path, monkeypatch, display_zone):
+    monkeypatch.setenv("AGENT_TIMEZONE", display_zone)
+
     class JustRecordedClient(FakeRecallClient):
         stamp = ""
 
@@ -244,7 +251,8 @@ def test_memory_search_keeps_the_date_of_a_hindsight_memory_dated_during_the_cal
     output = _search_with(store, provider, "deploy build")
 
     # A date inside the call's own start and end used to be taken for a missing one and dropped.
-    assert output.splitlines()[-1] == f"- {client.stamp[:10]} [observation] Deployed build 41"
+    expected = datetime.fromisoformat(client.stamp).astimezone(ZoneInfo(display_zone)).date()
+    assert output.splitlines()[-1] == f"- {expected} [observation] Deployed build 41"
 
 
 def test_hindsight_failures_are_real_failures_and_a_retry_is_not_served_from_cache():

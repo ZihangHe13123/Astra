@@ -7,7 +7,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -297,8 +297,10 @@ def _archive(tmp_path, older: str, current: str) -> Path:
 
 def _on_branch(broker: ContextIndexBroker, query: str, tmp_path) -> tuple[ContextIndexPack, set[tuple[str, ...]]]:
     """Build for a branch scope of "conversation"; return the pack and the older title's channels."""
+    # A second later: on Windows the clock can still read the tick of the messages just written.
+    now = datetime.now().astimezone() + timedelta(seconds=1)
     pack = asyncio.run(broker.build(query, request_id="branch", session_id=branch_scope(tmp_path / "c.json", "a" * 32),
-                                    workspace=WORKSPACE, now=datetime.now().astimezone(),
+                                    workspace=WORKSPACE, now=now,
                                     active_fingerprints=frozenset(), archive_session_key="conversation"))
     trace = broker.last_trace
     assert trace is not None

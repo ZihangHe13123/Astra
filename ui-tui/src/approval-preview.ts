@@ -1,5 +1,5 @@
 import stringWidth from "string-width";
-import { approvalChoiceLabel, approvalChoices, saveAsIntentFacts, type ApprovalChoice } from "@astra/ui-core/approval-choices";
+import { approvalChoiceLabel, approvalChoices, mcpDisclosure, needsApprovalDisclosure, saveAsIntentFacts, type ApprovalChoice } from "@astra/ui-core/approval-choices";
 import { toolDisplayName } from "@astra/ui-core/display-names";
 import type { ToolApprovalRequest } from "./types.js";
 import { summarizeToolResult, wrapToolResult } from "./tool-results.js";
@@ -319,6 +319,8 @@ export function approvalSummaryLines(
     const targetLine = target === operation ? target : `${operation} · ${target}`;
     lines.push(summarizeToolResult(targetLine, MAX_SUMMARY_TARGET_CHARS));
   }
+  const mcp = mcpDisclosure(request);
+  if (mcp) lines.push(...mcp.lines);
   const wrapped = wrapToolResult(lines.join("\n"), Math.max(20, width));
   if (wrapped.length <= MAX_SUMMARY_LINES) return wrapped;
   return [
@@ -396,7 +398,9 @@ export function approvalRequestLines(
     || (filesystem
       ? approvalRequestTitle(request)
       : displayText(request.operation) || toolLabel(request.tool_name));
-  const argumentLines = Object.entries(request.arguments ?? {})
+  const mcp = mcpDisclosure(request);
+  const exact = mcp?.complete && !needsApprovalDisclosure(request) ? mcp.lines : undefined;
+  const argumentLines = exact ? [] : Object.entries(request.arguments ?? {})
     .filter(([key]) =>
       (key !== "path" || !request.target)
       && (key !== "command" || request.kind !== "host_execution")
@@ -457,11 +461,13 @@ export function approvalRequestLines(
     ? `${raw.slice(0, MAX_DETAIL_CHARS)}\n… 审批详情过长，已截断至 ${MAX_DETAIL_CHARS.toLocaleString()} 字符`
     : raw;
   const lines = wrapToolResult(bounded, Math.max(20, width));
-  if (lines.length <= MAX_DETAIL_LINES) return lines;
-  return [
+  const details = lines.length <= MAX_DETAIL_LINES ? lines : [
     ...lines.slice(0, MAX_DETAIL_LINES - 1),
     "… 审批详情已省略",
   ];
+  // The verified list has its own size limit. Long facts must not crowd it
+  // out of the last page or substitute the clipped argument previews.
+  return exact ? details.concat(wrapToolResult(exact.join("\n"), Math.max(20, width))) : details;
 }
 
 export function compactApprovalLines(lines: string[], maxLines: number): string[] {
@@ -494,8 +500,9 @@ export function approvalChoiceHint(
   const choices: readonly ApprovalChoice[] = !request.choices?.length && isComputerTakeoverRequest(request)
     ? ["once", "deny"]
     : approvalChoices(request);
-  const draft = "draft" in request;
+  const draft = request.kind === "mcp_side_effect" ? !!request.draft?.text : "draft" in request;
   const onceHint = draft ? "[Y/回车] 发送"
+    : request.kind === "mcp_side_effect" ? "[Y/回车] 允许一次"
     : isComputerTakeoverRequest(request) ? (loanSelected ? "[英文 Y] 允许一次" : "[回车] 允许一次（英文 Y 也可）")
     : request.human_only ? "[Y/回车] 允许一次" : "[Y/回车] 仅本次允许";
   const sessionLabel = isComputerTakeoverRequest(request)

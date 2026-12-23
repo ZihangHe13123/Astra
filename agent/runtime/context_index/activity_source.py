@@ -267,9 +267,7 @@ class ActivityRecommendationReader:
         # Diagnostic-only channel bound for production acceptance fixtures.
         self.max_rows_observed = 0
         # 向量矩阵按 reader 生命周期缓存（factory 每进程建一次 reader）。
-        self._vector_ids: list[str] | None = None
-        self._vector_matrix = None
-        self._vector_hashes: dict[str, str] = {}
+        self._vectors: tuple[list[str], object, dict[str, str], object] = ([], None, {}, None)
         self._vector_version: tuple | None = None
         self._vector_lock = threading.Lock()
 
@@ -277,33 +275,24 @@ class ActivityRecommendationReader:
         self.max_rows_observed = max(self.max_rows_observed, len(rows))
         return list(rows)
 
-    def _vector_snapshot(self) -> tuple[list[str], object, dict[str, str]]:
-        # Stat only a fixed pair of files per query. Include WAL commits and atomic
-        # DB replacement; a previously absent index must also become discoverable.
+    def _vector_snapshot(self) -> tuple[list[str], object, dict[str, str], object]:
         with self._vector_lock:
             path = _vector_index.default_vectors_db_path()
-            def signature(file: Path) -> tuple | None:
-                try:
-                    stat = file.stat()
-                except FileNotFoundError:
-                    return None
-                return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-
-            main = signature(path)
-            revision = _vector_index.read_vector_revision(path) if main is not None else None
-            version = (str(path.resolve()), main, signature(Path(str(path) + "-wal")), revision)
-            if version != self._vector_version or (main is not None and revision is None):
+            file_id, revision = _vector_index.snapshot_version(path, "activity")
+            version = str(path.resolve()), _embedder.embedding_identity(), file_id, revision
+            if version != self._vector_version or (file_id and revision is None):
                 ids, matrix, hashes = (
                     _vector_index.read_vector_snapshot(path)
-                    if main is not None else ([], None, {})
+                    if file_id else ([], None, {})
                 )
-                self._vector_ids, self._vector_matrix, self._vector_hashes = ids, matrix, hashes
+                norms = _vector_index.row_norms(matrix) if ids else None
+                self._vectors = ids, matrix, hashes, norms
                 self._vector_version = version
-            return self._vector_ids or [], self._vector_matrix, self._vector_hashes
+            return self._vectors
 
     def _embed_hits(self, query: str, *, all_scores: bool = False) -> list[tuple[str, float, str]]:
         """Encode/search an immutable snapshot; return the encoded content revision."""
-        ids, matrix, hashes = self._vector_snapshot()
+        ids, matrix, hashes, norms = self._vector_snapshot()
         if not ids:
             return []
         embedder = _embedder.ready_embedder()
@@ -315,10 +304,8 @@ class ActivityRecommendationReader:
                    else None if shared is not None else embedder.encode([query_encoding_input(query)]))
         if not encoded:
             return []
-        if all_scores:
-            hits = _vector_index.vector_search(encoded[0], matrix, ids, k=len(ids), include_nonpositive=True)
-        else:
-            hits = _vector_index.vector_search(encoded[0], matrix, ids, k=_EMBED_TOP_K)
+        hits = _vector_index.vector_search(encoded[0], matrix, ids, k=len(ids) if all_scores else _EMBED_TOP_K,
+                                           norms=norms, include_nonpositive=all_scores)
         return [(cid, score, hashes[cid]) for cid, score in hits if all_scores or score >= _EMBED_MIN_SIMILARITY]
 
     def _fetch_vector_rows(
@@ -654,16 +641,11 @@ class ActivityRecommendationReader:
             mask, term_params = "q.query_match_mask", ()
         else:
             from_clause = f"{table} AS s"
-            mask, term_params = lexical.mask_sql(content)
-            long_terms = tuple(term for term in lexical.terms if len(term) >= 3)
-            anchor_query = lexical.anchor_fts_query()
-            if anchor_query or len(lexical.terms) - len(long_terms) < lexical.minimum:
-                # Short terms still scan literally, within an indexed posting list:
-                # the required target's, or, when fewer terms are short than the
-                # required coverage, the long terms' (every valid row contains one;
-                # as in the session source, this prefilter loses no hits).
+            required, trigram = lexical.mixed_prefilters(connection, table, "s.rowid", lexical.minimum)
+            mask, term_params = lexical.mask_sql(content, trigram=trigram)
+            if required:
                 from_clause += f" JOIN {table}_fts(?) AS f ON f.rowid = s.rowid"
-                term_params = (*term_params, anchor_query or " OR ".join(f'"{term}"' for term in long_terms))
+                term_params = (*term_params, required)
         anchors, anchor_params = lexical.bind_anchor_sql(connection, content), ()
         # Term coverage is cheap integer work; the time window is a Python call per row.
         # Filter on coverage first, so a broad query parses timestamps only for rows

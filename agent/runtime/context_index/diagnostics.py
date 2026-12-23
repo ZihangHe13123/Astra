@@ -16,9 +16,9 @@ CHANNELS = frozenset({
 })
 ERROR_CATEGORIES = frozenset({
     "absent", "incompatible_schema", "deadline", "database_error", "dependency_unavailable", "relevance_omitted",
-    "recency_omitted", "habit_omitted", "source_timeout", "source_error", "broker_error",
+    "recency_omitted", "habit_omitted", "source_timeout", "source_error", "broker_error", "encode_error",
 })
-_STATUSES = frozenset({"available", "absent", "error", "timeout", "disabled", "cold"})
+STATUSES = frozenset({"available", "absent", "error", "timeout", "disabled", "cold", "busy"})
 _OMISSIONS = frozenset({"empty_preview", "character_budget", "token_budget", "memory_chain_note"})
 _CHAIN_REASONS = frozenset({"unlinked", "absent", "deadline", "database_error", "source_error", "invalid_origin",
                             "still_valid", "invalid_metadata", "pinned", "scope_mismatch", "conflict_pending",
@@ -75,11 +75,11 @@ def trace_metadata(trace: ContextIndexTrace) -> dict[str, object]:
             for slot, reasons in trace.render_omissions.items() if slot in _SLOTS
         },
         "source_status": {
-            name: value if value in _STATUSES else "error"
+            name: value if value in STATUSES else "error"
             for name, value in trace.source_status.items() if name in {"session", "activity", "memory"}
         },
         "semantic_status": {
-            name: value if value in _STATUSES else "error"
+            name: value if value in STATUSES else "error"
             for name, value in trace.semantic_status.items() if name in {"session", "memory"}
         },
         "semantic_errors": {

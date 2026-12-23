@@ -224,6 +224,10 @@ class ReviewInput:
     authorization_terms: tuple[str, ...] = ()
     unseen_terms: tuple[tuple[str, ...], ...] = ()
     unseen_named: str = ""
+    local_reasons: tuple[str, ...] = ()
+    requires_long_script: bool = False
+    # A human read fallback still uses the ordinary card masks, independently of the reviewer.
+    read_card_code: str | None = field(default=None, repr=False, compare=False)
 
     def packet_for(self, access: ReviewAccess | None) -> str:
         return self.policy_outbound if access and access.sends_policy else self.outbound
@@ -283,11 +287,11 @@ def set_shadow_enabled(path: Path, enabled: bool, *, check=None) -> None:
     update_preferences(path, change, keep_unreadable=True, check=check)
 
 
-def redact(text: str) -> tuple[str, dict[str, int]]:
+def redact(text: str, *, language: str = "") -> tuple[str, dict[str, int]]:
     from agent.channels.approvals import hide_credentials
 
     counts: dict[str, int] = {}
-    text = hide_credentials(text, counts=counts)
+    text = hide_credentials(text, counts=counts, language=language)
     text, home = _HOME.subn("~", text)
     if home:
         counts["home_path"] = home
@@ -680,7 +684,7 @@ def _review_shell(command: str, cwd: Path | None, *, dialect: Dialect = "bash",
                         if snap is not None and path.startswith("~") and Path(path).expanduser().resolve() != snap.target:
                             snap = None
                         if snap is not None and (snap.kind != "shell" or filters):
-                            node.script = _Script(path, snap.text, snap.kind == "shell", directory)
+                            node.script = _Script(path, snap.text, snap.kind, directory)
                         elif snap is not None:
                             node.script_blocker = "R5"
                     if node.script is not None:
@@ -1345,12 +1349,15 @@ class ShellReviewFacts:
     objects: tuple[str, ...] | None
     scripts: tuple[_Script, ...]
     mounted_delete_scopes: tuple[str, ...] = ()
+    issues: tuple[str, ...] = ()
     read_candidate: bool = False
+    bound_host_script: bool = False
 
 
 def shell_review_facts(command: str, cwd: Path | None, workspace: Path | None, safety_paths: frozenset[Path], *,
                        dialect: Dialect = "bash", script_root: Path | None = None, host_paths: bool = True,
-                       observed: tuple[LocalScript, ...] | None = None, mounted_deletions=frozenset()) -> ShellReviewFacts:
+                       observed: tuple[LocalScript, ...] | None = None, mounted_deletions=frozenset(),
+                       issues: tuple[str, ...] = ()) -> ShellReviewFacts:
     with parser_budget(command, stage="review"):
         review = _review_shell(command, cwd, dialect=dialect, script_root=script_root, read_host_scripts=host_paths, observed=observed)
         workspace = _project_workspace(workspace) if host_paths else None
@@ -1360,7 +1367,9 @@ def shell_review_facts(command: str, cwd: Path | None, workspace: Path | None, s
         finally:
             _MOUNTED_DELETIONS.reset(token)
         objects = unseen_objects(command, _review=review)
-        return ShellReviewFacts(command, floor, objects, tuple(review.scripts),
+        if objects != () and not issues:
+            issues = ("input_structure",)
+        return ShellReviewFacts(command, floor, objects, tuple(review.scripts), issues=issues,
                                 read_candidate=_observed_read_candidate(review.parsed))
 
 
@@ -1385,7 +1394,7 @@ def build_input(request: Mapping[str, Any], context: History | None, *,
                 arguments: Mapping[str, Any], state_dir: Path,
                 latest_user_message: str = "", earlier_user_messages: tuple[str, ...] = (),
                 candidate_arguments: Mapping[str, Any] | None = None,
-                trial: bool = False, include_tool_returns: bool = True,
+                trial: bool = False, include_tool_returns: bool = True, long_scripts: bool = False,
                 safety_paths: tuple[Path, ...] = ()) -> ReviewInput:
     """Freeze the approved outbound fields, including the supplied human messages."""
     tool = str(request.get("tool_name") or "")
@@ -1495,22 +1504,27 @@ def build_input(request: Mapping[str, Any], context: History | None, *,
     draft, withheld = _draft_metadata(request.get("draft"))
     counts: dict[str, int] = {}
 
-    def scrub(text: str, totals: dict[str, int]) -> str:
+    def scrub(text: str, totals: dict[str, int], *, language: str = "") -> str:
         for value in withheld:
             text = text.replace(value, "[draft omitted]")
         text = _MEDIA.sub("[attachment omitted]", text)
-        cleaned, matches = redact(text)
+        cleaned, matches = redact(text, language=language)
         for category, count in matches.items():
             totals[category] = totals.get(category, 0) + count
         return cleaned
+
+    def script_text(script: _Script, totals: dict[str, int]) -> str:
+        # Keep the original interpreter/shebang classification for both
+        # the complete-body check and the eventual outbound text.
+        return scrub(script.text, totals, language=script.kind)
 
     candidate: dict[str, str] = {}
     execute = request.get("risk") == "execute"
     argument_clipped = False
 
-    def sanitize(value: Any, *, content_block: bool = True) -> Any:
+    def sanitize(value: Any, *, top_level: bool = False) -> Any:
         if isinstance(value, Mapping):
-            if content_block and value.get("type") in (
+            if not top_level and value.get("type") in (
                 "image", "image_url", "input_image", "audio", "file", "attachment", "appshot_context",
             ):
                 return "[attachment omitted]"
@@ -1521,6 +1535,8 @@ def build_input(request: Mapping[str, Any], context: History | None, *,
                 if _SECRET_FIELD.search(key):
                     counts["argument_secret"] = counts.get("argument_secret", 0) + 1
                     result[scrub(key, counts)] = "[redacted]"
+                elif top_level and tool == "execute_python" and key == "code" and isinstance(item, str):
+                    result[key] = scrub(item, counts, language="python")
                 else:
                     result[scrub(key, counts)] = sanitize(item)
             return result
@@ -1530,8 +1546,14 @@ def build_input(request: Mapping[str, Any], context: History | None, *,
 
     # A draft envelope can mirror its body in arbitrary nested arguments.
     # Outbound draft evidence is limited to the explicit metadata above.
+    read_card_code = None
     if not draft["has_draft"]:
-        safe_arguments = sanitize(arguments if candidate_arguments is None else candidate_arguments, content_block=False)
+        supplied = arguments if candidate_arguments is None else candidate_arguments
+        safe_arguments = sanitize(supplied, top_level=True)
+        if tool == "execute_python" and request.get("kind") == "native_directory" and request.get("access") == "read":
+            code = supplied.get("code")
+            if isinstance(code, str):
+                read_card_code = _clip_argument(scrub(code, {}), _EXECUTION_LIMIT if execute else _ARGUMENT_LIMIT)
         for key, value in safe_arguments.items():
             text = _stringify(value)
             limit = _EXECUTION_LIMIT if execute and key in {"command", "code"} else _ARGUMENT_LIMIT
@@ -1559,6 +1581,24 @@ def build_input(request: Mapping[str, Any], context: History | None, *,
         facts["private_read_in_conversation"] = True
     step = request.get("step")
     objects = shell_facts.objects if shell_facts is not None else ()
+    issues = shell_facts.issues if shell_facts else ()
+    scripts = shell_facts.scripts if shell_facts else ()
+    extended = any(len(script.text) > _EXECUTION_LIMIT for script in scripts)
+    if extended and objects == ():
+        # Only a registered, pinned host execution can supply a longer script.
+        # Check the entire operation after redaction, never send a clipped stand-in.
+        if len(scripts) != 1 or "multiple_scripts" in issues:
+            issues = ("multiple_scripts",)
+        elif not shell_facts or not shell_facts.bound_host_script or issues or argument_clipped:
+            issues = issues or ("input_structure",)
+        elif not long_scripts:
+            issues = ("script_consent",)
+        elif (not isinstance(command, str) or script_text(scripts[0], {}) != _HOME.sub("~", scripts[0].text)
+              or scrub(scripts[0].path, {}) != _HOME.sub("~", scripts[0].path)
+              or candidate.get("command") != _HOME.sub("~", command)):
+            issues = ("redaction",)
+        if issues:
+            objects = tuple(script.path for script in scripts)
     unseen = objects != ()
     unseen_terms = tuple(object_terms(name) for name in objects or ())
     unseen_named = ""
@@ -1586,10 +1626,10 @@ def build_input(request: Mapping[str, Any], context: History | None, *,
         "latest_user_message": scrub(latest_user_message, counts)[:500],
         "earlier_user_messages": [scrub(text, counts)[:300] for text in earlier_user_messages[-2:]],
         "draft": draft, "tool_returns": [],
-        "scripts": [{"path": scrub(script.path, counts), "text": scrub(script.text, counts)}
+        "scripts": [{"path": scrub(script.path, counts), "text": script_text(script, counts)}
                     for script in shell_facts.scripts] if shell_facts and not unseen else [],
     }
-    return ReviewInput(payload, redaction_counts=counts,
+    return ReviewInput(payload, redaction_counts=counts, read_card_code=read_card_code,
                        rule_verdict="hard_floor" if floor else "none", hard_floor_kind=floor,
                        task_read=_task_read_scope(request, arguments, workspace, state_dir, protected,
                                                   (*earlier_user_messages[-2:], latest_user_message))
@@ -1597,6 +1637,7 @@ def build_input(request: Mapping[str, Any], context: History | None, *,
                        allow_return_context=include_tool_returns,
                        read_candidate=bool(shell_facts and shell_facts.read_candidate and not floor and not unseen),
                        argument_clipped=execute and argument_clipped,
+                       local_reasons=issues if unseen else (), requires_long_script=extended and not unseen,
                        unseen_code=unseen, unseen_terms=unseen_terms, unseen_named=unseen_named)
 
 
@@ -1681,7 +1722,14 @@ class ShadowReviewer:
         enabled, _, _ = shadow_settings(self.settings_path)
         if not enabled and auto_generation is None:
             return None
+        prepared = request.get("_shell_review")
+        grant = None
+        if (isinstance(prepared, ShellReviewFacts) and prepared.bound_host_script
+                and any(len(item.text) > _EXECUTION_LIMIT for item in prepared.scripts)):
+            purpose = "auto" if auto_generation is not None else "shadow"
+            grant, _ = review_consent.selection(_read_settings(self.settings_path), self.resolve_route, purpose)
         evidence = build_input(request, context, arguments=arguments, candidate_arguments=candidate_arguments,
+                               long_scripts=bool(grant and not grant.reason and grant.long_scripts),
                                state_dir=state_dir, latest_user_message=latest_user_message,
                                earlier_user_messages=earlier_user_messages,
                                trial=auto_generation is not None, safety_paths=safety_paths)
@@ -1704,8 +1752,12 @@ class ShadowReviewer:
         if request.get("_review_preview") or (request.get("tool_name") == "apply_patch" and arguments.get("dry_run")):
             context = None
         workspace = request.get("_review_workspace")
-        return self.bind(evidence, auto=auto_generation is not None, shadow=enabled, context=context,
-                         workspace=workspace if isinstance(workspace, Path) else None)
+        bound = self.bind(evidence, auto=auto_generation is not None, shadow=enabled, context=context,
+                          workspace=workspace if isinstance(workspace, Path) else None)
+        if bound.requires_long_script and grant != (bound.consent if auto_generation is not None else bound.shadow_consent):
+            # Never transfer a captured long body to a newly selected destination or generation.
+            return replace(bound, payload={}, outbound="", policy_outbound="", skip_reason="permission_revoked")
+        return bound
 
     def bind(self, evidence: ReviewInput, *, auto=False, shadow=False,
              context: History | None = None, workspace: Path | None = None) -> ReviewInput:
@@ -1817,6 +1869,10 @@ class ShadowReviewer:
                 hard_floor_kind=evidence.hard_floor_kind, prompt_version=PROMPT_VERSION,
                 snippet_metadata=json.dumps(evidence.snippet_metadata),
                 redaction_counts=json.dumps(evidence.redaction_counts), input_chars=len(payload),
+                # Preserve the original size counter for both long scripts
+                # and actual limit failures. Only the latter block on length.
+                local_reasons=tuple("script_chars" if code == "long_script" else code
+                                    for code in evidence.local_reasons),
                 unseen_code=evidence.unseen_code, unseen_named=evidence.unseen_named,
                 unseen_terms=json.dumps(sorted({term for group in evidence.unseen_terms for term in group})),
             )
@@ -1842,6 +1898,8 @@ class ShadowReviewer:
                 metadata["consent_generation"] = access.generation
         if access is None or access.reason:
             return {**metadata, "skip_reason": access.reason if access else "consent_required"}
+        if evidence.requires_long_script and not access.long_scripts:
+            return {**metadata, "skip_reason": "consent_required"}
         if access.tightening_required and not access.sends_policy:
             return {**metadata, "skip_reason": "policy_consent_required"}
         if access.sends_policy:
@@ -1887,6 +1945,10 @@ class ShadowReviewer:
         reserved = False
         try:
             access = evidence.shadow_consent if evidence.should_shadow_unseen(disposition.get("card_reason")) else evidence.consent
+            if disposition.get("card_reason") == "private_egress":
+                evidence = replace(evidence, local_reasons=(*evidence.local_reasons, "privacy_match"))
+            elif disposition.get("card_reason") == "script_budget":
+                evidence = replace(evidence, local_reasons=(*evidence.local_reasons, "script_budget"))
             reserved = await self._reserve(card, evidence, mode="auto", payload=evidence.packet_for(access))
             result = await review if review is not None else {"skip_reason": evidence.skip_reason}
             if reserved:
@@ -1976,6 +2038,15 @@ class ShadowReviewer:
                         raise PrivateEgress
                     if denied := evidence.denied_rule():
                         return {**outcome, "skip_reason": "policy_denied", "deny_rule_id": denied}
+                    if evidence.requires_long_script:
+                        from .prompt_budget import completion_safe_limit
+                        from .token_estimator import estimate_messages_tokens
+
+                        messages = [{"role": "system", "content": POLICY_PROMPT if access.sends_policy else SYSTEM_PROMPT},
+                                    {"role": "user", "content": evidence.outbound}]
+                        if (current.context_limit <= current.token_limit or estimate_messages_tokens(messages)
+                                > completion_safe_limit(current.context_limit, current.token_limit)):
+                            return {**outcome, "skip_reason": "script_budget"}
                     key = current.secret()
                     if not key and needs_key(current):
                         return {**outcome, "skip_reason": "model_unavailable"}

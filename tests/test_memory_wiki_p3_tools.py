@@ -236,3 +236,29 @@ def test_page_revise_is_rejected_even_after_an_external_read(wiki_home):
     assert result["code"] == "memory_rejected"
     assert result["error"] == "Wiki pages are written by the background wiki writer and cannot be revised."
     assert asyncio.run(registry.execute("memory", {"action": "read", "memory_id": "p1"}))["output"]
+
+
+def test_project_discovery_and_page_reads_stay_scoped_but_saved_memory_id_still_opens(wiki_home):
+    from agent.runtime.context_index.workspace import WorkspaceIdentity
+    from test_memory_wiki_p3_context_index import make_broker
+
+    h = wiki_home
+    ws = "/synthetic/project"
+    elsewhere = "/synthetic/other"
+    [page] = write_pages(h, project=True)
+    record, _ = h.memory.remember(kind="observation", summary="Cobalt project evidence in a saved note",
+                                  scope="project", workspace_key=ws)
+    own, other = make_registry(h), make_registry(h, workspace=elsewhere)
+    for args in (dict(action="list"), dict(action="search", query="Cobalt project")):
+        found = tool(own, "memory", **args)["output"]
+        assert record.record_id[:8] in found and "#p1" in found
+        result = tool(other, "memory", **args)
+        assert not result["error"] and record.record_id[:8] not in result["output"] and "#p1" not in result["output"]
+    _, pack = make_broker(h, WorkspaceIdentity(elsewhere, elsewhere, "other"))
+    assert not any(r.memory_id == record.record_id or r.wiki_page for r in pack.rows)
+    assert tool(other, "memory", action="read", memory_id="p1")["error"]
+    direct = tool(other, "memory", action="read", memory_id=record.record_id)
+    assert not direct["error"] and record.content in direct["output"]
+    prompt = h.memory.format_core_prompt(ws)
+    assert page.metadata["title"] in prompt and "saved memories win" not in prompt
+    assert "saved memories win" not in tool(own, "memory", action="read", memory_id="p1")["output"]

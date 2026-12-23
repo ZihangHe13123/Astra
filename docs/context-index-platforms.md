@@ -17,15 +17,14 @@ worker uses only Astra code and the Python standard library for authenticated
 loopback transport. It is not an external memory service or an installed daemon.
 There is no extra package dependency.
 
-Boot warmup or explicitly enabling recommendation may start it when a vector
-file exists; explicit index preparation may start it without a vector file.
-Query encoding never spawns it or waits for model loading. Busy/unavailable
-workers return text fallback. Active clients check the worker every 30 seconds,
-but only encoding counts as use: after `ASTRA_EMBEDDING_IDLE_SECONDS` (default
-900, at least 60) without an encode request, the worker exits and releases the
-model, even while Astra runs. The next encode request restarts it in the
-background, outside query handling; that request uses text fallback. The first
-turn after a long pause therefore has no semantic channel.
+When a vector file exists, startup and explicitly enabling recommendations
+request background warmup, even after an idle shutdown. Explicit index
+preparation can start the worker without a vector file. Clients check the
+worker every 30 seconds. Health checks do not extend its lifetime. After
+`ASTRA_EMBEDDING_IDLE_SECONDS` (default 900, minimum 60) without encoding,
+the worker exits and releases the model. Queries never wait for model loading.
+If a query arrives before the worker is ready, it uses text retrieval and
+signals the client to restart the worker in the background if needed.
 
 The private endpoint/token file defaults to `~/.astra/embedding-runtime`, with
 an override in `ASTRA_EMBEDDING_RUNTIME_DIR`. Using different directories creates
@@ -157,20 +156,21 @@ up to the 100,000 latest session messages. Model identity changes require a
 separate vector file. A different checkout/archive path is a separate scope,
 so copying a vector file alone does not make its evidence usable elsewhere.
 
-On startup, an enabled broker with an existing vector file warms the configured
-backend and maintains at most 16 changed entries per source every 30 seconds.
-An Astra kernel lock permits one background writer per vector file at a time;
-each encoding call processes one entry before committing its progress.
-The same worker also fills this process's immutable session/record snapshot
-cache outside the writer lease. Each source gets one cooperative 2-second
-background attempt per cycle, with cancellation and version checks before
-publication; this does not change the interactive 75ms or broker 200ms budget.
-A cold query may use the text fallback until that work completes. Scheduling
-and model readiness can add a maintenance cycle, so background load latency
-is not a guarantee about time from startup to availability. The four-snapshot
-cache limit remains unchanged; changed database/WAL versions invalidate it.
-Only a ready backend is used by maintenance; a busy batch leaves queries on
-their text fallback. Restart Astra after first building the file. Set
+On startup, the background maintenance thread waits for warmup before its
+first pass, without holding the writer lock or blocking queries. With a ready
+backend it maintains up to 16 changed entries per source every 30 seconds.
+A kernel lock permits one maintenance writer per vector file at a time.
+It commits each entry separately.
+Outside the lock, each process preloads session and memory snapshots with a
+cooperative 2-second budget per source and checks for cancellation and changes
+before caching them. The cache holds up to four snapshots. The interactive
+read and broker budgets remain 75 ms and 200 ms respectively.
+
+Writers track changes separately for activity, session and memory (including
+Wiki). An activity update leaves warm session and memory snapshots usable.
+Read-only queries on older files continue checking the database, WAL and
+shared revision until a writer upgrades the relevant tables. This upgrade
+does not require re-encoding. Restart Astra after first building the file. Set
 `ASTRA_CONTEXT_INDEX_EMBEDDING=off` for text-only operation.
 
 The indexer loads the project `.env`. HTTP model identities use separate default
@@ -239,14 +239,47 @@ All four model-query cells met the 100 ms limit.
 
 ## Explicit session search
 
-`session_search` runs its original word search first and returns any matches
-as they were found. If a plain query finds no message containing all the
-query words, the tool searches by meaning and by individual words. It shows
-the ranked results only if at least one has a verified vector match. The
-response carries `matching: "closest"` and a `matching_note` explaining
-the result. For partial vector coverage, the note gives the coverage start
-date. Queries with explicit FTS5 syntax or a `sort` argument use the
-original search.
+`session_search` tries word search first. If a plain query returns no hits
+or substring search had to accept individual terms, hybrid mode can also
+search by meaning. Explicit FTS5 syntax and `sort` keep their original behaviour.
+
+The substring search treats `_`, `%` and backslashes literally. When it falls
+back to individual terms in hybrid mode, the tool can use the trigram index
+to put matching identifiers such as `my_config` or `useEffect` first.
+It fills remaining slots from the recent matches so corrections that omit
+the name can still appear. Ordinary mixed-language words and unquoted
+hyphenated words such as `follow-up` receive no special priority. Without
+a usable index the original substring order is preserved.
+
+For an any-term fallback, the tool skips query encoding once it has
+three useful word hits, or fewer if the requested limit is lower. Only
+the main snippets count. A snippet that matches only English stopwords
+does not count. A single Chinese character can still be a useful match.
+If a hybrid lookup runs after this fallback, its word search needs only
+one term and filters English stopwords once, as whole tokens. Identifiers
+such as `my_config` and `on-call` stay intact. The vector query is unchanged.
+
+The tool keeps the word results if no vector match survives verification,
+the best verified match is already visible in full, or the ranked list
+adds no new hits. Otherwise, ranked results can replace earlier word hits,
+including the only word hit in a small archive.
+
+Ranked results include `matching: "closest"` and a `matching_note`.
+For partial vector coverage, the note gives the coverage start date.
+
+For plain queries in hybrid mode, omit `window` to share overlapping
+excerpts by message ID. When a match moves into a nearby window, it
+keeps its own timestamp and any snippet needed to show the matching text.
+The tool can use the remaining space for another match or a longer
+excerpt. A lone match can show four neighbours
+on either side instead of three when the result limit allows it.
+For long messages in closest matches, the tool can move the excerpt to
+show more distinct query terms within the same budget. Ties favour the
+earlier passage. An explicit `window` keeps fixed excerpts per match.
+
+`context_open` gives the matched message and any corrections priority
+over nearby messages. Overlapping session excerpts in one call share
+neighbours. The per-turn limit stays at two calls and 2,000 tokens.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -264,13 +297,14 @@ vector model, and a model that is still loading.
 Conversation search, `memory(action="search")` and Context Index share two
 query-encoding slots per process. The encoder itself handles one query at a
 time. If a concurrent conversation search cannot get an encoding, it returns
-its original empty result.
+the original word results, which may be empty.
 
 Session vectors cover up to the latest 100,000 eligible messages. Older
 messages can still match by words. For instructions on extending partial
 coverage with `--max-encode`, see [Data and enabling](#data-and-enabling).
 
-The evidence comes from the development set. Warm model-query injected
+The following development results and timings cover the earlier policy
+that ran hybrid search only on zero word hits. Warm model-query injected
 reachable R@3 rose from 58.33% to 63.27%, a gain of 4.94 percentage points
 (paired 95% interval +1.89 to +8.49). The 0.60 threshold passed all nine
 guardrails. False injection rose 3.47 percentage points and the near-background
@@ -281,8 +315,8 @@ was not evaluated.
 The table gives end-to-end tool p95 in milliseconds on warm synthetic
 archives using the shared MLX Qwen3-Embedding-4B-mxfp8 worker. Each pair
 uses the same model query in both modes. The table includes pairs whose
-default call entered fallback retrieval. Only calls with an empty word
-search can incur this extra work.
+default call entered fallback retrieval. Queries relaxed to individual
+terms can now also incur this cost, even when the tool keeps the word results.
 
 | Archive scale | Background | Legacy | Default | Increase |
 | --- | --- | ---: | ---: | ---: |
@@ -372,18 +406,28 @@ four settings for a complete rollback.
 
 ## Memory change notes
 
-When a selected user message is the source of a memory that was later revised, Context Index can append
-` ↳ since <date>: <replacement summary> [<handle>]` to its evidence row. A line in the block explains
-that the change applies to that memory from the given date. Other facts in the message and the value
-it held at an earlier time keep their original meaning. Opening the message with `context_open` adds
-an explanatory line to its evidence. In `session_search`, the matching message or a user message in
-its surrounding window can carry `later_memory` with the date, replacement ID and summary.
+Context Index and `context_open` can show a later revision beside an old user message. The link on the
+old version determines the wording, even if a different tool wrote the revision.
 
-Memory consolidation stores `archive:<message id>` together with its source session. The reader verifies
-that this identifies a user message already present in that session when the memory was saved. It follows
-the revisions to a single active replacement that is valid at lookup time and visible in the current
-workspace. A pinned replacement, a pending conflict, a forgotten record, or expiry without a current
-replacement yields no note. Records created directly with the `memory` tool lack this archive link.
+- Consolidation records its evidence as `archive:<message id>`.
+- A foreground `memory` save or revision records `turn-archive:<message id>` for the user turn
+  in which it was written. For example, an answer saved after searching history links to the question.
+  The question alone does not establish the fact. Each archive gets a stable ID at initialization or
+  upgrade. The memory version stores a fingerprint of this ID, the session, message number, timestamp
+  and exact user text, without copying the text. Without a unique archived user message in the same
+  database and session scope, or after ambiguous mid-turn input, the tool keeps its previous local
+  reference. Readers verify the fingerprint again. Moving the archive preserves its identity. Replacing
+  it, editing the message or missing a fingerprint on a legacy turn link suppresses the corresponding
+  note. Existing records are left unchanged.
+
+The reader verifies the user message, session and timestamp and follows the chain to one effective
+replacement visible in the current workspace. Edits linked to the same message produce no note until
+a later turn changes the memory. Repeated links to that replacement on one message produce one note.
+Pinned, conflicted, forgotten or expired replacements are omitted. Only the revised memory changes
+from the effective date shown. Earlier values and other facts retain their meaning.
+
+`session_search` includes the date, replacement ID and summary in `later_memory` on matching or nearby
+user messages. Only links to a writing turn add `"link": "saved_in_turn"`.
 
 The stale-v1 evaluation distinguishes six ways a fact can change. Here S means a session message and
 R means a structured memory record.

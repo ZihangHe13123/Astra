@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import os
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -107,6 +108,16 @@ class AgentBundle:
             self.recall.close()
 
 
+def iteration_limit(override: int | None) -> int:
+    """Match the interactive backend, including zero for unlimited iterations."""
+    if override is not None:
+        return max(0, override)
+    try:
+        return max(0, int(os.getenv("AGENT_MAX_REACT_ITERATIONS", "50")))
+    except ValueError:
+        return 50
+
+
 def build_agent(
     mode: str,
     llm: Any,
@@ -114,7 +125,7 @@ def build_agent(
     paths: StatePaths,
     *,
     session_name: str,
-    max_iterations: int = 6,
+    max_iterations: int | None = None,
     start_background: bool = True,
 ) -> AgentBundle:
     """Assemble the agent the way ``agent.cli.backend`` does, under isolated state."""
@@ -158,7 +169,7 @@ def build_agent(
         llm_client=llm,
         tool_registry=tools,
         system_prompt=system_prompt,
-        max_iterations=max_iterations,
+        max_iterations=iteration_limit(max_iterations),
         task_store=task_store,
         memory_store=memory_store,
         skill_store=skill_store,
@@ -198,6 +209,7 @@ def _index_trace(bundle: AgentBundle) -> dict[str, Any] | None:
 async def run_turn(bundle: AgentBundle, text: str, *, request_id: str, turn: int) -> dict[str, Any]:
     """One user turn in the backend's order, with Session Recall auto-logging."""
     from agent.core.msg import ContentBlock, Msg
+    from agent.runtime.session_recall import hide_turn_messages, restore_turn_messages, turn_messages
 
     agent = bundle.agent
     stem = Path(agent.context.session_path).stem
@@ -205,7 +217,7 @@ async def run_turn(bundle: AgentBundle, text: str, *, request_id: str, turn: int
         stem, title=stem, personality=agent.context.persona_id,
         workspace_key=bundle.workspace.key, workspace_root=bundle.workspace.root,
     )
-    bundle.recall.log_message(recall_session, "user", text)
+    message_id = bundle.recall.log_message(recall_session, "user", text)
     run = bundle.task_store.start_run(request_id, text, session_id=agent.context.session_scope, model=bundle.model)
     message = Msg(content=[ContentBlock.text(text)], id=request_id,
                   metadata={"request_id": request_id, "task_id": run["id"], "runtime_task_id": run["id"]})
@@ -214,14 +226,18 @@ async def run_turn(bundle: AgentBundle, text: str, *, request_id: str, turn: int
     chunks: list[str] = []
     errors: list[str] = []
     tool_calls: list[str] = []
-    async for event in agent.reply_stream(message):
-        kind = event.get("type")
-        if kind == "chunk":
-            chunks.append(str(event.get("content", "")))
-        elif kind == "error":
-            errors.append(str(event.get("code") or event.get("message") or "error"))
-        elif kind == "tool_calls":
-            tool_calls.extend(str(call.get("name") or "") for call in event.get("calls") or [])
+    hidden = hide_turn_messages(turn_messages(bundle.recall, message_id))
+    try:
+        async for event in agent.reply_stream(message):
+            kind = event.get("type")
+            if kind == "chunk":
+                chunks.append(str(event.get("content", "")))
+            elif kind == "error":
+                errors.append(str(event.get("code") or event.get("message") or "error"))
+            elif kind == "tool_calls":
+                tool_calls.extend(str(call.get("name") or "") for call in event.get("calls") or [])
+    finally:
+        restore_turn_messages(hidden)
     bundle.task_store.finish_run(run["id"], "failed" if errors else "completed", errors[0] if errors else "")
     reply = "".join(chunks)
     if reply:

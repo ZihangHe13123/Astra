@@ -359,7 +359,9 @@ def run_execution_script(source: str, expected: str, identity: tuple, checksum: 
     verify_execution_script(filename, expected, identity, checksum)
     sys.argv[0] = filename
     full = os.path.abspath(filename)
-    if not sys.flags.safe_path:
+    # The selected system Python may predate safe_path (3.11). -I already
+    # excluded the script directory on those versions and must keep doing so.
+    if not getattr(sys.flags, "safe_path", sys.flags.isolated):
         sys.path[:1] = [os.path.dirname(os.path.realpath(full))]
     module = types.ModuleType("__main__")
     module.__dict__.update(

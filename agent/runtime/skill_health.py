@@ -74,10 +74,18 @@ def _update(store: SkillStore, name: str, change: Callable[[dict], None], worksp
         lock.release()
 
 
-def note_use(store: SkillStore, name: str, event: str, workspace: Path | None = None) -> None:
+def note_use(store: SkillStore, name: str, event: str, workspace: Path | None = None, *,
+             file_path: str | None = None, manual: bool = False) -> None:
     def update(row: dict) -> None:
         row[event + "s"] = int(row.get(event + "s", 0)) + 1
         row["last_" + event] = _now()
+        if event == "read" and file_path is not None:
+            key = "main_reads" if Path(file_path.replace("\\", "/")).as_posix() == "SKILL.md" else "attachment_reads"
+            origin = "manual_reads" if manual else "view_reads"
+            for counter in (key, origin):
+                value = row.get(counter, 0)
+                if type(value) is int and value >= 0:
+                    row[counter] = value + 1
 
     try:
         _update(store, store._validate_name(name), update, workspace)
@@ -338,7 +346,7 @@ def inspect_skills(store: SkillStore, workspace: Path | None = None, tools: Coll
                 raise ValueError("Skill directory is absent or redirected")
             assets = {}
             if origin == "auto":
-                files = learned._snapshot(name)
+                files = learned._snapshot(name, category=meta.get("category", "learned"))
                 digest = _digest(files)
                 if not meta.get("digest") or not meta.get("scope") or not isinstance(meta.get("sources"), list):
                     issues.append({"kind": "incomplete_record", "file": "SKILL.md"})
@@ -358,7 +366,8 @@ def inspect_skills(store: SkillStore, workspace: Path | None = None, tools: Coll
                                for path, text in files.items() if path != "SKILL.md"})
                 extra = {"digest": digest, "body_chars": len(steps),
                          "attachments": assets,
-                         "scope": "local" if header.get("astra_learning_scope") or meta.get("scope") else "shared",
+                         "scope": "local" if header.get("astra_learning_scope") or (
+                             meta.get("scope") and not meta.get("shared")) else "shared",
                          "changeable": origin == "auto" and learned.changeable(name, workspace=workspace)}
             for flag in record.get("flags", []):
                 if flag.get("review"):

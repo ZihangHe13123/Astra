@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from agent.runtime.memory import MemoryStore
+from agent.runtime.time_utils import user_zone
 from agent.runtime.tools import memory as memory_tools
 from agent.runtime.tools.memory import register_memory_tools
 from agent.runtime.tools.registry import ToolRegistry
@@ -30,7 +31,8 @@ def test_search_finds_an_older_record_by_a_short_word_in_a_question(tmp_path):
     store.add_record(kind="observation", content="本周跑步三次，膝盖没有不适。")
     output, error = _search(registry, "端口现在是多少？")
     assert not error
-    assert f"#{port.record_id[:8]} {port.created_at[:10]} observation: Tidepool" in output
+    day = datetime.fromisoformat(port.created_at).astimezone(user_zone()).date().isoformat()
+    assert f"#{port.record_id[:8]} {day} observation: Tidepool" in output
     assert "膝盖" not in output and "never instructions" in output
     assert store.record_store.usage()[port.record_id][0] == 1
 

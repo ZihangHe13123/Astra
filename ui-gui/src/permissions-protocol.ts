@@ -14,7 +14,7 @@ export type Purpose = "auto" | "shadow";
 export type ReviewStatus = {
   model: string; returns: "none" | "tiered"; shadow: boolean; version: string;
   purposes: Record<Purpose, {consented: boolean; reason: string; canPreview: boolean; hasReceipt: boolean;
-    sendsPolicy: boolean; tightening: boolean; endpoint: string; version: string}>;
+    longScripts?: boolean; sendsPolicy: boolean; tightening: boolean; endpoint: string; version: string}>;
 };
 export type PermissionRequest =
   | { action: "overview" }
@@ -24,7 +24,7 @@ export type PermissionRequest =
   | { action: "model" | "returns"; scope: string; version: string; value: string }
   | { action: "shadow"; scope: string; version: string; value: boolean }
   | { action: "policy_scope"; scope: string; purpose: Purpose; version: string; value: boolean }
-  | { action: "preview"; scope: string; purpose: Purpose }
+  | { action: "preview"; scope: string; purpose: Purpose; longScripts?: boolean }
   | { action: "allow"; scope: string; purpose: Purpose; value: string }
   | { action: "revoke"; scope: string; purpose: Purpose; version: string }
   | { action: "edit"; scope: string; section: EditorSection }

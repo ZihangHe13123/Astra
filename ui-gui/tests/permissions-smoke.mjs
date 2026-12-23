@@ -48,7 +48,13 @@ export async function verifyPermissions(page, app, folder, endpoint, output) {
   const formal = review.getByRole("region", {name:"正式审查", exact:true});
   await formal.getByLabel("此用途发送审查偏好").click();
   await expect(formal.getByLabel("此用途发送审查偏好")).toBeChecked();
+  await formal.getByRole("button", {name:"预览含长脚本的正式审查范围"}).click();
+  const scopeNotice = formal.getByRole("group", {name:"正式审查外发预览"});
+  await expect(scopeNotice).toContainText("8,192");
+  await expect(scopeNotice).toContainText("16,384");
+  await scopeNotice.getByRole("button", {name:"取消预览"}).click();
   await formal.getByRole("button", {name:"预览正式审查外发内容"}).click();
+  await expect(formal.getByRole("group", {name:"正式审查外发预览"})).toContainText("不含长脚本");
   await expect(formal.getByRole("group", {name:"正式审查外发预览"})).toContainText(endpoint);
   await formal.getByRole("button", {name:"允许正式审查发送"}).click();
   await expect(formal).toContainText("已允许外发");

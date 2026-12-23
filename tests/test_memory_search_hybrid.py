@@ -114,6 +114,21 @@ def add(archive, text=CONTENT, **kwargs):
     return archive.store.add_record(kind="observation", content=text, **kwargs)
 
 
+def test_incremental_index_retimes_only_offsetless_memories(archive, monkeypatch):
+    monkeypatch.setenv("AGENT_TIMEZONE", "UTC")
+    stamp = "2024-03-06T00:30:00"
+    local = add(archive, valid_from=stamp, last_confirmed_at=stamp)
+    absolute = add(archive, "A glass on the desk.", valid_from=stamp + "Z", last_confirmed_at=stamp + "Z")
+    assert index(archive) == 2
+
+    monkeypatch.setenv("AGENT_TIMEZONE", "Pacific/Honolulu")
+    assert index(archive) == 1
+    result, lookup, _ = asyncio.run(search(archive.registry, "2024-03-06 ceramic drinkware"))
+    assert not lookup.lexical.result.relevance
+    assert local.record_id[:8] in result["output"] and absolute.record_id[:8] not in result["output"]
+    assert index(archive) == 0
+
+
 def other_registry(archive, *, workspace="repo-a", hindsight=None):
     registry = ToolRegistry()
     memory_tools.register_memory_tools(
@@ -143,6 +158,7 @@ async def broker_search(archive, query, active=frozenset()):
 
 @pytest.mark.parametrize(("failure", "status", "reason"), [
     ("cold", "cold", ""),
+    ("busy", "busy", ""),
     ("missing", "absent", ""),
     ("encode_error", "error", "encode_error"),
     ("encode_timeout", "timeout", "timeout"),
@@ -152,7 +168,7 @@ async def broker_search(archive, query, active=frozenset()):
     ("external_endpoint", "error", "external_endpoint"),
 ])
 def test_vector_failure_preserves_lexical_output_and_explains_an_empty_search(
-    archive, monkeypatch, failure, status, reason,
+    archive, monkeypatch, failure, status, reason, request,
 ):
     record = add(archive, "The porcelain saucer is on the shelf.")
     assert index(archive) == 1
@@ -163,6 +179,11 @@ def test_vector_failure_preserves_lexical_output_and_explains_an_empty_search(
     monkeypatch.setenv("ASTRA_MEMORY_SEARCH_MODE", "hybrid")
     if failure == "cold":
         monkeypatch.setattr(embedder, "_instance", None)
+    elif failure == "busy":
+        client = embedder.Embedder(archive.encoder)
+        client._encode_lock.acquire()
+        request.addfinalizer(client._encode_lock.release)
+        monkeypatch.setattr(embedder, "_instance", client)
     elif failure == "missing":
         archive.vectors.unlink()
     elif failure == "encode_error":
@@ -439,7 +460,7 @@ def test_timed_out_searches_hold_the_same_slots_as_context_index(archive, monkey
             (pack, broker_trace), (later, lookup, _) = await asyncio.gather(
                 broker_search(archive, QUERY), search(archive.registry, "different words"),
             )
-            assert pack.rows and broker_trace.semantic_status["memory"] == "cold"
+            assert pack.rows and broker_trace.semantic_status["memory"] == "busy"
             assert WORDS_ONLY in later["output"] and lookup.vector is not None and lookup.vector.status == "timeout"
             assert sorted(calls) == sorted([QUERY, "shelf cup"])
         finally:

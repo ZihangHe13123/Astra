@@ -355,6 +355,11 @@ with some records left out so the archive is ahead of memory, and reports
 which expected changes were proposed, whether stale memories were revised in
 place rather than duplicated, and how many other proposals were made.
 
+Live evaluation follows the backend's `AGENT_MAX_REACT_ITERATIONS` setting
+(default 50, zero for unlimited). Use `--max-iterations 6` to reproduce a
+six-iteration trial. The report lists turns that hit the limit separately
+from answer quality, including turns that produced a final reply.
+
 ## Importing Hermes history
 
 The importer defaults to `~/.hermes/state.db` and the repository-local

@@ -41,11 +41,12 @@ def test_automatic_skill_shows_model_maintainer(registry, tmp_path):
     )
 
 
-def test_externally_edited_skill_shows_user_maintainer(registry, tmp_path):
+def test_externally_edited_skill_explains_protection(registry, tmp_path):
     path = create(registry, tmp_path)
     body = path.read_text(encoding="utf-8") + "\nCheck the local configuration too.\n"
     path.write_text(body, encoding="utf-8")
-    assert execute(registry, "skill_view", name="local-check") == USER_LINE.format(name="local-check") + body
+    line, content = execute(registry, "skill_view", name="local-check").split("\n", 1)
+    assert "模型维护，此处不能改" in line and "外部" in line and content == body
 
 
 def test_user_skill_shows_user_maintainer(registry, tmp_path):
@@ -74,7 +75,10 @@ def test_incomplete_ownership_entries_keep_the_skill_readable(registry, tmp_path
     del state["skills"]["second-check"]["scope"]
     index.write_text(json.dumps(state), encoding="utf-8")
     views = {name: execute(registry, "skill_view", name=name) for name in paths}
-    assert views == {name: USER_LINE.format(name=name) + path.read_text(encoding="utf-8") for name, path in paths.items()}
+    for name, path in paths.items():
+        line, content = views[name].split("\n", 1)
+        assert "模型维护，此处不能改" in line and "不完整" in line
+        assert content == path.read_text(encoding="utf-8")
 
 
 def test_mixed_case_name_shows_normalized_maintainer(registry, tmp_path):

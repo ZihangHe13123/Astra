@@ -466,7 +466,14 @@ def register_code_tools(
                     args.read_intent = await asyncio.to_thread(ReadIntent.prepare, plan, source, args)
                 if plan and plan.findings.targets:
                     args.verify_execution = plan.verify_targets
-                args.shell_review = assessed.facts if assessed else None
+                facts = assessed.facts if assessed else None
+                if (facts and assessed and plan and plan.executable and type(active) is LocalSandbox
+                        and not force_host and not elevate and len(assessed.local_scripts) == 1
+                        and assessed.local_scripts[0].cwd_identity is not None
+                        and assessed.local_scripts[0].interpreter and not assessed.review_limit
+                        and not plan.findings.notices and not request):
+                    facts = replace(facts, bound_host_script=True)
+                args.shell_review = facts
                 if assessed is not None and pty is None and (assessed.has_candidates or assessed.review_limit):
                     def verify() -> None:
                         dialect, namespace = shell_location(active, source, environment, force_host, workdir=workdir)

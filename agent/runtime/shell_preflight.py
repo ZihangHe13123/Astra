@@ -55,7 +55,7 @@ class ShellAssessment:
         except ParserBudgetExceeded as exc:
             raise ValueError("Local script inputs could not be revalidated within the hard limit") from exc
         if inputs != self.local_scripts:
-            raise ValueError("Local script target or content changed after shell preflight")
+            raise ValueError("Local script target, content or working directory changed after shell preflight")
 
 
 def assess_shell(
@@ -104,7 +104,7 @@ def assess_shell(
                 dialect=dialect,
                 script_root=workspace,
                 host_paths=host_paths,
-                observed=scripts, mounted_deletions=mounted_deletions or frozenset(),
+                observed=scripts, issues=observation.issues if observation else (), mounted_deletions=mounted_deletions or frozenset(),
             )
             review_steps = review.used
     except ParserBudgetExceeded as exc:

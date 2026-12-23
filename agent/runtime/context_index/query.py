@@ -226,6 +226,11 @@ def retrieval_terms(text: str, *, word_split: bool = True, english_stopwords: bo
     return tuple(term for term in dict.fromkeys(terms) if term not in stops)[:12]
 
 
+def substring_pattern(term: str) -> str:
+    """Bind a literal substring to a SQLite LIKE with backslash as the escape character."""
+    return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 def lexical_match_sql(column: str, terms: tuple[str, ...]) -> tuple[str, tuple[str, ...], int]:
     """Shared Session/Record coverage rule; column is an internal SQL expression.
 
@@ -233,9 +238,7 @@ def lexical_match_sql(column: str, terms: tuple[str, ...]) -> tuple[str, tuple[s
     sufficient for a short query. Rank coverage before truncating either pool.
     """
     score = " + ".join(f"(CASE WHEN {column} LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)" for _ in terms)
-    params = tuple(
-        "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%" for term in terms
-    )
+    params = tuple(substring_pattern(term) for term in terms)
     return score or "0", params, min(2, len(terms))
 
 

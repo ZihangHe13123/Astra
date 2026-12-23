@@ -17,10 +17,12 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from math import log1p
 
-from .query import QueryPlan, retrieval_terms
+from .query import QueryPlan, retrieval_terms, substring_pattern
 
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _ASCII = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+# Fold ASCII and replace every non-word byte with a separator in one pass.
+_WORD_BYTES = bytes(b if b in b"abcdefghijklmnopqrstuvwxyz0123456789_" else 32 for b in bytes(range(256)).lower())
 _REQUEST_WORDS = frozenset({
     "a", "an", "are", "as", "at", "be", "by", "can", "could", "do", "does",
     "have", "help", "in", "is", "it", "of", "on", "or", "please", "should",
@@ -56,10 +58,6 @@ def _is_pair(term: str) -> bool:
     return len(term) == 2 and all(_CJK.match(character) for character in term)
 
 
-def _like(term: str) -> str:
-    return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-
-
 def _coverage_text(text: str) -> str:
     return str(text)[:6000].lower()
 
@@ -75,12 +73,13 @@ class LexicalQuery:
     idf_positions: tuple[tuple[int, float], ...] = ()
 
     @classmethod
-    def from_text(cls, text: str, *, word_split: bool = True, use_switches: bool = False) -> LexicalQuery:
+    def from_text(cls, text: str, *, word_split: bool = True, use_switches: bool = False,
+                  english_stopwords: bool = False) -> LexicalQuery:
         """``word_split=False`` keeps character trigrams for sources without a pair index."""
         raw = unicodedata.normalize("NFKC", str(text)[:900])
         normalized = raw.casefold()
         mixed = bool(_CJK.search(raw))
-        english = use_switches and os.getenv("ASTRA_CONTEXT_INDEX_STOPWORDS") == "english"
+        english = english_stopwords or (use_switches and os.getenv("ASTRA_CONTEXT_INDEX_STOPWORDS") == "english")
         mixed_anchors = mixed and (not use_switches or os.getenv("ASTRA_CONTEXT_INDEX_MIXED_ANCHORS") != "identifiers")
         anchor_words = []
         semantic_words = []
@@ -130,13 +129,64 @@ class LexicalQuery:
     def minimum(self) -> int:
         return min(2, len(self.terms))
 
-    def mask_sql(self, column: str) -> tuple[str, tuple[str, ...]]:
+    def mixed_prefilters(
+        self, connection: sqlite3.Connection, table: str, row_id: str, minimum: int,
+    ) -> tuple[str, tuple[str, str] | None]:
+        """Return a required whole-row MATCH and an optional per-term index."""
+        long_terms = [term for term in self.terms if len(term) >= 3]
+        if not long_terms:
+            return "", None
+        # A row can qualify on short terms alone unless it needs an indexed
+        # target or there are too few short terms to meet minimum coverage.
+        required = self.anchor_fts_query()
+        if not required and len(self.terms) - len(long_terms) < minimum:
+            required = " OR ".join(f'"{term}"' for term in long_terms)
+        if table == "activity_events":  # Multiple fields, no per-term shortcut.
+            return required, None
+        if self.anchors and not required:
+            return "", None
+        # An external-content FTS table reports the source row count even
+        # when incomplete. The optional docsize table counts indexed rows.
+        index = table + "_fts"
+        sizes = index + "_docsize"
+        schema = dict(connection.execute(
+            "SELECT name, sql FROM sqlite_master WHERE (type='table' AND name IN (?, ?, 'recall_meta')) "
+            "OR (type='trigger' AND tbl_name=?)", (index, sizes, table),
+        ))
+        ddl = schema.get(index, "").lower()
+        if "trigram" not in ddl or "case_sensitive" in ddl or sizes not in schema:
+            return "", None
+        counts = connection.execute(f"SELECT (SELECT count(*) FROM {sizes}), (SELECT count(*) FROM {table})")
+        indexed, total = counts.fetchone()
+        if indexed != total:
+            return "", None
+        if table == "messages" and "recall_meta" not in schema:
+            # Legacy archives can still narrow a required target, but must
+            # not use postings to skip individual literal checks.
+            return required, None
+        # Missing update triggers can leave the row count unchanged.
+        if not all(table + suffix in schema for suffix in ("_ai", "_ad", "_au")):
+            return "", None
+        if table == "messages" and connection.execute(
+            "SELECT 1 FROM recall_meta WHERE key='fts_stale' AND value='1'"
+        ).fetchone():
+            return "", None
+        return required, None if self.anchors else (row_id, index)
+
+    def mask_sql(self, column: str, *, trigram: tuple[str, str] | None = None) -> tuple[str, tuple[str, ...]]:
         """Column names are internal expressions, never user input."""
-        sql = " + ".join(
-            f"(CASE WHEN {column} LIKE ? ESCAPE '\\' THEN {1 << i} ELSE 0 END)"
-            for i in range(len(self.terms))
-        )
-        return sql or "0", tuple(_like(term) for term in self.terms)
+        checks, params = [], []
+        for i, term in enumerate(self.terms):
+            skip = ""
+            if trigram and len(term) >= 3:
+                # A trigram hit can fold more Unicode characters than LIKE.
+                # Only skip misses. CASE evaluates the literal check lazily.
+                row_id, table = trigram
+                skip = f"WHEN {row_id} NOT IN (SELECT rowid FROM {table}(?)) THEN 0 "
+                params.append(f'"{term}"')
+            checks.append(f"(CASE {skip}WHEN {column} LIKE ? ESCAPE '\\' THEN {1 << i} ELSE 0 END)")
+            params.append(substring_pattern(term))
+        return " + ".join(checks) or "0", tuple(params)
 
     def count_sql(self, mask: str) -> str:
         return " + ".join(f"(({mask} & {1 << i}) != 0)" for i in range(len(self.terms))) or "0"
@@ -155,7 +205,7 @@ class LexicalQuery:
         counts = ", ".join(f"count(CASE WHEN {column} LIKE ? ESCAPE '\\' THEN 1 END)" for _ in self.terms)
         n, *frequencies = connection.execute(
             f"SELECT count(*), {counts} FROM {rows} WHERE {where}",
-            (*(_like(term) for term in self.terms), *parameters),
+            (*(substring_pattern(term) for term in self.terms), *parameters),
         ).fetchone()
         idf = [log1p((n - df + 0.5) / (df + 0.5)) for df in frequencies]
         positions = []
@@ -209,7 +259,7 @@ class LexicalQuery:
                     f"UNION ALL SELECT id, {1 << i} AS bit FROM {pairs.rows} "
                     f"WHERE id > ? AND {pairs.column} LIKE ? ESCAPE '\\'"
                 )
-                params.extend((f'"{term}"', pairs.through, pairs.through, _like(term)))
+                params.extend((f'"{term}"', pairs.through, pairs.through, substring_pattern(term)))
         return (
             "query_masks AS MATERIALIZED (SELECT id, sum(bit) AS query_match_mask FROM ("
             + " UNION ALL ".join(postings) + ") GROUP BY id HAVING count(*) >= ?)",
@@ -217,21 +267,21 @@ class LexicalQuery:
         )
 
     def bind_anchor_sql(self, connection: sqlite3.Connection, column: str) -> str:
-        """One boundary scan instead of lower/copy/GLOB for every anchor."""
+        """Match literal identifiers at ASCII word boundaries."""
         if not self.anchors:
             return "1"
-        pattern = re.compile(
-            r"(?:" + "|".join(map(re.escape, self.anchors)) + r")(?![a-z0-9_])",
-            re.IGNORECASE | re.ASCII,
-        )
-        def matches(value: str | None) -> int:
-            text = str(value or "")
-            position = 0
-            while match := pattern.search(text, position):
-                if match.start() == 0 or text[match.start() - 1] not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_":
-                    return 1
-                position = match.start() + 1
-            return 0
+        if any("." in term or "-" in term for term in self.anchors):
+            # Internal punctuation is literal in identifiers like a.b or ci-cd.
+            pattern = re.compile(r"\b(?:" + "|".join(map(re.escape, self.anchors)) + r")\b", re.I | re.ASCII)
+
+            def matches(value: str | None) -> int:
+                return int(pattern.search(str(value or "")) is not None)
+        else:
+            needles = tuple(b" " + term.encode().lower() + b" " for term in self.anchors)
+
+            def matches(value: str | None) -> int:
+                text = b" " + str(value or "").encode().translate(_WORD_BYTES) + b" "
+                return int(any(needle in text for needle in needles))
 
         connection.create_function(
             "context_index_anchors", 1, matches, deterministic=True,

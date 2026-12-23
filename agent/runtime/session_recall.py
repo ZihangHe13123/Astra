@@ -13,7 +13,9 @@ Usage (from agent tools):
 """
 
 from agent.runtime.paths import state_dir
+from agent.runtime.time_utils import user_zone
 
+import hashlib
 import json
 import logging
 import os
@@ -25,13 +27,15 @@ import unicodedata
 import uuid
 from collections.abc import Collection, Sequence
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 DB_DIR = state_dir()
 DB_PATH = DB_DIR / "sessions.db"
+# Generated titles often repeat the archive source key, which cannot be used to scroll.
+SESSION_TITLE_SQL = "CASE WHEN s.title = s.source_session_key THEN '' ELSE s.title END"
 SESSION_RECALL_DB_ENV = "ASTRA_SESSION_RECALL_DB"
 logger = logging.getLogger(__name__)
 
@@ -95,7 +99,7 @@ def _fmt_ts(ts: Optional[float]) -> str:
     if ts is None:
         return "unknown"
     try:
-        dt = datetime.fromtimestamp(ts)
+        dt = datetime.fromtimestamp(ts, user_zone())
         return dt.strftime("%Y-%m-%d %H:%M")
     except Exception:
         return str(ts)
@@ -107,6 +111,38 @@ class TurnMessages:
 
     path: Path
     ids: frozenset[int]
+    ambiguous: bool = False
+    receipt: str = field(default="", repr=False)
+
+
+def turn_receipts(db: sqlite3.Connection, ids: Collection[int], *, scope: str | None = None) -> dict[int, str]:
+    """Bind a foreground turn to its archive and exact user row, without storing a copy of the text."""
+    if not ids:
+        return {}
+    try:
+        rows = db.execute(
+            "SELECT r.value, m.id, m.session_id, coalesce(s.source_session_key,s.id), m.timestamp, "
+            "CAST(m.content AS BLOB) FROM messages m JOIN sessions s ON s.id=m.session_id "
+            "JOIN recall_meta r ON r.key='archive_id' "
+            "WHERE m.role='user' AND m.id IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(ids)),),
+        )
+    except sqlite3.OperationalError as exc:
+        if "no such table: recall_meta" in str(exc):
+            return {}  # Older read-only archives have no verifiable identity.
+        raise
+    result = {}
+    for archive, mid, sid, origin, stamp, body in rows:
+        if (not isinstance(archive, str) or not re.fullmatch("[0-9a-f]{32}", archive)
+                or not isinstance(sid, str) or not isinstance(origin, str)
+                or not isinstance(stamp, (int, float)) or not isinstance(body, bytes)
+                or (scope is not None and origin != scope)):
+            continue
+        identity = json.dumps(["turn-v1", archive, mid, sid, origin, stamp], separators=(",", ":"))
+        digest = hashlib.sha256(identity.encode())
+        digest.update(body)
+        result[mid] = digest.hexdigest()
+    return result
 
 
 # The request a turn is answering is archived before the model runs, so a
@@ -120,7 +156,17 @@ def turn_messages(recall: object, message_id: object) -> TurnMessages | None:
         return None
     if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
         return None
-    return TurnMessages(recall.db_path.resolve(), frozenset({message_id}))
+    ids = frozenset({message_id})
+    # Capture from the writer's connection. Reopening the same path later can
+    # return a different database, even with identical session and message IDs.
+    receipt = ""
+    writer = recall._conn
+    if writer is not None:
+        try:
+            receipt = turn_receipts(writer, ids).get(message_id, "")
+        except sqlite3.Error:
+            pass  # The active request must still be hidden from search.
+    return TurnMessages(recall.db_path.resolve(), ids, receipt=receipt)
 
 
 def hide_turn_messages(messages: TurnMessages | None) -> Token[TurnMessages | None]:
@@ -144,6 +190,33 @@ def hidden_message_ids(recall: "SessionRecall") -> frozenset[int]:
     return messages.ids
 
 
+def mark_turn_ambiguous() -> None:
+    """Another user input reached the model. Still hide the original request from searches."""
+    messages = _TURN_MESSAGES.get()
+    if messages is not None:
+        _TURN_MESSAGES.set(replace(messages, ambiguous=True))
+
+
+def memory_turn_reference(session_scope: str) -> tuple[int, str] | None:
+    """Identify the writing turn, without inferring where the saved fact came from."""
+    messages = _TURN_MESSAGES.get()
+    if messages is None or messages.ambiguous or not messages.receipt or len(messages.ids) != 1:
+        return None
+    from .context_index.sqlite_reader import open_readonly
+
+    mid, = messages.ids
+    try:
+        if messages.path != configured_session_recall_path().resolve():
+            return None
+        with open_readonly(messages.path) as db:
+            # Branches share an archive under the conversation stem. Never guess
+            # that a branch-specific scope refers to that same conversation.
+            current = turn_receipts(db, messages.ids, scope=session_scope).get(mid)
+            return (mid, messages.receipt) if current == messages.receipt else None
+    except (OSError, sqlite3.Error):
+        return None
+
+
 def _hidden_clause(column: str, hide: Collection[int]) -> tuple[str, tuple[int, ...]]:
     """``AND column NOT IN (...)`` for hidden ids, or nothing when none are hidden."""
     ids = tuple(sorted(hide))
@@ -158,11 +231,13 @@ def _shows_session(marks: str) -> str:
             f"AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id = s.id AND id NOT IN ({marks})))")
 
 
-# A scroll returns its anchor message whole up to this bound, so one long
-# message can be read; its neighbours and all other views are short excerpts.
+# A scroll can read a long anchor. Automatic discovery spends only spare
+# excerpt space on longer messages and never exceeds the scroll limits.
 SCROLL_ANCHOR_CHARS = 20_000
 _SCROLL_NEIGHBOUR_CHARS = 500
 _WINDOW_CHARS = 200
+DEFAULT_WINDOW = 3
+SEARCH_LIMIT = 20
 _LIKE_SNIPPET_CHARS = 200
 # Matches beyond the rows returned are counted exactly up to this many. Past it
 # the count is a lower bound, which keeps a broad substring query from reading
@@ -180,19 +255,47 @@ def _mark_cut(item: Dict[str, Any], shown: str, full: Optional[str]) -> Dict[str
     return item
 
 
+def _excerpt(row: dict, size: int, terms: Sequence[str] = ()) -> dict:
+    content = row["content"]
+    start = 0
+    if terms and len(content) > size:
+        # Try a bounded set of windows. Keep the opening on equal coverage.
+        text = content.lower()
+        starts = {0}
+        for term in terms:
+            for pos in (text.find(term), text.rfind(term)):
+                if pos >= 0:
+                    starts.add(min(len(content) - size, max(0, pos - size // 4)))
+
+        def score(offset: int) -> tuple[int, int]:
+            window = text[offset:offset + size]
+            return sum(term in window for term in terms), -offset
+
+        start = max(starts, key=score)
+    shown = content[start:start + size]
+    return _mark_cut({**row, "content": shown}, shown, content)
+
+
 class SearchResults(List[Dict[str, Any]]):
     """Search rows plus how the query was matched and how many messages match.
 
     ``matching`` is "fts" for the full-text index and "substring" when the
-    query fell back to LIKE; ``note`` then says why and what that changes.
+    query fell back to LIKE. Only the implicit any-term fallback supplies
+    ``relaxed_terms``. Ranked hybrid results use "closest".
     ``total`` counts the matching messages, which can be more than the rows
     listed; with ``total_is_lower_bound`` set, at least that many match.
     """
 
     matching = "fts"
+    relaxed_terms: tuple[str, ...] = ()
     note = ""
     total = 0
     total_is_lower_bound = False
+
+
+def _candidate_limit(limit: int, window: int | None, sort: str | None = None) -> int:
+    # Look beyond overlapping hits without repeating the search or vector lookup.
+    return max(limit, SEARCH_LIMIT) if limit > 1 and window is None and not sort else limit
 
 
 def _count_matches(
@@ -236,6 +339,29 @@ def _like_alternatives(query: str) -> List[tuple[List[str], List[str]]]:
     return [item for item in alternatives if item[0]]
 
 
+def _identifier_hits(conn: sqlite3.Connection, query: str, select: str, params: tuple, limit: int) -> list[sqlite3.Row]:
+    """Find literal targets across all eligible rows, independent of the recency cutoff."""
+    from .context_index.lexical import LexicalQuery
+
+    words = LexicalQuery.from_text(query, use_switches=True, english_stopwords=True)
+    # A short version token such as v2 must not disable a longer trigram target.
+    names = tuple(term for term in words.semantic_anchors if len(term) >= 3)
+    if not names:
+        return []
+    targets = replace(words, anchors=names)
+    # Trigram MATCH can also find a prefix. Require the same word boundaries as lexical search.
+    boundary, values = targets.anchor_sql("m.content")
+    try:
+        return conn.execute(
+            f"{select} AND m.id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?) "
+            f"AND ({boundary}) ORDER BY m.timestamp DESC LIMIT ?",
+            (*params, targets.anchor_fts_query(), *values, limit),
+        ).fetchall()
+    except sqlite3.DatabaseError:
+        # The index may be unavailable even when the ordinary substring read succeeds.
+        return []
+
+
 def configured_session_recall_path() -> Path:
     configured = os.getenv(SESSION_RECALL_DB_ENV, "").strip()
     return Path(configured).expanduser() if configured else Path(DB_PATH).expanduser()
@@ -252,7 +378,6 @@ class SessionRecall:
         )
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
-        self._fts_stale = False
 
     @property
     def db_path(self) -> Path:
@@ -292,6 +417,13 @@ class SessionRecall:
             self._conn = None
 
     # ── schema ────────────────────────────────────────────────
+
+    @property
+    def _fts_stale(self) -> bool:
+        # Auto-logging and search use separate connections. Either can detach or rebuild FTS.
+        return self._get_conn().execute(
+            "SELECT 1 FROM recall_meta WHERE key='fts_stale' AND value='1'"
+        ).fetchone() is not None
 
     def init_db(self):
         """Create tables and FTS5 index if they don't exist."""
@@ -337,13 +469,15 @@ class SessionRecall:
                 value TEXT NOT NULL
             );
         """)
-        stale = conn.execute(
-            "SELECT 1 FROM recall_meta WHERE key='fts_stale' AND value='1'"
-        ).fetchone() is not None
+        # Existing archives need no write lock on reopen. Concurrent first
+        # opens must keep the same ID, including across moves and backups.
+        if conn.execute("SELECT 1 FROM recall_meta WHERE key='archive_id'").fetchone() is None:
+            conn.execute("INSERT OR IGNORE INTO recall_meta(key, value) VALUES ('archive_id', ?)", (uuid.uuid4().hex,))
+            conn.commit()
         fts_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts'"
         ).fetchone() is not None
-        if stale:
+        if self._fts_stale:
             try:
                 self._rebuild_fts(conn)
             except sqlite3.DatabaseError as exc:
@@ -380,6 +514,21 @@ class SessionRecall:
                 ON messages(session_id, timestamp DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_sessions_workspace_key
                 ON sessions(workspace_key);
+            -- Forward only. A diagnostics query must never re-read a message to hash it.
+            CREATE TABLE IF NOT EXISTS wiki_input_proofs (
+                message_id INTEGER PRIMARY KEY, receipt TEXT NOT NULL, has_text INTEGER NOT NULL,
+                archive_id TEXT NOT NULL, source_key TEXT NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS wiki_proof_replace AFTER INSERT ON messages BEGIN
+                DELETE FROM wiki_input_proofs WHERE message_id=new.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS wiki_proof_delete AFTER DELETE ON messages BEGIN
+                DELETE FROM wiki_input_proofs WHERE message_id=old.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS wiki_proof_update
+            AFTER UPDATE OF id,session_id,role,timestamp,content ON messages BEGIN
+                DELETE FROM wiki_input_proofs WHERE message_id IN (old.id,new.id);
+            END;
         """)
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_source_key "
@@ -487,7 +636,6 @@ class SessionRecall:
         except BaseException:
             conn.rollback()
             raise
-        self._fts_stale = True
         logger.error(
             "Session Recall FTS disabled after write failure; canonical messages remain writable: %s",
             exc,
@@ -509,7 +657,6 @@ class SessionRecall:
             + _FTS_TRIGGERS_SQL
             + "COMMIT;"
         )
-        self._fts_stale = False
 
     # ── session lifecycle ─────────────────────────────────────
 
@@ -641,6 +788,8 @@ class SessionRecall:
                 "UPDATE sessions SET message_count = message_count + 1 WHERE id = ?",
                 (session_id,),
             )
+            if role == "user" and message_id:
+                self._record_input_proof(conn, message_id)
             self._index_cjk_pairs(conn, 500)
             conn.commit()
         except sqlite3.DatabaseError as exc:
@@ -657,10 +806,26 @@ class SessionRecall:
                 "UPDATE sessions SET message_count = message_count + 1 WHERE id = ?",
                 (session_id,),
             )
+            if role == "user" and message_id:
+                self._record_input_proof(conn, message_id)
             self._index_cjk_pairs(conn, 500)
             conn.commit()
         # The short-word index writes rows too; return the message's own id.
         return int(message_id or 0)
+
+    @staticmethod
+    def _record_input_proof(conn: sqlite3.Connection, mid: int) -> None:
+        try:
+            if receipt := turn_receipts(conn, [mid]).get(mid):
+                conn.execute(
+                    "INSERT INTO wiki_input_proofs SELECT m.id, ?, coalesce(length(trim(m.content)),0)>0, r.value, "
+                    "coalesce(s.source_session_key,s.id) FROM messages m JOIN sessions s ON s.id=m.session_id "
+                    "JOIN recall_meta r ON r.key='archive_id' WHERE m.id=?", (receipt, mid),
+                )
+        except sqlite3.Error:
+            if not conn.in_transaction:
+                raise
+            logger.warning("Wiki input proof unavailable for this archived turn")
 
     # ── search ────────────────────────────────────────────────
 
@@ -685,31 +850,34 @@ class SessionRecall:
         self,
         query: str,
         limit: int = 5,
-        window: int = 3,
+        window: int | None = DEFAULT_WINDOW,
         sort: Optional[str] = None,
         source_type: str = "",
         *,
         hide: Collection[int] = (),
-    ) -> List[Dict[str, Any]]:
+        prefer_identifiers: bool = False,
+    ) -> SearchResults:
         """FTS5 full-text search across all session messages.
 
         Returns list of dicts, each with:
           message_id, session_id, role, content snippet, timestamp,
           session_title, and a window_context list. Messages in ``hide`` are
-          neither matched, counted nor shown in a window.
+          neither matched, counted nor shown in a window. Pass ``window=None``
+          for automatic discovery with shared excerpts.
         """
         if not query or not query.strip():
-            return []
+            return SearchResults()
         source_filter = self._source_filter_sql(source_type)
         hidden, hidden_ids = _hidden_clause("m.id", hide)
+        stale = self._fts_stale
 
-        def like(reason: str) -> List[Dict[str, Any]]:
+        def like(reason: str) -> SearchResults:
             return self._search_like(
                 query.strip(), limit, source_type=source_type, window=window, sort=sort, reason=reason,
-                hide=hide,
+                hide=hide, prefer_identifiers=prefer_identifiers and not stale,
             )
 
-        if self._fts_stale:
+        if stale:
             return like("the full-text index is unavailable")
 
         # Trigram tokenizer requires >= 3 chars per *search term* for MATCH.
@@ -744,23 +912,24 @@ class SessionRecall:
                 m.id, m.session_id, m.role,
                 snippet(messages_fts, 0, '>>>', '<<<', '...', 40) AS snippet,
                 m.content, m.timestamp,
-                s.title AS session_title,
+                {SESSION_TITLE_SQL} AS session_title,
                 s.started_at
             {from_where}
             {order_sql}
             LIMIT ?
         """
+        pool = _candidate_limit(limit, window, sort)
         try:
             # One extra row tells a full page from a complete result set.
-            rows = conn.execute(sql, (query, *hidden_ids, limit + 1)).fetchall()
+            rows = conn.execute(sql, (query, *hidden_ids, pool + 1)).fetchall()
         except sqlite3.DatabaseError:
             return like("the full-text index could not run this query")
 
         results = SearchResults()
         results.total, results.total_is_lower_bound = _count_matches(
-            conn, len(rows), limit, from_where, (query, *hidden_ids),
+            conn, len(rows), pool, from_where, (query, *hidden_ids),
         )
-        for row in rows[:limit]:
+        for row in rows[:pool]:
             snippet = row["snippet"] or (row["content"][:120] if row["content"] else "")
             r = _mark_cut({
                 "message_id": row["id"],
@@ -770,12 +939,9 @@ class SessionRecall:
                 "timestamp": _fmt_ts(row["timestamp"]),
                 "session_title": row["session_title"],
             }, snippet.replace(">>>", "").replace("<<<", ""), row["content"])
-            r["window_context"] = self._get_window(
-                row["session_id"], row["id"], window, hide=hide,
-            )
             results.append(r)
 
-        return results
+        return self._with_windows(results, limit, window, hide)
 
     def _search_like(
         self,
@@ -783,11 +949,12 @@ class SessionRecall:
         limit: int,
         *,
         source_type: str = "",
-        window: int = 3,
+        window: int | None = DEFAULT_WINDOW,
         sort: Optional[str] = None,
         reason: str = "",
         hide: Collection[int] = (),
-    ) -> List[Dict[str, Any]]:
+        prefer_identifiers: bool = False,
+    ) -> SearchResults:
         """Substring fallback for queries the trigram index cannot answer.
 
         Terms are AND-ed, ``OR`` separates alternatives and ``NOT`` excludes.
@@ -795,66 +962,79 @@ class SessionRecall:
         holding any one of them are returned instead. Hidden messages never
         count as holding a term.
         """
+        from .context_index.query import substring_pattern
+
         conn = self._get_conn()
         source_filter = self._source_filter_sql(source_type)
         hidden, hidden_ids = _hidden_clause("m.id", hide)
         alternatives = _like_alternatives(query)
         order = "ASC" if sort == "oldest" else "DESC"
+        pool = _candidate_limit(limit, window, sort)
+        promoted = False
 
-        def _run(choices: List[tuple[List[str], List[str]]]) -> tuple[list, tuple[int, bool]]:
+        def _run(choices: List[tuple[List[str], List[str]]], *, prioritize: bool = False) -> tuple[list, tuple[int, bool]]:
+            nonlocal promoted
             where = " OR ".join(
                 "(" + " AND ".join(
-                    ["m.content LIKE ?"] * len(required) + ["m.content NOT LIKE ?"] * len(excluded)
+                    ["m.content LIKE ? ESCAPE '\\'"] * len(required) + ["m.content NOT LIKE ? ESCAPE '\\'"] * len(excluded)
                 ) + ")"
                 for required, excluded in choices
             )
-            params = tuple(f"%{term}%" for required, excluded in choices for term in (*required, *excluded))
+            params = tuple(substring_pattern(term) for required, excluded in choices for term in (*required, *excluded))
             params = (*params, *hidden_ids)
             from_where = (
                 "FROM messages m JOIN sessions s ON s.id = m.session_id "
                 f"WHERE ({where}) AND {source_filter} "
                 "AND m.role IN ('user','assistant')" + hidden
             )
-            # One extra row tells a full page from a complete result set.
-            found = conn.execute(
+            select = (
                 "SELECT m.id, m.session_id, m.role, m.content AS snippet, "
-                "m.content, m.timestamp, s.title AS session_title, s.started_at "
-                f"{from_where} ORDER BY m.timestamp {order} LIMIT ?",
-                (*params, limit + 1),
-            ).fetchall()
-            return found[:limit], _count_matches(conn, len(found), limit, from_where, params)
+                f"m.content, m.timestamp, {SESSION_TITLE_SQL} AS session_title, s.started_at {from_where}"
+            )
+            # Count the full match set, including later corrections without the name.
+            found = conn.execute(f"{select} ORDER BY m.timestamp {order} LIMIT ?", (*params, pool + 1)).fetchall()
+            rows = found[:pool]
+            if prioritize and rows:
+                exact = _identifier_hits(conn, query, select, params, pool)
+                if exact and exact != rows[:len(exact)]:
+                    seen = {row["id"] for row in exact}
+                    rows = (exact + [row for row in rows if row["id"] not in seen])[:pool]
+                    promoted = True
+            return rows, _count_matches(conn, len(found), pool, from_where, params)
 
         rows, total = _run(alternatives) if alternatives else ([], (0, False))
-        any_term = False
+        terms = tuple(term.lower() for required, _ in alternatives for term in required)
+        results = SearchResults()
         if not rows and len(alternatives) == 1 and len(alternatives[0][0]) > 1:
             required, excluded = alternatives[0]
-            rows, total = _run([([term], excluded) for term in required])
-            any_term = bool(rows)
+            rows, total = _run([([term], excluded) for term in required], prioritize=prefer_identifiers)
+            if rows:
+                results.relaxed_terms = terms
 
-        results = SearchResults()
         results.total, results.total_is_lower_bound = total
         results.matching = "substring"
         results.note = (
             f"Substring matching was used because {reason or 'the full-text index could not be used'}. "
             "Every term must appear as a substring of a user or assistant message (tool output is not "
-            "searched), OR separates alternatives and NOT excludes; relevance ranking does not apply, so "
-            "results are newest first unless sort is 'oldest'."
+            "searched), OR separates alternatives and NOT excludes"
+            + (". Literal identifier matches come first, then other matches, newest first within each group."
+               if promoted else "; relevance ranking does not apply, so results are newest first unless sort is 'oldest'.")
             + (" No message contained all the terms, so messages containing any one of them are listed."
-               if any_term else "")
+               if results.relaxed_terms else "")
         )
-        terms = [term.lower() for required, _excluded in alternatives for term in required]
         for row in rows:
-            results.append(self._word_result(row, terms, window, hide))
-        return results
+            results.append(self._word_result(row, terms))
+        return self._with_windows(results, limit, window, hide)
 
-    def _word_result(self, row: sqlite3.Row, terms: Sequence[str], window: int, hide: Collection[int]) -> Dict[str, Any]:
+    @staticmethod
+    def _word_result(row: sqlite3.Row, terms: Sequence[str]) -> Dict[str, Any]:
         content = row["content"] or ""
         # Show the neighbourhood of a matched term, not an unrelated opening.
         lowered = content.lower()
         hit = min((position for position in map(lowered.find, terms) if position >= 0), default=0)
         begin = max(0, hit - _LIKE_SNIPPET_CHARS // 4)
         snippet = content[begin:begin + _LIKE_SNIPPET_CHARS]
-        item = _mark_cut({
+        return _mark_cut({
             "message_id": row["id"],
             "session_id": row["session_id"],
             "role": row["role"],
@@ -862,11 +1042,9 @@ class SessionRecall:
             "timestamp": _fmt_ts(row["timestamp"]),
             "session_title": row["session_title"],
         }, snippet, content)
-        item["window_context"] = self._get_window(row["session_id"], row["id"], window, hide=hide)
-        return item
 
     def ranked_results(
-        self, message_ids: Sequence[int], terms: Sequence[str], limit: int, window: int, *, hide: Collection[int],
+        self, message_ids: Sequence[int], terms: Sequence[str], limit: int, window: int | None, *, hide: Collection[int],
     ) -> SearchResults:
         """Materialize ranked archive ids and their windows in retrieval order."""
         results = SearchResults()
@@ -874,17 +1052,21 @@ class SessionRecall:
             return results
         hidden, args = _hidden_clause("m.id", hide)
         rows = self._get_conn().execute(
-            "SELECT m.id, m.session_id, m.role, m.content, m.timestamp, s.title AS session_title "
+            f"SELECT m.id, m.session_id, m.role, m.content, m.timestamp, {SESSION_TITLE_SQL} AS session_title "
             "FROM messages AS m JOIN sessions AS s ON s.id=m.session_id WHERE m.id IN ("
             + ",".join("?" for _ in message_ids) + ")" + hidden, (*message_ids, *args),
         )
         by_id = {row["id"]: row for row in rows}
+        pool = _candidate_limit(limit, window)
         for mid in message_ids:
             if mid in by_id:
-                results.append(self._word_result(by_id[mid], terms, window, hide))
-                if len(results) >= limit:
+                results.append(self._word_result(by_id[mid], terms))
+                if len(results) >= pool:
                     break
-        return results
+        from .context_index.query import ENGLISH_STOPWORDS
+
+        focus = tuple(term for term in terms if term not in ENGLISH_STOPWORDS)
+        return self._with_windows(results, limit, window, hide, focus=focus)
 
     # ── browse ────────────────────────────────────────────────
 
@@ -913,7 +1095,7 @@ class SessionRecall:
         else:
             count, listed, listed_ids = "s.message_count", "", ()
         rows = conn.execute(
-            f"SELECT s.id, s.title, s.started_at, s.ended_at, {count}, "
+            f"SELECT s.id, {SESSION_TITLE_SQL} AS title, s.started_at, s.ended_at, {count}, "
             "  (SELECT content FROM messages WHERE session_id = s.id "
             f"   AND role = 'user'{hidden} ORDER BY msg_index ASC LIMIT 1) AS first_msg, "
             f"  (SELECT MIN(id) FROM messages WHERE session_id = s.id{hidden}) AS first_id, "
@@ -1010,6 +1192,95 @@ class SessionRecall:
 
     # ── internal ──────────────────────────────────────────────
 
+    def _with_windows(
+        self, hits: SearchResults, limit: int, window: int | None, hide: Collection[int],
+        *, focus: Sequence[str] = (),
+    ) -> SearchResults:
+        """Share the original window budget across distinct messages, not duplicate excerpts."""
+        if window is not None:
+            for hit in hits:
+                rows = self._get_window(hit["session_id"], hit["message_id"], window, hide=hide)
+                hit["window_context"] = [_excerpt(row, _WINDOW_CHARS) for row in rows]
+            return hits
+
+        single = len(hits) == 1 and limit > 1
+        radius = DEFAULT_WINDOW + 1 if single else DEFAULT_WINDOW
+        budget = limit * (2 * DEFAULT_WINDOW + 1) * _WINDOW_CHARS
+        # Keep the initial matches in rank order. Only replace an overlapping
+        # header if the new window and the old hit's snippet both fit.
+        messages: dict[int, dict] = {}
+        sessions: dict[str, list[int]] = {}
+        by_id: dict[int, dict] = {}
+        overlaps: list[int] = []
+        for rank, hit in enumerate(hits):
+            extra = rank >= limit
+            if extra and not overlaps:
+                break
+            mid = hit["message_id"]
+            if extra and mid in messages:
+                continue
+            rows = self._get_window(hit["session_id"], mid, radius, hide=hide)
+            fresh = [row for row in rows if row["id"] not in messages]
+            overlap = len(fresh) < len(rows)
+            if extra and overlap:
+                continue
+            cost = sum(min(len(row["content"]), _WINDOW_CHARS) for row in fresh)
+            if extra:
+                replaced = overlaps[-1]
+                snippet = by_id[replaced]["snippet"]
+                row = messages.get(replaced)
+                if row is None:
+                    continue
+                keep_snippet = (
+                    len(row["content"]) > _WINDOW_CHARS
+                    and snippet not in _excerpt(row, _WINDOW_CHARS, focus)["content"]
+                )
+                if keep_snippet:
+                    cost += len(snippet)
+                if cost > budget:
+                    continue
+                overlaps.pop()
+                row["timestamp"] = by_id.pop(replaced)["timestamp"]
+                if keep_snippet:
+                    row["snippet"] = snippet
+            elif overlap:
+                overlaps.append(mid)
+            by_id[mid] = hit
+            hit["window_context"] = []
+            ids = sessions.setdefault(hit["session_id"], [])
+            for row in fresh:
+                ids.append(row["id"])
+                messages[row["id"]] = row
+            budget -= cost
+
+        hits[:] = by_id.values()
+        # Share in rank order. If a short hit leaves room at the end,
+        # spend only that remainder on hits that were still cut.
+        limits = {mid: min(len(messages[mid]["content"]), SCROLL_ANCHOR_CHARS)
+                  for mid in by_id if mid in messages}
+        sizes = {mid: min(_WINDOW_CHARS, cap) for mid, cap in limits.items()}
+        pending = list(limits)
+        while budget and pending:
+            for n, mid in enumerate(pending):
+                extra_chars = min(limits[mid] - sizes[mid], budget // (len(pending) - n))
+                sizes[mid] += extra_chars
+                budget -= extra_chars
+            pending = [mid for mid in pending if sizes[mid] < limits[mid]]
+        side = _WINDOW_CHARS
+        if single and len(messages) > 1:
+            side = min(_SCROLL_NEIGHBOUR_CHARS, side + budget // (len(messages) - 1))
+        # Partition overlaps by position in this session. Other sessions can
+        # interleave in the archive, so raw message ID gaps are not distances.
+        for ids in sessions.values():
+            ids.sort()
+            anchors = [pos for pos, mid in enumerate(ids) if mid in by_id]
+            if not anchors:
+                continue
+            for pos, mid in enumerate(ids):
+                nearest = min(anchors, key=lambda a: abs(a - pos))
+                by_id[ids[nearest]]["window_context"].append(_excerpt(messages[mid], sizes.get(mid, side), focus))
+        return hits
+
     def _get_window(
         self, session_id: str, around_msg_id: int, window: int = 3, *, hide: Collection[int] = (),
     ) -> List[Dict[str, Any]]:
@@ -1030,15 +1301,8 @@ class SessionRecall:
             (session_id, around_msg_id, *hidden_ids, window),
         ).fetchall()
 
-        combined = list(reversed(before)) + list(after)
-        return [
-            _mark_cut({
-                "id": m["id"],
-                "role": m["role"],
-                "content": (m["content"] or "")[:_WINDOW_CHARS],
-            }, (m["content"] or "")[:_WINDOW_CHARS], m["content"])
-            for m in combined
-        ]
+        return [{"id": m["id"], "role": m["role"], "content": m["content"] or ""}
+                for m in (*reversed(before), *after)]
 
 
 def _test() -> None:

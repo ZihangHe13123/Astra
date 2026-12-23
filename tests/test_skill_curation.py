@@ -118,6 +118,24 @@ def test_never_overwrites_protected_skills(learned, protection):
         learned.manage("patch", "debug-one", old_string="Read the error", new_string="Delete everything")
 
 
+def test_review_skips_catalog_entry_absent_from_the_locked_batch(learned, monkeypatch):
+    save(learned)
+    model = Model([action("keep", "debug-one")])
+
+    def after_prepare(_):
+        # Simulate a later catalog read exposing an entry with no scope in this snapshot.
+        catalog = learned.skills.list()
+        catalog.append({"name": "later-entry", "origin": "auto", "description": "unverified description"})
+        monkeypatch.setattr(learned.skills, "list", lambda: catalog)
+
+    record = asyncio.run(SkillCurator(model, learned).review(on_progress=after_prepare))
+    assert record["status"] == "applied" and len(model.calls) == 1
+    prompt = model.calls[0][0][-1]["content"]
+    payload, _ = json.JSONDecoder().raw_decode(prompt)
+    assert [item["name"] for item in payload["catalog"]] == ["debug-one"]
+    assert "later-entry" not in prompt and "unverified description" not in prompt
+
+
 def test_review_merges_preserves_sources_and_undo(learned):
     save(learned, "debug-one")
     save(learned, "debug-two")
@@ -275,12 +293,12 @@ def test_partial_multifile_failure_rolls_back(learned, monkeypatch):
     before = learned._state()
     real_replace = learned._replace
     calls = 0
-    def flaky(name, files):
+    def flaky(name, files, **kwargs):
         nonlocal calls
         calls += 1
         if calls == 2:
             raise OSError("disk failure")
-        real_replace(name, files)
+        real_replace(name, files, **kwargs)
     monkeypatch.setattr(learned, "_replace", flaky)
     with pytest.raises(OSError):
         asyncio.run(SkillCurator(Model([action("archive", "debug-one"), action("archive", "debug-two")]), learned).review())

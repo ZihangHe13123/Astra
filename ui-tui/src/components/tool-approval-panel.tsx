@@ -1,12 +1,12 @@
 import React, { useMemo } from "react";
 import { Box, Text, useStdout } from "ink";
 import stringWidth from "string-width";
-import { buildApprovalCompactView, escapeApprovalDisplayText, type ApprovalFactItem } from "../approval-preview.js";
+import { buildApprovalCompactView, compactApprovalLines, escapeApprovalDisplayText, type ApprovalFactItem } from "../approval-preview.js";
 import { clampToolDetailOffset } from "../tool-results.js";
 import { wrapToolResult } from "../tool-results.js";
 import type { ToolApprovalRequest } from "../types.js";
 import { useTheme } from "../theme-context.js";
-import { consequenceNote, saveAsIntentFacts } from "@astra/ui-core/approval-choices";
+import { consequenceNote, mcpDisclosure, needsApprovalDisclosure, saveAsIntentFacts } from "@astra/ui-core/approval-choices";
 import { approvalDraftRow, approvalPaintGlyph, markLoanShortcut } from "../approval-paint.js";
 import { approvalDisclosureLines, wrapDisclosure } from "../approval-draft.js";
 
@@ -116,24 +116,39 @@ export function ToolApprovalPanel({
     choices = foregroundRelease ? `按下并松开（不按修饰键）：${choices}` : choices.replace("[N/Esc]", "[N]");
   }
   const note = consequenceNote(request);
-  const hasDraft = "draft" in request;
+  const mcp = mcpDisclosure(request);
+  const hasDraft = !mcp && "draft" in request;
   const saveAs = saveAsIntentFacts(request) !== undefined;
   const network = request.kind === "native_network";
   const guarded = "guard_summary" in request || network;
-  const requiresDisclosure = hasDraft || saveAs || guarded;
+  const requiresDisclosure = needsApprovalDisclosure(request);
+  const ordinaryMcp = mcp && !requiresDisclosure;
+  const boundary = request.human_only && !saveAs && factValue(view.facts, "边界");
   const draftRows = useMemo(() => request.risk === "secret" ? undefined :
     wrapDisclosure(approvalDisclosureLines(request), contentWidth), [request, contentWidth]);
-  const heightLimit = maxHeight ?? (requiresDisclosure ? Math.max(1, stdout.rows - 2) : undefined);
+  const heightLimit = maxHeight ?? (requiresDisclosure ? Math.max(1, stdout.rows - 2)
+    : ordinaryMcp ? (stdout.rows || 30) - 2 : undefined);
   const fullShortcuts = inputFenced ? "输入边界未确认：N 拒绝，Ctrl+C 取消；先按 Ctrl+X，再单独选择。此时不启用 YOLO"
     : requiresDisclosure || request.human_only ? choices + " ·" : choices + "   [Ctrl+Y] YOLO";
   const bodyBudget = (footerRows: number) => heightLimit === undefined ? undefined :
     Math.max(1, heightLimit - 3 - footerRows - (expanded ? 1 : 0));
   const draftBudget = bodyBudget(wrapToolResult(fullShortcuts, contentWidth).length) ?? 0;
-  const fitsDraft = !!draftRows && draftRows.length + Number(!!note) + Number(!!request.action_label) + 1 <= draftBudget;
-  const denyOnly = saveAs || guarded ? "[N] 拒绝" : expanded ? "[N] 丢弃" : "[N/Esc] 丢弃";
+  const fitsDraft = requiresDisclosure && !!draftRows && draftRows.length + Number(!!note) + Number(!!request.action_label) + 1 <= draftBudget;
+  const denyOnly = saveAs || guarded || mcp && !mcp.body ? "[N] 拒绝" : expanded ? "[N] 丢弃" : "[N/Esc] 丢弃";
   const shortcuts = requiresDisclosure && !fitsDraft ? `${denyOnly} ·` : fullShortcuts;
   const shortcutRows = wrapToolResult(shortcuts, contentWidth).length;
-  const bodyHeight = bodyBudget(shortcutRows);
+  const bodyLimit = bodyBudget(shortcutRows);
+  // Reserve the actual non-argument rows before folding the list. Keep a
+  // natural height for short cards and the existing full-paint gate for drafts.
+  const explanationLines = ordinaryMcp && !expanded
+    ? wrapToolResult(explanationLabel + explanation, contentWidth) : undefined;
+  const otherRows = Number(!!note) + Number(!!request.action_label) + (expanded ? visibleDetailLines.length
+    : (explanationLines?.length ?? 0) + factLines.length + Number(!!targetLine) + Number(!!boundary));
+  const parameterLines = ordinaryMcp && !expanded && bodyLimit !== undefined
+    ? compactApprovalLines(wrapToolResult(mcp.lines.join("\n"), contentWidth), Math.max(3, bodyLimit - otherRows))
+    : [];
+  const bodyHeight = ordinaryMcp && bodyLimit !== undefined
+    ? Math.min(bodyLimit, otherRows + parameterLines.length) : bodyLimit;
   return (
     <Box
       width={panelWidth}
@@ -149,6 +164,7 @@ export function ToolApprovalPanel({
         <Box flexDirection="column" flexShrink={0}>
           {guarded && !fitsDraft && <Text color={theme.warning}>请放大终端核对完整安全摘要，或按 N 拒绝。</Text>}
           {saveAs && !fitsDraft && <Text color={theme.warning}>另存为路径未完整显示，请放大终端核对或按 N 拒绝。</Text>}
+          {mcp && requiresDisclosure && !fitsDraft && <Text color={theme.warning}>有参数没有完整显示，不能同意。请放大终端核对或拒绝。</Text>}
           {hasDraft && !fitsDraft && <Text color={theme.warning}>{draftRows
             ? "草稿未完整显示，不能发送。请放大终端核对，或按 N 丢弃。"
             : "草稿过长或不完整，不能在此发送。请按 N 丢弃，另行核对完整原文。"}</Text>}
@@ -157,7 +173,7 @@ export function ToolApprovalPanel({
             <Text color={theme.text} wrap="truncate-end">{truncateDisplay(`将点击：${escapeApprovalDisplayText(request.action_label)}`, contentWidth)}</Text>
           )}
           {fitsDraft && draftRows && <>
-            <Text color={theme.muted} wrap="truncate-end">{guarded ? "请核对本次操作，↳ 为续行。" : saveAs ? "请核对另存为路径，↳ 为续行。" : "仅完整显示可发送；↳ 为续行。必要时请放大终端。"}</Text>
+            <Text color={theme.muted} wrap="truncate-end">{guarded || mcp ? "请核对本次操作，↳ 为续行。" : saveAs ? "请核对另存为路径，↳ 为续行。" : "仅完整显示可发送；↳ 为续行。必要时请放大终端。"}</Text>
             {draftRows.map((row, i) => <Box key={i} height={1} flexShrink={0}>
               <Text color={theme.text} wrap="truncate-end">{approvalDraftRow(paintEpoch, i, row)}</Text>
             </Box>)}
@@ -169,11 +185,13 @@ export function ToolApprovalPanel({
         </Text>
       )) : !network && (
         <>
-          <Text bold color={theme.text}>
-            <Text color={theme.warning}>{explanationLabel}</Text>{explanation}
+          <Text bold color={theme.text} wrap={explanationLines ? "truncate-end" : "wrap"}>
+            <Text color={theme.warning}>{explanationLabel}</Text>{explanationLines ? explanationLines[0]!.slice(explanationLabel.length) : explanation}
           </Text>
-          {request.human_only && !saveAs && factValue(view.facts, "边界") && (
-            <Text color={theme.muted}>{wrapToolResult(`边界：${factValue(view.facts, "边界")}`, contentWidth).join("\n")}</Text>
+          {explanationLines?.slice(1).map((line, i) => <Text key={i} bold color={theme.text} wrap="truncate-end">{line}</Text>)}
+          {boundary && (
+            <Text color={theme.muted}>{ordinaryMcp ? truncateDisplay(`边界：${boundary}`, contentWidth)
+              : wrapToolResult(`边界：${boundary}`, contentWidth).join("\n")}</Text>
           )}
           {factLines.map((line, index) => (
             <Text key={`${request.request_id}-fact-${index}`} color={theme.muted} wrap="truncate-end">
@@ -183,6 +201,7 @@ export function ToolApprovalPanel({
           {targetLine && (
             <Text color={theme.text} wrap="truncate-end">{targetLine}</Text>
           )}
+          {parameterLines.map((line, i) => <Text key={i} color={theme.text} wrap="truncate-end">{line}</Text>)}
         </>
       )}
       </Box>

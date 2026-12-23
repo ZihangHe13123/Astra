@@ -117,7 +117,8 @@ def migrate_legacy(store: LearningStore, learned: LearnedSkills) -> dict:
         result = {"imported": imported, "history_only": history_only, "blocked": blocked,
                   "remaining": len(pending) - imported - history_only, "backup": str(backup)}
         record = learned.commit(kind="migration", state=state, after=after, actions=actions,
-                                source={"migration": result}, expected={name: {} for name in after})
+                                source={"migration": result}, expected={name: {} for name in after},
+                                ledger_scope=scope_key(learning_scope()))
         return {**result, "run_id": record["id"]}
 
 

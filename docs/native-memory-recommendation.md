@@ -96,12 +96,19 @@ ones. When every term is at least three characters, native Session and Activity
 combine one indexed posting list per term into a bitmask; Session also reads
 two-character Chinese terms from its pair index. Each term contributes
 once, and coverage uses integer operations without repeatedly decoding long
-bodies. One or two indexed targets restrict postings before common grams are read;
-broad target lists use the shared masks and a single boundary check instead
-of repeating a large target disjunction for every term. Mixed short-term queries retain literal scans and lossless indexed target
-prefilters; there is no early recency-only truncation. Session scoring is shared
+bodies. One or two indexed targets restrict postings before common grams are
+read. Broad target lists use shared masks and a single boundary check.
+
+When a query mixes short and long terms, a row can qualify on short terms
+alone. Session and activity summary scans can use trigram postings to skip
+individual long-term checks. They still verify each hit against the original
+text. This per-term shortcut requires a case-insensitive trigram index, writer
+metadata and triggers, matching row counts and no known stale flag. Older
+session archives without metadata retain the existing whole-row filter when
+a long term is mandatory and the index type and row count match.
+Session scoring is shared
 across global and workspace pools, and workspace checks probe matching sessions
-directly.
+directly. No recency limit is applied before scoring.
 Fully attributed archives skip legacy workspace inference. The exact current question is
 excluded before those pools are limited; a self-hit never disables partial
 recall. The old reader path without a query plan remains available for legacy
@@ -262,6 +269,9 @@ accounting; canonical vector validation receives only the unused read time,
 not a new 75ms allowance. The broker still bounds the complete source work at
 200ms. SQLite progress checks and Python callbacks make these cooperative
 limits, not real-time scheduling guarantees.
+Automatic session reads check the same 75 ms deadline every 2,000 SQLite
+instructions to reduce interpreter contention. Explicit searches, Activity and
+record reads keep their own progress intervals.
 
 Inspection and content-free audit events include `source_stages`,
 `semantic_stages` and `semantic_errors`. Stage names, elapsed milliseconds and
@@ -270,6 +280,14 @@ are not recorded. Archive `deadline` and semantic `deadline` are separate
 failures. A broker timeout can identify the unfinished channel but cannot
 retrospectively identify a stage that had not returned. Older logs have none
 of this extra stage evidence.
+
+Semantic diagnostics distinguish `busy` (no query slot, encoder client or
+local worker capacity), `cold` (not ready), `timeout` and `error` with
+`encode_error`. A single request shares its encoding result, including
+failures, across readers. A request that expires while its snapshot loads
+does not start an encoding. A busy encoder triggers no extra model or retry.
+Explicit session and memory search record a busy reason or status and
+retain the same word-based fallback.
 
 ## Semantic index maintenance
 
@@ -281,10 +299,17 @@ never create or migrate this table, and validate model identity and dimensions.
 They cache at most four immutable archive matrices and invalidate snapshots on
 database/WAL changes. Source SQL has its own deadline.
 
+Session, memory and Activity snapshots keep one read-only L2 norm per row,
+computed with float64 accumulation. Filtered searches take the matching
+indices from both arrays. Replacement and eviction discard both together.
+Older session pages still compute their norms on demand. The on-disk vector
+format and cosine thresholds are unchanged.
+
 The memory source indexes at most its 5,000 latest eligible items, and the session
 source up to its 100,000 latest eligible messages. Recommendation reads only the
 latest 5,000 of each. Older session vectors serve only the `session_search`
-closest-match fallback, enabled by default when word search finds nothing.
+closest-match fallback, enabled by default for empty word searches and
+implicit any-term substring matches.
 Embeddings use the first 900 redacted characters, so facts beyond that prefix
 may still need text retrieval. This is
 a bounded first semantic channel, with no automatic summaries or chunking model.

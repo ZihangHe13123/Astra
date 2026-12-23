@@ -59,6 +59,7 @@ export type ContextCompactionEvent = {
 
 export interface UserQuestionOption {
   label: string;
+  move_to?: string;
   description?: string;
 }
 
@@ -86,6 +87,16 @@ export type UserQuestionRequest = {
   task_id?: string;
   call_id?: string;
   questions: UserQuestion[];
+  from_workspace?: string;
+  branch_id?: string;
+  submission_id?: string;
+  move_id?: string;
+};
+
+export type ConversationMove = {
+  type: "conversation_move"; move_id: string; request_id: string; task_id: string; submission_id: string;
+  session: string; branch_id: string; from_workspace: string; workspace: string; requested: string;
+  source_id: string; directory_id: string; history_id: string;
 };
 
 export type VisionPreprocessEvent = {
@@ -134,6 +145,8 @@ export type PyEvent =
       duration_ms?: number;
       output_truncated?: boolean;
       artifact_path?: string;
+      /** Sources of the approvals for this invocation, independent of the tool output. */
+      approval_sources?: string[];
       error_type?: string;
       recoverable?: boolean;
       retryable?: boolean;
@@ -253,6 +266,10 @@ export type PyEvent =
       };
       preview?: string;
       arguments?: Record<string, unknown>;
+      /** MCP uses exact JSON strings so identifiers, null and nested values survive display. */
+      exact_arguments?: { name: string; value?: string }[];
+      arguments_complete?: boolean;
+      body_required?: boolean;
       choices?: ("once" | "task" | "session" | "always" | "deny")[];
       /** A person's decision is required for this exact call. */
       human_only?: boolean;
@@ -291,6 +308,7 @@ export type PyEvent =
       reason: string;
     }
   | UserQuestionRequest
+  | ConversationMove
   | { type: "user_question_pending"; request_id: string; state: "pending" }
   | {
       type: "user_question_resolved";
@@ -382,7 +400,7 @@ export type PyEvent =
       sessions: { name: string; messages: number; current: boolean; workspace?: string | null; workspace_source?: string }[];
       workspace?: string;
     }
-  | { type: "history"; messages: { id?: string; role: string; content: string; reasoning_content?: string; timestamp?: number }[]; session_id?: string; mode?: RuntimeMode; branch_id?: string; replaces_tail?: boolean; delegates?: import("./delegates.js").DelegateView[]; tool_results?: { name: string; output: string; error: string; duration_ms?: number; artifact_path?: string; output_truncated?: boolean; call_id?: string; arguments?: string | Record<string, unknown>; after_message?: string; batch_id?: string }[] }
+  | { type: "history"; messages: { id?: string; role: string; content: string; reasoning_content?: string; timestamp?: number }[]; session_id?: string; mode?: RuntimeMode; branch_id?: string; replaces_tail?: boolean; delegates?: import("./delegates.js").DelegateView[]; tool_results?: { name: string; output: string; error: string; approval_sources?: string[]; duration_ms?: number; artifact_path?: string; output_truncated?: boolean; call_id?: string; arguments?: string | Record<string, unknown>; after_message?: string; batch_id?: string }[] }
   | { type: "working_memory"; session_id: string; session_name?: string; branch_id?: string; memory: WorkingMemory }
   | ({ type: "generation_stats" } & GenerationStats)
   | ({ type: "generation_progress" } & GenerationProgress)

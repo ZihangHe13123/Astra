@@ -69,6 +69,7 @@ class ReviewAccess:
     policy_version: str = ""
     tightening_required: bool = False
     policy_generation: str = ""
+    long_scripts: bool = False
 
 
 def selection(settings, resolve, purpose):
@@ -99,12 +100,16 @@ def _valid_acceptance(value) -> bool:
         return False
 
 
-def disclosure_fields(scope, policy_version=""):
+def disclosure_fields(scope, policy_version="", *, long_scripts=False):
     fields = FIELDS
     if scope == "tiered":
         fields = {**FIELDS, "tool_returns": "tiered", "return_policy": 1,
                 "return_window": 16, "return_limit": 4, "return_chars": 640,
                 "return_fields": ["step", "operation", "exit_code", "omitted_count"]}
+    if long_scripts:
+        # Version 1 remains byte-for-byte stable. Version 2 adds an alternative
+        # single-file envelope, never an extra file alongside the original two.
+        fields = {**fields, "version": 2, "single_script": {"characters": 8192, "bytes": 16384}}
     if policy_version:
         return {**fields, "smart_policy": {"version": policy_version, "limit": 2000,
                 "fields": ["environment", "allow_guidance", "deny_guidance"], "response": "matched_policy_v1"}}
@@ -116,6 +121,7 @@ def access_for(settings, route, purpose) -> ReviewAccess:
     row = record_for(settings, purpose)
     shadow_generation = settings.get(SHADOW_GENERATION, "") if purpose == "shadow" else ""
     generation = row.get("generation", "")
+    extended = isinstance(row.get("fields"), dict) and row["fields"].get("version") == 2
     scope = settings.get("auto_review_include_tool_returns", "none")
     options = settings.get("auto_review_policy_scopes", {})
     sends = isinstance(options, dict) and options.get(purpose) is True
@@ -134,7 +140,8 @@ def access_for(settings, route, purpose) -> ReviewAccess:
     elif (
         row.get("purpose") != purpose
         or row.get("destination") != asdict(dest)
-        or json.dumps(row.get("fields"), sort_keys=True) != json.dumps(disclosure_fields(scope, version if sends else ""), sort_keys=True)
+        or json.dumps(row.get("fields"), sort_keys=True) != json.dumps(disclosure_fields(
+            scope, version if sends else "", long_scripts=extended), sort_keys=True)
         or not _valid_acceptance(row.get("accepted_at"))
         or not isinstance(generation, str)
         or not re.fullmatch(r"[a-f0-9]{32}", generation)
@@ -146,15 +153,16 @@ def access_for(settings, route, purpose) -> ReviewAccess:
         reason = ""
     return ReviewAccess(
         purpose, model_key(settings), dest, generation, shadow_generation, reason, route.config_revision, scope if isinstance(scope, str) else "",
-        sends, version, required, settings.get("auto_review_policy_generation", ""),
+        sends, version, required, settings.get("auto_review_policy_generation", ""), extended,
     )
 
 
-def consent_identifier(access, settings):
+def consent_identifier(access, settings, *, long_scripts=None):
     fields = [
         access.purpose,
         asdict(access.destination),
-        disclosure_fields(access.tool_returns, access.policy_version if access.sends_policy else ""),
+        disclosure_fields(access.tool_returns, access.policy_version if access.sends_policy else "",
+                          long_scripts=access.long_scripts if long_scripts is None else long_scripts),
         access.selection,
         settings.get("auto_review_selection_generation", ""),
         access.generation,
@@ -165,11 +173,11 @@ def consent_identifier(access, settings):
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()[:24]
 
 
-def disclosure(path, resolve, purpose) -> tuple[str, str]:
-    return disclosure_from_settings(read_settings(path), resolve, purpose)
+def disclosure(path, resolve, purpose, *, long_scripts=False) -> tuple[str, str]:
+    return disclosure_from_settings(read_settings(path), resolve, purpose, long_scripts=long_scripts)
 
 
-def disclosure_from_settings(settings, resolve, purpose) -> tuple[str, str]:
+def disclosure_from_settings(settings, resolve, purpose, *, long_scripts=False) -> tuple[str, str]:
     access, route = selection(settings, resolve, purpose)
     dest = access.destination
     if dest is None or route is None or access.reason == "scope_unavailable":
@@ -178,7 +186,9 @@ def disclosure_from_settings(settings, resolve, purpose) -> tuple[str, str]:
         )
     fields = (
         "发送脱敏候选参数（执行代码最多 4,000 字，其余各 640 字）、工具与调用标识、步号、"
-        "最近三条人工消息摘要（500/300/300 字）、宿主事实、草稿元数据和最多两份各 4,000 字的脚本片段。"
+        "最近三条人工消息摘要（500/300/300 字）、宿主事实、草稿元数据和最多两份各 4,000 字的完整脱敏脚本。"
+        + ("另可单独发送一份完整长脚本，最多 8,192 字符且不超过 16,384 字节，不能同时附第二份。"
+           if long_scripts else "本次同意不含长脚本。")
         + ("工具返回为 tiered：最近 16 条中最多 4 条宿主核验的操作或退出码，每条最多 640 字；"
            "外部和不明来源仅计省略数。" if access.tool_returns == "tiered" else "工具返回为 none。")
         + ("本用途发送脱敏后的 environment、allow_guidance、deny_guidance 与 ID，合计最多 2,000 字。"
@@ -191,27 +201,32 @@ def disclosure_from_settings(settings, resolve, purpose) -> tuple[str, str]:
         fields += "\n本次策略 " + json.dumps(projected, ensure_ascii=False)
     elif access.tightening_required:
         fields += "当前配置有收紧偏好，本用途须先同意发送策略才能自动审查。"
+    current = ("已允许单份长脚本" if access.long_scripts else "已允许常规范围") if access.reason in (
+        "", "shadow_disabled"
+    ) else "待确认"
     notice = (
         f"{'正式主审' if purpose == 'auto' else 'Shadow 观测'} · {dest.model} · {dest.protocol}\n"
         f"连接 {dest.connection} · {route.url()}\n{fields}\n"
-        f"同意状态 {'已允许' if access.reason in ('', 'shadow_disabled') else '待确认'}。"
+        f"同意状态 {current}。确认将替换此用途原有的外发范围。"
     )
-    return notice, consent_identifier(access, settings)
+    return notice, consent_identifier(access, settings, long_scripts=long_scripts)
 
 
-def describe(path, resolve, purpose) -> str:
-    notice, identifier = disclosure(path, resolve, purpose)
+def describe(path, resolve, purpose, *, long_scripts=False) -> str:
+    notice, identifier = disclosure(path, resolve, purpose, long_scripts=long_scripts)
     return f"{notice}\n确认此目的地与数据范围请运行 /approval review allow {purpose} {identifier}"
 
 
 def allow(path, resolve, purpose, identifier, *, check=None):
     def change(settings):
         access, _ = selection(settings, resolve, purpose)
+        extended = bool(access.destination and identifier.isascii()
+                        and secrets.compare_digest(consent_identifier(access, settings, long_scripts=True), identifier))
         if (
             access.destination is None
             or access.reason == "scope_unavailable"
             or not identifier.isascii()
-            or not secrets.compare_digest(consent_identifier(access, settings), identifier)
+            or not (extended or secrets.compare_digest(consent_identifier(access, settings, long_scripts=False), identifier))
         ):
             raise ValueError("目的地、用途或数据范围已变化，请重新查看 /approval review status。")
         records = settings.setdefault(GRANTS, {})
@@ -220,7 +235,8 @@ def allow(path, resolve, purpose, identifier, *, check=None):
         records[purpose] = {
             "purpose": purpose,
             "destination": asdict(access.destination),
-            "fields": disclosure_fields(access.tool_returns, access.policy_version if access.sends_policy else ""),
+            "fields": disclosure_fields(access.tool_returns, access.policy_version if access.sends_policy else "",
+                                        long_scripts=extended),
             "accepted_at": datetime.now(UTC).isoformat(),
             "generation": uuid.uuid4().hex,
         }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -62,6 +63,28 @@ def instant(value: str) -> float:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=user_zone())
     return moment.timestamp()  # A naive value left here is the system's local time.
+
+
+def _local_time(value: str) -> datetime | None:
+    """An offsetless memory timestamp is already on the user's clock."""
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.strip())
+        return stamp.astimezone(user_zone()) if stamp.tzinfo is not None else stamp
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def local_timestamp(value: str) -> str:
+    """Preserve bare dates and unreadable legacy fields in record details."""
+    stamp = _local_time(value)
+    return stamp.isoformat() if stamp and not _DATE_ONLY.fullmatch(value) else value
+
+
+def local_date(value: str) -> str:
+    stamp = _local_time(value)
+    return stamp.date().isoformat() if stamp else ""
 
 
 def validity_end(value: str | None) -> float | None:
@@ -145,6 +168,28 @@ class MemoryRecord:
     supersedes_id: str
     tags: tuple[str, ...]
     metadata: dict[str, Any]
+
+    @property
+    def source_date(self) -> str:
+        """Recorded conversation day. A foreground write can be a retelling."""
+        return local_date(self.last_confirmed_at) or "unrecorded"
+
+    @property
+    def source_instant(self) -> float:
+        """Order by instant across offsets and put undated legacy records last."""
+        try:
+            return instant(self.last_confirmed_at)
+        except (ValueError, OSError, OverflowError):
+            return float("-inf")
+
+    @property
+    def saved_date(self) -> str:
+        """Local write date of this version, independent of its evidence and validity."""
+        return local_date(self.created_at) or "unrecorded"
+
+    @property
+    def saved_timestamp(self) -> str:
+        return local_timestamp(self.created_at) if _local_time(self.created_at) else "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -234,6 +279,10 @@ class MemoryRecordRepository:
                     model TEXT NOT NULL DEFAULT '',
                     decided_at TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS memory_review_counts (
+                    day TEXT NOT NULL, source TEXT NOT NULL, metric TEXT NOT NULL, total INTEGER NOT NULL,
+                    PRIMARY KEY (day, source, metric)
+                );
                 CREATE TABLE IF NOT EXISTS wiki_passes (
                     id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, finished_at TEXT NOT NULL, model TEXT NOT NULL,
                     digest_ids TEXT NOT NULL, operations TEXT NOT NULL, status TEXT NOT NULL,
@@ -248,6 +297,9 @@ class MemoryRecordRepository:
                 );
                 CREATE INDEX IF NOT EXISTS idx_wiki_digest_cursor ON wiki_digests(session_key, branch, id);
                 CREATE INDEX IF NOT EXISTS idx_wiki_digest_pending ON wiki_digests(status, day, id);
+                CREATE TABLE IF NOT EXISTS wiki_input_receipts (
+                    receipt TEXT PRIMARY KEY, outcome INTEGER NOT NULL, clipped INTEGER NOT NULL, observed REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS wiki_merge_coverage (
                     pass_id INTEGER PRIMARY KEY REFERENCES wiki_passes(id),
                     parent INTEGER UNIQUE REFERENCES wiki_passes(id),
@@ -771,7 +823,19 @@ class MemoryRecordRepository:
             "evidence": json.loads(row["evidence_json"]),
         } for row in rows]
 
-    def decide_proposal(self, proposal_id: int, status: str) -> bool:
+    @staticmethod
+    def _review_counts(db: sqlite3.Connection, day: date, source: str, counts: dict[str, int]) -> None:
+        db.executemany(
+            "INSERT INTO memory_review_counts(day,source,metric,total) VALUES(?,?,?,?) "
+            "ON CONFLICT(day,source,metric) DO UPDATE SET total=total+excluded.total",
+            [(day.isoformat(), source, name, n) for name, n in counts.items() if n],
+        )
+
+    def count_review(self, day: date, source: str, counts: dict[str, int]) -> None:
+        with self._lock, self._connection() as db:
+            self._review_counts(db, day, source, counts)
+
+    def decide_proposal(self, proposal_id: int, status: str, *, automatic: bool = False) -> bool:
         """Move a pending proposal to accepted or dismissed; False if it was not pending."""
         if status not in {"accepted", "dismissed"}:
             raise ValueError(f"Invalid proposal decision: {status}")
@@ -780,6 +844,13 @@ class MemoryRecordRepository:
                 "UPDATE memory_proposals SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
                 (status, _now(), int(proposal_id)),
             ).rowcount
+            if changed and status == "accepted":
+                try:
+                    self._review_counts(db, date.today(), "decision", {"automatic" if automatic else "manual": 1})
+                except sqlite3.Error:
+                    if not db.in_transaction:
+                        raise
+                    logging.getLogger(__name__).warning("Could not record memory acceptance counts")
         return bool(changed)
 
     def meta(self, key: str, default: str = "") -> str:

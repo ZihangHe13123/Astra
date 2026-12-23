@@ -149,7 +149,8 @@ class SkillStore:
     def _document(self, path: Path, scope: str, records: dict) -> tuple[str, dict[str, str]]:
         """The same document controls visibility of the description, body and attachments."""
         record = records.get(path.parent.name)
-        if isinstance(record, dict) and record.get("scope") and record["scope"] != scope:
+        if (isinstance(record, dict) and record.get("scope") and record["scope"] != scope
+                and record.get("shared") is not True):
             raise PermissionError("Skill is not available in this workspace.")
         if path.resolve() != path.absolute():
             raise ValueError("Skill path is redirected")
@@ -196,14 +197,16 @@ class SkillStore:
                     continue
                 _, meta = self._document(path, current_scope, records)
                 files = sum(1 for item in path.parent.rglob("*") if (not safe_paths or not item.is_symlink()) and item.is_file())
-                category = path.parent.parent.name if path.parent.parent != self.root else "general"
+                category = path.parent.parent.name if path.parent.parent != self.root else ""
                 record = records.get(name)
-                auto = category == "learned" and isinstance(record, dict) and record.get("origin") == AUTO_ORIGIN
+                auto = (isinstance(record, dict) and record.get("origin") == AUTO_ORIGIN
+                        and record.get("category", "learned") == category
+                        and (record.get("shared") is True or record.get("scope") == current_scope))
                 items.append({
                     "name": name,
                     "description": meta["description"],
                     "files": files,
-                    "category": category,
+                    "category": category or "general",
                     "origin": AUTO_ORIGIN if auto else "user",
                     **({"visibility": entry.get("visibility", "active"), "broken": entry.get("broken", False)}
                        if management else {}),
