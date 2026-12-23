@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -23,6 +23,11 @@ from agent.runtime.tools.registry import ToolRegistry
 
 NOW = datetime(2026, 8, 31, 9, 5, tzinfo=UTC)
 WORKSPACE = WorkspaceIdentity("workspace", "/private/workspace", "astra-master")
+
+
+def _after_writes() -> datetime:
+    """A time after every message just written: on Windows the clock can still read the same tick."""
+    return datetime.now(UTC) + timedelta(seconds=1)
 
 
 class SpyBroker:
@@ -574,7 +579,7 @@ def test_session_coordinates_in_preview_open_and_search_scroll_the_same_message(
     registry = ToolRegistry()
     search.register_session_recall_tools(registry)
     try:
-        pack = asyncio.run(broker.build("coralwidget", "open-test", "here", WORKSPACE, datetime.now(UTC), frozenset()))
+        pack = asyncio.run(broker.build("coralwidget", "open-test", "here", WORKSPACE, _after_writes(), frozenset()))
         anchor = next(row for row in pack.rows if "coralwidget" in row.description)
         line = next(text for text in pack.rendered.splitlines() if anchor.handle in text)
         opened = _open_through_registry(broker, [anchor.handle], 1)
@@ -617,7 +622,7 @@ def test_source_titles_distinguish_sessions_until_previews_are_rendered(tmp_path
         recall.close()
     broker = ContextIndexBroker("session", 900, SessionRecommendationSource(path),
                                 EvidenceSource("activity", SourceResult("absent")), source_deadline_seconds=5)
-    pack = asyncio.run(broker.build("coralwidget", "two", "here", WORKSPACE, datetime.now(UTC), frozenset()))
+    pack = asyncio.run(broker.build("coralwidget", "two", "here", WORKSPACE, _after_writes(), frozenset()))
     assert {row.scroll for row in pack.rows} == targets
     assert all(source not in pack.rendered for source in sources)
 
@@ -640,7 +645,7 @@ def test_open_reserves_the_matched_message_before_neighbours(tmp_path) -> None:
         "session", 900, SessionRecommendationSource(tmp_path / "recall.db"),
         EvidenceSource("activity", SourceResult("absent")), source_deadline_seconds=5,
     )
-    pack = asyncio.run(broker.build("anchorword", "open-test", "here", WORKSPACE, datetime.now(UTC), frozenset()))
+    pack = asyncio.run(broker.build("anchorword", "open-test", "here", WORKSPACE, _after_writes(), frozenset()))
     handle = next(r.handle for r in pack.rows if "anchorword" in r.description)
     result = _open_through_registry(broker, [handle], 5)
     text = result["fresh_output"]
@@ -668,7 +673,7 @@ def test_open_keeps_each_hit_under_its_own_handle_and_shares_neighbours(tmp_path
         EvidenceSource("activity", SourceResult("absent")), source_deadline_seconds=5,
     )
     for words in (("workshop", "budget"), ("budget", "workshop")):
-        pack = asyncio.run(broker.build("windmill", words[0], "here", WORKSPACE, datetime.now(UTC), frozenset()))
+        pack = asyncio.run(broker.build("windmill", words[0], "here", WORKSPACE, _after_writes(), frozenset()))
         handles = [next(r.handle for r in pack.rows if word in r.description) for word in words]
         text = _open_through_registry(broker, handles, 1)["fresh_output"]
         assert text.count("windmill") == 2 and text.count("assistant: noted") == 2
