@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1249,3 +1250,256 @@ def test_accept_all_reports_saved_existing_and_conflicting_rows(tmp_path):
                                _conflict_notice(conflict["id"], old, "用 pnpm")])
     assert [p["id"] for p in repo.proposals(status="accepted")] == [1, 2]
     assert [p["id"] for p in repo.proposals()] == [3]
+
+
+def _csv_proposal(mid, **fields):
+    return {"action": "remember", "kind": "preference", "summary": "导出用 CSV", "evidence": [mid], **fields}
+
+
+def _batch_request(store, messages):
+    selected = memory_proposals.reviewed_memories(store, messages)
+    return memory_proposals.build_request(selected, messages, store)
+
+
+def _archived(mid, at, text="导出用 CSV", workspace="repo-a", role="user"):
+    return memory_proposals.ArchiveMessage(mid, "s", role, text, at.timestamp(), workspace)
+
+
+def _review_counts(store):
+    with store.record_store.core_transaction(write=False) as db:
+        return dict(db.execute("SELECT metric, sum(total) FROM memory_review_counts GROUP BY metric"))
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["review", "auto"])
+@pytest.mark.parametrize("change", ["forget", "correct", "unchanged"])
+def test_retired_foreground_fact_is_not_recreated(tmp_path, monkeypatch, automatic, change):
+    from agent.runtime.session_recall import hide_turn_messages, restore_turn_messages, turn_messages
+    from agent.runtime.tools.memory import register_memory_tools
+    from agent.runtime.tools.registry import ToolRegistry
+
+    text = "导出用 CSV"
+    store, archive, ids, changes = _world(tmp_path, [("csv", "user", text), *CHAT])
+    monkeypatch.setenv("ASTRA_SESSION_RECALL_DB", str(archive))
+    tools = ToolRegistry()
+    register_memory_tools(tools, store, session_id=lambda: "chat-1",
+                          messages=lambda: [{"role": "user", "content": text}])
+    recall = SessionRecall(archive)
+    recall.init_db()
+    token = hide_turn_messages(turn_messages(recall, ids["csv"]))
+    try:
+        result = asyncio.run(tools.execute("memory", dict(action="remember", kind="preference", summary=text)))
+        assert not result["error"]
+    finally:
+        restore_turn_messages(token)
+        recall.close()
+    [old] = store.record_store.list_records()
+    assert old.source_message_id == f"turn-archive:{ids['csv']}"
+    if change != "unchanged":
+        args = [change, old.record_id] + (["导出用 JSONL"] if change == "correct" else [])
+        assert not execute_memory_command(store, args, session_id="chat-1")[1]
+    before = store.record_store.list_records()
+    changes.clear()
+    model = ScriptedModel({"proposals": [_csv_proposal(ids["csv"])]})
+    if automatic:
+        _run_auto(store, archive, model)
+    else:
+        _run(store, archive, model)
+    assert len(model.requests) == 1
+    reopened = MemoryStore(store.path).record_store
+    assert reopened.proposals() == [] and reopened.list_records() == before and changes == []
+    counts = _review_counts(store)
+    assert counts.get("retired", 0) == int(change != "unchanged")
+    assert counts.get("duplicates", 0) == int(change == "unchanged")
+    assert counts.get("filtered", 0) == 0
+
+
+@pytest.mark.parametrize("change", ["forget", "revise", "move"])
+def test_retired_fact_is_rechecked_when_accepting_stale_proposal(tmp_path, change):
+    store = MemoryStore(tmp_path / "memory.db")
+    item = _queue(store, action="remember", content="导出用 c.s.v！", summary="旧导出格式")
+    old, _ = store.remember(kind="preference", summary="导出用 CSV")
+    other = MemoryStore(store.path)
+    if change == "forget":
+        assert other.forget_record(old.record_id)
+    else:
+        scope = {"scope": "project", "workspace_key": "A"} if change == "move" else {}
+        current = other.revise(old.record_id, content="导出用 JSONL", **scope)
+    before = other.record_store.list_records()
+    day = memory_proposals.local_date(other.record_store.get(old.record_id).valid_until)
+    status = "forgotten" if change == "forget" else "changed"
+    suffix = f", after the message it is based on (now #{current.record_id[:8]})" if change == "revise" else ""
+    assert execute_memory_command(store, ["accept", str(item["id"])], session_id="s") == (
+        f"P{item['id']} was dismissed: this was {status} on {day}{suffix}.", "")
+    repo = MemoryStore(store.path).record_store
+    assert repo.list_records() == before and not repo.proposals()
+    assert [r["id"] for r in repo.proposals(status="dismissed")] == [item["id"]]
+
+
+def test_retired_same_day_uses_latest_evidence_and_inclusive_cutoff(tmp_path, monkeypatch):
+    store = MemoryStore(tmp_path / "memory.db")
+    ten = (datetime.now(timezone.utc) - timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+    noon = ten + timedelta(hours=2)
+    monkeypatch.setattr("agent.runtime.memory_records._now", noon.isoformat)
+    messages = [_archived(10, ten - timedelta(hours=1)), _archived(11, ten, "改用 JSONL"),
+                _archived(12, ten + timedelta(hours=1), "改回 CSV")]
+    old, _ = store.remember(kind="preference", summary="导出用 CSV")
+    edit = _queue(store, action="revise", memory_id=old.record_id, content="改用 JSONL",
+                  evidence=[{"session": "s", "message_id": 11, "at": ten.isoformat()}])
+    memory_proposals.accept_proposal(store, edit, automatic=True)
+    current, = store.record_store.list_records(status="active")
+    assert datetime.fromisoformat(current.created_at) == noon
+    request = _batch_request(store, messages)
+    assert json.loads(request[-1]["content"])["retired_memories"] == [
+        {"id": old.record_id[:8], "scope": "global", "project": "", "summary": "导出用 CSV",
+         "ended": "revised", "through": 11, "now": "改用 JSONL"}]
+    assert 'and "now", when given, is the memory that replaced it.' in request[0]["content"]
+    for mid in (10, 11):
+        assert memory_proposals.parse_proposals(
+            json.dumps({"proposals": [_csv_proposal(mid)]}), {}, messages, store) == []
+    parsed = memory_proposals.parse_proposals(
+        json.dumps({"proposals": [_csv_proposal(12, evidence=[12, 10])]}), {}, messages, store)
+    [pid] = store.record_store.add_proposals(parsed, model="fixture")
+    assert execute_memory_command(store, ["accept", str(pid)], session_id="s")[0].startswith("Saved #")
+    saved, = [r for r in store.record_store.list_records(status="active") if r.content == "导出用 CSV"]
+    assert saved.last_confirmed_at == messages[2].at.isoformat()
+
+
+def test_retired_matching_is_exact_and_does_not_block_other_facts_or_projects(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    then = datetime(2026, 1, 12, tzinfo=timezone.utc)
+    messages = [_archived(1, then, "导出用 CSV，纸张用 A4", "/synthetic/A"),
+                _archived(2, then, "导出用 CSV", "/synthetic/B")]
+    record, _ = store.remember(kind="preference", scope="project", workspace_key="/synthetic/A",
+                               summary="导出工具", content="导出用 CSV", source_message_id="archive:1")
+    store.forget_record(record.record_id)
+    long, _ = store.remember(kind="preference", summary="导出用 CSV 并保留原文件")
+    store.revise(long.record_id, content="导出用 JSONL")
+    request = _batch_request(store, messages)
+    rows = json.loads(request[-1]["content"])["retired_memories"]
+    assert [(r["summary"], r["project"]) for r in rows] == [("导出用 CSV 并保留原文件", ""), ("导出工具", "A")]
+    assert "/synthetic/" not in str(request)
+    reply = {"proposals": [
+        _csv_proposal(1, scope="project", summary="导出用c s v。"),
+        _csv_proposal(1, scope="project", summary="纸张用 A4"),
+        _csv_proposal(2, scope="project"),
+        _csv_proposal(1),
+    ]}
+    parsed = memory_proposals.parse_proposals(json.dumps(reply), {}, messages, store)
+    assert [(row["summary"], row["workspace_key"]) for row, _ in parsed] == [
+        ("纸张用 A4", "/synthetic/A"), ("导出用 CSV", "/synthetic/B"), ("导出用 CSV", "")]
+    store.record_store.add_proposals(parsed, model="fixture")
+    output, error = execute_memory_command(store, ["accept", "all"], session_id="s")
+    assert not error and output.count("Saved #") == 3
+
+
+@pytest.mark.parametrize("source", ["archive:1", "turn-archive:1", "archive:99", ""])
+def test_retired_forgotten_chain_never_resends_unrelated_text(tmp_path, source):
+    store = MemoryStore(tmp_path / "memory.db")
+    included = source in {"archive:1", "turn-archive:1"}
+    old, _ = store.remember(kind="user_fact", summary="海蓝色", source_message_id=source)
+    new = store.revise(old.record_id, content="藏青色", source_message_id="archive:88")
+    store.forget_record(new.record_id)
+    msg = _archived(1, datetime.now(timezone.utc) - timedelta(hours=1), "海蓝色" if included else "无关消息")
+    request = _batch_request(store, [msg])
+    body = json.loads(request[-1]["content"])
+    assert "藏青色" not in str(request) and new.record_id[:8] not in str(request)
+    if included:
+        assert body["retired_memories"] == [
+            {"id": old.record_id[:8], "scope": "global", "project": "", "summary": "海蓝色",
+             "ended": "forgotten", "through": 1}]
+    else:
+        assert "retired_memories" not in body and "海蓝色" not in str(request)
+
+
+@pytest.mark.parametrize("case", ["B", "A+B", "expired", "pinned", "conflict"])
+def test_retired_last_version_visibility(tmp_path, case):
+    store = MemoryStore(tmp_path / "memory.db")
+    first, _ = store.remember(kind="preference", summary="导出用 CSV")
+    mid = store.revise(first.record_id, content="过渡格式", scope="project", workspace_key="/synthetic/A")
+    last = store.revise(mid.record_id, content="甲项目专用格式")
+    if case == "expired":
+        with store.record_store.core_transaction() as db:
+            db.execute("UPDATE memory_records SET status='expired' WHERE id=?", (last.record_id,))
+    if case in ("pinned", "conflict"):
+        extra = {"pinned": True} if case == "pinned" else {"conflict_state": "pending"}
+        store.record_store.update_metadata(last.record_id, {**last.metadata, **extra})
+    before = datetime.now(timezone.utc) - timedelta(hours=1)
+    messages = [_archived(1, before, workspace="/synthetic/B"),
+                _archived(2, before, "另一项目", "/synthetic/A", "assistant" if case == "B" else "user")]
+    request = _batch_request(store, messages)
+    rows = json.loads(request[-1]["content"])["retired_memories"]
+    row, = [r for r in rows if r["id"] == first.record_id[:8]]
+    expected = {"id": first.record_id[:8], "scope": "global", "project": "", "summary": "导出用 CSV",
+                "ended": "revised", "through": 2}
+    if case == "A+B":
+        expected["now"] = "甲项目专用格式"
+    else:
+        assert "甲项目专用格式" not in str(request) and last.record_id[:8] not in str(request)
+    assert row == expected
+    if case == "B":
+        assert rows == [expected] and "过渡格式" not in str(request)
+
+
+def test_retired_prompt_limit_does_not_limit_rejection(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    start = datetime.now(timezone.utc) - timedelta(days=1)
+    for i in range(42):
+        old, _ = store.remember(kind="preference", summary=f"旧设置 {i}")
+        store.revise(old.record_id, content=f"新设置 {i}", previous_valid_until=(start + timedelta(seconds=i)).isoformat())
+    messages = [_archived(1, start, "旧设置 1")]
+    rows = json.loads(_batch_request(store, messages)[-1]["content"])["retired_memories"]
+    assert [r["summary"] for r in rows] == [f"旧设置 {i}" for i in range(41, 1, -1)]
+    assert memory_proposals.parse_proposals(
+        json.dumps({"proposals": [_csv_proposal(1, summary="旧设置 1")]}), {}, messages, store) == []
+
+
+def test_retired_empty_batch_keeps_existing_request(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    msg = _archived(8, datetime.now(timezone.utc), "普通消息")
+    assert _batch_request(store, [msg]) == [
+        {"role": "system", "content": memory_proposals._INSTRUCTIONS},
+        {"role": "user", "content": json.dumps({
+            "saved_memories": [],
+            "messages": [{"id": 8, "date": msg.date, "role": "user", "project": "repo-a", "text": "普通消息"}],
+        }, ensure_ascii=False)},
+    ]
+
+
+def test_retired_visible_records_follow_batch_time_and_origin_rules(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    at = datetime.now(timezone.utc) - timedelta(hours=2)
+    for name, metadata in (("pinned", {"origin": "memory_tool", "pinned": True}), ("imported", {})):
+        old = store.add_record(kind="preference", content=name, metadata=metadata)
+        store.supersede_record(old.record_id, content="current " + name)
+    old, _ = store.remember(kind="preference", summary="已失效")
+    store.revise(old.record_id, content="现状", previous_valid_until=at.isoformat())
+    request = _batch_request(store, [_archived(1, at - timedelta(hours=1), role="assistant"), _archived(2, at)])
+    assert "retired_memories" not in json.loads(request[-1]["content"])
+    # Even when it is outside the prompt window, equality at the cutoff still rejects an old claim.
+    reply = {"proposals": [_csv_proposal(2, summary="已失效")]}
+    assert memory_proposals.parse_proposals(json.dumps(reply), {}, [_archived(2, at)], store) == []
+
+
+def test_retired_reconfirmed_fact_still_uses_active_match_first(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    item = _queue(store, action="remember", content="导出用 CSV")
+    old, _ = store.remember(kind="preference", summary="导出用 CSV")
+    store.forget_record(old.record_id)
+    current, _ = store.remember(kind="preference", summary="导出用 CSV")
+    assert memory_proposals.accept_proposal(store, item) == f"Already saved as #{current.record_id[:8]}: 导出用 CSV"
+    msg = _archived(1, datetime.now(timezone.utc) - timedelta(hours=1))
+    counts = Counter()
+    assert memory_proposals.parse_proposals(json.dumps({"proposals": [_csv_proposal(1)]}),
+                                             {}, [msg], store, counts=counts) == []
+    assert counts["duplicates"] == 1 and counts["retired"] == 0
+
+
+def test_retired_no_legacy_date_keeps_acceptance_time_fallback(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="导出用 CSV")
+    store.forget_record(old.record_id)
+    item = _queue(store, action="remember", content=old.content, evidence=[{"message_id": 999}])
+    result = memory_proposals.accept_proposal(store, item, archive=tmp_path / "missing.db")
+    [current] = MemoryStore(store.path).record_store.list_records(status="active")
+    assert current.content == old.content
+    assert result == f"Saved #{current.record_id[:8]}: 导出用 CSV"

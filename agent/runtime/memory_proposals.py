@@ -40,7 +40,7 @@ from .memory import (
     MEMORY_KINDS, MEMORY_SCOPES, MEMORY_SUMMARY_CHARS, STANDING_GROUPS, STANDING_LABELS, STANDING_SECTION_CHARS,
     MemoryStore, StandingSectionFull, _safe_memory_text, current_workspace_key,
 )
-from .memory_records import MemoryRecord, holds_at, instant, local_date
+from .memory_records import MemoryRecord, holds_at, instant, local_date, validity_end
 from .session_recall import configured_session_recall_path
 from .time_utils import user_zone
 from .usage import usage_context
@@ -58,6 +58,7 @@ BACKFILL_DAYS = 3
 AUTO_APPLY_DAYS = 3
 MAX_PROPOSALS = 5
 _REVIEW_LIMIT = 80
+_RETIRED_LIMIT = 40
 _RELEVANT_LIMIT = 40
 _RELEVANT_COVERAGE = 0.5
 _REVIEW_SUMMARY_CHARS = _REVIEW_LIMIT * MEMORY_SUMMARY_CHARS
@@ -115,6 +116,14 @@ Reply with JSON only:
 _STANDING_REVIEW_INSTRUCTIONS = f"""Review the saved memories as reference data. Return only standing proposals for lasting facts that change how to help the person. Never promote an episode, a one-off event, a plan or small talk.
 Prioritize critical (health, allergies, safety and hard limits, where a mistake could harm the person), then about_user (who the person is, the people in their life and how they relate, where they live or work, lasting preferences), then notes (lasting conventions and facts about their environment the assistant needs every time). Aim to keep the full standing text within {STANDING_SECTION_CHARS:,} characters. Promotions that do not fit are not applied.
 Reply with JSON only: {{"proposals": [{{"action":"standing","memory_id":"...","standing":"critical|about_user|notes|none","reason":"..."}}]}}. Return an empty list if no group should change."""
+
+_RETIRED_INSTRUCTIONS = (
+    'retired_memories, when present, are saved memories that were replaced or forgotten after some of these '
+    'messages were written. "through" is the last message id from before that change, and "now", when given, '
+    'is the memory that replaced it. Messages up to "through" cannot bring the old fact back: do not propose '
+    'to remember what it said unless the person says it again in a message after "through". Other facts in '
+    'the same message can still be saved.'
+)
 
 _SAVED_WITHOUT_STANDING = " (saved without standing: the standing section is full)"
 
@@ -226,14 +235,17 @@ def pending_messages(archive: Path, through: int) -> tuple[list[ArchiveMessage],
     return batch, waiting, len(rows) == 400
 
 
+def _reviewable(store: MemoryStore, record: MemoryRecord, workspaces: set[str]) -> bool:
+    return (record.status == "active" and record.metadata.get("pinned") is not True
+            and record.metadata.get("conflict_state") != "pending"
+            and any(store._in_scope(record, workspace) for workspace in workspaces))
+
+
 def reviewed_memories(store: MemoryStore, messages: list[ArchiveMessage]) -> dict[str, MemoryRecord]:
     """Give standing memories first claim on the bounded review, then use relevance and recency."""
     active = store.record_store.list_records(status="active", limit=None)
     workspaces = {message.workspace_key for message in messages if message.role == "user"}
-    records = [record for record in active
-               if record.metadata.get("pinned") is not True
-               and record.metadata.get("conflict_state") != "pending"
-               and any(store._in_scope(record, workspace) for workspace in workspaces)]
+    records = [record for record in active if _reviewable(store, record, workspaces)]
     records.sort(key=lambda record: (record.metadata.get("origin") == "memory_tool"
                                      or record.kind in {"user_fact", "preference"},
                                      record.valid_from or record.created_at), reverse=True)
@@ -271,18 +283,92 @@ def reviewed_memories(store: MemoryStore, messages: list[ArchiveMessage]) -> dic
     return selected
 
 
+def _squeeze(value: str) -> str:
+    return re.sub(r"[\W_]+", "", value.casefold())
+
+
 def _known(text: str, memories: Iterable[MemoryRecord], store: MemoryStore) -> bool:
     """Whether a memory already says this, ignoring case, spacing and punctuation."""
-    def squeeze(value: str) -> str:
-        return re.sub(r"[\W_]+", "", value.casefold())
-
     folded = text.casefold()
-    wanted = squeeze(text)
+    wanted = _squeeze(text)
     for record in memories:
         summary = store.memory_summary(record)
-        if folded == summary.casefold() or (wanted and (wanted in squeeze(record.content) or wanted == squeeze(summary))):
+        if folded == summary.casefold() or (wanted and (wanted in _squeeze(record.content) or wanted == _squeeze(summary))):
             return True
     return False
+
+
+def _same_scope(record: MemoryRecord, proposal: dict[str, Any]) -> bool:
+    scope = proposal["scope"]
+    return (record.metadata.get("scope", "global") == scope
+            and (scope == "global" or record.metadata.get("workspace_key") == proposal.get("workspace_key")))
+
+
+class _RetiredMemories:
+    """Use one snapshot of the version chains. Only the prompt has a row limit."""
+
+    def __init__(self, records: list[MemoryRecord]):
+        self.successors = {r.supersedes_id: r for r in records if r.supersedes_id}
+        self.ended: list[tuple[float, MemoryRecord]] = []
+        for record in records:
+            if (record.status in {"forgotten", "superseded"} and record.metadata.get("origin") == "memory_tool"
+                    and record.metadata.get("pinned") is not True):
+                end = validity_end(record.valid_until)
+                if end is not None:
+                    self.ended.append((end, record))
+        self.ended.sort(key=lambda pair: pair[0], reverse=True)
+
+    def latest(self, record: MemoryRecord) -> MemoryRecord:
+        seen = set()
+        while record.status == "superseded" and record.record_id not in seen:
+            seen.add(record.record_id)
+            successor = self.successors.get(record.record_id)
+            if successor is None:
+                break
+            record = successor
+        return record
+
+    def match(self, proposal: dict[str, Any], evidence_at: float) -> MemoryRecord | None:
+        wanted = {_squeeze(proposal["summary"]), _squeeze(proposal["content"])} - {""}
+        for end, old in self.ended:
+            if end < evidence_at:
+                break
+            if _same_scope(old, proposal) and (
+                _squeeze(MemoryStore.memory_summary(old)) in wanted or _squeeze(old.content) in wanted
+            ):
+                return old
+        return None
+
+    def for_request(self, store: MemoryStore, messages: list[ArchiveMessage],
+                    labels: dict[str, str]) -> list[dict[str, Any]]:
+        users = [m for m in messages if m.role == "user"]
+        if not users:
+            return []
+        first = min(m.timestamp for m in users)
+        workspaces = {m.workspace_key for m in users}
+        sources = {f"{prefix}:{m.id}" for m in messages for prefix in ("archive", "turn-archive")}
+        rows = []
+        for end, old in self.ended:
+            if end <= first or len(rows) == _RETIRED_LIMIT:
+                break
+            if not any(store._in_scope(old, key) for key in workspaces):
+                continue
+            latest = self.latest(old)
+            forgotten = latest.status == "forgotten"
+            if forgotten and old.source_message_id not in sources:
+                continue
+            scope = old.metadata.get("scope", "global")
+            row = {
+                "id": old.record_id[:8], "scope": scope,
+                "project": labels.get(old.metadata["workspace_key"], "") if scope == "project" else "",
+                "summary": _clean(store.memory_summary(old), MEMORY_SUMMARY_CHARS),
+                "ended": "forgotten" if forgotten else "revised",
+                "through": max(m.id for m in messages if m.timestamp <= end),
+            }
+            if _reviewable(store, latest, workspaces) and holds_at(latest.valid_until, time.time()):
+                row["now"] = _clean(store.memory_summary(latest), MEMORY_SUMMARY_CHARS)
+            rows.append(row)
+        return rows
 
 
 def _proposal_applies(scope: object, project: object, workspace: str) -> bool:
@@ -355,7 +441,12 @@ def build_request(memories: dict[str, MemoryRecord], messages: list[ArchiveMessa
         chars = sum(len(r.content) for r in store.standing_candidates(scopes))
         if chars > STANDING_SECTION_CHARS:
             payload["standing_overflow_chars"] = chars - STANDING_SECTION_CHARS
-    return [{"role": "system", "content": _INSTRUCTIONS},
+    instructions = _INSTRUCTIONS
+    retired = _RetiredMemories(store.record_store.list_records(limit=None)).for_request(store, messages, labels)
+    if retired:
+        payload["retired_memories"] = retired
+        instructions = instructions.replace("\nRules:", f"\n{_RETIRED_INSTRUCTIONS}\n\nRules:")
+    return [{"role": "system", "content": instructions},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
 
 
@@ -419,7 +510,9 @@ def parse_proposals(
         counts = Counter()
     counts["items"] = len(items)
     users = {item.id: item for item in messages if item.role == "user"}
-    active = store.record_store.list_records(status="active", limit=None)
+    records = store.record_store.list_records(limit=None)
+    active = [r for r in records if r.status == "active"]
+    retired = _RetiredMemories(records)
     pending = store.record_store.proposals()
     pending_summaries = [
         (item.get("scope"), item.get("workspace_key"), str(item.get("summary", "")).casefold())
@@ -456,6 +549,9 @@ def parse_proposals(
                     continue
                 payload.update(kind=kind, scope=scope, workspace_key=workspace,
                                summary=summary, content=_clean(item.get("content"), 4000) or summary)
+                if retired.match(payload, max(ref.timestamp for ref in evidence)) is not None:
+                    counts["retired"] += 1
+                    continue
                 if kind != "episode" and item.get("standing") in STANDING_GROUPS:
                     payload["standing"] = item["standing"]
                 pending_summaries.append((scope, workspace, folded))
@@ -505,7 +601,7 @@ def _finish_counts(store: MemoryStore, current: datetime, source: str, counts: C
         counts.pop("unrouted", None)
     if "items" in counts:
         counts["empty"] = int(not counts["items"])
-        counts["filtered"] = counts["items"] - counts["duplicates"] - counts["valid"]
+        counts["filtered"] = counts["items"] - counts["duplicates"] - counts["retired"] - counts["valid"]
     try:
         store.record_store.count_review(current.astimezone().date(), source, counts)
     except sqlite3.Error:
@@ -755,6 +851,18 @@ def _apply_pending(store: MemoryStore, proposal: dict[str, Any], source: dict[st
         saved = store.matching_saved_memory(proposal["summary"], proposal["content"], proposal["scope"], workspace)
         if saved is not None and not store._same_text(saved.content, proposal["content"]):
             return _propose_revision(store, proposal, saved)
+        if saved is None:
+            retired = _RetiredMemories(store.record_store.list_records(limit=None))
+            old = retired.match(proposal, instant(dates["last_confirmed_at"]))
+            if old is not None:
+                store.record_store.decide_proposal(proposal["id"], "dismissed")
+                latest = retired.latest(old)
+                reason = "forgotten" if latest.status == "forgotten" else "changed"
+                detail = f"P{proposal['id']} was dismissed: this was {reason} on {local_date(old.valid_until)}"
+                if (latest.status == "active" and holds_at(latest.valid_until, time.time())
+                        and _same_scope(latest, proposal)):
+                    detail += f", after the message it is based on (now #{latest.record_id[:8]})"
+                return detail + "."
         record, created = store.remember(
             kind=proposal["kind"], summary=proposal["summary"], content=proposal["content"],
             scope=proposal["scope"], workspace_key=workspace, standing=proposal.get("standing"),
