@@ -733,6 +733,17 @@ def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Pa
         return _apply_pending(store, proposal, source, dates, automatic)
 
 
+def _propose_revision(store: MemoryStore, proposal: dict[str, Any], saved: MemoryRecord) -> str:
+    pid = proposal["id"]
+    payload = {k: proposal[k] for k in ("summary", "content", "reason", "standing") if k in proposal}
+    previous = _clean(saved.content[:MEMORY_SUMMARY_CHARS], MEMORY_SUMMARY_CHARS)
+    payload.update(action="revise", memory_id=saved.record_id, previous=previous)
+    store.record_store.update_pending_proposal(pid, payload)
+    return (f"P{pid} was not applied: #{saved.record_id[:8]} has the same summary with different text.\n"
+            f"  saved: {saved.content}\n  proposed: {proposal['content']}\n"
+            f"P{pid} now proposes this revision. Accept it to replace the saved text, or dismiss it.")
+
+
 def _apply_pending(store: MemoryStore, proposal: dict[str, Any], source: dict[str, str],
                    dates: dict[str, str], automatic: bool) -> str:
     action = proposal["action"]
@@ -740,11 +751,16 @@ def _apply_pending(store: MemoryStore, proposal: dict[str, Any], source: dict[st
         store.record_store.decide_proposal(proposal["id"], "dismissed")
         return f"P{proposal['id']} was dismissed: #{proposal['memory_id'][:8]} changed after it was proposed."
     if action == "remember":
-        record, _ = store.remember(kind=proposal["kind"], summary=proposal["summary"], content=proposal["content"],
-                                   scope=proposal["scope"], workspace_key=proposal.get("workspace_key", ""),
-                                   standing=proposal.get("standing"), standing_source="consolidation",
-                                   **source, **dates)
-        result = f"Saved #{record.record_id[:8]}: {proposal['summary']}"
+        workspace = proposal.get("workspace_key", "")
+        saved = store.matching_saved_memory(proposal["summary"], proposal["content"], proposal["scope"], workspace)
+        if saved is not None and not store._same_text(saved.content, proposal["content"]):
+            return _propose_revision(store, proposal, saved)
+        record, created = store.remember(
+            kind=proposal["kind"], summary=proposal["summary"], content=proposal["content"],
+            scope=proposal["scope"], workspace_key=workspace, standing=proposal.get("standing"),
+            standing_source="consolidation", **source, **dates)
+        label = "Saved" if created else "Already saved as"
+        result = f"{label} #{record.record_id[:8]}: {store.memory_summary(record)}"
         if proposal.get("standing") and record.metadata.get("standing") != proposal["standing"]:
             result += _SAVED_WITHOUT_STANDING
     elif action == "revise":

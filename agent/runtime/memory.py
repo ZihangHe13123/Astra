@@ -811,7 +811,7 @@ class MemoryStore:
                                  source_message_id=source_message_id, turn_receipt=turn_receipt, valid_from=valid_from,
                                  last_confirmed_at=last_confirmed_at, valid_until=valid_until)
 
-    def _matching_saved_memory(self, summary: str, content: str, scope: str, workspace_key: str) -> MemoryRecord | None:
+    def matching_saved_memory(self, summary: str, content: str, scope: str, workspace_key: str) -> MemoryRecord | None:
         for record in self.record_store.list_records(status="active"):
             if (record.metadata.get("origin") == "memory_tool"
                     and record.metadata.get("scope", "global") == scope and self._in_scope(record, workspace_key)
@@ -845,7 +845,7 @@ class MemoryStore:
         if scope == "project":
             metadata["workspace_key"] = workspace_key
         if standing is None:
-            record = self._matching_saved_memory(clean_summary, body, scope, workspace_key)
+            record = self.matching_saved_memory(clean_summary, body, scope, workspace_key)
             if record is not None:
                 return record, False
             record = self.add_record(
@@ -858,7 +858,7 @@ class MemoryStore:
 
         # Keep the fit check and insert together so concurrent backends cannot both claim the same space.
         with self.record_store.core_transaction() as db:
-            record = self._matching_saved_memory(clean_summary, body, scope, workspace_key)
+            record = self.matching_saved_memory(clean_summary, body, scope, workspace_key)
             created = record is None
             if record is None:
                 now = memory_records._now()

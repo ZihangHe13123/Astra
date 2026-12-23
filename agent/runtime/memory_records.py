@@ -867,6 +867,12 @@ class MemoryRecordRepository:
             return db.execute("SELECT 1 FROM memory_proposals WHERE id=? AND status='pending'",
                               (proposal_id,)).fetchone() is not None
 
+    def update_pending_proposal(self, proposal_id: int, payload: dict[str, Any]) -> None:
+        """Retain the recorded evidence, model and decision state."""
+        with self._connection() as db:
+            db.execute("UPDATE memory_proposals SET payload_json=? WHERE id=? AND status='pending'",
+                       (json.dumps(payload, ensure_ascii=False), proposal_id))
+
     def decide_proposal(self, proposal_id: int, status: str, *, automatic: bool = False) -> bool:
         """Move a pending proposal to accepted or dismissed; False if it was not pending."""
         if status not in {"accepted", "dismissed"}:

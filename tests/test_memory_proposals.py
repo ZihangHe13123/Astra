@@ -1136,3 +1136,116 @@ def test_atomic_direct_connection_waits_for_owner(tmp_path, rollback):
     reader.join(timeout=5)
     assert not reader.is_alive() and acquired.is_set()
     assert observed == ([] if rollback else ["pnpm"])
+
+
+def _conflict_notice(pid, record, content):
+    return (f"P{pid} was not applied: #{record.record_id[:8]} has the same summary with different text.\n"
+            f"  saved: {record.content}\n  proposed: {content}\n"
+            f"P{pid} now proposes this revision. Accept it to replace the saved text, or dismiss it.")
+
+
+@pytest.mark.parametrize("decision", ["accept", "dismiss"])
+def test_accept_conflict_becomes_a_pending_revision(tmp_path, decision):
+    store = MemoryStore(tmp_path / "memory.db")
+    item = _queue(store, action="remember", content="用 pnpm", summary="包管理器", standing="notes",
+                  reason="用户要求", workspace_key="")
+    old, _ = store.remember(kind="preference", summary="包管理器", content="用 yarn")
+    notices = []
+    store.on_change = notices.append
+    assert execute_memory_command(store, ["accept", "1"], session_id="s") == (
+        _conflict_notice(item["id"], old, "用 pnpm"), "")
+    assert not notices
+    store = MemoryStore(store.path)
+    assert store.record_store.list_records() == [old]
+    assert store.record_store.proposals() == [
+        {**{k: v for k, v in item.items() if k not in ("kind", "scope", "workspace_key")},
+         "action": "revise", "memory_id": old.record_id, "previous": old.content}]
+    out, err = execute_memory_command(store, [decision, "1"], session_id="s")
+    assert not err
+    repo = MemoryStore(store.path).record_store
+    assert repo.proposals() == []
+    if decision == "accept":
+        [new] = repo.list_records(status="active")
+        assert new.content == "用 pnpm" and new.metadata["standing"] == "notes"
+        assert new.supersedes_id == old.record_id and repo.get(old.record_id).status == "superseded"
+        assert out == f"Revised #{old.record_id[:8]} as #{new.record_id[:8]}: 包管理器"
+    else:
+        assert out == "Dismissed P1." and repo.list_records() == [old]
+
+
+@pytest.mark.parametrize("standing", [None, "notes"])
+def test_accept_existing_body_reports_actual_summary_and_applies_group(tmp_path, standing):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="当前工具", content="用 Yarn")
+    item = _queue(store, action="remember", content="用  yarn", summary="包管理器",
+                  **({"standing": standing} if standing else {}))
+    assert memory_proposals.accept_proposal(store, item) == f"Already saved as #{old.record_id[:8]}: 当前工具"
+    repo = MemoryStore(store.path).record_store
+    [current] = repo.list_records()
+    assert current.record_id == old.record_id and current.metadata.get("standing") == standing
+    assert [p["id"] for p in repo.proposals(status="accepted")] == [item["id"]]
+
+
+def test_accept_conflict_respects_save_scope_and_competing_revision(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    original = {}
+    for project in ("A", "B", ""):
+        scope = "project" if project else "global"
+        original[project], _ = store.remember(kind="preference", scope=scope, workspace_key=project,
+                                              summary="包管理器", content=f"{project} 用 yarn")
+    target = original["A"]
+    other = _queue(store, action="revise", memory_id=target.record_id, content="用 bun")
+    item = _queue(store, action="remember", summary="包管理器", content="用 pnpm", scope="project", workspace_key="A")
+    assert memory_proposals.accept_proposal(store, item) == _conflict_notice(item["id"], target, "用 pnpm")
+    [_, revision] = store.record_store.proposals()
+    assert revision["memory_id"] == target.record_id
+    memory_proposals.accept_proposal(store, other)
+    assert memory_proposals.accept_proposal(store, revision) == (
+        f"P{item['id']} was dismissed: #{target.record_id[:8]} changed after it was proposed.")
+    repo = MemoryStore(store.path).record_store
+    assert repo.get(original["B"].record_id) == original["B"] and repo.get(original[""].record_id) == original[""]
+    assert {r.content for r in repo.list_records(status="active")} == {"用 bun", "B 用 yarn", "用 yarn"}
+
+
+def test_accept_conflict_is_reported_as_waiting_in_auto_mode(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    notices = []
+    model = ScriptedModel({"proposals": [{"action": "remember", "kind": "preference", "summary": "包管理器",
+                                         "content": "用 pnpm", "evidence": [ids["u1"]]}]})
+
+    async def race(*args, **kwargs):
+        result = await consolidate(*args, **kwargs)
+        MemoryStore(store.path).remember(kind="preference", summary="包管理器", content="用 yarn")
+        return result
+
+    scheduler = ConsolidationScheduler(store, archive, lambda: (model, "scripted"), mode="auto",
+                                       notify=notices.append, run=race)
+
+    async def review():
+        scheduler.request()
+        scheduler.tick(busy=False)
+        await scheduler.task
+
+    asyncio.run(review())
+    [current] = MemoryStore(store.path).record_store.list_records()
+    assert current.content == "用 yarn"
+    [item] = store.record_store.proposals()
+    assert item["action"] == "revise" and item["memory_id"] == current.record_id
+    assert notices[0] == {"type": "memory_notice", "event": "proposed", "count": 1, "summary": "包管理器"}
+    assert notices[1]["pending"] == 1 and notices[1]["proposals"][0]["action"] == "revise"
+
+
+def test_accept_all_reports_saved_existing_and_conflicting_rows(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="包管理器", content="用 yarn")
+    _queue(store, action="remember", content="默认用中文")
+    _queue(store, action="remember", content="用 yarn")
+    conflict = _queue(store, action="remember", content="用 pnpm", summary="包管理器")
+    reply, error = execute_memory_command(store, ["accept", "all"], session_id="s")
+    repo = MemoryStore(store.path).record_store
+    saved = {r.content: r.record_id[:8] for r in repo.list_records()}
+    assert not error and set(saved) == {"默认用中文", "用 yarn"}
+    assert reply == "\n".join([f"Saved #{saved['默认用中文']}: 默认用中文", f"Already saved as #{saved['用 yarn']}: 包管理器",
+                               _conflict_notice(conflict["id"], old, "用 pnpm")])
+    assert [p["id"] for p in repo.proposals(status="accepted")] == [1, 2]
+    assert [p["id"] for p in repo.proposals()] == [3]
