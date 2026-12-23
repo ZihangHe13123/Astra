@@ -717,9 +717,6 @@ def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Pa
     source = {"source_session_id": str(first.get("session", "")),
               "source_message_id": f"archive:{first.get('message_id', '')}"}
     action = proposal["action"]
-    if action != "remember" and store.resolve_record(proposal["memory_id"], active_only=True) is None:
-        store.record_store.decide_proposal(proposal["id"], "dismissed")
-        return f"P{proposal['id']} was dismissed: #{proposal['memory_id'][:8]} changed after it was proposed."
     dates: dict[str, str] = {}
     if action in ("remember", "revise"):
         now = datetime.now(timezone.utc)
@@ -729,6 +726,19 @@ def accept_proposal(store: MemoryStore, proposal: dict[str, Any], *, archive: Pa
         dates = {"valid_from": start, "last_confirmed_at": confirmed}
         if action == "revise":
             dates["previous_valid_until"] = confirmed
+    with store.transaction():
+        # BEGIN IMMEDIATE keeps this decision exclusive. The result can still be a dismissal.
+        if not store.record_store.proposal_pending(proposal["id"]):
+            return f"P{proposal['id']} was already decided."
+        return _apply_pending(store, proposal, source, dates, automatic)
+
+
+def _apply_pending(store: MemoryStore, proposal: dict[str, Any], source: dict[str, str],
+                   dates: dict[str, str], automatic: bool) -> str:
+    action = proposal["action"]
+    if action != "remember" and store.resolve_record(proposal["memory_id"], active_only=True) is None:
+        store.record_store.decide_proposal(proposal["id"], "dismissed")
+        return f"P{proposal['id']} was dismissed: #{proposal['memory_id'][:8]} changed after it was proposed."
     if action == "remember":
         record, _ = store.remember(kind=proposal["kind"], summary=proposal["summary"], content=proposal["content"],
                                    scope=proposal["scope"], workspace_key=proposal.get("workspace_key", ""),

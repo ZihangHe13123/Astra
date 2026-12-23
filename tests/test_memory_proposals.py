@@ -5,6 +5,10 @@ import json
 import logging
 import os
 import random
+import sqlite3
+import subprocess
+import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -966,3 +970,169 @@ def test_review_selection_stays_bounded_at_a_thousand_memories_and_400_messages(
     assert [event.message for event in caplog.records if event.name == memory_proposals.__name__] == [
         "Memory consolidation selection: selected=80 relevant=40 active=1000",
     ]
+
+
+def _queue(store, *, evidence=None, **payload):
+    if payload["action"] == "remember":
+        payload = {"scope": "global", "kind": "preference", "summary": payload["content"], **payload}
+    if evidence is None:
+        evidence = [{"session": "s", "message_id": 1, "at": datetime.now(timezone.utc).isoformat()}]
+    [pid] = store.record_store.add_proposals([(payload, evidence)], model="scripted")
+    return next(p for p in store.record_store.proposals() if p["id"] == pid)
+
+
+@pytest.mark.parametrize("write", ["remember", "revise", "set_standing"])
+def test_atomic_accept_interrupted_after_write(tmp_path, write):
+    store = MemoryStore(tmp_path / "memory.db")
+    if write == "remember":
+        proposal = _queue(store, action="remember", content="pnpm")
+    else:
+        old, _ = store.remember(kind="preference", summary="yarn")
+        proposal = _queue(store, action="revise", memory_id=old.record_id, content="pnpm",
+                          **({"standing": "notes"} if write == "set_standing" else {}))
+    before = store.record_store.list_records()
+    child = """
+import os
+import sys
+from agent.runtime.memory import MemoryStore
+from agent.runtime.memory_proposals import accept_proposal
+
+store = MemoryStore(sys.argv[1])
+write = getattr(store, sys.argv[2])
+def interrupted(*args, **kwargs):
+    write(*args, **kwargs)
+    [record] = store.record_store.list_records(status="active")
+    assert record.content == "pnpm"
+    if sys.argv[2] == "set_standing":
+        assert record.metadata["standing"] == "notes"
+    os._exit(63)
+
+setattr(store, sys.argv[2], interrupted)
+accept_proposal(store, store.record_store.proposals()[0])
+"""
+    process = subprocess.run([sys.executable, "-c", child, str(store.path), write],
+                             cwd=Path(__file__).resolve().parents[1], timeout=20)
+    assert process.returncode == 63
+    reopened = MemoryStore(store.path)
+    assert reopened.record_store.list_records() == before
+    assert reopened.record_store.proposals() == [proposal]
+    assert reopened.record_store.proposals(status="dismissed") == []
+    memory_proposals.accept_proposal(reopened, proposal)
+    final = MemoryStore(store.path).record_store
+    [saved] = final.list_records(status="active")
+    assert saved.content == "pnpm"
+    assert saved.metadata.get("standing") == ("notes" if write == "set_standing" else None)
+    assert final.proposals() == []
+    assert [p["id"] for p in final.proposals(status="accepted")] == [proposal["id"]]
+
+
+@pytest.mark.parametrize("other_action", ["accept", "dismiss", "accept_then_correct"])
+def test_atomic_accept_stale_list_cannot_overwrite_another_window(tmp_path, other_action):
+    first = MemoryStore(tmp_path / "memory.db")
+    second = MemoryStore(first.path)
+    item = _queue(first, action="remember", content="pnpm")
+    [stale] = second.record_store.proposals()
+    command = "dismiss" if other_action == "dismiss" else "accept"
+    assert not execute_memory_command(first, [command, "all"], session_id="s")[1]
+    if other_action == "accept_then_correct":
+        [saved] = first.record_store.list_records()
+        assert not execute_memory_command(first, ["correct", saved.record_id, "bun"], session_id="s")[1]
+    before = first.record_store.list_records()
+    notices = []
+    second.on_change = notices.append
+    reply = memory_proposals.accept_proposal(second, stale)
+    assert MemoryStore(first.path).record_store.list_records() == before
+    assert not notices
+    assert reply == f"P{item['id']} was already decided."
+
+
+def test_atomic_dismiss_lists_only_the_decisions_it_won(tmp_path, monkeypatch):
+    store = MemoryStore(tmp_path / "memory.db")
+    other = MemoryStore(store.path)
+    p = _queue(store, action="remember", content="indigo")
+    q = _queue(store, action="remember", content="cobalt")
+    stale = store.record_store.proposals()
+    memory_proposals.accept_proposal(other, p)
+    monkeypatch.setattr(store.record_store, "proposals", lambda: stale)
+    out, err = execute_memory_command(store, ["dismiss", "all"], session_id="s")
+    assert not err
+    assert out.splitlines() == [f"Dismissed P{q['id']}.", f"P{p['id']} was already decided."]
+    assert [r["id"] for r in other.record_store.proposals(status="dismissed")] == [q["id"]]
+    assert [r["id"] for r in other.record_store.proposals(status="accepted")] == [p["id"]]
+
+
+def test_atomic_accept_commit_error_drops_notifications(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    item = _queue(store, action="remember", content="pnpm", standing="notes")
+    notices = []
+    store.on_change = notices.append
+    # The constraint is deferred so the write succeeds and COMMIT itself fails.
+    with store.record_store.core_transaction() as db:
+        db.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+        db.execute("CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")
+        db.execute("CREATE TRIGGER fail_commit AFTER UPDATE OF status ON memory_proposals "
+                   "BEGIN INSERT INTO child VALUES(1); END")
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        memory_proposals.accept_proposal(store, item)
+    assert notices == []
+    reopened = MemoryStore(store.path).record_store
+    assert reopened.list_records() == []
+    assert reopened.proposals() == [item]
+    with store.record_store.core_transaction() as db:
+        db.execute("DROP TRIGGER fail_commit")
+    memory_proposals.accept_proposal(store, item)
+    assert [n["event"] for n in notices] == ["saved", "standing"]
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_atomic_accept_preserves_revision_and_standing_notices(tmp_path, monkeypatch, full):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="yarn")
+    if full:
+        monkeypatch.setattr("agent.runtime.memory.STANDING_SECTION_CHARS", 1)
+    proposal = _queue(store, action="revise", memory_id=old.record_id, content="pnpm", standing="notes")
+    notices = []
+    store.on_change = notices.append
+    result = memory_proposals.accept_proposal(store, proposal)
+    repo = MemoryStore(store.path).record_store
+    [new] = repo.list_records(status="active")
+    assert repo.get(old.record_id).status == "superseded"
+    assert new.content == "pnpm" and new.supersedes_id == old.record_id
+    assert new.metadata.get("standing") == (None if full else "notes")
+    assert [p["id"] for p in repo.proposals(status="accepted")] == [proposal["id"]]
+    shared = dict(memory_id=new.record_id, summary="pnpm", kind="preference", scope="global", origin="consolidation")
+    expected = [dict(shared, event="revised", previous_id=old.record_id)]
+    if not full:
+        expected.append(dict(shared, event="standing", standing="notes", previous_standing=""))
+    assert notices == expected
+    suffix = " (saved without standing: the standing section is full)" if full else ""
+    assert result == f"Revised #{old.record_id[:8]} as #{new.record_id[:8]}: pnpm{suffix}"
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_atomic_direct_connection_waits_for_owner(tmp_path, rollback):
+    repo = MemoryStore(tmp_path / "memory.db").record_store
+    attempting = threading.Event()
+    acquired = threading.Event()
+    observed = []
+
+    def read():
+        attempting.set()
+        with repo._connection() as db:
+            acquired.set()
+            observed.extend(row[0] for row in db.execute("SELECT content FROM memory_records"))
+
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        with repo.transaction():
+            repo.add(kind="preference", content="pnpm")
+            reader.start()
+            assert attempting.wait(timeout=5)
+            assert not acquired.wait(timeout=0.2)
+            if rollback:
+                raise RuntimeError("roll back this write")
+    except RuntimeError as exc:
+        assert rollback and str(exc) == "roll back this write"
+    reader.join(timeout=5)
+    assert not reader.is_alive() and acquired.is_set()
+    assert observed == ([] if rollback else ["pnpm"])

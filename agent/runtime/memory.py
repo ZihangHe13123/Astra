@@ -159,6 +159,22 @@ class MemoryStore:
         self._migrate_legacy_sqlite_core_to_markdown()
         # Told when a saved memory is added, revised or forgotten (the backend shows it).
         self.on_change: Callable[[dict[str, Any]], None] | None = None
+        self._pending_changes: list[dict[str, Any]] | None = None
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Hold notifications until the repository commits the proposal and its effects."""
+        pending: list[dict[str, Any]] = []
+        with self._lock:
+            previous = self._pending_changes
+            self._pending_changes = pending
+            try:
+                with self.record_store.transaction():
+                    yield
+            finally:
+                self._pending_changes = previous
+        for change in pending:
+            self._notify_change(change)
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -697,15 +713,23 @@ class MemoryStore:
                  extra: dict[str, Any] | None = None) -> None:
         if self.on_change is None:
             return
+        self._notify_change({
+            "event": event, "memory_id": record.record_id, "summary": self.memory_summary(record),
+            "kind": record.kind, "scope": str(record.metadata.get("scope") or "global"),
+            **({"previous_id": previous.record_id} if previous is not None else {}),
+            # Consolidation cites an archived message; the notice says the change came from a review.
+            **({"origin": "consolidation"} if event != "standing" and record.source_message_id.startswith("archive:") else {}),
+            **(extra or {}),
+        })
+
+    def _notify_change(self, change: dict[str, Any]) -> None:
+        with self._lock:
+            if self._pending_changes is not None:
+                self._pending_changes.append(change)
+                return
         try:
-            self.on_change({
-                "event": event, "memory_id": record.record_id, "summary": self.memory_summary(record),
-                "kind": record.kind, "scope": str(record.metadata.get("scope") or "global"),
-                **({"previous_id": previous.record_id} if previous is not None else {}),
-                # Consolidation cites an archived message; the notice says the change came from a review.
-                **({"origin": "consolidation"} if event != "standing" and record.source_message_id.startswith("archive:") else {}),
-                **(extra or {}),
-            })
+            if self.on_change is not None:
+                self.on_change(change)
         except Exception:
             # A display notice must never undo or fail a memory write.
             pass
