@@ -297,13 +297,21 @@ def test_broker_submissions_and_actual_previews_are_separate_from_builds(tmp_pat
     )
     assert [event["type"] for event in events] == ["context_index_built"]
     assert all(_escape(row.description) in pack.rendered for row in pack.rows)
+    assert "Last request of that turn: no record" in broker.format_last_trace()
     broker.mark_submitted([{"role": "user", "content": "omitted index"}])
     assert len(events) == 1
     broker.mark_submitted([{"role": "user", "content": pack.rendered}])
+    assert "Last request of that turn: included" in broker.format_last_trace()
     broker.mark_submitted([{"role": "user", "content": pack.rendered}])
     assert [event["type"] for event in events] == ["context_index_built", "context_index_submitted"]
+    broker.mark_submitted([{"role": "user", "content": "omitted index"}])
+    assert len(events) == 2
+    assert "Submitted to provider: True\nLast request of that turn: not included" in broker.format_last_trace()
     assert "Feedback saved" in broker.record_feedback(pack.rows[0].slot, "useful")
     broker.complete_request("r")
+    # Requests after the turn, such as a later turn without an index, say nothing about it.
+    broker.mark_submitted([{"role": "user", "content": pack.rendered}])
+    assert "Last request of that turn: not included" in broker.format_last_trace()
     assert "Feedback saved" in broker.record_feedback(pack.rows[0].slot, "useful")
     assert "description" not in json.dumps(events)
 
