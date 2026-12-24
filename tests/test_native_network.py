@@ -659,7 +659,7 @@ def test_frozen_conversation_does_not_gain_network_arguments(project, upstream):
         agent = ReActAgent("fixture", object(), registry, system_prompt="test")
         agent.context.guidance_snapshot = {"version": 1}
         agent._sandbox = router
-        agent._available_tool_schemas("", set(), {}, set())
+        agent._available_tool_schemas(set(), {}, set())
         frozen = agent.context.guidance_snapshot["tools"]["schemas"]
         for schema in frozen:
             if schema["function"]["name"] in {"execute_shell", "execute_python"}:
@@ -668,11 +668,11 @@ def test_frozen_conversation_does_not_gain_network_arguments(project, upstream):
         call = {"id": "s", "name": "execute_shell", "arguments": json.dumps({"command": CURL, "network_access": ACCESS})}
         rejected = asyncio.run(agent._execute_tool_call(call))
         assert rejected["code"] == "invalid_arguments" and not cards
-        assert agent._available_tool_schemas("", set(), {}, set()) == original
+        assert agent._available_tool_schemas(set(), {}, set()) == original
         fresh = ReActAgent("fixture", object(), registry, system_prompt="test")
         fresh.context.guidance_snapshot = {"version": 1}
         fresh._sandbox = router
-        fresh._available_tool_schemas("", set(), {}, set())
+        fresh._available_tool_schemas(set(), {}, set())
         assert asyncio.run(fresh._execute_tool_call(call))["code"] == "approval_denied"
         assert len(cards) == 1 and not upstream
     finally:

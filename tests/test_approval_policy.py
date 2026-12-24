@@ -153,6 +153,88 @@ def test_path_prefix_actual_operations(workspace, tool, args, monkeypatch):
     assert not any((root / item).exists() for item in ("private/new", "copy", "sibling"))
 
 
+def python_effects_for(root, code):
+    from agent.runtime import host_execution
+
+    host = LocalSandbox(workdir=str(root))
+    plan = host_execution.inspect_host("python", code, host_execution.context_for(host), host.process_guard)
+    return plan.findings.policy_effects
+
+
+@pytest.mark.parametrize("code", [
+    "import sqlite3\nsqlite3.connect('a.db')",
+    "import sqlite3 as s\ns.connect(database='a.db')",
+    "from sqlite3 import connect\nconnect('a.db')",
+    "import sqlite3.dbapi2 as db\ndb.connect(database='a.db')",
+])
+def test_sqlite_connect_records_a_file_without_network(workspace, code):
+    effects = python_effects_for(workspace[0], code)
+    assert not effects.may_use_network()
+    assert [item[1] for item in effects.items if item[0] == "path_prefix"] == ["a.db"]
+
+
+@pytest.mark.parametrize("case", [
+    "plain", "relative-uri", "localhost", "fragment", "dbapi2", "absolute-uri",
+])
+def test_sqlite_connect_respects_protected_path(workspace, case):
+    root, settings, reg = workspace
+    target = root / "private data" / "a.db"
+    target.parent.mkdir()
+    target.touch()
+    put(settings, rule("path_prefix", target))
+    reg.approval_tier = "yolo"
+    absolute = target.as_uri()
+    local = absolute.replace("file://", "file://localhost", 1)
+    call = {
+        "plain": "sqlite3.connect('private data/a.db')",
+        "relative-uri": "sqlite3.connect(database='file:private%20data/a.db?mode=ro', uri=True)",
+        "localhost": f"sqlite3.connect('{local}?mode=ro', uri=True)",
+        "fragment": "sqlite3.connect('file:private%20data/a.db#section', uri=True)",
+        "dbapi2": "sqlite3.dbapi2.connect('private data/a.db')",
+        "absolute-uri": f"sqlite3.connect('{absolute}', uri=True)",
+    }[case]
+    code = f"import sqlite3\n{call}.close()"
+    result = execute(reg, "execute_python", code=code, foreground_yield_ms=0)
+    denied(result)
+    assert result["details"]["cause"] == "matched"
+
+
+@pytest.mark.parametrize("dialect,expected", [
+    ("cmd", "C:/private data/a.db"),
+    ("powershell", "C:/private data/a.db"),
+    ("bash", "/C:/private data/a.db"),
+])
+def test_sqlite_connect_drive_uri_uses_target_platform(workspace, dialect, expected):
+    from dataclasses import replace
+    from agent.runtime import host_execution
+
+    host = LocalSandbox(workdir=str(workspace[0]))
+    context = replace(host_execution.context_for(host), dialect=dialect)
+    code = "import sqlite3\nsqlite3.connect('file:///C:/private%20data/a.db?mode=ro', uri=True)"
+    effects = host_execution.inspect_host("python", code, context, host.process_guard).findings.policy_effects
+    assert not effects.may_use_network()
+    assert [item[1] for item in effects.items if item[0] == "path_prefix"] == [expected]
+
+
+@pytest.mark.parametrize("argument", ["':memory:'", "''", "'file::memory:?cache=shared'"])
+def test_sqlite_connect_without_a_disk_path(workspace, argument):
+    effects = python_effects_for(workspace[0], f"import sqlite3\nsqlite3.connect({argument})")
+    assert not effects.may_use_network()
+    assert not any(item[0] == "path_prefix" for item in effects.items)
+
+
+def test_sqlite_connect_unknown_database_matches_open(workspace):
+    usual = python_effects_for(workspace[0], "open(variable)")
+    sqlite = python_effects_for(workspace[0], "import sqlite3\nsqlite3.connect(database=variable)")
+    assert not sqlite.may_use_network()
+    assert [item[:2] for item in sqlite.items] == [item[:2] for item in usual.items] == [("path_prefix", None)]
+
+
+@pytest.mark.parametrize("call", ["asyncpg.connect('db')", "sock.connect(('example.invalid', 443))", "x.connect('db')"])
+def test_non_sqlite_connect_remains_network(workspace, call):
+    assert python_effects_for(workspace[0], call).may_use_network()
+
+
 def test_command_prefix_is_argv_and_handles_actual_wrapper(workspace):
     _, settings, reg = workspace
     reg.approval_tier = "yolo"

@@ -459,8 +459,8 @@ def test_channel_with_short_prompt_rejects_a_positive_reply_after_delivery():
             async def end_approval(self, *_):
                 pass
         request = {"guard_summary": "目标" * 130, "kind": "protected_instruction_file", "choices": ["once", "deny"]}
-        task = asyncio.create_task(await_chat_approval(Chat(), ChannelMessage("weixin", "owner", "owner", ""),
-                                                       request, decision, decision.set_result, timeout=1))
+        message = ChannelMessage("weixin", "owner", "owner", "", local_tools=True)
+        task = asyncio.create_task(await_chat_approval(Chat(), message, request, decision, decision.set_result, timeout=1))
         prompt, answer = await ready
         assert "桌面" in prompt and answer("once") is False
         answer("deny")
@@ -643,3 +643,294 @@ def test_instruction_edit_with_multiline_credentials_discloses_metadata_only(tmp
         assert old not in view and new not in view
     assert build_input(card, None, arguments=args, state_dir=tmp_path).payload == {}
     assert target.read_text() == "api_key:\n  " + old + "\n"
+
+
+@pytest.mark.parametrize("handler", [True, False])
+@pytest.mark.parametrize("name", [".git/config", "repo/.git/hooks/pre-commit", ".GIT/config", "alias/config", ".git/link"])
+@pytest.mark.parametrize("tool", ["write_file", "edit_file", "apply_patch", "checkpoint_restore"])
+def test_git_metadata_write_needs_a_human(tmp_path, tool, name, handler):
+    target = tmp_path / name
+    if name == "alias/config":
+        (tmp_path / ".git").mkdir()
+        (tmp_path / "alias").symlink_to(tmp_path / ".git", target_is_directory=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if name == ".git/link":
+        target.symlink_to(tmp_path / "ordinary")
+    target.write_bytes(b"old\n")
+    registry, cards = files(tmp_path, decision="deny")
+    args = {
+        "write_file": {"path": name, "content": "new\n", "overwrite": True,
+                       "expected_sha256": hashlib.sha256(target.read_bytes()).hexdigest()},
+        "edit_file": {"path": name, "old": "old", "new": "new"},
+        "apply_patch": {"patch": f"*** Begin Patch\n*** Update File: {name}\n@@\n-old\n+new\n*** End Patch"},
+    }
+    if tool == "checkpoint_restore":
+        writer, _ = files(tmp_path)
+        edited = call(writer, "edit_file", **args["edit_file"])
+        assert not edited["error"] and target.read_bytes() == b"new\n"
+        args[tool] = {"checkpoint_id": json.loads(edited["output"])["checkpoint_id"]}
+    before = target.read_bytes()
+    if not handler:
+        registry.set_approval_handler(None)
+    result = call(registry, tool, **args[tool])
+    assert result.get("code") == ("approval_denied" if handler else "approval_required"), result
+    assert [card["kind"] for card in cards] == (["protected_instruction_file"] if handler else [])
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("name", [".gitignore", ".gitattributes", ".github/workflows/a.yml"])
+def test_git_metadata_name_controls(tmp_path, name):
+    registry, cards = files(tmp_path, decision="deny")
+    assert not call(registry, "write_file", path=name, content="ordinary")["error"]
+    assert not cards and (tmp_path / name).read_text() == "ordinary"
+
+
+@pytest.mark.parametrize("name", [".git", ".GIT", "alias"])
+def test_git_metadata_chunks_are_only_written_after_commit_approval(tmp_path, name):
+    folder = tmp_path / (".git" if name == "alias" else name)
+    folder.mkdir()
+    if name == "alias":
+        (tmp_path / name).symlink_to(folder, target_is_directory=True)
+    target = folder / "config"
+    target.write_bytes(b"old")
+    answers = iter(["deny", "once"])
+    registry, cards = files(tmp_path, decision=lambda _: next(answers))
+    handler = registry.approval_handler
+    start = call(registry, "begin_file_write", path=f"{name}/config", overwrite=True)
+    ident = json.loads(start["output"])["write_id"]
+    assert not cards and list(folder.iterdir()) == [target] and target.read_bytes() == b"old"
+    assert not call(registry, "write_file_chunk", write_id=ident, sequence=0, content="new")["error"]
+    assert not cards and list(folder.iterdir()) == [target] and target.read_bytes() == b"old"
+    registry.set_approval_handler(None)
+    assert call(registry, "commit_file_write", write_id=ident)["code"] == "approval_required"
+    assert target.read_bytes() == b"old"
+    registry.set_approval_handler(handler)
+    assert call(registry, "commit_file_write", write_id=ident)["code"] == "approval_denied"
+    assert [card["kind"] for card in cards] == ["protected_instruction_file"]
+    assert target.read_bytes() == b"old"
+    assert not call(registry, "commit_file_write", write_id=ident)["error"]
+    assert [card["kind"] for card in cards] == ["protected_instruction_file"] * 2
+    assert target.read_bytes() == b"new"
+
+
+@pytest.fixture
+def classic_terminal(monkeypatch):
+    import os
+    import pty
+    import select
+
+    master, slave = pty.openpty()
+    with os.fdopen(master, "r+b", buffering=0) as console, os.fdopen(slave, "r") as keyboard, \
+            os.fdopen(os.dup(slave), "w", buffering=1) as output:
+        def connect():
+            monkeypatch.setattr(sys, "stdin", keyboard)
+            monkeypatch.setattr(sys, "stdout", output)
+            return reply, read
+
+        def read():
+            data = bytearray()
+            while select.select([master], [], [], 0)[0]:
+                data.extend(os.read(master, 8192))
+            return bytes(data)
+
+        async def reply(action, answer, dispatched):
+            def drain():
+                # A long prompt can fill a PTY before the event loop gets back to us.
+                import time
+
+                prompt = b""
+                until = time.monotonic() + 4
+                while b"deny" not in prompt and not task.done() and time.monotonic() < until:
+                    if select.select([master], [], [], 0.05)[0]:
+                        prompt += read()
+                return prompt
+
+            task = asyncio.create_task(action)
+            async with asyncio.timeout(5):
+                prompt = await asyncio.to_thread(drain)
+                assert not task.done(), (task.result(), prompt)
+                assert b"deny" in prompt
+                assert not dispatched
+                console.write(answer.encode() + b"\n")
+                result = await task
+                read()  # discard terminal echo
+                return result, prompt.decode()
+
+        yield connect
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal")
+@pytest.mark.parametrize("tool,args,display", [
+    ("execute_shell", {"command": "pytest -q"}, "pytest -q"),
+    ("execute_python", {"code": "print('sample')"}, "print('sample')"),
+    ("browser_click", {"selector": "#more"}, "Click page element"),
+    ("browser_open", {"url": "http://127.0.0.1:8432/"}, "Read a private network page"),
+])
+def test_classic_terminal_requests_before_dispatch(tmp_path, classic_terminal, tool, args, display):
+    from agent.cli.main import _classic_guard_handler
+    from agent.runtime.browser_session import BackendCapabilities, BrowserSessionManager
+    from agent.runtime.tools.browser import register_browser_tools
+
+    host = RecordingHost(tmp_path)
+
+    class Browser:
+        name = "fake"
+        capabilities = BackendCapabilities(read=True, interactive=True, takeover=False)
+
+        async def status(self):
+            return True, "ready"
+
+        async def extract(self, url, *, max_length=12000):
+            host.dispatched.append(("open", url))
+            return "page"
+
+        async def interactive_navigate(self, url, *, tab_id):
+            host.dispatched.append(("open", url))
+
+        async def interactive_click(self, selector, **kwargs):
+            host.dispatched.append(("click", selector))
+            return "clicked"
+
+        async def interactive_state(self, *, tab_id="", url=""):
+            return url, "Example", "page " * 50
+
+    async def scenario():
+        reply, _ = classic_terminal()
+        registry = ToolRegistry()
+        registry.interactive_guard_handler = _classic_guard_handler()
+        register_code_tools(registry, host)
+        manager = BrowserSessionManager(path=tmp_path / "browser.db")
+        register_browser_tools(registry, manager=manager, backend=Browser(), workdir=str(tmp_path))
+        if tool == "browser_click":
+            opened = await registry.execute("browser_open", {"url": "https://93.184.216.34/one", "extract": False})
+            assert not opened["error"]
+        denied, prompt = await reply(registry.execute(tool, args), "deny", host.dispatched)
+        assert denied["code"] == "approval_denied" and not host.dispatched
+        assert display in prompt and "once" in prompt
+        if tool == "browser_click":
+            assert "#more" in prompt and "https://93.184.216.34" in prompt
+        if tool == "browser_open":
+            assert not manager.list_sessions() and args["url"] in prompt
+        allowed, _ = await reply(registry.execute(tool, args), "once", host.dispatched)
+        assert not allowed["error"], allowed
+        assert len(host.dispatched) == 1 and host.dispatched[0][1] == next(iter(args.values()))
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal")
+def test_classic_terminal_complete_host_text_and_session(tmp_path, classic_terminal):
+    from agent.cli.main import _classic_guard_handler
+
+    async def scenario():
+        reply, read = classic_terminal()
+        registry = ToolRegistry()
+        registry.interactive_guard_handler = _classic_guard_handler()
+        host = RecordingHost(tmp_path)
+        register_code_tools(registry, host)
+        audit = []
+        registry.set_approval_audit_handler(audit.append)
+        command = "pytest " + "x" * 2977 + "-unique-end-text"
+        assert len(command) == 3000
+        result, prompt = await reply(registry.execute("execute_shell", {"command": command}), "session", host.dispatched)
+        assert not result["error"]
+        assert command in prompt and "本会话" in prompt and "pytest" in prompt
+        assert audit and "unique-end-text" not in str(audit)
+        again = await asyncio.wait_for(registry.execute("execute_shell", {"command": "pytest other"}), 2)
+        assert not again["error"] and not read()
+        assert host.dispatched == [("shell", command), ("shell", "pytest other")]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal")
+def test_classic_terminal_large_python_is_refused(tmp_path, classic_terminal):
+    from agent.cli.main import _classic_guard_handler
+
+    _, read = classic_terminal()
+    registry = ToolRegistry()
+    registry.interactive_guard_handler = _classic_guard_handler()
+    host = RecordingHost(tmp_path)
+    register_code_tools(registry, host)
+    result = asyncio.run(asyncio.wait_for(registry.execute("execute_python", {"code": "a" * 24001}), 2))
+    assert result["code"] == "approval_denied" and not host.dispatched
+    display = read().decode()
+    assert "桌面端" in display and "once" not in display
+
+
+def test_classic_terminal_pipe_initialization_refuses_host_commands(tmp_path, monkeypatch):
+    import io
+    from unittest.mock import AsyncMock
+    from agent.cli import main as cli
+
+    class Registered(Exception):
+        pass
+
+    registry = ToolRegistry()
+    monkeypatch.setattr(sys, "stdin", io.StringIO("once\n"))
+    monkeypatch.setattr(cli, "startup_sandbox", AsyncMock(return_value=AsyncMock()))
+    monkeypatch.setattr(cli, "ToolRegistry", lambda: registry)
+    def stop_after_registry():
+        raise Registered
+
+    monkeypatch.setattr(cli, "MemoryStore", stop_after_registry)
+    with pytest.raises(Registered):
+        asyncio.run(cli._async_init(cli.LLMConfig(model="fixture"), 1, str(tmp_path)))
+    host = RecordingHost(tmp_path)
+    register_code_tools(registry, host)
+    assert registry.approval_handler is None
+    assert call(registry, "execute_shell", command="pytest -q")["code"] == "approval_denied"
+    assert not host.dispatched
+    registry.yolo = True
+    assert not call(registry, "execute_shell", command="pytest -q")["error"]
+    assert host.dispatched == [("shell", "pytest -q")]
+
+
+def test_classic_terminal_absent_keeps_noninteractive_host_behavior(tmp_path):
+    registry = ToolRegistry()
+    host = RecordingHost(tmp_path)
+    register_code_tools(registry, host)
+    assert not call(registry, "execute_shell", command="pytest -q")["error"]
+    assert not call(registry, "execute_python", code="print(1)")["error"]
+    assert host.dispatched == [("shell", "pytest -q"), ("python", "print(1)")]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX terminal")
+def test_classic_terminal_renders_only_offered_choices_and_visible_fields(classic_terminal):
+    from agent.cli.main import _classic_guard_handler
+
+    async def scenario():
+        reply, _ = classic_terminal()
+        handler = _classic_guard_handler()
+        request = {
+            "kind": "browser_write", "tool_name": "browser_click", "operation": "Click page element",
+            "target": "https://example.test", "reason": "site action", "action_label": "save\x1b[31m",
+            "arguments": {"selector": "#toggle"}, "choices": ["once", "task", "deny"],
+            "approval_effect": "test effect", "approval_boundary": "test scope",
+        }
+        for choice, decision in [("session", "deny"), ("", "deny"), ("task", "task")]:
+            answer, prompt = await reply(handler(request), choice, [])
+            assert answer == decision
+            assert "session" not in prompt and "\x1b" not in prompt
+            for text in ("task", "本任务", "#toggle", r"save\x1b[31m", "site action", "test effect", "test scope"):
+                assert text in prompt
+
+    asyncio.run(scenario())
+
+
+def test_classic_terminal_full_input_never_sent_to_standard_handler(tmp_path):
+    registry = ToolRegistry()
+    host = RecordingHost(tmp_path)
+    register_code_tools(registry, host)
+    cards, audit = [], []
+
+    async def deny(card):
+        cards.append(card)
+        return "deny"
+
+    registry.set_approval_handler(deny)
+    registry.set_approval_audit_handler(audit.append)
+    code = "print('" + "x" * 3000 + "tail-only-unique')"
+    assert call(registry, "execute_python", code=code)["code"] == "approval_denied"
+    assert len(cards) == 1 and audit
+    assert code not in str(cards) and code not in str(audit)

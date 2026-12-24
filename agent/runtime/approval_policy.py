@@ -283,6 +283,9 @@ class Effects:
             for item in self.items
         )
 
+    def names_network(self) -> bool:
+        return self.overflow or any(item[0] == "domain" for item in self.items)
+
     def check(self, rules):
         effect_rules = [r for r in rules if r.kind != "tool"]
         if not effect_rules:

@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 from agent.core.msg import ContentBlock, Msg
 from agent.runtime.context import AgentContext
-from agent.runtime.context_compressor import COMPRESSION_RECAP_PREFIX
 from agent.runtime.llm import _usage_dict
 from agent.runtime.memory import MemoryStore
 from agent.runtime.react import ReActAgent
@@ -256,27 +255,3 @@ def test_null_cache_fields_are_unavailable_but_reported_zero_is_known():
 def test_partial_cache_metrics_do_not_fill_unknown_counterpart_with_zero():
     assert _usage_dict(SimpleNamespace(prompt_cache_hit_tokens=2)).get("prompt_cache_miss_tokens") is None
     assert _usage_dict(SimpleNamespace(prompt_cache_miss_tokens=2)).get("prompt_cache_hit_tokens") is None
-
-
-def test_tool_routing_ignores_synthetic_compression_recap():
-    agent = ReActAgent(
-        "agent",
-        SimpleNamespace(),
-        ToolRegistry(),
-        system_prompt="system",
-    )
-    agent.context.messages.extend([
-        {"role": "user", "content": "inspect the repository"},
-        {
-            "role": "user",
-            "content": f"{COMPRESSION_RECAP_PREFIX}\nSECRET RECAP ROUTE",
-            "provenance": "runtime:compression_recap",
-            "metadata": {"synthetic": True},
-        },
-        {"role": "user", "content": "continue"},
-    ])
-
-    routing = agent._tool_routing_text("continue")
-
-    assert "inspect the repository" in routing
-    assert "SECRET RECAP ROUTE" not in routing

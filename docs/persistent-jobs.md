@@ -130,12 +130,15 @@ ISO timestamp containing `Z` or a numeric offset. You can combine `--at`/`--afte
 with `--every` for a different first instant. Intervals are elapsed-time periods;
 `--every 86400` does not track daylight saving changes, `--time` does. For example, a one-shot time is `--at 2026-10-06T09:00:00+08:00`.
 
-`--catch-up SECONDS` sets the maximum lateness (1–86400). The default is five
-minutes for a one-shot, one hour for a time of day, and half the interval, capped at
-one hour, for other repeats. A job made when Astra is often closed or asleep at its
-time can be given more: `astra jobs update ID --catch-up 14400` lets a run start up
-to four hours late; the jobs tool takes `catch_up_minutes` when a job is added or
-changed.
+A one-time reminder is sent on the next tick however late it is, including
+reminders already scheduled with the default of 300 seconds. If it is more than
+five minutes late, the message starts with the original local time and the delay.
+Use `--catch-up SECONDS` (1–86400) to set a different limit. For example,
+`astra jobs update ID --catch-up 14400` allows up to four hours of delay.
+The jobs tool takes `catch_up_minutes` when adding or changing a job.
+
+One-time checks default to five minutes. Repeating jobs default to one hour for
+a time of day or half the interval, capped at one hour, for other repeats.
 Missed ranges are explicitly recorded as `skipped` and delivered to the local inbox;
 `list` and `show` also expose `last_outcome`, separately from the schedule state.
 A completed one-shot schedule does not mean its last occurrence succeeded. At
@@ -204,12 +207,59 @@ owner disappears or a running worker must be terminated, the occurrence becomes
 starting another check. A child still alive after its scheduler exits retains its
 kernel ownership lock and may finish normally; the next tick delivers its result.
 
+The saved session of a finished run can be read in the desktop's **后台任务**
+([desktop](gui.md#scheduled-jobs-and-activity)). `astra jobs transcripts` lists the
+saved runs with the space each job takes, and `astra jobs continue RUN` copies one into
+a new ordinary conversation. Nothing is cleaned up automatically: delete one with
+`astra jobs transcripts --delete-run RUN`, or a job's with `--delete-group JOB`
+(`assistance` for proactive research, `followup` for follow-up checks). Results stay.
+
 The scheduler serves one home per process. To use a different profile, launch a
 separate process with that profile's `ASTRA_HOME` and configuration. A home-local
 `.env`, when present, is loaded for jobs. Keep model/settings overrides within that
 profile. Job parameters cannot change a worker's home, credentials or live session.
 
 ## Personal follow-ups and proactive assistance
+
+While idle, Astra does two things in the background, based on your personal chat
+and your private Weixin chat:
+
+- **Follow-up checks** watch one question whose answer does not exist yet, such as
+  a price to be announced next week. Astra searches the public web around that date
+  and writes to you only when there is news. At most 5 checks a day, 4 per question.
+- **Proactive assistance** picks something useful from recent conversations and
+  prepares a draft, list or comparison before you ask. It searches your earlier
+  personal conversations first and, with web access on, the public web. At most
+  6 runs can start per local day across online research, offline work and project reviews.
+  Each start counts once even if interrupted. The first web access is recorded separately.
+  Additional work waits until the next day. Results go to the suggestion list, and important ones
+  to the chat.
+
+Both are configured at the top of the **Scheduled jobs** page. The *planning*
+model decides what to follow and prepare. The *background* model does the work for
+both features, and it stays available when proactive assistance is off. By default
+it is your main model: checks then need no grant, while proactive assistance does.
+Once you choose a model, both wait until you allow its destination. They never fall
+back to the main model, and waiting does not count as a check. An item that expires
+without a single check says why, and tells you once in the personal chat.
+
+Changing a model, granting access again or switching web access only stops work in
+progress. Turning follow-ups or proactive assistance off, or withdrawing a grant,
+archives every current suggestion at once.
+
+Turning off follow-ups also stops queued automatic follow-ups from making new
+requests or sending notifications. Requests already sent cannot be recalled.
+Reminders you scheduled explicitly continue to run.
+
+Keys found in conversations are hidden before the planning, background or
+memory-review model sees them. After a run has read any web content, it can no
+longer search earlier conversations. With web access enabled, eligible public links
+in your selected messages can be opened directly. Links seen only in surrounding
+conversation or history must also appear in public search results or a page already read.
+When only you have the material a task needs, the run ends quietly.
+A search returns each match with the conversation around it. If a model that can use
+tools does not answer, it is asked once more. A run that never gets an answer is
+recorded as failed, not as having nothing to say.
 
 One planning request reviews reminders, public checks and optional proactive
 assistance. A single message can lead to both an interview reminder and a set
@@ -249,6 +299,12 @@ the active persona, current branch and relevant memories. The body and
 sources stay intact in the same message. You can expand them and ask a
 follow-up directly. Ordinary reminders, suggestions that stay in the list
 and manually continuing a suggestion skip this extra request.
+
+Every research run keeps its process on this computer, including one that ended with
+nothing worth telling you: the goal, the material it was given, its searches and its
+answer. You can read it later and go on from it. Stopping proactive assistance,
+withdrawing a permission or forgetting a memory does not delete it, and it can quote
+what was forgotten; delete the process itself for that.
 
 Each result gets at most one extra model request. It counts toward usage
 and runs without tools or further research. If you start chatting, delivery

@@ -1,24 +1,26 @@
-import { followupJobArgs } from "./followup-jobs.js";
+import { followupJobArgs, runRecordArgs } from "./followup-jobs.js";
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, net, Notification, powerMonitor, protocol, shell, Tray } from "electron";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { homedir } from "node:os";
-import { PERSONAL_SESSION, channelSessionLabel, type CreateSessionOptions, type DesktopEvent, type Preferences } from "../bridge.js";
+import { PERSONAL_NAME, PERSONAL_SESSION, channelSessionLabel, type CreateSessionOptions, type DesktopEvent, type Preferences } from "../bridge.js";
 import type { SessionState, UIEvent } from "@astra/ui-core/session-state";
 import { ConversationMoves, verifyFolders, type Transfer } from "./conversation-move.js";
 import { Runtime } from "./runtime.js";
 import { ChannelHost, type HostedBackend } from "./channel-host.js";
 import { projectFolder } from "./conversation-folder.js";
+import { projectCopy } from "./project-copy.js";
 import { Attention, type AttentionNotice } from "./attention.js";
 import { QueryClient } from "./query-client.js";
 import { sessionAction } from "./session-actions.js";
 import { hasOngoingWork, holdsUp } from "./ongoing-work.js";
 import { QuitCoordinator, type QuitReason } from "./quit.js";
 import { PreferenceWriter } from "./preferences.js";
+import { checkNetworkPath, shouldOpenFile } from "./file-open.js";
 import { canvasPreview, DocumentPreviewService, sourceVersion } from "./file-preview.js";
 import { commentOnDocument, isCanvasManifest, listVersions, restoreVersion } from "./canvas-files.js";
 import { configurePackagedRuntime, acquirePackagedLease } from "./packaged-runtime.js";
@@ -184,8 +186,11 @@ function runtime(id: unknown): Runtime {
 function authorizedFile(id: unknown, value: unknown): string {
   const rt = runtime(id);
   const supplied = checkedString(value, "file path", 32768);
-  const path = realpathSync(supplied.startsWith("~/") ? join(homedir(), supplied.slice(2)) : resolve(rt.state.workspace, supplied));
-  const roots = [rt.state.workspace, data, process.env.AGENT_SESSION_DIR || join(root, ".sessions")].filter(p => p && existsSync(p)).map(p => realpathSync(p));
+  const candidate = supplied.startsWith("~/") ? join(homedir(), supplied.slice(2)) : resolve(rt.state.workspace, supplied);
+  const directories = [rt.state.workspace, data, process.env.AGENT_SESSION_DIR || join(root, ".sessions")].filter(p => p && existsSync(p));
+  const roots = directories.map(p => realpathSync(p));
+  checkNetworkPath(process.platform, candidate, [...directories, ...roots], selectedFiles);
+  const path = realpathSync(candidate);
   if (!selectedFiles.has(path) && !roots.some(base => inside(base, path))) throw new Error("Use the file picker to open a file outside this workspace");
   if (!statSync(path).isFile()) throw new Error("Not a regular file");
   return path;
@@ -219,7 +224,7 @@ register("bootstrap", () => {
 });
 /** Opens a session or a fresh draft. The window's call selects it; a phone's call leaves the window's selection alone. */
 type StagedOpen = { guard: Transfer; runtime?: Runtime; published?: boolean };
-function openSession(options: CreateSessionOptions = {}, select = true, staged?: StagedOpen): SessionState | { missingWorkspace: string } {
+function openSession(options: CreateSessionOptions = {}, select = true, staged?: StagedOpen, model = ""): SessionState | { missingWorkspace: string } {
   if (!options || typeof options !== "object") throw new Error("Invalid session options");
   if (wiping) throw new Error("正在清除数据，请稍候。");
   if (channelSessionLabel(options.session)) throw new Error("这是微信/QQ 对话，只能在对应渠道里回复；可以在桌面只读查看历史");
@@ -246,7 +251,7 @@ function openSession(options: CreateSessionOptions = {}, select = true, staged?:
   if (!staged && sessionOperations.has(`${mode}:${name}`)) throw new Error("该会话的操作尚未完成，请稍后再打开。");
   if (name === PERSONAL_SESSION && mode === "work") {
     // One owner: the background host. Opening it again would start a second writer on the same conversation.
-    if (!personal) throw new Error("个人对话还没有启动，请稍候。");
+    if (!personal) throw new Error(`${PERSONAL_NAME} 还没有启动，请稍候。`);
     if (select) active = personal.id;
     return personal.state;
   }
@@ -267,6 +272,7 @@ function openSession(options: CreateSessionOptions = {}, select = true, staged?:
       if (event.type === "backend_hello") voiceRoutes.delete(r.id);
       if (event.type === "gui_ready") appshot.update(); },
     { ...(moveFrom === undefined ? {} : { ASTRA_CONVERSATION_MOVE_FROM: resolve(moveFrom) }),
+      ...(model ? { ASTRA_SESSION_MODEL: model } : {}),
       ...(staged ? { ASTRA_CONVERSATION_MOVE_GUARD: JSON.stringify(staged.guard) } : {}) });
   // Special modes enter their separate namespace after the Work backend is ready.
   if (mode !== "work") rt.initialModeSession = name;
@@ -299,7 +305,7 @@ function forgetRuntime(rt: Runtime) {
 }
 async function closeSession(id: unknown) {
   const rt = runtime(id);
-  if (rt.state.personal) throw new Error("个人对话一直开着，不能关闭。");
+  if (rt.state.personal) throw new Error(`和 ${PERSONAL_NAME} 的对话一直开着，不能关闭。`);
   if (sessionOperations.has(rt.state.mode + ":" + rt.state.session)) throw new Error("会话操作尚未完成。");
   if (hasOngoingWork(rt.state)) throw new Error("该会话仍有任务或提醒，请先停止后再关闭。");
   await rt.close(); forgetRuntime(rt);
@@ -347,7 +353,9 @@ function runQuery(method: any, params: any = {}, id?: unknown) {
   return method === "changes" ? runtime(id).query(method, params) : queries.query(method, params);
 }
 // Personal suggestions are available only to the local desktop, outside phoneInvoke's shared queries.
+// So are the processes of background runs, which hold what proactive research was given to read.
 register("query", (method, params, id) => {
+  if (method === "background_runs") return queries.query(method, { sizes: params?.sizes === true });
   if (method === "suggestions") return queries.query(method, {});
   if (method === "suggestion_archive" || method === "suggestion_archive_detail") {
     const field = method === "suggestion_archive" ? "before" : "id";
@@ -363,6 +371,8 @@ function runJobs(action: unknown, value?: unknown, extra?: unknown, desktop = fa
   let args: string[];
   if (desktop && typeof action === "string" && action.startsWith("followups-")) {
     args = followupJobArgs(action, value, extra);
+  } else if (desktop && (action === "runs-continue" || action === "runs-delete" || action === "runs-delete-group")) {
+    args = runRecordArgs(action, value);
   } else if (action === "quiet") {
     const clock = (text: unknown) => { const v = checkedString(text, "time", 5); if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(v)) throw new Error("Invalid time"); return v; };
     args = value === "off" ? ["quiet", "off"] : ["quiet", clock(value), clock(extra)];
@@ -387,7 +397,7 @@ function runJobs(action: unknown, value?: unknown, extra?: unknown, desktop = fa
 register("jobs", async (action, value, extra) => {
   if (action === "followups-suggestion-continue") {
     if (typeof value !== "string" || !/^[0-9a-f]{32}$/.test(value) || extra !== undefined) throw new Error("建议标识无效");
-    if (!personal || personal.id !== active || personal.state.busy) throw new Error("请在空闲的个人对话中继续");
+    if (!personal || personal.id !== active || personal.state.busy) throw new Error(`请打开 ${PERSONAL_NAME}，等这条对话空闲时再继续`);
     return personal.send({ type: "continue_suggestion", run_id: value });
   }
   const reading = action === "followups-read-result" && typeof value === "string";
@@ -500,14 +510,19 @@ async function runData(action: unknown, confirmation?: unknown, browserData?: un
 }
 register("data", runData);
 const sessionOperations = new Set<string>();
+/** The folder a saved conversation belongs to, as its own record says. */
+async function recordedFolder(session: string): Promise<string | undefined> {
+  const rows: import("../bridge.js").SessionEntry[] = await queries.query("sessions", {});
+  const row = rows.find(s => s.mode === "work" && s.name === session);
+  return row?.workspace_source === "recorded" && row.workspace ? row.workspace : undefined;
+}
 const moves = new ConversationMoves<Runtime>({
   operations: sessionOperations,
   owns: rt => !wiping && !quitting && !leaseLost && runtimes.get(rt.id) === rt,
   async recordedFolder(session) {
-    const rows: import("../bridge.js").SessionEntry[] = await queries.query("sessions", {});
-    const row = rows.find(s => s.mode === "work" && s.name === session);
-    if (row?.workspace_source !== "recorded" || !row.workspace) throw new Error("找不到已保存的会话目录。");
-    return row.workspace;
+    const folder = await recordedFolder(session);
+    if (!folder) throw new Error("找不到已保存的会话目录。");
+    return folder;
   },
   async reopen(old, guard) {
     const staged: StagedOpen = { guard };
@@ -545,7 +560,7 @@ async function runSessionAction(action: any, entry: any) {
   const mode = checkedString(entry.mode, "mode", 20);
   if (!/^[\p{L}\p{N}_.-]+$/u.test(name) || [".", ".."].includes(name) || !["work", "minimal", "bar"].includes(mode)) throw new Error("Invalid session");
   const key = `${mode}:${name}`;
-  if (action === "delete" && name === PERSONAL_SESSION && mode === "work") throw new Error("个人对话不能删除；可以在对话里用 /new 从头开始。");
+  if (action === "delete" && name === PERSONAL_SESSION && mode === "work") throw new Error(`和 ${PERSONAL_NAME} 的对话不能删除；可以在对话里用 /new 从头开始。`);
   if (sessionOperations.has(key)) throw new Error("该会话的操作尚未完成。");
   sessionOperations.add(key);
   try {
@@ -589,7 +604,10 @@ async function phoneInvoke(device: string, method: PhoneInvokeMethod, args: any[
     const opened = await openSession(args[0] ?? {}, false);
     return "missingWorkspace" in opened ? opened : phoneState(opened);
   }
-  if (method === "query") return runQuery(args[0], args[1], args[2]);
+  if (method === "query") {
+    if (args[1]?.mode === "job") throw new Error("后台任务的过程只能在电脑上看。");
+    return runQuery(args[0], args[1], args[2]);
+  }
   if (method === "jobs") { phoneAudit(device, { method, action: String(args[0]).slice(0, 20) }); return runJobs(args[0], args[1], args[2]); }
   if (method === "memory") { phoneAudit(device, { method, action: String(args[0]).slice(0, 20) }); return runMemory(args[0], ...args.slice(1)); }
   if (method === "push") {
@@ -654,7 +672,15 @@ register("cancelPreview", (id, requestId) => {
 register("file", async (id, value, action, requestId) => {
   const path = authorizedFile(id, value);
   if (action === "reveal") { shell.showItemInFolder(path); return { path }; }
-  if (action === "open") { const error = await shell.openPath(path); if (error) throw new Error(error); return { path }; }
+  if (action === "open") {
+    if (!shouldOpenFile(path)) {
+      shell.showItemInFolder(path);
+      return { path, revealed: true };
+    }
+    const error = await shell.openPath(path);
+    if (error) throw new Error(error);
+    return { path };
+  }
   if (action === "version") return { path, sourceVersion: await sourceVersion(path) };
   if (action === "snapshot") return { path: (await snapshots.capture(path)).path, kind: "image" as const };
   if (action !== "preview") throw new Error("Unknown file action");
@@ -701,14 +727,25 @@ function openPersonal(): HostedBackend {
   }, { ASTRA_CHANNEL_HOST: "1", ASTRA_PERSONAL_THREAD: "1" });
   rt.pageSnapshot = (path, options) => snapshots.capture(path, options);
   // Work in a project goes to a conversation there, which the thread then manages (specs/personal-thread.md D6).
-  rt.openConversation = async where => {
+  rt.openConversation = async ({ where, session: saved, isolated, model }) => {
+    if (saved) {
+      // Opened again as from the sidebar: with its history, in its own folder. It does nothing until it is sent something.
+      const folder = await recordedFolder(saved);
+      if (!folder) throw new Error("That conversation is no longer saved on this Mac. Open a new one with workspace instead.");
+      const opened = openSession({ session: saved, workspace: folder, mode: "work" }, false, undefined, model);
+      if ("missingWorkspace" in opened) throw new Error(`Its folder ${folder} is gone, so it cannot be opened there.`);
+      return { session: saved, workspace: folder };
+    }
     const known = [...preferences.projects, ...Object.values(preferences.workspaces), ...[...runtimes.values()].map(r => r.workspace)]
       .filter(folder => folder && resolve(folder) !== resolve(home));
     const found = projectFolder(where, known, path => { try { return statSync(path).isDirectory(); } catch { return false; } });
     if ("error" in found) throw new Error(found.error);
     const session = `session_${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}_${randomUUID().slice(0, 8)}`;
-    openSession({ session, workspace: found.folder, mode: "work" }, false);
-    return { session, workspace: found.folder };
+    // agent/runtime/paths.py desktop_project_copies names the same folder: the Native sandbox lets a conversation work there.
+    const copy = isolated ? await projectCopy(found.folder, join(dirname(home), "worktrees")) : undefined;
+    const work = copy?.workspace ?? found.folder;
+    openSession({ session, workspace: work, mode: "work" }, false, undefined, model);
+    return { session, workspace: work, ...(copy ? { branch: copy.branch } : {}) };
   };
   rt.state.personal = true;
   personal = rt;
@@ -721,7 +758,7 @@ function openPersonal(): HostedBackend {
 }
 /** WeChat and QQ answer and scheduled jobs run while the desktop is open, and the personal thread is always there. */
 const channelHost = new ChannelHost({
-  configPath: process.env.ASTRA_CHANNEL_CONFIG || join(root, ".astra", "channels.json"),
+  configPath: process.env.ASTRA_CHANNEL_CONFIG || join(data, "channels.json"),
   // Kept by the job store while a scheduled job may run or a result still waits to be pushed.
   jobsMarker: join(data, "jobs", "active"),
   // The host takes WeChat over from other backends, such as an old terminal session, runs scheduled jobs

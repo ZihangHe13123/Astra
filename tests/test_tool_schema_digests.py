@@ -24,8 +24,12 @@ from types import SimpleNamespace
 from test_backend_task_protocol import _SlowOpenAIHandler, _start_question_protocol_backend, _stop_protocol_backend
 from test_session_lifecycle_protocol import send
 
+from agent.runtime.peer_link import PeerLink
 from agent.runtime.tools import code
+from agent.runtime.tools.peers import register_peer_tools
 from agent.runtime.tools.registry import ToolRegistry
+from agent.runtime.tools.work_items import register_work_items_tool
+from agent.runtime.work_items import WorkItems
 from agent.sandbox.local import LocalSandbox
 
 FIXTURE = Path(__file__).parent / "fixtures" / "tool_schema_digests.json"
@@ -100,10 +104,11 @@ def test_every_tool_schema_the_model_receives_matches_its_reviewed_digest(tmp_pa
     check_pinned(tools)
 
 
-def test_reviewed_shell_digests_cover_both_host_routing_descriptions(tmp_path, monkeypatch):
+def test_reviewed_shell_digests_cover_every_host_routing_description(tmp_path, monkeypatch):
     digests = set()
-    for platform in ("linux", "win32"):
+    for platform, distribution in (("linux", None), ("win32", "Ubuntu"), ("win32", None)):
         monkeypatch.setattr(code, "sys", SimpleNamespace(platform=platform))
+        monkeypatch.setattr(code, "wsl_distribution", lambda name=distribution: name)
         registry = ToolRegistry()
         code.register_code_tools(registry, LocalSandbox(workdir=str(tmp_path)))
         (tool,) = registry.to_openai_tools(names={"execute_shell"})
@@ -133,8 +138,21 @@ def test_a_checkout_set_up_from_the_example_config_is_told_the_reviewed_schemas(
     assert (checkout / ".astra" / "launcher").is_dir()
 
 
-def check_pinned(tools: list[dict]) -> None:
-    current = {tool["function"]["name"]: digest(tool) for tool in tools}
+def test_the_personal_thread_is_told_its_own_reviewed_schemas(tmp_path):
+    """It can open conversations and keeps work items; no other conversation is offered either."""
+    async def unused(*_args, **_kwargs):
+        return ""
+
+    registry = ToolRegistry()
+    register_peer_tools(registry, listing=unused, send=unused, update=unused, personal=True)
+    link = PeerLink(tmp_path / "peers.db")
+    register_work_items_tool(registry, WorkItems(link.path), requester=lambda: "", changed=unused)
+    check_pinned([tool for tool in registry.to_openai_tools() if tool["function"]["name"] != "peer_task_update"],
+                 " (personal thread)")
+
+
+def check_pinned(tools: list[dict], place: str = "") -> None:
+    current = {tool["function"]["name"] + place: digest(tool) for tool in tools}
     pinned = json.loads(FIXTURE.read_text(encoding="utf-8")) if FIXTURE.exists() else {}
 
     if os.getenv("UPDATE_TOOL_DIGESTS") == "1":

@@ -285,26 +285,23 @@ def test_retired_flag_does_not_change_new_prompt(monkeypatch):
         assert core_identity_prompt() == prompt
 
 
-def test_date_anchor_survives_midnight_and_restore_without_changing_user_text(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
-    from agent.runtime import time_utils
-
-    now = [datetime(2026, 9, 10, 23, 59, tzinfo=timezone.utc)]
-    monkeypatch.setattr(time_utils, "current_datetime", lambda: now[0])
+def test_a_date_saved_with_an_older_message_is_sent_the_same_after_restore(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_TIMEZONE", raising=False)
     context = AgentContext(system_prompt=get_prompt_profile("lyra").system_prompt())
     path = str(tmp_path / "dated.json")
     context.set_session(path)
     context.add_user("今天有点累")
+    # Sessions saved before the date words were dropped carry this field; what was sent must not change.
+    context.messages[0]["relative_date"] = {"date": "2026-09-10", "utc_offset": "+00:00"}
     initial = context.get_prompt()[1]
     assert "Local date: 2026-09-10" in initial["content"]
     context.save()
-    now[0] = datetime(2026, 9, 11, 0, 1, tzinfo=timezone.utc)
     restored = AgentContext()
     restored.set_session(path)
     assert restored.load()
     restored.add_user("今天好多了")
     assert restored.get_prompt()[1] == initial
-    assert "Local date: 2026-09-11" in restored.get_prompt()[-1]["content"]
+    assert "[SYSTEM-SUPPLIED DATE ANCHOR]" not in restored.get_prompt()[-1]["content"]
     assert restored.messages[0]["content"] == "今天有点累"
     assert "[SYSTEM-SUPPLIED DATE ANCHOR]" not in json.dumps(restored.messages)
     assert "relative_date" not in restored.get_prompt()[1]

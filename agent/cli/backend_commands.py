@@ -113,8 +113,11 @@ def persona(command: str, context: AgentContext) -> tuple[str, str]:
             return "\n".join(lines), ""
         profile = get_prompt_profile(arg)
         state = profile.default_state()
+        try:
+            settings_path = save_selected_persona(arg)
+        except OSError as exc:
+            return "", f"Could not save persona; current persona unchanged: {exc}"
         context.set_persona(state, profile.system_prompt(state))
-        settings_path = save_selected_persona(arg)
         return f"Persona switched to: {arg}\nSaved as startup default in {settings_path}.", ""
     lines = ["Available personas:"]
     for name, profile in profiles.items():

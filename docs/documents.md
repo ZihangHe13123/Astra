@@ -32,7 +32,7 @@ Written text…
 
 ## Tools
 
-With the default stable tool manifest (`PROMPT_CACHE_STABLE_TOOLS=1`) these four tools are always offered. With progressive routing, Astra activates the group for requests about documents, reports, proposals, theses or exports, or on demand.
+With the default stable tool manifest (`PROMPT_CACHE_STABLE_TOOLS=1`) these four tools are always offered. With progressive exposure, the model activates the `documents` group when it needs them.
 
 | Tool | Purpose |
 | --- | --- |

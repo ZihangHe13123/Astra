@@ -263,7 +263,7 @@ def test_suggestions_share_evidence_checks_only_within_a_listing(home, provider,
     store = MemoryStore(home.jobs.home / "memory.db")
     record, _ = store.remember(kind="preference", summary="校招优先本地岗位")
     msg = home.record_message("personal", "帮我整理校招投递顺序和练习题", at=now-900)
-    provider.reply = json.dumps(dict(action="suggest", summary=SUMMARY, material=MATERIAL))
+    provider.reply = json.dumps(dict(action="suggest", missing=[], summary=SUMMARY, material=MATERIAL))
     for n, step in enumerate(("整理校招投递顺序", "整理校招练习题")):
         if n:
             home.record_message("weixin", "还想练面试", at=now)
@@ -276,9 +276,11 @@ def test_suggestions_share_evidence_checks_only_within_a_listing(home, provider,
     monkeypatch.setattr(assistance, "memory", lookup)
     monkeypatch.setattr(prefs, "executor", executor)
     rows = suggestions.listing(home.jobs.home)
-    assert len(rows) == 2 and lookup.call_count == executor.call_count == 1
+    assert len(rows) == 2 and lookup.call_count == 1
     suggestions.feedback(home.jobs, rows[0]["id"], "open", now+2)
-    assert lookup.call_count == executor.call_count == 2
+    assert lookup.call_count == 2
+    # Material that is ready needs no model, so a list never asks about the executor.
+    assert not executor.call_count
     prefs.set_preference("assistance", "off")
     with pytest.raises(ValueError):
         suggestions.feedback(home.jobs, rows[1]["id"], "open", now+3)

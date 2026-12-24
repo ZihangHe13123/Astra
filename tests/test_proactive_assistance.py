@@ -52,7 +52,7 @@ def home(tmp_path, monkeypatch, provider):  # noqa: F811
     assert prefs.preferences()["assistance"]["level"] == "off"
     prefs.set_preference("assistance", "active")
     set_quiet_hours(path, None)
-    provider.reply = json.dumps(dict(action="publish", summary=SUMMARY, material=MATERIAL))
+    provider.reply = json.dumps(dict(action="publish", missing=[], summary=SUMMARY, material=MATERIAL))
     return FollowupStore(path)
 
 
@@ -268,26 +268,6 @@ def test_duplicate_or_already_scheduled_work(home):
     assert propose(home, now)["assistance"] == "covered"
     assert propose(home, now+1, goal="核对日期", step="整理日期分组")["assistance"] == "ready"
     assert propose(home, now+2, goal="核对日期", step="整理日期分组")["assistance"] == "duplicate"
-
-
-def test_web_budget_is_atomic(home):
-    from agent.runtime.followups.assistance import reserve_web
-
-    prefs.set_preference("assistance-web", "on")
-    now = time.time()
-    for i in range(3):
-        assert propose(home, now+i, goal=f"筛选岗位 {i}", step=f"候选分组 {i}")["assistance"] == "ready"
-        run = claim(home, now+i)
-        identity = run["spec"]["followup_id"]
-        with home.jobs.connect() as db:
-            assert opportunities.web_available(db, now+i) == (i < 2)
-        assert reserve_web(home.jobs, identity, now+i) == (i < 2)
-        assert not reserve_web(home.jobs, identity, now+i)
-        home.jobs.finish(run["id"], "completed", quiet=True)
-        home.jobs.deliver_pending(now=now+i)
-    with home.jobs.connect() as db:
-        assert not opportunities.web_available(db, now+2)
-        assert opportunities.web_available(db, now+DAY)
 
 
 def test_publish_rechecks_quiet_hours_downgrade_and_cross_midnight_cooldown(home):

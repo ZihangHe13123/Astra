@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from agent.cli import connections, model_catalog, provider_connections
+from agent.core.msg import ContentBlock, Msg
 from agent.runtime import claude_code_provider as ccp
 from agent.runtime.claude_code_provider import ClaudeCodeError, ClaudeCodeProvider, workspace as cli_workspace
 from agent.runtime.llm import LLMClient, LLMConfig, LLMIdleTimeout
@@ -19,6 +20,7 @@ from agent.runtime.providers import DEFAULT_PROVIDER_REGISTRY
 from agent.runtime.query_profiler import PROVIDER_PHASES_KEY
 from agent.runtime.react import ReActAgent
 from agent.runtime.subagent_resume import UNKNOWN_RESULT
+from agent.runtime.tools.registry import ToolRegistry
 
 FAKE_CLI = r'''
 import json, os, sys, time
@@ -82,7 +84,7 @@ if scenario == "research":
         emit(denied)
         emit({"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 1, "usage": usage})
     else:
-        answer = json.dumps({"action": "suggest", "summary": "Memory comparison",
+        answer = json.dumps({"action": "suggest", "missing": [], "summary": "Memory comparison",
                              "material": "Compare the experimental setup of the two methods.", "sources": [1]})
         emit({"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}})
         emit({"type": "result", "subtype": "success", "is_error": False, "usage": usage, "result": answer})
@@ -107,6 +109,18 @@ elif scenario == "text":
                                                  "delta": {"type": "text_delta", "text": piece}}})
     emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "Hello from Claude."}]}})
     emit({"type": "result", "subtype": "success", "is_error": False, "usage": usage, "result": "Hello from Claude."})
+elif scenario == "refused":
+    # A failed request: a message naming the kind of error, then the result. FAKE_CLAUDE_FITS is the
+    # size a conversation must stay under to be answered instead.
+    if len(json.dumps(record["frames"])) < int(os.environ.get("FAKE_CLAUDE_FITS", "0")):
+        emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "Answered."}]}})
+        emit({"type": "result", "subtype": "success", "is_error": False, "usage": usage, "result": "Answered."})
+        sys.exit(0)
+    failure = json.loads(os.environ["FAKE_CLAUDE_FAILURE"])
+    kind = failure.pop("error", None)
+    message = {"type": "assistant", "message": {"content": [{"type": "text", "text": failure.get("result", "")}]}}
+    emit({**message, "error": kind} if kind else message)
+    emit({"type": "result", "subtype": "success", "is_error": True, "num_turns": 1, "usage": usage, **failure})
 elif scenario == "not_logged_in":
     emit({"type": "result", "subtype": "success", "is_error": True, "result": "Not logged in · Please run /login"})
 '''
@@ -371,6 +385,69 @@ def test_signed_out_cli_explains_how_to_sign_in(fake_cli, monkeypatch):
     with pytest.raises(ClaudeCodeError) as error:
         collect(provider(command).chat_stream(MESSAGES, [READ_FILE]))
     assert "claude auth login" in error.value.public_message
+
+
+def refusal(fake_cli, monkeypatch, **failure):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "refused")
+    monkeypatch.setenv("FAKE_CLAUDE_FAILURE", json.dumps(failure))
+    with pytest.raises(ClaudeCodeError) as error:
+        collect(provider(fake_cli[0]).chat_stream(MESSAGES, [READ_FILE]))
+    return error.value
+
+
+@pytest.mark.parametrize("failure", [
+    {"result": "Prompt is too long", "terminal_reason": "prompt_too_long", "api_error_status": 400, "error": "invalid_request"},
+    {"result": "Request refused.", "terminal_reason": "prompt_too_long"},
+    {"result": "Prompt is too long"},
+    {"result": "API Error: 400 input length and `max_tokens` exceed context limit: 199000 + 32000 > 200000"},
+])
+def test_an_over_long_prompt_is_recognised_as_one(fake_cli, monkeypatch, failure):
+    error = refusal(fake_cli, monkeypatch, **failure)
+    assert ReActAgent._is_context_overflow_error(error)
+    assert "too long" in error.public_message
+
+
+@pytest.mark.parametrize(("failure", "said"), [
+    ({"result": "Something new.", "error": "authentication_failed"}, "not signed in"),
+    ({"result": "Something new.", "api_error_status": 401}, "not signed in"),
+    ({"result": "Session expired. Please run /login to sign in again."}, "not signed in"),
+    ({"result": "Something new.", "error": "rate_limit"}, "usage limit"),
+    ({"result": "Something new.", "error": "server_error", "api_error_status": 529}, "usage limit"),
+    ({"result": "You've hit your session limit · resets 3pm"}, "usage limit"),
+    ({"result": "You've hit your org's monthly spend limit"}, "usage limit"),
+    ({"result": "Claude AI usage limit reached"}, "usage limit"),
+    ({"result": "API Error: Repeated 529 Overloaded errors"}, "usage limit"),
+    ({"result": "operation failed: unable to generate"}, "reported an error"),
+    ({"result": "API Error: 400 image exceeds the 5 MB size limit", "error": "invalid_request"}, "reported an error"),
+    ({"result": "The login page could not be separated from the request."}, "reported an error"),
+    ({"subtype": "error_during_execution"}, "reported an error"),
+    ({"subtype": "error_max_turns"}, "stopped without an answer"),
+])
+def test_other_failures_are_named_for_what_they_are(fake_cli, monkeypatch, failure, said):
+    error = refusal(fake_cli, monkeypatch, **failure)
+    assert said in error.public_message
+    assert failure.get("result", "\0") not in error.public_message
+    assert not ReActAgent._is_context_overflow_error(error)
+
+
+def test_an_over_long_conversation_is_compacted_and_asked_again(fake_cli, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "refused")
+    # Between the whole conversation (about 160,000 characters) and what compaction leaves of it.
+    monkeypatch.setenv("FAKE_CLAUDE_FITS", "120000")
+    monkeypatch.setenv("FAKE_CLAUDE_FAILURE", json.dumps({
+        "result": "Prompt is too long", "terminal_reason": "prompt_too_long", "error": "invalid_request"}))
+    agent = ReActAgent("agent", provider(fake_cli[0]), ToolRegistry(), max_iterations=3)
+    for index in range(20):
+        agent.context.messages += [{"role": "user", "content": f"question {index} " + "x" * 4000},
+                                   {"role": "assistant", "content": f"answer {index} " + "y" * 4000}]
+    before = agent.context.estimate_prompt_tokens()
+
+    events = collect(agent.reply_stream(Msg(content=[ContentBlock.text("continue")])))
+
+    assert events[-1]["type"] == "done"
+    assert agent.context.messages[-1]["content"] == "Answered."
+    assert not any(event.get("type") == "error" for event in events)
+    assert agent.context.estimate_prompt_tokens() < before
 
 
 def test_missing_cli_explains_how_to_install(monkeypatch):

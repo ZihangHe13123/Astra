@@ -14,7 +14,8 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from agent.runtime.paths import DESKTOP_WORKSPACES_MARKER, desktop_personal_workspace, sessions_dir, state_dir
+from agent.runtime.paths import (DESKTOP_WORKSPACES_MARKER, desktop_personal_workspace, desktop_project_copies,
+                                 sessions_dir, state_dir)
 from agent.runtime.protected_files import INSTRUCTION_NAMES, PROJECT_CONFIG_FILES, PROJECT_RULE_DIRS, installation_paths
 
 from .native_git import git_input_stamps, path_stamp, verify_hidden_checkout
@@ -72,6 +73,9 @@ def _private_inputs(root: Path, control: Path) -> set[Path]:
     personal = desktop_personal_workspace()
     if root.is_relative_to(personal):
         private.add(personal / ".astra")
+    elif desktop_project_copies() in root.parents:
+        # A project copy is a workspace like the project itself; the personal folder beside it stays private.
+        private.add(personal)
     elif personal.parent.resolve() == personal.parent and (personal.parent / DESKTOP_WORKSPACES_MARKER).is_file():
         private.add(personal.parent)
     for name in _PRIVATE_ENV:

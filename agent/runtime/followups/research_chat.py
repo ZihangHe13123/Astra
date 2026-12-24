@@ -1,21 +1,25 @@
-"""One private, in-memory conversation per public assistance job."""
+"""One private conversation per public assistance job; `prepare` saves it with the run."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import time
 from contextlib import aclosing
 from pathlib import Path
 
 from agent.core.msg import ContentBlock, Msg
-from agent.runtime.llm import LLMClient
+from agent.runtime.llm import LLMClient, LLMRequestBlocked
 from agent.runtime.prompt_budget import prompt_token_budget
 from agent.runtime.react import ReActAgent
 
 from .public_research import PublicResearch
 
+logger = logging.getLogger(__name__)
+
 FINAL_JSON = """Research is over. Do not request tools. Use completed evidence only.
-Return exactly one final JSON object as specified by the system: suggest, publish or silent.
+Return exactly one final JSON object as specified by the system: suggest, publish or silent, with "missing".
 Include only verified source IDs. If the evidence is insufficient return {"action":"silent"}.
 No prose, commentary, Markdown fences or additional actions."""
 
@@ -27,6 +31,14 @@ def work_seconds(seconds: float) -> float:
 
 class _Stopped(Exception):
     """A revoked, exhausted or unauthorized turn has no deliverable."""
+
+
+class RequestFailed(Exception):
+    """The model never answered. That is not the same as having nothing worth telling."""
+
+
+# The provider often recovers within seconds. Without a second try the whole run would be lost.
+_RETRY_SECONDS = 3.0
 
 
 class ResearchClient(LLMClient):
@@ -43,6 +55,27 @@ class ResearchClient(LLMClient):
 
     async def chat_stream(self, messages, tools=None, tool_choice=None, omit_tool_choice=False,
                           generation_overrides=None):
+        for again in (True, False):
+            begun = False
+            try:
+                async with aclosing(self._ask_once(messages, tools, tool_choice, omit_tool_choice,
+                                                  generation_overrides)) as stream:
+                    async for event in stream:
+                        begun = True
+                        yield event
+                return
+            except (_Stopped, LLMRequestBlocked):
+                raise
+            except Exception as exc:
+                # Ask again only when nothing of the answer arrived. The final synthesis is sent once.
+                if not again or begun or self.final_started or self.usage["requests"] >= self.rounds:
+                    raise
+                # Provider errors can contain endpoints and credentials. Log only what is safe to show.
+                logger.warning("research request failed, asking again: %s",
+                               getattr(exc, "public_message", type(exc).__name__))
+                await asyncio.sleep(_RETRY_SECONDS)
+
+    async def _ask_once(self, messages, tools, tool_choice, omit_tool_choice, generation_overrides):
         if self.stopped or self.final_started or self.usage["requests"] >= self.rounds or self.research.guard():
             self.stopped = True
             raise _Stopped
@@ -75,8 +108,12 @@ class ResearchClient(LLMClient):
                 yield event
 
 
-async def run_chat(client: ResearchClient, prompt: str, data: dict, run: dict, progress: Path, seconds: int) -> str:
-    """Use the normal conversation loop without a session path, project context or foreground hooks."""
+async def run_chat(client: ResearchClient, prompt: str, data: dict, run: dict, progress: Path, seconds: int,
+                   transcript: list[dict] | None = None) -> str:
+    """Use the normal conversation loop without a session path, project context or foreground hooks.
+
+    ``transcript`` receives what was said, however the run ends.
+    """
     config = client.config
     research = client.research
     registry = research.conversation_tools()
@@ -93,6 +130,8 @@ async def run_chat(client: ResearchClient, prompt: str, data: dict, run: dict, p
     )
     # Keep the selected evidence in scope. No additional summarizer calls in a bounded one-shot.
     agent.context.compressor = None
+    synthesis: list[dict] = []
+    failure = ""
     msg = Msg(sender="user", role="user", content=[ContentBlock.text(json.dumps(data, ensure_ascii=False))],
               metadata={"source": "scheduled_job", "request_id": run["id"]})
     try:
@@ -104,6 +143,8 @@ async def run_chat(client: ResearchClient, prompt: str, data: dict, run: dict, p
                     progress.touch()
                     if event.get("code") == "turn_budget_exhausted":
                         return ""
+                    if event["type"] == "error" and not event.get("recoverable") and not event.get("cancelled"):
+                        failure = str(event.get("message") or event.get("code") or "error")
         except TimeoutError:
             if not window.expired():
                 raise
@@ -118,15 +159,20 @@ async def run_chat(client: ResearchClient, prompt: str, data: dict, run: dict, p
             # The interrupted history can end mid-tool. Only carry completed sources into one
             # new, tool-free synthesis, subject to the same guard and remaining request limit.
             if research.sources and not client.final_started and client.usage["requests"] < client.rounds:
-                snapshot = {**data, "public_research": False, "public_sources": research.sources}
+                snapshot = {**data, "public_research": False, "history_search": False, "history": research.recalled,
+                            "public_sources": research.sources}
                 messages = [{"role": "system", "content": prompt},
                             {"role": "user", "content": json.dumps(snapshot, ensure_ascii=False)}]
                 async with aclosing(client.chat_stream(messages, tools=[])) as stream:
                     async for event in stream:
                         progress.touch()
                         if event["type"] == "done":
-                            return str(event.get("content") or "")
+                            content = str(event.get("content") or "")
+                            synthesis.append({"role": "assistant", "content": content, "timestamp": time.time()})
+                            return content
             return ""
+        if failure:
+            raise RequestFailed(failure[:200])
         last = agent.context.messages[-1]
         if last.get("role") != "assistant" or last.get("tool_calls"):
             return ""
@@ -134,5 +180,7 @@ async def run_chat(client: ResearchClient, prompt: str, data: dict, run: dict, p
     except _Stopped:
         return ""
     finally:
+        if transcript is not None:
+            transcript.extend([*agent.context.messages, *synthesis])
         agent.end_session("proactive_research_finished")
         await agent.close_external_memory()

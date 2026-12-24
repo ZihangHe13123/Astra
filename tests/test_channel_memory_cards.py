@@ -79,7 +79,7 @@ def test_chat_registration_respects_the_channels_smaller_memory_card_limit():
 
     async def deliver():
         future = asyncio.get_running_loop().create_future()
-        message = ChannelMessage("weixin", "person", "person", "fixture")
+        message = ChannelMessage("weixin", "person", "person", "fixture", local_tools=True)
         request = {"kind": "memory_forget", "approval_title": "忘记记忆", "approval_summary": "忘记 #12345678 简短摘要",
                    "scope": "全局记忆", "target": "T" * 300}
         return await await_chat_approval(Chat(), message, request, future, future.set_result, timeout=1)
@@ -173,7 +173,7 @@ def test_narrow_card_keeps_its_choices_and_warning_when_full_instructions_will_n
             async def end_approval(self, _owner, _notice=""):
                 pass
 
-        message = ChannelMessage("weixin", "person", "person", "fixture")
+        message = ChannelMessage("weixin", "person", "person", "fixture", local_tools=True)
         request = {"kind": "computer_foreground_takeover", "credential_outbound": True, "target": "长" * 300,
                    "choices": ["once", "task", "session", "always", "deny"]}
         return await await_chat_approval(Chat(), message, request, decision, decision.set_result, timeout=1)

@@ -11,6 +11,7 @@ from agent.runtime.json_preferences import update_preferences
 
 from agent.runtime.deepseek import is_deepseek_model
 from agent.runtime.gemini_wire import supports_thinking
+from agent.runtime.kimi import is_kimi_endpoint
 from agent.runtime.llm import LLMConfig
 from agent.runtime.minimax import is_minimax_endpoint
 from agent.runtime.reasoning_efforts import DEFAULT_REASONING_EFFORT, REASONING_EFFORTS
@@ -67,13 +68,17 @@ def apply_reasoning_effort(config: LLMConfig, effort: str | None = None) -> LLMC
 def set_reasoning_effort(llm, effort: str) -> None:
     """Switch only effort, preserving the model's context limit and output allowance."""
     _validate(effort)
-    config = llm.config
+    config, provider = llm.config, llm.provider
     llm.switch_model(
         config.model,
         reasoning_effort=effort,
         context_limit=config.context_limit,
     )
-    save_reasoning_effort(effort)
+    try:
+        save_reasoning_effort(effort)
+    except OSError:
+        llm.config, llm.provider = config, provider
+        raise
 
 
 def applies_reasoning_effort(
@@ -86,7 +91,7 @@ def applies_reasoning_effort(
     if provider == "anthropic-api":
         from agent.runtime.anthropic_wire import adaptive_thinking
         return adaptive_thinking(model)
-    if provider == "openai-compatible" and is_minimax_endpoint(base_url):
+    if provider == "openai-compatible" and (is_minimax_endpoint(base_url) or is_kimi_endpoint(base_url)):
         return bool(reasoning_levels)
     return provider in {"openai-codex", "claude-code"} or is_deepseek_model(model)
 
@@ -113,6 +118,10 @@ def reasoning_effort_status(config: LLMConfig) -> str:
                  "thinking cannot be turned off, so low is the cheapest setting. A change during a "
                  "conversation makes the next request read the whole conversation again without "
                  "MiniMax's prompt cache.")
+    elif config.provider == "openai-compatible" and is_kimi_endpoint(config.base_url):
+        text += ("\nKimi applies it as reasoning_effort (low, high, max; xhigh runs as max); thinking cannot "
+                 "be turned off, and Kimi recommends high for everyday work. A change during a conversation "
+                 "makes the next request read the whole conversation again without Kimi's prompt cache.")
     elif config.reasoning_effort == "xhigh":
         text += "\nDeepSeek runs xhigh as high."
     return text

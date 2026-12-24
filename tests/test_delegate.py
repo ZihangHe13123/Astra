@@ -370,7 +370,8 @@ def test_workspace_scoped_registry_rebinds_worker_and_reviewer_tools(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["sequential", "parallel", "same-root", "explorer", "no-rules"])
-def test_delegate_workspace_hooks_stay_local(process_manager, tmp_path, case):
+def test_delegate_workspace_hooks_stay_local(process_manager, tmp_path, case, monkeypatch):
+    monkeypatch.setenv("ASTRA_PROJECT_TRUST", "1")
     a, b = tmp_path / "a", tmp_path / "b"
     for root, name in ((tmp_path, "parent"), (a, "A"), (b, "B")):
         root.mkdir(exist_ok=True)

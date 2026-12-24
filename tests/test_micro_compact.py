@@ -41,7 +41,7 @@ def test_microcompact_clears_only_old_read_results():
 
 def test_microcompact_preserves_error_results_and_protocol():
     messages = [{"role": "user", "content": "old"}]
-    messages += _chain("failed", "read_file", "Status: error\nTraceback\n" + "X" * 3_000)
+    messages += _chain("failed", "read_file", "[Tool result: read_file | status: error]\nTraceback\n" + "X" * 3_000)
     messages += _chain("safe", "read_file", "Y" * 3_000)
     messages += [{"role": "user", "content": "current"}]
 
@@ -54,8 +54,25 @@ def test_microcompact_preserves_error_results_and_protocol():
 
     tool_ids = [message.get("tool_call_id") for message in compacted if message.get("role") == "tool"]
     assert tool_ids == ["failed", "safe"]
-    assert compacted[2]["content"].startswith("Status: error")
+    assert "status: error]" in compacted[2]["content"]
     assert stats.cleared_results == 0  # safe is the recent compactable result
+
+
+def test_microcompact_reads_the_recorded_status_not_the_words_of_the_result():
+    header = "[Tool result: read_file | status: {}]\n"
+    messages = [{"role": "user", "content": "old"}]
+    # A source file and a log mention errors; reading them succeeded.
+    messages += _chain("source", "read_file", header.format("success") + "raise exception\nerror: x\nexit code 1\n" * 100)
+    messages += _chain("quoted", "read_file", header.format("success") + header.format("error") * 100)
+    messages += _chain("watched", "process_read", header.format("running") + "building\n" * 300)
+    for status in ("error", "failed", "cancelled", "interrupted", "timed_out", "unknown"):
+        messages += _chain(status, "read_file", header.format(status) + "all fine\n" * 300)
+    messages += _chain("recent", "read_file", header.format("success") + "Y" * 3_000)
+    messages += [{"role": "user", "content": "current"}]
+
+    compacted, _ = micro_compact_tool_results(messages, char_budget=1_000, keep_recent=1, clear_batch=1)
+
+    assert _cleared_ids(compacted) == ["source", "quoted", "watched"]
 
 
 def test_microcompact_ignores_transient_system_user_overlay():

@@ -17,7 +17,7 @@ from typing import Any, Callable, Coroutine
 
 from ..supervisor_launch import launch_input
 from ..metrics import runtime_metrics
-from ..process_env import direct_python_executable, hidden_process_creationflags, pid_alive
+from ..process_env import direct_python_executable, hidden_process_creationflags, inherited_environment, pid_alive
 
 
 OutputCallback = Callable[[str, str], None]
@@ -511,7 +511,9 @@ class ProcessManager:
             "stderr_path": str(stderr_path),
             "cancel_path": str(cancel_path),
         }
-        environment = os.environ.copy()
+        # A Local command has this process's own environment. An isolated one can read what its supervisor
+        # was started with, so that supervisor gets no credentials.
+        environment = dict(os.environ) if spec.get("sandbox", {}).get("type") == "local" else inherited_environment()
         project_root = str(Path(__file__).resolve().parents[3])
         existing_pythonpath = environment.get("PYTHONPATH", "")
         environment["PYTHONPATH"] = (

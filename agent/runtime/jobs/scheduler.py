@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
-from agent.runtime.process_env import direct_python_executable, hidden_process_creationflags
+from agent.runtime.process_env import direct_python_executable, hidden_process_creationflags, inherited_environment
 from agent.sandbox.windows_job import WindowsJob
 
 from agent.runtime.usage import budget_exceeded
@@ -37,7 +37,7 @@ def recover_abandoned(store: JobStore) -> int:
 
 
 def worker_environment(store: JobStore, run: dict) -> dict[str, str]:
-    env = os.environ.copy()
+    env = inherited_environment()  # the worker loads the .env itself
     root = store.run_dir(run["id"])
     if run.get("spec", {}).get("assistance"):
         from agent.runtime.paths import sessions_dir

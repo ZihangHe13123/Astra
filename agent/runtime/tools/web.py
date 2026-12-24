@@ -25,8 +25,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ...sandbox.windows_job import WindowsJob
+from ...sandbox.wsl import wsl_distribution
 from ..bounded_artifacts import positive_int_env
-from ..process_env import hidden_process_creationflags
+from ..process_env import hidden_process_creationflags, inherited_environment
 
 try:
     import httpx
@@ -296,6 +297,11 @@ def _resolve_browser_extract_argv(command: str | None = None) -> tuple[tuple[str
         return _legacy_extract_argv(legacy_command), kind
 
     if sys.platform == "win32":
+        if wsl_distribution() is None:
+            raise ValueError(
+                "No browser extractor is set up: the built-in one runs in WSL, which has no usable distribution on this "
+                "computer. BROWSER_EXTRACT_ARGV can name another one."
+            )
         return _DEFAULT_WSL_EXTRACT_ARGV, "builtin"
     return _DEFAULT_POSIX_EXTRACT_ARGV, "builtin"
 
@@ -335,7 +341,7 @@ def create_browser_extract_fn(command: str | None = None):
             process_argv = command_argv
             process_kwargs = {}
             if command_kind == "legacy_windows":
-                child_env = os.environ.copy()
+                child_env = inherited_environment()
                 # The closing CMD quote is also consumed by the target's
                 # Windows argv parser: double terminal backslashes before it.
                 trailing_backslashes = len(url_text) - len(url_text.rstrip("\\"))
@@ -477,7 +483,10 @@ def deepseek_tools_configured() -> bool:
     return bool(os.getenv("DEEPSEEK_API_KEY", "").strip())
 
 
-async def _public_url_problem(url: str) -> str:
+_PROXY_DNS_RANGE = ipaddress.ip_network("198.18.0.0/15")
+
+
+async def _public_url_problem(url: str, *, browser: bool = False) -> str:
     """Return "" for a safe public URL, otherwise why it is rejected.
 
     "scheme": not a full http(s) URL. "unresolved": the host name did not
@@ -514,8 +523,33 @@ async def _public_url_problem(url: str) -> str:
                 return "private"
         if not addresses:
             return "unresolved"
+        # Only a name resolved entirely through a proxy's fake-IP pool gets
+        # this exception. Numeric URLs and the static fetcher stay unchanged.
+        if browser and all(address in _PROXY_DNS_RANGE for address in addresses):
+            return ""
 
     return "" if all(address.is_global for address in addresses) else "private"
+
+
+async def page_permission(args: dict, *, timeout: float = 3, browser: bool = False) -> dict | None:
+    url = str(args.get("url") or "")
+    try:
+        check = _public_url_problem(url, browser=True) if browser else _public_url_problem(url)
+        problem = await asyncio.wait_for(check, timeout=timeout)
+    except TimeoutError:
+        # The browser handles unresolved names. Static fetch still pins its destination.
+        return None
+    if problem != "private":
+        return None
+    return {"kind": "private_web", "scope": "private-web:" + normalized_origin(url),
+            "operation": "Read a private network page", "target": url,
+            "reason": "This address can access local or private network services",
+            "detail": "Approval covers this origin only; redirects to another origin require separate permission."}
+
+
+def grant_page(args: dict, request: dict, decision: str):
+    token = private_url_origins.set(private_url_origins.get() | {normalized_origin(str(args.get("url") or ""))})
+    return lambda: private_url_origins.reset(token)
 
 
 async def _is_safe_public_url(url: str) -> bool:
@@ -612,9 +646,15 @@ class SearchProviderState:
 
 
 def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | None = None, *,
-                       background_guard: Callable[[], str] | None = None) -> SearchProviderState:
-    """注册联网工具"""
+                       background_guard: Callable[[], str] | None = None,
+                       send_guard: Callable[[], str] | None = None) -> SearchProviderState:
+    """Register web tools. A send guard checks each hop without changing the web access policy."""
+    async def check_hop(_request) -> None:
+        check_request()  # Redirects included.
+
     def check_request() -> None:
+        if send_guard is not None and (httpx is None or send_guard()):
+            raise PermissionError("Background check stopped")
         # A single tool can issue several requests (provider fallback, retries, page redirects).
         if background_guard is not None and (httpx is None or background_guard()):
             raise PermissionError("Background research stopped")
@@ -692,6 +732,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         }
         if proxy_url:
             kwargs["proxy"] = proxy_url
+        if send_guard is not None:
+            kwargs["event_hooks"] = {"request": [check_hop]}
         return kwargs
 
     async def _http_get(
@@ -1017,19 +1059,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             return ""
         return text[:max_length] + ("..." if len(text) > max_length else "")
 
-    def _auto_prefers_exa(query: str, category: str) -> bool:
-        if category in {"science", "news"}:
-            return True
-        signals = (
-            "今日", "今天", "最新", "新闻", "研究", "论文", "报告", "公司", "行业",
-            "模型", "发布", "测评", "评价", "今日", "今天", "最新", "新闻", "研究", "论文", "报告", "公司", "行业",
-            "model", "release", "review", "today", "latest", "news", "research", "paper", "report", "company",
-            "benchmark", "market", "arxiv",
-        )
-        lowered = query.lower()
-        return any(signal in lowered for signal in signals)
-
-    def _select_search_provider(query: str, category: str, requested: str) -> tuple[str, bool]:
+    def _select_search_provider(category: str, requested: str) -> tuple[str, bool]:
         requested = (requested or "auto").strip().lower()
         configured = search_provider_state.provider if requested == "auto" else requested
         if configured not in SearchProviderState.VALID:
@@ -1042,7 +1072,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             # Named or chosen as the default only; the automatic route never picks it.
             return "deepseek", False
         exa_key, _ = resolve_exa_api_key()
-        if exa_key and _auto_prefers_exa(query, category):
+        # The caller names the kind of search; words in the query do not choose the route.
+        if exa_key and category in {"science", "news"}:
             return "exa", True
         return "searxng", True
 
@@ -1280,7 +1311,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         if language == "auto":
             language = "zh" if _is_chinese(query) else "en"
 
-        selected_provider, allow_fallback = _select_search_provider(query, category, provider)
+        selected_provider, allow_fallback = _select_search_provider(category, provider)
         if selected_provider == "deepseek":
             deepseek_query = query.strip()
             if len(deepseek_query) > _DEEPSEEK_QUERY_MAX_CHARS:
@@ -2273,23 +2304,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         )
 
     async def _page_permission(args: dict) -> dict | None:
-        url = str(args.get("url") or "")
-        try:
-            problem = await asyncio.wait_for(_public_url_problem(url), timeout=min(3, url_timeout))
-        except TimeoutError:
-            # The bounded fetch still validates/pins the resolved address; a slow
-            # permission preview must not hang before the tool's request deadline.
-            return None
-        if problem != "private":
-            return None
-        return {"kind": "private_web", "scope": "private-web:" + normalized_origin(url),
-                "operation": "Read a private network page", "target": url,
-                "reason": "This address can access local or private network services",
-                "detail": "Approval covers this origin only; redirects to another origin require separate permission."}
-
-    def _grant_page(args: dict, request: dict, decision: str):
-        token = private_url_origins.set(private_url_origins.get() | {normalized_origin(str(args.get("url") or ""))})
-        return lambda: private_url_origins.reset(token)
+        return await page_permission(args, timeout=min(3, url_timeout))
 
     async def _fetch_url(url: str, max_length: int = 8000) -> str | ToolFailure:
         """Fetch and extract text from a URL (static HTML only)."""
@@ -2446,7 +2461,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         name="search_web",
         description=(
             "通过 Exa、SearXNG 或 DeepSeek 搜索网页并返回轻量候选链接（标题、URL、摘要）。"
-            "provider=auto 会让新闻、论文、新模型和研究查询优先使用 Exa，并在 Exa/SearXNG 间故障回退；"
+            "provider=auto 时 category=news 或 science 优先使用 Exa，其余先用 SearXNG，两者间故障回退；"
             "page、engine 及 science/news 以外的 category 只在 SearXNG 生效，auto 下设置它们会改走 SearXNG；"
             "language、include_content 在 Exa 上不生效。"
             "DeepSeek 只在 provider=deepseek 或用户设为默认时使用，只用 query（最长 128 字符）和 max_results，"
@@ -2479,7 +2494,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 "category": {
                     "type": "string",
                     "enum": ["general", "science", "news", "it", "images", "social media"],
-                    "description": "类别：general, science(学术), news(新闻)；其余类别仅 SearXNG 生效",
+                    "description": "类别：general；science(论文、研究、基准)；news(新闻、最新动态、新发布)；其余类别仅 SearXNG 生效",
                 },
                 "engine": {
                     "type": "string",
@@ -2504,7 +2519,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             },
             "required": ["query"],
         },
-        fn=_search_web, risk="network", approval="never", idempotent=True, parallel_safe=True,
+        fn=_search_web, risk="network", approval="never", idempotent=True, parallel_safe=True, public_web_read=True,
         sandboxed=True, group="web",
     ))
 
@@ -2542,7 +2557,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             "required": ["urls"],
         },
         checks_network_hops=lambda args: args.get("provider", "auto") in {"auto", "http"},
-        fn=_web_extract, risk="network", approval="never", idempotent=True, parallel_safe=True,
+        fn=_web_extract, risk="network", approval="never", idempotent=True, parallel_safe=True, public_web_read=True,
         sandboxed=True,
         timeout=None,
         group="web",
@@ -2568,7 +2583,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         },
         checks_network_hops=True,
         fn=_fetch_url, risk="network", approval="never", idempotent=True, parallel_safe=True,
-        permission_check=_page_permission, permission_grant=_grant_page, permission_authoritative=True,
+        permission_check=_page_permission, permission_grant=grant_page, permission_authoritative=True,
         sandboxed=True, group="web",
     ))
 

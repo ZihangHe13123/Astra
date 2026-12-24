@@ -1233,21 +1233,25 @@
       {"command": "auto", "description": "enable automatic approvals in trial mode", "completion": "/approval auto", "submitValue": "/approval auto"},
       {"command": "yolo", "description": "bypass eligible approval prompts", "completion": "/approval yolo", "submitValue": "/approval yolo"},
       {"command": "status", "description": "show the active approval tier", "completion": "/approval status", "submitValue": "/approval status"},
-      {"command": "review rules", "description": "show installation deny rules", "completion": "/approval review rules", "submitValue": "/approval review rules"},
+      {"command": "review status auto", "description": "inspect the formal review recipient and data before granting consent", "completion": "/approval review status auto", "submitValue": "/approval review status auto", "argsRequired": false},
+      {"command": "review status auto long", "description": "preview formal review consent that adds one long script", "completion": "/approval review status auto long", "submitValue": "/approval review status auto long"},
+      {"command": "review status auto handoff", "description": "preview formal review consent that adds the background of a handed task", "completion": "/approval review status auto handoff", "submitValue": "/approval review status auto handoff"},
+      {"command": "review status shadow", "description": "inspect the shadow recipient and data before granting consent", "completion": "/approval review status shadow", "submitValue": "/approval review status shadow", "argsRequired": false},
+      {"command": "review status shadow long", "description": "preview shadow review consent that adds one long script", "completion": "/approval review status shadow long", "submitValue": "/approval review status shadow long"},
+      {"command": "review status shadow handoff", "description": "preview shadow review consent that adds the background of a handed task", "completion": "/approval review status shadow handoff", "submitValue": "/approval review status shadow handoff"},
+      {"command": "review model", "description": "select the review provider and model", "completion": "/approval review model ", "argsRequired": true, "usage": "/approval review model <provider::model>"},
       {"command": "review policy auto on", "description": "request consent for formal review preferences", "completion": "/approval review policy auto on", "submitValue": "/approval review policy auto on"},
       {"command": "review policy auto off", "description": "withhold preferences from formal review", "completion": "/approval review policy auto off", "submitValue": "/approval review policy auto off"},
       {"command": "review policy shadow on", "description": "request consent for shadow review preferences", "completion": "/approval review policy shadow on", "submitValue": "/approval review policy shadow on"},
       {"command": "review policy shadow off", "description": "withhold preferences from shadow review", "completion": "/approval review policy shadow off", "submitValue": "/approval review policy shadow off"},
       {"command": "review returns none", "description": "omit all tool returns from approval reviews", "completion": "/approval review returns none", "submitValue": "/approval review returns none"},
       {"command": "review returns tiered", "description": "select verified local facts for separately consented reviews", "completion": "/approval review returns tiered", "submitValue": "/approval review returns tiered"},
-      {"command": "review status shadow", "description": "inspect the shadow recipient and data before granting consent", "completion": "/approval review status shadow", "submitValue": "/approval review status shadow"},
-      {"command": "review status auto", "description": "inspect the formal review recipient and data before granting consent", "completion": "/approval review status auto", "submitValue": "/approval review status auto"},
-      {"command": "review revoke shadow", "description": "withdraw shadow review consent", "completion": "/approval review revoke shadow", "submitValue": "/approval review revoke shadow"},
+      {"command": "review rules", "description": "show installation deny rules", "completion": "/approval review rules", "submitValue": "/approval review rules"},
       {"command": "review revoke auto", "description": "withdraw formal review consent", "completion": "/approval review revoke auto", "submitValue": "/approval review revoke auto"},
+      {"command": "review revoke shadow", "description": "withdraw shadow review consent", "completion": "/approval review revoke shadow", "submitValue": "/approval review revoke shadow"},
       {"command": "shadow on", "description": "enable shadow approval review", "completion": "/approval shadow on", "submitValue": "/approval shadow on"},
       {"command": "shadow off", "description": "disable shadow approval review", "completion": "/approval shadow off", "submitValue": "/approval shadow off"},
-      {"command": "shadow status", "description": "show shadow approval review settings", "completion": "/approval shadow status", "submitValue": "/approval shadow status"},
-      {"command": "review model", "description": "select the review provider and model", "completion": "/approval review model ", "argsRequired": true, "usage": "/approval review model <provider::model>"}
+      {"command": "shadow status", "description": "show shadow approval review settings", "completion": "/approval shadow status", "submitValue": "/approval shadow status"}
     ]
   },
   {
@@ -1340,11 +1344,13 @@
       {"command": "followups assistance", "description": "主动程度 off / low / active / high", "completion": "/jobs followups assistance ", "argsRequired": true},
       {"command": "followups assistance-web", "description": "主动帮助公开检索 on / off", "completion": "/jobs followups assistance-web ", "argsRequired": true},
       {"command": "followups assistance-projects", "description": "允许主动帮助参考本机项目资料 on / off", "completion": "/jobs followups assistance-projects ", "argsRequired": true},
-      {"command": "followups executor", "description": "主动帮助执行模型，default 跟随主模型", "completion": "/jobs followups executor ", "argsRequired": true},
+      {"command": "followups executor", "description": "后台跟进和主动帮助共用的执行模型，default 跟随主模型", "completion": "/jobs followups executor ", "argsRequired": true},
       {"command": "followups executor-allow", "description": "授权执行模型接收所选材料，需指定目的地 ID", "completion": "/jobs followups executor-allow ", "argsRequired": true},
-      {"command": "followups executor-revoke", "description": "撤销主动帮助执行授权", "completion": "/jobs followups executor-revoke", "submitValue": "/jobs followups executor-revoke"},
+      {"command": "followups executor-revoke", "description": "撤销执行模型的授权", "completion": "/jobs followups executor-revoke", "submitValue": "/jobs followups executor-revoke"},
       {"command": "inbox", "description": "read results and delivery receipts", "completion": "/jobs inbox", "submitValue": "/jobs inbox"},
-      {"command": "history", "description": "inspect execution outcomes and missed slots", "completion": "/jobs history", "submitValue": "/jobs history"}
+      {"command": "history", "description": "inspect execution outcomes and missed slots", "completion": "/jobs history", "submitValue": "/jobs history"},
+      {"command": "transcripts", "description": "列出已保存的后台任务过程和占用空间，用 --delete-run 或 --delete-group 删除", "completion": "/jobs transcripts", "submitValue": "/jobs transcripts"},
+      {"command": "continue", "description": "把一次后台任务的过程复制成新对话，接着聊", "completion": "/jobs continue ", "argsRequired": true}
     ]
   },
   {

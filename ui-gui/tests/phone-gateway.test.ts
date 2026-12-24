@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { request } from "node:http";
+import { connect } from "node:net";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PhoneClient } from "../src/phone/client.js";
@@ -401,4 +402,17 @@ test("paired phone receives the exact move question and returns a label with the
     assert.deepEqual(calls.at(-1)?.args, ["w", reply]);
     stream.stop(); await stream.done;
   } finally { await gateway.dispose(); }
+});
+
+test("stopping does not wait for a connection a browser opened ahead and never used", async () => {
+  const { gateway, port } = await setup();
+  const ahead = connect(port, "127.0.0.1");
+  ahead.on("error", () => {});
+  await new Promise(done => ahead.once("connect", done));
+  // The gateway has it once it answers a request that came later.
+  await raw(port, "/", {});
+  try {
+    const waited = new Promise(done => setTimeout(done, 5000, "still waiting").unref());
+    assert.equal(await Promise.race([gateway.dispose().then(() => "stopped"), waited]), "stopped");
+  } finally { ahead.destroy(); }
 });

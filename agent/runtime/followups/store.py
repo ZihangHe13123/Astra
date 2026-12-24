@@ -8,6 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
+from agent.channels.approvals import hide_credentials
 from agent.runtime.jobs.store import JobConnection, JobStore
 
 DAY = 86_400
@@ -27,6 +28,24 @@ class FollowupStore:
         self.project_scan: tuple[str, dict, dict] | None = None
 
     @staticmethod
+    def mask_saved(db: sqlite3.Connection) -> None:
+        """Hide credentials in what earlier versions stored as it was typed."""
+        for row in db.execute("SELECT id,text FROM personal_messages").fetchall():
+            if (text := hide_credentials(row["text"])) != row["text"]:
+                db.execute("UPDATE personal_messages SET text=? WHERE id=?", (text, row["id"]))
+        fields = ("what", "question", "known", "last_report")
+        for row in db.execute(f"SELECT id,evidence,{','.join(fields)} FROM followups").fetchall():
+            changed = {k: text for k in fields if row[k] and (text := hide_credentials(row[k])) != row[k]}
+            evidence = json.loads(row["evidence"])
+            for entry in evidence:
+                if entry.get("text"):
+                    entry["text"] = hide_credentials(entry["text"])
+            if evidence != json.loads(row["evidence"]):
+                changed["evidence"] = json.dumps(evidence, ensure_ascii=False)
+            for name, value in changed.items():
+                db.execute(f"UPDATE followups SET {name}=? WHERE id=?", (value, row["id"]))
+
+    @staticmethod
     def prune_evidence(db: sqlite3.Connection, now: float) -> None:
         db.execute("UPDATE followups SET question='',known='',last_report='' WHERE state='closed' AND updated_at<=? "
                    "AND (question!='' OR known!='' OR last_report!='')", (now - 30 * DAY,))
@@ -37,6 +56,9 @@ class FollowupStore:
             db.execute("UPDATE followups SET evidence=? WHERE id=?", (json.dumps(stripped), row["id"]))
 
     def record_message(self, place: str, text: str, *, at: float) -> int:
+        # Everything a background model reads of the person's words comes from this copy. Mask before
+        # cutting: half a key at the cut would no longer look like one.
+        text = hide_credentials(text)
         with self.jobs.transaction() as db:
             db.execute("DELETE FROM personal_messages WHERE at<?", (at - 14 * DAY,))
             self.prune_evidence(db, at)

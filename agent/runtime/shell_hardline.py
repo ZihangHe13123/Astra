@@ -146,6 +146,9 @@ _STORAGE = re.compile(
 )
 _POWER = {"shutdown", "reboot", "poweroff", "halt", "restart-computer", "stop-computer"}
 _WRITE_REDIRECT = {">", ">>", ">|", "&>", "&>>", "<>", ">&"}
+# Linux tools from Git for Windows read /c/Users as C:/Users. cmd.exe and PowerShell do not.
+_GIT_FOR_WINDOWS_TOOLS = {"rm", "unlink", "cp", "mv", "ln", "install", "touch", "tee", "truncate", "chmod", "chown", "chgrp",
+                          "find", "sed", "perl", "dd"}
 _SAFE_DEVICES = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "nul", "con"}
 
 
@@ -655,6 +658,9 @@ def shell_effects(
                 name=name,
                 spelling=None,
             ):
+                if name in _GIT_FOR_WINDOWS_TOOLS and dialect in {"cmd", "powershell"}:
+                    raw = re.sub(r"^/([A-Za-z])(?=/|$)", r"\1:", raw)
+                    raw += "/" if raw.endswith(":") else ""
                 findings.policy_effects.path(raw, cwd, dialect, ns, paths, tree=recursive)
                 if op == "写入" and name in {"touch", "mkdir"}:
                     for prefix in cmd.temporary_targets:

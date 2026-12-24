@@ -29,7 +29,7 @@ from typing import NamedTuple, TypeVar
 
 from ..approved_file_write import BoundFile, Change, publish
 from ..bounded_artifacts import positive_int_env
-from ..protected_files import installation_paths, protected_kind, safety_keys
+from ..protected_files import installation_paths, is_git_metadata, protected_kind, safety_keys
 from ..unicode_guard import guarded_excerpt, render_hidden_unicode_preview, sensitive_approval_text
 from ..paths import state_path
 from ..tool_execution import PartialResult
@@ -2988,7 +2988,11 @@ def register_file_tools(
         return safety_keys(installation_paths(*registry.safety_config_paths))
 
     def classify(path: str, target: Path, settings) -> str | None:
-        return protected_kind(access._requested_candidate(path), target, settings)
+        logical = access._requested_candidate(path)
+        kind = protected_kind(logical, target, settings)
+        if kind is None and is_git_metadata(logical, target):
+            return "protected_instruction_file"
+        return kind
 
     def transaction_version(transaction: FileWriteTransaction) -> tuple:
         return (transaction.write_id, transaction.next_sequence, transaction.bytes_written,

@@ -233,7 +233,7 @@ def test_automatic_routes_never_reach_deepseek(monkeypatch):
     async def scenario():
         registry = ToolRegistry()
         register_web_tools(registry, None)
-        news = await registry.execute("search_web", {"query": "latest model release news"})
+        news = await registry.execute("search_web", {"query": "latest model release", "category": "news"})
         plain = await registry.execute("search_web", {"query": "how to bake bread"})
         extracted = await registry.execute("web_extract", {"urls": ["https://example.test/article"]})
 

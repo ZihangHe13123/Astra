@@ -211,3 +211,16 @@ def test_cli_resume_only_accepts_the_active_conversation_version(tmp_path):
     assert rejected is None
     assert tasks.get_task(main["id"])["status"] == "interrupted"
     assert tasks.get_task(current["id"])["status"] == "running"
+
+
+@pytest.mark.parametrize("keys,expected", [("once\r", "once"), ("onx\bce\n", "once"), ("on\x03", ""), ("on\x1a", "")])
+def test_classic_windows_approval_keys(monkeypatch, capsys, keys, expected):
+    import sys
+    from types import SimpleNamespace
+
+    stream = iter(keys)
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(kbhit=lambda: True, getwch=lambda: next(stream)))
+    monkeypatch.setattr(cli, "os", SimpleNamespace(name="nt"))
+    assert asyncio.run(asyncio.wait_for(cli._read_approval_line(), 1)) == expected
+    if "\b" in keys:
+        assert "\b \b" in capsys.readouterr().out

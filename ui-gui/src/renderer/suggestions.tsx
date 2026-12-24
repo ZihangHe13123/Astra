@@ -3,6 +3,8 @@ import { Archive, ArrowUpRight, ChevronDown, ChevronRight, Inbox, Trash2 } from 
 import type { SessionState } from "@astra/ui-core/session-state";
 import { Markdown } from "./markdown.js";
 import { suggestionMarkdown } from "./suggestion-markdown.js";
+import { RunLink } from "./background-runs.js";
+import { PERSONAL_NAME, personalLabel } from "../bridge.js";
 import "./suggestions.css";
 
 type Suggestion = { id: string; summary: string; created: number; unread: boolean; source: string };
@@ -93,7 +95,7 @@ function CurrentSuggestions({ list, busy, close, fail, pending, setPending }: Su
   };
 
   return <>
-    <p className="muted small" role="status">{notice || "建议最多在这里显示 7 天，之后自动归档。点「继续聊」可把这条材料带进个人对话。"}</p>
+    <p className="muted small" role="status">{notice || `建议最多在这里显示 7 天，之后自动归档。点「继续聊」可把这条材料带进和 ${PERSONAL_NAME} 的对话。`}</p>
     {list.status === "error" ? <button onClick={list.refresh}>读取失败，重新加载</button>
       : list.status === "loading" ? <p>正在加载…</p> : !list.rows.length && <p className="suggestions-empty">暂时没有待看的建议</p>}
     {list.rows.map(row => {
@@ -101,7 +103,7 @@ function CurrentSuggestions({ list, busy, close, fail, pending, setPending }: Su
       return <article key={row.id}>
         <button className="suggestion-summary" disabled={pending} aria-expanded={expanded}
           onClick={() => expanded ? setOpened(undefined) : void act(row.id, "open")}>
-          <span><small className="muted">{row.unread && <b>未读</b>}{row.source} · {date(row.created)}</small>
+          <span><small className="muted">{row.unread && <b>未读</b>}{personalLabel(row.source)} · {date(row.created)}</small>
           {row.summary}</span>{expanded ? <ChevronDown size={16}/> : <ChevronRight size={16}/>}
         </button>
         {expanded && <div className="suggestion-content">
@@ -112,6 +114,7 @@ function CurrentSuggestions({ list, busy, close, fail, pending, setPending }: Su
             <button disabled={pending} onClick={() => void act(row.id, "weekend")}>周末再说</button>
             <button disabled={pending} onClick={() => void act(row.id, "ignore")}>忽略这条</button>
             <button disabled={pending} onClick={() => void act(row.id, "decline")}>不再跟进这件事</button>
+            <RunLink id={row.id}/>
           </div>
         </div>}
       </article>;
@@ -172,7 +175,7 @@ function ArchivedSuggestions({ fail, pending, setPending }: Pick<SuggestionProps
         <button className="suggestion-summary" disabled={pending} aria-expanded={expanded}
           onClick={() => void toggle(row)}>
           <span><small className="muted"><span className="archive-status">{row.status}</span>
-            {row.source && row.source + " · "}{date(row.created, true)}</small>
+            {row.source && personalLabel(row.source) + " · "}{date(row.created, true)}</small>
             {row.summary || (row.available ? "查看原文" : "旧版建议 · 未保留原文")}</span>
           {expanded ? <ChevronDown size={16}/> : <ChevronRight size={16}/>}
         </button>

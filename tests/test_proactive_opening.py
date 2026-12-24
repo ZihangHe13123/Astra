@@ -242,3 +242,40 @@ def test_restart_after_claim_without_a_reply_uses_summary(home, provider, prepar
     calls = model(monkeypatch)
     messages, _ = send(fresh, personal(fresh, provider), now+5)
     assert not calls and messages[0]["text"] == SUMMARY + "\n\n" + MATERIAL
+
+
+@pytest.mark.parametrize("change", ["none", "before", "after_claim"])
+def test_stop_before_opening_leaves_no_new_request(home, provider, prepared, monkeypatch, change):
+    agent = personal(home, provider)
+    calls = model(monkeypatch)
+    original = opening._claim
+
+    def gate(*args):
+        result = original(*args)
+        if change == "after_claim":
+            assert result
+            prefs.set_preference("off")
+        return result
+
+    monkeypatch.setattr(opening, "_claim", gate)
+    if change == "before":
+        prefs.set_preference("off")
+    messages, notices = send(home, agent, time.time())
+    if calls:
+        assert MATERIAL.splitlines()[0] in json.dumps(calls, ensure_ascii=False)
+    assert (len(calls), len(messages), len(notices)) == ((1, 1, 1) if change == "none" else (0, 0, 0))
+
+
+@pytest.mark.parametrize("switch", ["off", "assistance", "research"])
+def test_notification_respects_switch_after_message_written(home, prepared, switch):
+    notices, saved = [], []
+
+    async def write(push, title, text):
+        saved.append(text)
+        prefs.set_preference(switch, "off" if switch != "off" else "")
+        return True
+
+    delivery = JobDelivery(home.jobs, desktop=notices.append, weixin=None, thread=write)
+    asyncio.run(delivery.deliver_due())
+    assert len(saved) == 1
+    assert len(notices) == int(switch == "research")

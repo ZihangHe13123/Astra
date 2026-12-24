@@ -34,6 +34,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from .llm import LLMIdleTimeout, LLMResponseError, _messages_for_capabilities
+from .process_env import inherited_environment
+from .provider_errors import CONTEXT_OVERFLOW
 from .query_profiler import PROVIDER_PHASES_KEY
 from .prompt_budget import CACHED_PREFIX_ONLY
 from .token_estimator import estimate_messages_tokens
@@ -104,7 +106,7 @@ def claude_command(*, search_path: str | None = None) -> str | None:
 
 
 def child_environment(base: dict[str, str] | None = None) -> dict[str, str]:
-    environment = {k: v for k, v in (os.environ if base is None else base).items()
+    environment = {k: v for k, v in (inherited_environment() if base is None else base).items()
                    if not k.startswith(STRIPPED_ENV_PREFIXES) or k in KEPT_ENV}
     # Tool search would hide Astra's tools behind Claude Code's own ToolSearch call, which the
     # one-response limit leaves no room for (live Astra: the first real task failed on it).
@@ -477,11 +479,23 @@ def _usage(raw) -> dict:
             "prompt_cache_hit_tokens": cached, "prompt_cache_miss_tokens": fresh}
 
 
+# The CLI's own sentences, for a version whose result does not name the kind of error.
+_SIGNED_OUT = re.compile(r"\b(?:not logged in|run /login|failed to authenticate)\b", re.IGNORECASE)
+_BUSY = re.compile(r"\bhit your (?:[\w'-]+ ){0,4}limit\b|\b(?:usage|rate|session|weekly) limit\b|\boverloaded\b", re.IGNORECASE)
+
+
 def _failure(result: dict) -> ClaudeCodeError:
-    text = str(result.get("result") or "").lower()
-    if "login" in text or "logged in" in text or "authenticat" in text:
+    """What the CLI's error result means, in Astra's words: from its error fields first, else from
+    a whole phrase of its text."""
+    text = str(result.get("result") or "")
+    kind, status = result.get("error"), result.get("api_error_status")
+    if result.get("terminal_reason") == "prompt_too_long" or CONTEXT_OVERFLOW.search(text):
+        # Worded so that the agent compacts the conversation and retries (_is_context_overflow_error).
+        return ClaudeCodeError("The conversation does not fit: prompt is too long for this Claude model. "
+                               "Compact it or start a new one.")
+    if kind == "authentication_failed" or status == 401 or _SIGNED_OUT.search(text):
         return ClaudeCodeError("Claude Code is not signed in. Run `claude auth login` in a terminal.")
-    if "limit" in text or "rate" in text or "overloaded" in text:
+    if kind in ("rate_limit", "overloaded") or status in (429, 529) or _BUSY.search(text):
         return ClaudeCodeError("The Claude subscription is at its usage limit or busy; try again later.")
     if result.get("subtype") == "error_max_turns":
         return ClaudeCodeError("Claude Code stopped without an answer or tool call; retry the request.")
@@ -723,6 +737,7 @@ class ClaudeCodeProvider:
         overall = getattr(self.config, "overall_timeout", None)
         deadline = loop.time() + float(overall) if overall else None
         reasoning, content, streamed, calls = "", "", "", []
+        error = None
         preview_blocks: dict[int, dict] = {}
         preview_ids: dict[str, int] = {}
         preview_streamed: set[int] = set()
@@ -775,6 +790,8 @@ class ClaudeCodeProvider:
                             preview_streamed.add(preview["index"])
                         yield {"type": "_tool_preparation", **preview, "delta": delta["partial_json"]}
             elif event.get("type") == "assistant":
+                # The CLI reports a failed request as a message that names its kind of error.
+                error = event.get("error") or error
                 for block in (event.get("message") or {}).get("content") or []:
                     if not isinstance(block, dict):
                         continue
@@ -798,7 +815,7 @@ class ClaudeCodeProvider:
             elif event.get("type") == "system":
                 self._note(event)
             elif event.get("type") == "result":
-                final = self._final(event, content, calls, reasoning, marked)
+                final = self._final({"error": error, **event}, content, calls, reasoning, marked)
                 # Astra shows prose only from chunks: send whatever the stream did not.
                 if final["content"].startswith(streamed) and final["content"][len(streamed):]:
                     yield {"type": "chunk", "content": final["content"][len(streamed):]}

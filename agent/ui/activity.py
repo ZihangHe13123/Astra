@@ -76,8 +76,8 @@ def jobs_overview(home: Path, *, inbox_limit: int = 50) -> dict[str, Any]:
 
     db = _connect(Path(home) / "jobs" / "jobs.sqlite3")
     result: dict[str, Any] = {"jobs": [], "inbox": [], "quiet_hours": quiet_hours(home), "default_model": _default_model()}
-    status = {**preferences(), "attempts_today": 0, "pushes_today": 0, "checks_today": 0, "open": 0, "attempt_limit": 24, "push_limit": 3,
-              "last_pass": None}
+    status = {**preferences(), "attempts_today": 0, "pushes_today": 0, "checks_today": 0, "research_today": 0, "open": 0,
+              "attempt_limit": 24, "push_limit": 3, "last_pass": None}
     result["followups"] = {"status": status, "open": [], "closed": []}
     if db is None:
         return result
@@ -151,14 +151,17 @@ def activity(home: Path, *, days: int = 7, now: float | None = None, limit: int 
     approval_db = _connect(approval_db_path())
     if approval_db is not None:
         with closing(approval_db):
-            for row in approval_db.execute("SELECT task_id, state, decision, request_json, created_at FROM approval_requests "
+            scope = "grant_scope" if "grant_scope" in _columns(approval_db, "approval_requests") else "NULL"
+            for row in approval_db.execute(f"SELECT task_id, state, decision, request_json, created_at, {scope} AS grant_scope "
+                                           "FROM approval_requests "
                                            "WHERE task_id!='' ORDER BY created_at"):
                 if _instant(row["created_at"]) < since:
                     continue
                 request = json.loads(row["request_json"] or "{}")
                 approvals.setdefault(row["task_id"], []).append({
                     "title": _clip(request.get("approval_title") or request.get("tool_name"), 120),
-                    "decision": row["decision"] or row["state"]})
+                    "decision": row["decision"] or row["state"],
+                    **({"grant_scope": row["grant_scope"]} if row["grant_scope"] else {})})
     tasks = _connect(task_db_path())
     if tasks is not None:
         with closing(tasks):

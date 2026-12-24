@@ -63,6 +63,15 @@ Host `execute_shell` uses Bash with `pipefail`, including WSL. A command such as
 `set +o pipefail` restores last-command pipeline semantics when needed. This does
 not enable `errexit` or change Docker and persistent Minimal Bash shell options.
 
+On Windows, `environment=auto` runs Linux-style commands (`ls`, `grep`, `/tmp/...`)
+in WSL Bash and everything else in `cmd.exe`. On a computer without a WSL
+distribution every command runs in `cmd.exe`, and the tool description tells the
+model so; `environment=wsl` is then refused with a reason. Astra reads the
+installed distributions from the current user's registration once at startup, so
+restart it after installing one. A name in `AGENT_WSL_DISTRO` counts
+only when that distribution is installed, and Docker Desktop's own distributions do
+not count.
+
 Process receipts contain `output_reader` with a callable `process_read` (or
 `delegate_read`) argument object. Truncated foreground output also retains a
 process handle. Use it to page the full output without adding artifact directories
@@ -86,8 +95,8 @@ with its path in the result.
 
 Minimal Mode's `bash` tool keeps one persistent interactive shell, so working
 directory and exported variables survive between calls. On Windows that shell
-runs as WSL Bash; on macOS/Linux it runs as native Bash and reports the neutral
-`posix` environment.
+runs as WSL Bash and needs an installed distribution; on macOS/Linux it runs as
+native Bash and reports the neutral `posix` environment.
 
 Each command has a 300-second timeout by default. `ASTRA_PERSISTENT_BASH_TIMEOUT`
 is the preferred cross-platform override and takes precedence.
@@ -118,6 +127,22 @@ Programs still use a temporary home and a restricted environment. An
 installed command can need a dependency or a network connection that is
 unavailable in Native.
 
+On macOS, programs can use Python process pools. Tools such as `tsx` can
+listen on and connect to Unix sockets in their own temporary directory.
+Commands with network proxy access can connect only to the proxy socket.
+When the Command Line Tools SDK is installed, Astra sets `SDKROOT` for C,
+C++ and Swift. Each run starts with an empty compiler cache, so Swift builds
+can take longer.
+
+Astra keeps credentials loaded from `.env` out of the environment inherited by
+sandbox supervisors and other child processes. An [MCP server](integrations.md#mcp)
+must declare each credential it needs. With the sandbox off, local commands
+still receive the full environment, including these credentials.
+
+On macOS, sandboxed programs can inspect the startup arguments and environment
+of other programs running as the same user. Keep secrets out of command lines
+and shell exports. Restart any long-running workers started before the update.
+
 #### Git in Native
 
 The built-in status, log, diff, show and branch tools run inside Native.
@@ -127,6 +152,10 @@ can run repository hooks and use the network. Check the repository and
 command on the card. Only a human can approve this transition, including
 in Auto and YOLO or with `AGENT_ALLOW_GIT_WRITE=1`. The next call stays in
 Native. A failed or declined call never retries automatically on the host.
+
+Approved commands use your global Git identity for the workspace. Git still
+applies overrides from the repository you commit to. Global aliases, credential
+helpers, hooks and signing settings stay out of the temporary configuration.
 
 #### Giving one command access to a directory
 
@@ -706,8 +735,8 @@ Tool execution uses the following guards and controls:
   Exa image search and image loading are enabled together when Exa credentials
   are configured. The bundled dependency lookup is available in packaged installations.
 - With `PROMPT_CACHE_STABLE_TOOLS=0`, `TOOL_PROGRESSIVE_EXPOSURE=1` restores
-  the legacy core/request-relevant group routing and `activate_tool_group`
-  behavior. This reduces the first uncached prompt but causes more prefix-cache
+  the legacy list: each turn starts with the core tools and the model opens
+  other groups with `activate_tool_group`. This reduces the first uncached prompt but causes more prefix-cache
   invalidations.
 - `AGENT_TOOL_EXPOSE` and `AGENT_TOOL_HIDE` take comma-separated tool names.
   The first adds opt-in tools to the manifest: `conclave` (the `/conclave`

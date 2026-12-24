@@ -109,8 +109,6 @@ def test_a_turn_that_read_mail_needs_approval_to_save_memory(tmp_path):
     messages = [{"role": "user", "content": "看看我的邮件"},
                 {"role": "assistant", "content": "", "tool_calls": [{"id": "m", "function": {"name": "mail", "arguments": "{}"}}]}]
     assert outside_content(messages, registry) == "the mail tool"
-    for text in ("看看我的邮件", "any new email from my professor?", "收件箱里有什么"):
-        assert "mail" in registry.select_groups(text)
 
 
 def test_a_search_result_names_its_folder_so_reading_it_never_opens_another_message(tmp_path):

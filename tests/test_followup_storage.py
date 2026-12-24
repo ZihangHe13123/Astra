@@ -68,6 +68,37 @@ def test_messages_prune_at_fourteen_days_and_preserve_the_raw_prefix(tmp_path):
     assert [r["id"] for r in store.messages(before)] == [last]
 
 
+KEY = "sk-ant-api03-" + "Ab1" * 20
+
+
+def test_a_message_is_kept_without_its_credential_even_across_the_cut(tmp_path):
+    store = store_at(tmp_path)
+    store.record_message("personal", f"key 是 {KEY}，帮我接上", at=100)
+    # The limit falls inside the key. Cutting first would keep an unrecognizable half of it.
+    store.record_message("weixin", "字" * 1180 + " " + KEY, at=101)
+    first, second = (row["text"] for row in store.messages(0))
+    assert first.startswith("key 是 ") and first.endswith("，帮我接上")
+    assert "Ab1Ab1" not in first + second and second.startswith("字" * 1180)
+
+
+def test_upgrade_hides_credentials_already_stored(tmp_path):
+    store = store_at(tmp_path)
+    clean = store.record_message("personal", "周五复诊", at=100)
+    leaked = store.record_message("personal", "placeholder", at=101)
+    values = {**item_values(100), "evidence": [dict(message_id=leaked, at=101, place="personal", text=f"用 {KEY}")]}
+    with store.jobs.transaction() as db:
+        kept = store.add_item(db, item_values(100, clean), 100)
+        item = store.add_item(db, values, 101)
+        db.execute("UPDATE personal_messages SET text=? WHERE id=?", (f"用 {KEY} 接上", leaked))
+        db.execute("UPDATE followups SET known=? WHERE id=?", (f"已有 {KEY}", item))
+        db.execute("PRAGMA user_version=15")
+    before = store.item(kept)
+    store = store_at(tmp_path)
+    assert KEY not in json.dumps([store.messages(0), store.item(item)], ensure_ascii=False)
+    assert store.messages(0)[1]["text"].endswith(" 接上") and store.item(item)["known"].startswith("已有 ")
+    assert store.item(kept) == before and store.messages(0)[0]["text"] == "周五复诊"
+
+
 def test_state_events_cursor_and_closed_evidence_retention(tmp_path):
     store = store_at(tmp_path)
     with store.jobs.transaction() as db:
@@ -103,7 +134,7 @@ def test_wipe_removes_all_followup_tables_and_labels_the_job_data(tmp_path, monk
     with store.jobs.transaction() as db:
         store.add_item(db, item_values(100), 100)
         store.record_pass(db, started_at=100, finished_at=120, outcome="ok")
-    assert next(i.label for i in data_commands.items() if i.key == "jobs") == "定时任务、跟进事项和结果"
+    assert next(i.label for i in data_commands.items() if i.key == "jobs") == "定时任务、跟进事项、结果和过程"
     result = data_commands.wipe("清除", root=install_root(tmp_path))
     assert not result["failed"] and not store.jobs.path.exists()
     with JobStore(home).connect() as db:
@@ -143,7 +174,8 @@ def test_only_owner_weixin_dm_counts_and_synthetic_turns_and_job_results_do_not(
     home = tmp_path / "state"
     monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
     context = SimpleNamespace(session_path=str(tmp_path / "personal.json"), branch_id="main",
-                              add_assistant=Mock(), save_async=AsyncMock())
+                              messages=[], save_async=AsyncMock())
+    context.add_assistant_raw = context.messages.append
     recorder = PersonalMessages(home)
     ns = dict(vars(backend), latest_human_messages={}, auto_denials=AutoDenials(), tools=Mock(), channel_host=True, personal_thread=True,
               personal_messages=recorder, channel_manager_holder={"manager": SimpleNamespace(
@@ -155,7 +187,9 @@ def test_only_owner_weixin_dm_counts_and_synthetic_turns_and_job_results_do_not(
         token = active_channel.set("weixin")
         try:
             for sender, group in [("me", False), ("someone", False), ("me", True)]:
-                msg = ChannelMessage("weixin", "chat", sender, "私聊" if not group else "群聊", is_group=group)
+                msg = ChannelMessage(
+                    "weixin", "chat", sender, "私聊" if not group else "群聊",
+                    is_group=group, local_tools=sender == "me" and not group)
                 ns["remember_weixin_message"](context, msg)
         finally:
             active_channel.reset(token)
@@ -167,4 +201,5 @@ def test_only_owner_weixin_dm_counts_and_synthetic_turns_and_job_results_do_not(
 
     asyncio.run(turns())
     context.save_async.assert_awaited_once()
+    assert [m["provenance"] for m in context.messages] == ["job:r"]
     assert [(r["place"], r["text"]) for r in store_at(home).messages(0)] == [("weixin", "私聊")]

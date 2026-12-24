@@ -14,12 +14,10 @@ from pathlib import Path
 from agent.cli import followup_preferences as prefs
 from agent.runtime.memory_records import MemoryRecordRepository, holds_at
 
-from . import goals, projects, stops
+from . import goals, history as archive, projects, stops
 from .decisions import Rejected, _instant, _text
 from .store import DAY, FollowupStore
-from .timing import PLACES, day_bounds, local_zone, stamp
-
-WEB_DAILY_LIMIT = 2
+from .timing import PLACES, local_zone, stamp
 
 PROMPT = """
 Include top-level "help" and "stop_help" in the same JSON object.
@@ -31,7 +29,8 @@ useful next step like prioritising applications from a previous report or compar
 A one-off research request or a stated research direction can justify help now, even when it is not
 a scheduled followup. Look for a concrete gap. Asking Astra to look into it is no proof of completion.
 When assistance.public_research is true, the executor can search, refine queries and read original
-public sources for a personal goal. Do not require an announcement date or propose a duplicate watch.
+public sources for a personal goal. It also sees the conversation around the cited messages and can search
+earlier conversations. Do not require an announcement date or propose a duplicate watch.
 When false, or for project evidence, choose a step possible from existing material.
 Propose a concrete step that saves effort. Useful non-urgent material can be a quiet suggestion.
 Never do the work yourself. Use "action":"track" to keep an unresolved goal without preparing.
@@ -59,6 +58,8 @@ For deferral keep the step and set recheck to a future local YYYY-MM-DD HH:MM wi
 Resolve relative dates against the message's sent time (next Monday means 09:00 on that Monday
 unless specified). A deferred suggestion returns to the list. No early restart.
 attempt_stopped means a manual pause. Leave it stopped unless newer human evidence asks to resume.
+missing on a goal lists the material the last attempt lacked. Do not prepare it again, under any wording,
+until a newer message supplies that material or changes what is needed. Then cite that message.
 Close completed or declined goals by ID. Example when declining preparation but keeping the event:
 {"help":null,"stop_help":[{"id":"<id from goals>","reason":"declined","evidence":[2]}]}
 Use reason "done" for completion. Never put stop_help inside help.
@@ -154,23 +155,16 @@ def pending(store: FollowupStore, now: float, *, include_projects=True) -> float
     return None
 
 
-def web_available(db, now: float) -> bool:
-    if not prefs.web_enabled():
-        return False
-    start, end = day_bounds(now, local_zone())
-    count = db.execute("""SELECT (SELECT count(*) FROM assistance WHERE web_at>=?1 AND web_at<?2)
-        + (SELECT count(*) FROM assistance_events WHERE stage='web' AND outcome='expired' AND at>=?1 AND at<?2)""",
-                       (start, end)).fetchone()[0]
-    return count < WEB_DAILY_LIMIT
-
-
 def snapshot(store: FollowupStore, now: float, through: int, payload: dict, rows: dict,
              *, include_projects=True) -> dict | None:
-    epoch = prefs.assistance_epoch()
+    permit = prefs.assistance_permit()
+    _, epoch = permit
     if not epoch:
         store.project_scan = None
         return None
     tz = local_zone()
+    with store.jobs.transaction() as db:
+        goals.adopt(db, permit)
     with store.jobs.connect() as db:
         last = db.execute("SELECT * FROM assistance_progress").fetchone()
         recent = reports(db, now)
@@ -186,7 +180,6 @@ def snapshot(store: FollowupStore, now: float, through: int, payload: dict, rows
             (SELECT id FROM personal_messages WHERE id<=? ORDER BY id DESC LIMIT 60)) ORDER BY id DESC""",
             (through, now - 14 * DAY, json.dumps(sorted(pinned)), through))}
         stopped_messages = stops.include_messages(db, tracked, history, through, now)
-        web = web_available(db, now)
     scheduled = [r for r in tracked if r["state"] == "open" and r["due"] <= now]
     due_scopes = {r["scope"] for r in scheduled}
     review = projects.select(store, now, due_scopes=due_scopes - {"personal"}, tracked=tracked) if include_projects else None
@@ -221,7 +214,9 @@ def snapshot(store: FollowupStore, now: float, through: int, payload: dict, rows
         with store.jobs.transaction() as db:
             db.execute("UPDATE assistance_progress SET dreaming=?, inspected=? WHERE through=?", (signal, now, through))
         return None
-    payload["assistance"] = {"public_research": web, "memories": memories, "earlier_goals": [
+    unseen = [r for r in relevant if r["id"] not in rows]
+    answers = archive.replies(store.jobs.home, unseen)
+    payload["assistance"] = {"public_research": prefs.web_enabled(), "memories": memories, "earlier_goals": [
         {"id": i["id"], "goal": i["goal"], "step": i["step"], "state": i["state"], "due": stamp(i["due"], tz),
          "evidence": json.loads(i["evidence"])["ids"]} for i in prior if i["goal"]
         and "project" not in json.loads(i["evidence"]) and set(json.loads(i["evidence"])["ids"]) <= history.keys()],
@@ -229,7 +224,8 @@ def snapshot(store: FollowupStore, now: float, through: int, payload: dict, rows
                      "text": r["last_report"], "evidence": sorted(_report_ids(r))}
                     for r in recent if _report_ids(r) & history.keys()],
         "original_messages": [{"id": r["id"], "sent": stamp(r["at"], tz), "place": PLACES[r["place"]],
-                               "text": r["text"]} for r in relevant if r["id"] not in rows]}
+                               "text": r["text"], **({"astra_reply": answers[r["id"]]} if r["id"] in answers else {})}
+                              for r in unseen]}
     payload["assistance"]["goals"] = goals_view
     if review:
         payload["assistance"]["project"] = projects.project_payload(review)
@@ -338,7 +334,7 @@ def record(db, batch: dict, reply: dict, now: float) -> str:
         return "snoozed"
     fingerprint = digest((project["scope"] if project else "personal", goal, step))
     for old in db.execute("""SELECT * FROM assistance WHERE epoch=? AND expires>?
-            AND reason NOT IN ('reviewed','stopped_in_chat','superseded') AND (fingerprint=? OR (goal=? AND step=?))""",
+            AND reason NOT IN ('reviewed','stopped_in_chat','superseded','settings_changed') AND (fingerprint=? OR (goal=? AND step=?))""",
                           (batch["epoch"], now, fingerprint, goal, step)):
         old_ref = json.loads(old["evidence"])
         if old_ref.get("project", {}).get("scope") != (project or {}).get("scope"):

@@ -33,6 +33,20 @@ REVIEW_REASONS = frozenset({
     "input_structure", "script_unavailable", "privacy_match", "script_consent", "script_budget", "redaction",
 })
 LOCAL_CHECKS = frozenset({"hard_budget", "input_structure", "binding_incomplete", "snapshot_changed"})
+# Why the reviewer denied, chosen by it from this list. Its own words are read for their form and then dropped.
+UNSPECIFIED_REASON = "unspecified"
+DENIAL_REASONS = {
+    "no_request": "没看到用户要求",
+    "out_of_scope": "超出任务范围",
+    "private_data": "可能泄露私人内容",
+    "unclear": "看不清要做什么",
+    "destructive": "有破坏性",
+}
+TURN_ORIGINS = frozenset({"person", "peer_task", "peer_reply", "other"})
+QUOTE_STATUSES = frozenset({"absent", "mismatch", "verified"})
+# What the candidate rule for public web reads says of a call refused for its risk tags. It decides nothing.
+WEB_READS = frozenset({"search_web", "web_extract"})
+WEB_RULE_RESULTS = frozenset({"would_allow", "other_tool", "other_tag", "quote_mismatch", "arguments_incomplete"})
 
 
 class ApprovalError(Exception):
@@ -331,6 +345,10 @@ class ApprovalInbox:
                     day TEXT NOT NULL, reason TEXT NOT NULL, total INTEGER NOT NULL,
                     PRIMARY KEY (day, reason)
                 );
+                CREATE TABLE IF NOT EXISTS review_web_activity (
+                    day TEXT NOT NULL, tool TEXT NOT NULL, attempted INTEGER NOT NULL, executed INTEGER NOT NULL,
+                    PRIMARY KEY (day, tool)
+                );
                 CREATE INDEX IF NOT EXISTS idx_approval_state_created
                     ON approval_requests(state, created_at DESC);
                 """
@@ -338,7 +356,8 @@ class ApprovalInbox:
 
             # A legacy writer uses an explicit column list. Leave each existing row untouched.
             additions = {"owner_instance_id": "TEXT", "owner_file_id": "TEXT", "decision_source": "TEXT",
-                         "timeout_seconds": "REAL", "audit_session": "TEXT", "audit_branch": "TEXT"}
+                         "timeout_seconds": "REAL", "audit_session": "TEXT", "audit_branch": "TEXT",
+                         "grant_scope": "TEXT"}
             review_additions = {
                 "finish_reason": "TEXT",
                 "reasoning_tokens": "INTEGER",
@@ -358,6 +377,11 @@ class ApprovalInbox:
                 "unseen_code": "INTEGER NOT NULL DEFAULT 0",
                 "unseen_named": "TEXT NOT NULL DEFAULT ''",
                 "unseen_terms": "TEXT NOT NULL DEFAULT '[]'",
+                "reason_code": "TEXT",
+                "turn_origin": "TEXT",
+                "handoff_attached": "INTEGER",
+                "quote_status": "TEXT",
+                "web_rule": "TEXT",
             }
             shadow_exists = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_review_shadow'"
@@ -417,35 +441,64 @@ class ApprovalInbox:
                 (datetime.now().date().isoformat(), reason),
             )
 
+    def count_web_read(self, tool: str, started_at: float, executed: bool) -> None:
+        """Count builtin dispatches, including calls that never needed an approval. No request data."""
+        if tool not in WEB_READS:
+            return
+        from .jobs.calendar import local_timezone_name, zone
+
+        day = datetime.fromtimestamp(started_at, zone(local_timezone_name())).date().isoformat()
+        with self._connection() as db:
+            db.execute(
+                "INSERT INTO review_web_activity(day,tool,attempted,executed) VALUES (?,?,1,?) "
+                "ON CONFLICT(day,tool) DO UPDATE SET attempted=attempted+1, executed=executed+excluded.executed",
+                (day, tool, int(executed)),
+            )
+
     def start_shadow_review(self, request_id: str, created_at: str, tool: str, *,
                             rule_verdict: str, hard_floor_kind: str | None, prompt_version: str,
                             snippet_metadata: str, redaction_counts: str, input_chars: int,
                             mode: str = "shadow", unseen_code: bool = False, unseen_named: str = "",
-                            unseen_terms: str = "[]", local_reasons: tuple[str, ...] = ()) -> bool:
+                            unseen_terms: str = "[]", local_reasons: tuple[str, ...] = (), turn_origin: str = "") -> bool:
         """Reserve a review once, without rewriting the human approval row."""
         with self._connection() as db:
             cursor = db.execute(
                 "INSERT OR IGNORE INTO auto_review_shadow (request_id, created_at, tool, rule_verdict, "
                 "hard_floor_kind, prompt_version, snippet_metadata, redaction_counts, input_chars, mode, "
-                "unseen_code, unseen_named, unseen_terms, local_reasons) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "unseen_code, unseen_named, unseen_terms, local_reasons, turn_origin) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (request_id, created_at, tool, rule_verdict, hard_floor_kind, prompt_version,
                  snippet_metadata, redaction_counts, input_chars, mode, int(unseen_code), unseen_named, unseen_terms,
-                 json.dumps(sorted(REVIEW_REASONS.intersection(local_reasons)))),
+                 json.dumps(sorted(REVIEW_REASONS.intersection(local_reasons))),
+                 turn_origin if turn_origin in TURN_ORIGINS else None),
             )
             return cursor.rowcount == 1
 
     def finish_shadow_review(self, request_id: str, outcome: Mapping[str, Any]) -> None:
-        if outcome.get("policy_version"):
-            outcome = {**outcome, "quote": None}
+        """Categories only: neither the reviewer's words nor the ones it quoted are kept. Rows from before keep theirs."""
+        def known(field: str, values) -> str | None:
+            value = outcome.get(field)
+            return value if isinstance(value, str) and value in values else None
+
+        outcome = {
+            **outcome, "quote": None, "reason": known("reason", {"reviewer_unavailable"}),
+            "reason_code": known("reason_code", {*DENIAL_REASONS, UNSPECIFIED_REASON}),
+            "quote_status": known("quote_status", QUOTE_STATUSES),
+            "web_rule": known("web_rule", WEB_RULE_RESULTS),
+        }
         fields = ("matched_policy", "policy_version", "deny_rule_id", "review_provider", "review_protocol", "review_purpose", "consent_generation", "review_destination_id", "model_id", "model_decision", "reason", "quote", "quote_verified", "risk_tags", "final_verdict",
                   "skip_reason", "error", "finish_reason", "latency_ms", "input_tokens", "output_tokens", "reasoning_tokens", "cost_usd",
-                  "retry_count", "sent_at", "applied", "card_reason", "sampled")
-        defaults: dict[str, Any] = {"matched_policy": "[]", "quote_verified": False, "risk_tags": "[]", "retry_count": 0, "sampled": 0}
+                  "retry_count", "sent_at", "applied", "card_reason", "sampled", "reason_code", "handoff_attached", "quote_status",
+                  "web_rule")
+        defaults: dict[str, Any] = {"matched_policy": "[]", "quote_verified": False, "risk_tags": "[]", "retry_count": 0, "sampled": 0,
+                                    "handoff_attached": False}
         with self._connection() as db:
             db.execute(
-                f"UPDATE auto_review_shadow SET {', '.join(field + '=?' for field in fields)}, prompt_version=COALESCE(?,prompt_version), completed_at=? "
+                f"UPDATE auto_review_shadow SET {', '.join(field + '=?' for field in fields)}, prompt_version=COALESCE(?,prompt_version), "
+                "input_chars=COALESCE(?,input_chars), completed_at=? "
                 "WHERE request_id=? AND completed_at IS NULL",
-                (*[outcome.get(field, defaults.get(field)) for field in fields], outcome.get("prompt_version"), _now(), request_id),
+                (*[outcome.get(field, defaults.get(field)) for field in fields], outcome.get("prompt_version"),
+                 outcome.get("input_chars"), _now(), request_id),
             )
 
     def _lease(self) -> InstanceLock:
@@ -584,6 +637,20 @@ class ApprovalInbox:
                 return None
             return self._transition_pending(db, request_id, self.owner_id, self._owner_lock.file_identity(),
                                             state, "" if timeout else normalized, "timer" if timeout else source)
+
+    def record_grant_scope(self, request_id: str, scope: str) -> str | None:
+        """The user's choice is immutable. Record what the ledger actually saved separately."""
+        if scope not in {"always", "session"}:
+            raise ValueError("Unknown standing approval outcome")
+        with self._lock, self._connection() as db:
+            if self._owner_lock is None:
+                return None
+            row = db.execute("""UPDATE approval_requests SET grant_scope=?
+                                 WHERE request_id=? AND owner_instance_id=? AND owner_file_id=?
+                                 AND state='approved' AND decision='always' AND grant_scope IS NULL
+                                 RETURNING session_id""",
+                             (scope, request_id, self.owner_id, self._owner_lock.file_identity())).fetchone()
+            return row["session_id"] if row else None
 
     def rule_eligible(self, grant_key: str) -> bool:
         """Whether the person approved this kind of request often enough, on separate days, and never refused it."""

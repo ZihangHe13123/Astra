@@ -15,19 +15,29 @@ function doing(tool: string): string {
   return name && /^\p{Script=Han}/u.test(name) ? `正在${name}` : `正在调用 ${name ?? tool}`;
 }
 
-export function DelegateSummary({ delegates, teams, open }: { delegates: Record<string, DelegateView>; teams?: Record<string, AgentTeamView>; open: () => void }) {
+/** The subagents at work, for as long as they are. Finished ones are on the subagent page: a conversation that
+ * never ends would otherwise keep its last delegation above the composer for good. `line`: the personal thread's
+ * one row, like the work it hands to other conversations. */
+export function DelegateSummary({ delegates, teams, open, line }: { delegates: Record<string, DelegateView>; teams?: Record<string, AgentTeamView>; open: () => void; line?: boolean }) {
   const items = orderedDelegates(delegates);
-  if (!items.length) return null;
-  const active = items.filter(delegateActive);
-  const visible = (active.length ? active : items).slice(0, 3);
+  const visible = items.filter(delegateActive).slice(0, 3);
   // The count is the subagent page's: a team member still starting is going on too.
   const going = subagentGroups(delegates, teams || {}).active;
   const { wording } = useTheme();
-  return <button className={`work-card delegate-summary${going ? " live" : ""}`} data-testid="delegate-summary" onClick={open}>
-    <span className="card-head"><span className="card-title">{going > 0 && <i className="card-dot" aria-hidden="true"/>}{wording.subagents}<b>{items.length}</b></span>
-      <span className="card-note">{going ? `${going} 项进行中` : "最近委派"}<ChevronRight size={13}/></span></span>
+  if (!going || !items.length) return null;
+  if (line) {
+    // The row names one that is running before one still waiting for its turn.
+    const first = items.find(d => d.status === "running") || visible[0];
+    return <div className="managed-row" data-testid="delegate-summary"><div className="managed-head">
+      <i className={`status-dot ${first?.status || "running"}`} aria-hidden="true"/>
+      <span className="delegate-line" title={first?.goal}>{going > 1 ? `${going} 个子代理在干活` : "子代理在干活"}{first && `：${first.goal}`}</span>
+      <button className="text-button small" aria-label="查看子代理" onClick={open}>查看<ChevronRight size={13}/></button></div></div>;
+  }
+  return <button className="work-card delegate-summary live" data-testid="delegate-summary" onClick={open}>
+    <span className="card-head"><span className="card-title"><i className="card-dot" aria-hidden="true"/>{wording.subagents}<b>{items.length}</b></span>
+      <span className="card-note">{going} 项进行中<ChevronRight size={13}/></span></span>
     {visible.map(d => <span className="card-row delegate-brief" key={d.process_id}><span className={`status-dot ${d.status}`}/><span title={d.goal}>{d.goal}</span><small>{delegateStatusLabel(d.status)}{d.status === "running" && d.current_tool ? ` · ${toolLabel(d.current_tool)}` : ""}</small></span>)}
-    {going > visible.filter(delegateActive).length && <span className="card-row muted small">另有 {going - visible.filter(delegateActive).length} 项进行中</span>}
+    {going > visible.length && <span className="card-row muted small">另有 {going - visible.length} 项进行中</span>}
   </button>;
 }
 

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from agent.sandbox.local import LocalSandbox, _TimeLimitExceeded
 from agent.sandbox.native import NativeSandbox, run_owned_job
+from agent.sandbox.native_git import identity_environment
 from agent.sandbox.native_probe import scratch_directory
 
 from . import host_execution
@@ -88,12 +89,14 @@ class HostOnce(LocalSandbox):
             raise HardlineDenied("Missing the one-time host launch channel")
         checked = await asyncio.to_thread(host_execution.recheck, self, kind, source, environment, consume=False)
         executable = checked.executable or source
+        git_env = await asyncio.to_thread(identity_environment, Path(self.workdir), self.scratch)
         if self.origin_policy.backend == "wsl2-bwrap":
             from agent.sandbox.native_windows_host import run_once
 
             with checked.pin_native_scripts():
                 exit_code, stdout, stderr, expired = await run_once(
-                    self, kind, executable, on_output, authorize=lambda: self._checked_host(kind, source, environment)
+                    self, kind, executable, on_output, authorize=lambda: self._checked_host(kind, source, environment),
+                    extra_env=git_env,
                 )
         elif self.origin_policy.backend == "bwrap":
             from agent.sandbox import native_linux
@@ -105,6 +108,7 @@ class HostOnce(LocalSandbox):
                 executable,
                 on_output,
                 host_scratch=self.scratch,
+                extra_env=git_env,
                 authorize=lambda: self._checked_host(kind, source, environment),
             )
         else:
@@ -121,6 +125,7 @@ class HostOnce(LocalSandbox):
                 executable.encode() if kind == "python" else b"",
                 on_output,
                 authorize=lambda: self._checked_host(kind, source, environment),
+                extra_env=git_env,
             )
         if expired:
             return self._time_limit_result(_TimeLimitExceeded(stdout, stderr))

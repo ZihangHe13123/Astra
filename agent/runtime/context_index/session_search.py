@@ -21,7 +21,7 @@ from .retrieval_config import Fusion, RetrievalConfig, apply_retrieval_overrides
 from .selection import fuse_candidates, fusion_path, merge_source_hits, score_candidate
 from .semantic_reader import SemanticReader
 from .session_source import SessionRecommendationSource, _IncompatibleSchema, _prepare_rows, _validate_schema
-from .sqlite_reader import ReadDeadlineExceeded, database_error_category, open_readonly, remaining_read_ms, set_read_window
+from .sqlite_reader import ReadDeadlineExceeded, database_error_category, open_readonly, remaining_read_ms, set_plan_window
 from .workspace import WorkspaceIdentity
 
 PREFIX = "ASTRA_SESSION_SEARCH_"
@@ -83,7 +83,7 @@ def _validate_sessions(
     candidates = []
     first = None
     with open_readonly(path, remaining_read_ms(deadline)) as db:
-        set_read_window(db, plan.cutoff, plan.time_start, plan.time_end)
+        set_plan_window(db, plan)
         columns = _validate_schema(db)
         first = db.execute(
             "SELECT m.timestamp FROM messages AS m JOIN sessions AS s ON s.id=m.session_id "
@@ -112,7 +112,7 @@ def _validate_sessions(
                 if perf_counter() >= deadline:
                     break
                 score, revision = versions[str(item.locator.secondary)]
-                if item.revision == revision and lexical.matches_anchors(item.private_text, semantic=True):
+                if item.revision == revision and lexical.matches_anchors(item.private_text):
                     candidates.append(replace(item, native_query_rank=-score,
                                               channel_ranks=(("session-vector", len(candidates) + 1),)))
     return tuple(candidates), float(first[0]) if first else None
@@ -156,7 +156,7 @@ def _read_vectors(
                                                   limit=POOL_LIMIT, all_scores=config.fusion == "score", deadline=deadline)
         lexical = LexicalQuery.from_text(plan.query, use_switches=True)
         candidates, first = _validate_sessions(path, scan, plan, workspace, lexical, source_type, hide, deadline)
-        incomplete = (first is not None and scan.oldest is not None and scan.oldest - max(plan.time_start, first) > 86400)
+        incomplete = (first is not None and scan.oldest is not None and scan.oldest - max(plan.time_start if plan.window_only else 0.0, first) > 86400)
         return VectorRead(SourceResult("available", relevance=candidates, vector_scores=scan.scores),
                           scanned=scan.scanned, complete=scan.complete, coverage_start=scan.oldest,
                           incomplete_coverage=incomplete, kept=len(scan.hits))
@@ -200,7 +200,7 @@ def lookup_sessions(
     try:
         words = reader.search(plan, workspace, source_type, hide, deadline=until, limit=POOL_LIMIT,
                               minimum=1 if relaxed else None, lexical=relaxed_words)
-        if not relaxed and not words.relevance:
+        if not relaxed and not any(plan.contains(item.timestamp) for item in words.relevance):
             relaxed = True
             words = reader.search(plan, workspace, source_type, hide, deadline=until, limit=POOL_LIMIT, minimum=1)
     except FileNotFoundError:
@@ -226,7 +226,7 @@ def lookup_sessions(
             score, passed = score_candidate(candidate, merged, weighted, config, fusion)
             if passed:
                 ranked.append((score, candidate))
-        ranked.sort(key=lambda pair: (-pair[0], pair[1].identity))
+        ranked.sort(key=lambda pair: (not plan.contains(pair[1].timestamp), -pair[0], pair[1].identity))
     lookup = SessionLookup(mode, config, words, lexical_ms, len(words.relevance), relaxed, vector,
                            tuple(item for _, item in ranked), fusion)
     if observer := session_search_observer.get():

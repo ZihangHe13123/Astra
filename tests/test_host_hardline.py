@@ -945,6 +945,48 @@ def test_native_and_foreign_operator_positions_use_namespace_specific_roots(tmp_
         assert not shell_effects(safe, inspect_shell(safe, dialect), space, HostPaths(root), host.process_guard).notices
 
 
+@pytest.mark.parametrize("source", [
+    "rm -rf ~", "echo a | xargs rm -rf /", "nohup rm -rf /", "nice -n 5 rm -rf /", "sudo rm -rf /",
+    "XARGS.EXE rm -rf /", "xargs nohup rm -rf /",
+])
+def test_linux_tools_in_the_windows_shell_keep_the_same_floor(tmp_path, monkeypatch, source):
+    # Without WSL these commands run in cmd.exe, where Git for Windows can provide the tools.
+    from agent.runtime.shell_hardline import HostPaths, shell_effects
+    from agent.runtime.shell_parse import inspect_shell
+    from agent.runtime.shell_scripts import ScriptWorkspace
+
+    _, host, root, _ = install(tmp_path, monkeypatch)
+    space = ScriptWorkspace.host(root, root)
+    with pytest.raises(HardlineDenied, match="system or home directory"):
+        shell_effects(source, inspect_shell(source, "cmd"), space, HostPaths(root), host.process_guard)
+    for safe in ("rm notes.txt", "echo a | xargs grep b", "nohup python run.py"):
+        assert not shell_effects(safe, inspect_shell(safe, "cmd"), space, HostPaths(root), host.process_guard).notices
+
+
+@pytest.mark.parametrize(("source", "denied"), [
+    ("rm -rf /c/Windows", True), ("rm -rf /c", True), ("chmod -R 777 /C/Users", True),
+    ("rm -rf /c/project/build", False), ("rm -rf /cache", False),
+])
+def test_git_for_windows_drive_paths_are_read_as_drives(tmp_path, monkeypatch, source, denied):
+    from pathlib import PureWindowsPath
+    from agent.runtime.shell_hardline import HostPaths, shell_effects
+    from agent.runtime.shell_parse import inspect_shell
+    from agent.runtime.shell_scripts import ScriptWorkspace
+
+    _, host, root, _ = install(tmp_path, monkeypatch)
+    mount = PureWindowsPath("C:/project")
+    space = ScriptWorkspace(root, mount, mount)
+
+    def check():
+        return shell_effects(source, inspect_shell(source, "cmd"), space, HostPaths(root), host.process_guard)
+
+    if denied:
+        with pytest.raises(HardlineDenied, match="system or home directory"):
+            check()
+    else:
+        assert not check().notices
+
+
 def test_changed_kernel_definition_stops_before_supervisor_and_output(tmp_path, monkeypatch):
     import hashlib
     import nbformat

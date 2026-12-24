@@ -14,12 +14,23 @@ import { rehypeMaskSecrets, SECRET_TAG, SecretReveal, SecretValue } from "./secr
 
 function InlineImage({ src, alt, runtime, base }: { src?: string; alt?: string; runtime?: string; base?: string }) {
   const [url, setURL] = useState<string>();
+  const remote = src && /^https:\/\//i.test(src);
   useEffect(() => {
+    if (remote) return;
     let live = true; setURL(undefined);
-    if (src && /^https:\/\//i.test(src)) setURL(src);
-    else if (src && runtime) void window.astra.file(runtime, resolveAgainst(base, src), "preview").then(value => { if (live) setURL(value.data); }).catch(() => {});
+    if (src && runtime) void window.astra.file(runtime, resolveAgainst(base, src), "preview").then(value => { if (live) setURL(value.data); }).catch(() => {});
     return () => { live = false; };
-  }, [src, runtime, base]);
+  }, [src, runtime, base, remote]);
+  if (remote && src && url !== src) {
+    let host: string;
+    try { host = new URL(src).hostname; }
+    catch { return <span className="muted">{alt || "图片预览不可用"}</span>; }
+    return <button type="button" onClick={event => {
+      event.preventDefault();
+      event.stopPropagation();
+      setURL(src);
+    }}>加载图片 · {alt || "图片"} · {host}</button>;
+  }
   return url ? <img src={url} alt={alt || "图片"} loading="lazy"/> : <span className="muted">{alt || "图片预览不可用"}</span>;
 }
 
@@ -42,7 +53,7 @@ export const Markdown = memo(function Markdown({ text, runtime, fail, base, mask
   const rendered = useMemo(() => normalizeMathMarkdown(text), [text]);
   const components = useMemo(() => ({
     img: ({ src, alt }: { src?: string; alt?: string }) => disableImages
-      ? <span className="muted">{alt || "图片"}</span> : <InlineImage src={src} alt={alt} runtime={runtime} base={base}/>,
+      ? <span className="muted">{alt || "图片"}</span> : <InlineImage key={src} src={src} alt={alt} runtime={runtime} base={base}/>,
     a: ({ href, children }: React.ComponentProps<"a">) => <a href={href} onClick={event => { event.preventDefault(); if (!href || href.startsWith("#")) return;
       if (/^https?:\/\//i.test(href)) void window.astra.openExternal(href).catch(fail);
       else if (runtime) void window.astra.file(runtime, resolveAgainst(base, href), "open").catch(fail);

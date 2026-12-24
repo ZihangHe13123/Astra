@@ -521,7 +521,12 @@ def register_memory_tools(
                 store.note_memory_use([record.record_id for record in pages])
         if not records and not extra:
             vector_note = ""
-            if lookup.vector is not None and lookup.vector.status != "available":
+            if lookup.vector is not None and lookup.vector.status == "absent":
+                vector_note = (
+                    "Memory search matches words here, not meaning: also try synonyms, the other language, "
+                    "or a broader word."
+                )
+            elif lookup.vector is not None and lookup.vector.status != "available":
                 vector_note = "This search used only words because the vector search was unavailable."
                 if lookup.vector.result.error_category == "dependency_unavailable":
                     vector_note += " Check the embedding dependencies, including NumPy, in Astra's Python environment."
@@ -844,7 +849,7 @@ def register_memory_tools(
                     "type": "string",
                     "description": (
                         "search: what the memory would mention, such as a name, place or topic; a relative date "
-                        "such as 上周 or last month limits it to when the memory was last confirmed."
+                        "such as 上周 or last month lists the memories last confirmed then first."
                     ),
                 },
                 "memory_id": {

@@ -133,7 +133,7 @@ def _evidence(op: dict, rows: dict[int, dict], new_ids: set[int]) -> list[dict]:
 def _change(op: dict, item: dict, evidence: list[dict], now: float, tz: tzinfo, quiet: dict | None) -> tuple[dict, list[str]]:
     if item["state"] == "firing":
         raise Rejected("busy")
-    values = {"what": _text(op.get("what", item["what"]))}
+    values: dict[str, object] = {"what": _text(op.get("what", item["what"]))}
     if item["kind"] == "followup":
         fields, adjustments = _research_fields(op, now, tz, quiet, adding=False)
         if "window_from" in fields:
@@ -142,15 +142,24 @@ def _change(op: dict, item: dict, evidence: list[dict], now: float, tz: tzinfo, 
     at, all_day = (_event(op["event_at"], now, tz) if "event_at" in op
                    else (item["event_at"], bool(item["all_day"])))
     changed = (at, all_day) != (item["event_at"], bool(item["all_day"]))
-    plan, adjustments = {}, []
-    if "plan" in op or changed:
+    if changed:
+        values.update(event_at=at, all_day=all_day)
         previous_plan = {"at": datetime.fromtimestamp(item["plan_at"], tz).strftime("%Y-%m-%d %H:%M"),
                          "how": item["plan_how"]}
-        plan, adjustments = _plan(op.get("plan", previous_plan), now, at, all_day, tz, quiet)
-    if changed:
-        return {**values, **plan, "event_at": at, "all_day": all_day, "evidence": evidence,
-                "state": "open", "mentioned_at": None, "mentioned_place": "", "job_id": ""}, adjustments
-    return values, []
+        proposed = op.get("plan", previous_plan)
+    else:
+        if "plan" not in op:
+            return values, []
+        proposed = op["plan"]
+        if not isinstance(proposed, dict):
+            raise Rejected("bad_plan")
+        plan_at, _ = _instant(proposed.get("at"), tz, plan=True)
+        # A repeated past plan must not be moved forward by the late-plan adjustment.
+        if plan_at // 60 == item["plan_at"] // 60 and proposed.get("how") == item["plan_how"]:
+            return values, []
+    plan, adjustments = _plan(proposed, now, at, all_day, tz, quiet)
+    return {**values, **plan, "evidence": evidence,
+            "state": "open", "mentioned_at": None, "mentioned_place": "", "job_id": ""}, adjustments
 
 
 def apply_decisions(store: FollowupStore, db: JobConnection, reply: dict, *, rows: dict[int, dict],

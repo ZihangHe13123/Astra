@@ -207,7 +207,7 @@ def test_router_hides_only_a_reported_write_and_restores_it(
     workdir = tmp_path / "work"
     workdir.mkdir()
     monkeypatch.setenv("SANDBOX_WORKDIR", str(workdir))
-    message = ChannelMessage("weixin", OWNER, OWNER, REQUEST)
+    message = ChannelMessage("weixin", OWNER, OWNER, REQUEST, local_tools=True)
 
     async def scenario():
         agent = _SearchingChannelAgent(registry, end)

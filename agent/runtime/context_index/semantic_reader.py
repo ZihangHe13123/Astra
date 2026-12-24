@@ -20,7 +20,7 @@ from .session_source import (
     SessionRecommendationSource, _IncompatibleSchema, _eligible_rows, _validate_schema,
     content_fingerprint, session_revision,
 )
-from .sqlite_reader import database_error_category, observe_stage, open_readonly, remaining_read_ms, set_read_window
+from .sqlite_reader import database_error_category, observe_stage, open_readonly, remaining_read_ms, set_plan_window
 from .vector_index import default_vectors_db_path, vector_search
 from .retrieval_config import RetrievalConfig, resolve_retrieval_config
 from .workspace import WorkspaceIdentity
@@ -99,9 +99,9 @@ class SemanticReader:
                     return SourceResult(reason)
             if config.fusion == "score":
                 vector_scores = {}
-            # Drop out-of-window vectors before top-k; later canonical checks also
+            # Drop out-of-bounds vectors before top-k; later canonical checks also
             # reject changed/deleted evidence, and do not spend the result quota.
-            indices = [i for i in kind_indices if plan.contains(rows[i][2]) and rows[i][3] <= plan.cutoff]
+            indices = [i for i in kind_indices if plan.allows(rows[i][2]) and rows[i][3] <= plan.cutoff]
             if not indices:
                 return SourceResult("available", vector_scores=vector_scores)
             with observe_stage(stages, "search"):
@@ -114,7 +114,9 @@ class SemanticReader:
                                      include_nonpositive=vector_scores is not None)
                 if vector_scores is not None:
                     vector_scores.update((key, (metadata[key], similarity)) for key, similarity in hits)
-            hits = [(key, score) for key, score in hits if score >= config.minimum_similarity]
+            times = {rows[i][0]: rows[i][2] for i in indices}
+            hits = sorted(((key, score) for key, score in hits if score >= config.minimum_similarity),
+                          key=lambda hit: not plan.contains(times[hit[0]]))
             lexical = LexicalQuery.from_text(plan.query, use_switches=True)
             if exclude_original:
                 active = active | {content_fingerprint(plan.original)}
@@ -146,7 +148,7 @@ class SemanticReader:
         reader = SessionRecommendationSource(path)
         candidates = []
         with open_readonly(path, deadline_ms=60) as db:
-            set_read_window(db, plan.cutoff, plan.time_start, plan.time_end, message_id=plan.message_id)
+            set_plan_window(db, plan)
             columns = _validate_schema(db)
             current = reader._resolve_current_session_id(db, session_id, has_source_session_key="source_session_key" in columns) or ""
             current_id = reader._current_message_id(db, current, content_fingerprint(plan.original))
@@ -166,7 +168,7 @@ class SemanticReader:
                     if row is None:
                         continue
                     revision = session_revision(row["session_id"], row["id"], row["role"], row["content"], row["timestamp"])
-                    if revision != revisions[key] or not lexical.matches_anchors(str(row["content"]), semantic=True):
+                    if revision != revisions[key] or not lexical.matches_anchors(str(row["content"])):
                         continue
                     prepared = _eligible_rows([row], workspace, current, current_id, active, relevance=True)
                     for item in reader._candidates(prepared, workspace):
@@ -200,10 +202,10 @@ class SemanticReader:
                     ):
                         continue
                     timestamp = _epoch(row["last_confirmed_at"])
-                    if not plan.contains(timestamp) or _epoch(row["created_at"]) > plan.cutoff:
+                    if not plan.allows(timestamp) or _epoch(row["created_at"]) > plan.cutoff:
                         continue
                     content = str(row["content"])
-                    if content_fingerprint(content) in active or not lexical.matches_anchors(content, semantic=True):
+                    if content_fingerprint(content) in active or not lexical.matches_anchors(content):
                         continue
                     page_metadata = json.loads(row["metadata_json"]) if pages_only else None
                     candidates.append(RecommendationCandidate(

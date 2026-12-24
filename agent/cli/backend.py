@@ -99,7 +99,9 @@ from agent.runtime.maintenance import RuntimeMaintenance, format_maintenance_rep
 from agent.runtime.task_store import (
     TaskStore,
 )
-from agent.runtime.approval_inbox import APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, ApprovalError, ApprovalInbox, ApprovalRecord
+from agent.runtime.approval_inbox import (
+    APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, WEB_READS, ApprovalError, ApprovalInbox, ApprovalRecord,
+)
 from agent.runtime.context import AgentContext, _valid_message_timestamp
 from agent.runtime.interrupted_batch import recover_tool_batch
 from agent.runtime.idle_compaction import IdleCompactor
@@ -122,8 +124,12 @@ from agent.runtime.jobs.store import note_interaction
 from agent.runtime.jobs.thread import thread_recorder
 from agent.runtime.session_wakeup import SessionWakeups, visible_wakeup_history, wakeup_prompt
 from agent.runtime.browser_control_transport import set_owner_label_provider
-from agent.runtime.peer_link import (HEARTBEAT_SECONDS, PERSONAL_PEER_NAME, TAKEN_OVER, PeerError, PeerLink,
-                                     default_name, fallback_name, incoming_prompt)
+from agent.runtime.peer_link import (FAILED_START_RETRY_SECONDS, HEARTBEAT_SECONDS, PERSONAL_PEER_NAME, TAKEN_OVER,
+                                     LostTasks, PeerError, PeerLink, default_name, fallback_name, handed_background,
+                                     incoming_prompt, turn_stopped)
+from agent.runtime.tools.peers import register_peer_tools
+from agent.runtime.tools.work_items import register_work_items_tool
+from agent.runtime.work_items import WorkItemError, WorkItems
 from agent.runtime.tools.web import register_web_tools, create_browser_extract_fn, create_browser_status_fn
 from agent.runtime.tools.workspace import register_workspace_tools
 from agent.runtime.tools.image import register_image_tools, select_vision_tiles_from_holder
@@ -147,6 +153,7 @@ from agent.runtime.session_recall import SessionRecall as _SessionRecall
 from agent.runtime.session_recall import TurnMessages, configured_session_recall_path
 from agent.runtime.session_recall import hide_turn_messages, restore_turn_messages, turn_messages
 from agent.runtime.memory_proposals import ConsolidationScheduler
+from agent.runtime.wiki.history import DELIVERED
 from agent.runtime.wiki.writer import WikiScheduler
 from agent.runtime.skill_review_idle import SkillReviewScheduler
 from agent.runtime.learning import LearningStore
@@ -228,7 +235,7 @@ from agent.channels import ChannelManager, load_channels_config
 from agent.channels.base import ChannelMessage
 from agent.channels.manager import is_address_in_use
 from agent.channels.job_push import weixin_job_push
-from agent.channels.router import AgentChannelRouter, active_channel, active_channel_message
+from agent.channels.router import AgentChannelRouter, active_channel, active_channel_message, channel_turn_notices
 from agent.channels import approvals as channel_approvals
 from agent.channels.approvals import ChatApprovalOutcome, await_chat_approval
 from agent.cli.channel_models import ChannelModels
@@ -482,7 +489,7 @@ def _build_session_list_event(
 async def _handle_conclave(c: str, _send, agent) -> None:
     """Handle /conclave slash command with auto-saved config."""
     from agent.runtime.conclave.config import ConclaveConfig
-    from agent.runtime.conclave.core import INTENT_ROUTES, Conclave, unique_source_count
+    from agent.runtime.conclave.core import Conclave, unique_source_count
     parts = c.split(maxsplit=2)
     cmd = parts[1] if len(parts) > 1 else ""
     rest = parts[2] if len(parts) > 2 else ""
@@ -560,8 +567,7 @@ async def _handle_conclave(c: str, _send, agent) -> None:
             total_sources = unique_source_count(r.findings)
             lo = [r.synthesis.rstrip(), "", "---"]
             lo.append(
-                f"*{INTENT_ROUTES.get(r.intent,('全面',[]))[0]} · "
-                f"{len(r.experts_selected)} 位专家 · {total_sources} 条来源 · "
+                f"*{len(r.experts_selected)} 位专家 · {total_sources} 条来源 · "
                 f"{r.duration_ms/1000:.1f}s*"
             )
             _send({"type":"tool_result","name":"conclave","output":"\n".join(lo),"error":"","code":""})
@@ -753,9 +759,11 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
     # touching provider /models endpoints. Opening the model menu performs the
     # live discovery, so a sleeping LAN provider cannot hold up the first frame.
     catalog = configured_model_catalog()
-    selected = read_selected_model()
+    # A conversation opened for a task may have been given a model of its own; the user's choice stays as it is.
+    task_entry = catalog.resolve_persisted(os.getenv("ASTRA_SESSION_MODEL"))
     startup_entry = (
-        catalog.resolve_persisted(selected)
+        task_entry
+        or catalog.resolve_persisted(read_selected_model())
         or catalog.resolve(os.getenv("LLM_MODEL", ""))
         or (catalog.entries[0] if catalog.entries else None)
     )
@@ -773,7 +781,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
     api_key = startup_profile.api_key()
     if not api_key and (is_local_url(startup_base_url) or not startup_profile.api_key_env):
         api_key = "local"
-    if not api_key:
+    # The desktop shows this state above the message box, with a button; there it is no failed request.
+    if not api_key and os.getenv("ASTRA_UI_SURFACE") != "gui":
         _send({"type": "error", "message": "No provider connected. Use /connect to choose a provider and model."})
 
     llm_config = LLMConfig(
@@ -1007,7 +1016,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
     conversations = ConversationOpener(_send) if personal_thread else None
     if personal_thread:
         # Handing work to projects and keeping jobs are what this thread is for (specs/tool-disclosure.md §4.7).
-        tools.add_core_tools({"jobs", "peer_send"})
+        tools.add_core_tools({"jobs", "peer_list", "peer_send", "peer_task_update", "work_items"})
     # The desktop's answers to what this backend asked it for, by answer type.
     desktop_answers = {"page_snapshot_response": page_snapshots.resolve,
                        **({"open_conversation_response": conversations.resolve} if conversations else {})}
@@ -1250,6 +1259,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         manager = channel_manager_holder.get("manager")
         adapter = manager.weixin() if manager is not None else None
         place = weixin_turn_place(message, adapter.owner() or "") if adapter is not None else ""
+        auto_authorization.review_turn.set(auto_authorization.ReviewTurn(
+            "person" if place else "other", scope=(context.session_path, context.branch_id)))
         if place:
             remember_human_message(context, message.text)
             personal_messages.accept("weixin", message.text)
@@ -1281,21 +1292,43 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         safety_paths = (shadow_reviewer.settings_path, shadow_reviewer.inbox.path, *tools.safety_config_paths)
         if env_file:
             safety_paths += (Path(env_file).expanduser(),)
-        from agent.runtime.review_sources import current_context
+        from agent.runtime.review_sources import WorkerHistory, current_context
         executing = current_context()
         visible_scope = (context.session_path, context.branch_id) if context and context.session_path else None
         scope = request.get("_review_scope") or (visible_scope if executing is None or executing is context else None)
         messages = tuple(latest_human_messages.get(scope, ())) if scope is not None else ()
         execution_context = executing or (context if scope == visible_scope else None)
+        turn = auto_authorization.review_turn.get()
+        if turn is not None and turn.scope != scope:
+            turn = None  # another conversation's call: a chat's reply, or a branch this turn did not start on
         evidence = shadow_reviewer.prepare(request, execution_context, arguments=args, candidate_arguments=candidate,
                                            state_dir=state_dir(), latest_user_message=messages[-1] if messages else "",
                                            earlier_user_messages=messages[:-1],
-                                           auto_generation=generation, approval_epoch=tools.approval_generation, safety_paths=safety_paths)
-        return auto_authorization.ScopedReview(scope, evidence) if evidence is not None else None
+                                           auto_generation=generation, approval_epoch=tools.approval_generation,
+                                           safety_paths=safety_paths, turn=turn)
+        command = str(args.get("command") or "") if tool.name in {"execute_shell", "bash"} else ""
+        return (auto_authorization.ScopedReview(scope, evidence, turn, isinstance(executing, WorkerHistory), command,
+                                                tool.public_web_read)
+                if evidence is not None else None)
+
+    async def handed_advice(captured: object) -> str:
+        """For a denied call in work another session gave: how its result reaches the person, if that is so."""
+        if not isinstance(captured, auto_authorization.ScopedReview):
+            return ""
+        turn = captured.turn
+        if turn is None or turn.origin != "peer_task":
+            return ""
+        open_task = False
+        if not captured.worker and peer_link is not None and tools.get("peer_task_update") is not None:
+            try:
+                open_task = await routine_io(peer_link.can_report, turn.task_id)
+            except Exception:
+                logger.warning("could not read the state of the task this turn works on")
+        return auto_authorization.handed_advice(turn, worker=captured.worker, open_task=open_task)
 
     async def apply_trial(persisted: ApprovalRecord, request: dict, future: asyncio.Future[str],
                           evidence: ReviewInput, generation: int, scope: auto_authorization.Scope | None,
-                          *, no_card: bool, read_fallback: bool) -> str | None:
+                          *, no_card: bool, read_fallback: bool, captured: object = None) -> str | None:
         """Resolve an automatic decision or return the reason for a human approval card."""
         reviewer = shadow_reviewer
         if reviewer is None:
@@ -1314,11 +1347,21 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         switch: asyncio.Future[ApprovalTier] | None = None
         action = auto_authorization.Decision("review")
         prediction: dict[str, Any] = {}
+        handed = ""
+        git_tools: tuple[str, ...] = ()
 
         def committed_denial() -> ApprovalError:
             count = auto_denials.reject(scope, evidence.call_fingerprint)
             disposition.update(applied="auto_denied", card_reason=action.reason, sampled=False)
-            return ApprovalError("auto_review_denied", auto_authorization.denial_text(action.reason, prediction, count, evidence.local_reasons))
+            if isinstance(captured, auto_authorization.ScopedReview):
+                turn = captured.turn
+                if turn and turn.origin == "peer_task" and not turn.denial:
+                    turn.denial = auto_authorization.denial_details(action.reason, prediction, evidence.local_reasons)[0]
+            if action.reason == "risk_tag" and request.get("tool_name") in WEB_READS:
+                disposition["web_rule"] = auto_authorization.web_rule(
+                    evidence, prediction, built_in=getattr(captured, "public_web_read", False))
+            return ApprovalError("auto_review_denied", auto_authorization.denial_text(
+                action.reason, prediction, count, evidence.local_reasons, handed=handed, git_tools=git_tools))
 
         try:
             if permitted():
@@ -1359,8 +1402,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                                 prediction,
                                 model_decision=None,
                                 final_verdict=None,
-                                reason=None,
-                                quote=None,
+                                reason_code=None,
+                                quote_status=None,
                                 quote_verified=False,
                                 risk_tags="[]",
                             )
@@ -1369,6 +1412,11 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                             sample=lambda: sample_auto_allow(reviewer.settings_path),
                         )
 
+            if action.action == "deny":
+                handed = await handed_advice(captured)
+                if isinstance(captured, auto_authorization.ScopedReview) and captured.command:
+                    git_tools = tuple(name for name in auto_authorization.git_tools_for(captured.command)
+                                      if tools.get(name) is not None)
             # No await between this generation check and resolve_tool_approval registering the commit.
             # A live tier switch can wake waiting reviews, but cannot replace an approval already committing.
             trial_switches.pop(request_id, None)
@@ -1456,8 +1504,9 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         evidence: ReviewInput | None = None
         trial_generation = None
         no_card = read_fallback = False
+        snapshot: object = None
         if shadow_reviewer is not None:
-            captured = current_approval_snapshot(request_id)
+            captured = snapshot = current_approval_snapshot(request_id)
             if isinstance(captured, auto_authorization.ScopedReview):
                 scope, captured = captured.scope, captured.evidence
                 if scope:
@@ -1468,7 +1517,17 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                 trial_generation = evidence.auto_generation
             if trial_generation is None and tools.approval_tier == "auto":
                 trial_generation = tools.approval_generation
-                evidence = evidence or ReviewInput({})
+                if evidence is None:
+                    # A failed snapshot still belongs to its turn. Keep the refusal route only,
+                    # without reconstructing any authorization or outbound evidence.
+                    origin = auto_authorization.review_turn.get()
+                    if origin and origin.origin == "peer_task" and scope and origin.scope == scope:
+                        from agent.runtime.review_sources import WorkerHistory, current_context
+                        evidence = ReviewInput({}, turn_origin=origin.origin)
+                        snapshot = auto_authorization.ScopedReview(scope, evidence, origin,
+                                                                   isinstance(current_context(), WorkerHistory))
+                    else:
+                        evidence = ReviewInput({})
             if trial_generation is not None and evidence is not None:
                 no_card = auto_no_card(shadow_reviewer.settings_path)
                 if reuse_task_read(request, evidence, scope, no_card):
@@ -1479,7 +1538,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                     if channel_name:
                         message = active_channel_message.get()
                         manager = channel_manager_holder.get("manager")
-                        read_fallback = bool(message and not message.is_group and manager and manager.approver(channel_name))
+                        read_fallback = bool(message and message.local_tools and not message.is_group
+                                             and manager and manager.approver(channel_name))
                     else:
                         read_fallback = interactive_turn.get()
                     if read_fallback:
@@ -1524,7 +1584,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             card_reason = ""
             if evidence is not None and trial_generation is not None:
                 card_reason = await apply_trial(persisted, request, future, evidence, trial_generation, scope,
-                                                no_card=no_card, read_fallback=read_fallback)
+                                                no_card=no_card, read_fallback=read_fallback, captured=snapshot)
                 if card_reason is None:
                     decision = future.result()
                     if isinstance(decision, approval_time.TimedApprovalDecision) and decision.source == "auto_model":
@@ -1572,8 +1632,10 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             if channel_name:
                 # Chat and desktop answer the same owner. Only the owner may submit an expiry.
                 manager = channel_manager_holder.get("manager")
+                message = active_channel_message.get()
+                approver = manager.approver(channel_name) if manager and message and message.local_tools else None
                 return await await_chat_approval(
-                    manager.approver(channel_name) if manager is not None else None, active_channel_message.get(),
+                    approver, message,
                     request, future, lambda choice: resolve_tool_approval(request_id, choice, source=channel_name),
                     deadline=approval_deadlines.get(request_id), on_deadline=start_channel_clock if weixin else None,
                     timeout=channel_approvals.APPROVAL_SECONDS, outcome=outcome,
@@ -1605,10 +1667,29 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             pending_foreground_approvals.discard(request_id)
             pending_human_choices.pop(request_id, None)
 
+    async def grant_result(request_id: str, effective: str) -> None:
+        notice = "未能保存“以后都允许”规则，这次授权仅本会话有效。下次会话可能需要再次确认。" if effective == "session" else ""
+        context = agent_holder["agent"].context
+        session_id = Path(context.session_path).stem if context.session_path else ""
+        if notice and (notices := channel_turn_notices.get()) is not None:
+            notices.append(notice)
+        if approval_inbox is not None:
+            try:
+                original_session = await durable_io(approval_inbox.record_grant_scope, request_id, effective)
+                if original_session is None:
+                    return
+                session_id = original_session
+            except Exception:
+                logger.exception("grant scope audit unavailable request_id=%s", request_id)
+        _send({"type": "approval_grant_result", "request_id": request_id, "effective": effective,
+               "session_id": session_id, "message": notice})
+
     tools.set_approval_handler(request_tool_approval)
+    tools.grant_result_handler = grant_result
     tools.approval_snapshot_builder = capture_approval_snapshot
     if approval_inbox is not None:
         tools.local_check_counter = approval_inbox.count_local_check
+        tools.web_read_counter = approval_inbox.count_web_read
     # "以后都允许" rules the person adds from a card (settings.json), and when a card may offer one.
     tools.grants.rules = AllowRules(model_settings_path())
     if approval_inbox is not None:
@@ -1856,6 +1937,10 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
     except Exception:
         logger.exception("peer mailbox unavailable")
         peer_link = None
+    lost_tasks = LostTasks(peer_link) if peer_link is not None else None
+    # What the personal thread is pursuing, in the same file as the tasks it hands out.
+    work_items = WorkItems(peer_link.path) if personal_thread and peer_link is not None else None
+    shown_items: dict = {}
     peer_clock = {"heartbeat": 0.0, "inbox": 0.0}
     peer_lock = asyncio.Lock()  # identity changes and claim/release share one owner
 
@@ -1887,13 +1972,19 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         first = _first_request(agent.context.messages)
         # Other sessions see the personal thread by that name: their banner and notices say who manages them.
         name = PERSONAL_PEER_NAME if personal_thread and session == "personal" else default_name(first, session)
-        await durable_io(peer_link.join, session, name, workspace=os.getcwd())
+        peer_link.model = _task_model()
+        await durable_io(peer_link.join, session, name, workspace=os.getcwd(),
+                         conversation=Path(agent.context.session_path).stem)
         peer_clock.update(heartbeat=time.monotonic(), inbox=0.0)
         await _peer_snapshot()
 
-    def _peer_event(direction: str, peer: str, task_id: str, state: str, text: str) -> None:
+    def _task_model() -> str:
+        """The model this conversation was opened with for a task, while it is still on it."""
+        return task_entry.key if task_entry is not None and current_model_key == task_entry.key else ""
+
+    def _peer_event(direction: str, peer: str, task_id: str, state: str, text: str, note: str = "") -> None:
         _send({"type": "peer_message", "direction": direction, "peer": peer, "task_id": task_id,
-               "state": state, "text": text[:4000]})
+               "state": state, "text": text[:4000], **({"note": note} if note else {})})
 
     async def _peer_snapshot() -> None:
         """This session's open tasks with others, for the window: who manages it, what it waits on."""
@@ -1905,6 +1996,53 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             logger.exception("could not read open peer tasks")
             return
         _send({"type": "peer_tasks", "tasks": tasks})
+        await _items_snapshot()
+
+    async def _items_snapshot() -> None:
+        """The personal thread's work items with the live state of their tasks, sent when they changed."""
+        if work_items is None or peer_link is None or not peer_link.peer_id:
+            return
+        try:
+            overview = await routine_io(work_items.overview, peer_link.peer_id)
+        except Exception:
+            logger.exception("could not read work items")
+            return
+        if overview != shown_items.get("sent"):
+            shown_items["sent"] = overview
+            _send({"type": "work_items", **overview})
+
+    async def _report_peer_work(msg: Msg, stopped: str, turn_start: int, last_chunks: list[str], *, failed: bool = False) -> None:
+        """A turn ended. Work it did not finish goes back to the session that asked, with why (``stopped``); a new
+        task it said nothing about gets its answer as the result. Mail the conversation never got, because the turn
+        ended before that, is unread again."""
+        given = msg.metadata.get("peer_tasks") or []
+        unread = [] if msg.metadata.get("in_history") else msg.metadata.get("peer_mail") or []
+        if not given and not unread:
+            return
+        try:
+            link = _peer()
+        except ValueError:
+            return  # a chat's reply in this process, or a mode without a mailbox
+        # A cancellation may precede the assistant history entry. Compaction can also shrink the list.
+        # Only this turn's last output stream can supply missing text.
+        answer = _peer_answer(agent.context.messages[turn_start:]) or "".join(last_chunks).strip()
+        try:
+            if stopped:
+                reported = await durable_io(link.stop_unfinished, given, stopped, answer, unread)
+                if unread and failed:
+                    # A reply put back is due at once. Do not start and fail on it every second.
+                    peer_clock["inbox"] = time.monotonic() + FAILED_START_RETRY_SECONDS
+            else:
+                turn = auto_authorization.review_turn.get()
+                denial = turn.denial if turn and turn.origin == "peer_task" and set(given) == {turn.task_id} else ""
+                reported = await durable_io(link.finish_unreported, given, answer, denial=denial)
+        except Exception:
+            logger.exception("could not report peer task results")
+            return
+        for item in reported:
+            _peer_event("out", item["to"], item["task_id"], item["state"], item["text"], item["note"])
+        if reported:
+            await _peer_snapshot()
 
     def _peer_overview(link: PeerLink) -> str:
         lines = [f"This session: {link.name} ({link.peer_id})", "Open sessions:"]
@@ -1916,44 +2054,83 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
 
     async def _peer_list() -> str:
         link = _peer()
-        peers = await asyncio.to_thread(link.peers)
-        tasks = await asyncio.to_thread(link.tasks)
-        return json.dumps({"you": {"name": link.name, "peer_id": link.peer_id}, "open_sessions": peers,
-                           "open_tasks": tasks}, ensure_ascii=False)
+        listed = {"you": {"name": link.name, "peer_id": link.peer_id}, "open_sessions": await asyncio.to_thread(link.peers),
+                  "open_tasks": await asyncio.to_thread(link.tasks)}
+        if unchecked := await asyncio.to_thread(link.unchecked):
+            listed["results_to_check"] = unchecked
+        if conversations is not None:
+            listed["closed_sessions"] = await asyncio.to_thread(link.closed_peers)
+        return json.dumps(listed, ensure_ascii=False)
 
-    async def _open_conversation(link: PeerLink, where: str) -> str:
-        """Ask the desktop for a new conversation in ``where``; wait until it is in the mailbox; its peer_id."""
+    async def _open_conversation(link: PeerLink, where: str = "", *, closed: dict | None = None, isolated: bool = False,
+                                 model: str = "") -> dict:
+        """Ask the desktop for a new conversation in ``where``, or for the ``closed`` one again, and wait until it
+        is in the mailbox. Returns what the desktop said, with its peer_id."""
         if conversations is None:
             raise ValueError("Only the personal thread can open a conversation; hand the task to an open session instead.")
         try:
-            opened = await conversations.request(where)
+            opened = await (conversations.request(session=closed["session"], model=closed["model"]) if closed
+                            else conversations.request(where, isolated=isolated, model=model))
         except ConversationOpenError as exc:
             raise ValueError(str(exc)) from None
-        peer_id = f"{link.site}:{opened['session']}"
+        peer_id = closed["peer_id"] if closed else f"{link.site}:{opened['session']}"
         # Its backend joins the mailbox once it has started; the task then waits there until it is idle.
         deadline = time.monotonic() + OPENED_JOIN_SECONDS
         while not any(peer["peer_id"] == peer_id for peer in await durable_io(link.peers)):
             if time.monotonic() > deadline:
-                raise ValueError(f"The new conversation in {opened['workspace'] or where} did not start in time; "
-                                 "it is open on the desktop, so try again with to set to it.")
+                raise ValueError(f"The conversation in {opened['workspace'] or where} did not start in time, so nothing was "
+                                 f"sent. It is open on the desktop: try again with to set to {peer_id}.")
             await asyncio.sleep(0.5)
-        return peer_id
+        return {**opened, "peer_id": peer_id}
 
-    async def _peer_send(text: str, to: str = "", task_id: str = "", workspace: str = "") -> str:
+    def _usable_model(name: str) -> str:
+        """The catalog key of a model named for a new conversation, one this computer can call."""
+        def usable(entry: CatalogEntry) -> bool:
+            return bool(entry.profile.api_key() or is_local_url(entry.base_url) or not entry.profile.api_key_env)
+
+        entry = catalog.resolve_persisted(name.strip())
+        if entry is None or not usable(entry):
+            keys = [e.key for e in catalog.entries if usable(e)]
+            raise ValueError(f"No usable model called {name!r}. Models here: {', '.join(keys[:40]) or 'none'}"
+                             + (f", and {len(keys) - 40} more." if len(keys) > 40 else "."))
+        return entry.key
+
+    async def _peer_send(text: str, to: str = "", task_id: str = "", workspace: str = "", isolated: bool = False,
+                         model: str = "", item_id: str = "") -> str:
         link = _peer()
         if workspace and (to or task_id):
-            raise ValueError("Give workspace to open a new conversation, or to/task_id for an open one, not both.")
-        if workspace:
-            to = await _open_conversation(link, workspace)
+            raise ValueError("Give workspace to open a new conversation, or to/task_id for an existing one, not both.")
+        if (isolated or model) and not workspace:
+            raise ValueError("isolated and model are for a new conversation: give workspace too.")
+        opened: dict = {}
+        request = text
         try:
-            result = await asyncio.to_thread(link.send, text, to=to, task_id=task_id)
-        except PeerError as exc:
+            if item_id:
+                if work_items is None or task_id:
+                    raise ValueError("item_id goes with a new task of the personal thread.")
+                item_id = await asyncio.to_thread(work_items.task_destination, item_id)
+            if workspace:
+                opened = await _open_conversation(link, workspace, isolated=isolated, model=_usable_model(model) if model else "")
+                to = opened["peer_id"]
+                if opened["branch"]:
+                    text = (f"{text}\n\n[This conversation works in {opened['workspace']}, a separate copy of the project on "
+                            f"branch {opened['branch']}, made from its last commit. Commit there; merging is not part of this.]")
+            elif conversations is not None and (closed := await asyncio.to_thread(link.closed_target, to=to, task_id=task_id)):
+                if told := await asyncio.to_thread(link.hear_stop, task_id):
+                    return json.dumps(told, ensure_ascii=False)
+                opened = await _open_conversation(link, closed=closed)
+                to = closed["peer_id"]
+            result = await asyncio.to_thread(link.send, text, to=to, task_id=task_id, item_id=item_id, reopened=bool(opened))
+        except (PeerError, WorkItemError) as exc:
             raise ValueError(str(exc)) from None
-        _peer_event("out", result["to"], result["task_id"], result["state"], text)
+        if result.get("sent") is False:
+            return json.dumps(result, ensure_ascii=False)
+        _peer_event("out", result["to"], result["task_id"], result["state"], request)
         await _peer_snapshot()
         # Live 2026-09-25: the asker slept and polled peer_list for the reply, which can only
         # arrive once its own turn ends, until the repeat guard stopped the turn.
-        return json.dumps({**result, "next": f"Sent to {result['to']}. Its reply arrives here as a new turn after "
+        return json.dumps({**result, **{key: opened[key] for key in ("workspace", "branch") if opened.get(key)},
+                           "next": f"Sent to {result['to']}. Its reply arrives here as a new turn after "
                            "this turn ends, so finish this turn now and tell the user what you asked. Do not wait, "
                            "sleep or poll peer_list for it."}, ensure_ascii=False)
 
@@ -1967,57 +2144,9 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         await _peer_snapshot()
         return json.dumps(result, ensure_ascii=False)
 
-    tools.register(ToolDef(
-        name="peer_list",
-        description=("List the other Astra sessions open on this computer (name, peer_id, idle or busy, workspace) and "
-                     "this session's open tasks with them. Not a way to wait for a reply: replies arrive as a new turn "
-                     "once this turn ends."),
-        parameters={"type": "object", "properties": {}}, fn=_peer_list, cache_results=False,
-        idempotent=True, parallel_safe=True,
-    ))
-    tools.register(ToolDef(
-        name="peer_send",
-        description=("Hand work to another Astra session on this computer, or add to a task you share with one. "
-                     "Without task_id this opens a task for the session named in `to` (name or peer_id from peer_list) "
-                     "and returns its task_id; that session works on it with its own tools and context, and its replies "
-                     "arrive here as a new turn. With task_id it sends a follow-up or answers the task's input-required "
-                     "question. Replies can only arrive after this turn ends, so after sending, finish the turn and tell "
-                     "the user what you asked; do not wait, sleep or poll for the reply. Use it when another session's "
-                     "work or context helps the user's request; never for thanks or acknowledgements. "
-                     "In the personal thread, work in a project belongs to a conversation in that project: give "
-                     "`workspace` (the project's folder, or its name as the desktop lists it) instead of `to` to open "
-                     "a new conversation there with this task; it shows that the personal thread manages it. "
-                     "Limits: at most 8 calls per turn (a further call is not run), 20 messages "
-                     "per task counting both directions, and 20 new tasks per hour from this session."),
-        parameters={"type": "object", "properties": {
-            "text": {"type": "string", "maxLength": 20000,
-                     "description": "The request, follow-up or answer; at most 20000 characters. Its first line becomes a new task's title."},
-            "to": {"type": "string", "maxLength": 200,
-                   "description": "Name or peer_id of an open session from peer_list. Needed to open a task; not read when task_id is given."},
-            "task_id": {"type": "string", "maxLength": 200,
-                        "description": "An open task between this session and another, to continue it. Omit to open a new task."},
-            "workspace": {"type": "string", "maxLength": 1000,
-                          "description": "Personal thread only: a project folder (path, or project name) to open a new "
-                                         "conversation in for this task. Leave `to` and task_id empty."},
-        }, "required": ["text"]}, fn=_peer_send, risk="write", cache_results=False, max_calls_per_turn=8,
-    ))
-    tools.register(ToolDef(
-        name="peer_task_update",
-        description=("Report on a task another Astra session gave this session: working (started, will take a while), "
-                     "input-required (text is your question), completed (text is the result), failed (text is the reason) "
-                     "or rejected (it should not be done; text says why). The session that asked may set canceled to "
-                     "withdraw it. completed, failed, rejected and canceled close the task. "
-                     "Limits: at most 8 calls per turn (a further call is not run), and each "
-                     "update counts toward the task's 20 messages."),
-        parameters={"type": "object", "properties": {
-            "task_id": {"type": "string", "maxLength": 200,
-                        "description": "The task's id, from the message that gave it or from peer_list."},
-            "state": {"type": "string", "enum": ["working", "input-required", "completed", "failed", "rejected", "canceled"],
-                      "description": "canceled can be set only by the session that asked; every other state only by the session given the task."},
-            "text": {"type": "string", "maxLength": 20000,
-                     "description": "Required for input-required, completed, failed and rejected; optional for working and canceled. At most 20000 characters."},
-        }, "required": ["task_id", "state"]}, fn=_peer_task_update, risk="write", cache_results=False, max_calls_per_turn=8,
-    ))
+    register_peer_tools(tools, listing=_peer_list, send=_peer_send, update=_peer_task_update, personal=personal_thread)
+    if work_items is not None:
+        register_work_items_tool(tools, work_items, requester=lambda: _peer().peer_id, changed=_items_snapshot)
 
     def _first_request(messages: list[dict]) -> str:
         return next((message_display_text(m.get("content", "")) for m in messages
@@ -2195,7 +2324,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                         )
                     return
                 msg = Msg(sender="user", role="user", content=build_user_message_content(continuation))
-                msg.metadata["goal_round"] = True
+                msg.metadata.update(goal_round=True, goal_continued=True)
                 await _launch_message(msg, continuation)
         except asyncio.CancelledError:
             raise
@@ -2274,8 +2403,11 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         was_cancelled = False
         turn_completed = False
         write_conflicted = False
+        stop_reason = ""
         pending_tool_calls: dict[str, str] = {}
 
+        turn_start = len(agent.context.messages)
+        last_stream, last_chunk_start = None, 0
         _sr_chunks: list[str] = []
         _sr_sid = ""
         hidden_turn = None
@@ -2316,7 +2448,9 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                                 logger.exception("session recall: close previous session failed")
                         _stream_reply_inner._sr_prev_sid = sr_sid  # type: ignore[attr-defined]
                         text = msg.get_text() or "(empty message)"
-                        message_id = await durable_io(_sr_auto.log_message, sr_sid, "user", text)
+                        # The model sees deliveries as input, but the person did not write them.
+                        role = "system" if msg.metadata.get("source") in DELIVERED or msg.metadata.get("goal_continued") else "user"
+                        message_id = await durable_io(_sr_auto.log_message, sr_sid, role, text)
                         _sr_sid = sr_sid
                         # session_search must not hand this turn its own request back.
                         hidden_turn = hide_turn_messages(turn_messages(_sr_auto, message_id))
@@ -2329,6 +2463,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                 if _event_writer is not None:
                     await _event_writer.wait_for_capacity()
                 if event["type"] == "chunk":
+                    if event.get("stream_id") != last_stream:
+                        last_stream, last_chunk_start = event.get("stream_id"), len(_sr_chunks)
                     _sr_chunks.append(event["content"])
                     if tick is None:
                         _send({"type": "chunk", "content": event["content"],
@@ -2456,6 +2592,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                     })
                 elif event["type"] == "done":
                     turn_completed = True
+                    stop_reason = str(event.get("stop_reason") or "")
                     _reply_done = True
                     _finish_pending_tool_calls(
                         pending_tool_calls,
@@ -2552,18 +2689,11 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                                                          "provenance": "wakeup_notification"})
                         _send({"type": "chunk", "content": summary})
                 _send({"type": "done"})
-            if msg.metadata.get("peer_tasks") and peer_link is not None:
-                # New tasks the turn did not report on get its answer as their result.
-                answer = _peer_answer(agent.context.messages)
-                try:
-                    finished = await asyncio.to_thread(peer_link.finish_unreported, msg.metadata["peer_tasks"], answer)
-                except Exception:
-                    logger.exception("could not report peer task results")
-                    finished = []
-                for item in finished:
-                    _peer_event("out", item["to"], item["task_id"], item["state"], answer or "No result.")
-                if finished:
-                    await _peer_snapshot()
+            await _report_peer_work(msg, turn_stopped(
+                cancelled=was_cancelled, by_user=bool(task_id) and task_id == work_turn.get("cancel_plan"),
+                out_of_time=time_budget_exhausted, error=failed_message, stop_reason=stop_reason),
+                turn_start, _sr_chunks[last_chunk_start:] if msg.metadata.get("peer_tasks") else [],
+                failed=bool(failed_message) and not was_cancelled)
             if not write_conflicted:
                 try:
                     await agent.context.save_async()
@@ -2793,6 +2923,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             if (personal_thread and message["role"] == "assistant" and isinstance(provenance, str)
                     and re.fullmatch(r"followup:[0-9a-f]{32}", provenance)):
                 item["id"] = provenance
+            elif message["role"] == "assistant" and isinstance(provenance, str) and re.fullmatch(r"job:[0-9a-f]{32}", provenance):
+                item["run_id"] = provenance[4:]
             if legacy_reasoning:
                 item.update(role="reasoning", content=legacy_reasoning)
             elif gui_history:
@@ -3291,13 +3423,17 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         return _start_message(msg, input_text, resume_task=resume_task, original_input=original_input)
 
     def _start_message(msg: Msg, input_text: str, resume_task: dict | None = None, *, appshot_turn_owned: bool = False,
-                       original_input: bool = False) -> bool:
+                       original_input: bool = False, turn: auto_authorization.ReviewTurn | None = None) -> bool:
         nonlocal active_task, active_task_id, active_request_id, active_task_persisted, active_wakeup, goal_turn_generation, _reply_done
         if _response_regenerating or not _response_head_current():
             return False
         active_wakeup = msg.metadata.get("source") == "session_wakeup"
         if _window().llm.config.connection_required:
-            _send({"type": "error", "message": "Use /connect and select a model before sending a message."})
+            sid = msg.metadata.get("submission_id")
+            if sid in gui_submissions.records:
+                gui_submissions.refuse(sid, "model_not_connected", "还没有连接模型，连接后再发送。")
+            else:
+                _send({"type": "error", "message": "Use /connect and select a model before sending a message."})
             _send({"type": "done"})
             return False
         if appshot_turn_owned and active_task is not None and not active_task.done():
@@ -3326,13 +3462,23 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         entered = False
         stopped = False
 
+        async def return_peer_mail(error: str = "") -> None:
+            """The turn ended before the conversation got its request."""
+            by_user = work_turn.get("stopped") in {str(request_id), active_task_id}
+            await _report_peer_work(msg, turn_stopped(cancelled=not error, by_user=by_user, out_of_time=False, error=error,
+                                                      stop_reason=""), len(agent.context.messages), [], failed=bool(error))
+
         async def start_and_stream() -> None:
             nonlocal active_task_id, _reply_done, entered, stopped
-            interactive_turn.set(original_input or (msg.sender == "user" and not msg.metadata.get("goal_round")))
+            interactive = original_input or (msg.sender == "user" and not msg.metadata.get("goal_round"))
+            interactive_turn.set(interactive)
             entered = True
             # This runs before the turn waits for the agent, which a chat's reply may hold meanwhile.
             window_context, window_llm = _window()
             context_path = window_context.session_path
+            origin = turn or auto_authorization.ReviewTurn("person" if interactive else "other")
+            origin.scope = (context_path, window_context.branch_id) if context_path else None
+            auto_authorization.review_turn.set(origin)
             with profile_request(str(request_id)), usage_context(
                     source="chat", session=Path(context_path).stem if context_path else ""):
                 run = resume_task
@@ -3414,6 +3560,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                         raise
                     cancelled = isinstance(exc, asyncio.CancelledError)
                     stopped = cancelled
+                    await return_peer_mail("" if cancelled else type(exc).__name__)
                     if persisted and run is not None and task_store is not None:
                         if cancelled:
                             await durable_io(task_store.request_cancel, str(run["id"]))
@@ -3437,6 +3584,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                 stopped = True
                 raise
             finally:
+                if turn is not None:
+                    turn.handoff = None  # a subagent that goes on after this turn no longer has the task behind it
                 _settle_steering(str(request_id), cancelled=stopped)
                 if not stopped:
                     _start_waiting_input()
@@ -3448,6 +3597,10 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                 _send({"type": "error", "code": "cancelled", "message": "Cancelled before model execution."})
                 _send({"type": "done"})
                 _settle_steering(str(request_id), cancelled=True)
+                if msg.metadata.get("peer_mail"):
+                    returning = asyncio.create_task(return_peer_mail())
+                    startup_tasks.add(returning)
+                    returning.add_done_callback(startup_tasks.discard)
 
         coroutine = run_turn()
         if appshot_turn_owned:
@@ -3825,6 +3978,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                    "output": f"Browser control handed to Astra window {window}, which asked for it. "
                              "The next browser task here reconnects and observes again."})
 
+    handed_turn: dict[str, auto_authorization.ReviewTurn] = {}
+
     async def _peer_tick() -> None:
         """Claim mail only for the same idle branch observed before the read."""
         assert peer_link is not None
@@ -3833,6 +3988,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             session = agent.context.session_scope
             now = time.monotonic()
             messages: list[dict] = []
+            goals: dict[str, str] = {}
             admitted = False
 
             def current_idle() -> bool:
@@ -3852,7 +4008,11 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                         if first:
                             with suppress(PeerError):
                                 await durable_io(peer_link.rename, default_name(first, session))
+                    peer_link.model = _task_model()
                     await routine_io(peer_link.heartbeat, "idle" if current_idle() else "busy")
+                    if lost_tasks is not None and await routine_io(lost_tasks.reclaim):
+                        await _peer_snapshot()
+                    await _items_snapshot()
                 if not current_idle() or now - peer_clock["inbox"] < 1.0:
                     return
                 peer_clock["inbox"] = now
@@ -3863,22 +4023,44 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                     # Keep the claimed batch even if cancellation arrives while
                     # the durable database operation finishes in its worker.
                     messages.extend(link.claim_inbox())
+                    if work_items is not None:
+                        goals.update(work_items.goals([m["item_id"] for m in messages]))
 
                 await durable_io(claim)
                 if not messages or not current_idle():
                     return
                 display = "\n\n".join(f"PEER ← {m['sender_name']} · {m['state'] or m['task_state']} · {m['task_id']}\n{m['body']}"
                                       for m in messages)
-                given = [m["task_id"] for m in messages if m["assignee"] == peer_link.peer_id]
+                given = [m["task_id"] for m in messages if m["assignee"] == peer_link.peer_id and m["state"] != "canceled"]
                 msg = Msg(sender="peer", role="user",
-                          content=build_user_message_content(incoming_prompt(messages, peer_link.peer_id)),
-                          metadata={"source": "peer_message", "display_command": display, "peer_tasks": given})
+                          content=build_user_message_content(incoming_prompt(messages, peer_link.peer_id, goals)),
+                          metadata={"source": "peer_message", "display_command": display, "peer_tasks": given,
+                                    "peer_mail": [m["seq"] for m in messages]})
+                if given and link.name == fallback_name(session):
+                    # Opened for this task, with nothing of the user's in it: it goes by what it was given to do.
+                    with suppress(PeerError):
+                        await durable_io(link.rename, default_name(
+                            next(m["title"] for m in messages if m["task_id"] in given), session))
+                # A withdrawal can commit while the claim or rename is returning.
+                # Release the stale claim below. The withdrawal itself stays in the inbox.
+                if given and not await routine_io(link.can_report, given[0]):
+                    return
+                if not current_idle():
+                    return
+                # A claim is one task given to this session, or replies on tasks it gave; see claim_inbox().
+                replies = any(m["assignee"] != link.peer_id for m in messages)
+                turn = auto_authorization.ReviewTurn("peer_task" if given else "peer_reply" if replies else "other",
+                                                     given[0] if given else "",
+                                                     handoff=handed_background(messages) if given else None,
+                                                     task_open=link.can_report if given else None)
                 # No await between the final scope/busy proof and admission.
-                admitted = _start_message(msg, display)
+                admitted = _start_message(msg, display, turn=turn)
                 if admitted:
+                    handed_turn["current"] = turn
+                    peer_clock["heartbeat"] = 0.0  # the session that asked sees at once that this one is at it
                     for message in messages:
                         _peer_event("in", message["sender_name"], message["task_id"],
-                                    message["state"] or message["task_state"], message["body"])
+                                    message["state"] or message["task_state"], message["body"], message["note"])
                     await _peer_snapshot()
             except Exception:
                 logger.exception("peer mailbox tick failed")
@@ -3900,7 +4082,12 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                 output = f"This session is now called {await asyncio.to_thread(link.rename, argument[5:])}."
             elif argument == "takeover" or argument.startswith("takeover "):
                 # The person carries on here: the session that handed the task over stops following it.
-                taken = await asyncio.to_thread(link.take_over, argument[len("takeover"):].strip())
+                # The inbox holds this lock through admission or release. An admitted reply may finish normally.
+                async with peer_lock:
+                    taken = await durable_io(_peer().take_over, argument[len("takeover"):].strip())
+                working = handed_turn.get("current")
+                if working is not None and working.task_id in {item["task_id"] for item in taken}:
+                    working.handoff = None  # it is the person's own work from here on
                 for item in taken:
                     _peer_event("out", item["to"], item["task_id"], item["state"], TAKEN_OVER)
                 await _peer_snapshot()
@@ -4064,14 +4251,18 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                 )
             elif len(output_args) == 2 and output_args[1] in {"atomic", "stream"}:
                 selected_mode = output_args[1]
-                bar_mode.set_output_mode(selected_mode)
-                save_bar_output_mode(selected_mode)
                 explanation = (
                     "Replies wait for one validated bar_turn, keeping text and glass state atomic."
                     if selected_mode == "atomic"
                     else "Replies stream immediately; individual scene tools update the bar as they complete."
                 )
-                output, error = f"Bar output mode set to {selected_mode}. {explanation}", ""
+                try:
+                    save_bar_output_mode(selected_mode)
+                except OSError as exc:
+                    output, error = "", f"Could not save the bar output mode; nothing changed: {exc}"
+                else:
+                    bar_mode.set_output_mode(selected_mode)
+                    output, error = f"Bar output mode set to {selected_mode}. {explanation}", ""
             else:
                 output, error = "", "Usage: /bar output [atomic|stream|status]"
         else:
@@ -4502,6 +4693,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             output, error = "", "No active task. Usage: /cancel [task-id]"
         elif active_task is not None and not active_task.done() and target_id == active_task_id:
             question_broker.close("The task was cancelled.")
+            work_turn["stopped"] = target_id
             if work_turn["task_id"] == target_id:
                 work_turn["cancel_plan"] = target_id
             active_task.cancel()
@@ -5214,9 +5406,13 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             output, error = "", "Usage: /connect <model-name> <base-url> [api-key-env]"
         else:
             api_key_env = parts[3] if len(parts) > 3 else "LLM_API_KEY"
-            probe, settings_path = await create_probe_and_switch(
-                _window(), parts[1], parts[2], api_key_env
-            )
+            try:
+                probe, settings_path = await create_probe_and_switch(
+                    _window(), parts[1], parts[2], api_key_env
+                )
+            except (OSError, ValueError) as exc:
+                _finish_command("connect", "", f"Could not save the connection; current model unchanged: {exc}")
+                return
             if probe.ok:
                 _schedule_openai_warmup(delay=0.0)
                 catalog = configured_model_catalog()
@@ -5239,10 +5435,14 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             output = f"{reasoning_effort_status(window_llm.config)}\n{EFFORT_USAGE}"
             error = ""
         elif argument in REASONING_EFFORTS:
-            set_reasoning_effort(window_llm, argument)
-            output = f"{reasoning_effort_status(window_llm.config)}\nSaved as startup default."
-            error = ""
-            await _send_model_info()
+            try:
+                set_reasoning_effort(window_llm, argument)
+            except OSError as exc:
+                output, error = "", f"Could not save reasoning effort; nothing changed: {exc}"
+            else:
+                output = f"{reasoning_effort_status(window_llm.config)}\nSaved as startup default."
+                error = ""
+                await _send_model_info()
         else:
             output = ""
             error = f"Unknown reasoning effort: {argument}. {EFFORT_USAGE}"
@@ -5255,7 +5455,11 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             if note := _chat_reply_note("/ptc"):
                 _finish_command("ptc", "", note)
                 return
-            save_ptc_mode(argument)
+            try:
+                save_ptc_mode(argument)
+            except OSError as exc:
+                _finish_command("ptc", "", f"Could not save the tool form; nothing changed: {exc}")
+                return
             agent.code_mode = argument
         elif argument not in ("", "status"):
             _finish_command("ptc", "", f"Unknown tool form: {argument}. {PTC_USAGE}")
@@ -5632,9 +5836,6 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
     async def _shutdown() -> None:
         global _runtime_event_stream
         wakeups.cancel("backend_closed")
-        if peer_link is not None:
-            with suppress(Exception):
-                peer_link.leave()
         lifecycle_task.cancel()
         with suppress(asyncio.CancelledError):
             await lifecycle_task
@@ -5667,6 +5868,10 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                 await durable_io(task_store.request_cancel, active_task_id)
             with suppress(asyncio.CancelledError, Exception):
                 await active_task
+        # After the turn has ended: it says there that the tasks it was on are not finished.
+        if peer_link is not None:
+            with suppress(Exception):
+                peer_link.leave()
         await agent.code_runtime.close()
         pending_resolutions = list(approval_resolutions.values())
         for resolution in pending_resolutions:

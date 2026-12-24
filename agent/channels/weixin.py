@@ -152,6 +152,10 @@ class WeixinAccount:
     user_id: str = ""
 
 
+def _can_reply(config: WeixinConfig, account: WeixinAccount, sender: str) -> bool:
+    return bool(sender) and (sender == account.user_id or sender in config.allow_users)
+
+
 def mask(value: str) -> str:
     value = str(value or "")
     return f"{value[:4]}…" if len(value) > 4 else value
@@ -199,7 +203,7 @@ class WeixinStore:
             current.clear()
             current.update(data)
 
-        update_preferences(self.root / name, replace)
+        update_preferences(self.root / name, replace, keep_unreadable=False)
 
     def account(self) -> WeixinAccount | None:
         data = self._read("account.json")
@@ -243,7 +247,7 @@ class WeixinStore:
                            pending=_pending_entries(data.get("pending")))
 
         try:
-            update_preferences(self.root / "sync.json", change)
+            update_preferences(self.root / "sync.json", change, keep_unreadable=False)
         except _StaleSave:
             return None
         return claimed["epoch"], claimed["cursor"], claimed["pending"]
@@ -261,7 +265,7 @@ class WeixinStore:
             data.update({"epoch": epoch, "get_updates_buf": cursor, "pending": pending})
 
         try:
-            update_preferences(self.root / "sync.json", change)
+            update_preferences(self.root / "sync.json", change, keep_unreadable=False)
         except _StaleSave:
             return False
         return True
@@ -1051,7 +1055,17 @@ class WeixinAdapter(ChannelAdapter):
 
     async def _run(self) -> None:
         try:
-            await self._run_owned()
+            while True:
+                try:
+                    await self._run_owned()
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.exception("weixin receiver failed, retrying")
+                    self._state = "stopped"
+                    self._error = f"接收微信消息时出错，正在重试：{type(exc).__name__}"
+                    await asyncio.sleep(self._failure_delays[1])
         finally:
             self._leave_host()
 
@@ -1183,7 +1197,6 @@ class WeixinAdapter(ChannelAdapter):
         epoch, cursor, pending = claimed
         self._epoch = epoch
         self._inbox = asyncio.Queue()
-        allowed = self.config.allow_users or ((account.user_id,) if account.user_id else ())
         async with self._pending_lock:
             self._cursor = cursor
             kept: list[dict] = []
@@ -1191,7 +1204,8 @@ class WeixinAdapter(ChannelAdapter):
                 if entry.get("started") and not entry.get("notice"):
                     message = entry["message"]
                     sender = str(message.get("from_user_id") or "").strip()
-                    if sender not in allowed or message.get("room_id") or message.get("chat_room_id"):
+                    if (not _can_reply(self.config, account, sender)
+                            or message.get("room_id") or message.get("chat_room_id")):
                         continue
                     entry = {**entry, "notice": True}
                 kept.append(entry)
@@ -1526,7 +1540,7 @@ class WeixinAdapter(ChannelAdapter):
         sender = str(message.get("from_user_id") or "").strip()
         account = self._account
         if (not sender or account is None or sender == account.account_id
-                or sender not in (self.config.allow_users or (account.user_id,))
+                or not _can_reply(self.config, account, sender)
                 or message.get("to_user_id") not in (None, "", account.account_id)
                 or message.get("group_id") or message.get("room_id") or message.get("chat_room_id")):
             return False
@@ -1662,7 +1676,10 @@ class WeixinAdapter(ChannelAdapter):
         token = str(message.get("context_token") or "").strip()
         if token and self._tokens.get(sender) != token:
             self._tokens[sender] = token
-            await asyncio.to_thread(self.store.save_context_tokens, dict(self._tokens))
+            try:
+                await asyncio.to_thread(self.store.save_context_tokens, dict(self._tokens))
+            except OSError as exc:
+                logger.warning("weixin could not save reply tokens: %s", type(exc).__name__)
 
     async def _handle(self, message: dict) -> None:
         account = self._account
@@ -1677,8 +1694,7 @@ class WeixinAdapter(ChannelAdapter):
         if message.get("group_id") or message.get("room_id") or message.get("chat_room_id"):
             logger.info("weixin group message ignored")
             return
-        allowed = config.allow_users or ((account.user_id,) if account.user_id else ())
-        if sender not in allowed:
+        if not _can_reply(config, account, sender):
             logger.info("weixin message from a sender who is not allowed: %s", mask(sender))
             return
         await self._remember_token(sender, message)
@@ -1696,7 +1712,7 @@ class WeixinAdapter(ChannelAdapter):
             context = "[图片]"
         event = ChannelMessage(channel=self.name, conversation_id=sender, sender_id=sender, text=text,
                                attachments=context, message_id=str(message.get("message_id") or ""),
-                               images=images, raw=message)
+                               images=images, raw=message, local_tools=sender == account.user_id)
 
         async def reply(answer: str) -> None:
             await self.send_text(sender, answer)

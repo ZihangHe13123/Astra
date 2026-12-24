@@ -385,6 +385,40 @@ def test_chat_limited_shares_deadline_with_thinking_compatibility_fallback(
     assert first_budget.max_attempts == fallback_budget.max_attempts == 1
 
 
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 404, 422, 408, 409, 425, 429, 500, 503])
+def test_retry_count_and_original_error_for_http_status(monkeypatch, caplog, status):
+    import httpx
+    import openai
+
+    monkeypatch.setattr(llm_module, "_retry_backoff_seconds", lambda _attempt: 0)
+    provider = object.__new__(OpenAICompatibleProvider)
+    provider.config = LLMConfig(overall_timeout=0, max_retries=2)
+    errors = []
+
+    async def scenario():
+        transport = httpx.MockTransport(lambda request: httpx.Response(
+            status, json={"error": {"message": "SENSITIVE_SENTINEL"}}, request=request))
+        async with openai.AsyncOpenAI(api_key="fixture", base_url="http://127.0.0.1:9/v1",
+                                      http_client=httpx.AsyncClient(transport=transport), max_retries=0) as sdk:
+            async def request():
+                try:
+                    return await sdk.chat.completions.create(model="fixture", messages=[{"role": "user", "content": "hi"}])
+                except openai.APIStatusError as exc:
+                    errors.append(exc)
+                    raise
+
+            with pytest.raises(openai.APIStatusError) as caught:
+                await provider._with_retry(request)
+            assert caught.value is errors[-1]
+
+    run(scenario())
+    attempts = 3 if status in {408, 409, 425, 429, 500, 503} else 1
+    assert len(errors) == attempts
+    [line] = [r.getMessage() for r in caplog.records if r.name == llm_module.__name__ and r.levelname == "ERROR"]
+    assert "llm request failed" in line and f"status={status}" in line and f"attempt={attempts}" in line
+    assert "SENSITIVE_SENTINEL" not in caplog.text
+
+
 def test_retry_backoff_cannot_reset_overall_deadline(monkeypatch):
     monkeypatch.setattr(llm_module, "TRANSPORT_REQUEST_ERRORS", (FakeTransportError,))
     provider = object.__new__(OpenAICompatibleProvider)

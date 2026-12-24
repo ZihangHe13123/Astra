@@ -196,7 +196,7 @@ try {
   console.log('PASS shown once');
 
   // The reminder also joined the personal thread, which the background host holds and the sidebar keeps on top.
-  await page.getByRole('button', { name: '个人对话' }).click();
+  await page.getByRole('button', { name: 'Lyra', exact: true }).click();
   // It reads as a chat there: the reminder is a card naming the job.
   await page.locator('main.chat-view').waitFor();
   const card = page.locator('.message.job-card', { hasText: '提醒：喝水' }).first();
@@ -213,24 +213,26 @@ try {
   await dialog.getByText(/已设为「积极」/).waitFor({ timeout: 8000 });
   // The action notice precedes the refreshed settings. Wait for the controls themselves.
   await expect(level).toHaveValue('active', { timeout: 8000 });
-  const research = dialog.getByRole('combobox', { name: '主动帮助公开检索' });
-  assert.equal(await research.inputValue(), 'off');
-  await research.selectOption('on');
+  const research = dialog.getByRole('switch', { name: '主动帮助公开检索' });
+  assert.equal(await research.isChecked(), false);
+  await research.click();
   await dialog.getByText(/已开启主动帮助联网调研/).waitFor({ timeout: 8000 });
-  await expect(research).toHaveValue('on', { timeout: 8000 });
-  await dialog.locator('.assistance-settings').screenshot({ path: join(artifacts, 'assistance-settings.png') });
-  await research.selectOption('off');
+  await expect(research).toBeChecked({ timeout: 8000 });
+  await dialog.locator('.followups').screenshot({ path: join(artifacts, 'followups-settings.png') });
+  await research.click();
   await dialog.getByText(/已关闭主动帮助的公开检索/).waitFor({ timeout: 8000 });
-  await expect(research).toHaveValue('off', { timeout: 8000 });
+  await expect(research).not.toBeChecked({ timeout: 8000 });
   await level.selectOption('off');
   await dialog.getByText(/已设为「安静」/).waitFor({ timeout: 8000 });
   await expect(level).toHaveValue('off', { timeout: 8000 });
+  // The executor also runs follow-up checks, so it stays usable while proactive help is off.
+  assert.equal(await dialog.getByRole('combobox', { name: '后台执行模型' }).isEnabled(), true);
   const standup = dialog.locator('.job-row', { hasText: '站立会' });
   await standup.getByText('启用中').waitFor();
   assert.match(await standup.innerText(), /工作日 09:15/);
   await dialog.locator('.job-row', { hasText: '喝水' }).getByText('已完成').waitFor();
   const result = dialog.locator('.inbox-row', { hasText: '喝水' });
-  assert.match(await result.innerText(), /提醒[\s\S]*已发到桌面和手机、个人对话[\s\S]*该喝水了/);
+  assert.match(await result.innerText(), /提醒[\s\S]*已发到桌面和手机、和 Lyra 的对话[\s\S]*该喝水了/);
   assert.ok(await result.evaluate(row => row.classList.contains('unread')));
   await result.locator('.inbox-head').click();
   await dialog.locator('.inbox-row.unread').waitFor({ state: 'detached' });
@@ -258,7 +260,7 @@ try {
   await unread.waitFor();
   await page.waitForTimeout(2000);
   assert.equal(await unread.innerText(), '1');
-  assert.deepEqual(await app.evaluate(() => globalThis.__astraShown[1]), { title: '个人对话有新进展', body: '打开 Astra 查看' });
+  assert.deepEqual(await app.evaluate(() => globalThis.__astraShown[1]), { title: 'Lyra 有新进展', body: '打开 Astra 查看' });
   await page.reload();
   await unread.waitFor();
   assert.equal(await unread.innerText(), '1');

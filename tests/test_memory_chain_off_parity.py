@@ -90,7 +90,7 @@ def test_three_default_outputs_match_main_bytes(tmp_path):
     rendered, opened, search = capture(tmp_path)
     # Check the new scroll coordinates, then compare every other byte to the
     # original chain-off fixture, including the archived session's real title.
-    location = " · session_id=archive-fixture message_id=1"
+    location = " · message_id=1"
     assert rendered.count(location) == 1
     rendered = rendered.replace(location, "")
     location = "session_id=archive-fixture\n<item>message_id=1 "
@@ -101,6 +101,10 @@ def test_three_default_outputs_match_main_bytes(tmp_path):
     assert isinstance(search, str)
     payload = json.loads(search)
     assert search == json.dumps(payload, ensure_ascii=False)
+    # A message id alone opens its conversation; the hint used to ask for the pair.
+    hint = "Read a message with around_message_id"
+    assert payload["partial"].count(hint) == 1
+    payload["partial"] = payload["partial"].replace(hint, "Read a message with session_id + around_message_id")
     original = json.dumps(payload, ensure_ascii=False, indent=2)
     assert [hashlib.sha256(x.encode()).hexdigest() for x in (rendered, opened, original)] == BASELINE
 

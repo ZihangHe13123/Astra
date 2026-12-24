@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { FileDiff, Terminal, Layers, Users, X, FolderOpen, FileText, ListChecks, ChevronDown } from "lucide-react";
+import { FileDiff, Terminal, Layers, Users, X, FolderOpen, FileText, ListChecks, ListTodo, ChevronDown } from "lucide-react";
 import { workingProgress } from "@astra/ui-core/working-memory";
 import type { WorkingMemory } from "@astra/ui-core/types";
 import type { SessionState, UIEvent } from "@astra/ui-core/session-state";
@@ -17,9 +17,10 @@ import { ToolPreparation } from "./tool-preparation.js";
 import { changeSource, type ChangeSource, type ChangeTarget } from "./change-navigation.js";
 import { FilePreviewPanel } from "./file-preview-panel.js";
 import { modeName } from "../local-mode.js";
+import { WorkItemsPanel, workItems } from "./work-items.js";
 
-export type Panel = "tools" | "subagents" | "changes" | "files" | "context" | "logs";
-export function Details({ state, changeTarget, panel, setPanel, selection, width, onWidth, close, fail, doc, onDocDismiss, openLog, wide, onWide, onAttach }: { changeTarget?: ChangeTarget; wide?: boolean; onWide?: (wide: boolean) => void; onAttach?: (paths: string[]) => void; state: SessionState; panel: Panel; setPanel: (p: Panel) => void; selection: { index?: number; serial: number }; width: number; onWidth: (width: number) => void; close: () => void; fail: (e: unknown) => void; doc?: { path: string; serial: number }; onDocDismiss?: () => void; openLog?: (callId: string) => void }) {
+export type Panel = "items" | "tools" | "subagents" | "changes" | "files" | "context" | "logs";
+export function Details({ state, changeTarget, panel, setPanel, selection, width, onWidth, close, fail, doc, onDocDismiss, openLog, openSession, wide, onWide, onAttach }: { openSession: (name: string) => void; changeTarget?: ChangeTarget; wide?: boolean; onWide?: (wide: boolean) => void; onAttach?: (paths: string[]) => void; state: SessionState; panel: Panel; setPanel: (p: Panel) => void; selection: { index?: number; serial: number }; width: number; onWidth: (width: number) => void; close: () => void; fail: (e: unknown) => void; doc?: { path: string; serial: number }; onDocDismiss?: () => void; openLog?: (callId: string) => void }) {
   const content = useRef<HTMLDivElement>(null);
   const previewRequest = useRef(0);
   const locatedSelection = useRef("");
@@ -61,7 +62,7 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
   useEffect(() => { previewRequest.current++; setFile(undefined); setChosenChange(undefined); setPreview(undefined); setChanges(undefined); }, [state.id, state.mode, state.session]);
   // Follow the document or page the agent is writing: each new result for it reloads it.
   useEffect(() => { if (doc && panel === "files") openFile(doc.path); }, [doc?.serial, doc?.path, panel, state.id]);
-  const tabs = [{ id: "tools", label: "执行", icon: Terminal }, { id: "subagents", label: "子代理", icon: Users }, { id: "changes", label: "改动", icon: FileDiff }, { id: "files", label: "文件", icon: FolderOpen, FileText }, { id: "context", label: "上下文", icon: Layers }, { id: "logs", label: "记录", icon: FileText }] as const;
+  const tabs = [...(state.personal ? [{ id: "items", label: "事项", icon: ListTodo } as const] : []), { id: "tools", label: "执行", icon: Terminal }, { id: "subagents", label: "子代理", icon: Users }, { id: "changes", label: "改动", icon: FileDiff }, { id: "files", label: "文件", icon: FolderOpen, FileText }, { id: "context", label: "上下文", icon: Layers }, { id: "logs", label: "记录", icon: FileText }] as const;
   const activeSubagents = subagentGroups(state.delegates, state.teams).active;
   const galleries = state.tools.flatMap((tool, index) => {
     if (tool.name !== "search_images" || tool.error) return [];
@@ -78,7 +79,7 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
       onPointerCancel={() => { drag.current = undefined; if (panelRef.current) panelRef.current.style.width = `${width}px`; }}/>
     <div className="panel-head"><div className="panel-tabs" role="tablist" ref={tabList}>{tabs.filter(t => t.id !== "logs" || openLog).map(t => <button key={t.id} role="tab" aria-selected={panel === t.id} onClick={() => { previewRequest.current++; setPreview(undefined); setPanel(t.id); }}><t.icon size={15}/>{t.label}{t.id === "subagents" && activeSubagents > 0 && <span className="tab-dot" title={`${activeSubagents} 个子代理进行中`}/>}</button>)}</div><button className="icon" onClick={close} aria-label="关闭详情"><X size={15}/></button></div>
     <div className="panel-content" ref={content}>
-      {preview ? <FilePreviewPanel runtime={state.id} path={preview.path} serial={preview.serial} fail={fail} wide={wide} onWide={onWide} onAttach={onAttach} dismiss={() => { if (doc && preview.path === doc.path) onDocDismiss?.(); onWide?.(false); setPreview(undefined); }}/> : panel === "tools" ? <>
+      {preview ? <FilePreviewPanel runtime={state.id} path={preview.path} serial={preview.serial} fail={fail} wide={wide} onWide={onWide} onAttach={onAttach} dismiss={() => { if (doc && preview.path === doc.path) onDocDismiss?.(); onWide?.(false); setPreview(undefined); }}/> : panel === "items" ? <WorkItemsPanel view={workItems(state)} openSession={openSession} openFile={openFile} fail={fail}/> : panel === "tools" ? <>
         <ToolPreparation preparation={state.preparation}/>
         <h3>工具与进程 <span className="count">{state.tools.length}</span></h3>
         {!state.tools.length && <p className="muted">工具运行后，结果会显示在这里。</p>}
@@ -128,7 +129,7 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
   </aside>;
 }
 
-const eventLabels: Record<string, string> = { task_status: "任务状态", generation_progress: "生成进度", working_memory: "工作计划", yolo_status: "工具权限", computer_status: "电脑控制", gui_appshot: "窗口捕获", wakeup_status: "定时提醒", peer_message: "会话互通", turn_changes: "文件改动", usage: "用量", gui_model_result: "模型切换结果" };
+const eventLabels: Record<string, string> = { task_status: "任务状态", generation_progress: "生成进度", working_memory: "工作计划", yolo_status: "审批档位", computer_status: "电脑控制", gui_appshot: "窗口捕获", wakeup_status: "定时提醒", peer_message: "会话互通", work_items: "事项", turn_changes: "文件改动", usage: "用量", gui_model_result: "模型切换结果" };
 export function PlanProgress({ memory }: { memory: WorkingMemory }) {
   const [expanded, setExpanded] = useState(false);
   const { completed, total, current } = workingProgress(memory);

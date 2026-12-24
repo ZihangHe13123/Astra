@@ -18,7 +18,7 @@ import sys
 from dataclasses import dataclass
 from typing import Callable
 
-from .process_env import hidden_process_creationflags
+from .process_env import hidden_process_creationflags, inherited_environment
 
 logger = logging.getLogger(__name__)
 _TERMINATION = re.compile(r"\b(?:kill|killpg|pkill|killall|taskkill|stop-process)\b", re.I)
@@ -59,7 +59,7 @@ def process_snapshot() -> list[ProcessIdentity]:
     result = subprocess.run(
         ["ps", "-axo", "pid=,ppid=,pgid=,lstart=,comm=,args="],
         capture_output=True, text=True, timeout=3, check=True,
-        env={**os.environ, "LC_ALL": "C"},
+        env={**inherited_environment(), "LC_ALL": "C"},
     )
     rows = []
     for line in result.stdout.splitlines():

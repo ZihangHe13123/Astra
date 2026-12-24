@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,9 @@ const oldSession = 'rich-markdown-history';
 const archive = Array.from({ length: 261 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `HISTORY_${i}\n\n${'Earlier context. '.repeat(12)}` }));
 archive[260] = { role: 'assistant', content: 'HISTORICAL_RICH_MARKDOWN\n\n' + source };
 writeFileSync(join(sessionDir, oldSession + '.json'), JSON.stringify({ messages: archive }));
+const remoteImage = 'https://images.fixture.invalid/pixel.png';
+let releaseImage;
+const imageGate = new Promise(resolve => { releaseImage = resolve; });
 let releaseStream;
 const streamGate = new Promise(resolve => { releaseStream = resolve; });
 // A reply that keeps arriving, one paragraph at a time, until the test lets it finish.
@@ -51,7 +54,12 @@ const server = createServer(async (req, res) => {
   const text = String(payload.messages.findLast(message => message.role === 'user')?.content || '');
   res.setHeader('Content-Type', 'text/event-stream');
   const chunk = (delta, finish_reason = null) => res.write('data: ' + JSON.stringify({ id: 'markdown-' + requests.length, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: 'markdown-test', choices: [{ index: 0, delta, finish_reason }] }) + '\n\n');
-  if (text.includes('STREAM_MARKDOWN')) {
+  if (text.includes('IMAGE_CONFIRMATION')) {
+    // Changing a reference definition changes the existing image's src in place.
+    chunk({ role: 'assistant', content: 'IMAGE_REPLY\n\n![远程图例][sample]\n\n[sample]: ' + remoteImage });
+    await imageGate;
+    chunk({ content: '?version=2\n\nIMAGE_CHANGED' });
+  } else if (text.includes('STREAM_MARKDOWN')) {
     chunk({ role: 'assistant', content: partial });
     await streamGate;
     chunk({ content: '\n```\n\n' + source });
@@ -132,6 +140,110 @@ try {
     assert.ok(await page.locator('.measured-message').count() < 80, 'history must remain virtualized');
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'rich content must not overflow the window');
   };
+
+  const imageRequests = [];
+  await page.route('https://images.fixture.invalid/**', async route => {
+    imageRequests.push(route.request().url());
+    await route.fulfill({ path: join(documentDir, 'pixel.png'), contentType: 'image/png' });
+  });
+  await submit('IMAGE_CONFIRMATION');
+  const imageReply = page.locator('.message.assistant').filter({ hasText: 'IMAGE_REPLY' });
+  await imageReply.waitFor();
+  const showImage = imageReply.getByRole('button').filter({ hasText: '远程图例' });
+  const loadedImage = imageReply.getByRole('img', { name: '远程图例', exact: true });
+  await expect(showImage.or(loadedImage)).toBeVisible();
+  await expect(loadedImage).toHaveCount(0);
+  await expect(showImage).toContainText('images.fixture.invalid');
+  assert.deepEqual(imageRequests, []);
+  assert.deepEqual(externalRequests, []);
+  await showImage.click();
+  await expect.poll(() => loadedImage.evaluate(image => image.complete && image.naturalWidth > 0)).toBe(true);
+  assert.deepEqual(imageRequests, [remoteImage]);
+  releaseImage();
+  await imageReply.getByText('IMAGE_CHANGED', { exact: true }).waitFor();
+  await waitIdle();
+  await expect(loadedImage).toHaveCount(0);
+  await expect(showImage).toBeVisible();
+  assert.deepEqual(imageRequests, [remoteImage]);
+  assert.deepEqual(externalRequests.splice(0), [remoteImage]);
+  passed('a remote image makes one intercepted request after a click and a changed address needs another click');
+
+  const openFile = path => page.evaluate(async name => {
+    const { active } = await window.astra.bootstrap();
+    return window.astra.file(active, name, 'open');
+  }, path);
+  const documents = ['a.PDF', 'b.docx', 'c.html'].map(name => join(workspace, name));
+  const scripts = ['a.bat', 'a.command', 'a.py', 'a.xlsm', 'a.app', 'manual'].map(name => join(workspace, name));
+  for (const path of [...documents, ...scripts]) writeFileSync(path, '');
+  const alias = join(workspace, 'link.pdf');
+  symlinkSync(scripts[1], alias, 'file');
+  await app.evaluate(({ shell }) => {
+    globalThis.__fileActions = { opened: [], revealed: [] };
+    shell.openPath = async path => { globalThis.__fileActions.opened.push(path); return ''; };
+    shell.showItemInFolder = path => globalThis.__fileActions.revealed.push(path);
+  });
+  for (const path of documents) assert.deepEqual(await openFile(path), { path: realpathSync(path) });
+  const results = [];
+  for (const path of [...scripts, alias]) results.push(await openFile(path));
+  const actions = await app.evaluate(() => globalThis.__fileActions);
+  assert.deepEqual(actions.opened.slice(0, documents.length), documents.map(path => realpathSync(path)));
+  passed('permitted documents are sent to the system opener');
+
+  // Exercise the real IPC handler with a virtual platform and intercepted filesystem.
+  // Never let a probe reach the OS, even on an unpatched checkout.
+  const probes = ['\\\\host\\share\\x.png', '//host/share/x.png', '\\\\?\\UNC\\host\\share\\x.png'];
+  const probe = async platform => {
+    await app.evaluate((_, { platform, probes, roots }) => {
+      const fs = process.getBuiltinModule('node:fs'), path = process.getBuiltinModule('node:path');
+      const original = { resolve: path.resolve, platform: Object.getOwnPropertyDescriptor(process, 'platform') };
+      const calls = [];
+      globalThis.__restoreFileProbe = () => {
+        path.resolve = original.resolve;
+        Object.defineProperty(process, 'platform', original.platform);
+        for (const key of ['realpathSync', 'existsSync', 'statSync']) fs[key] = original[key];
+        delete globalThis.__restoreFileProbe;
+        return calls;
+      };
+      for (const key of ['realpathSync', 'existsSync', 'statSync']) {
+        original[key] = fs[key];
+        fs[key] = Object.assign((value, ...args) => {
+          if (roots.includes(value)) calls.push(value);
+          if (typeof value === 'string' && value.includes('x.png')) {
+            calls.push(value);
+            throw new Error('candidate reached filesystem');
+          }
+          return original[key](value, ...args);
+        }, original[key]);
+      }
+      path.resolve = (...parts) => probes.includes(parts.at(-1))
+        ? path.win32.normalize(parts.at(-1)) : original.resolve(...parts);
+      Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    }, { platform, probes, roots: [workspace, folder, sessionDir] });
+    const errors = [];
+    let calls;
+    try {
+      for (const path of probes) {
+        try { await openFile(path); } catch (error) { errors.push(String(error)); }
+      }
+    } finally {
+      calls = await app.evaluate(() => globalThis.__restoreFileProbe());
+    }
+    assert.equal(errors.length, probes.length);
+    return { errors, calls };
+  };
+  for (const platform of ['darwin', 'linux']) {
+    const { errors } = await probe(platform);
+    for (const error of errors) assert.match(error, /candidate reached filesystem/);
+  }
+  passed('macOS and Linux still resolve the candidate before physical authorization');
+  const windows = await probe('win32');
+  for (const error of windows.errors) assert.match(error, /file picker/);
+  assert.ok(windows.calls.length && windows.calls.every(path => [workspace, folder, sessionDir].includes(path)));
+  passed('Windows rejects unselected network addresses before accessing the candidate');
+  const revealed = [...scripts, alias].map(path => realpathSync(path));
+  assert.deepEqual(results, revealed.map(path => ({ path, revealed: true })));
+  assert.deepEqual(actions, { opened: documents.map(path => realpathSync(path)), revealed });
+  passed('scripts, extensionless files, and misleading symlinks are revealed only');
 
   await submit('STREAM_MARKDOWN');
   const streaming = page.locator('.message.assistant').filter({ hasText: 'STREAMING_MARKDOWN' });
@@ -425,6 +537,7 @@ try {
     await page.screenshot({ path: join(output, 'failure.png'), timeout: 2000 });
   })(), 'Failure diagnostics', 3000).catch(error => console.error(error));
 } finally {
+  releaseImage();
   releaseStream();
   releaseFollow();
   if (app) {

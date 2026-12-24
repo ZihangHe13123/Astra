@@ -589,10 +589,34 @@ def test_scroll_with_an_anchor_outside_the_session_fails_and_names_its_session(m
     result, _ = call(session_id=one, around_message_id=foreign)
     assert result["code"] == "message_not_found"
     assert f"not found in session {one}" in result["error"] and two in result["error"]
-    assert "same search result" in result["recovery_hint"]
+    assert "around_message_id alone" in result["recovery_hint"]
 
     missing, _ = call(session_id=one, around_message_id=foreign + 1000)
     assert missing["code"] == "message_not_found" and two not in missing["error"]
+
+
+def test_a_message_id_alone_opens_its_conversation(monkeypatch, tmp_path):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    sid = recall.get_or_create_session("session_one", title="one")
+    recall.log_message(recall.get_or_create_session("session_two", title="two"), "user", "elsewhere")
+    first = recall.log_message(sid, "user", "before")
+    anchor = recall.log_message(sid, "user", "the anchor")
+
+    single, alone = call(around_message_id=anchor)
+    both, paired = call(session_id=sid, around_message_id=anchor)
+    assert not single["error"] and single["output"] == both["output"]
+    assert alone == paired and alone["session_id"] == sid
+    assert [row["id"] for row in alone["window"]] == [first, anchor]
+
+
+def test_a_missing_message_id_alone_does_not_name_a_session(monkeypatch, tmp_path):
+    recall, call = _search_tool(monkeypatch, tmp_path)
+    sid = recall.get_or_create_session("session_one", title="one")
+    anchor = recall.log_message(sid, "user", "an existing message")
+    result, _ = call(around_message_id=anchor + 1000)
+    assert result["code"] == "message_not_found"
+    assert "session" not in result["error"].lower()
+    assert not (result.get("details") or {}).get("anchor_session_id")
 
 
 def test_short_terms_match_as_substrings_and_keep_not_or_sort_and_window(monkeypatch, tmp_path):

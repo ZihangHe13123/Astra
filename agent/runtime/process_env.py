@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, MutableMapping
@@ -37,6 +38,30 @@ def browser_child_environment(environ: Mapping[str, str] | None = None) -> dict[
             result[key] = ":".join(item for item in result[key].split(":")
                                    if item.split("/", 1)[0].upper() in allowed)
     return result
+
+
+_CREDENTIAL_NAME = re.compile(
+    r"(?:^|_)(?:KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIALS?|AUTH|COOKIES?)(?:_|$)",
+    re.IGNORECASE,
+)
+_kept_credentials: set[str] = set()
+
+
+def is_credential_name(name: str) -> bool:
+    """Match whole words in setting names, e.g. AUTH_CODE but not MAX_TOKENS."""
+    return _CREDENTIAL_NAME.search(name) is not None
+
+
+def keep_credential(name: str, value: str) -> None:
+    """Keep Python's lookup intact while removing the value from implicit child inheritance."""
+    os.environ[name] = value
+    os.unsetenv(name)
+    _kept_credentials.add(name.upper() if os.name == "nt" else name)
+
+
+def inherited_environment() -> dict[str, str]:
+    """Mirror implicit inheritance for launchers that pass an explicit environment."""
+    return {name: value for name, value in os.environ.items() if name not in _kept_credentials}
 
 
 def mark_agent_environment(

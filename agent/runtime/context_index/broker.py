@@ -32,12 +32,13 @@ from .models import (
 )
 from .ranking import ContextHandleRegistry, INDEX_TOKEN_BUDGET, render_selection, _normalized
 from .selection import fusion_path, merge_source_hits, rank_pages, select_rows
+from .lexical import LexicalQuery
 from .query import DEFAULT_MAX_ITEMS, QueryPlan, plan_query
 from .diagnostics import CHANNELS as _BASE_CHANNELS, ERROR_CATEGORIES, STATUSES, format_retrieval_strategy, trace_metadata
 from .retrieval_config import RetrievalConfig, RetrievalStrategy, resolve_retrieval_config
 from .record_source import RecordSource, has_active_pages
 from . import memory_chains
-from .session_source import SessionRecommendationSource, _public_summary
+from .session_source import SessionRecommendationSource, _public_summary, session_preview
 from .feedback import FeedbackStore, item_key, scope_key, OUTCOMES
 from ..token_estimator import estimate_value_tokens
 from ..tool_execution import OutsideContentResult, PartialResult
@@ -436,15 +437,18 @@ class ContextIndexBroker:
             if not self._owns_generation(request_id, request_token, generation):
                 return ContextIndexPack(request_id=request_id, rendered="")
             issued: list[tuple[ContextIndexRow, RecommendationCandidate]] = []
+            lexical = session_result.lexical or LexicalQuery.from_text(plan.query, use_switches=True)
             for candidate in selected:
                 handle = self._registry.issue(request_token, candidate)
+                archived = candidate.locator.kind == "session_message"
+                preview, lead = session_preview(candidate) if archived else (candidate.description, 0)
                 issued.append(
                     (
                         ContextIndexRow(
                             handle=handle,
                             source=candidate.source,
                             slot=candidate.slot,
-                            description=candidate.display_description or candidate.description,
+                            description=preview,
                             reason=candidate.reason,
                             project_label=candidate.project_label,
                             cache_state=candidate.cache_state,
@@ -453,8 +457,9 @@ class ContextIndexBroker:
                             memory_id=(candidate.locator.primary
                                        if candidate.locator.kind == "memory_record" and not candidate.locator.wiki_page else ""),
                             wiki_page=candidate.locator.wiki_page,
-                            scroll=((candidate.locator.primary, candidate.locator.secondary)
-                                    if candidate.locator.kind == "session_message" else None),
+                            scroll=(candidate.locator.primary, candidate.locator.secondary) if archived else None,
+                            terms=lexical.terms if archived else (),
+                            lead=lead,
                         ),
                         candidate,
                     )

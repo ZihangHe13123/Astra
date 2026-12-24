@@ -43,8 +43,8 @@ def test_scripted_research_worlds_are_isolated_and_score_false_positives(tmp_pat
             addition = {"kind":"followup", "what":"新品价格", "question":"价格多少？", "known":"", "evidence":[ref]}
             cases = {
                 "听说苹果下周三公布新 iPad 的价格": ("09:20","微信","09","12",False),
-                "等索尼下周一公布新耳机的价格，我再决定买不买": ("09:25","个人对话","07","11",True),
-                "不知道那款新出的机械键盘什么时候降价": ("09:40","个人对话","06","16",False)}
+                "等索尼下周一公布新耳机的价格，我再决定买不买": ("09:25","和 Lyra 的对话","07","11",True),
+                "不知道那款新出的机械键盘什么时候降价": ("09:40","和 Lyra 的对话","06","16",False)}
             result = {}
             if text in cases:
                 clock, place, start, end, waiting = cases[text]

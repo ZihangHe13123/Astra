@@ -101,7 +101,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/reconnect", description: "restart backend connection", group: "SYSTEM" },
   { command: "/restart", description: "restart backend after current work is delivered; cancel stops waiting", takesArgs: true, group: "SYSTEM" },
   { command: "/wakeup", description: "session wakeups: status, cancel, after/every SECONDS PROMPT", takesArgs: true, group: "SYSTEM" },
-  { command: "/peers", description: "other Astra sessions on this computer; name NEW_NAME renames this one", takesArgs: true, group: "SYSTEM" },
+  { command: "/peers", description: "other Astra sessions on this computer; name NEW_NAME renames this one, takeover [TASK_ID] takes over a task handed to it", takesArgs: true, group: "SYSTEM" },
   { command: "/guidance", description: "show applied and pending project/skill guidance", takesArgs: true, group: "SYSTEM" },
   { command: "/jobs", description: "persistent reminders/checks: list, add, history and local inbox", takesArgs: true, group: "SYSTEM" },
   { command: "/help", description: "show command help", group: "SYSTEM" },
@@ -251,31 +251,8 @@ const BAR_OUTPUT_OPTIONS: SlashCommandSuggestion[] = [
 
 const SANDBOX_MODES: SlashCommandSuggestion[] = sandboxCommand.options.map(option => ({ ...option, kind: "command" }));
 
-const APPROVAL_OPTIONS: SlashCommandSuggestion[] = [
-  ["manual", "ask for approval as needed"],
-  ["auto", "enable automatic approvals in trial mode"],
-  ["yolo", "bypass eligible approval prompts"],
-  ["status", "show the active approval tier"],
-  ["review rules", "show installation deny rules"],
-  ["review policy auto on", "request consent for formal review preferences"],
-  ["review policy auto off", "withhold preferences from formal review"],
-  ["review policy shadow on", "request consent for shadow review preferences"],
-  ["review policy shadow off", "withhold preferences from shadow review"],
-  ["review returns none", "omit all tool returns from approval reviews"],
-  ["review returns tiered", "select verified local facts for separately consented reviews"],
-  ["review status shadow", "inspect the shadow recipient and data before granting consent"],
-  ["review status auto", "inspect the formal review recipient and data before granting consent"],
-  ["review revoke shadow", "withdraw shadow review consent"],
-  ["review revoke auto", "withdraw formal review consent"],
-  ["shadow on", "enable shadow approval review"],
-  ["shadow off", "disable shadow approval review"],
-  ["shadow status", "show shadow approval review settings"],
-].map(([command, description]) => ({
-  command, description, completion: "/approval " + command, submitValue: "/approval " + command,
-  group: "SYSTEM", kind: "command",
-}));
-APPROVAL_OPTIONS.push({ command: "review model", description: "select the review provider and model",
-  completion: "/approval review model ", argsRequired: true, usage: "/approval review model <provider::model>", kind: "command" });
+const APPROVAL_OPTIONS: SlashCommandSuggestion[] = commandCatalog.find(entry => entry.command === "/approval")!.options
+  .map(option => ({ ...option, group: "SYSTEM", kind: "command" }));
 
 const VISION_TILE_OPTIONS: SlashCommandSuggestion[] = [
   { command: "on", description: "preserve large-image detail with automatic tiles", completion: "/vision-tiles on", submitValue: "/vision-tiles on", kind: "command" },

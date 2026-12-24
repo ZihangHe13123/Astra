@@ -70,7 +70,7 @@ def test_weixin_private_turn_has_one_searchable_session(tmp_path, monkeypatch, a
     workspace = tmp_path / "work"
     workspace.mkdir()
     monkeypatch.setenv("SANDBOX_WORKDIR", str(workspace))
-    message = ChannelMessage("weixin", OWNER, OWNER, "安排荞麦早餐", attachments="附件说明")
+    message = ChannelMessage("weixin", OWNER, OWNER, "安排荞麦早餐", attachments="附件说明", local_tools=True)
     name = channel_session_name(message)
     sessions = tmp_path / "sessions"
     previous = AgentContext(persona_id="archive-fixture")
@@ -124,7 +124,7 @@ def test_error_events_do_not_enter_assistant_archive(tmp_path, archive, partial)
                {"type": "error", "message": "内部错误提示"}]
     agent = ScriptedChannelAgent(events)
     router = AgentChannelRouter(agent, asyncio.Lock(), tmp_path / "sessions", archive=write)
-    message = ChannelMessage("weixin", OWNER, OWNER, "这是一条问题")
+    message = ChannelMessage("weixin", OWNER, OWNER, "这是一条问题", local_tools=True)
     reply = asyncio.run(router.handle(message))
     assert reply == ("已收到一段内容" if partial else "[Error: 内部错误提示]")
     expected = [("user", "这是一条问题")]
@@ -143,7 +143,7 @@ def test_failed_archive_only_warns_and_keeps_conversation(tmp_path, caplog):
     agent = ScriptedChannelAgent([{"type": "chunk", "content": "REPLY_BODY_MARKER"}])
     sessions = tmp_path / "sessions"
     router = AgentChannelRouter(agent, asyncio.Lock(), sessions, archive=fail)
-    message = ChannelMessage("weixin", OWNER, OWNER, "USER_BODY_MARKER")
+    message = ChannelMessage("weixin", OWNER, OWNER, "USER_BODY_MARKER", local_tools=True)
     assert asyncio.run(router.handle(message)) == "REPLY_BODY_MARKER"
     history = SessionStore(sessions / f"{channel_session_name(message)}.json").load(readonly=True)
     assert [(m["role"], m["content"]) for m in history["messages"]] == [
@@ -154,6 +154,24 @@ def test_failed_archive_only_warns_and_keeps_conversation(tmp_path, caplog):
     assert "USER_BODY_MARKER" not in caplog.text and "REPLY_BODY_MARKER" not in caplog.text
 
 
+def test_weixin_owner_replies_in_the_session_with_the_scheduled_push(tmp_path, archive):
+    _, path, write = archive
+    sessions = tmp_path / "sessions"
+    router = AgentChannelRouter(ScriptedChannelAgent([]), asyncio.Lock(), sessions, archive=write)
+    owner = ChannelMessage("weixin", OWNER, OWNER, "说说第二条", local_tools=True)
+
+    async def scenario():
+        await router.record_outbound("weixin", OWNER, "定时简报")
+        await router.handle(owner)
+
+    asyncio.run(scenario())
+    saved = SessionStore(sessions / f"{channel_session_name(owner)}.json").load(readonly=True)
+    expected = [("assistant", "定时简报"), ("user", "说说第二条")]
+    assert [(m["role"], m["content"]) for m in saved["messages"]] == _contents(path) == expected
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT COUNT(DISTINCT session_id) FROM messages").fetchone() == (1,)
+
+
 def test_outbound_and_image_only_input_use_channel_archive(tmp_path, monkeypatch, archive):
     _, path, write = archive
     workspace = tmp_path / "sandbox"
@@ -161,7 +179,8 @@ def test_outbound_and_image_only_input_use_channel_archive(tmp_path, monkeypatch
     monkeypatch.setenv("SANDBOX_WORKDIR", str(workspace))
     agent = ScriptedChannelAgent([])
     router = AgentChannelRouter(agent, asyncio.Lock(), tmp_path / "sessions", archive=write)
-    image_only = ChannelMessage("weixin", OWNER, OWNER, "", images=(ChannelImage("data:image/png;base64,AA=="),))
+    image_only = ChannelMessage(
+        "weixin", OWNER, OWNER, "", images=(ChannelImage("data:image/png;base64,AA=="),), local_tools=True)
 
     async def scenario():
         await router.record_outbound("weixin", OWNER, "定时推送一条消息")
@@ -191,7 +210,7 @@ def test_real_backend_archives_weixin_turn_under_astra_home(tmp_path, monkeypatc
                 if len(rows) == 2 or time.monotonic() >= deadline:
                     break
                 time.sleep(0.01)
-    name = channel_session_name(ChannelMessage("weixin", OWNER, OWNER, ""))
+    name = channel_session_name(ChannelMessage("weixin", OWNER, OWNER, "", local_tools=True))
     assert rows == [(name, "user", "write the fixture"), (name, "assistant", "saved")]
 
 
@@ -240,7 +259,7 @@ def test_cli_backfill_matches_live_index_and_is_restart_safe(tmp_path):
     source = tmp_path / "source journals"
     source.mkdir()
     target = tmp_path / "index # % folder" / "sessions.db"
-    key = channel_session_name(ChannelMessage("weixin", "peer", "peer", ""))
+    key = channel_session_name(ChannelMessage("weixin", "peer", "peer", "", local_tools=True))
     journal = source / f"{key}.jsonl"
     t0 = 1700000100.25
     intro = _message("assistant", "已检查荞麦", t0 + 1, tool_calls=[{"id": "tool-fixture"}])

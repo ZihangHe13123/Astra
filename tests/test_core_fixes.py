@@ -885,88 +885,29 @@ def test_react_agent_precompresses_before_first_llm_request():
     run(scenario())
 
 
-def test_react_agent_adds_one_compact_transient_date_anchor(monkeypatch):
-    from agent.runtime import time_utils
+class _DateRecordingLLM:
+    class _Config:
+        capabilities = frozenset({"reasoning"})
 
-    class FakeNow:
-        def strftime(self, fmt):
-            return {
-                "%Y-%m-%d": "2026-08-24",
-                "%z": "+0800",
-                "%Y-%m-%d %H:%M:%S %Z %z": "2026-08-24 09:15:00 +08 +0800",
-                "%Y年%m月%d日 %H:%M:%S %Z": "2026年08月24日 09:15:00 +08",
-            }[fmt]
+    config = _Config()
 
-    class FakeLLM:
-        class _Config:
-            capabilities = frozenset({"reasoning"})
+    def __init__(self):
+        self.prompts = []
 
-        config = _Config()
-
-        def __init__(self):
-            self.messages = None
-
-        async def chat_stream(self, messages, tools):
-            self.messages = messages
+    async def chat_stream(self, messages, tools):
+        self.prompts.append([item["content"] for item in messages if item["role"] == "user"])
+        if len(self.prompts) == 1:
+            yield {"type": "tool_calls", "calls": [{"id": "call-1", "name": "noop", "arguments": "{}"}],
+                   "content": "", "reasoning_content": "", "usage": None}
+        else:
             yield {"type": "done", "content": "ok", "usage": None}
 
-    monkeypatch.setattr(time_utils, "current_datetime", lambda: FakeNow())
 
-    async def scenario():
-        llm = FakeLLM()
-        agent = ReActAgent("agent", llm, ToolRegistry(), max_iterations=1)
-
-        await agent.reply(Msg(content=[ContentBlock.text("今天有什么新闻")]))
-
-        prompt_text = json.dumps(llm.messages, ensure_ascii=False)
-        stored_text = json.dumps(agent.context.messages, ensure_ascii=False)
-        assert prompt_text.count("[SYSTEM-SUPPLIED DATE ANCHOR]") == 1
-        assert "Local date: 2026-08-24; UTC offset: +08:00." in prompt_text
-        assert "runtime_current_time" not in prompt_text
-        assert "[SYSTEM-SUPPLIED DATE ANCHOR]" not in stored_text
-
-    run(scenario())
-
-
-def test_react_agent_keeps_one_date_anchor_across_iterations(monkeypatch):
-    from agent.runtime import time_utils
-
-    class FakeNow:
-        def strftime(self, fmt):
-            return {
-                "%Y-%m-%d": "2026-08-24",
-                "%z": "+0800",
-                "%Y-%m-%d %H:%M:%S %Z %z": "2026-08-24 09:15:00 +08 +0800",
-                "%Y年%m月%d日 %H:%M:%S %Z": "2026年08月24日 09:15:00 +08",
-            }[fmt]
-
-    class FakeLLM:
-        class _Config:
-            capabilities = frozenset({"reasoning"})
-
-        config = _Config()
-
-        def __init__(self):
-            self.prompts = []
-
-        async def chat_stream(self, messages, tools):
-            self.prompts.append(messages)
-            if len(self.prompts) == 1:
-                yield {
-                    "type": "tool_calls",
-                    "calls": [{
-                        "id": "call-1",
-                        "name": "noop",
-                        "arguments": "{}",
-                    }],
-                    "content": "",
-                    "reasoning_content": "",
-                    "usage": None,
-                }
-            else:
-                yield {"type": "done", "content": "ok", "usage": None}
-
-    monkeypatch.setattr(time_utils, "current_datetime", lambda: FakeNow())
+@pytest.mark.parametrize("question", ["今天有什么新闻", "昨晚改了哪些文件", "what changed yesterday", "当前有多少 skill"])
+@pytest.mark.parametrize(("timezone_name", "anchors"), [("", 0), ("Pacific/Kiritimati", 1)])
+def test_the_configured_zone_not_the_wording_decides_the_date_anchor(monkeypatch, question, timezone_name, anchors):
+    """Every message already carries its own local time; only another configured zone adds a date."""
+    monkeypatch.setenv("AGENT_TIMEZONE", timezone_name)
 
     async def scenario():
         registry = ToolRegistry()
@@ -975,27 +916,19 @@ def test_react_agent_keeps_one_date_anchor_across_iterations(monkeypatch):
             return "done"
 
         registry.register(ToolDef("noop", "noop", {"type": "object"}, noop))
-        llm = FakeLLM()
+        llm = _DateRecordingLLM()
         agent = ReActAgent("agent", llm, registry, max_iterations=3)
-
-        await agent.reply(Msg(content=[ContentBlock.text("总结今天的修改")]))
+        await agent.reply(Msg(content=[ContentBlock.text(question)]))
 
         assert len(llm.prompts) == 2
-        for prompt in llm.prompts:
-            rendered = json.dumps(prompt, ensure_ascii=False)
-            assert rendered.count("[SYSTEM-SUPPLIED DATE ANCHOR]") == 1
-            assert "runtime_current_time" not in rendered
+        for user_messages in llm.prompts:
+            asked = next(text for text in user_messages if question in text)
+            assert asked.count("[SYSTEM-SUPPLIED DATE ANCHOR]") == anchors
+            assert asked.count("UTC offset: +14:00") == anchors
+            assert asked.count("</message_time>") == 1
+        assert "[SYSTEM-SUPPLIED DATE ANCHOR]" not in json.dumps(agent.context.messages, ensure_ascii=False)
 
     run(scenario())
-
-
-def test_relative_date_anchor_ignores_generic_current_state_language():
-    from agent.runtime.time_utils import needs_relative_date_anchor
-
-    assert needs_relative_date_anchor("当前有多少 skill") is False
-    assert needs_relative_date_anchor("现在这个配置能用吗") is False
-    assert needs_relative_date_anchor("总结今天的修改") is True
-    assert needs_relative_date_anchor("昨天改了哪些文件") is True
 
 
 def test_date_anchor_preserves_multimodal_user_content():
@@ -1706,7 +1639,7 @@ def test_react_agent_discards_invalid_tool_json_before_history_or_execution():
         events = [event async for event in agent.reply_stream(Msg(content=[ContentBlock.text("run")]))]
 
         failure = next(event for event in events if event.get("code") == "invalid_arguments")
-        assert failure["retryable"] is False
+        assert failure["retryable"] is True
         assert failure["tool_name"] == "demo"
         assert executed == []
         assert not any(event["type"] in {"tool_calls", "tool_result"} for event in events)
@@ -2100,7 +2033,7 @@ def test_long_unclosed_tool_string_recovers_when_provider_misreports_stop():
     assert failure.details["finish_reason_mismatch"] is True
 
 
-def test_short_unclosed_json_remains_nonretryable_invalid_arguments():
+def test_short_unclosed_json_is_invalid_arguments_not_a_truncation():
     agent = ReActAgent("agent", Mock(), ToolRegistry())
 
     calls, failure = agent._validated_tool_calls(
@@ -2112,7 +2045,89 @@ def test_short_unclosed_json_remains_nonretryable_invalid_arguments():
     assert calls is None
     assert failure is not None
     assert failure.code == "invalid_arguments"
-    assert failure.retryable is False
+    assert failure.retryable is True
+
+
+def _run_tool_argument_script(raw_arguments: list[str]):
+    """Drive the loop with a model that sends each string as a write_file call; returns what ran."""
+    executed = []
+    registry = ToolRegistry()
+
+    async def write_file(**arguments):
+        executed.append(arguments)
+        return "written"
+
+    registry.register(ToolDef("write_file", "write", {"type": "object"}, write_file))
+
+    class ScriptedLLM:
+        def __init__(self):
+            self.prompts = []
+            self.tool_requests = 0
+
+        async def chat_stream(self, messages, tools):
+            index = len(self.prompts)
+            self.prompts.append(messages)
+            if not tools or index == len(raw_arguments):
+                yield {"type": "done", "content": "finished", "usage": None}
+                return
+            self.tool_requests += 1
+            yield {
+                "type": "tool_calls",
+                "calls": [{"id": f"call-{index}", "name": "write_file", "arguments": raw_arguments[index]}],
+                "content": "",
+                "finish_reason": "tool_calls",
+                "usage": None,
+            }
+
+    async def scenario():
+        llm = ScriptedLLM()
+        agent = ReActAgent("agent", llm, registry, max_iterations=6)
+        events = [event async for event in agent.reply_stream(Msg(content=[ContentBlock.text("write it")]))]
+        return llm, events
+
+    llm, events = run(scenario())
+    return executed, llm, events
+
+
+def test_raw_line_breaks_in_tool_arguments_run_as_the_model_wrote_them():
+    raw = '{"path":"notes.md","content":"first\nsecond\tline","meta":{"path":"other.md","content":"z"}}'
+
+    executed, llm, events = _run_tool_argument_script([raw])
+
+    assert executed == [{
+        "path": "notes.md",
+        "content": "first\nsecond\tline",
+        "meta": {"path": "other.md", "content": "z"},
+    }]
+    assert len(llm.prompts) == 2
+    assert events[-1]["type"] == "done"
+
+
+@pytest.mark.parametrize("raw", [
+    '{"path":"a.py","edits":[{"old":"x","new":"y"}],}',
+    '{"path":"a.py","content":"y = [1, 2, ]\\n",}',
+    "{'path':'a.py','content':'x'}",
+    '{path:"a.py",content:"x"}',
+    'Here is the call: {"path":"a.py","content":"x"}',
+    '{"path":"a.py","content":"x"}{"path":"b.py","content":"y"}',
+])
+def test_invalid_tool_json_is_never_guessed_and_the_model_sends_it_again(raw):
+    corrected = {"path": "a.py", "content": "y = [1, 2, ]\n"}
+
+    executed, llm, events = _run_tool_argument_script([raw, json.dumps(corrected)])
+
+    assert executed == [corrected]
+    assert sum(event.get("code") == "invalid_arguments" for event in events) == 1
+    assert any("INVALID ARGUMENTS" in str(message.get("content")) for message in llm.prompts[1])
+    assert events[-1]["type"] == "done"
+
+
+def test_a_model_that_keeps_sending_invalid_tool_json_is_stopped():
+    executed, llm, events = _run_tool_argument_script(['{"path":"a.py",}'] * 5)
+
+    assert executed == []
+    assert llm.tool_requests == 3
+    assert any(event.get("stage") == "stopped" for event in events)
 
 
 def test_openai_stream_preserves_finish_reason_before_usage_only_chunk():
@@ -2470,6 +2485,16 @@ def test_git_tools_reject_path_escape(tmp_path):
     run(scenario())
 
 
+def _git_no_filters_process():
+    from unittest.mock import MagicMock
+
+    proc = MagicMock()
+    proc.__enter__.return_value = proc
+    proc.communicate.return_value = b"", b""
+    proc.poll.return_value = 1
+    return proc
+
+
 def test_git_runner_uses_blocking_subprocess_for_unicode_cwd(monkeypatch, tmp_path):
     from agent.runtime.tools import git as git_tools
 
@@ -2490,6 +2515,8 @@ def test_git_runner_uses_blocking_subprocess_for_unicode_cwd(monkeypatch, tmp_pa
             return self.returncode
 
     def fake_popen(args, **kwargs):
+        if "config" in args:
+            return _git_no_filters_process()
         captured["args"] = args
         captured["kwargs"] = kwargs
         return FakePopen(args, **kwargs)
@@ -2502,7 +2529,11 @@ def test_git_runner_uses_blocking_subprocess_for_unicode_cwd(monkeypatch, tmp_pa
     ))
 
     assert result["output"] == "clean"
-    assert captured["args"] == ["git", "status"]
+    assert captured["args"] == [
+        "git", "--no-pager", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+        "-c", "submodule.recurse=false", "-c", "log.showSignature=false", "-c", "format.pretty=medium",
+        "-c", "status.submoduleSummary=false", "status", "--ignore-submodules=dirty",
+    ]
     assert str(captured["kwargs"]["cwd"]) == str(unicode_cwd)
     assert captured["kwargs"]["env"]["GIT_OPTIONAL_LOCKS"] == "0"
     assert captured["kwargs"]["stdout"] != git_tools.subprocess.PIPE
@@ -2525,7 +2556,8 @@ def test_git_runner_timeout_terminates_process_tree(monkeypatch, tmp_path):
             return self.returncode
 
     process = HangingPopen([])
-    monkeypatch.setattr(git_tools.subprocess, "Popen", lambda *args, **kwargs: process)
+    monkeypatch.setattr(git_tools.subprocess, "Popen",
+                        lambda argv, **kwargs: _git_no_filters_process() if "config" in argv else process)
 
     def terminate(proc):
         terminated.append(proc.pid)
@@ -2777,7 +2809,8 @@ def test_git_timeout_is_a_failure_that_marks_partial_output(tmp_path, monkeypatc
     def terminate(proc):
         proc.returncode = -9
 
-    monkeypatch.setattr(git_tools.subprocess, "Popen", HangingGit)
+    monkeypatch.setattr(git_tools.subprocess, "Popen",
+                        lambda argv, **kwargs: _git_no_filters_process() if "config" in argv else HangingGit(argv, **kwargs))
     monkeypatch.setattr(git_tools, "_terminate_process_tree", terminate)
     monkeypatch.setattr(git_tools, "_git_timeout", lambda args: 0)
     monkeypatch.setenv("AGENT_ALLOW_GIT_WRITE", "1")
@@ -3285,6 +3318,26 @@ def test_model_profiles_include_separate_local_endpoints(monkeypatch):
     assert context_limit_for_model("gemma-4-12B-it") == 32_768
 
 
+def test_a_local_model_is_offered_only_once_its_server_address_is_set(monkeypatch, tmp_path):
+    from agent.cli.model_catalog import configured_model_catalog
+
+    monkeypatch.setenv("AGENT_USER_MODELS_FILE", str(tmp_path / "none.yaml"))
+    monkeypatch.delenv("QWEN_BASE_URL", raising=False)
+    monkeypatch.setenv("GEMMA_BASE_URL", " ")  # An optional .env entry left empty.
+    before = configured_model_catalog()
+    assert before.entries and not before.errors
+    # Whatever a new user is offered needs a key first: nothing claims to be ready.
+    assert all(entry.profile.api_key_env or entry.profile.api_key_resolver for entry in before.entries
+               if entry.provider_id == "configured")
+    assert before.resolve_persisted("configured::Qwen3.6-35B-A3B") is None
+
+    monkeypatch.setenv("QWEN_BASE_URL", "http://127.0.0.1:18081/v1")
+    after = configured_model_catalog()
+    assert {entry.key for entry in after.entries} - {entry.key for entry in before.entries} == {
+        "configured::Qwen3.6-35B-A3B"}
+    assert after.resolve_persisted("configured::Qwen3.6-35B-A3B").base_url == "http://127.0.0.1:18081/v1"
+
+
 def test_model_selection_persists_and_restores(monkeypatch, tmp_path):
     from agent.cli.model_preferences import (
         load_selected_model,
@@ -3387,7 +3440,7 @@ def test_bar_mode_isolates_and_persists_separate_bar_sessions(monkeypatch, tmp_p
 
     mode = BarModeController(agent)
     register_bar_tools(agent.tools, mode)
-    assert agent._available_tool_schemas("serve a drink", set(), {}, set()) == []
+    assert agent._available_tool_schemas(set(), {}, set()) == []
     assert mode.enter(first_path) is True
     assert mode.active is True
     assert agent.context is not work_context
@@ -3406,7 +3459,7 @@ def test_bar_mode_isolates_and_persists_separate_bar_sessions(monkeypatch, tmp_p
     assert agent.tools_enabled is True
     assert agent.tool_allowlist == set(BAR_MODEL_TOOL_NAMES)
     assert agent.forced_tool_name == BAR_TURN_TOOL_NAME
-    assert [item["function"]["name"] for item in agent._available_tool_schemas("记住这个", set(), {}, set())] == [
+    assert [item["function"]["name"] for item in agent._available_tool_schemas(set(), {}, set())] == [
         "bar_turn",
     ]
     assert mode.set_output_mode("stream") is True
@@ -3419,7 +3472,7 @@ def test_bar_mode_isolates_and_persists_separate_bar_sessions(monkeypatch, tmp_p
     assert "绝对不要把 `serve_drink(...)` 等调用语法写进普通正文" in agent.context.system_prompt
     assert "应先完成对应杯子动作" not in agent.context.system_prompt
     assert sorted(item["function"]["name"] for item in agent._available_tool_schemas(
-        "换一杯并调暗灯光", set(), {}, set(),
+        set(), {}, set(),
     )) == sorted(BAR_STREAM_TOOL_NAMES)
     assert mode.set_output_mode("atomic") is True
     assert agent.context.system_prompt == BAR_MODE_PROMPT
@@ -6956,48 +7009,25 @@ def test_provider_applies_configured_vision_detail_to_request_body():
     assert kwargs["messages"][0]["content"][0]["image_url"]["detail"] == "high"
 
 
-def test_search_web_auto_routes_new_ai_model_queries_to_exa(monkeypatch):
-    import agent.runtime.tools.web as web_module
-
-    calls = []
-
-    class FakeResponse:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {
-                "resolvedSearchType": "auto",
-                "results": [{
-                    "title": "LongCat model review",
-                    "url": "https://example.test/longcat",
-                    "highlights": ["Model benchmark summary."],
-                }],
-            }
-
-    class FakeClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def post(self, url, **kwargs):
-            calls.append(("post", url))
-            return FakeResponse()
-
-        async def get(self, url, **kwargs):
-            raise AssertionError(f"SearXNG should not run first: {url}")
-
+@pytest.mark.parametrize(("arguments", "expected"), [
+    ({"category": "news"}, "exa"),
+    ({"category": "science"}, "exa"),
+    ({}, "searxng"),
+    ({"category": "general"}, "searxng"),
+])
+def test_search_web_auto_follows_the_category_not_the_words_of_the_query(monkeypatch, arguments, expected):
     monkeypatch.setenv("EXA_API_KEY", "test-exa-key")
-    from http_page_fixture import install_page_client
-    install_page_client(monkeypatch, web_module, FakeClient)
+    page = {"results": [{"title": "SearXNG hit", "url": "https://searx.example.test/hit", "content": "snippet"}]}
+    calls = _fake_web_transport(monkeypatch, get=lambda url: page, post=_exa_first_page)
 
     async def scenario():
         registry = ToolRegistry()
         register_web_tools(registry, None, default_provider="auto")
-        result = await registry.execute("search_web", {"query": "LongCat 新出的模型评价如何"})
+        result = await registry.execute("search_web", {"query": "LongCat 最新模型 benchmark", **arguments})
 
         assert result["error"] == ""
-        assert "LongCat model review" in result["output"]
-        assert calls == [("post", "https://api.exa.ai/search")]
+        assert [kind for kind, _ in calls] == [{"exa": "post", "searxng": "get"}[expected]]
+        assert {"exa": "Exa first page", "searxng": "SearXNG hit"}[expected] in result["output"]
 
     run(scenario())
 
@@ -8143,12 +8173,12 @@ def test_search_web_auto_keeps_searxng_only_parameters_off_exa(monkeypatch, extr
     async def scenario():
         registry = ToolRegistry()
         register_web_tools(registry, None)
-        # Without the extra parameter this query is one that auto sends to Exa.
-        plain = await registry.execute("search_web", {"query": "latest model report"})
+        # Without the extra parameter this call is one that auto sends to Exa.
+        plain = await registry.execute("search_web", {"query": "latest model report", "category": "news"})
         assert "Exa first page" in plain["output"]
         assert calls == [("post", "https://api.exa.ai/search")]
 
-        result = await registry.execute("search_web", {"query": "latest model report", **extra})
+        result = await registry.execute("search_web", {"query": "latest model report", "category": "news", **extra})
 
         assert result["error"] == ""
         assert [kind for kind, _ in calls].count("post") == 1
@@ -8174,7 +8204,7 @@ def test_search_web_auto_stays_on_exa_for_a_preference_and_names_it(monkeypatch,
         registry = ToolRegistry()
         register_web_tools(registry, None)
 
-        result = await registry.execute("search_web", {"query": "latest model report", **extra})
+        result = await registry.execute("search_web", {"query": "latest model report", "category": "news", **extra})
 
         assert result["error"] == ""
         assert calls == [("post", "https://api.exa.ai/search")]
@@ -9916,8 +9946,10 @@ def test_api_bootstrap_constructs_saved_off_agent(monkeypatch, tmp_path):
         lambda _self, _event: lambda function: function,
         raising=False,
     )
-    from agent.cli import api_server
+    from agent.cli import api_server, backend
 
+    # Not the checkout's own .env: the agent built here would use that person's keys and services.
+    monkeypatch.setattr(backend, "load_project_env", lambda _root: None)
     settings = tmp_path / "settings.json"
     settings.write_text(
         json.dumps({
@@ -10054,13 +10086,12 @@ def test_read_image_tiles_schema_and_execution_are_policy_gated(tmp_path):
         max_iterations=1,
     )
 
-    enabled = agent._available_tool_schemas("inspect", {"core"}, {}, set())
+    enabled = agent._available_tool_schemas({"core"}, {}, set())
     enabled_names = [schema["function"]["name"] for schema in enabled]
     assert "read_image_tiles" in enabled_names
     assert enabled_names == [
         schema["function"]["name"]
         for schema in agent._available_tool_schemas(
-            "inspect",
             {"core"},
             {"read_image_tiles": 2},
             {"read_image_tiles"},
@@ -10068,7 +10099,7 @@ def test_read_image_tiles_schema_and_execution_are_policy_gated(tmp_path):
     ]
 
     agent.set_vision_tiles_enabled(False)
-    disabled = agent._available_tool_schemas("inspect", {"core"}, {}, set())
+    disabled = agent._available_tool_schemas({"core"}, {}, set())
     assert "read_image_tiles" not in {
         schema["function"]["name"] for schema in disabled
     }

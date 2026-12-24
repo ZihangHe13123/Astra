@@ -59,7 +59,9 @@ refused, turn it back on in the iPhone's Settings → Notifications → Astra.
 
 The phone is notified of what the Mac would notify you of while you are not at
 it: an approval or a question at once, and finished long replies, scheduled-job
-results and the budget notice gathered into one notification a minute. Nothing
+results, news of work the personal thread handed out (a result, stopped
+unfinished, or not done) and the budget notice gathered into one notification a
+minute. Nothing
 is sent while the phone has Astra open, and you count as away from the Mac when
 its window is not in front or the Mac has been idle or locked for two minutes.
 Tapping a notification opens that conversation.

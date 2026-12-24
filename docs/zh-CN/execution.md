@@ -36,6 +36,11 @@
 主机 `execute_shell`（包括 WSL）使用开启 `pipefail` 的 Bash，`pytest | tail -n 30` 仍会保留测试失败的管道退出码。
 需要末条命令决定管道状态时，可显式执行 `set +o pipefail`。不启用 `errexit`；Docker 和 Minimal 持久 Bash 的 Shell 选项保持各自配置。
 
+Windows 上 `environment=auto` 把 Linux 风格的命令（`ls`、`grep`、`/tmp/...`）交给 WSL Bash，其余交给 `cmd.exe`。
+没有安装 WSL 发行版的电脑上，所有命令都在 `cmd.exe` 运行，工具说明也会这样告诉模型；此时 `environment=wsl` 会被拒绝并说明原因。
+Astra 启动时从当前用户的登记信息读取一次已安装的发行版，装好新的发行版后需要重启 Astra。
+`AGENT_WSL_DISTRO` 里的名字只有在该发行版确实已安装时才算数，Docker Desktop 自带的发行版不算。
+
 进程回执提供 `output_reader`，其中含 `process_read`（子代理为 `delegate_read`）及可直接调用的参数。
 前台输出被截断时也保留进程读取句柄，无需为了读日志扩大文件工具的允许目录。
 
@@ -45,7 +50,7 @@
 
 ## Minimal 模式的 Bash 环境
 
-Minimal Mode 的 `bash` 工具保留一个持久交互式 Shell，工作目录和导出的变量会跨调用保留。Windows 使用 WSL Bash，macOS/Linux 使用原生 Bash，并报告中性的 `posix` 环境。
+Minimal Mode 的 `bash` 工具保留一个持久交互式 Shell，工作目录和导出的变量会跨调用保留。Windows 使用 WSL Bash，需要已安装的发行版；macOS/Linux 使用原生 Bash，并报告中性的 `posix` 环境。
 
 每条命令默认超时 300 秒。跨平台配置 `ASTRA_PERSISTENT_BASH_TIMEOUT` 优先；只有未设置它时才读取旧 `ASTRA_WSL_PERSISTENT_TIMEOUT`。后者虽然名称含 WSL，仍兼容 WSL 和原生主机。
 
@@ -61,9 +66,17 @@ macOS 上的 `/sandbox status` 会列出 Native 能找到的开发命令、只�
 
 程序仍使用临时主目录和受限环境。命令可见时，缺少依赖或网络权限仍可能导致运行失败。
 
+macOS 上，程序可以使用 Python 进程池。`tsx` 等工具可以在自己的临时目录里监听和连接 Unix 套接字。获得网络代理许可的命令只能连接代理套接字。安装了命令行工具的 SDK 后，Astra 会为 C、C++ 和 Swift 设置 `SDKROOT`。每次运行都从空的编译缓存开始，Swift 编译可能较慢。
+
+Astra 从 `.env` 读取的密钥不会随环境变量传给沙箱监督进程和其他子进程。[MCP 服务](integrations.md#mcp)需要逐个声明所需密钥。关闭沙箱时，本地命令仍能获得完整环境，包括这些密钥。
+
+在 macOS 上，沙箱内的程序仍能读取同一用户其他程序的启动参数和启动环境。请避免在命令行参数或 Shell 导出变量中写入密钥。升级前已启动的长期后台进程需要重启才能应用这一变化。
+
 #### Native 中的 Git
 
 内置的状态、日志、差异、提交详情和分支查询在 Native 内运行。Shell 对 Git 元数据也只有读取权限。内置暂存、提交等写操作每次都申请一次宿主执行，可能运行仓库钩子或联网。请核对审批卡上的仓库和命令。即使使用 Auto、YOLO 或配置了 `AGENT_ALLOW_GIT_WRITE=1`，离开 Native 仍需本人确认。后续调用继续使用 Native，拒绝或失败时不会自动切到宿主重试。
+
+获批的命令会带上当前工作区适用的全局 Git 身份。目标仓库的身份设置仍然优先。临时配置不包含全局别名、凭据助手、钩子和签名设置。
 
 #### 为命令授权一个目录
 
@@ -293,8 +306,11 @@ macOS 示例：
   工具搜索支持「邮件」「日历」「幻灯片」等中文关键词，精确名称优先。结果超过一页时，按提示的 `offset` 继续取定义。
   渠道会话提供文件发送，按需搜索在定时唤醒回合提供结果上报。全量模式会预留同一会话后续唤醒所需的上报工具。
   配置 Exa 后同时开放搜图和读候选图，打包安装提供随包依赖查询。
-- 设为 `PROMPT_CACHE_STABLE_TOOLS=0` 后，可用 `TOOL_PROGRESSIVE_EXPOSURE=1` 恢复旧核心/相关工具组及 `activate_tool_group`，以缩小首次未缓存提示，但会增加前缀缓存失效。
-- `AGENT_TOOL_EXPOSE` 和 `AGENT_TOOL_HIDE` 接受逗号分隔的工具名。前者把默认不开放的工具加入清单：`conclave`（不开放也能用 `/conclave` 命令）、`notebook_execute`、`project_verifier_init`、`git_pull`、`git_reset`、`git_revert`、`extract_url` 和 `browser_extract`（读网页用 `fetch_url` 和 `web_extract`，渲染页面用浏览器工具）以及 `search_status`；后者从清单中去掉默认工具。同一工具同时出现在两者中时保持隐藏。明确列出这些工具的模式和工作流仍可使用它们。
+- 设为 `PROMPT_CACHE_STABLE_TOOLS=0` 后，可用 `TOOL_PROGRESSIVE_EXPOSURE=1` 恢复旧清单：每轮从核心工具开始，由模型用 `activate_tool_group` 打开其他工具组，以缩小首次未缓存提示，但会增加前缀缓存失效。
+- `AGENT_TOOL_EXPOSE` 和 `AGENT_TOOL_HIDE` 接受逗号分隔的工具名。前者把默认不开放的工具加入清单，后者从清单中去掉默认工具；同一工具同时出现在两者中时保持隐藏。明确列出这些工具的模式和工作流仍可使用它们。默认不开放的工具有：
+  - `conclave`（不开放也能用 `/conclave` 命令）、`notebook_execute`和 `project_verifier_init`；
+  - `git_pull`、`git_reset` 和 `git_revert`；
+  - `extract_url`、`browser_extract` 和 `search_status`（读网页用 `fetch_url` 和 `web_extract`，渲染页面用浏览器工具）。
 - `skills_list(query=关键词)` 可搜索活跃与休眠技能。延迟披露模式下先用 `tool_search(family="skills")` 找到它。
 - `AGENT_MAX_REACT_ITERATIONS=50` 为整轮设置粗粒度上限；`0` 表示无固定次数上限，重复调用、熔断、提示预算和取消检查仍有效。
 

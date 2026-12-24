@@ -269,6 +269,8 @@ def test_tool_creates_only_after_approval_and_records_the_persons_words(tmp_path
     assert created["error"] == ""
     card = asked[-1]
     assert card["approval_title"] == "新建定时任务：喝水"
+    # The windows call the personal thread Lyra; the card says where the result goes by that name.
+    assert "写进和 Lyra 的对话" in card["approval_effect"] and "个人对话" not in card["approval_effect"]
     assert card["target"] == "每天 08:00（Asia/Singapore）；一条提醒"
     # Every change is decided on its own; there is no "allow for this session".
     assert card["choices"] == ["once", "deny"]
@@ -439,14 +441,6 @@ def test_tool_refuses_without_the_persons_request_and_checks_arguments_before_as
                  {"action": "add", "name": "x", "prompt": "x", "at": "2001-01-01 08:00"}):
         assert call(registry, **args)["error"]
     assert asked == []
-
-
-def test_schedule_requests_route_to_the_jobs_tool():
-    registry = ToolRegistry()
-    register_jobs_tool(registry, home=Path("unused"), workdir=Path.cwd, request=lambda: "", model_key=lambda: "")
-    for text in ("每天早上8点提醒我喝水", "remind me at 3pm", "every morning check the news", "定时任务暂停一下"):
-        assert "schedule" in registry.select_groups(text)
-    assert "schedule" not in registry.select_groups("帮我看看这个文件")
 
 
 def test_tool_sets_or_clears_the_quiet_hours_with_approval(tmp_path, monkeypatch):

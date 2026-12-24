@@ -48,6 +48,8 @@ mkdir -p .astra
 cp config/channels.example.json .astra/channels.json
 ```
 
+安装包把 `channels.json` 放在用户数据目录里。
+
 设置 `qq.enabled=true`，默认监听 `127.0.0.1:2280`，NapCat 反向 WebSocket 地址为 `ws://127.0.0.1:2280`。在 NapCat 里设置 access token，并把相同的值放入 `ASTRA_QQ_ACCESS_TOKEN`，不写入 JSON。没有 token 时 Astra 分不清 NapCat 和这台电脑上的其他程序：仍回复已准入的联系人，但 `owner_users` 只按普通联系人对待，并在日志里警告。带 `Origin` 头的握手一律拒绝，网页打不开这个连接（NapCat 不发这个头）。`host` 不是回环地址时也会警告，因为其他电脑能连上这个端口。默认接收私聊，群消息需 @提及或配置的唤醒前缀（默认 `/`）。
 
 `qq.allow_users` 列出允许聊天的 QQ 号，列表为空时谁都不接收。这些联系人只能用公开的网页和聊天工具，用不到本地文件、历史、记忆、项目说明和委派。要私聊远程控制，在 `qq.owner_users` 里明确列出可信的主人 QQ 号并配好 access token；主人不必同时列在 allow_users 里。群消息一律只有聊天能力，主人发的也一样。撤销主人权限后会开始一段单独的受限对话；旧的主人历史留在磁盘上，不会载入这段聊天。消息按 NapCat 送达的顺序逐条回答；一轮回答进行时，每条 NapCat 连接最多再排 32 条消息，之后的丢弃并记入日志。Astra 不会回答的帧（心跳、通知、未准入的发送者、没有 @ 的群聊）收到即丢弃。
@@ -62,7 +64,7 @@ QQ 图片经公开 URL 检查与大小限制后下载，再作为原生多模态
 
 运行 `/weixin login`（或桌面端 设置 → 微信 → 扫码登录），用微信扫码。终端按深色背景画出二维码，桌面端显示为图片。显示二维码需要 `segno`（`pip install 'segno>=1.6,<2'`，或安装 `weixin` 可选依赖，它同时带上读取图片要用的 `cryptography`）。登录成功会在 `.astra/channels.json` 里设置 `weixin.enabled`，之后用 `/weixin status`、`/weixin off`、`/weixin on`、`/weixin logout`、`/weixin model`、`/weixin effort` 管理。
 
-- **回复谁**：只回复扫码登录的那个微信号；`weixin.allow_users` 可以再列出其他人。群消息忽略。
+- **回复谁**。扫码登录的本人始终能用全部功能。`weixin.allow_users` 里的其他人只能聊天和查公开网页。群消息忽略。
 - **只有一个在收，桌面端优先**：每个 Astra 后端都可以运行这个渠道，但同一时间只有一个在长轮询，其他的待命，它退出后自动接手。桌面端开着时，它的渠道后台优先：正在收的后端（比如一个开了很久的终端会话）会先把已经收到的消息回完，几秒内把微信交给桌面端，然后一直待命到桌面端关闭。它放弃的那次长轮询不会推进游标，所以不会丢消息。
 - **睡眠**：正在收消息的后端会阻止电脑空闲睡眠：macOS 用 `caffeinate -i`（后端退出即释放），Windows 设置执行状态，Linux 用 `systemd-inhibit`。显示器照常关闭。MacBook 合盖仍会睡眠，除非接着电源和外接显示器。不想管睡眠就把 `weixin.keep_awake` 设为 `false`。
 - **能收到什么**：文字、引用、微信对语音的转写，以及最多 `max_images` 张图片（从微信 CDN 下载后解密）。直接发来或引用的文件和视频会下载、解密，按天存进 `~/Downloads/Astra/微信` 下的文件夹（`weixin.receive_files_dir` 可以换一个目录，相对路径从用户主目录算起）。只保存完整收到的文件：密钥能解开，并且和微信给出的信息一致（文件的大小，视频加密后的大小和 MD5）。标明加密却没给密钥、或者大小和校验值格式不对的，一律不收。这些检查能发现下载被截断或内容损坏，但不能证明是谁发的。模型会看到每个文件的名字、大小和保存路径；这些、引用的消息和 `[图片]` 这类占位说明都和你自己写的话分开传递，各有各的长度上限，不算你的原话：同一条消息里定的提醒只记录你打的字或说的话。64 KB 以内的文本文件（Markdown、纯文本、代码、CSV、JSON 等）按原样附上全文；其他文件由模型用文件工具去读，这个目录在工作区外时，读取会在微信里请你批准。超过 `max_receive_file_bytes`（50 MB）的文件不下载；设为 `0` 则所有文件都留在微信那边，只收到文件名。下载或保存失败的文件会照实说明，同一条消息里的其他内容照常送到。数字设置填了但不是整数（比如 `"50 MB"` 或空字符串）不会让 Astra 退出：`/weixin status` 和日志会指出是哪一项、暂时按什么处理；`max_receive_file_bytes` 写错时先不下载任何文件，改对后生效。运行中的渠道跟着 `channels.json` 走，不管微信由哪个 Astra 后台在收：改动从下一条消息起生效；写成 `"enabled": false`（或在任意窗口运行 `/weixin off`）后，正在收的后台会先回复完已经收下的消息，几秒内停止收取。文件存在但为空或不是合法的 JSON（写错了，或者编辑器正在保存）时，什么都不会变：正在运行的渠道沿用原来的设置（包括微信用的模型），`/weixin status` 会提示文件读不出来，改好之前 Astra 也不会在它上面保存任何设置。
@@ -101,7 +103,7 @@ MCP 操作只有在本地 `risk: "read"` 或 `tool_risks` 明确配置为只读�
 }
 ```
 
-工具名为 `mcp__<server>__<tool>`；超过 64 个字符或会与别的工具重名时，改为以一段短哈希结尾。名字为空或参数 schema 不是对象的工具会被单独略过，服务器的其余工具照常可用。`/mcp` 查看服务并列出每个被改名或略过的工具及原因，`/doctor` 排查连接错误。支持 stdio 和 streamable HTTP，可分别停用服务；`${ENV_NAME}` 从环境解析凭据，避免将密钥存入 JSON。见[完整配置示例](../../config/mcp.example.json)。
+工具名为 `mcp__<server>__<tool>`；超过 64 个字符或会与别的工具重名时，改为以一段短哈希结尾。名字为空或参数 schema 不是对象的工具会被单独略过，服务器的其余工具照常可用。`/mcp` 查看服务并列出每个被改名或略过的工具及原因，`/doctor` 排查连接错误。支持 stdio 和 streamable HTTP，可分别停用服务；`${ENV_NAME}` 从环境解析凭据，避免将密钥存入 JSON。服务会继承普通环境变量，但不会继承 `.env` 里的密钥。需要哪个，就在该服务的 `env` 里声明，例如 `"env": {"DEEPSEEK_API_KEY": "${DEEPSEEK_API_KEY}"}`。见[完整配置示例](../../config/mcp.example.json)。
 
 <a id="web-search"></a>
 
@@ -110,7 +112,7 @@ MCP 派发后的失败会区分读取与动作：可能有副作用的调用在�
 
 ## 网页搜索
 
-`search_web` 支持 `provider=auto|exa|searxng|deepseek`。`/search` 查看默认值，`/search auto|exa|searxng|deepseek` 持久切换。auto 对新闻、研究、模型发布和基准问题优先 Exa，普通问题先用 SearXNG；翻页（page 大于 1）、指定 `engine`、science/news 以外的类别只有 SearXNG 支持，auto 会把这类调用交给 SearXNG，由 Exa 返回的结果会注明未生效的参数。SearXNG 每个站点最多列 2 条，查询含 `site:` 时不限。结果为空或失败时，同一次工具调用内相互回退。不设固定每轮搜索次数，但重复调用和 ReAct 上限仍防止无限循环。不使用 DuckDuckGo。
+`search_web` 支持 `provider=auto|exa|searxng|deepseek`。`/search` 查看默认值，`/search auto|exa|searxng|deepseek` 持久切换。auto 时 `category=news` 或 `category=science` 的调用优先 Exa，其余先用 SearXNG，查询里的词不影响选择；翻页（page 大于 1）、指定 `engine`、science/news 以外的类别只有 SearXNG 支持，auto 会把这类调用交给 SearXNG，由 Exa 返回的结果会注明未生效的参数。SearXNG 每个站点最多列 2 条，查询含 `site:` 时不限。结果为空或失败时，同一次工具调用内相互回退。不设固定每轮搜索次数，但重复调用和 ReAct 上限仍防止无限循环。不使用 DuckDuckGo。
 
 直接配置 `EXA_API_KEY`，或用 `EXA_ENV_FILE` 指向另一份包含该 Key 的 dotenv，以复用凭据而不复制。`/doctor` 只报告是否配置和来源，不打印密钥。
 
@@ -122,17 +124,17 @@ DeepSeek Search 与 Fetch API 是可选项，不会被自动选择：`auto` 既�
 
 Windows 通过 `cmd.exe`，POSIX 通过 Bash 执行旧字符串。Windows 给每个子进程独立 URL 环境值，使用带引号的 `%ASTRA_BROWSER_EXTRACT_URL%` 且关闭延迟展开；POSIX 将 URL 作为独立位置参数。Windows 旧模式拒绝 URL 中原始双引号、CR、LF、NUL，应百分号编码或使用 argv。`$HOME` 等 Shell 展开仍可用，但不把 URL 文字拼进 Shell 程序。
 
-`BROWSER_EXTRACT_STATUS_CMD` 可配置独立就绪检查；未设时只查可执行文件或包装器，不伪造 URL 或 status 参数。没有自定义设置时，仅 Windows Python（`sys.platform=win32`）走内置 WSL 提取；macOS 和所有 Linux Python（含 WSL 中 Python）走原生 Bash。macOS 能发现标准 Chrome、Edge 和 Chromium 安装位置。
+`BROWSER_EXTRACT_STATUS_CMD` 可配置独立就绪检查；未设时只查可执行文件或包装器，不伪造 URL 或 status 参数。没有自定义设置时，仅 Windows Python（`sys.platform=win32`）走内置 WSL 提取，没有安装 WSL 发行版时报告为未设置；macOS 和所有 Linux Python（含 WSL 中 Python）走原生 Bash。macOS 能发现标准 Chrome、Edge 和 Chromium 安装位置。
 
 把 Windows 源码拷到 macOS/Linux 后，应取消 `WSL_EXTRACT_CMD`，或改成原生有效的 argv/命令。旧变量在每个平台都会读取，残留以 `wsl` 开头的值会被错误尝试。
 
-代理动态读取 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`。`ASTRA_PROXY_MODE=auto` 只在端点可达时使用代理，重启代理无需重启 Astra；启动器默认选 `off`，需明确选 `auto` 才探测，`always` 跳过探测。私有/本地 URL 及 `NO_PROXY` 主机始终直连，可同时使用本地 SearXNG/Firecrawl 与需代理的 API。
+Astra 默认直连。要用代理，请在 `.env` 里同时设置代理地址（`HTTP_PROXY`、`HTTPS_PROXY` 或 `ALL_PROXY`）和 `ASTRA_PROXY_MODE`。选 `auto` 时每次请求前检查代理是否可达，选 `always` 时跳过检查。启动前环境里设置的模式优先于 `.env`，空值按 `off` 处理。私有/本地 URL 及 `NO_PROXY` 主机始终直连，可同时使用本地 SearXNG/Firecrawl 与需代理的 API。
 
 <a id="conclave-multi-expert-research"></a>
 
 ## Conclave 多专家研究
 
-Conclave 编排 12 类领域专家的并行 SearXNG 搜索，再综合结构化报告。可直接提问：
+Conclave 编排 12 类领域专家的并行 SearXNG 搜索，再综合结构化报告。没有配置名单时，由主席模型按问题挑选 3 到 5 位专家。可直接提问：
 
 ```text
 /conclave Compare current options for running LLMs locally

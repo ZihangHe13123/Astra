@@ -41,12 +41,20 @@ def test_keeps_failed_step():
         {"role": "assistant", "tool_calls": [
             {"id": "c1", "function": {"name": "read_file", "arguments": "{}"}},
         ]},
-        {"role": "tool", "tool_call_id": "c1", "content": "[ToolInputError] read_file: bad args"},
+        {"role": "tool", "tool_call_id": "c1",
+         "content": "[Tool result: read_file | status: error]\n[ToolInputError] read_file: bad args"},
         {"role": "user", "content": "continue"},
     ]
-    out, stats = drop_completed_steps(messages, tool_risk=_risk)
+    out, stats = drop_completed_steps(messages, tool_risk=_risk, keep_recent=0)
     assert stats.dropped_steps == 0
     assert len(out) == 3
+
+
+def test_drops_a_successful_step_whose_text_mentions_errors():
+    text = "[Tool result: read_file | status: success]\nexcept PermissionError: raise exception  # error: permission denied"
+    messages = [*_step("read_file", text), {"role": "user", "content": "continue"}]
+    _, stats = drop_completed_steps(messages, tool_risk=_risk, keep_recent=0)
+    assert stats.dropped_steps == 1
 
 
 def test_keeps_current_turn_steps():

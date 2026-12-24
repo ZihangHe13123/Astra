@@ -14,7 +14,8 @@ from pathlib import Path
 from agent.sandbox.native import NativeSandbox
 from agent.sandbox.native_git import git_executable, git_input_stamps, git_paths, path_stamp
 from .. import approval_policy
-from ..process_env import hidden_process_creationflags
+from ..git_readonly import prepare_git_read
+from ..process_env import hidden_process_creationflags, inherited_environment
 from ..tool_failure import ToolFailure
 from ..unicode_guard import guarded_excerpt
 from .approval import ScopedApprovalStore
@@ -23,6 +24,8 @@ from .registry import PermissionArguments, ToolPreparationError, ToolRegistry, T
 
 _READ_ONLY_COMMANDS = {"status", "log", "diff", "show", "branch"}
 _NETWORK_COMMANDS = {"push", "pull", "clone"}
+# A patch can be as large as the repository. The registry shortens what the model sees and saves the rest.
+_READ_OUTPUT_LIMIT = 1_000_000
 
 
 def _git_timeout(args: tuple[str, ...]) -> int:
@@ -74,12 +77,16 @@ def _run_git_blocking(
     """Run Git with file-backed output and a process-tree hard deadline."""
     proc: subprocess.Popen | None = None
     try:
-        env = os.environ.copy()
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        if args and args[0] in _READ_ONLY_COMMANDS:
-            env["GIT_OPTIONAL_LOCKS"] = "0"
+        env = inherited_environment()
+        directory = str(Path(cwd).resolve())
+        readonly = bool(args) and args[0] in _READ_ONLY_COMMANDS
+        if readonly:
+            argv, env = prepare_git_read(directory, args, env)
+        else:
+            argv = ["git", *args]
+            env["GIT_TERMINAL_PROMPT"] = "0"
         popen_kwargs = {
-            "cwd": str(Path(cwd).resolve()),
+            "cwd": directory,
             "stdin": subprocess.DEVNULL,
             "env": env,
             "close_fds": True,
@@ -93,14 +100,14 @@ def _run_git_blocking(
 
         with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
             proc = subprocess.Popen(
-                ["git", *args],
+                argv,
                 stdout=stdout_file,
                 stderr=stderr_file,
                 **popen_kwargs,
             )
             deadline = time.monotonic() + timeout
             terminal_error = ""
-            timed_out = False
+            timed_out = stopped = False
             while proc.poll() is None:
                 if cancel_event is not None:
                     cancelled = cancel_event.wait(timeout=0.05)
@@ -116,12 +123,21 @@ def _run_git_blocking(
                     timed_out = True
                     _terminate_process_tree(proc)
                     break
+                if readonly and os.fstat(stdout_file.fileno()).st_size > _READ_OUTPUT_LIMIT:
+                    stopped = True
+                    _terminate_process_tree(proc)
+                    break
 
             if proc.poll() is None:
                 _terminate_process_tree(proc)
             stdout_file.seek(0)
             stderr_file.seek(0)
-            output = stdout_file.read().decode("utf-8", errors="replace").strip()
+            written = stdout_file.read(_READ_OUTPUT_LIMIT + 1 if readonly else -1)
+            cut = readonly and len(written) > _READ_OUTPUT_LIMIT
+            if cut:
+                written = written[:_READ_OUTPUT_LIMIT]
+                written = written.rpartition(b"\n")[0] or written
+            output = written.decode("utf-8", errors="replace").strip()
             error = stderr_file.read().decode("utf-8", errors="replace").strip()
             if terminal_error:
                 return {
@@ -136,7 +152,8 @@ def _run_git_blocking(
             return {
                 "output": output,
                 "error": error,
-                "exit_code": proc.returncode or 0,
+                "exit_code": 0 if stopped else proc.returncode or 0,
+                "cut": cut,
             }
     except OSError as exc:
         if proc is not None and proc.poll() is None:
@@ -166,6 +183,20 @@ async def _run_git(*args, cwd: str = ".") -> dict:
         raise
 
 
+def _cut_notice(r: dict) -> str:
+    return (f"[Git output cut at {_READ_OUTPUT_LIMIT} bytes. Name files or a smaller range to see the rest.]"
+            if r.get("cut") else "")
+
+
+def _check_result(r: dict, compared: str) -> str | ToolFailure:
+    """Git exits with 2 when --check found something, which is an answer and not a failure."""
+    found = bool(r["output"]) and (r["exit_code"] == 2 or r["exit_code"] == 0 and bool(r.get("cut")))
+    if not found and r["exit_code"] != 0:
+        return _git_result(r, "", readonly=True)
+    verdict = f"found problems in {compared}:" if found else f"found no problems in {compared}."
+    return "\n".join(part for part in (_cut_notice(r), f"git diff --check {verdict}", r["output"], r["error"]) if part)
+
+
 def _git_result(r: dict, empty: str, *, readonly: bool = False) -> str | ToolFailure:
     """Return git's output, or a failure when git exited non-zero or was stopped.
 
@@ -173,7 +204,7 @@ def _git_result(r: dict, empty: str, *, readonly: bool = False) -> str | ToolFai
     streams are always carried.
     """
     if r["exit_code"] == 0:
-        return "\n".join(part for part in (r["output"], r["error"]) if part) or empty
+        return "\n".join(part for part in (_cut_notice(r), r["output"], r["error"]) if part) or empty
     if r.get("timed_out"):
         partial = "\n".join(part for part in (r["output"], r.get("stderr", "")) if part)
         return ToolFailure(
@@ -473,30 +504,47 @@ def register_git_tools(
         r = await _read("status", cwd=_safe_path(path))
         return _git_result(r, "(empty status)", readonly=True)
 
-    async def _git_log(path: str = ".", max_count: int = 10) -> str | ToolFailure:
-        r = await _read("log", f"--max-count={max_count}", "--oneline", "--graph", cwd=_safe_path(path))
+    async def _git_log(
+        path: str = ".", max_count: int = 10, target: str = "", files: list[str] | None = None,
+        full_message: bool = False,
+    ) -> str | ToolFailure:
+        refused = _not_an_option(target=target)
+        if refused:
+            return refused
+        args = ["log", f"--max-count={max_count}", *(["--pretty=medium"] if full_message else ["--oneline", "--graph"])]
+        if target:
+            args.append(target)
+        if target or files:
+            # The separator keeps a file name from being read as a revision, and the other way round.
+            args.extend(["--", *(files or [])])
+        r = await _read(*args, cwd=_safe_path(path))
         return _git_result(r, "(no commits)", readonly=True)
 
     async def _git_diff(
-        path: str = ".", target: str = "HEAD", files: list[str] | None = None,
+        path: str = ".", target: str = "HEAD", files: list[str] | None = None, check: bool = False,
     ) -> str | ToolFailure:
-        staged_only = target in {"--staged", "--cached"}
-        refused = None if staged_only else _not_an_option(target=target)
+        staged, unstaged = target in {"--staged", "--cached"}, target == "--unstaged"
+        refused = None if staged or unstaged else _not_an_option(target=target)
         if refused:
             return refused
-        args = ["diff", "--cached" if staged_only else target]
-        if files:
-            args.extend(["--", *files])
-        r = await _read(*args, cwd=_safe_path(path))
-        return _git_result(r, "(no diff)", readonly=True)
+        args = ["diff", *(["--check"] if check else []), *(["--cached"] if staged else [] if unstaged else [target])]
+        r = await _read(*args, "--", *(files or []), cwd=_safe_path(path))
+        if not check:
+            return _git_result(r, "(no diff)", readonly=True)
+        return _check_result(r, "the staged changes against HEAD" if staged else
+                             "the unstaged changes against the index" if unstaged else
+                             target if ".." in target else f"the working tree against {target}")
 
-    async def _git_show(commit: str = "HEAD", path: str = ".") -> str | ToolFailure:
+    async def _git_show(
+        commit: str = "HEAD", path: str = ".", patch: bool = False, files: list[str] | None = None,
+    ) -> str | ToolFailure:
         # --stat alone replaces the patch with the changed-file summary;
         # adding --no-patch would drop that summary too.
         refused = _not_an_option(commit=commit)
         if refused:
             return refused
-        r = await _read("show", "--stat", commit, cwd=_safe_path(path))
+        r = await _read("show", "--stat", *(["--patch"] if patch else []), commit, *(["--", *files] if files else []),
+                        cwd=_safe_path(path))
         return _git_result(r, "(no output)", readonly=True)
 
     async def _git_branch(path: str = ".") -> str | ToolFailure:
@@ -579,13 +627,30 @@ def register_git_tools(
             return refused
         return _GitCommand(("reset", f"--{mode}", target), _safe_path(path), f"Reset {mode} to {target}")
 
+    def _returns_repository_text(_args) -> bool:
+        # These reads need no approval on any backend, so a later network call must be checked against them.
+        return True
+
     # 注册
     # Only arguments the function cannot default are required.
     required_args = {"git_commit": ["message"], "git_clone": ["url"], "git_revert": ["commit"]}
+
+    def only_files(what: str) -> dict:
+        return {"files": {"type": "array", "items": {"type": "string"}, "description": f"Optional file paths to limit {what}"}}
+
     for name, fn, desc, extra_props in [
         ("git_status", _git_status, "Show working tree status", {}),
-        ("git_log", _git_log, "Show commit history graph", {"max_count": {"type": "integer", "description": "Max commits (default: 10)"}}),
-        ("git_show", _git_show, "Show one commit: author, date, message and the changed-file summary. It prints no patch.", {"commit": {"type": "string", "description": "Commit hash or ref (default: HEAD)"}}),
+        ("git_log", _git_log, "Show commit history graph", {
+            "max_count": {"type": "integer", "description": "Max commits (default: 10)"},
+            "target": {"type": "string", "description": "Commit, branch or range to list, such as main..HEAD (default: HEAD)"},
+            **only_files("the history to"),
+            "full_message": {"type": "boolean", "description": "Show author, date and the whole message instead of one line each (default: false)"},
+        }),
+        ("git_show", _git_show, "Show one commit: author, date, message and the changed-file summary, and with patch=true its changes.", {
+            "commit": {"type": "string", "description": "Commit hash or ref (default: HEAD)"},
+            "patch": {"type": "boolean", "description": "Also print the changes (default: false)"},
+            **only_files("the summary and changes to"),
+        }),
         ("git_branch", _git_branch, "List branches", {}),
         ("git_add", _git_add, "Stage file(s) for commit. Use '.' to stage all.", {"files": {"type": "string", "description": "Files to stage, separated by spaces (default: '.'); put a path that contains spaces in quotes. -A and -u are accepted"}}),
         ("git_commit", _git_commit, "Commit staged changes with a message", {"message": {"type": "string", "description": "Commit message"}}),
@@ -605,7 +670,7 @@ def register_git_tools(
             fn=fn if readonly else _write_handler(fn), sandboxed=False,
             bind_execution=_bind,
             argument_validator=None if readonly else _write_validator(fn),
-            private_read_check=(lambda _: _native() is not None) if readonly else None,
+            private_read_check=_returns_repository_text if readonly else None,
             manual_approval_check=None if readonly else _manual_write(fn),
             permission_finalizer=None if readonly else _finish_write,
             # _run_git owns the command-specific hard deadline and terminates
@@ -626,18 +691,20 @@ def register_git_tools(
         name="git_diff",
         description=(
             "Diff the working tree against a Git ref. The default target is HEAD, which "
-            "shows staged and unstaged changes together; untracked files are not included."
+            "shows staged and unstaged changes together; untracked files are not included. "
+            "A target such as A..B compares two commits and leaves the working tree out."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Git repo path (default: current dir)"},
-                "target": {"type": "string", "description": "Git ref to compare the working tree with (default: HEAD), or --staged for the staged changes only"},
+                "target": {"type": "string", "description": "Git ref to compare the working tree with (default: HEAD), A..B for two commits, --staged for the staged changes only, or --unstaged for the changes not staged yet"},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Optional file paths to scope the diff"},
+                "check": {"type": "boolean", "description": "Report only whitespace errors and leftover conflict markers in the same comparison (default: false)"},
             },
             "required": [],
         },
         fn=_git_diff, sandboxed=False, timeout=None, bind_execution=_bind,
-        private_read_check=lambda _: _native() is not None,
+        private_read_check=_returns_repository_text,
         risk="read", approval="never", idempotent=True, group="git",
     ))

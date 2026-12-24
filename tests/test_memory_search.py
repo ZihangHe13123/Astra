@@ -63,7 +63,8 @@ def test_search_reads_a_relative_date_as_when_the_memory_was_last_confirmed(tmp_
             db.execute("UPDATE memory_records SET created_at = ?, valid_from = ?, last_confirmed_at = ? WHERE id = ?",
                        (stamp, stamp, stamp, record.record_id))
     output, _ = _search(registry, "上周体重多少")
-    assert "71.6" in output and "72.4" not in output
+    # Best match first: the named week, then the same topic from another time, each with its date.
+    assert -1 < output.find("71.6") < output.find("72.4")
 
 
 class FakeHindsight:

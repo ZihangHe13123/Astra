@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -34,31 +35,8 @@ EXPERT_POOL = [
 ]
 
 
-INTENT_ROUTES = {
-    "comparison":  ("对比调研",  ["Google 专家","Bing 专家","学术专家","知乎专家"]),
-    "news":        ("时效新闻",  ["新闻专家","Reddit 专家","Bing 专家"]),
-    "academic":    ("学术调研",  ["学术专家","arXiv 专家","Wikipedia 专家"]),
-    "code":        ("技术方案",  ["GitHub 专家","StackOverflow 专家","Reddit 专家"]),
-    "china":       ("中文视角",  ["百度专家","知乎专家","B站专家"]),
-    "howto":       ("实践指南",  ["StackOverflow 专家","GitHub 专家","B站专家"]),
-    "general":     ("全面调研",  ["Google 专家","Bing 专家","学术专家","知乎专家","新闻专家"]),
-}
-
-
-def detect_intent(question: str) -> str:
-    q = question.lower()
-    keywords = {
-        "对比": "comparison", "vs": "comparison", "区别": "comparison",
-        "论文": "academic", "研究": "academic", "学术": "academic",
-        "代码": "code", "实现": "code", "开源": "code",
-        "新闻": "news", "事件": "news", "最新": "news",
-        "怎么做": "howto", "教程": "howto", "入门": "howto",
-        "中国": "china", "国内": "china", "中文": "china",
-    }
-    for kw, intent in keywords.items():
-        if kw in q:
-            return intent
-    return "general"
+# The panel when no model is there to choose, or its choice cannot be used.
+GENERAL_PANEL = ("Google 专家", "Bing 专家", "学术专家", "知乎专家", "新闻专家")
 
 
 def searx_search(query: str, engine: str, limit: int = 6) -> list[dict]:
@@ -96,8 +74,8 @@ def expert_search(
     return results
 
 
-def resolve_experts(intent: str, configured: str | list[str] | None = None) -> list[tuple]:
-    """Resolve auto-routed or explicitly configured expert names.
+def resolve_experts(configured: str | list[str] | None = None) -> list[tuple]:
+    """Resolve expert names; without any, the general panel.
 
     Matching ignores whitespace and case so TUI labels such as
     ``GitHub 专家`` cannot drift from persisted values such as ``GitHub专家``.
@@ -107,7 +85,7 @@ def resolve_experts(intent: str, configured: str | list[str] | None = None) -> l
         for expert in EXPERT_POOL
     }
     if configured is None or configured == "auto":
-        _, names = INTENT_ROUTES.get(intent, INTENT_ROUTES["general"])
+        names = list(GENERAL_PANEL)
     elif isinstance(configured, str):
         names = [item.strip() for item in configured.split(",") if item.strip()]
     else:
@@ -131,12 +109,29 @@ def resolve_experts(intent: str, configured: str | list[str] | None = None) -> l
     return selected
 
 
+async def choose_experts(question: str, llm_chat: Any) -> list[tuple]:
+    """Let the chairperson's model pick the panel for this question."""
+    pool = "\n".join(f"- {name}（{category}）：{guidance}" for name, _engine, category, guidance in EXPERT_POOL)
+    try:
+        reply = str(await llm_chat([{"role": "user", "content": (
+            f"为下面的研究问题挑选 3 到 5 位专家，要能从不同角度找到可靠来源。\n\n问题：{question}\n\n"
+            f"可选专家：\n{pool}\n\n只输出专家名字组成的 JSON 数组，例如 [\"Google 专家\", \"学术专家\"]。"
+        )}]) or "")
+        names = json.loads(reply[reply.index("["):reply.rindex("]") + 1])
+        selected = resolve_experts([str(name) for name in names][:5])
+        if len(selected) >= 2:
+            return selected
+        logger.warning("Conclave expert choice names too few experts; using the general panel")
+    except Exception as exc:
+        logger.warning("Conclave expert choice failed, using the general panel: %s", exc)
+    return resolve_experts()
+
+
 # ── Pipeline ─────────────────────────────────────────────────
 
 @dataclass
 class ConclaveResult:
     question: str
-    intent: str
     experts_selected: list[str]
     findings: dict[str, list[dict]] = field(default_factory=dict)
     expert_reports: dict[str, str] = field(default_factory=dict)
@@ -162,7 +157,7 @@ def unique_source_count(findings: dict[str, list[dict]]) -> int:
 class Conclave:
     """Multi-expert research pipeline.
 
-    Phase 0: Detect intent and select experts.
+    Phase 0: Select experts: the configured ones, or the chairperson's choice.
     Phase 1: Experts run multiple searches and write independent reports.
     Phase 2: Optionally let experts respond in order to reports and prior turns.
     Phase 3: Chairperson synthesises every report and discussion contribution.
@@ -194,11 +189,11 @@ class Conclave:
             expert_llm_chat: Optional separate callback for expert reports and turns.
         """
         start = time.monotonic()
-        result = ConclaveResult(question=question, intent="general", experts_selected=[])
+        result = ConclaveResult(question=question, experts_selected=[])
 
-        # ─── Phase 0: Detect intent & select experts ───
-        result.intent = detect_intent(question)
-        selected = resolve_experts(result.intent, experts)
+        # ─── Phase 0: Select experts ───
+        model_chooses = llm_chat is not None and experts in (None, "auto")
+        selected = await choose_experts(question, llm_chat) if model_chooses else resolve_experts(experts)
         result.experts_selected = [expert[0] for expert in selected]
         source_limit = max(1, min(20, int(max_sources_per_expert)))
         # Two distinct searches are the minimum useful expert pass.  Keeping the
@@ -214,7 +209,7 @@ class Conclave:
             "expert_failures": 0,
             "discussion_llm_calls": 0,
             "discussion_failures": 0,
-            "chairperson_llm_calls": 0,
+            "chairperson_llm_calls": int(model_chooses),
             "chairperson_failures": 0,
         }
         stats_lock = asyncio.Lock()
@@ -223,7 +218,7 @@ class Conclave:
             await stream_events({
                 "type": "conclave_phase",
                 "phase": 0,
-                "label": f"{INTENT_ROUTES[result.intent][0]}",
+                "label": "专家：" + "、".join(result.experts_selected),
                 "experts": result.experts_selected,
             })
 
@@ -407,7 +402,6 @@ class Conclave:
 
         synthesis_prompt = self._build_synthesis_prompt(
             question,
-            result.intent,
             result.findings,
             result.cross_discussion,
             result.expert_reports,
@@ -567,12 +561,12 @@ class Conclave:
         )
 
     def _build_synthesis_prompt(
-        self, question: str, intent: str,
+        self, question: str,
         findings: dict[str, list[dict]], discussion: str,
         expert_reports: dict[str, str] | None = None,
     ) -> str:
         parts = [
-            f"# 最终报告\n\n问题：{question}\n意图：{INTENT_ROUTES.get(intent, ('全面', []))[0]}\n\n",
+            f"# 最终报告\n\n问题：{question}\n\n",
             "## 各专家独立报告\n",
         ]
         reports = expert_reports or {}

@@ -268,7 +268,7 @@ export function Approval({ event, send, windowKeys = false }: { event: UIEvent; 
     <dl className="approval-facts">{preview.facts.map(fact => <React.Fragment key={fact.label}><dt>{fact.label}</dt><dd>{fact.value}</dd></React.Fragment>)}</dl>
     <details><summary>查看原始审批数据</summary><pre>{preview.details}</pre></details>
     <div className="actions">{choices.map((decision: string) => <button key={decision} data-approval-choice={decision} disabled={pending} className={decision === "once" ? "primary" : decision === "deny" ? "deny" : ""} onClick={() => decide(decision)}>{approvalChoiceLabel(decision, event)}</button>)}</div>
-    {choices.includes("always") && <p className="small muted">「以后都允许」：你已多次批准这类操作，点了之后同类请求不再问，可以在审批设置里随时删除。</p>}
+    {choices.includes("always") && <p className="small muted">选择「以后都允许」并成功保存后，同类请求不再询问。你可以在审批设置里随时删除规则。</p>}
     {/* The same sentence as before, its keys drawn as key caps. */}
     <p className="approval-keys small muted">{[
       ...keys.chords.map(chord => <React.Fragment key={chord.keys}>{caps(chord.keys)} {chord.label}</React.Fragment>),

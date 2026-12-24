@@ -18,7 +18,7 @@ import time
 import weakref
 from contextlib import suppress
 
-from . import native_bwrap
+from . import native_bwrap, wsl
 from ..runtime.process_env import hidden_process_creationflags
 
 
@@ -72,6 +72,8 @@ def selected_distro():
     if configured is not None and not isinstance(configured, str):
         raise ValueError("native_wsl_distro in settings.json must be a WSL distribution name")
     selected = (configured or "").strip() or os.environ.get("AGENT_WSL_DISTRO", "").strip()
+    if not wsl.registered_distributions():
+        raise ValueError("Native on Windows needs a WSL2 distribution, and none is installed for this user")
     data = subprocess.check_output(
         [wsl_binary(), "--list", "--verbose"],
         stdin=subprocess.DEVNULL,
@@ -403,7 +405,7 @@ def inspect_policy(policy, *, probe=False, controller=None):
 
 async def run(
     executor, policy, kind, source, on_output=None, *, notebook=False, authorize=None, host_scratch=None, guard=None,
-    shell_workdir=None, permit=None,
+    shell_workdir=None, permit=None, extra_env=None,
 ):
     await asyncio.to_thread(policy.verify_launch_inputs)
     argv, prefix, env = _transport(policy.distro)
@@ -419,6 +421,7 @@ async def run(
         "guard": guard,
         "host": authorize is not None,
         "host_scratch": str(host_scratch or ""),
+        "host_env": extra_env or {},
     }
     if permit is not None:
         if authorize is not None or notebook or host_scratch is not None:

@@ -1,12 +1,16 @@
 """One-time host launches through the real tool broker, supervisor and macOS execution entry points."""
 
 import asyncio
+import contextlib
 import copy
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
 import subprocess
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -321,6 +325,192 @@ def test_host_has_network_and_private_child_environment_for_this_call_only(nativ
             server.accept()
 
 
+@pytest.mark.parametrize("case", [
+    "global", "xdg", "repository", "local-email", "include-if", "author", "quoted", "unset", "other-repository",
+])
+def test_approved_git_identity(native, tmp_path, monkeypatch, case):
+    from agent.runtime.tools.git import register_git_tools
+
+    work = Path(native.workdir)
+    home = tmp_path / "user"
+    home.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("AGENT_ALLOW_GIT_WRITE", "1")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for key in list(os.environ):
+        if key.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT")):
+            monkeypatch.delenv(key)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+
+    def git(folder, *args):
+        return subprocess.run(["git", "-C", str(folder), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    git(work, "init", "-q", "-b", "main")
+    target = work
+    if case == "other-repository":
+        target = tmp_path / "other"
+        target.mkdir()
+        git(target, "init", "-q", "-b", "main")
+    config = home / (".config/git/config" if case == "xdg" else ".gitconfig")
+    config.parent.mkdir(parents=True, exist_ok=True)
+    name = 'A "quoted" \\ name; # 张三' if case == "quoted" else "Sample User"
+    email = "sample@example.invalid"
+    if case != "unset":
+        git(work, "config", "--file", str(config), "user.name", name)
+        git(work, "config", "--file", str(config), "user.email", email)
+    with config.open("a") as stream:
+        stream.write("[alias]\n\tsample = status\n[credential]\n\thelper = store\n"
+                     "[core]\n\thooksPath = /dev/null\n[commit]\n\tgpgSign = false\n")
+        if case == "include-if":
+            stream.write(f'[includeIf "gitdir:{tmp_path}/"]\n\tpath = work.inc\n')
+            email = "work@example.invalid"
+            (home / "work.inc").write_text(f"[user]\n\temail = {email}\n")
+        if case == "author":
+            stream.write("[user]\n\tuseConfigOnly\n[author]\n\temail = author@example.invalid\n"
+                         "[committer]\n\tname = Sample Committer\n")
+    if case in ("repository", "other-repository"):
+        git(work, "config", "user.name", "Local User")
+        if target == work:
+            name = "Local User"
+    if case in ("repository", "other-repository", "local-email"):
+        git(work, "config", "user.email", "local@example.invalid")
+        if target == work:
+            email = "local@example.invalid"
+
+    def identity():
+        return git(target, "log", "-1", "--format=%an <%ae>%n%cn <%ce>")
+
+    expected = f"{name} <{email}>\n{name} <{email}>"
+    if case == "author":
+        expected = f"{name} <author@example.invalid>\nSample Committer <{email}>"
+    if case == "unset":
+        git(target, "commit", "--allow-empty", "-qm", "outside")
+        expected = identity()
+
+    reg = registry_for(native)
+    register_git_tools(reg, str(work), sandbox=native)
+    reg.approval_tier = "manual"
+    cards = ask(reg, "once")
+    tools = ["git_commit", "execute_shell"] if target == work else ["execute_shell"]
+    for tool in tools:
+        (target / tool).write_text("sample")
+        git(target, "add", tool)
+        if tool == "git_commit":
+            result = launch(reg, tool, message=tool)
+        else:
+            command = f"git -C {shlex.quote(str(target))} commit -qm {tool} && git config --list --name-only"
+            result = launch(reg, command=command, unsandboxed=True, justification="Commit staged test file")
+            keys = set((result.get("output") or "").lower().splitlines())
+            assert "core.bare" in keys
+            assert keys.isdisjoint({"alias.sample", "credential.helper", "core.hookspath", "commit.gpgsign"})
+            if case == "author":
+                assert "user.useconfigonly" in keys
+        assert not result.get("error"), result
+        assert git(target, "log", "-1", "--format=%s") == tool
+        matches = identity() == expected
+        assert matches, (case, tool)
+    assert [card["kind"] for card in cards] == ["native_host_once"] * len(tools)
+
+
+@pytest.mark.parametrize("backend", ["seatbelt", "bwrap", "wsl2-bwrap"])
+@pytest.mark.parametrize("failure", [None, "missing", "timeout", "partial", "placeholder"])
+def test_host_git_identity_transport(tmp_path, monkeypatch, backend, failure):
+    from agent.runtime import native_elevation
+    from agent.sandbox import native_git, native_linux, native_windows_host
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    policy = SimpleNamespace(workspace=str(tmp_path), backend=backend, verify_launch_inputs=lambda: None, distro=None)
+    host = native_elevation.HostOnce(LocalSandbox(workdir=str(tmp_path)), policy, timeout=10)
+    host.scratch, host.gate = scratch, object()
+    checked = SimpleNamespace(executable=None, pin_native_scripts=contextlib.nullcontext)
+    monkeypatch.setattr(native_elevation.host_execution, "recheck", lambda *a, **kw: checked)
+
+    def read(args, **kwargs):
+        assert failure != "placeholder"
+        if failure == "missing":
+            raise FileNotFoundError
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return subprocess.CompletedProcess(args, int(failure == "partial"), b"user.name\nExample\0")
+
+    monkeypatch.setattr(native_git, "git_executable", lambda: "/usr/bin/git" if failure == "placeholder" else "/test/git")
+    monkeypatch.setattr(native_git, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(native_git, "subprocess", SimpleNamespace(
+        run=read, DEVNULL=subprocess.DEVNULL, SubprocessError=subprocess.SubprocessError,
+    ))
+    launched = []
+
+    async def fake_job(*args, **kwargs):
+        launched.append(kwargs.get("extra_env", {}))
+        return 0, b"done", b"", False
+
+    monkeypatch.setattr(native_elevation, "run_owned_job", fake_job)
+    monkeypatch.setattr(native_linux, "run", fake_job)
+    monkeypatch.setattr(native_windows_host, "run_once", fake_job)
+    result = asyncio.run(host.execute_shell_stream("echo done"))
+    assert result["exit_code"] == 0 and result["output"] == "done"
+    if failure:
+        assert launched == [{}]
+    else:
+        assert len(launched) == 1 and set(launched[0]) == {"GIT_CONFIG_GLOBAL"}
+        path = Path(launched[0]["GIT_CONFIG_GLOBAL"])
+        assert path.parent == scratch and "Example" in path.read_text()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="bubblewrap requires a POSIX host")
+@pytest.mark.parametrize("approved", [True, False])
+def test_linux_git_identity_is_host_only(tmp_path, monkeypatch, approved):
+    from agent.sandbox import native_bwrap, native_linux
+
+    policy = SimpleNamespace(verify_launch_inputs=lambda: None, distro=None)
+    executor = SimpleNamespace(max_cpu_seconds=1, max_memory_mb=0)
+    monkeypatch.setattr(native_linux, "request_for", lambda policy: {})
+    monkeypatch.setattr(native_linux, "_transport", lambda distro: ([], b"", {}))
+    monkeypatch.setattr(native_bwrap, "layout", lambda req: (tmp_path, [], sys.executable, None, {}))
+    monkeypatch.setattr(native_bwrap, "_seccomp", lambda policy: None)
+    config = str(tmp_path / "config")
+
+    class Captured(Exception):
+        pass
+
+    def capture(prefix, request):
+        assert request["host"] == approved
+        with native_bwrap.invocation(request) as (argv, *_):
+            paths = [argv[i + 2] for i, arg in enumerate(argv) if arg == "--setenv" and argv[i + 1] == "GIT_CONFIG_GLOBAL"]
+            assert paths == [config if approved else "/dev/null"]
+        raise Captured
+
+    monkeypatch.setattr(native_linux, "_frame", capture)
+    with pytest.raises(Captured):
+        asyncio.run(native_linux.run(executor, policy, "shell", "true", host_scratch=tmp_path,
+                                     authorize=(lambda: None) if approved else None,
+                                     extra_env={"GIT_CONFIG_GLOBAL": config}))
+
+
+def test_windows_git_identity_environment(tmp_path, monkeypatch):
+    from agent.sandbox import native_windows_host
+
+    host = SimpleNamespace(scratch=tmp_path, workdir=str(tmp_path))
+    monkeypatch.setattr(native_windows_host, "os", SimpleNamespace(name="nt", pathsep=";"))
+    monkeypatch.setattr(native_windows_host, "_windows_directory", lambda **kwargs: tmp_path)
+    config = str(tmp_path / "config")
+
+    class Captured(Exception):
+        pass
+
+    async def capture(*args, **kwargs):
+        assert kwargs["env"]["GIT_CONFIG_GLOBAL"] == config
+        assert "GIT_CONFIG_COUNT" not in kwargs["env"]
+        raise Captured
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", capture)
+    with pytest.raises(Captured):
+        asyncio.run(native_windows_host.run_once(host, "shell", "echo done", None, authorize=lambda: None,
+                                                extra_env={"GIT_CONFIG_GLOBAL": config}))
+
+
 def test_local_rejects_unsandboxed_option(tmp_path):
     reg = registry_for(LocalSandbox(workdir=str(tmp_path)))
     assert launch(reg, command="touch marker", unsandboxed=True)["error"] and not (tmp_path / "marker").exists()
@@ -506,7 +696,7 @@ def test_legacy_applied_schema_and_new_conversation(native):
     agent = ReActAgent("test", object(), reg, system_prompt="test")
     agent.context.guidance_snapshot = {"version": 1}
     agent._sandbox = router_for(native)
-    initial = agent._available_tool_schemas("", set(), {}, set())
+    initial = agent._available_tool_schemas(set(), {}, set())
     frozen = agent.context.guidance_snapshot["tools"]["schemas"]
     for schema in frozen:
         if schema["function"]["name"] in {"execute_shell", "execute_python"}:
@@ -514,7 +704,7 @@ def test_legacy_applied_schema_and_new_conversation(native):
     old = copy.deepcopy(frozen)
     agent._sandbox.switch("off")
     agent._sandbox.switch("native")
-    assert agent._available_tool_schemas("", set(), {}, set()) == old
+    assert agent._available_tool_schemas(set(), {}, set()) == old
     call = {"id": "c", "name": "execute_shell", "arguments": json.dumps({"command": "pwd", "unsandboxed": True})}
     result = asyncio.run(agent._execute_tool_call(call))
     assert result["code"] == "invalid_arguments" and not cards
@@ -522,7 +712,7 @@ def test_legacy_applied_schema_and_new_conversation(native):
     new = ReActAgent("test", object(), reg, system_prompt="test")
     new.context.guidance_snapshot = {"version": 1}
     new._sandbox = router_for(native)
-    new._available_tool_schemas("", set(), {}, set())
+    new._available_tool_schemas(set(), {}, set())
     result = asyncio.run(new._execute_tool_call(call))
     assert result["code"] == "approval_denied" and len(cards) == 1
 
@@ -732,7 +922,7 @@ def test_weixin_delivery_discloses_the_whole_host_card_before_once(native, tmp_p
             decision = loop.create_future()
             return await await_chat_approval(
                 WeixinFixture(),
-                ChannelMessage("weixin", "owner", "owner", ""),
+                ChannelMessage("weixin", "owner", "owner", "", local_tools=True),
                 card,
                 decision,
                 decision.set_result,

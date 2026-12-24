@@ -463,3 +463,10 @@ assert.deepEqual(slashCommandSuggestions("/voice ", [], [], voiceContext).map((i
 ]);
 assert.deepEqual(slashCommandSuggestions("/voice use 深", [], [], voiceContext).map((item) => item.submitValue), ["/voice use 深夜温柔"]);
 assert.deepEqual(slashCommandSuggestions("/voice s", [], [], {}).map((item) => item.command), ["stop"]);
+
+// Approval settings come from the shared catalog, including the optional parts of what a review sends.
+assert.deepEqual(slashCommandSuggestions("/approval ").slice(0, 4).map((item) => item.command), ["manual", "auto", "yolo", "status"]);
+assert.deepEqual(slashCommandSuggestions("/approval review status auto").map((item) => item.command),
+  ["review status auto", "review status auto long", "review status auto handoff"]);
+assert.deepEqual(resolveSlashCommandSubmission("/approval review status auto h", 0), { kind: "submit", value: "/approval review status auto handoff" });
+assert.deepEqual(resolveSlashCommandSubmission("/approval review status auto", 0), { kind: "submit", value: "/approval review status auto" });

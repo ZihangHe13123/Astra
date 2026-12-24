@@ -14,15 +14,29 @@ export async function verifyPermissions(page, app, folder, endpoint, output) {
     await Promise.all([...el.getAnimations(), ...scrim.getAnimations()].map(animation => animation.finished));
   });
   await panel.screenshot({path:join(output, "permissions-overview.png"), animations:"disabled"});
+  // The card describes what automatic approval does here, and follows the switch below it.
+  const autoCard = panel.getByRole("button", {name:/自动审批（试用）/});
+  const noCard = panel.getByRole("switch", {name:"自动审批不弹确认卡"});
+  await expect(noCard).not.toBeChecked();
+  await expect(autoCard).toContainText("抽一部分弹卡确认");
+  await noCard.click();
+  await expect(noCard).toBeChecked();
+  await expect(autoCard).toContainText("原话");
+  await expect(panel).toContainText("从下一次审批起生效");
+  await expect.poll(() => saved().auto_no_card).toBe(true);
+  await panel.screenshot({path:join(output, "permissions-no-card.png"), animations:"disabled"});
+  await noCard.click();
+  await expect(noCard).not.toBeChecked();
+  await expect.poll(() => saved().auto_no_card).toBe(false);
   const section = text => panel.locator("details.permission-group").filter({has: page.locator("summary", {hasText:text})});
   const rules = section("全局硬拒绝");
   await rules.locator("summary").first().click();
   await rules.getByRole("button", {name:"新增拒绝规则"}).click();
   await expect(rules.getByLabel("ID", {exact:true})).toHaveValue("rule-1");
   await rules.getByLabel("匹配值").fill("private_fixture_tool");
-  await expect(rules.getByLabel("也适用于 YOLO")).toBeChecked();
+  await expect(rules.getByLabel("也适用于完全访问")).toBeChecked();
   await panel.getByRole("button", {name:/自动审批（试用）/}).click();
-  await expect(panel.getByRole("status")).toContainText("正式审查外发待确认");
+  await expect(panel.getByRole("status")).toContainText("还没允许把内容发送给审查模型");
   await expect(rules.getByLabel("匹配值")).toHaveValue("private_fixture_tool");
   await panel.press("Escape");
   await panel.getByRole("button", {name:"继续编辑"}).click();
@@ -46,25 +60,55 @@ export async function verifyPermissions(page, app, folder, endpoint, output) {
 
   const review = section("自动审查");
   const formal = review.getByRole("region", {name:"正式审查", exact:true});
-  await formal.getByLabel("此用途发送审查偏好").click();
-  await expect(formal.getByLabel("此用途发送审查偏好")).toBeChecked();
-  await formal.getByRole("button", {name:"预览含长脚本的正式审查范围"}).click();
-  const scopeNotice = formal.getByRole("group", {name:"正式审查外发预览"});
+  await formal.getByLabel("同时发送我写的审查偏好").click();
+  await expect(formal.getByLabel("同时发送我写的审查偏好")).toBeChecked();
+  const scopeNotice = formal.getByRole("group", {name:"正式审查发送预览"});
+  const longScripts = formal.getByLabel("附单份长脚本（预览并允许后生效）"), handoff = formal.getByLabel("附其他会话派来的任务背景（预览并允许后生效）");
+  const granted = () => Object.keys(saved().auto_review_egress.auto.fields).filter(key => ["single_script", "handoff"].includes(key));
+  const send = async () => {
+    await formal.getByRole("button", {name:"预览正式审查会发送的内容"}).click();
+    await formal.getByRole("button", {name:"允许正式审查发送"}).click();
+    await expect(scopeNotice).toHaveCount(0);
+  };
+  await longScripts.check();
+  await formal.getByRole("button", {name:"预览正式审查会发送的内容"}).click();
   await expect(scopeNotice).toContainText("8,192");
   await expect(scopeNotice).toContainText("16,384");
-  await scopeNotice.getByRole("button", {name:"取消预览"}).click();
-  await formal.getByRole("button", {name:"预览正式审查外发内容"}).click();
-  await expect(formal.getByRole("group", {name:"正式审查外发预览"})).toContainText("不含长脚本");
-  await expect(formal.getByRole("group", {name:"正式审查外发预览"})).toContainText(endpoint);
+  await expect(scopeNotice).toContainText("不含派活背景");
+  await scopeNotice.getByRole("button", {name:"允许正式审查发送"}).click();
+  await expect(formal).toContainText("已含单份长脚本");
+  // Adding the background keeps the long scripts already allowed; the other purpose is untouched.
+  await expect(longScripts).toBeChecked();
+  await handoff.check();
+  await formal.getByRole("button", {name:"预览正式审查会发送的内容"}).click();
+  await expect(scopeNotice).toContainText("最多 2,000 字");
+  await expect(scopeNotice).toContainText("最多 1,000 字");
+  await expect(scopeNotice).toContainText(endpoint);
+  await formal.locator(".permission-disclosure").screenshot({path:join(output, "permissions-handoff.png"), animations:"disabled"});
+  await longScripts.uncheck();
+  await expect(scopeNotice).toHaveCount(0); // a ticket never outlives the choice it was made for
+  await longScripts.check();
+  await send();
+  await expect(formal).toContainText("已含单份长脚本 · 已含派活背景");
+  assert.deepEqual(granted().sort(), ["handoff", "single_script"]);
+  await expect(review.getByRole("region", {name:"影子审查", exact:true})).not.toContainText("已含派活背景");
+  await longScripts.uncheck();
+  await send();
+  assert.deepEqual(granted(), ["handoff"]);
+  await handoff.uncheck();
+  await formal.getByRole("button", {name:"预览正式审查会发送的内容"}).click();
+  await expect(scopeNotice).toContainText("不含长脚本");
+  await expect(scopeNotice).toContainText("确认后不再包含派活背景");
+  await expect(formal.getByRole("group", {name:"正式审查发送预览"})).toContainText(endpoint);
   await formal.getByRole("button", {name:"允许正式审查发送"}).click();
-  await expect(formal).toContainText("已允许外发");
+  await expect(formal).toContainText("已允许发送给审查模型");
   const policy = section("自然语言审查偏好");
   await policy.locator("summary").first().click();
   await policy.getByRole("button", {name:"新增允许倾向"}).click();
   await expect(policy.getByLabel("ID", {exact:true})).toHaveValue("allow-1");
   const marker = "operator-only preference 🟢";
   await policy.getByLabel("内容", {exact:true}).fill(marker);
-  await expect(policy.getByText(/外发字符/)).toContainText(/\d+ \/ 2000/);
+  await expect(policy.getByText(/脱敏后发送的字符数/)).toContainText(/\d+ \/ 2000/);
 
   await panel.screenshot({path:join(output, "permissions-wide.png"), animations:"disabled"});
   const bounds = await app.evaluate(({BrowserWindow}) => {
@@ -77,25 +121,27 @@ export async function verifyPermissions(page, app, folder, endpoint, output) {
     await expect.poll(async () => policy.locator(".permission-fields").first().evaluate(e =>
       getComputedStyle(e).gridTemplateColumns.split(" ").length)).toBe(1);
     await expect.poll(async () => panel.evaluate(e => e.scrollWidth <= e.clientWidth)).toBe(true);
+    await panel.evaluate(e => { e.scrollTop = 0; });
+    await panel.screenshot({path:join(output, "permissions-narrow-top.png"), animations:"disabled"});
     await policy.locator(".permission-fields").first().scrollIntoViewIfNeeded();
     await panel.screenshot({path:join(output, "permissions-narrow.png"), animations:"disabled"});
     await policy.getByRole("button", {name:"保存自然语言审查偏好"}).focus();
     await page.keyboard.press("Enter");
     const relink = policy.getByRole("button", {name:/正式审查同意已失效.*立即重新预览/});
     await relink.click();
-    await expect(formal.getByRole("group", {name:"正式审查外发预览"})).toContainText(marker);
+    await expect(formal.getByRole("group", {name:"正式审查发送预览"})).toContainText(marker);
     await formal.getByRole("button", {name:"取消预览"}).click();
   } finally {
     await app.evaluate(({BrowserWindow}, old) => {
       const win = BrowserWindow.getAllWindows()[0]; win.setMinimumSize(...old.minimum); win.setBounds(old.bounds);
     }, bounds);
   }
-  await formal.getByRole("button", {name:"预览正式审查外发内容"}).click();
+  await formal.getByRole("button", {name:"预览正式审查会发送的内容"}).click();
   await formal.getByRole("button", {name:"允许正式审查发送"}).click();
   await formal.getByRole("button", {name:"撤回正式审查同意"}).click();
-  await expect(formal).toContainText("外发待确认");
-  await formal.getByLabel("此用途发送审查偏好").click();
-  await expect(formal.getByLabel("此用途发送审查偏好")).not.toBeChecked();
+  await expect(formal).toContainText("还没允许发送给审查模型");
+  await formal.getByLabel("同时发送我写的审查偏好").click();
+  await expect(formal.getByLabel("同时发送我写的审查偏好")).not.toBeChecked();
   await rules.getByRole("button", {name:"删除此规则"}).click();
   await rules.getByRole("button", {name:"保存全局硬拒绝"}).click();
   await expect.poll(() => saved().approval_deny_rules.length).toBe(0);
@@ -118,7 +164,7 @@ export async function verifyPermissions(page, app, folder, endpoint, output) {
   await reviewer.selectOption("test::gui-review");
   await review.getByRole("button", {name:"保存审查模型"}).click();
   await expect(review.locator("summary")).toContainText("test::gui-review");
-  await expect(formal).toContainText("外发待确认");
+  await expect(formal).toContainText("还没允许发送给审查模型");
   await expect.poll(() => saved().auto_review_model).toBe("test::gui-review");
   await reviewer.selectOption(previousModel);
   await review.getByRole("button", {name:"保存审查模型"}).click();

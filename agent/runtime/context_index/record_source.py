@@ -86,7 +86,8 @@ def searchable_record(row: sqlite3.Row, workspace: WorkspaceIdentity, cutoff: fl
 def _eligible_ids(
     db: sqlite3.Connection, plan: QueryPlan, workspace: WorkspaceIdentity, deadline: float,
     *, recent: bool, idf_active: frozenset[str], pages_only: bool = False,
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[str], list[str]]:
+    """Eligible ids, those that weigh the query's terms, and those from the plan's window."""
     # Fetch one aggregate: stepping a cursor or calling a Python SQL function
     # for every record makes concurrent readers contend for the interpreter.
     columns = "id, created_at, last_confirmed_at, valid_from, valid_until, metadata_json"
@@ -96,13 +97,15 @@ def _eligible_ids(
                         f"WHERE status = 'active' AND {record_kind_sql(pages_only)}").fetchone()[0]
     ids: list[str] = []
     idf_ids: list[str] = []
+    window_ids: list[str] = []
     dated: list[tuple[float, str]] = []
     for index, row in enumerate(json.loads(packed)):
         if index % 256 == 0:
             remaining_read_ms(deadline)
         key, created, confirmed, valid_from, valid_until, metadata = row[:6]
         timestamp = _epoch(confirmed)
-        if not (_epoch(created) <= plan.cutoff and plan.contains(timestamp)
+        in_window = plan.contains(timestamp)
+        if not (_epoch(created) <= plan.cutoff and (in_window if recent else plan.allows(timestamp))
                 and _epoch(valid_from) <= plan.cutoff and holds_at(valid_until, plan.cutoff)
                 and _eligible_metadata(metadata, workspace.root or None, workspace_key=workspace.key,
                                        page_record_id=key if pages_only else None)):
@@ -111,13 +114,15 @@ def _eligible_ids(
             dated.append((-timestamp, key))
         else:
             ids.append(key)
+            if in_window:
+                window_ids.append(key)
             if idf_active and content_fingerprint(row[6]) not in idf_active:
                 idf_ids.append(key)
     if recent:
         dated.sort()
         ids = [key for _, key in dated[:40]]
     remaining_read_ms(deadline)
-    return ids, idf_ids if idf_active else ids
+    return ids, idf_ids if idf_active else ids, window_ids
 
 
 class RecordSource:
@@ -149,8 +154,9 @@ class RecordSource:
             with open_readonly_with_deadline(self.path, self.deadline_ms, register_window=False) as (db, deadline):
                 db.execute("BEGIN")
                 use_idf = not recent and idf_enabled()
-                ids, idf_ids = _eligible_ids(db, plan, workspace, deadline, recent=recent,
-                                             idf_active=active if use_idf else frozenset(), pages_only=self.pages_only)
+                ids, idf_ids, window_ids = _eligible_ids(db, plan, workspace, deadline, recent=recent,
+                                                         idf_active=active if use_idf else frozenset(),
+                                                         pages_only=self.pages_only)
                 packed_ids = json.dumps(ids)
                 if recent:
                     rows = db.execute(
@@ -177,8 +183,10 @@ class RecordSource:
                             AND ({anchors}) AND query_match_mask != 0)
                             SELECT *, ({lexical.coverage_sql('query_match_mask')}) AS query_coverage
                             FROM matched WHERE ({lexical.count_sql('query_match_mask')}) >= ?
-                            ORDER BY query_coverage DESC, salience DESC, last_confirmed_at DESC, id ASC LIMIT 40""",
-                        (*params, packed_ids, *anchor_params, lexical.minimum if minimum is None else minimum),
+                            ORDER BY {_IN_IDS} DESC, query_coverage DESC, salience DESC, last_confirmed_at DESC, id ASC
+                            LIMIT 40""",
+                        (*params, packed_ids, *anchor_params, lexical.minimum if minimum is None else minimum,
+                         json.dumps(window_ids if len(window_ids) < len(ids) else [])),
                     ).fetchall()
             candidates = []
             for row in rows:
@@ -186,7 +194,7 @@ class RecordSource:
                 if content_fingerprint(content) in active:
                     continue
                 timestamp = _epoch(row["last_confirmed_at"])
-                if not plan.contains(timestamp):
+                if not plan.allows(timestamp):
                     continue
                 key = str(row["id"])
                 revision = _revision(row)
@@ -210,7 +218,8 @@ class RecordSource:
                         cited_messages=cited_messages(page_metadata) if page_metadata is not None else (),
                     )
                 )
-            candidates.sort(key=lambda item: (item.native_query_rank, -item.timestamp, item.identity))
+            candidates.sort(key=lambda item: (not plan.contains(item.timestamp), item.native_query_rank,
+                                              -item.timestamp, item.identity))
             ranked = tuple(candidates[:12])
             if recent:
                 return SourceResult("available", recency=ranked)

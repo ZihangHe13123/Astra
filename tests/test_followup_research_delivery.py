@@ -190,7 +190,8 @@ def test_check_deferrals_and_window_end(store, limit, expire):
     assert not store.jobs.jobs()
     item = store.item(ident)
     if expire:
-        assert (item["state"], item["closed_reason"]) == ("closed", "expired")
+        # Only an item that a check looked at can close with "nothing new".
+        assert (item["state"], item["closed_reason"]) == ("closed", "expired" if limit == "reports" else "unchecked")
     else:
         assert (item["state"], item["plan_at"]) == ("open", ts("2026-12-05 07:30"))
     with store.jobs.connect() as db:
@@ -227,7 +228,8 @@ def test_urgent_checks_have_first_choice_and_research_switch_leaves_reminders_ru
     set_preference("research", "on")
     fire(store)
     assert store.item(urgent)["state"] == "firing" and store.item(regular)["state"] == "open"
-    assert store.item(expired)["closed_reason"] == "expired"
+    # Its time passed while checks were off, so nothing can be said about news.
+    assert store.item(expired)["closed_reason"] == "unchecked"
 
 
 def test_only_the_closing_run_can_send_after_quiet_hours(store):

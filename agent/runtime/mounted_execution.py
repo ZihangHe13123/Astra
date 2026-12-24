@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from agent.sandbox.capabilities import WorkspaceMount
 from .approved_file_write import BoundFile
 from .mount_guest import tree_snapshot
+from .process_env import inherited_environment
 from .protected_files import protected_kind
 from .shell_hardline import HardlineDenied, HardlineIncomplete, HostPaths
 from .shell_parse import charge
@@ -255,7 +256,7 @@ class MountedPaths(HostPaths):
         program = shutil.which("git", path=os.pathsep.join(host_search_dirs(self.workspace)))
         if not program or within_directory(Path(program).resolve(), self.workspace):
             return None
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env = {k: v for k, v in inherited_environment().items() if not k.startswith("GIT_")}
         env.update(GIT_NO_LAZY_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         try:
             return subprocess.run(

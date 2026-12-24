@@ -345,7 +345,7 @@ def test_a_chat_waiting_for_its_next_message_is_summarized_and_used_the_same_way
     async def scenario():
         router = AgentChannelRouter(agent, asyncio.Lock(), tmp_path / "sessions")
         for n in range(6):
-            await router.handle(ChannelMessage("weixin", "owner", "owner", note(n)))
+            await router.handle(ChannelMessage("weixin", "owner", "owner", note(n), local_tools=True))
         (name, chat), = router.parked_contexts()
         assert chat is not agent.context
         chat.compressor.tail_token_budget = 1_500
@@ -355,7 +355,7 @@ def test_a_chat_waiting_for_its_next_message_is_summarized_and_used_the_same_way
         await idle(compactor)
         assert CHECKPOINT in text_of(setup.requests()[-1])
         setup.ahead = 55 * 60 + HOUR + 60
-        await router.handle(ChannelMessage("weixin", "owner", "owner", "NOTE-LATE"))
+        await router.handle(ChannelMessage("weixin", "owner", "owner", "NOTE-LATE", local_tools=True))
         request = setup.requests()[-1]
         assert "CHECKPOINT-4417" in text_of(request) and "NOTE-00" not in text_of(request)
         assert any("CHECKPOINT-4417" in str(message.get("content")) for message in chat.messages)

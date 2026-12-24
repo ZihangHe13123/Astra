@@ -98,3 +98,20 @@ test("math-aware rendering never changes the original message value", () => {
   const html = render(input);
   assert.equal(input, before); assert.match(html, /class="katex/); assert.match(html, /print/);
 });
+
+test("remote Markdown images offer their host and description without loading", () => {
+  const text = "![查看示意图](https://images.example.test/private/path.png?ref=fixture)";
+  const html = render(text);
+  assert.doesNotMatch(html, /<img\b|private\/path|ref=fixture/);
+  assert.match(html, /<button\b/);
+  assert.match(html, /images\.example\.test/);
+  assert.match(html, /查看示意图/);
+});
+
+test("disabled Markdown images stay plain text", () => {
+  const html = renderToStaticMarkup(React.createElement(Markdown, {
+    text: "![说明](https://images.example.test/pixel.png)", disableImages: true, fail() {},
+  }));
+  assert.match(html, /说明/);
+  assert.doesNotMatch(html, /<img\b|<button\b|images\.example\.test/);
+});

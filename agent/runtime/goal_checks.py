@@ -30,6 +30,8 @@ def normalize_checks(checks: object) -> list[dict]:
             command = check.get("command")
             if not isinstance(command, str) or not command.strip() or len(command) > 2000 or "\0" in command:
                 raise ValueError("Supply a bounded command to execute in the goal workspace.")
+            if hides := _hides_failure(command):
+                raise ValueError(f"This check could pass although a step failed. {hides}")
             result = {"type": kind, "command": command.strip()}
         elif kind == "artifact":
             result = {"type": kind, "path": relative_file(check.get("path"))}
@@ -81,23 +83,76 @@ def _artifact(root: Path, check: dict) -> tuple[str, str]:
         return "failed", f"Cannot verify this file ({type(exc).__name__})."
 
 
-def _command_source(command: str) -> str:
-    """Stop at the first failing step, as CI does: a later step's exit code would hide the failure."""
-    # A Windows check may run in cmd or PowerShell, where this line has another meaning.
+def _hides_failure(command: str) -> str:
+    """Suggest a rewrite while the person or model can still change the check."""
+    if sys.platform == "win32":
+        return ""
+    try:
+        shell = inspect_shell(command)
+    except (ValueError, ParserBudgetExceeded):
+        return ""
+    if not shell.commands:
+        return ""
+    conditional = chain = False
+    jobs = waited = 0
+    ended = False
+    for part in shell.commands:
+        ops, words = part.operators_before, part.raw_words
+        condition = words[:1] in {("if",), ("elif",), ("while",), ("until",)}
+        if "&" in ops:
+            jobs += 1
+            if words in {("wait", "$!"), ("wait", '"$!"')}:
+                waited += 1
+        # A delayed wait or service cleanup is unambiguous only with a single job.
+        if jobs == 1 and words[:1] in {("wait",), ("kill",)}:
+            ended = len(words) > 1
+        if "||" in ops:
+            chain = False  # The author supplied a failure branch.
+        elif "&&" in ops:
+            chain = True
+        elif not part.piped:
+            if chain and not conditional:
+                return "Put the steps joined by && in a separate check so later steps cannot hide their failure."
+            conditional = condition
+            chain = False
+        nested = sum(not shell.substitutions[i].arithmetic for i in part.substitutions)
+        if not nested:
+            continue
+        if condition:
+            words = words[1:]
+        if nested == 1 and len(words) == 1 and re.match(r"[a-zA-Z_][a-zA-Z_0-9]*=", words[0]):
+            continue
+        # Empty or negated comparisons can succeed even when the substitution failed.
+        if (nested == 1 and words[:1] in {("test",), ("[",), ("[[",)}
+                and not {"-z", "!", "!=", '""', "''"} & set(words)):
+            continue
+        return 'Save the output in a variable first, then use it in the next step, e.g. `V=$(cmd); test -z "$V"`.'
+    if shell.background and shell.source[shell.commands[-1].end:].lstrip().startswith("&"):
+        jobs += 1
+    if jobs != waited and not (jobs == 1 and ended):
+        return "Follow a background job with wait $!, or stop the one service a check starts with kill."
+    return ""
+
+
+def _command_check(command: str) -> str:
+    """Use errexit for POSIX sequences, including checks bound by earlier versions."""
     if sys.platform == "win32":
         return command
     try:
         if len(inspect_shell(command).commands) < 2:
             return command  # Its exit code is already the one that counts.
     except (ValueError, ParserBudgetExceeded):
-        pass
+        return command
     return f"set -e\n{command}"
 
 
 async def _shell(check: dict, execute: Callable[..., Awaitable[dict]]) -> tuple[str, str]:
     github = check["type"] == "github_job"
-    command = (f"gh api --hostname github.com repos/{check['repo']}/actions/jobs/{check['id']}"
-               ' --jq "{id,head_sha,status,conclusion}"' if github else _command_source(check["command"]))
+    if github:
+        command = (f"gh api --hostname github.com repos/{check['repo']}/actions/jobs/{check['id']}"
+                   ' --jq "{id,head_sha,status,conclusion}"')
+    else:
+        command = _command_check(check["command"])
     result = await execute("execute_shell", {"command": command, "foreground_yield_ms": 0})
     execution = result.get("execution")
     if not isinstance(execution, dict):

@@ -31,6 +31,7 @@ import shutil
 import socket
 import tempfile
 import urllib.request
+from urllib.parse import urlsplit
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -319,6 +320,12 @@ def _is_wsl() -> bool:
         return False
 
 
+def _allowed_debug_host(host: str | None) -> bool:
+    return host in {"127.0.0.1", "localhost", "::1"} or bool(
+        host and _is_wsl() and host == _get_windows_gateway()
+    )
+
+
 def _find_windows_python() -> str:
     """Find a Windows-side Python executable for the TCP relay.
 
@@ -461,7 +468,7 @@ class CdpConnection:
             user_data_dir or (_make_temp_profile() if self._owns_process else "")
         )
         # WSL TCP relay: Chrome binds 127.0.0.1 on Windows, unreachable from
-        # WSL2 NAT. A Windows-side Python relay on 0.0.0.0:relay_port forwards
+        # WSL2 NAT. A relay on the Windows host virtual interface forwards
         # to 127.0.0.1:chrome_port so WSL can connect via the gateway IP.
         self._relay_process: Any = None  # subprocess.Popen
         self._relay_port: int = 0
@@ -500,7 +507,6 @@ class CdpConnection:
             args.append("--headless=new")
         args += [
             f"--remote-debugging-port={self._port}",
-            "--remote-debugging-address=0.0.0.0",
             f"--user-data-dir={_to_windows_path(self._user_data_dir)}",
             "--disable-gpu",
             "--disable-software-rasterizer",
@@ -595,7 +601,6 @@ class CdpConnection:
         over the already-advertised DevTools socket and avoids that failure
         mode. The HTTP endpoint remains a compatibility fallback.
         """
-        from urllib.parse import urlsplit
 
         parsed = urlsplit(browser_ws_url)
         deadline = asyncio.get_running_loop().time() + min(self._timeout, 6)
@@ -694,7 +699,6 @@ class CdpConnection:
         target_id = str(result.get("targetId") or "")
         if not target_id:
             raise RuntimeError("Chrome did not return a target id")
-        from urllib.parse import urlsplit
 
         parsed = urlsplit(self._browser_ws_url)
         page_ws_url = f"{parsed.scheme}://{parsed.netloc}/devtools/page/{target_id}"
@@ -804,8 +808,7 @@ class CdpConnection:
     async def _start_wsl_relay(self) -> None:
         """Start a Windows-side TCP relay so WSL can reach Chrome DevTools.
 
-        Chrome ignores ``--remote-debugging-address=0.0.0.0`` in recent
-        versions and always binds to 127.0.0.1.  Windows Firewall blocks
+        Chrome listens on the Windows loopback interface. Windows Firewall blocks
         inbound connections from the WSL NAT subnet. The relay binds only to
         the Windows host address on the WSL virtual interface and forwards to
         ``127.0.0.1:<chrome_port>``. It never listens on LAN-facing interfaces.
@@ -1444,6 +1447,9 @@ class CdpBrowserBackend:
         If ``port`` is 0, auto-discovers by scanning common debug ports.
         Returns a status message with available page targets.
         """
+        if host and not _allowed_debug_host(host):
+            return "[Browser] Only local Chrome debugging endpoints are allowed."
+
         # ── Discover if needed ──
         if not port:
             instances = await discover_chrome_debug_ports()
@@ -1455,6 +1461,8 @@ class CdpBrowserBackend:
             inst = instances[0]
             port = inst["port"]
             host = host or inst["host"]
+            if not _allowed_debug_host(host):
+                return "[Browser] Discovered a non-local Chrome debugging endpoint."
         else:
             host = host or "127.0.0.1"
 
@@ -1474,8 +1482,16 @@ class CdpBrowserBackend:
             return f"[Browser] Chrome on {host}:{port} has pages but no WebSocket URLs."
 
         # Normalise for WSL
+        if not isinstance(ws_url, str):
+            return "[Browser] Invalid Chrome WebSocket URL."
         if host != "127.0.0.1":
-            ws_url = ws_url.replace("127.0.0.1", host)
+            ws_url = ws_url.replace("127.0.0.1", "[::1]" if host == "::1" else host)
+        try:
+            ws_host = urlsplit(ws_url).hostname
+        except ValueError:
+            ws_host = None
+        if not _allowed_debug_host(ws_host):
+            return "[Browser] Only local Chrome WebSocket endpoints are allowed."
 
         key = tab_id or "default"
         async with self._connection_lock:
@@ -1799,7 +1815,8 @@ async def list_existing_targets(
     Returns a list of dicts with ``id``, ``title``, ``url``, ``ws_url``
     for each page target.
     """
-    url = f"http://{host}:{port}/json/list"
+    authority = "[::1]" if host == "::1" else host
+    url = f"http://{authority}:{port}/json/list"
     try:
         resp = await asyncio.wait_for(
             asyncio.to_thread(urllib.request.urlopen, url, timeout=timeout),

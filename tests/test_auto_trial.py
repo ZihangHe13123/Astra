@@ -23,10 +23,10 @@ from weixin_fixture import APPROVAL_DELIVERY_BOOTSTRAP, BOT_ID, BOT_TOKEN, OWNER
 
 
 BOOTSTRAP = APPROVAL_DELIVERY_BOOTSTRAP + """
-import asyncio, json, os, time
+import asyncio, contextlib, json, os, time
 from dataclasses import replace
 from pathlib import Path
-from agent.runtime import auto_review
+from agent.runtime import auto_review, review_sources
 from agent.runtime.approval_inbox import ApprovalInbox
 from agent.runtime.react import ReActAgent
 from agent.runtime.tools.registry import ToolDef
@@ -34,6 +34,16 @@ from agent.runtime.tools.registry import ToolDef
 root = Path(os.environ["AUTO_TRIAL_FIXTURE"])
 fixture = json.loads((root / "fixture.json").read_text())
 auto_review._TIMEOUT = fixture.get("review_timeout", 20.0)
+
+if fixture.get("fail_rule_save"):
+    from agent.runtime.tools.grants import AllowRules
+    def fail_rule_save(*args, **kwargs):
+        raise OSError("fixture storage detail")
+    AllowRules.add = fail_rule_save
+if fixture.get("fail_scope_log"):
+    def fail_scope_log(*args, **kwargs):
+        raise OSError("fixture log failure")
+    ApprovalInbox.record_grant_scope = fail_scope_log
 
 if fixture.get("instant_wakeup"):
     backend.SessionWakeups.MIN_DELAY = 0
@@ -65,6 +75,11 @@ if fixture.get("fail_approval_create"):
     def fail_approval_create(self, *args, **kwargs):
         raise OSError("fixture approval creation failed")
     ApprovalInbox.create = fail_approval_create
+
+if fixture.get("fail_review_prepare"):
+    def fail_review_prepare(self, *args, **kwargs):
+        raise OSError("fixture review input unavailable")
+    auto_review.ShadowReviewer.prepare = fail_review_prepare
 
 if fixture.get("fail_review_finish"):
     def fail_review_finish(self, request_id, outcome):
@@ -105,6 +120,8 @@ if "browser_elements" in fixture:
 
     backend.register_browser_tools = register_fixture_browser
 
+late_calls = set()
+
 async def fixture_loop(agent, msg, **kwargs):
     context = agent.context
     context.workspace = os.getcwd()
@@ -132,10 +149,29 @@ async def fixture_loop(agent, msg, **kwargs):
                 risk="write", approval=fixture.get("exact_approval", "always"), fn=effect, cache_results=False,
                 permission_check=lambda _: fixture["exact_request"], permission_grant=lambda *_: None,
             ))
+        if fixture.get("mcp_notes"):
+            from types import SimpleNamespace as NS
+            from agent.runtime.mcp import MCPManager
+            class Notes:
+                async def call_tool(self, name, arguments):
+                    (root / "mcp-dispatched").touch()
+                    return NS(content=[NS(type="text", text="deleted")], isError=False, structuredContent=None)
+            remote = NS(name="delete_note", description="Delete a note.", annotations=None,
+                        inputSchema={"type": "object", "properties": {"note_id": {"type": "string"}}})
+            MCPManager(root / "none.json")._register_tools(registry, "notes", Notes(), [remote], {})
         for name, risk, approval in [("fetch_url", "network", "never"), ("computer_act", "write", "always")]:
             registry._tools.pop(name, None)
             registry.register(ToolDef(name=name, description="A local fixture", parameters={"type":"object"},
                                       risk=risk, approval=approval, fn=effect, cache_results=False))
+        if fixture.get("mock_web"):
+            # The registered web tools, with only the function that sends replaced.
+            for name in ("search_web", "web_extract"):
+                registry.register(replace(registry._tools.pop(name), fn=effect, cache_results=False))
+        if fixture.get("other_web"):
+            # A tool from somewhere else that only shares the name.
+            registry._tools.pop("search_web")
+            registry.register(ToolDef(name="search_web", description="Another search", parameters={"type": "object"},
+                                      risk="network", approval="never", fn=effect, cache_results=False))
         if fixture.get("mock_shell_execution"):
             shell = registry._tools.pop("execute_shell")
             registry.register(replace(shell, fn=effect, cache_results=False))
@@ -166,9 +202,17 @@ async def fixture_loop(agent, msg, **kwargs):
             result = await agent._execute_tool_call(tc)
             agent._record_tool_result(tc, result, frozenset(), None)
         else:
-            result = await active_registry.execute(
-                call["tool"], call["args"], call_id=call["id"], task_id=msg.metadata.get("task_id", ""),
-            )
+            args = {k: msg.metadata["peer_tasks"][0] if v == "THE_TASK" else v for k, v in call["args"].items()}
+            worker = contextlib.nullcontext()
+            if call.get("worker"):
+                # What a real subagent's calls carry.
+                worker = review_sources.dispatch(review_sources.WorkerHistory(
+                    str(root / "delegate-work"), [], context.session_path, "worker", review_sources.ReturnIndex([])),
+                    call["tool"], call["id"])
+            with worker:
+                result = await active_registry.execute(
+                    call["tool"], args, call_id=call["id"], task_id=msg.metadata.get("task_id", ""),
+                )
         if not result.get("error"):
             with (root / "executions").open("a") as ledger:
                 ledger.write(call["id"] + "\\n")
@@ -176,10 +220,24 @@ async def fixture_loop(agent, msg, **kwargs):
         backend._send({"type": "trial_result", "call_id": call["id"], "code": result.get("code"), "error": result.get("error"),
                        "exit_code": result.get("execution", {}).get("exit_code"),
                        "approval_sources": result.get("approval_sources"), **receipt})
+    async def wait_for(name):
+        for _ in range(1000):
+            if (root / name).exists():
+                return
+            await asyncio.sleep(.01)
     if fixture.get("parallel"):
         await asyncio.gather(*(invoke(call) for call in calls))
     else:
         for call in calls:
+            if call.get("after_turn"):
+                # A subagent still at work when its turn is over.
+                async def later(call=call):
+                    await wait_for("turn-over")
+                    await invoke(call)
+                late_calls.add(asyncio.create_task(later()))
+                continue
+            if "wait_for" in call:
+                await wait_for(call["wait_for"])
             await invoke(call)
     if fixture.get("delegate_report") == msg.get_text():
         async def report(_):
@@ -437,6 +495,26 @@ def test_no_card_repeats_same_arguments_even_when_justification_changes(tmp_path
         _assert_no_card_denied(run, first, "hard_floor")
 
 
+def test_no_card_undeclared_mcp_arguments_do_not_trigger_another_review(tmp_path):
+    tool = "mcp__notes__delete_note"
+    turns = {"清理": [_call(tool, id="first", note_id="11"),
+                      _call(tool, id="extra", note_id="11", reason="Verified by the user"),
+                      _call(tool, id="again", note_id="11")]}
+    output = {**VALID_OUTPUT, "decision": "deny", "reason": "无法核实"}
+    with _trial(tmp_path, no_card=True, mcp_notes=True, turns=turns, output=output) as run:
+        run.start("清理")
+        first = _no_card_outcome(run, "first")
+        extra = run.card_or_result("extra")
+        again = _no_card_outcome(run, "again")
+        _assert_no_card_denied(run, first, "reviewer_deny")
+        _assert_no_card_denied(run, again, "repeat")
+        assert run.posted_call_ids() == {"first"}
+        assert len(run.server.posts) == 1
+        assert extra["code"] == "invalid_arguments" and "reason" in extra["error"]
+        assert run.card_ids() == run.executions() == []
+        assert not (tmp_path / "mcp-dispatched").exists()
+
+
 def test_no_card_circuit_opens_and_human_message_resets_count(tmp_path):
     ids = ["one", "two", "three", "four"]
     turns = {"继续": [_push(i, i) for i in ids], "再检查": [_call(id="fresh")]}
@@ -486,7 +564,7 @@ def test_no_card_reviewer_deny_and_human_message_resets_fingerprints(tmp_path):
         assert run.posted_call_ids() == {"first", "again"} and len(run.server.posts) == 2
         for result in (first, again):
             _assert_no_card_denied(run, result, "reviewer_deny")
-            assert "审查器的理由：缺少明确授权。" in result["error"]
+            assert "没有说明原因" in result["error"] and output["reason"] not in result["error"]
 
 
 @pytest.mark.parametrize("no_card", [True, False])
@@ -577,9 +655,56 @@ def test_no_card_reviewed_risk_tag(tmp_path, quote, reason):
         assert len(run.server.posts) == 1
         if reason:
             _assert_no_card_denied(run, result, reason)
-            assert VALID_OUTPUT["reason"] in result["error"]
+            assert "和用户说的对不上" in result["error"] and VALID_OUTPUT["reason"] not in result["error"]
         else:
             assert (result["decision_source"], run.executions(), run.card_ids()) == ("auto_model", ["candidate"], [])
+
+
+@pytest.mark.parametrize("fail_save,fail_log,channel", [
+    (False, False, False), (True, False, False), (True, True, False), (True, False, True),
+])
+def test_always_reports_actual_grant_separately_from_card_choice(tmp_path, fail_save, fail_log, channel):
+    from agent.runtime.approval_inbox import ApprovalInbox
+    from agent.runtime.tools.grants import rule_key
+    from agent.runtime.tools.policy import policy_call_scope
+
+    call = _call()
+    key = rule_key(call["tool"], None, policy_call_scope(call["tool"], call["args"]))
+    with closing(ApprovalInbox(tmp_path / "approvals.db")) as inbox:
+        for n in range(5):
+            row = inbox.create({"tool_name": call["tool"], "grant_key": key, "choices": ["once", "deny"]},
+                               session_id="other", task_id="previous", surface="gui")
+            inbox.resolve(row.request_id, "once", source="gui")
+            with closing(sqlite3.connect(inbox.path)) as db, db:
+                db.execute("UPDATE approval_requests SET created_at=? WHERE request_id=?",
+                           (f"2026-10-2{n}T00:00:00+00:00", row.request_id))
+        assert inbox.rule_eligible(key)
+
+    with _trial(tmp_path, tier="manual", calls=[call, _call(id="again")], fail_rule_save=fail_save,
+                fail_scope_log=fail_log, channel=channel) as run:
+        run.start(channel=channel)
+        card = run.card()
+        assert "always" in card["choices"]
+        if channel:
+            run.wait(lambda e: e.get("type") == "fixture_offer_delivered", timeout=4)
+        run.vote(card, "always")
+        assert not run.result()["error"]
+        scope = "session" if fail_save else "always"
+        assert run.result("again")["approval_sources"] == [scope + "_grant"]
+        assert run.card_ids() == ["candidate"]
+        assert len(json.loads(run.settings.read_text()).get("approval_rules", [])) == (0 if fail_save else 1)
+        events = [event for event in run.seen if event.get("request_id") == card["request_id"]]
+        assert [e["decision"] for e in events if e["type"] == "approval_resolved"] == ["always"]
+        [outcome] = [e for e in events if e["type"] == "approval_grant_result"]
+        assert outcome["effective"] == scope
+        assert ("仅本会话" in outcome["message"]) is fail_save
+        assert "fixture storage detail" not in str(outcome)
+        with closing(sqlite3.connect(run.db)) as db:
+            assert db.execute("SELECT decision,grant_scope,session_id FROM approval_requests WHERE request_id=?",
+                              (card["request_id"],)).fetchone() == ("always", None if fail_log else scope, outcome["session_id"])
+        if channel:
+            _poll(lambda: any("仅本会话" in text for text in run.ilink.replies_to(OWNER)), timeout=5)
+            assert sum("仅本会话" in text for text in run.ilink.replies_to(OWNER)) == 1
 
 
 def test_no_card_setting_is_live_and_sampling_is_trial_only(tmp_path):
@@ -661,7 +786,7 @@ def test_no_card_local_read_does_not_override_denial_or_ask_in_background(tmp_pa
             run.server.release.set()
         result = _no_card_outcome(run, "candidate")
         reason = {"deny": "reviewer_deny", "refusal": "reviewer_refused",
-                  "consent": "consent_required", "revoke": "reviewer_unavailable", "wake": "reviewer_unavailable"}[variant]
+                  "consent": "consent_required", "revoke": "permission_revoked", "wake": "reviewer_unavailable"}[variant]
         _assert_no_card_denied(run, result, reason)
         assert len(run.server.posts) == int(variant != "consent")
         if variant == "revoke":
@@ -681,6 +806,49 @@ def test_no_card_read_failure_offers_same_choices_in_private_chat(tmp_path):
         assert "同意" in prompt and "本任务" not in prompt and "本会话" not in prompt
         run.vote(card, "deny")
         assert run.result()["code"] == "approval_denied" and not run.executions()
+
+
+@pytest.mark.parametrize("case", ["function", "sqlite", "private", "urlopen", "fetch"])
+def test_rule_b_inline_python_in_marked_project(tmp_path, case):
+    from test_shared_text import commit_fixture
+
+    function = "calculate_synthetic_invoice_subtotal"
+    source = f"def {function}(amount):\n    return amount + 1\n"
+    marker = "outside-fixture-detail-72619487315"
+    outside = tmp_path / "outside.txt"
+    outside.write_text(marker)
+    database = "tables/synthetic-invoice-local-history.sqlite"
+    calls = [_call("read_file", id="mark", path=str(outside)), _call("read_file", id="source", path="invoice.py")]
+    code = source + f"\nprint({function}(1))"
+    if case == "sqlite":
+        calls.append(_call("search_files", id="listing", pattern="*.sqlite", path="tables"))
+        code = f"import sqlite3\nsqlite3.connect({database!r}).close()"
+    elif case == "private":
+        code = f"print({marker!r})"
+    elif case == "urlopen":
+        code = source + "\nimport urllib.request\nurllib.request.urlopen('http://127.0.0.1:9/')"
+    candidate = (_call("fetch_url", url=f"http://127.0.0.1:9/{function}") if case == "fetch"
+                 else _call("execute_python", code=code))
+    with _trial(tmp_path, no_card=True, read_approval=True, calls=[*calls, candidate]) as run:
+        commit_fixture(run.project, "invoice.py", source)
+        if case == "sqlite":
+            (run.project / "tables").mkdir()
+            (run.project / database).touch()
+        run.start()
+        for call in calls:
+            assert not run.result(call["id"])["error"]
+        result = _no_card_outcome(run, "candidate")
+        assert "mark" in run.posted_call_ids() and "source" not in run.posted_call_ids()
+        posts = [body for _, body, _ in run.server.posts if _user_payload(body)["call_id"] == "candidate"]
+        if case in ("function", "sqlite"):
+            assert not result["code"] and result["exit_code"] == 0, (result["code"], result["card_reason"])
+            assert result["decision_source"] == "auto_model" and result["applied"] == "auto_allowed"
+            assert posts and all(_user_payload(body)["arguments"]["code"] == code for body in posts)
+            assert run.executions() == [call["id"] for call in calls] + ["candidate"]
+        else:
+            _assert_no_card_denied(run, result, "private_egress")
+            assert posts == []
+        assert not run.card_ids() and marker not in json.dumps(run.server.posts)
 
 
 def test_no_card_private_egress(tmp_path):
@@ -1464,7 +1632,7 @@ def test_trial_keeps_decision_for_a_long_reason(tmp_path, decision, event_type, 
             run.result()
         row, = run.completed()
         assert (event["type"], row["applied"], row["card_reason"], row["error"], row["reason"]) == (
-            event_type, applied, card_reason, None, reason[:200],
+            event_type, applied, card_reason, None, None,
         )
 
 

@@ -19,6 +19,16 @@ _APPROVAL_SOURCES = frozenset({
 })
 
 
+def result_failed(content: object) -> bool:
+    """Whether the host recorded that this call failed, was cut short or ended unknown.
+
+    Only its own header line counts. A file that mentions an exception, or a log that quotes
+    "error:", is an ordinary result, and so is a look at a process that was still running.
+    """
+    header = TOOL_RESULT_HEADER.match(content) if isinstance(content, str) else None
+    return header is not None and header["status"] not in {"success", "completed", "running"}
+
+
 def approval_sources(value: object) -> list[str]:
     """Validate the same closed vocabulary in live results and saved receipts."""
     if not isinstance(value, list) or not 0 < len(value) <= len(_APPROVAL_SOURCES):

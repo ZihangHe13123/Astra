@@ -13,7 +13,7 @@ from agent.channels.approvals import hide_credentials
 from agent.cli.review_commands import save_rules
 from agent.cli.sandbox_preferences import VALID_SANDBOX_MODES, sandbox_settings_path
 from agent.runtime import approval_policy, review_consent
-from agent.runtime.auto_review import redact, set_shadow_enabled
+from agent.runtime.auto_review import redact, set_auto_no_card, set_shadow_enabled
 from agent.runtime.json_preferences import unique_object, update_preferences
 from agent.runtime.review_routes import UnsupportedReviewRoute, resolve_review_route, review_model_catalog
 from agent.sandbox.capabilities import capabilities_of
@@ -64,6 +64,8 @@ def section_revision(data: dict, section: str) -> str:
     if section == "review":
         return revision(review_consent.model_key(data), data.get("auto_review_include_tool_returns", "none"),
                         data.get("auto_review_selection_generation"))
+    if section == "no_card":
+        return revision(data.get("auto_no_card") is True)
     if section == "rules":
         return revision(data.get("approval_deny_rules", []))
     if section == "policy":
@@ -148,9 +150,10 @@ class DesktopPermissions:
         for purpose in review_consent.PURPOSES:
             access, route = review_consent.selection(data, resolve, purpose)
             dest = access.destination
+            granted = review_consent.granted_options(access)
             purposes[purpose] = {
                 "consented": access.reason in ("", "shadow_disabled"), "reason": access.reason,
-                "longScripts": access.long_scripts and access.reason in ("", "shadow_disabled"),
+                "longScripts": granted["long_scripts"], "handoff": granted["handoff"],
                 "canPreview": bool(dest and access.reason != "scope_unavailable"),
                 "hasReceipt": bool(review_consent.record_for(data, purpose).get("accepted_at")),
                 "sendsPolicy": access.sends_policy, "tightening": access.tightening_required,
@@ -179,8 +182,8 @@ class DesktopPermissions:
         action, value = request["action"], request.get("value")
         purpose = request.get("purpose")
         if action in {"preview", "allow", "revoke", "policy_scope"} and purpose not in review_consent.PURPOSES:
-            raise ValueError("请选择正式审查或 shadow。")
-        section = "review" if action in {"model", "returns"} else "shadow" if action == "shadow" else purpose
+            raise ValueError("请选择正式审查或影子审查。")
+        section = "review" if action in {"model", "returns"} else action if action in {"shadow", "no_card"} else purpose
         def check(data):
             if section_revision(data, section) != request.get("version"):
                 raise SettingsConflict()
@@ -191,6 +194,7 @@ class DesktopPermissions:
         if action == "preview":
             notice, ticket = review_consent.disclosure_from_settings(
                 settings_at(self.settings), self.resolve, purpose, long_scripts=request.get("longScripts") is True,
+                handoff=request.get("handoff") is True,
             )
             return {"preview": {"purpose": purpose, "notice": "\n".join(display(line) for line in notice.split("\n")),
                                 "ticket": ticket}}
@@ -210,6 +214,8 @@ class DesktopPermissions:
             review_consent.set_return_scope(self.settings, value, check=check)
         elif action == "shadow" and type(value) is bool:
             set_shadow_enabled(self.settings, value, check=check)
+        elif action == "no_card" and type(value) is bool:
+            set_auto_no_card(self.settings, value, check=check)
         elif action == "policy_scope":
             review_consent.set_policy_scope(self.settings, purpose, value, check=check)
         else:
@@ -304,6 +310,7 @@ class DesktopPermissions:
             sandbox_data = data if self.settings == self.sandbox_path else settings_at(self.sandbox_path)
             return {"scope": scope, "sandboxAllowed": sandbox_allowed,
                     "sandbox": self.sandbox_status(sandbox_data),
+                    "noCard": {"enabled": data.get("auto_no_card") is True, "version": section_revision(data, "no_card")},
                     "review": self.review_status(data), "ruleCount": len(rules),
                     "policyCount": len(policy["allow_guidance"]) + len(policy["deny_guidance"]),
                     "hasEnvironment": bool(policy["environment"])}

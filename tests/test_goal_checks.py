@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agent.runtime.goal_checks import evaluate_checks, parse_gated_goal, verify_with_checks
+from agent.runtime.goal_checks import evaluate_checks, normalize_checks, parse_gated_goal, verify_with_checks
 from agent.runtime.goal_verifier import GoalVerifier
 from agent.runtime.task_store import TaskStore
 from agent.runtime.tools.code import register_code_tools
@@ -109,6 +109,22 @@ def test_ci_requires_the_exact_completed_success(result, state, tmp_path):
     ("check() { false; echo inside; }; check", "failed"),
     ("false | cat; echo done", "failed"),
     ("false && echo done", "failed"),
+    ("false && echo test || true; echo done", "passed"),
+    ("true & wait \"$!\"; echo done", "passed"),
+    ("true & wait $!; true & wait $!", "passed"),
+    ("true & wait $!; echo '&' # not a job", "passed"),
+    ("echo ok && echo done", "passed"),
+    ("false && echo test; exit 2", "failed"),
+    ("echo $((1 + 2))", "passed"),
+    ('test "$(cat VERSION)" = "1.2.3"', "passed"),
+    ('[ "$(cat VERSION)" = "1.2.3" ]', "passed"),
+    ('[[ "$(cat VERSION)" == 1.* ]]', "passed"),
+    ('V=$(cat VERSION | tr -d x); test "$V" = "1.2.3"', "passed"),
+    ('true & PID=$!; true; wait "$PID"', "passed"),
+    ('false & PID=$!; true; wait "$PID"', "failed"),
+    ("echo '$(false) && echo test; echo done & wait'", "passed"),
+    ("if false && echo test; then echo a; fi; echo done", "passed"),
+    ("OUT=$(true); echo $OUT", "passed"),
     ("true; echo done", "passed"),
     ("false || true; echo done", "passed"),
     ("if false; then echo a; fi; echo done", "passed"),
@@ -117,6 +133,7 @@ def test_ci_requires_the_exact_completed_success(result, state, tmp_path):
     ("false & wait $!; echo done", "failed"),
 ])
 def test_a_command_check_fails_when_any_step_fails_unless_the_command_allows_it(tmp_path, command, state):
+    (tmp_path / "VERSION").write_text("1.2.3\n")
     async def scenario():
         registry = ToolRegistry()
         sandbox = LocalSandbox(workdir=str(tmp_path), timeout=4)
@@ -130,11 +147,89 @@ def test_a_command_check_fails_when_any_step_fails_unless_the_command_allows_it(
     asyncio.run(scenario())
 
 
-def test_a_single_command_check_runs_exactly_as_written(tmp_path):
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX goal checks")
+@pytest.mark.parametrize(("command", "hint"), [
+    ("false && echo test; echo done", "&&"),
+    ("false && echo test\necho done", "&&"),
+    ("true && echo success; echo done", "&&"),
+    ("false & wait", "wait $!"),
+    ("true & wait $!; false & # unfinished", "wait $!"),
+    ("false & true & wait $!", "wait $!"),
+    ('wait "$PID"; false & true', "wait $!"),
+    ('true & PID=$!; wait "$PID"; true & wait $!', "wait $!"),
+    ("printf '%s' `false`", "variable"),
+    ('printf "%s" "$(false)"; echo done', "variable"),
+    ('test -z "$(cat NOFILE)"', "variable"),
+    ('[ "$(cat NOFILE)" != ok ]', "variable"),
+    ('[[ ! "$(cat NOFILE)" = ok ]]', "variable"),
+    ('test "$(cat NOFILE)" = ""', "variable"),
+    ('test "$(false)" = "$(false)"', "variable"),
+    ('if test -z "$(cat NOFILE)"; then true; fi', "variable"),
+    ('export V=$(false); echo "$V"', "variable"),
+])
+def test_require_rewrite_before_binding_a_command(tmp_path, command, hint):
+    store = TaskStore(tmp_path / "tasks.db")
+    with pytest.raises(ValueError) as exc:
+        store.set_goal("s", "Verify", checks=[{"type": "command", "command": command}], workspace=tmp_path)
+    assert hint in str(exc.value)
+    assert store.active_goal_for_session("s") is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX goal checks")
+@pytest.mark.parametrize("command", [
+    "python3 -m http.server 8080 & sleep 1; curl -fsS http://127.0.0.1:8080; kill $!",
+    'python3 -m http.server 8080 & PID=$!; curl -fsS http://127.0.0.1:8080; kill "$PID"',
+    'V=$(cat VERSION | tr -d x); test "$V" = "1.2.3"',
+    'test "$(cat VERSION)" = "1.2.3"',
+    'true & PID=$!; true; wait "$PID"',
+    'true & wait $!; true & wait "$!"',
+    'true & wait "$PID"',
+])
+def test_bind_command_without_rewriting_it(command):
+    checks = [{"type": "command", "command": command}]
+    assert normalize_checks(checks) == checks
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX goal checks")
+def test_unverifiable_check_is_rejected_before_model_approval(tmp_path):
+    store = TaskStore(tmp_path / "tasks.db")
+    registry = ToolRegistry()
+    register_goal_tools(registry, store, lambda: "s", workspace=lambda: tmp_path)
+    approve = AsyncMock(return_value="once")
+    registry.set_approval_handler(approve)
+    result = asyncio.run(registry.execute("goal", {"action": "set", "objective": "Verify",
+        "checks": [{"type": "command", "command": 'test -z "$(git status --porcelain)"'}]}))
+    assert "variable" in result["error"]
+    approve.assert_not_awaited()
+    assert store.active_goal_for_session("s") is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX goal checks")
+def test_already_bound_goal_uses_exit_code_without_rechecking_syntax(tmp_path):
+    execute = AsyncMock(return_value=shell_result("done"))
+    goal = {"workspace": str(tmp_path), "checks": [{"type": "command", "command": "false & wait"}]}
+    [row] = asyncio.run(evaluate_checks(goal, lambda: tmp_path, execute))
+    assert row["state"] == "passed"
+    assert execute.await_args.args[1]["command"] == "set -e\nfalse & wait"
+
+
+@pytest.mark.parametrize("command", ["python -m pytest -q", "echo $(unfinished", "&"])
+def test_single_or_unparsed_command_runs_exactly_as_written(tmp_path, command):
     execute = AsyncMock(return_value=shell_result("ok"))
-    goal = {"workspace": str(tmp_path), "checks": [{"type": "command", "command": "python -m pytest -q"}]}
+    checks = normalize_checks([{"type": "command", "command": command}])
+    goal = {"workspace": str(tmp_path), "checks": checks}
     asyncio.run(evaluate_checks(goal, lambda: tmp_path, execute))
-    assert execute.await_args.args[1]["command"] == "python -m pytest -q"
+    assert execute.await_args.args[1]["command"] == command
+
+
+def test_windows_checks_skip_posix_rules(tmp_path, monkeypatch):
+    command = "type VERSION && echo ok; echo done"
+    execute = AsyncMock(return_value=shell_result("ok"))
+    monkeypatch.setattr(sys, "platform", "win32")
+    checks = normalize_checks([{"type": "command", "command": command}])
+    goal = {"workspace": str(tmp_path), "checks": checks}
+    asyncio.run(evaluate_checks(goal, lambda: tmp_path, execute))
+    assert execute.await_args.args[1]["command"] == command
 
 
 def test_real_failed_tests_require_repair_and_wrong_workspace_never_executes(tmp_path):

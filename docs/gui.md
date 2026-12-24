@@ -67,11 +67,14 @@ have not been configured yet.
 
 ## Personal thread
 
-**个人对话** at the top of the sidebar is one long-lived conversation, apart from your
-project sessions. The desktop's background host holds it, so it keeps running with the
+**Lyra** at the top of the sidebar is the personal thread: one long-lived conversation,
+apart from your project sessions. The desktop's background host holds it, so it keeps running with the
 window closed (from the tray), and a paired phone opens on it. Every scheduled job's
 result arrives in it as Astra's message, so you can ask about it right there. It works
-in its own folder (`personal` in Astra's data folder) rather than in a project, and its
+in its own folder rather than in a project: `personal` in the `-workspaces` folder beside
+Astra's data folder. That is `.astra-workspaces/personal` in a source checkout; installed, it
+is `~/Library/Application Support/Astra-workspaces/personal` on macOS and
+`%LOCALAPPDATA%\Astra-workspaces\personal` on Windows. Its
 model is switched like any conversation's. It reads as a chat: your messages and Astra's in
 bubbles, a time heading after each pause, the tool calls of a step folded into one line that
 opens on a click, and job results as cards naming the job. It cannot be closed or deleted;
@@ -82,10 +85,41 @@ Work in a project goes to a conversation there. Ask the thread ("in astra-master
 why this test fails") and it opens a conversation in that project (a folder path, or a
 project's name as the sidebar lists it) and hands it the task through the local mailbox.
 That conversation works with its own tools, permissions and approvals, and shows
-**个人对话正在管理这个任务** with **接管**: take it over and the thread stops following
+**Lyra 正在管理这个任务** with **接管**: take it over and the thread stops following
 it. While it works, the thread lists it with whatever it waits on: its approvals and
-questions can be answered right there, on the phone too. When it is done the thread hears
-back and tells you, and the desktop and a paired phone are notified.
+questions can be answered right there, on the phone too. When it hands its result back the
+desktop and a paired phone are notified, and the thread checks the result against what was
+asked before it tells you: it accepts it, saying what it checked, or sends it back on the
+same task. You are notified in the same way when the work stops before it is finished or could
+not be done.
+
+Work that stops early is never reported as done. If you stop it, its turn hits a limit or an
+error, or its conversation or Astra closes, the task comes back to the thread as unfinished,
+with the reason and what was said last. Nothing starts again by itself. Say you want it to go
+on, and the thread opens that same conversation again, with its history, and continues there;
+it can also pick up any other conversation that was closed.
+
+A new conversation can be asked for with:
+
+- **its own copy of the project**: a Git worktree on a new `astra/…` branch, made from the
+  last commit, in `worktrees` beside the `personal` folder (`.astra-workspaces/worktrees` in a
+  source checkout). Your checkout is left alone, and
+  changes you have not committed are not in the copy. Astra neither merges nor removes it;
+  when you are done, `git worktree remove <folder>` and delete the branch. Whether the copy's
+  project instructions are trusted is decided for its own folder, so a project listed in
+  `ASTRA_TRUSTED_PROJECTS` does not make its copies trusted.
+- **its own model**, for that conversation only. It keeps it when the thread opens it again,
+  until you choose another there. Your default model does not change.
+
+**事项** at the top of the thread lists what is being pursued for you: what counts as done,
+where it stands, what waits for you, what came of it, and each conversation working on it with
+a button to open it. A result nobody checked yet is marked so. The thread keeps the list; to
+add or change something, say it in the conversation. Work done elsewhere, in another program
+or by a person, can be kept there too, but Astra only knows about it what you tell it.
+
+A personal thread from before an update keeps the tools it started with. Send
+`/guidance refresh --now` in it once, while it is idle, to give it the new ones, such as work
+items and checking results. Its messages stay.
 
 ## Conversations and tools
 
@@ -117,8 +151,9 @@ back and tells you, and the desktop and a paired phone are notified.
   latest run (status, time, the tool it is calling, its result and full record) with earlier
   runs folded; those of one group, which may write to each other, are shown together, and an
   ended one is marked 已结束. Agent Teams of earlier conversations and runs without a name
-  follow. The subagent summary in the conversation opens it, and a dot on the tab means one
-  is still going.
+  follow. While any is at work the conversation shows a summary that opens this page (one row
+  in the conversation with Lyra) and goes once they finish; a dot on the tab means one is
+  still going.
 - **命令与功能** exposes all current TUI command roots with optional parameters.
   `/tool N` and `/gallery N` locate a recorded result. Commands such as `/memory`,
   `/skills`, `/tasks` and `/diagnostics` currently use compatibility forms and the
@@ -353,12 +388,33 @@ these are your own changes and ask for no approval. The quiet hours are set on t
 same page, and the inbox below keeps every result, unread ones marked, with where
 each was pushed and its token usage.
 
+**后台任务**, below the projects in the sidebar, keeps the whole process of what ran on its own:
+scheduled checks under their job, the checks follow-ups make under **跟进检查**, and all proactive
+research under **主动调研**, named by topic. It is closed until you open it, and runs that found nothing
+new are only counted until asked for. A run opens read-only, from the request it was given through its
+tool calls and results to its answer. **查看过程** beside a result (in the personal thread, the inbox,
+the suggestions and the activity page) opens the run behind it. A deleted job's runs stay, marked as such.
+
+**接着聊** copies a run into a new ordinary conversation in the job's folder, with your default model and
+the usual tools and approvals. The original run stays unchanged. If its folder is missing,
+the copy stays read-only until you choose **在当前项目继续** to move it to the current project.
+Nothing is sent until you write, and then
+the whole process goes to that conversation's model. The copied part is marked as Astra's own work, so
+memory, search and skill learning do not take it for something you said.
+
+Processes stay on this computer until you delete them, one at a time in its own page or a whole job's at
+the bottom of **定时任务**, which shows the space each takes. Results stay in the inbox either way.
+Turning proactive assistance off, withdrawing a permission or forgetting a memory does not delete them.
+A paired phone gets the results, not the processes. Search does not cover them. Proactive research done
+before this feature existed kept no process, so it shows only its result.
+
 **活动** lists what Astra did in the last 7 days, newest first: conversation turns
 from the desktop, the terminal and WeChat with the files they changed, the commands
 they ran and the approvals you gave, and job runs. Turns that only talked are hidden
 until asked for. **打开这次对话** opens the turn's conversation. While the window is
 in the background (or the Mac has been idle or locked for two minutes), a waiting
-approval or question, a reply that took 20 seconds or more, and job results arrive as
+approval or question, a reply that took 20 seconds or more, job results, and news of work
+the personal thread handed out (a result, stopped unfinished, or not done) arrive as
 system notifications, and on a paired phone that turned notifications on
 ([phone companion](phone.md#notifications)).
 

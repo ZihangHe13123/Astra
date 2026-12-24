@@ -24,7 +24,7 @@ CLAUDE_CODE_CACHE_SECONDS = 3600
 # The Claude API route (a Console key, billed per token) writes its cache breakpoints for an hour too,
 # so it shares that lifetime, but not the 150k line, which answers the CLI's replay of every earlier
 # turn: the Messages API does not do that, so the route compacts at half its window like other models
-# (decided 2026-11-24). Each request still reads the whole history from the cache, on Opus 5.5 at
+# (decided 2026-11-24). Each request still reads the whole history from the cache, on Opus 5.6 at
 # $0.20 per million tokens (about $0.10 a step at 500k, $0.03 at 150k; Claude 4.6 and later models
 # but Haiku 5.5 bill the whole 1M window at the standard rate). A model's auto_compact_token_limit
 # sets an earlier line.

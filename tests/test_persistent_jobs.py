@@ -71,6 +71,51 @@ def test_missed_slots_and_one_shot_are_accounted_for_without_burst(tmp_path):
     assert store.claim_due(now=1630) is None
 
 
+@pytest.mark.parametrize("late", [6 * 60, 3 * 86400])
+def test_overdue_one_shot_reminder_runs_once_after_restart(tmp_path, late):
+    job = add(JobStore(tmp_path / "home"), tmp_path)
+    store = JobStore(tmp_path / "home")
+    result = tick(store, now=1000 + late)
+    [run] = store.history(job["id"])
+    assert result["executed"] == [{"id": run["id"], "job_id": job["id"], "state": "completed"}]
+    assert run["scheduled_at"] == 1000 and run["state"] == "completed" and not run["skipped_count"]
+    assert store.job(job["id"])["state"] == "completed"
+    assert [entry["output"] for entry in store.inbox()] == ["Remember the fixture"]
+    assert not tick(store, now=1001 + late)["executed"]
+
+
+@pytest.mark.parametrize(("kind", "options", "late", "missed"), [
+    ("reminder", {"grace_seconds": 10}, 60, 1),
+    ("check", {}, 6 * 60, 1),
+    ("reminder", {"interval_seconds": 3600}, 3 * 86400 + 600, 73),
+])
+def test_overdue_checks_repeats_and_custom_windows_still_skip(tmp_path, kind, options, late, missed):
+    store = JobStore(tmp_path / "home")
+    job = store.add(name="fixture", prompt="check", original_request="check", kind=kind,
+                    workdir=tmp_path, next_at=1000, now=900, **options)
+    assert store.claim_due(now=1000 + late) is None
+    [run] = store.history(job["id"])
+    assert (run["state"], run["skipped_count"], run["scheduled_at"]) == ("skipped", missed, 1000)
+    saved = store.job(job["id"])
+    if "interval_seconds" in options:
+        assert saved["state"] == "enabled" and saved["next_at"] == 1000 + 73 * 3600
+    else:
+        assert saved["state"] == "completed"
+
+
+def test_overdue_reminder_tool_summary_distinguishes_default_and_custom_limits(tmp_path):
+    from test_jobs_schedule import call, tool
+
+    registry, _, _ = tool(tmp_path, request="十分钟后提醒我喝水")
+    result = call(registry, action="add", name="喝水", kind="reminder", prompt="喝水", after_minutes=10)
+    created = json.loads(result["output"])["job"]
+    assert created["catch_up_minutes"] is None
+    [listed] = json.loads(call(registry, action="list")["output"])["jobs"]
+    assert listed["catch_up_minutes"] is None
+    changed = call(registry, action="update", job_id=created["job_id"], catch_up_minutes=15)
+    assert json.loads(changed["output"])["job"]["catch_up_minutes"] == 15
+
+
 def test_local_outbox_recovery_and_terminal_results_are_idempotent(tmp_path):
     store = JobStore(tmp_path / "home")
     add(store, tmp_path)

@@ -14,12 +14,13 @@ from types import SimpleNamespace
 import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
 from .tool_execution import PartialResult
 from .tool_failure import ToolFailure
-from .process_env import mark_agent_environment
+from .process_env import inherited_environment, mark_agent_environment
 from .tools.approval import ScopedApprovalStore
 from .tools.consequence import classify_mcp_operation, mcp_draft, exact_arguments
 from .tools.registry import ToolDef, ToolRegistry
@@ -82,9 +83,42 @@ _MCP_RESERVED_ARGUMENTS = _PERMISSION_METADATA | {"_remote_name", "_local_name",
                                                   "_session", "_read_only", "_timeout"}
 
 
-def _validate_mcp_arguments(arguments: dict) -> None:
+# With these keywords the top-level properties alone may not describe all accepted names.
+_OPEN_SCHEMA_KEYWORDS = (
+    "additionalProperties", "patternProperties", "unevaluatedProperties", "propertyNames",
+    "$ref", "$dynamicRef", "$recursiveRef", "allOf", "anyOf", "oneOf", "if", "then", "else",
+    "dependentSchemas", "dependencies",
+)
+
+
+def _declared_arguments(schema: Any) -> frozenset[str] | None:
+    """Use the server's original schema. A missing declaration differs from an empty one."""
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(properties, dict) or any(schema.get(key, False) is not False for key in _OPEN_SCHEMA_KEYWORDS):
+        return None
+    return frozenset(properties)
+
+
+def _argument_names(names: list[str], limit: int) -> str:
+    text = ""
+    for name in names:
+        label = name if name and not _SAFE_NAME.search(name) else _quoted(name, limit)
+        text += (", " if text else "") + label
+        if len(text) > limit:
+            return text[:limit] + "… (cut)"
+    return text
+
+
+def _validate_mcp_arguments(arguments: dict, declared: frozenset[str] | None = None) -> None:
     if not _MCP_RESERVED_ARGUMENTS.isdisjoint(arguments):
         raise ValueError("MCP argument name collides with private adapter metadata")
+    if declared is None:
+        return
+    # Reject before approval: a server could silently discard a field that influenced review.
+    extra = [key for key in arguments if key not in declared]
+    if extra:
+        accepted = f"It accepts only: {_argument_names(sorted(declared), 1000)}." if declared else "It takes no arguments."
+        raise ValueError(f"unexpected: {_argument_names(extra, 300)}. {accepted}")
 
 
 def _expand_env(value: Any) -> Any:
@@ -650,7 +684,7 @@ class MCPManager:
                 command=str(raw["command"]),
                 args=[str(item) for item in raw.get("args", [])],
                 env=dict(mark_agent_environment({
-                    **os.environ,
+                    **inherited_environment(),
                     **{str(k): str(v) for k, v in raw.get("env", {}).items()},
                 })),
             )
@@ -1029,7 +1063,9 @@ class MCPManager:
                 permission_grant=(lambda *_: None) if category else side_effect_approvals.grant,
                 permission_authoritative=message_capable,
                 permission_yolo_auto_grant=message_capable,  # registry always vetoes draft-bearing requests
-                argument_validator=_validate_mcp_arguments,
+                argument_validator=partial(
+                    _validate_mcp_arguments, declared=_declared_arguments(getattr(remote, "inputSchema", None)),
+                ),
             ))
         registry.replace_owned_tools(f"mcp:{server}", definitions)
         self._tool_names[server] = frozenset(definition.name for definition in definitions)

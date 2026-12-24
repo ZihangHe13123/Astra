@@ -36,6 +36,7 @@ def test_bounded_append_rotates_jsonl_without_splitting_utf8(tmp_path):
 
 
 def test_project_hook_audit_is_bounded(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASTRA_PROJECT_TRUST", "1")
     astra = tmp_path / ".astra"
     astra.mkdir()
     (astra / "hooks.json").write_text(

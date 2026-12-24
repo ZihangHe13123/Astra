@@ -22,7 +22,7 @@ from agent.runtime.anthropic_wire import (
     build_request_body,
     normalize_discovery_models,
 )
-from agent.runtime.llm import LLMClient, LLMConfig, LLMResponseError
+from agent.runtime.llm import LLMClient, LLMConfig, LLMIdleTimeout, LLMResponseError
 from agent.runtime.prompt_budget import prompt_cache_seconds, prompt_token_budget
 from agent.runtime.providers import DEFAULT_PROVIDER_REGISTRY
 from agent.runtime.react import ReActAgent
@@ -50,7 +50,7 @@ def config(**kw) -> LLMConfig:
         "api_key": "fixture-claude-key",
         "provider": PROVIDER_NAME,
         "context_limit": 1_000_000,
-        "max_tokens": 64_000,
+        "max_tokens": 128_000,
         "capabilities": frozenset({"streaming", "tools", "reasoning", "vision"}),
         "reasoning_effort": "high",
         "reasoning_levels": ("low", "medium", "high", "xhigh", "max"),
@@ -111,7 +111,8 @@ def test_registry_and_bundled_claude_presets(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_MODELS_FILE", str(models.DEFAULT_MODELS_PATH))
     monkeypatch.setenv("AGENT_USER_MODELS_FILE", str(tmp_path / "absent.yaml"))
     profiles = models.model_profiles()
-    for name in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"):
+    for name in ("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5",
+                 "claude-haiku-5-5", "claude-fable-5-2"):
         profile = profiles[name]
         assert profile.provider == PROVIDER_NAME
         assert profile.base_url == BASE_URL
@@ -138,7 +139,7 @@ def test_body_sends_effort_thinking_and_betas_but_no_sampling():
                                 "block_binding": {"prefix_mismatch_behavior": "drop_block"}}
     assert body["output_config"] == {"effort": "max"}
     # Thinking shares max_tokens with the answer: a small override keeps the configured room.
-    assert body["max_tokens"] == 64_000
+    assert body["max_tokens"] == 128_000
     assert body["fallbacks"] == "default"
     assert set(betas) == {THINKING_BINDING_BETA, FALLBACK_BETA}
 
@@ -149,6 +150,9 @@ def test_body_sends_effort_thinking_and_betas_but_no_sampling():
 @pytest.mark.parametrize(("model", "effort", "expected_effort", "fallback"), [
     ("claude-sonnet-4-6", "xhigh", "high", False),
     ("claude-haiku-5-5", "max", "max", False),
+    # Both default to medium when effort is left out, so the level chosen in Astra is always sent.
+    ("claude-opus-5-6", None, "high", True),
+    ("claude-sonnet-5-6", "xhigh", "xhigh", True),
     ("claude-sonnet-5-5", "medium", "medium", True),
     ("claude-fable-5-2", "xhigh", "xhigh", True),
     ("claude-haiku-4-5-20251001", "high", None, False),
@@ -208,7 +212,7 @@ def test_stream_assembles_thinking_text_and_calls_into_replayable_state():
     assert any(e["type"] == "tool_preparing" for e in out)
     request = seen[0]
     assert request.headers["x-api-key"] == "fixture-claude-key"
-    assert request.headers["anthropic-version"] == "2023-06-01"
+    assert request.headers["anthropic-version"] == "2026-10-21"
     assert THINKING_BINDING_BETA in request.headers["anthropic-beta"]
     assert "fixture-claude-key" not in str(request.url)
 
@@ -475,6 +479,56 @@ def test_tls_alert_after_stream_output_does_not_resend_request(completed, retry_
     assert len(requests) == 1 and retry_delays == [] and stream.closed
 
 
+class _PacedStream(httpx.AsyncByteStream):
+    """Sends each event after a short wait, as a server that is still working does."""
+
+    def __init__(self, events, wait):
+        self.events, self.wait = events, wait
+
+    async def __aiter__(self):
+        for event in self.events:
+            await asyncio.sleep(self.wait)
+            yield sse(event)
+
+
+def test_thinking_without_text_outlasts_the_idle_timeout():
+    """Opus 5.6 and Sonnet 5.6 send a summary only after the reasoning ends; until then the stream
+    carries empty thinking deltas and pings."""
+    opened, summary, signed, closed = thinking(0, "Compared both orders.", "sig-long")
+    quiet = {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}}
+    events = [start("claude-opus-5-6"), opened, *[quiet, {"type": "ping"}] * 15, summary, signed, closed,
+              *text(1, "42"), *finish("end_turn")]
+    provider = AnthropicProvider(config(model="claude-opus-5-6", idle_timeout=0.2), transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, stream=_PacedStream(events, 0.02))))
+    received = collect(provider, [{"role": "user", "content": "hi"}])
+    assert [e["content"] for e in received if e["type"] == "reasoning"] == ["Compared both orders."]
+    assert received[-1]["type"] == "done" and received[-1]["content"] == "42"
+
+
+def test_a_stream_that_only_pings_outside_thinking_still_times_out():
+    events = [start(), *thinking(0, "Done.", "sig"), *[{"type": "ping"}] * 100]
+    provider = AnthropicProvider(config(idle_timeout=0.2), transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, stream=_PacedStream(events, 0.02))))
+    with pytest.raises(LLMIdleTimeout):
+        collect(provider, [{"role": "user", "content": "hi"}])
+
+
+def test_thinking_without_a_summary_is_replayed_in_place():
+    first = [start("claude-opus-5-6"), *thinking(0, "", "sig-a"), *thinking(1, "Read the file first.", "sig-b"),
+             *tool_use(2, "toolu_1", "echo_note", '{"note": "x"}'), *finish("tool_use")]
+    provider = AnthropicProvider(config(model="claude-opus-5-6"), transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, content=sse(*first))))
+    final = collect(provider, [{"role": "user", "content": "hi"}], TOOLS)[-1]
+    history = [{"role": "user", "content": "hi"},
+               {"role": "assistant", "content": final["content"], STATE_KEY: final[STATE_KEY], "tool_calls": [
+                   {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
+                   for c in final["calls"]]},
+               {"role": "tool", "tool_call_id": "toolu_1", "content": "x"}]
+    body, _, _ = build_request_body(history, model="claude-opus-5-6", max_tokens=1000, tools=TOOLS)
+    assert [(b["thinking"], b["signature"]) for b in body["messages"][1]["content"] if b["type"] == "thinking"] == [
+        ("", "sig-a"), ("Read the file first.", "sig-b")]
+
+
 @pytest.mark.parametrize(("tail", "code"), [
     (finish("refusal", stop_details={"type": "refusal", "category": "cyber"}), "model_refusal"),
     (finish("max_tokens"), "response_truncated"),
@@ -592,7 +646,7 @@ def test_fetch_models_paginates_with_header_auth():
 
     items, error = asyncio.run(work())
     assert [i["id"] for i in items] == ["claude-opus-5-5", "claude-haiku-4-5-20251001"]
-    assert items[0]["max_completion_tokens"] == 64_000 and items[0]["reasoning_levels"][-1] == "max"
+    assert items[0]["max_completion_tokens"] == 128_000 and items[0]["reasoning_levels"][-1] == "max"
     assert "reasoning" not in items[1]["supported_parameters"]
     assert error.code == "auth_failed"
     assert requests[1].url.params["after_id"] == "claude-opus-5-5"
@@ -616,7 +670,7 @@ def test_connect_discovery_and_env_only_setup(monkeypatch):
     assert seen == [(BASE_URL, "sk-ant-private-test")]
     by_id = {entry.model_id: entry for entry in catalog.entries}
     opus = by_id["claude-opus-5-5"].profile
-    assert opus.provider == PROVIDER_NAME and opus.context_limit == 1_000_000 and opus.max_tokens == 64_000
+    assert opus.provider == PROVIDER_NAME and opus.context_limit == 1_000_000 and opus.max_tokens == 128_000
     assert {"tools", "reasoning", "vision"} <= opus.capabilities
     haiku = by_id["claude-haiku-4-5-20251001"].profile
     assert "reasoning" not in haiku.capabilities and haiku.reasoning_levels == ()
@@ -637,7 +691,7 @@ def test_compaction_line_cache_lifetime_mode_status_and_delegate_guard():
     assert prompt_cache_seconds(PROVIDER_NAME) == 3600
     # The hour-long cache is shared with Claude Code; its 150k line is not: that line answers the
     # CLI's replay of every earlier turn, which the Messages API does not do.
-    assert prompt_token_budget(1_000_000, 64_000, model="claude-opus-5-5", provider=PROVIDER_NAME) == 500_000
+    assert prompt_token_budget(1_000_000, 128_000, model="claude-opus-5-6", provider=PROVIDER_NAME) == 500_000
     status = mode_preferences.reasoning_effort_status(config(reasoning_effort="xhigh"))
     assert "output_config.effort" in status
     assert mode_preferences.applies_reasoning_effort(PROVIDER_NAME, "claude-opus-5-5")

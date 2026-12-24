@@ -21,6 +21,7 @@ from typing import Any
 
 from .deepseek import DEEPSEEK_FLASH, canonical_deepseek_model, is_deepseek_model
 from .harness import default_llm_timeout
+from .kimi import is_kimi_endpoint, kimi_effort, kimi_request
 from .minimax import is_minimax_endpoint, minimax_effort, minimax_image_detail
 from .network import active_proxy_for_url
 from .provider_errors import summarize_provider_error
@@ -916,6 +917,8 @@ class OpenAICompatibleProvider:
             raise ValueError("Connect a provider with /connect and select a model before sending a request.")
         await self._ensure_client_route()
         _ensure_openai_loaded(only_if_imported=True)
+        if is_kimi_endpoint(self.config.base_url):
+            kwargs = kimi_request(kwargs)
         from .deepseek_files import DeepSeekImageFiles, supports_file_reuse
         prepared = kwargs
         used_files: set[str] = set()
@@ -1038,18 +1041,17 @@ class OpenAICompatibleProvider:
             attempt = budget.begin_attempt()
             try:
                 return await budget.run(factory, cap=per_attempt_timeout)
-            except BadRequestError:
-                # A deterministic 4xx cannot become valid through backoff.
-                # Callers may still perform one scoped compatibility fallback.
-                raise
             except LLMOverallTimeout:
                 raise
             except retryable as e:
                 # The OpenAI SDK wraps exceptions from HTTPX request hooks as connection errors.
                 if isinstance(e.__cause__, LLMRequestBlocked):
                     raise e.__cause__ from None
-                if attempt >= budget.max_attempts:
-                    summary = summarize_provider_error(e)
+                summary = summarize_provider_error(e)
+                status = summary.status_code
+                # Callers can still perform a scoped compatibility fallback on the original exception.
+                rejected = status is not None and 400 <= status < 500 and status not in {408, 409, 425, 429}
+                if rejected or attempt >= budget.max_attempts:
                     logger.error(
                         "llm request failed error_type=%s category=%s status=%s "
                         "request_id=%s component=request attempt=%s",
@@ -1065,7 +1067,6 @@ class OpenAICompatibleProvider:
                             f"LLM request attempt timed out after {cap:g}s"
                         ) from e
                     raise
-                summary = summarize_provider_error(e)
                 logger.warning(
                     "llm request retry error_type=%s category=%s status=%s "
                     "request_id=%s component=request attempt=%s",
@@ -1151,10 +1152,8 @@ class OpenAICompatibleProvider:
             and is_deepseek_model(self.config.model)
         ):
             kwargs["reasoning_effort"] = self.config.reasoning_effort
-        elif minimax:
-            effort = minimax_effort(self.config.reasoning_effort, self.config.reasoning_levels)
-            if effort is not None:
-                kwargs["reasoning_effort"] = effort
+        elif (effort := self._hosted_effort(self.config.reasoning_effort)) is not None:
+            kwargs["reasoning_effort"] = effort
         self._apply_reasoning_budget(kwargs)
 
         if tools and not (minimax and tool_choice == "none"):
@@ -1162,6 +1161,14 @@ class OpenAICompatibleProvider:
             if not omit_tool_choice and not minimax:
                 kwargs["tool_choice"] = tool_choice or "auto"
         return kwargs
+
+    def _hosted_effort(self, requested: str | None) -> str | None:
+        """The reasoning_effort a MiniMax or Kimi model takes for this setting; None sends none."""
+        if is_minimax_endpoint(self.config.base_url):
+            return minimax_effort(requested, self.config.reasoning_levels)
+        if is_kimi_endpoint(self.config.base_url):
+            return kimi_effort(requested, self.config.reasoning_levels)
+        return None
 
     def _apply_reasoning_budget(self, kwargs: dict) -> None:
         """Reserve room for reasoning AND the answer after per-call overrides.
@@ -1196,9 +1203,10 @@ class OpenAICompatibleProvider:
 
         DeepSeek V4's official OpenAI endpoint supports tools in thinking mode
         but rejects the tool_choice parameter itself. MiniMax also uses the
-        single-tool path because its API does not document tool_choice.
+        single-tool path because its API does not document tool_choice, and
+        Kimi because it refuses a named tool while thinking, which is always on.
         """
-        if is_minimax_endpoint(self.config.base_url):
+        if is_minimax_endpoint(self.config.base_url) or is_kimi_endpoint(self.config.base_url):
             return False
         host = urllib.parse.urlparse(self.config.base_url).hostname or ""
         return not (host.lower() == "api.deepseek.com" and "reasoning" in self.config.capabilities)
@@ -1517,9 +1525,8 @@ class OpenAICompatibleProvider:
         kwargs = self._completion_kwargs(messages, tools)
         if reasoning_effort is not None and is_deepseek_model(self.config.model):
             kwargs["reasoning_effort"] = reasoning_effort
-        elif is_minimax_endpoint(self.config.base_url) and (disable_thinking or reasoning_effort is not None):
-            requested = "low" if disable_thinking else reasoning_effort
-            effort = minimax_effort(requested, self.config.reasoning_levels)
+        elif disable_thinking or reasoning_effort is not None:
+            effort = self._hosted_effort("low" if disable_thinking else reasoning_effort)
             if effort is not None:
                 kwargs["reasoning_effort"] = effort
         kwargs["max_tokens"] = max(64, int(max_tokens))

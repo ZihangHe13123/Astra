@@ -225,6 +225,14 @@ def _hidden_clause(column: str, hide: Collection[int]) -> tuple[str, tuple[int, 
     return f" AND {column} NOT IN ({','.join('?' * len(ids))})", ids
 
 
+def _narrow_clause(hide: Collection[int], sessions: Collection[str] | None) -> tuple[str, tuple[int | str, ...]]:
+    """Leave out hidden messages and, when ``sessions`` is given, every other session."""
+    hidden, ids = _hidden_clause("m.id", hide)
+    if sessions is None:
+        return hidden, ids
+    return hidden + " AND m.session_id IN (SELECT value FROM json_each(?))", (*ids, json.dumps(list(sessions)))
+
+
 def _shows_session(marks: str) -> str:
     """A session is listed unless it holds hidden messages and nothing else; bind the ids twice."""
     return (f"NOT (EXISTS (SELECT 1 FROM messages WHERE session_id = s.id AND id IN ({marks})) "
@@ -255,23 +263,28 @@ def _mark_cut(item: Dict[str, Any], shown: str, full: Optional[str]) -> Dict[str
     return item
 
 
+def passage_start(content: str, size: int, terms: Sequence[str]) -> int:
+    """Return where the ``size`` characters that hold most of the terms begin."""
+    if not terms or len(content) <= size:
+        return 0
+    # Try a bounded set of windows. Keep the opening on equal coverage.
+    text = content.lower()
+    starts = {0}
+    for term in terms:
+        for pos in (text.find(term), text.rfind(term)):
+            if pos >= 0:
+                starts.add(min(len(content) - size, max(0, pos - size // 4)))
+
+    def score(offset: int) -> tuple[int, int]:
+        window = text[offset:offset + size]
+        return sum(term in window for term in terms), -offset
+
+    return max(starts, key=score)
+
+
 def _excerpt(row: dict, size: int, terms: Sequence[str] = ()) -> dict:
     content = row["content"]
-    start = 0
-    if terms and len(content) > size:
-        # Try a bounded set of windows. Keep the opening on equal coverage.
-        text = content.lower()
-        starts = {0}
-        for term in terms:
-            for pos in (text.find(term), text.rfind(term)):
-                if pos >= 0:
-                    starts.add(min(len(content) - size, max(0, pos - size // 4)))
-
-        def score(offset: int) -> tuple[int, int]:
-            window = text[offset:offset + size]
-            return sum(term in window for term in terms), -offset
-
-        start = max(starts, key=score)
+    start = passage_start(content, size, terms)
     shown = content[start:start + size]
     return _mark_cut({**row, "content": shown}, shown, content)
 
@@ -345,7 +358,7 @@ def _identifier_hits(conn: sqlite3.Connection, query: str, select: str, params: 
 
     words = LexicalQuery.from_text(query, use_switches=True, english_stopwords=True)
     # A short version token such as v2 must not disable a longer trigram target.
-    names = tuple(term for term in words.semantic_anchors if len(term) >= 3)
+    names = tuple(term for term in words.anchors if len(term) >= 3)
     if not names:
         return []
     targets = replace(words, anchors=names)
@@ -856,6 +869,7 @@ class SessionRecall:
         *,
         hide: Collection[int] = (),
         prefer_identifiers: bool = False,
+        sessions: Collection[str] | None = None,
     ) -> SearchResults:
         """FTS5 full-text search across all session messages.
 
@@ -863,18 +877,19 @@ class SessionRecall:
           message_id, session_id, role, content snippet, timestamp,
           session_title, and a window_context list. Messages in ``hide`` are
           neither matched, counted nor shown in a window. Pass ``window=None``
-          for automatic discovery with shared excerpts.
+          for automatic discovery with shared excerpts. ``sessions`` limits the
+          search to those archive sessions.
         """
         if not query or not query.strip():
             return SearchResults()
         source_filter = self._source_filter_sql(source_type)
-        hidden, hidden_ids = _hidden_clause("m.id", hide)
+        hidden, hidden_ids = _narrow_clause(hide, sessions)
         stale = self._fts_stale
 
         def like(reason: str) -> SearchResults:
             return self._search_like(
                 query.strip(), limit, source_type=source_type, window=window, sort=sort, reason=reason,
-                hide=hide, prefer_identifiers=prefer_identifiers and not stale,
+                hide=hide, prefer_identifiers=prefer_identifiers and not stale, sessions=sessions,
             )
 
         if stale:
@@ -954,6 +969,7 @@ class SessionRecall:
         reason: str = "",
         hide: Collection[int] = (),
         prefer_identifiers: bool = False,
+        sessions: Collection[str] | None = None,
     ) -> SearchResults:
         """Substring fallback for queries the trigram index cannot answer.
 
@@ -966,7 +982,7 @@ class SessionRecall:
 
         conn = self._get_conn()
         source_filter = self._source_filter_sql(source_type)
-        hidden, hidden_ids = _hidden_clause("m.id", hide)
+        hidden, hidden_ids = _narrow_clause(hide, sessions)
         alternatives = _like_alternatives(query)
         order = "ASC" if sort == "oldest" else "DESC"
         pool = _candidate_limit(limit, window, sort)
@@ -985,7 +1001,7 @@ class SessionRecall:
             from_where = (
                 "FROM messages m JOIN sessions s ON s.id = m.session_id "
                 f"WHERE ({where}) AND {source_filter} "
-                "AND m.role IN ('user','assistant')" + hidden
+                "AND m.role IN ('user','assistant','system')" + hidden
             )
             select = (
                 "SELECT m.id, m.session_id, m.role, m.content AS snippet, "
@@ -1136,25 +1152,18 @@ class SessionRecall:
     def scroll(self, session_id: str, around_msg_id: int, window: int = 5) -> Dict[str, Any]:
         """Scroll within a session around a specific message id.
 
-        Returns dict with window, messages_before, messages_after. The anchor
+        Message ids are global, so ``session_id`` may be empty. Returns dict with
+        session_id, window, messages_before, messages_after. The anchor
         message is returned whole up to SCROLL_ANCHOR_CHARS; its neighbours are
         cut short and marked. An empty window means the anchor is not in that
         session; ``anchor_session_id`` then names the session that holds it.
         """
         conn = self._get_conn()
-        # check anchor exists
-        anchor = conn.execute(
-            "SELECT 1 FROM messages WHERE id = ? AND session_id = ? LIMIT 1",
-            (around_msg_id, session_id),
-        ).fetchone()
-        if not anchor:
-            elsewhere = conn.execute(
-                "SELECT session_id FROM messages WHERE id = ? LIMIT 1", (around_msg_id,),
-            ).fetchone()
-            return {
-                "window": [], "messages_before": 0, "messages_after": 0,
-                "anchor_session_id": elsewhere["session_id"] if elsewhere else "",
-            }
+        found = conn.execute("SELECT session_id FROM messages WHERE id = ?", (around_msg_id,)).fetchone()
+        holder = found["session_id"] if found else ""
+        if not found or (session_id and session_id != holder):
+            return {"window": [], "messages_before": 0, "messages_after": 0, "anchor_session_id": holder}
+        session_id = holder
 
         before = conn.execute(
             "SELECT id, role, content, tool_name, timestamp FROM messages "
@@ -1183,6 +1192,7 @@ class SessionRecall:
         msgs_before = max(0, len(before) - 1)
         msgs_after = len(after)
         return {
+            "session_id": session_id,
             "window": msgs,
             "messages_before": msgs_before,
             "messages_after": msgs_after,

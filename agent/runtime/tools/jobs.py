@@ -13,7 +13,10 @@ from typing import Any
 from agent.runtime.jobs.calendar import WEEKDAYS, calendar_schedule, describe, local_timezone_name, set_quiet_hours, zone
 from agent.runtime.jobs.monitor import source_settings, updated_source
 from agent.runtime.jobs.webhooks import configured_event, event_filter
-from agent.runtime.jobs.store import DEFAULT_TARGETS, NOTIFY_POLICIES, PUSH_TARGETS, JobStore, normalize_trigger
+from agent.runtime.jobs.store import (
+    DEFAULT_TARGETS, NOTIFY_POLICIES, ONE_SHOT_GRACE, PUSH_TARGETS, JobStore, always_catch_up, normalize_trigger,
+)
+from agent.runtime.peer_link import PERSONAL_NAME
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
 ACTIONS = ("add", "list", "update", "pause", "resume", "remove", "run", "quiet")
@@ -88,7 +91,8 @@ PARAMETERS = {"type": "object", "properties": {
                               "Empty on update to leave the series."},
     "catch_up_minutes": {"type": "number", "minimum": 1, "maximum": 1440,
                          "description": "How late a run may still start when Astra was closed or the computer asleep "
-                                        "at its time (default 60 for a time of day); later than that it is skipped."},
+                                        "at its time (default 60 for a time of day); later than that it is skipped. "
+                                        "A one-time reminder is sent however late unless this is set."},
 }, "required": ["action"]}
 
 
@@ -231,11 +235,13 @@ _TARGET_NAMES = {"desktop": "桌面和手机", "weixin": "微信"}
 
 def _where(targets) -> str:
     names = [_TARGET_NAMES[target] for target in targets]
-    return "写进个人对话" + (("，并通知" + "、".join(names)) if names else "，不另外通知")
+    return f"写进和 {PERSONAL_NAME} 的对话" + (("，并通知" + "、".join(names)) if names else "，不另外通知")
 
 
 def _summary(job: dict) -> dict[str, Any]:
     spec = job["spec"]
+    grace = job.get("grace_seconds", 0)
+    catch_up = None if always_catch_up(spec, job["interval_seconds"], grace) else grace / 60
     return {"job_id": job["id"], "name": spec["name"], "kind": spec["kind"], "state": job["state"],
             "paused_reason": job.get("paused_reason") or "", "schedule": _when(job),
             "next_run": _local(job["next_at"], spec) if job["state"] == "enabled" and not spec.get("trigger") else "",
@@ -246,7 +252,7 @@ def _summary(job: dict) -> dict[str, Any]:
             **({"webhook_event": event, "webhook_path": f"/v1/jobs/{job['id']}/webhook"} if (event := configured_event(spec)) else {}),
             **({"model": spec.get("model") or "default", "max_rounds": spec.get("max_iterations"),
                 "time_limit_minutes": spec.get("timeout_seconds", 0) / 60} if spec["kind"] == "check" else {}),
-            "catch_up_minutes": job.get("grace_seconds", 0) / 60, "series": spec.get("series", ""),
+            "catch_up_minutes": catch_up, "series": spec.get("series", ""),
             "last_outcome": job.get("last_outcome") or "", "prompt": spec["prompt"]}
 
 
@@ -520,7 +526,7 @@ def register_jobs_tool(registry: ToolRegistry, *, home: Path, workdir: Callable[
                 targets=DEFAULT_TARGETS if targets is None else targets, attachments=attachments,
                 # The same catch-up windows as `astra jobs add`, unless the person chose one.
                 grace_seconds=grace if grace is not None else
-                3600 if schedule.get("calendar") else min(interval / 2, 3600) if interval else 300,
+                3600 if schedule.get("calendar") else min(interval / 2, 3600) if interval else ONE_SHOT_GRACE,
                 kind="check" if check else "reminder", model="",
                 web=bool(web) if check else False, mail=bool(mail) if check else False,
                 read_calendar=bool(read_calendar) if check else False,

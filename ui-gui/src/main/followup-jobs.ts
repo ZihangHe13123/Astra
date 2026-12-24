@@ -50,3 +50,12 @@ export function followupJobArgs(action: string, value: unknown, extra: unknown):
   }
   throw new Error("Invalid follow-up action or argument");
 }
+
+/** A background run's saved process: continued in a new conversation, or deleted alone or with its group's. */
+export function runRecordArgs(action: "runs-continue" | "runs-delete" | "runs-delete-group", value: unknown): string[] {
+  const own = typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+  if (action === "runs-delete-group" && (own || value === "assistance" || value === "followup")) return ["transcripts", "--delete-group", value as string];
+  if (action === "runs-delete" && own) return ["transcripts", "--delete-run", value];
+  if (action === "runs-continue" && own) return ["continue", value];
+  throw new Error("Invalid run");
+}

@@ -40,6 +40,15 @@ from agent.runtime.tools.registry import ToolDef
 
 fixture = json.loads(Path(os.environ['SHADOW_TEST_FIXTURE']).read_text())
 approvals.APPROVAL_SECONDS = fixture.get("timeout", 300)
+if fixture.get("force_weixin_local_tools"):
+    from dataclasses import replace
+    from agent.channels.router import AgentChannelRouter
+    handle = AgentChannelRouter.handle
+
+    async def with_local_tools(router, message, reply_sink=None):
+        return await handle(router, replace(message, local_tools=True), reply_sink)
+
+    AgentChannelRouter.handle = with_local_tools
 if "wakeup_text" in fixture:
     from agent.runtime.session_wakeup import SessionWakeups
     SessionWakeups.MIN_DELAY = 0
@@ -155,7 +164,8 @@ def _bind_test_shadow(reviewer, evidence):
 @contextmanager
 def _backend(root, calls, *, enabled=True, model=MODEL_KEY, user="carry out the fixture",
              prior=None, channel=False, timeout=0.6, configured=True, prelude=(),
-             kickoff=None, reviewer_output=VALID_OUTPUT, review_message=None, channel_sender=OWNER, consent=True):
+             kickoff=None, reviewer_output=VALID_OUTPUT, review_message=None, channel_sender=OWNER, consent=True,
+             wait_for_cards=True):
     state, project, connections = (root / name for name in ("state", "project", "connections"))
     project.mkdir()
     connections.mkdir()
@@ -209,9 +219,10 @@ def _backend(root, calls, *, enabled=True, model=MODEL_KEY, user="carry out the 
             _send(proc, type="message", text=user)
         db = root / "approvals.db"
         cards = {}
-        for _ in calls:
-            card = wait(lambda e: e.get("type") == "tool_approval_request")
-            cards[card["call_id"]] = card
+        if wait_for_cards:
+            for _ in calls:
+                card = wait(lambda e: e.get("type") == "tool_approval_request")
+                cards[card["call_id"]] = card
         with closing(sqlite3.connect(db)) as connection:
             assert connection.execute("SELECT name FROM sqlite_master WHERE name='auto_review_shadow'").fetchone()
         yield SimpleNamespace(proc=proc, db=db, cards=cards, server=server, wait=wait, seen=seen,
@@ -349,12 +360,27 @@ def test_shadow_quote_excludes_text_after_the_outbound_limit(tmp_path):
         assert _shadow_quote_result(run) == (prefix[:500], False, "deny")
 
 
-@pytest.mark.parametrize("sender", [OWNER, STRANGER], ids=["owner", "other_allowed_sender"])
-def test_only_weixin_owner_supplies_shadow_witness(tmp_path, sender):
+@pytest.mark.parametrize(("sender", "force_local"), [
+    pytest.param(OWNER, False, id="owner"),
+    pytest.param(STRANGER, False, id="other_allowed_sender"),
+    pytest.param(STRANGER, True, id="other_with_local_tools"),
+])
+def test_only_weixin_owner_supplies_shadow_witness(tmp_path, sender, force_local):
     earlier = "Check the project status first."
     user = "I authorize this exact git push."
+    if sender != OWNER and not force_local:
+        with _backend(tmp_path, [_call("execute_shell", command="echo executed > shell-receipt.txt")],
+                      channel=True, channel_sender=sender, wait_for_cards=False) as run:
+            result = run.wait(lambda e: e.get("type") == "shadow_fixture_result")
+            assert result["code"] == "caller_scope_denied"
+            assert _poll(lambda: run.ilink.replies_to(sender)) == ["fixture reply"]
+            assert not any(event["type"] == "tool_approval_request" for event in run.seen)
+            assert not run.server.posts and not _rows(run.db)
+            assert not (run.project / "shell-receipt.txt").exists()
+        return
     with _backend(tmp_path, [_call("execute_shell", command="git push origin main")],
                   channel=True, channel_sender=sender, prelude=(earlier,), user=user,
+                  prior={"force_weixin_local_tools": force_local},
                   reviewer_output={**VALID_OUTPUT, "quote": user}) as run:
         expected = (user, True, "allow") if sender == OWNER else ("", False, "deny")
         assert _shadow_quote_result(run) == expected

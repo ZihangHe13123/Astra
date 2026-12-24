@@ -1,4 +1,5 @@
 /** What the jobs and activity pages show, from the backend's read-only `jobs` and `activity` queries. */
+import { PERSONAL_NAME } from "../bridge.js";
 
 export type JobRow = {
   id: string; name: string; kind: string; state: string; paused_reason: string; schedule: string;
@@ -17,9 +18,10 @@ export const attachmentStates: Record<string, string> = {
 export type FollowupItem = { id: string; what: string; kind: string; state: string; event_at: string;
   plan_at: string; plan_how: string; closed_reason: string; window?: {from: string; to: string};
   checks?: string; last_report_at?: string; flags?: string[] };
-type FollowupModel = { model: string; model_label: string; destination: string; destination_id: string; endpoint_host: string;
+export type FollowupModel = { model: string; model_label: string; destination: string; destination_id: string; endpoint_host: string;
   egress: string; ready: boolean; reason: string };
-export type FollowupsView = { status: { mode: string; research?: string; checks_today?: number; reasoning: string; following: boolean; grant_source: string;
+export type FollowupsView = { status: { mode: string; research?: string; checks_today?: number; checks_paused?: string; research_today?: number; research_limit?: number;
+  attempt_limit?: number; push_limit?: number; reasoning: string; following: boolean; grant_source: string;
   assistance?: { level: string; web: boolean; projects?: boolean; model: FollowupModel; following: boolean };
   model: FollowupModel; open: number; attempts_today: number; pushes_today: number };
   open: FollowupItem[]; closed: FollowupItem[] };
@@ -36,7 +38,7 @@ export function jobModelOptions(job: JobRow, defaultModel = "", models: ModelEnt
 export type ActivityEntry = {
   kind: "turn" | "job"; id: string; source: string; time: number; title: string; status: string;
   session?: string; effects?: { name: string; risk: string; status: string; summary: string }[];
-  approvals?: { title: string; decision: string }[]; job_id?: string; quiet?: boolean; summary?: string;
+  approvals?: { title: string; decision: string; grant_scope?: "always" | "session" }[]; job_id?: string; quiet?: boolean; summary?: string;
 };
 
 const pad = (value: number) => String(value).padStart(2, "0");
@@ -68,7 +70,7 @@ export function jobState(job: JobRow): { label: string; tone: "on" | "off" | "wa
   return { label: "已暂停", tone: "off" };
 }
 
-const TARGETS: Record<string, string> = { thread: "个人对话", desktop: "桌面和手机", weixin: "微信" };
+const TARGETS: Record<string, string> = { thread: `和 ${PERSONAL_NAME} 的对话`, desktop: "桌面和手机", weixin: "微信" };
 
 /** Where a job pushes (every result is in the personal thread too), or where a result went. */
 export function targetsLabel(targets: string[]) {
@@ -100,6 +102,16 @@ export function sourceLabel(source: string) {
 
 /** A tool by the name the whole app gives it. */
 export { toolLabel } from "@astra/ui-core/display-names";
+
+const decisions: Record<string, string> = { once: "已批准", task: "已批准（本任务）", session: "已批准（本会话）",
+  deny: "已拒绝", denied: "已拒绝", expired: "超时未答" };
+
+export function approvalLabel({decision, grant_scope}: {decision: string; grant_scope?: string}): string {
+  if (decision !== "always") return decisions[decision] || decision;
+  if (grant_scope === "session") return "已批准（长期规则未保存，仅本会话有效）";
+  if (grant_scope === "always") return "已批准（已保存“以后都允许”规则）";
+  return "已选择“以后都允许”（保存结果未知）";
+}
 
 /** Entries grouped by day, newest first, as the activity page lists them. */
 export function groupByDay<T extends { time: number }>(entries: T[], now = Date.now()) {

@@ -18,6 +18,8 @@ import pytest
 from agent.cli import data_commands
 from agent.launcher.installation import discover
 from agent.launcher.locking import RuntimeLease
+from agent.runtime.peer_link import PeerLink
+from agent.runtime.work_items import WorkItems
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -162,7 +164,7 @@ def test_export_holds_the_persons_data_consistently_and_no_credentials(tmp_path)
         archive.extract("astra-export/memory/memory.db", tmp_path / "x")
         assert archive.read("astra-export/core-user/USER.md").decode() == "称呼：小林\n"
     expected = {"astra-export/core-user/USER.md", "astra-export/core-memory/MEMORY.md", "astra-export/memory/memory.db",
-                "astra-export/recall/sessions.db", "astra-export/learning/learning.db",
+                "astra-export/recall/sessions.db", "astra-export/learning/learning.db", "astra-export/peers/peers.db",
                 "astra-export/sessions/session_1.json", "astra-export/sessions/session_1.appshot-media/a.png",
                 "astra-export/sessions/bar/session_2.json", "astra-export/jobs/jobs.sqlite3",
                 "astra-export/jobs/preferences.json", "astra-export/jobs/runs/r1/session.json",
@@ -175,6 +177,38 @@ def test_export_holds_the_persons_data_consistently_and_no_credentials(tmp_path)
     assert "微信登录" in manifest["not_included"]
     assert not any(secret in out.read_bytes() for secret in (b"sk-test", b"ASTRA_MAIL_PASSWORD", b"cookie",
                                                              b"personal-secret", b"personal-token", b"PRIVATE KEY"))
+
+
+def test_an_export_holds_the_work_items_with_what_was_asked_and_answered(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    thread, worker = (PeerLink(home / "peers.db", site="mac") for _ in range(2))
+    thread.join("personal", "个人对话")
+    worker.join("session_w", "查文档", conversation="session_w")
+    items = WorkItems(home / "peers.db")
+    done = items.save(title="查文档遗漏", goal="列出遗漏", deliverables=["docs/gui.md"])["item_id"]
+    task = thread.send("只读检查文档", to="查文档", item_id=done)["task_id"]
+    worker.claim_inbox()
+    worker.update(task, "completed", "有四处遗漏")
+    # Astra is running: a connection is open and the last writes are still in the WAL.
+    with closing(sqlite3.connect(home / "peers.db")) as held:
+        held.execute("PRAGMA wal_autocheckpoint=0")
+        held.execute("SELECT count(*) FROM work_items").fetchone()
+        thread.update(task, "accepted", "对过原文")
+        items.close(done, "done", "四处都属实")
+        running = items.save(title="手册定稿", waiting="你选一版")["item_id"]
+        code, result = data(environment(home), "export", "--out", str(tmp_path / "astra.zip"))
+    assert code == 0 and "peers" in {item["key"] for item in result["items"]} and not result["skipped"]
+    with zipfile.ZipFile(tmp_path / "astra.zip") as archive:
+        archive.extract("astra-export/peers/peers.db", tmp_path / "x")
+    copy = tmp_path / "x" / "astra-export" / "peers" / "peers.db"
+    overview = WorkItems(copy).overview(thread.peer_id)
+    assert [(item["item_id"], item["waiting"]) for item in overview["items"]] == [(running, "你选一版")]
+    kept = WorkItems(copy).get(done)
+    assert (kept["goal"], kept["progress"], kept["deliverables"]) == ("列出遗漏", "四处都属实", ["docs/gui.md"])
+    assert [(item["state"], item["review"]) for item in kept["tasks"]] == [("accepted", "对过原文")]
+    with closing(sqlite3.connect(copy)) as db:
+        assert [body for body, in db.execute("SELECT body FROM peer_messages ORDER BY seq")][:2] == ["只读检查文档", "有四处遗漏"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="making links needs extra rights on Windows")
@@ -204,7 +238,7 @@ def test_plan_names_what_each_choice_takes(tmp_path):
     by_key = {item["key"]: item for item in result["items"]}
     assert code == 0 and result["confirmation"] == "清除"
     assert by_key["memory"]["export"] and by_key["memory"]["present"] and by_key["memory"]["bytes"] > 0
-    assert not by_key["tasks"]["export"] and by_key["browser-profiles"]["browser"]
+    assert by_key["peers"]["export"] and not by_key["tasks"]["export"] and by_key["browser-profiles"]["browser"]
     assert by_key["vectors:context-vectors-abc.db"]["present"]
     # The phone's uploads and the edit snapshots sit inside the personal folder but are counted once, as themselves.
     own = sum(len(text.encode()) for text in PERSONAL.values())
@@ -273,7 +307,7 @@ def test_wipe_needs_the_word_and_takes_the_data_and_its_copies_but_not_logins(tm
     assert not (set(OWNED) | set(DERIVED)) & left
     assert "个人对话写的文件（选了一起清除才删）" in result["kept"]
     assert not {name for name in left if name.endswith(("-wal", "-shm"))} - {"browser.db-wal", "browser.db-shm"}
-    assert {item["key"] for item in result["removed"]} >= {"memory", "sessions", "recall", "jobs", "skills", "tasks",
+    assert {item["key"] for item in result["removed"]} >= {"memory", "sessions", "recall", "jobs", "skills", "tasks", "peers",
                                                            "vectors:context-vectors-abc.db", "history-cache"}
     code, result = data(env, "wipe", "--root", str(root), "--confirm", "清除", "--browser-data")
     assert code == 0 and not set(BROWSER) & present(home) and not (home / "browser.db").exists()

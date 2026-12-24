@@ -367,6 +367,95 @@ def test_real_test_failure_contributes_exit_status_only(tmp_path, monkeypatch):
     asyncio.run(send())
 
 
+@pytest.mark.parametrize("initial_match", [False, True])
+def test_queued_python_rechecks_new_reads_without_reclassifying(tmp_path, monkeypatch, initial_match):
+    from agent.runtime.approval_time import TimedApprovalDecision
+    from agent.runtime.tools.code import register_code_tools
+    from agent.runtime.tools.registry import current_approval_snapshot
+    from agent.sandbox.local import LocalSandbox
+    from test_shared_text import commit_fixture
+
+    root = tmp_path / "project"
+    root.mkdir()
+    first = "previously_read_committed_name"
+    late = "committed_but_read_only_after_queueing"
+    commit_fixture(root, "source.txt", first + "\n" + late)
+    monkeypatch.setenv("AGENT_TOOL_POLICY", "permissive")
+    reg = ToolRegistry()
+    reg.approval_tier = "auto"
+    sandbox = LocalSandbox(workdir=str(root))
+    register_file_tools(reg, str(root), sandbox=sandbox)
+    register_code_tools(reg, sandbox)
+
+    async def read(value):
+        return value
+
+    reg.register(ToolDef("read_fixture", "Read fixture", {"type": "object"}, read, approval="always"))
+    lookups = []
+    original_run = subprocess.run
+
+    def count_git(command, *args, **kwargs):
+        if isinstance(command, list) and Path(command[0]).stem == "git":
+            lookups.append(command)
+        return original_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", count_git)
+
+    async def scenario():
+        waiting = asyncio.Event()
+
+        class ReviewSlots(asyncio.Semaphore):
+            async def acquire(self):
+                waiting.set()
+                return await super().acquire()
+
+        with receiver_server() as server:
+            route = auto_review.ReviewRoute("fixture", f"http://127.0.0.1:{server.server_port}/v1", "fixture-key")
+            reviewer, _ = initialized_reviewer(tmp_path, route, None)
+            with closing(reviewer.inbox):
+                reviewer.slots = ReviewSlots(0)
+                outcomes = []
+
+                def prepare(request, tool, args):
+                    if tool.name == "execute_python":
+                        return reviewer.prepare(request, None, arguments=args, candidate_arguments=None,
+                                                state_dir=tmp_path, auto_generation=1)
+
+                async def approve(card):
+                    if card["tool_name"] == "read_fixture":
+                        return TimedApprovalDecision("once", source="auto_model")
+                    snapshot = current_approval_snapshot(card["request_id"])
+                    outcomes.append(await reviewer.evaluate_trial(snapshot, lambda: True))
+                    return "deny"
+
+                reg.approval_snapshot_builder = prepare
+                reg.set_approval_handler(approve)
+                token = approval_conversation_scope.set((str(tmp_path / "session"), "main"))
+                try:
+                    assert not (await reg.execute("read_fixture", {"value": first if initial_match else "short"}))["error"]
+                    code = f"print({first!r}, {late!r})"
+                    queued = asyncio.create_task(reg.execute("execute_python", {"code": code}))
+                    ready = asyncio.create_task(waiting.wait())
+                    try:
+                        await asyncio.wait({ready, queued}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+                        assert waiting.is_set() and not queued.done(), outcomes
+                        before = len(lookups)
+                        assert (before > 0) is initial_match
+                        assert not (await reg.execute("read_fixture", {"value": late}))["error"]
+                    finally:
+                        ready.cancel()
+                        reviewer.slots.release()
+                        result = await queued
+                    assert result["code"] == "approval_denied"
+                    assert len(lookups) == before
+                    assert outcomes[0]["skip_reason"] == "private_egress"
+                    assert server.accepts == 0 and not server.posts
+                finally:
+                    approval_conversation_scope.reset(token)
+
+    asyncio.run(scenario())
+
+
 def test_new_private_match_while_waiting_or_after_post_is_never_adopted(tmp_path):
     async def scenario():
         with receiver_server() as server:

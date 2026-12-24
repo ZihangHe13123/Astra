@@ -9,9 +9,11 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import socket
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +21,7 @@ import pytest
 from agent.cli.sandbox_preferences import execute_sandbox_command, resolve_startup_sandbox_mode
 from agent.runtime import shell_parse
 from agent.runtime.code_mode import register_run_code_tool
+from agent.runtime.paths import DESKTOP_WORKSPACES_MARKER
 from agent.runtime.process_supervisor import _sandbox_from_spec
 from agent.runtime.tools.code import register_code_tools
 from agent.runtime.tools.delegate import register_delegate_tools
@@ -420,6 +423,197 @@ def test_loopback_denied_for_python_and_child_processes(native):
             listener.accept()
 
 
+def test_native_rules_compile_c_with_system_headers(native):
+    if not Path("/Library/Developer/CommandLineTools/usr/bin/cc").is_file():
+        pytest.skip("Command Line Tools not installed")
+    (Path(native.workdir) / "hello.c").write_text('#include <stdio.h>\nint main(void) { puts("compiled"); }\n')
+    result = asyncio.run(native.execute_shell("cc hello.c -o hello && ./hello"))
+    assert result["exit_code"] == 0 and result["output"].strip() == "compiled", result
+
+
+@pytest.mark.parametrize("program", [
+    """from concurrent.futures import ProcessPoolExecutor
+def square(x):
+    return x*x
+if __name__ == "__main__":
+    with ProcessPoolExecutor(2) as pool:
+        print(sum(pool.map(square, [3, 4])))
+""",
+    """from multiprocessing import Manager, Process
+def fill(shared):
+    shared["answer"] = 25
+if __name__ == "__main__":
+    with Manager() as manager:
+        shared = manager.dict()
+        child = Process(target=fill, args=(shared,))
+        child.start()
+        child.join(5)
+        assert child.exitcode == 0
+        print(shared["answer"])
+""",
+], ids=["pool", "manager"])
+def test_native_rules_multiprocessing(native, program):
+    (Path(native.workdir) / "parallel.py").write_text(program)
+    result = asyncio.run(native.execute_shell("python3 parallel.py"))
+    assert result["exit_code"] == 0 and result["output"].strip() == "25", result
+
+
+def test_native_rules_local_socket(native):
+    result = raw(native.ensure_available(), """
+import os, socket
+path = os.path.join(os.environ["TMPDIR"], "s"*31)
+with socket.socket(socket.AF_UNIX) as server, socket.socket(socket.AF_UNIX) as client:
+    server.settimeout(2)
+    client.settimeout(2)
+    server.bind(path)
+    server.listen()
+    client.connect(path)
+    with server.accept()[0] as peer:
+        peer.sendall(b"ok")
+    assert client.recv(2) == b"ok"
+""")
+    assert result.returncode == 0, result.stderr
+
+
+def test_native_rules_port_and_project_listing(native):
+    (Path(native.workdir) / ".env").write_text("FAKE_KEY=fixture\n")
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        owner = asyncio.run(native.execute_shell(f"lsof -nP -t -iTCP:{port} -sTCP:LISTEN"))
+        assert str(os.getpid()) in owner["output"].splitlines(), owner
+    # The listing alone would also work with the file's metadata denied; naming the file would not.
+    files = asyncio.run(native.execute_shell("ls -la && ls -l .env"))
+    assert files["exit_code"] == 0 and sum(row.endswith(" .env") for row in files["output"].splitlines()) == 2, files
+
+
+def test_native_rules_private_key_metadata(native, tmp_path, monkeypatch):
+    home = tmp_path / "fake-home"
+    key = home / ".ssh" / "id_ed25519"
+    key.parent.mkdir(parents=True)
+    key.write_text("fixture")
+    monkeypatch.setenv("HOME", str(home))
+    policy = native.ensure_available()
+    assert str(key.parent) in policy.private
+    result = raw(policy, """
+import os, sys
+try:
+    os.stat(sys.argv[1])
+except PermissionError:
+    pass
+else:
+    raise AssertionError("private key metadata visible")
+""", args=(str(key),))
+    assert result.returncode == 0, result.stderr
+
+
+def test_native_rules_no_outside_socket_or_project_listener(native):
+    policy = native.ensure_available()
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket(socket.AF_UNIX) as server:
+        path = Path(directory) / "socket"
+        server.bind(str(path))
+        server.listen()
+        work = Path(native.workdir)
+        (work / "linked-file").symlink_to(path)
+        (work / "linked-dir").symlink_to(path.parent)
+        result = raw(policy, """
+import socket, sys
+for target in (sys.argv[1], "linked-file", "linked-dir/socket"):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(2)
+        try:
+            s.connect(target)
+        except PermissionError:
+            continue
+        raise AssertionError(target)
+with socket.socket(socket.AF_UNIX) as s:
+    try:
+        s.bind("project.sock")
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("listener in workspace")
+""", args=(str(path),))
+        assert result.returncode == 0, result.stderr
+
+
+def test_native_rules_proxy_socket_only(native):
+    policy = native.ensure_available()
+    with scratch_directory(policy) as scratch, socket.socket(socket.AF_UNIX) as proxy, socket.socket(socket.AF_UNIX) as other:
+        endpoint = scratch / "api.sock"
+        proxy.bind(str(endpoint))
+        proxy.listen()
+        other.bind(str(scratch / "other.sock"))
+        other.listen()
+        rules = profile(policy, scratch, proxy_socket=endpoint)
+        program = """
+import os, socket
+def path(name):
+    return os.path.join(os.environ["TMPDIR"], name)
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(path("api.sock"))
+for method, name in [("bind", "new.sock"), ("connect", "other.sock")]:
+    with socket.socket(socket.AF_UNIX) as s:
+        try:
+            getattr(s, method)(path(name))
+        except PermissionError:
+            continue
+        raise AssertionError(method)
+"""
+        result = subprocess.run([LAUNCHER, "-p", rules, sys.executable, "-I", "-c", program],
+                                env=child_environment(scratch, Path(native.workdir)), cwd=native.workdir,
+                                timeout=10, capture_output=True)
+        assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("prefix", ["loky-", "mp-", "other-"])
+def test_native_rules_semaphores(native, prefix):
+    import _multiprocessing
+
+    name = "/" + prefix + os.urandom(6).hex()
+    held = _multiprocessing.SemLock(1, 1, 5, name, False)
+    try:
+        result = raw(native.ensure_available(), """
+import _multiprocessing as m, sys
+try:
+    sem = m.SemLock._rebuild(0, 1, 5, sys.argv[1])
+except PermissionError:
+    print("denied")
+else:
+    print("opened")
+""", args=(name,))
+        assert held.name == name
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == ("denied" if prefix == "other-" else "opened")
+    finally:
+        _multiprocessing.sem_unlink(name)
+
+
+def test_native_rules_signals_stay_in_job(native):
+    policy = native.ensure_available()
+    with contextlib.ExitStack() as stack:
+        scratch = stack.enter_context(scratch_directory(policy))
+        peers = []
+        for launcher in ([], [LAUNCHER, "-p", profile(policy, scratch)]):
+            p = stack.enter_context(subprocess.Popen(
+                [*launcher, sys.executable, "-I", "-c", "import sys; print('ready', flush=True); sys.stdin.read()"],
+                cwd=policy.workspace, env=child_environment(scratch, Path(policy.workspace)),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            ))
+            assert select.select([p.stdout], [], [], 5)[0] and p.stdout.readline() == b"ready\n"
+            peers.append(p)
+        result = raw(policy, """
+import os, sys
+for pid in sys.argv[1:]:
+    try:
+        os.kill(int(pid), 0)
+    except PermissionError:
+        continue
+    raise AssertionError("external signal allowed")
+""", args=tuple(str(p.pid) for p in peers))
+        assert result.returncode == 0, result.stderr
+        assert all(p.poll() is None for p in peers)
+
+
 def test_named_and_hardlinked_secrets_are_not_readable(native, tmp_path, monkeypatch):
     from agent.sandbox import native_darwin
 
@@ -562,7 +756,7 @@ def test_bound_router_switch_and_changed_policy(native, tmp_path):
     # The only behavior visible after switching is the bound child's isolated HOME.
     code = "import os\nprint(os.environ['HOME'])\n# label\u200b"
     first = execute(registry, "execute_python", {"code": code, "foreground_yield_ms": 0})
-    assert first["execution"]["exit_code"] == 0 and "astra-native-" in first["output"]
+    assert first["execution"]["exit_code"] == 0 and Path(first["output"].strip()).name.startswith("astra-")
     assert router.mode == "local"
     changed_config = True
     router.switch("native")
@@ -935,3 +1129,47 @@ def test_real_backend_selects_native_and_executes_offline(tmp_path, monkeypatch)
             assert not any(e.get("kind") == "host_execution" for e in events)
         finally:
             _stop_protocol_backend(proc)
+
+
+@pytest.mark.parametrize("inside_project", [True, False], ids=["state-in-checkout", "state-elsewhere"])
+def test_a_project_copy_made_by_the_desktop_runs_and_sees_neither_state_nor_the_personal_folder(
+        native, tmp_path, monkeypatch, inside_project):
+    """The personal thread's ``isolated`` conversations work in <state>-workspaces/worktrees (ui-gui/src/main/project-copy.ts)."""
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=project, check=True,
+                       capture_output=True)
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "a.txt").write_text("committed", encoding="utf-8")
+    (project / ".gitignore").write_text(".astra*/\n", encoding="utf-8")
+    git("init", "-q", "-b", "main")
+    git("add", ".")
+    git("commit", "-qm", "first")
+    state = (project if inside_project else tmp_path / "home") / ".astra"
+    state.mkdir(parents=True)
+    (state / "secret").write_text("state-secret", encoding="utf-8")
+    monkeypatch.setenv("ASTRA_HOME", str(state))
+    workspaces = state.with_name(".astra-workspaces")
+    personal = workspaces / "personal"
+    (personal / ".astra").mkdir(parents=True)
+    (personal / "notes.txt").write_text("personal-secret", encoding="utf-8")
+    (workspaces / DESKTOP_WORKSPACES_MARKER).touch()
+    copy = workspaces / "worktrees" / "project-1"
+    copy.parent.mkdir()
+    git("worktree", "add", "-q", "-b", "astra/1", str(copy), "HEAD")
+
+    def run(folder, command):
+        return execute(registry_for(NativeSandbox(workdir=str(folder), control=tmp_path / "private-control")), "execute_shell", {"command": command})
+
+    done = run(copy, "cat a.txt && printf changed > a.txt && git status --short")
+    assert not done["error"], done
+    assert "committed" in done["output"] and "M a.txt" in done["output"]
+    assert (copy / "a.txt").read_text(encoding="utf-8") == "changed"
+    for secret in (personal / "notes.txt", state / "secret"):
+        assert "-secret" not in json.dumps(run(copy, f"cat {shlex.quote(str(secret))}"))
+    assert run(copy, f"printf x > {shlex.quote(str(project / 'a.txt'))}")["error"]
+    # The project itself still runs with a copy of it around, and leaves the copy alone.
+    assert "committed" in run(project, "cat a.txt")["output"]
+    assert run(project, f"printf x > {shlex.quote(str(copy / 'a.txt'))}")["error"]
+    assert (copy / "a.txt").read_text(encoding="utf-8") == "changed"

@@ -317,9 +317,13 @@ def test_project_stops_preserve_scope_and_epoch(home, archive):
         assert not db.execute("SELECT * FROM assistance_stops").fetchall()
 
 
-@pytest.mark.parametrize(("sender", "group", "allowed"), [("owner", False, True), ("someone", False, False),
-                                                             ("owner", True, False)])
-def test_weixin_uses_the_backend_owner_boundary(home, sender, group, allowed):
+@pytest.mark.parametrize(("sender", "group", "local_tools", "allowed"), [
+    ("owner", False, True, True),
+    ("someone", False, False, False),
+    ("someone", False, True, False),
+    ("owner", True, True, False),
+])
+def test_weixin_uses_the_backend_owner_boundary(home, sender, group, local_tools, allowed):
     from agent.channels.base import ChannelMessage
     from agent.channels.router import AgentChannelRouter
     from agent.cli import backend
@@ -345,7 +349,12 @@ def test_weixin_uses_the_backend_owner_boundary(home, sender, group, allowed):
 
         async def reply_stream(self, msg):
             reply = await registry.execute("jobs", {"action": "list"}, call_id="list")
-            items = json.loads(reply["output"])["assistance"]
+            if local_tools:
+                assert not reply["error"]
+                items = json.loads(reply["output"])["assistance"]
+            else:
+                assert reply["code"] == "caller_scope_denied" and reply["not_executed"] is True
+                items = []
             results.append(bool(items))
             if items:
                 await registry.execute("jobs", {"action": "pause", "job_id": items[0]["id"]}, call_id="pause")
@@ -355,7 +364,8 @@ def test_weixin_uses_the_backend_owner_boundary(home, sender, group, allowed):
         router = AgentChannelRouter(Agent(), asyncio.Lock(), home.jobs.home / "sessions",
                                     on_weixin_message=ns["remember_weixin_message"])
         try:
-            await router.handle(ChannelMessage("weixin", "chat", sender, "请暂停这次后台任务", is_group=group))
+            await router.handle(ChannelMessage("weixin", "chat", sender, "请暂停这次后台任务",
+                                               is_group=group, local_tools=local_tools))
             await recorder.drain()
         finally:
             router.release_contexts()
@@ -554,7 +564,7 @@ def test_another_event_cannot_delay_a_matching_topic(home, provider, text, offer
     script = Script({"help": dict(goal="Harness 和 RSI", step="整理文献", evidence=[source])})
     if offered:
         assert run_plan(home, script, now=now)["assistance"] == "ready"
-        provider.reply = json.dumps(dict(action="suggest", summary="文献已整理", material="先从综述开始阅读，再核对实验条件。"))
+        provider.reply = json.dumps(dict(action="suggest", missing=[], summary="文献已整理", material="先从综述开始阅读，再核对实验条件。"))
         run = claim(home, now)
         assert worker(home, run)["detail"] == "suggest"
         [before] = suggestions.listing(home.jobs.home)

@@ -9,6 +9,7 @@ from agent.runtime.protected_files import INSTRUCTION_NAMES, PROJECT_CONFIG_FILE
 from .native_policy import NativeSandboxPolicy
 
 LAUNCHER = "/usr/bin/sandbox-exec"
+SDK = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
 SYSTEM_READ = (
     "/System/Library",
     "/System/iOSSupport",
@@ -42,13 +43,15 @@ def _folded(text):
 
 
 def profile(policy: NativeSandboxPolicy, scratch: Path, *, probe_ports: tuple[int, ...] = (),
-            notebook_ipc: bool = False, proxy_socket: Path | None = None):
+            proxy_socket: Path | None = None):
     rules = [
         "(version 1)",
         "(deny default file-link)",
         '(import "dyld-support.sb")',
         "(allow process-exec* process-fork sysctl-read)",
         "(allow signal process-info* (target self) (target children))",
+        # The named semaphores of Python's process pools. Other programs' names stay closed.
+        '(allow ipc-posix-sem (ipc-posix-name-regex #"^/(mp|loky)-"))',
         "(allow file-read-metadata)",
         '(allow file-read* file-write-data (literal "/dev/null") (literal "/dev/zero"))',
         '(allow file-read* (literal "/dev/random") (literal "/dev/urandom") (literal "/private/etc/localtime"))',
@@ -70,6 +73,10 @@ def profile(policy: NativeSandboxPolicy, scratch: Path, *, probe_ports: tuple[in
     if policy.toolchain:
         rule("deny", "file-write*", "subpath", [scratch / "tools"])
     rule("deny", "file-read* file-write* file-map-executable", "subpath", policy.private)
+    # Inside the project a listing still has to show such files. Elsewhere even their size and time stay private.
+    roots = [Path(p) for p in (*policy.readable, *policy.writable)]
+    rule("deny", "file-read-metadata", "subpath",
+         [p for p in policy.private if not any(Path(p).is_relative_to(r) or r.is_relative_to(p) for r in roots)])
     rule("deny", "file-write*", "subpath", policy.readonly)
     rule("deny", "file-write-unlink", "literal", policy.fixed_entries)
     protected = [*INSTRUCTION_NAMES, ".git", *("/".join(pair) for pair in PROJECT_CONFIG_FILES | PROJECT_RULE_DIRS)]
@@ -78,12 +85,13 @@ def profile(policy: NativeSandboxPolicy, scratch: Path, *, probe_ports: tuple[in
     rules.append(f'(deny file-write* (require-all (require-any {work_roots}) (regex #"{regex}")))')
     # Only the fixed trusted capability probe may try this candidate. User launches always deny TCP.
     if proxy_socket is not None:
-        if notebook_ipc or probe_ports or proxy_socket != scratch / "api.sock" or not proxy_socket.is_socket():
+        if probe_ports or proxy_socket != scratch / "api.sock" or not proxy_socket.is_socket():
             raise ValueError("Expected the private proxy socket for this launch")
         literal = _quoted(str(proxy_socket))
         rules.append(f"(deny file-write* (literal {literal}))")
         rules.append(f"(allow network-outbound (remote unix-socket (literal {literal})))")
-    if notebook_ipc:
+    else:
+        # tsx, Jupyter and others reach their own children over a socket in the temporary folder.
         directory = _quoted(str(scratch))
         rules.extend((f"(allow network-bind network-inbound (local unix-socket (subpath {directory})))",
                       f"(allow network-outbound (remote unix-socket (subpath {directory})))"))
@@ -141,4 +149,6 @@ def child_environment(scratch: Path, work: Path, toolchain=()):
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_OPTIONAL_LOCKS": "0",
+        # search_path prefers the command line tools' own compilers, which do not look for the SDK themselves.
+        **({"SDKROOT": SDK} if os.path.isdir(SDK) else {}),
     }

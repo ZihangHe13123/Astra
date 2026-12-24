@@ -1416,3 +1416,182 @@ def test_editor_model_and_render_mismatch_requires_read_before_more_input(checke
             "Do not write to it again until you have read it."
         ),
     }
+
+
+@pytest.fixture
+def guarded_pages(tmp_path, monkeypatch):
+    from agent.runtime.tools import web
+
+    calls, cards = [], []
+
+    class Pages:
+        name = "test"
+        capabilities = BackendCapabilities(read=True, interactive=True, takeover=False)
+
+        async def prepare_open(self):
+            calls.append("prepare")
+
+        async def interactive_navigate(self, url, *, tab_id):
+            calls.append(url)
+
+        async def interactive_state(self, *, tab_id, url):
+            return url, "Page", "fixture page " * 40
+
+    async def page(_client, url, **kwargs):
+        assert web.normalized_origin(url) in web.private_url_origins.get()
+        calls.append(url)
+        return "private test page"
+
+    async def decide(request):
+        cards.append(request)
+        return "deny"
+
+    reg = ToolRegistry()
+    manager = BrowserSessionManager(path=tmp_path / "browser.db")
+    reg.set_approval_handler(decide)
+    register_browser_tools(reg, manager=manager, backend=Pages())
+    monkeypatch.setattr(web, "fetch_page_text", page)
+    web.register_web_tools(reg, None)
+    return reg, manager, calls, cards
+
+
+@pytest.mark.parametrize("tool", ["browser_open", "browser_extract"])
+@pytest.mark.parametrize("url", ["file:///example.txt", "FILE:///example.txt", "data:text/plain,hello", "javascript:void(0)"])
+def test_browser_rejects_non_web_before_prepare(guarded_pages, tool, url):
+    reg, manager, calls, cards = guarded_pages
+    result = run(reg.execute(tool, {"url": url}))
+    assert not calls and not cards and not manager.list_sessions()
+    assert all(word in result["error"] for word in ("http", "https", "read_file", "local", "approval"))
+
+
+@pytest.mark.parametrize("tool", ["browser_open", "browser_extract"])
+@pytest.mark.parametrize("host", ["127.0.0.1:8123", "192.168.1.1", "198.18.0.5"])
+def test_browser_private_origin_before_dispatch(guarded_pages, tool, host):
+    reg, manager, calls, cards = guarded_pages
+    url = f"http://{host}/test"
+    assert run(reg.execute(tool, {"url": url}))["code"] == "approval_denied"
+    assert [(c["kind"], c["scope"]) for c in cards] == [("private_web", f"private-web:http://{host}")]
+    reg.set_approval_handler(None)
+    assert run(reg.execute(tool, {"url": url}))["code"] == "approval_required"
+    assert not calls and not manager.list_sessions()
+
+
+@pytest.mark.parametrize("first", ["browser_open", "browser_extract", "fetch_url"])
+def test_browser_private_session_shared_with_fetch(guarded_pages, first):
+    reg, _, calls, cards = guarded_pages
+
+    async def decide(request):
+        cards.append(request)
+        return "session" if len(cards) == 1 else "deny"
+
+    reg.set_approval_handler(decide)
+    origin = "http://127.0.0.1:8123"
+    for tool in (first, "browser_open", "browser_extract", "fetch_url"):
+        assert not run(reg.execute(tool, {"url": origin + "/" + tool}))["error"]
+        assert len(cards) == 1
+    assert len(cards) == 1 and cards[0]["kind"] == "private_web"
+    assert origin + "/fetch_url" in calls and origin + "/browser_extract" in calls
+    assert run(reg.execute("browser_open", {"url": "http://127.0.0.1:8124/"}))["code"] == "approval_denied"
+    assert len(cards) == 2
+
+
+@pytest.mark.parametrize("addresses,private", [
+    (["198.18.0.5"], False), (["198.18.0.5", "198.19.42.5"], False),
+    (["198.18.0.5", "10.0.0.1"], True), (["93.184.216.34"], False), ([], False),
+])
+def test_browser_proxy_dns_only_for_browser(guarded_pages, monkeypatch, addresses, private):
+    import socket
+
+    reg, _, calls, cards = guarded_pages
+    url = "https://fixture.test/web"
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in addresses])
+    for tool in ("browser_open", "browser_extract"):
+        result = run(reg.execute(tool, {"url": url}))
+        assert bool(result["error"]) == private
+    assert len(cards) == (2 if private else 0)
+    assert calls.count(url) == (0 if private else 2)
+    if addresses and addresses[0] == "198.18.0.5":
+        assert run(reg.execute("fetch_url", {"url": url}))["code"] == "approval_denied"
+        assert cards[-1]["kind"] == "private_web"
+
+
+@pytest.fixture
+def redirect_pages(tmp_path):
+    class Pages:
+        name = "redirect-fixture"
+        capabilities = BackendCapabilities(read=True, interactive=True, takeover=False)
+        structured_snapshots = True
+        start = "http://127.0.0.1:8123/start"
+        destination = "http://127.0.0.1:8124/next"
+        redirected = False
+
+        async def interactive_navigate(self, url, *, tab_id):
+            self.requested = url
+
+        async def interactive_state(self, *, tab_id, url=""):
+            if self.redirected:
+                return self.destination, "Next", "second page content " * 20
+            return self.requested, "Start", "first page content " * 20
+
+        async def extract(self, url, *, max_length):
+            # Static extraction exposes the body but cannot attest to its final URL.
+            return ("second page content " if self.redirected else "first page content ") * 20
+
+        async def close_connection(self, tab_id):
+            pass
+
+    pages = Pages()
+    cards = []
+
+    async def approve_start(request):
+        cards.append((request["kind"], request["target"]))
+        return "once" if cards[-1] == ("private_web", pages.start) else "deny"
+
+    registry = ToolRegistry()
+    registry.interactive_guard_handler = approve_start
+    register_browser_tools(registry, manager=BrowserSessionManager(path=tmp_path / "browser.db"), backend=pages)
+    return registry, pages, cards
+
+
+@pytest.mark.parametrize("tool", ["browser_open", "browser_extract"])
+def test_classic_guard_blocks_cross_origin_redirect(redirect_pages, tool):
+    registry, pages, cards = redirect_pages
+    pages.redirected = True
+    result = run(registry.execute(tool, {"url": pages.start}))
+    assert cards == [("private_web", pages.start)]
+    text = result["error"] + result["output"]
+    assert "Cross-origin redirect blocked" in text
+    assert "second page content" not in text
+
+
+def test_classic_guard_blocks_cross_origin_snapshot_refresh(redirect_pages):
+    registry, pages, cards = redirect_pages
+    opened = run(registry.execute("browser_open", {"url": pages.start}))
+    assert not opened["error"] and "first page content" in opened["output"]
+    pages.redirected = True
+    refreshed = run(registry.execute("browser_snapshot", {"refresh": True}))
+    assert cards == [("private_web", pages.start)]
+    assert "Cross-origin redirect blocked" in refreshed["error"]
+    assert "second page content" not in refreshed["error"] + refreshed["output"]
+    cached = run(registry.execute("browser_snapshot", {}))
+    assert "first page content" in cached["output"] and "second page content" not in cached["output"]
+
+
+@pytest.mark.parametrize("tool", ["browser_open", "browser_extract"])
+def test_classic_guard_allows_same_origin_read(redirect_pages, tool):
+    registry, pages, cards = redirect_pages
+    result = run(registry.execute(tool, {"url": pages.start}))
+    assert cards == [("private_web", pages.start)]
+    assert not result["error"] and "first page content" in result["output"]
+
+
+@pytest.mark.parametrize("tool", ["browser_open", "browser_extract"])
+def test_redirect_without_approval_handlers_keeps_existing_read(redirect_pages, tool):
+    registry, pages, cards = redirect_pages
+    registry.interactive_guard_handler = None
+    pages.redirected = True
+    # A public starting address needs no private_web approval before navigation.
+    result = run(registry.execute(tool, {"url": "https://93.184.216.34/start"}))
+    assert not cards
+    assert not result["error"] and "second page content" in result["output"]

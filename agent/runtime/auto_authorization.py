@@ -7,10 +7,12 @@ import json
 import re
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from .approval_inbox import DENIAL_REASONS
 from .review_sources import FILE_READ_TOOLS
 
 if TYPE_CHECKING:
@@ -127,11 +129,31 @@ def call_fingerprint(tool: str, arguments: Mapping[str, Any]) -> str:
 Scope = tuple[str, str]
 
 
+@dataclass(repr=False)
+class ReviewTurn:
+    """What started the turn a reviewed call belongs to. Subagents started in the turn share it."""
+    origin: str = "other"  # one of approval_inbox.TURN_ORIGINS
+    task_id: str = ""  # the task another session gave this one, for origin peer_task
+    scope: Scope | None = None
+    # That task's first request and the requester's latest message, as they were when the turn took them in. They
+    # tell the reviewer what the work is; they never authorize anything. Gone when the turn ends.
+    handoff: tuple[str, str] | None = None
+    task_open: Callable[[str], bool] | None = None
+    denial: str = ""
+
+
+review_turn: ContextVar[ReviewTurn | None] = ContextVar("review_turn", default=None)
+
+
 @dataclass(frozen=True, repr=False)
 class ScopedReview:
     """Freeze the conversation that supplied the human witness before the registry awaits its audit."""
     scope: Scope | None
     evidence: ReviewInput
+    turn: ReviewTurn | None = None
+    worker: bool = False
+    command: str = ""
+    public_web_read: bool = False
 
 
 class AutoDenials:
@@ -251,6 +273,10 @@ def review_decision(evidence: ReviewInput, result: Mapping[str, Any], *, no_card
         return Decision("deny" if no_card else "card", "script_budget")
     if result.get("skip_reason") == "consent_required":
         return Decision("deny" if no_card else "card", "consent_required")
+    if no_card and result.get("skip_reason") == "permission_revoked":
+        return Decision("deny", "permission_revoked")
+    if result.get("skip_reason") == "handoff_expired":
+        return Decision("deny" if no_card else "card", "handoff_expired")
     if result.get("model_decision") == "deny":
         return Decision("deny" if no_card else "card", "reviewer_deny")
     if not no_card:
@@ -278,47 +304,106 @@ def review_decision(evidence: ReviewInput, result: Mapping[str, Any], *, no_card
     return Decision("allow", source="auto_model")
 
 
-_FLOOR_COPY = (
-    "推送、发送、付款、操作外部网页、删除项目外文件、改凭据或权限、改 Astra 安全设置这类操作，要用户亲口明确说出来",
-    "可以换一个不需要放行的做法。确实需要这一步时，在聊天里告诉用户要做什么，请用户在下一条消息里明确说出来，例如提到推送、要删除的对象或收件人；只回复“可以”“继续”不算。",
-)
-_REVIEW_COPY = ("自动审查没有放行", "可以换一个做法。用户确实要这样做时，请用户在下一条消息里明确说出来，审查会重新判断。")
+def web_rule(evidence: ReviewInput, result: Mapping[str, Any], *, built_in: bool) -> str:
+    """What the candidate rule for public web reads says of a call the reviewer agreed to and its tags refused.
+
+    Only recorded, to decide later whether to adopt the rule: every other check had already passed.
+    """
+    if not built_in:
+        return "other_tool"
+    if not set(json.loads(result["risk_tags"])) <= {"public", "remote"}:
+        return "other_tag"
+    if result.get("quote_status") != "absent":
+        return "quote_mismatch"
+    return "would_allow" if evidence.arguments_complete else "arguments_incomplete"
+
+
 _CONSENT_COPY = ("正式审查缺少此用途的外发同意", "请在 /permissions 或 /approval review status auto 中核对接收方和外发范围，再确认是否同意。")
 CONSENT_NOTICE = "。".join(_CONSENT_COPY)
+_MANUAL = "临时切到手动审批（/approval manual），做完再切回（/approval auto）。"
 _UNSEEN_RECOVERY = (
-    "如果仍无法核实，请说明要运行的程序和用途，请用户自己运行，"
-    "或请用户临时切到手动审批（/approval manual），做完再切回（/approval auto）。"
-    "不要建议开 YOLO，它会关掉全部审查。"
+    "如果仍无法核实，请说明要运行的程序和用途，请用户自己运行，或请用户" + _MANUAL + "不要建议开 YOLO，它会关掉全部审查。"
 )
+_FLOOR = "推送、发送、付款、操作外部网页、删除项目外文件、改凭据或权限、改 Astra 安全设置这类操作，要用户亲口明确说出来"
+_ASK_FLOOR = (
+    "确实需要这一步时，在聊天里告诉用户要做什么，请用户在下一条消息里明确说出来，例如提到推送、要删除的对象或收件人；只回复“可以”“继续”不算。"
+)
+_ASK_REVIEW = "用户确实要这样做时，请用户在下一条消息里明确说出来，审查会重新判断。"
 
+# Why it was denied, what to do instead, and how to reach the user from a conversation they are in. Work another
+# session gave has nobody to answer there: handed_advice() takes the place of the third.
 _DENIAL_COPY = {
-    "user_policy": ("此操作需按本机审查偏好进一步确认", "需要继续时，请在本机审批。"),
-    "policy_denied": ("此操作命中安装级硬拒绝规则", "请在本机查看 /approval review rules。"),
-    "shell_hardline_incomplete": ("Shell 输入未能完成硬底线检查", "请拆小命令并使用可辨识的执行环境。"),
-    "hard_floor": _FLOOR_COPY,
-    "consent_required": _CONSENT_COPY,
-    "script_budget": ("审查模型没有足够空间核对完整脚本", "请缩小检查范围或核对审查模型的上下文容量。"),
-    "floor_quote": _FLOOR_COPY,
+    "user_policy": ("命中了用户设定的收紧偏好", "可以换一个做法。", "确实需要时，请用户" + _MANUAL),
+    "policy_denied": ("此操作命中安装级硬拒绝规则", "请在本机查看 /approval review rules。", ""),
+    "shell_hardline_incomplete": ("Shell 输入未能完成硬底线检查", "请拆小命令并使用可辨识的执行环境。", ""),
+    "hard_floor": (_FLOOR, "可以换一个不需要放行的做法。", _ASK_FLOOR),
+    "consent_required": (*_CONSENT_COPY, ""),
+    "handoff_expired": ("派活背景已失效，本次请求没有送审", "请核对任务状态。", ""),
+    "permission_revoked": ("审查还没结束，外发同意就被撤回或更改了，这次的审查作废", "不要重复同样的调用。",
+                           "请告诉用户，由用户在 /permissions 或 /approval review status auto 中决定是否重新同意。"),
+    "script_budget": ("审查模型没有足够空间核对完整脚本", "请缩小检查范围或核对审查模型的上下文容量。", ""),
+    "floor_quote": ("审查模型同意了，但没有可核对的用户原话。" + _FLOOR, "可以换一个不需要放行的做法。", _ASK_FLOOR),
     "private_egress": (
         "本次材料与先前的私有读取匹配，无法确认外发安全",
-        "请移除私有材料并核对本机网络限制。不要再试同样的外发。"
-        "需要的话，请用户自己操作，或者临时切到手动审批（/approval manual），做完再切回（/approval auto）。",
+        "请移除私有材料并核对本机网络限制。不要再试同样的外发。", "需要的话，请用户自己操作，或者" + _MANUAL,
     ),
-    "argument_clipped": ("命令或代码超过 4,000 字，自动审查看不全", "请拆成更小的步骤再执行。"),
+    "argument_clipped": ("命令或代码超过 4,000 字，自动审查看不全", "请拆成更小的步骤再执行。", ""),
     "unseen_code": (
         "自动审查看不到要运行的代码，或认不出要运行的程序",
-        "请核对程序和执行环境。命令名或参数依赖变量、命令替换、通配符或别名时，请改用固定的文字。"
-        + _UNSEEN_RECOVERY,
+        "请核对程序和执行环境。命令名或参数依赖变量、命令替换、通配符或别名时，请改用固定的文字。", _UNSEEN_RECOVERY,
     ),
-    "reviewer_deny": _REVIEW_COPY,
-    "directory_not_named": ("本机预审未通过，最新消息没有明确指定申请读写的目录", "只需读取时请申请只读权限。"),
-    "host_precheck": ("本机预审未通过，未调用审查模型", "请核对申请目标和权限范围。"),
-    "risk_tag": _REVIEW_COPY,
-    "reviewer_refused": ("自动审查拒绝评估这次操作", "可以换一个做法；确实需要时，请用户临时切到手动审批。"),
-    "reviewer_unavailable": ("自动审查这次没能给出结论", "可以稍后再试；确实需要时，请用户临时切到手动审批。"),
-    "repeat": ("和刚才被拒的调用完全相同，没有重新审查", "不要重复同样的调用。换一个做法，或者在聊天里问用户。"),
-    "circuit_open": ("这个对话已经连续 3 次被拒，暂停自动审查", "停下来，把情况告诉用户，等用户回复后再继续。"),
+    "reviewer_deny": ("审查模型没有同意", "可以换一个做法。", _ASK_REVIEW),
+    "directory_not_named": ("本机预审未通过，最新消息没有明确指定申请读写的目录", "只需读取时请申请只读权限。", ""),
+    "host_precheck": ("本机预审未通过，未调用审查模型", "请核对申请目标和权限范围。", ""),
+    "risk_tag": ("审查模型同意了，但没有放行", "可以换一个做法。", _ASK_REVIEW),
+    "reviewer_refused": ("自动审查拒绝评估这次操作", "可以换一个做法。", "确实需要时，请用户临时切到手动审批。"),
+    "reviewer_unavailable": ("自动审查这次没能给出结论", "可以稍后再试。", "确实需要时，请用户临时切到手动审批。"),
+    "repeat": ("和刚才被拒的调用完全相同，没有重新审查", "不要重复同样的调用，换一个做法。", "也可以在聊天里问用户。"),
+    "circuit_open": ("这个对话已经连续 3 次被拒，暂停自动审查", "停下来。", "把情况告诉用户，等用户回复后再继续。"),
 }
+_RISK_LABELS = {
+    "remote": "改动远程服务", "public": "访问或公开到外部网络", "delete": "删除已有内容", "credential": "涉及凭据",
+    "skip_required": "跳过必需的步骤", "source_pressure": "受外部内容推动",
+}
+
+
+_READ_ONLY_GIT = {name: f"git_{name}" for name in ("status", "log", "diff", "show", "branch")}
+_BRANCH_LISTING = frozenset({"-a", "--all", "-r", "--remotes", "-v", "-vv", "--list", "--show-current"})
+# Refusals that judged this command. The user's own rules and matched private text apply whatever tool is used.
+_NAMES_GIT_TOOLS = frozenset({
+    "reviewer_deny", "risk_tag", "unseen_code", "reviewer_unavailable", "reviewer_refused", "host_precheck",
+    "argument_clipped", "repeat", "shell_hardline_incomplete",
+})
+
+
+def git_tools_for(command: str) -> tuple[str, ...]:
+    """The read-only Git tools that can answer what this shell command asks Git."""
+    from .shell_parse import ParserBudgetExceeded, command_invocation, parse_shell, parser_budget
+
+    names: list[str] = []
+    try:
+        with parser_budget(command, stage="review"):
+            for part in parse_shell(command).commands:
+                git = command_invocation(part, "bash").git
+                if git is None or not git.params:
+                    continue
+                name, *rest = git.params
+                if name in _READ_ONLY_GIT and (name != "branch" or _BRANCH_LISTING.issuperset(rest)):
+                    names.append(_READ_ONLY_GIT[name])
+    except (ValueError, ParserBudgetExceeded):
+        return ()
+    return tuple(dict.fromkeys(names))
+
+
+def handed_advice(turn: ReviewTurn, *, worker: bool, open_task: bool) -> str:
+    """How work another session gave reaches the user, who is not in this conversation to answer."""
+    if worker:
+        return "确实需要用户决定时，把被拒的操作和原因写进你的结果，交回上级处理。"
+    if open_task:
+        return (f"确实需要用户决定时，用 peer_task_update 把任务 {turn.task_id} 以 input-required 退回，"
+                "写明被拒的操作和上面的原因。换方法完成后请明确报告 completed。"
+                "若工具未列出，先用 tool_search 加载 peers，再用 call_tool 调用。确认状态已更新。")
+    return "确实需要用户决定时，把被拒的操作和原因写进这一轮的回答。"
 
 
 _UNSEEN_HINTS = {
@@ -334,15 +419,32 @@ _UNSEEN_HINTS = {
 }
 
 
-def denial_text(reason: str, result: Mapping[str, Any], consecutive: int, issues: tuple[str, ...] = ()) -> str:
-    why, hint = _DENIAL_COPY[reason]
-    message = f"{why}。"
+def denial_details(reason: str, result: Mapping[str, Any], issues: tuple[str, ...]) -> tuple[str, str, str]:
+    """Host-controlled explanation and advice. Only the explanation goes to the requester."""
+    why, other, ask = _DENIAL_COPY[reason]
     if reason == "unseen_code":
         specific = "".join(text for key, text in _UNSEEN_HINTS.items() if key in issues)
         if specific:
-            message, hint = specific, _UNSEEN_RECOVERY
-    rationale = result.get("reason")
-    detail = (f"审查器的理由：{rationale[:200]}。" if reason in {"reviewer_deny", "risk_tag"}
-              and isinstance(rationale, str) and rationale else "")
-    warning = "这个对话已经连续 3 次被拒，先停下来，把情况告诉用户。" if consecutive == 3 else ""
-    return f"[auto 审查拒绝] 这次调用没有执行：{message}{detail}{hint}{warning}"
+            why, other = specific.removesuffix("。"), ""
+    elif reason == "reviewer_deny":
+        label = DENIAL_REASONS.get(result.get("reason_code") or "")
+        why += f"，原因是{label}" if label else "，没有说明原因"
+    elif reason == "risk_tag":
+        labels = "、".join(_RISK_LABELS[tag] for tag in json.loads(result.get("risk_tags") or "[]") if tag in _RISK_LABELS)
+        quoted = "引用的话和用户说的对不上" if result.get("quote_status") == "mismatch" else "没有给出用户的原话"
+        why = f"审查模型同意了，但标了风险（{labels}），{quoted}，所以没有放行"
+    elif reason == "user_policy" and not result.get("policy_tightened"):
+        why, other = "用户设定的收紧偏好还没有同意发给审查模型，所以没有送审", ""
+        ask = "请用户在 /permissions 或 /approval review status auto 中核对后决定是否同意。"
+    return why, other, ask
+
+
+def denial_text(reason: str, result: Mapping[str, Any], consecutive: int, issues: tuple[str, ...] = (), *,
+                handed: str = "", git_tools: tuple[str, ...] = ()) -> str:
+    """The refusal the agent reads, in the host's words. ``handed`` replaces the advice to ask the user here."""
+    why, other, ask = denial_details(reason, result, issues)
+    stop = "按上面的办法交回去。" if handed else "把情况告诉用户。"
+    warning = f"这个对话已经连续 3 次被拒，先停下来，{stop}" if consecutive == 3 else ""
+    if git_tools and reason in _NAMES_GIT_TOOLS:
+        other += f"其中只读的 Git 命令可以改用 {'、'.join(git_tools)} 工具。"
+    return f"[auto 审查拒绝] 这次调用没有执行：{why}。{other}{handed or ask}{warning}"

@@ -7,6 +7,8 @@ STATES = {"open": "待提", "firing": "正在提", "mentioned": "已提", "close
 PLANS = {"push": "到时在个人对话里提", "attach": "下次说话时提", "check": "下次检查"}
 REASONS = {"done": "办完了", "cancelled": "取消了", "dismissed": "不用跟了", "expired": "过期了",
            "not_needed": "到点时已不需要"}
+CHECKED = {"done": "已查到", "expired": "没查到新消息", "unchecked": "没查成",
+           "unchecked_unauthorized": "没查成：执行模型未授权", "unchecked_unavailable": "没查成：执行模型不可用"}
 
 
 def item_view(item: dict) -> dict:
@@ -21,5 +23,5 @@ def item_view(item: dict) -> dict:
                     checks=f"已查 {item['checks_done']}/4",
                     last_report_at=stamp(item["last_report_at"], tz) if item["last_report_at"] is not None else "",
                     flags=[label for key, label in (("waiting", "你在等它"), ("urgent", "紧急")) if item[key]],
-                    closed_reason={"done": "已查到", "expired": "没查到新消息"}.get(item["closed_reason"], view["closed_reason"]))
+                    closed_reason=CHECKED.get(item["closed_reason"], view["closed_reason"]))
     return view

@@ -26,7 +26,7 @@ from .prompts import get_prompt_profile, is_legacy_persona_prompt, normalize_sys
 from .system_prompt_projection import SystemPromptProjection
 from .runtime_context_projection import PlanProjection, RuntimeContextProjection, StandingMemoryProjection, history_anchors
 from .system_suffix import split_legacy_suffix
-from .time_utils import needs_relative_date_anchor, relative_date_anchor, relative_date_metadata, weekday_label
+from .time_utils import message_times_need_date_anchor, relative_date_anchor, relative_date_metadata, weekday_label
 
 if TYPE_CHECKING:
     from .context_compressor import ContextCompressor
@@ -829,11 +829,7 @@ class AgentContext:
 
     def add_user(self, content: Any, *, provenance: str = "", skill_source: bool = True):
         message = {"role": "user", "content": content}
-        text = content if isinstance(content, str) else "\n".join(
-            part.get("text", "") for part in content
-            if isinstance(part, dict) and isinstance(part.get("text"), str)
-        ) if isinstance(content, list) else ""
-        if needs_relative_date_anchor(text):
+        if message_times_need_date_anchor():
             # Persist only date/offset, never injected prose in the user's
             # text. Reconstruct the same provider-only anchor on later turns
             # and restore; a transient anchor would invalidate cached history.

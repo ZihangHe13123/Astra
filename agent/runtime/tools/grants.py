@@ -17,12 +17,15 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import logging
 import os
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 DECISIONS = ("once", "task", "session", "always", "deny")
 # The conversation whose grants apply to the code running now.
@@ -207,16 +210,24 @@ class GrantLedger:
         return ""
 
     def remember(self, decision: str, keys: list[str], *, task_id: str = "", rule: str = "", label: str = "",
-                 tool: str = "") -> None:
+                 tool: str = "") -> str:
+        """Keep a grant and return how far it reaches: a standing rule that could not be saved is this conversation's."""
         if decision == "task" and task_id:
             self.tasks.setdefault(task_id, set()).update(keys)
             if len(self.tasks) > 64:
                 self.tasks.pop(next(iter(self.tasks)))
         elif decision == "always" and rule and self.rules is not None:
             # Kept only as the rule, so removing it on the desktop takes effect at once, here too.
-            self.rules.add(rule, label=label, tool=tool)
+            try:
+                self.rules.add(rule, label=label, tool=tool)
+            except OSError as exc:
+                logger.warning("standing approval rule not saved, kept for this conversation: %s", exc)
+                self.sessions.setdefault(current_grant_space(), set()).update(keys)
+                return "session"
         elif decision in {"session", "always"}:
             self.sessions.setdefault(current_grant_space(), set()).update(keys)
+            return "session"
+        return decision
 
     def end_session(self, space: str | None = None) -> None:
         """The conversation ended: its session and task grants go. Standing rules stay."""

@@ -1,8 +1,9 @@
 """The person's own data: export it as one zip, or wipe it (``astra data``).
 
 ``export`` copies what Astra keeps about the person: the two core memory files, saved memories,
-conversations and their search index, scheduled jobs, learned skills, and the files the personal thread wrote
-in its own folder. SQLite files go through SQLite's backup API, so an export is consistent while Astra runs.
+conversations and their search index, scheduled jobs, the personal thread's work items with the messages
+between sessions, learned skills, and the files the personal thread wrote in its own folder. SQLite files go
+through SQLite's backup API, so an export is consistent while Astra runs.
 Credentials and logins (.env, provider connections, the WeChat login, browser profiles, paired phones) are
 never exported, nor is any .env file or file named like a key inside the exported folders.
 
@@ -105,7 +106,8 @@ def items() -> list[Item]:
         Item("memory", "已保存的记忆", memory, True),
         Item("sessions", "对话记录", _env_path("AGENT_SESSION_DIR", sessions_dir()), True),
         Item("recall", "对话搜索索引", recall, True),
-        Item("jobs", "定时任务、跟进事项和结果", state_path("jobs"), True),
+        Item("jobs", "定时任务、跟进事项、结果和过程", state_path("jobs"), True),
+        Item("peers", "个人对话的事项和会话之间的消息", _env_path("ASTRA_PEER_DB", state_path("peers.db")), True),
         Item("skills", "学到的技能", skills / "learned", True),
         Item("skills-journal", "技能学习记录", learning_home(skills), True),
         Item("learning", "技能学习建议", default_learning_path(), True),
@@ -117,7 +119,6 @@ def items() -> list[Item]:
         Item("events", "运行事件", event_db_path(), False),
         Item("approvals", "审批记录", approvals, False),
         Item("approval-owners", "审批后端租约（退出所有后端后清除）", approval_owner_dir(approvals), False),
-        Item("peers", "会话之间的消息", _env_path("ASTRA_PEER_DB", state_path("peers.db")), False),
         Item("channel-chats", "微信和 QQ 的会话对应", state_path("channels", "conversations.json"), False),
         Item("history-cache", "桌面端的历史缓存", _env_path("ASTRA_GUI_HISTORY_CACHE", state_path("gui", "history-index")),
              False),

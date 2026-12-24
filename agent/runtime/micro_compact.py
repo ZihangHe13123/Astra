@@ -15,17 +15,13 @@ from dataclasses import dataclass
 
 from .bounded_artifacts import positive_int_env
 from .token_estimator import estimate_value_tokens
+from .tool_execution import result_failed
 
 _ARTIFACT_RE = re.compile(
     r"(?:artifact(?:_path)?|Full output artifact)\s*[:=]\s*([^\]\n,}]+)",
     re.IGNORECASE,
 )
 _HASH_RE = re.compile(r"(?:sha256|hash)\s*[:=]\s*([a-f0-9]{12,64})", re.IGNORECASE)
-_ERROR_RE = re.compile(
-    r"(?:\bstatus\s*[:=]\s*(?:error|failed)|\berror\s*[:=]|traceback|exception|"
-    r"permission denied|approval required|exit code\s*[1-9])",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -179,7 +175,7 @@ def micro_compact_tool_results(
         total_chars += len(content)
         if content.startswith(("[Historical process result compacted;", "[Old tool result content cleared")):
             continue
-        if len(content) < 512 or _ERROR_RE.search(content):
+        if len(content) < 512 or result_failed(content):
             continue
         name = str(message.get("name") or call_names.get(str(message.get("tool_call_id") or ""), ""))
         payload = _process_payload(content, name)

@@ -489,7 +489,10 @@ class AnthropicProvider:
                             continue
                         events = flush()
                         if not events:
-                            timing.observe("finish" if accumulator.stopped else "empty")
+                            # Claude 5.6 sends a thinking summary only once the reasoning has ended; the
+                            # textless events before it are the sign that Claude is still working.
+                            timing.observe("finish" if accumulator.stopped
+                                           else "reasoning" if accumulator.thinking_open else "empty")
                         for event in events:
                             timing.observe(_kind(event))
                             visible = True

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { CORE_TITLES, STANDING_LABELS, coreRoom, filterMemories, kindLabel, proposalLabel, proposalText, standingUsage,
   sizeLabel, statusLabel, usedLabel, wipeSummary, type CoreFile,
   type DataPlan, type SavedMemory } from "../src/renderer/memory-view.js";
+import { personalLabel } from "../src/bridge.js";
 
 const memory = (fields: Partial<SavedMemory>) => ({ id: "m", summary: "喜欢简短的回答", content: "回答尽量简短", kind: "preference",
   status: "active", scope: "global", saved_by_astra: true, created_at: "2026-10-25T08:00:00", valid_until: "", supersedes: "",
@@ -64,6 +65,10 @@ test("a wipe lists what is there once each, and browser logins and the personal 
   assert.deepEqual(wipeSummary(plan, true).labels.at(-1), "Astra 浏览器的登录和 Cookie");
   const all = wipeSummary(plan, false, true);
   assert.equal(all.labels.at(-1), "个人对话写的文件");
+  assert.equal(personalLabel(all.labels.at(-1)!), "Lyra 写的文件");
+  assert.equal(personalLabel("到时在个人对话里提"), "到时在 Lyra 里提");
+  assert.equal(personalLabel("个人对话"), "Lyra");
+  assert.equal(personalLabel("密钥（个人对话文件夹里的）、个人对话。"), "密钥（Lyra 文件夹里的）、Lyra。");
   assert.equal(all.size, "4.0 KB");
   assert.deepEqual(all.kept, ["设置和模型"]);
 });

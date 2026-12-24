@@ -350,7 +350,7 @@ def test_page_vectors_do_not_displace_memory_at_the_archive_limit(wiki_home, mon
     assert len(recommend(pages_only=True)) == 2
 
 
-def test_recall_and_day_filter_use_local_source_day(wiki_home, monkeypatch):
+def test_recall_and_day_order_use_local_source_day(wiki_home, monkeypatch):
     from agent.runtime import memory_records
 
     h = wiki_home
@@ -362,10 +362,16 @@ def test_recall_and_day_filter_use_local_source_day(wiki_home, monkeypatch):
     [row] = [r for r in pack.rows if r.memory_id == record.record_id]
     [line] = [line for line in pack.rendered.splitlines() if row.handle in line]
     assert "2024-03-06" in line and "2024-03-11" not in line and "page saved" not in line
-    _, match = make_broker(h, zone=ZoneInfo("Asia/Shanghai"), query="2024-03-06 cobalt project evidence")
-    assert any(r.memory_id == record.record_id for r in match.rows)
-    _, miss = make_broker(h, zone=ZoneInfo("Asia/Shanghai"), query="2024-03-11 cobalt project evidence")
-    assert not any(r.memory_id == record.record_id for r in miss.rows)
+    later = h.memory.add_record(kind="observation", content="Cobalt project evidence confirms tide tables",
+                                valid_from="2024-02-25", last_confirmed_at="2024-03-10T16:20:00Z")
+
+    def order(query):
+        _, found = make_broker(h, zone=ZoneInfo("Asia/Shanghai"), query=query)
+        return [r.memory_id for r in found.rows if r.memory_id in {record.record_id, later.record_id}]
+
+    # Both are UTC evenings: the days are 03-06 and 03-11 in Shanghai.
+    assert order("2024-03-06 cobalt project evidence") == [record.record_id, later.record_id]
+    assert order("2024-03-11 cobalt project evidence") == [later.record_id, record.record_id]
 
 
 @pytest.mark.parametrize("foreground", [False, True], ids=["late-csv-proposal", "weixin-correction"])

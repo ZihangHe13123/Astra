@@ -48,6 +48,10 @@ active_channel_message: contextvars.ContextVar[ChannelMessage | None] = (
 channel_turn_media: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
     "astra_channel_turn_media", default=None,
 )
+# Delivery-only notices. Never add these to model history or the archived assistant reply.
+channel_turn_notices: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "astra_channel_turn_notices", default=None,
+)
 
 
 def _channel_style(channel: str) -> str:
@@ -76,7 +80,7 @@ def channel_session_name(message: ChannelMessage) -> str:
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
     base = f"channel_{message.channel}_{kind}_{digest}"
     # Revoking local access must never hydrate an old owner conversation containing local data.
-    return base + ("_chat_v1" if message.channel == "qq" and not message.local_tools else "")
+    return base + ("_chat_v1" if message.channel in {"qq", "weixin"} and not message.local_tools else "")
 
 
 class ChannelArchive(Protocol):
@@ -179,7 +183,7 @@ class AgentChannelRouter:
             n += 1
             name = f"{base}_{stamp}_{n}"
         await asyncio.to_thread(update_preferences, channel_conversations_path(),
-                                lambda data: data.__setitem__(base, name))
+                                lambda data: data.__setitem__(base, name), keep_unreadable=False)
         logger.info("channel %s started a new conversation", message.channel)
         return NEW_CONVERSATION_REPLY
 
@@ -218,7 +222,8 @@ class AgentChannelRouter:
     async def record_outbound(self, channel: str, conversation_id: str, text: str) -> None:
         """Keep a message Astra sent on its own, such as a job result, in that private chat's
         conversation, so the person's reply ("tell me more about the second one") has it."""
-        message = ChannelMessage(channel=channel, conversation_id=conversation_id, sender_id=conversation_id, text="")
+        message = ChannelMessage(channel=channel, conversation_id=conversation_id, sender_id=conversation_id,
+                                 text="", local_tools=channel == "weixin")
         async with self.turn_lock:
             session_name = self._session_name(message)
             try:
@@ -308,7 +313,7 @@ class AgentChannelRouter:
 
         A private mode of the window (/bar, /minimal, a local mode) puts its own memory, tools and runtime providers
         on the agent itself. A chat's turn runs with the work agent's own instead, the same whatever the
-        window's mode; the mode gets its own back when the turn ends. A contact's QQ turn then gets no owner
+        window's mode; the mode gets its own back when the turn ends. A contact's QQ or WeChat turn then gets no owner
         context and only the chat tools.
         """
         def use(attribute: str, value: Any) -> None:
@@ -339,7 +344,7 @@ class AgentChannelRouter:
         async with self.turn_lock:
             if not self.admission():
                 return "Astra is preparing a restart. Please retry after it reconnects."
-            restricted = message.channel == "qq" and not message.local_tools
+            restricted = message.channel in {"qq", "weixin"} and not message.local_tools
             try:
                 if (not message.images and not message.attachments
                         and message.text.strip().lower() in NEW_CONVERSATION_COMMANDS):
@@ -374,6 +379,8 @@ class AgentChannelRouter:
             message_token = active_channel_message.set(message)
             media: list[str] = []
             media_token = channel_turn_media.set(media)
+            notices: list[str] = []
+            notices_token = channel_turn_notices.set(notices)
             # What the turn's settings replaced on the agent, given back when it ends.
             saved: dict[str, Any] = {}
             self._window_settings = saved
@@ -453,6 +460,10 @@ class AgentChannelRouter:
                 if notice and not chunks:
                     chunks.append(notice)
                     phase_chunks.append(notice)
+                if notices:
+                    note = "\n\n" + "\n".join(dict.fromkeys(notices))
+                    chunks.append(note)
+                    phase_chunks.append(note)
                 await flush_phase()
                 context.save()
                 if archive_chunks:
@@ -479,6 +490,7 @@ class AgentChannelRouter:
                 if task_id:
                     await self._finish_task(task_id, outcome)
                 channel_turn_media.reset(media_token)
+                channel_turn_notices.reset(notices_token)
                 active_channel_message.reset(message_token)
                 reset_usage_context(usage_tokens)
                 leave_grant_space(space_token)

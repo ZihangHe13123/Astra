@@ -60,7 +60,59 @@ def test_conclave_uses_configured_experts_source_limit_and_parallel_threads(monk
 
 def test_conclave_rejects_unknown_custom_expert():
     with pytest.raises(ValueError, match="Unknown Conclave expert"):
-        core.resolve_experts("general", "不存在专家")
+        core.resolve_experts("不存在专家")
+
+
+@pytest.mark.parametrize(("reply", "expected"), [
+    ('["Reddit 专家", "知乎专家", "B站专家"]', ["Reddit 专家", "知乎专家", "B站专家"]),
+    ('选这些：\n```json\n["reddit专家", "知乎专家"]\n```', ["Reddit 专家", "知乎专家"]),
+    ('["不存在专家", "知乎专家"]', list(core.GENERAL_PANEL)),
+    ('["知乎专家"]', list(core.GENERAL_PANEL)),
+    ("我不确定", list(core.GENERAL_PANEL)),
+    (RuntimeError("model unavailable"), list(core.GENERAL_PANEL)),
+])
+def test_the_chairperson_model_picks_the_panel(reply, expected):
+    prompts = []
+
+    async def chair_chat(messages):
+        prompts.append(messages[0]["content"])
+        if len(prompts) > 1:
+            return "synthesized"
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    async def expert_chat(messages):
+        return "report"
+
+    async def search(expert, query, limit):
+        return []
+
+    # "实现" used to send this question to the code experts.
+    result = run(core.Conclave().run(
+        "普通人怎么实现财务自由", llm_chat=chair_chat, expert_llm_chat=expert_chat, search=search,
+        experts="auto", cross_discussion=False,
+    ))
+    assert result.experts_selected == expected
+    assert "普通人怎么实现财务自由" in prompts[0] and all(expert[0] in prompts[0] for expert in core.EXPERT_POOL)
+    assert result.synthesis == "synthesized"
+    assert result.stats["chairperson_llm_calls"] == 2
+
+
+def test_a_configured_panel_is_used_without_asking_the_model():
+    prompts = []
+
+    async def chat(messages):
+        prompts.append(messages[0]["content"])
+        return "text"
+
+    async def search(expert, query, limit):
+        return []
+
+    result = run(core.Conclave().run(
+        "question", llm_chat=chat, search=search, experts="arXiv 专家", cross_discussion=False))
+    assert result.experts_selected == ["arXiv 专家"]
+    assert len(prompts) == 2  # its report and the synthesis
 
 
 def test_conclave_skips_discussion_but_still_calls_chairperson_for_synthesis(monkeypatch):
@@ -247,7 +299,6 @@ def test_synthesis_prompt_deduplicates_sources_and_requires_chair_summary():
 
     prompt = core.Conclave()._build_synthesis_prompt(
         "research question",
-        "academic",
         findings,
         "(交叉讨论已关闭)",
     )
@@ -420,7 +471,6 @@ def test_conclave_tool_discussion_argument_overrides_saved_default(monkeypatch):
         observed.append(cross_discussion)
         return core.ConclaveResult(
             question=question,
-            intent="general",
             experts_selected=["Google 专家"],
             findings={
                 "Google 专家": [{
@@ -456,7 +506,6 @@ def test_conclave_tool_discussion_argument_overrides_saved_default(monkeypatch):
 def test_discussion_transcript_persists_complete_reports_and_turns(tmp_path):
     result = core.ConclaveResult(
         question="Which design wins?",
-        intent="comparison",
         experts_selected=["专家甲", "专家乙"],
         expert_reports={"专家甲": "REPORT-A", "专家乙": "REPORT-B"},
         discussion_contributions={
@@ -492,7 +541,6 @@ def test_conclave_tool_returns_discussion_transcript_path(monkeypatch, tmp_path)
         del kwargs
         return core.ConclaveResult(
             question=question,
-            intent="general",
             experts_selected=["专家甲"],
             expert_reports={"专家甲": "REPORT"},
             discussion_contributions={"专家甲": "FULL DISCUSSION"},
@@ -525,7 +573,6 @@ def test_conclave_tool_keeps_answer_when_transcript_write_fails(monkeypatch, tmp
         del kwargs
         return core.ConclaveResult(
             question=question,
-            intent="general",
             experts_selected=["专家甲"],
             discussion_contributions={"专家甲": "FULL DISCUSSION"},
             cross_discussion="## 专家甲\nFULL DISCUSSION",
