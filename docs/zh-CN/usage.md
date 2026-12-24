@@ -198,7 +198,7 @@ return files.map(text => text.length)
 /goal gated {"objective":"生成测试报告","checks":[{"type":"command","command":"python -m pytest -q"},{"type":"artifact","path":"out/report.txt"}]}
 ~~~
 
-命令在目标工作区运行，沿用 Shell 工具的权限。产物必须是非空普通文件，可用 `sha256` 指定预期校验和。
+命令在目标工作区运行，沿用 Shell 工具的权限。在 macOS 和 Linux 上，任何一步失败都会立即停止并判为未通过，和 CI 一样，例如构建失败时 `build; echo done` 不会通过。允许失败的步骤写成 `step || true`，后台任务用 `wait $!` 才会计入结果。产物必须是非空普通文件，可用 `sha256` 指定预期校验和。
 GitHub Actions 检查写作 `{"type":"github_job","repo":"owner/repo","id":12345,"sha":"完整提交 SHA"}`，其中 `id` 是具体作业的编号，验收环境中的 `gh` 需要能读取该仓库。
 CI 排队或运行期间，会话打开时每分钟复查一次，不消耗目标轮次。CI 通过后会重验本地命令和文件，再交给独立验证器判断。
 重新打开会话后可以用 `/goal check` 立即复查，`/goal history` 查看回执，`/goal replace gated {...}` 更换条件。

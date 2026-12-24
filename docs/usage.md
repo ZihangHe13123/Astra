@@ -313,7 +313,9 @@ A goal can require executable acceptance checks. For example:
 /goal gated {"objective":"Produce the test report","checks":[{"type":"command","command":"python -m pytest -q"},{"type":"artifact","path":"out/report.txt"}]}
 ~~~
 
-The command runs in the selected workspace through the usual shell permissions. An artifact must be
+The command runs in the selected workspace through the usual shell permissions. On macOS and Linux it
+stops at the first step that fails, as CI does, so `build; echo done` fails when the build fails. Write
+`step || true` for a step that may fail, and `wait $!` to count a background job. An artifact must be
 a nonempty regular file. Add `sha256` to require an exact digest. A GitHub Actions job check accepts
 `{"type":"github_job","repo":"owner/repo","id":12345,"sha":"<full commit SHA>"}`.
 It queries GitHub through `gh` in the active execution environment. Queued jobs are checked every
