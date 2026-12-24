@@ -53,7 +53,7 @@ writeFileSync(join(workspace,'agent/__init__.py'),'raise RuntimeError("Workspace
 const env = Object.fromEntries(['HOME','USER','LOGNAME','TMPDIR','TEMP','TMP','SystemRoot','SYSTEMROOT','WINDIR','COMSPEC','LOCALAPPDATA','APPDATA'].filter(key=>process.env[key]).map(key=>[key,process.env[key]]));
 Object.assign(env,{PATH:'',ASTRA_HOME:data,ASTRA_WORKSPACE:workspace,ASTRA_GUI_DISABLE_APPSHOT:'1',AGENT_MODELS_FILE:join(data,'models.yaml'),AGENT_USER_MODELS_FILE:join(data,'no-user-models.yaml'),AGENT_MCP_CONFIG:join(data,'no-mcp.json'),SANDBOX_DOCKER:'false',LEARNING_REVIEW_AUTO:'0'});
 phase('bundled-python-imports');
-const imports=execFileSync(python,['-I','-B','-c','import sys,ssl,sqlite3,docx,pptx,openpyxl,pypdf,PIL,json; print(json.dumps({"python":sys.executable,"prefix":sys.prefix,"version":sys.version}))'],{cwd:workspace,env,encoding:'utf8',timeout:120000,killSignal:'SIGKILL'});
+const imports=execFileSync(python,['-I','-B','-c','import sys,ssl,sqlite3,docx,pptx,openpyxl,pypdf,PIL,sounddevice,json; print(json.dumps({"python":sys.executable,"prefix":sys.prefix,"version":sys.version}))'],{cwd:workspace,env,encoding:'utf8',timeout:120000,killSignal:'SIGKILL'});
 assert.ok(JSON.parse(imports).python.startsWith(relocated));
 const server=createServer(async(req,res)=>{
  let body='';for await(const chunk of req)body+=chunk;

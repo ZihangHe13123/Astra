@@ -522,7 +522,7 @@ def test_desktop_cli_rejects_profile_inside_bundle_and_ignores_source_session_ov
 
 
 @pytest.mark.skipif(shutil.which('uv') is None, reason='reads uv.lock with uv')
-def test_bundled_runtime_includes_wechat_login_and_quickjs_dependencies(tmp_path):
+def test_bundled_runtime_includes_wechat_login_speech_playback_and_quickjs_dependencies(tmp_path):
     from agent.launcher.common import read_json
     output = tmp_path / 'requirements.lock.txt'
     export = packager().requirements_export(read_json(ROOT / 'packaging/desktop-runtime.lock.json'), output)
@@ -538,6 +538,8 @@ def test_bundled_runtime_includes_wechat_login_and_quickjs_dependencies(tmp_path
     # The packager installs with --require-hashes, so each must arrive pinned by hash.
     assert hashes.get('segno') and hashes.get('cryptography')
     assert hashes.get('quickjs-ng')
+    # An installed application cannot add an extra, so playback for spoken replies ships with it.
+    assert hashes.get('sounddevice')
 
 
 def test_packager_names_the_missing_electron_install_step(tmp_path):

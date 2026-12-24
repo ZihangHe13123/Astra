@@ -12,14 +12,24 @@ download an open model or connect an API. Astra ships no speech model.
 
 ## Set up
 
-Install audio playback once, then restart Astra:
+In a source checkout, install audio playback once, then restart Astra. The desktop
+package already includes it:
 
 ```sh
 astra setup --extra voice
 ```
 
-Add a `voice` section to `settings.json` in your Astra home (`.astra/settings.json`
-in a source checkout). A hosted API needs only an endpoint, a key and a voice:
+Add a `voice` section to `settings.json` in your Astra home, next to whatever the
+file already holds:
+
+| Installation | Settings | Keys |
+|---|---|---|
+| Source checkout | `.astra/settings.json` | `.env` |
+| Desktop package on macOS | `~/Library/Application Support/Astra/settings.json` | `.env` in the same folder |
+| Desktop package on Windows | `%LOCALAPPDATA%\Astra\settings.json` | `.env` in the same folder |
+
+A hosted API needs only an endpoint, a key and a voice. `api_key_env` names the
+variable in `.env` that holds the key; restart Astra after changing `.env`:
 
 ```json
 {

@@ -10,14 +10,22 @@ API。Astra 本身不附带语音模型。
 
 ## 配置
 
-先安装音频播放依赖，然后重启 Astra：
+从源码运行时，先安装音频播放依赖，然后重启 Astra。桌面安装包已经自带，不用装：
 
 ```sh
 astra setup --extra voice
 ```
 
-在 Astra 主目录的 `settings.json`（源码安装是 `.astra/settings.json`）里加一个
-`voice` 段。云端 API 只需要地址、密钥和音色：
+在 Astra 主目录的 `settings.json` 里加一个 `voice` 段，保留文件里已有的内容：
+
+| 安装方式 | 设置文件 | 密钥 |
+|---|---|---|
+| 源码 | `.astra/settings.json` | `.env` |
+| macOS 桌面安装包 | `~/Library/Application Support/Astra/settings.json` | 同一目录下的 `.env` |
+| Windows 桌面安装包 | `%LOCALAPPDATA%\Astra\settings.json` | 同一目录下的 `.env` |
+
+云端 API 只需要地址、密钥和音色。`api_key_env` 填 `.env` 里存放密钥的变量名，
+改过 `.env` 后要重启 Astra：
 
 ```json
 {

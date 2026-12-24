@@ -7,7 +7,8 @@ import { expect } from "@playwright/test";
 import { launchElectron } from "./electron-launch.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
-const fixture = realpathSync(mkdtempSync(join(tmpdir(), "astra-personal-native-")));
+// Native: Windows may name the temporary folder in its short 8.3 form, which the backend expands.
+const fixture = realpathSync.native(mkdtempSync(join(tmpdir(), "astra-personal-native-")));
 const state = join(fixture, "state");
 const legacy = join(state, "personal");
 const project = join(fixture, "project");
