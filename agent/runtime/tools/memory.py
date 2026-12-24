@@ -19,7 +19,10 @@ from ..memory_records import MemoryRecord, holds_at, instant, local_date
 from ..session_recall import configured_session_recall_path, memory_turn_reference
 from ..tool_execution import OutsideContentResult
 from ..tool_failure import ToolFailure
-from ..wiki.read import current_page, current_pages, format_page, has_verified_lines, outside_label, page_date, page_line, parse_page_id
+from ..wiki.read import (
+    current_page, current_pages, format_page, has_verified_lines, logical_id, outside_label, page_date, page_line,
+    pages_citing, parse_page_id,
+)
 from .disclosure import CALL_TOOL
 from .registry import ToolDef, ToolRegistry
 
@@ -206,11 +209,27 @@ def _active_memory(store: MemoryStore, memory_id: str) -> MemoryRecord | None:
         return None
 
 
-def _forget_request(store: MemoryStore, memory_id: str, record: MemoryRecord | None) -> dict[str, Any]:
+def _pages_from_the_same_message(store: MemoryStore, record: MemoryRecord, workspace_key: str) -> str:
+    """Name the wiki pages that cite the message this memory came from: forgetting it leaves them as they are."""
+    kind, _, number = record.source_message_id.partition(":")
+    if kind not in {"archive", "turn-archive"} or not (number.isascii() and number.isdecimal()):
+        return ""
+    pages = pages_citing(store.record_store, int(number), workspace_key=workspace_key)
+    if not pages:
+        return ""
+    named = "、".join(f"#{logical_id(page.metadata)}《{page.metadata['title']}》" for page in pages[:3])
+    more = f" 等 {len(pages)} 页" if len(pages) > 3 else ""
+    return f"wiki 页 {named}{more} 引用了同一条消息，可能还写着这件事；要一起去掉，请再忘记那一页。"
+
+
+def _forget_request(
+    store: MemoryStore, memory_id: str, record: MemoryRecord | None, workspace_key: str,
+) -> dict[str, Any]:
     if record is not None:
         short_id = record.record_id[:8]
         summary = f"忘记 #{short_id} {store.memory_summary(record)}"
-        effect = "这条记忆会被标为已忘记，之后不再出现在记忆索引和搜索结果里。"
+        effect = "这条记忆会被标为已忘记，之后不再出现在记忆索引和记忆搜索结果里。原来的对话和 wiki 页不会改动。"
+        effect += _pages_from_the_same_message(store, record, workspace_key)
         target = record.content
         scope = _record_scope_label(record)
         detail = f"#{short_id} · {record.kind} · 保存于 {local_date(record.created_at)}"
@@ -725,11 +744,11 @@ def register_memory_tools(
         if action == "revise" and page_id:
             return None
         if action == "forget":
+            key = (workspace_key or current_workspace_key)()
             if page_id:
-                key = (workspace_key or current_workspace_key)()
                 return _forget_wiki_request(page_id, current_page(store.record_store, page_id, workspace_key=key))
             memory_id = _saved_memory_id(args.get("memory_id"))
-            return _forget_request(store, memory_id, _active_memory(store, memory_id)) if memory_id else None
+            return _forget_request(store, memory_id, _active_memory(store, memory_id), key) if memory_id else None
         if action == "core_remove":
             memory_id = str(args.get("memory_id") or "").strip()
             return _core_remove_request(store, memory_id) if memory_id else None

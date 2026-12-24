@@ -197,6 +197,40 @@ def test_list_group_and_direct_reads_are_scoped_to_project(wiki_home):
     assert h.command("pages").endswith("· 打开 1 次")
 
 
+def test_forgetting_a_memory_names_the_pages_that_rest_on_the_same_message(wiki_home):
+    h = wiki_home
+    pages = write_pages(h, titles=("Cobalt project", "Cobalt notes"))
+    cited, = {c["archive_message_id"] for page in pages for c in page.metadata["citations"]}
+    registry = make_registry(h)
+
+    def card(**source):
+        record = h.memory.add_record(kind="observation", content=f"Cobalt is blue {source}", **source)
+        return registry.get("memory").manual_approval_check({"action": "forget", "memory_id": record.record_id})
+
+    unlinked = card()["approval_effect"]
+    assert "wiki 页不会改动" in unlinked and "《" not in unlinked
+    for reference in (f"archive:{cited}", f"turn-archive:{cited}"):
+        effect = card(source_message_id=reference)["approval_effect"]
+        assert effect.startswith(unlinked) and "#p1《Cobalt project》、#p2《Cobalt notes》" in effect
+    # Another message, and a position in a session file, do not identify this one.
+    for reference in (f"archive:{cited + 1000}", str(cited)):
+        assert card(source_message_id=reference)["approval_effect"] == unlinked
+    # Reading the card changes nothing, and a forgotten page is no longer named.
+    assert tool(registry, "memory", action="read", memory_id="p1")["output"].startswith("Wiki page #p1")
+    h.writer.storage.forget_page("p1", h.now)
+    assert "引用了同一条消息" in (effect := card(source_message_id=f"archive:{cited}")["approval_effect"]) and "#p1" not in effect
+
+
+def test_forgetting_a_memory_does_not_name_another_projects_page(wiki_home):
+    h = wiki_home
+    page, = write_pages(h, project=True)
+    cited, = {c["archive_message_id"] for c in page.metadata["citations"]}
+    record = h.memory.add_record(kind="observation", content="Cobalt is blue", source_message_id=f"archive:{cited}")
+    ask = {"action": "forget", "memory_id": record.record_id}
+    assert "《Cobalt project》" in make_registry(h).get("memory").manual_approval_check(ask)["approval_effect"]
+    assert "Cobalt project" not in make_registry(h, workspace="/synthetic/other").get("memory").manual_approval_check(ask)["approval_effect"]
+
+
 @pytest.mark.parametrize("race", [False, True])
 def test_model_forget_card_and_in_flight_page_disappearance(wiki_home, race):
     h = wiki_home
