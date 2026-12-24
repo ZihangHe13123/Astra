@@ -95,7 +95,7 @@ def _dreaming(db, days):
         lines.append(
             f"{label} · 触发 {c['triggered']} · 请求 {c['requests']} · 重试 {c['retries']}"
             f" · 空提案 {c['empty']} · 解析失败 {c['invalid']} · 去重 {c['duplicates']}"
-            f" · 其他过滤 {c['filtered']} · 有效提案 {c['valid']} · 未达门槛 {c['below']} · 未能发起 {c['unrouted']}"
+            f" · 其他过滤 {c['filtered']} · 有效提案 {c['valid']} · 拦下旧说法 {c['retired']} · 未达门槛 {c['below']} · 未能发起 {c['unrouted']}"
         )
     decisions = by_source["decision"]
     lines.append(f"自动采纳 {decisions['automatic']} · 手动采纳 {decisions['manual']} · 当前待处理 {pending}")

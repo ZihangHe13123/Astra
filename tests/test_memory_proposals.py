@@ -1473,6 +1473,20 @@ def test_retired_prompt_limit_does_not_limit_rejection(tmp_path):
         json.dumps({"proposals": [_csv_proposal(1, summary="旧设置 1")]}), {}, messages, store) == []
 
 
+def test_retired_text_saved_before_todays_checks_is_masked_and_does_not_stop_the_review(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    key = "sk-" + "a1B2c3D4" * 6
+    old, _ = store.remember(kind="preference", summary="old")
+    new = store.revise(old.record_id, content="new")
+    with store.record_store.core_transaction() as db:
+        for record, text in ((old, f"以前用 {key}"), (new, f"现在用 {key}")):
+            db.execute("UPDATE memory_records SET content=?, metadata_json=json_set(metadata_json,'$.summary',?) WHERE id=?",
+                       (text, text, record.record_id))
+    messages = [_archived(1, datetime.now(timezone.utc) - timedelta(hours=1))]
+    [row] = json.loads(_batch_request(store, messages)[-1]["content"])["retired_memories"]
+    assert key not in json.dumps(row) and row["summary"].startswith("以前用") and row["now"].startswith("现在用")
+
+
 def test_retired_empty_batch_keeps_existing_request(tmp_path):
     store = MemoryStore(tmp_path / "memory.db")
     msg = _archived(8, datetime.now(timezone.utc), "普通消息")

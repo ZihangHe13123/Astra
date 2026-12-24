@@ -378,12 +378,12 @@ class _RetiredMemories:
             row = {
                 "id": old.record_id[:8], "scope": scope,
                 "project": labels.get(old.metadata["workspace_key"], "") if scope == "project" else "",
-                "summary": _clean(store.memory_summary(old), MEMORY_SUMMARY_CHARS),
+                "summary": hide_credentials(store.memory_summary(old)),
                 "ended": "forgotten" if forgotten else "revised",
                 "through": max(m.id for m in messages if m.timestamp <= end),
             }
             if _reviewable(store, latest, workspaces) and holds_at(latest.valid_until, time.time()):
-                row["now"] = _clean(store.memory_summary(latest), MEMORY_SUMMARY_CHARS)
+                row["now"] = hide_credentials(store.memory_summary(latest))
             rows.append(row)
         return rows
 

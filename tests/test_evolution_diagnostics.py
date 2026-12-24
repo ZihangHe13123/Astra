@@ -87,6 +87,15 @@ def test_dreaming_reports_empty_retry_filtered_and_decisions(tmp_path):
     assert "未达门槛 1" in result
 
 
+def test_dreaming_counts_a_blocked_old_statement_on_its_own(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    old, _ = store.remember(kind="preference", summary="Uses CSV")
+    store.revise(old.record_id, content="Uses JSONL")
+    _run(store, archive, ScriptedModel({"proposals": [
+        {"action": "remember", "kind": "preference", "summary": "Uses CSV", "evidence": [ids["u1"]]}]}))
+    assert "其他过滤 0 · 有效提案 0 · 拦下旧说法 1" in read(store)
+
+
 def test_empty_reply_is_not_a_duplicate_or_rejected_change(tmp_path):
     store, archive, _, _ = _world(tmp_path, CHAT)
     _run(store, archive, ScriptedModel({"proposals": []}))

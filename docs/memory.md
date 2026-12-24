@@ -136,7 +136,9 @@ for your confirmation before replacing the saved text.
 
 A review shows the model global memories and those of the projects your
 messages came from. Each message and memory carries a project tag with only
-the folder name (home for your home folder). Only your messages from a project
+the folder name (home for your home folder), never its full path. Keys
+that Astra recognizes in messages are masked; the rest of the message and memory
+text is sent as written. Only your messages from a project
 can revise or remove its memories. A new project memory needs messages from one project
 and is never saved from a conversation outside any project. A fact counts as
 already saved only if a memory that applies where it would be saved says it.
