@@ -751,7 +751,7 @@ class ContextIndexBroker:
         """Record a provider submission attempt, distinct from building an index."""
         request_id = self._active_request_id
         pack, trace = self._packs.get(request_id), self._traces.get(request_id)
-        if pack is None or trace is None or trace.submitted or not pack.rendered:
+        if pack is None or trace is None or not pack.rendered:
             return
         contents = []
         for message in messages:
@@ -760,7 +760,8 @@ class ContextIndexBroker:
                 contents.append(content)
             elif isinstance(content, list):
                 contents.extend(str(part.get("text", "")) for part in content if isinstance(part, dict))
-        if not any(pack.rendered in content for content in contents):
+        trace.in_last_request = any(pack.rendered in content for content in contents)
+        if trace.submitted or not trace.in_last_request:
             return
         trace.submitted = True
         self._emit_feedback({
@@ -1187,6 +1188,9 @@ class ContextIndexBroker:
         lines.append(f"Rendered characters: {max(0, trace.rendered_chars)}")
         lines.append(f"Estimated tokens: index={trace.rendered_tokens}, opened={trace.opened_tokens}")
         lines.append(f"Submitted to provider: {trace.submitted}")
+        # A later request of the same turn can go out without it, for example after compaction.
+        last = {True: "included", False: "not included", None: "no record"}[trace.in_last_request]
+        lines.append(f"Last request of that turn: {last}")
         return "\n".join(lines)[:_TRACE_OUTPUT_LIMIT]
 
     def inspect(self) -> str:

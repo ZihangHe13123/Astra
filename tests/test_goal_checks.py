@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -98,6 +99,42 @@ def test_ci_requires_the_exact_completed_success(result, state, tmp_path):
     goal = {"workspace": str(tmp_path), "checks": [WINDOWS]}
     rows = asyncio.run(evaluate_checks(goal, lambda: tmp_path, AsyncMock(return_value=result)))
     assert rows[0]["state"] == state
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a Windows check may run in cmd or PowerShell")
+@pytest.mark.parametrize("command,state", [
+    ("false; echo done", "failed"),
+    ("false\necho done", "failed"),
+    ("OUT=$(false); echo $OUT", "failed"),
+    ("check() { false; echo inside; }; check", "failed"),
+    ("false | cat; echo done", "failed"),
+    ("false && echo done", "failed"),
+    ("true; echo done", "passed"),
+    ("false || true; echo done", "passed"),
+    ("if false; then echo a; fi; echo done", "passed"),
+    ("cat <<END; echo done # note\nbody\nEND", "passed"),
+    # A background job reports its result only to a wait that names it.
+    ("false & wait $!; echo done", "failed"),
+])
+def test_a_command_check_fails_when_any_step_fails_unless_the_command_allows_it(tmp_path, command, state):
+    async def scenario():
+        registry = ToolRegistry()
+        sandbox = LocalSandbox(workdir=str(tmp_path), timeout=4)
+        register_code_tools(registry, sandbox)
+        try:
+            [row] = await evaluate_checks({"workspace": str(tmp_path), "checks": [{"type": "command", "command": command}]},
+                                          lambda: tmp_path, registry.execute)
+        finally:
+            await sandbox.close()
+        assert (row["state"], row["check"]["command"]) == (state, command)
+    asyncio.run(scenario())
+
+
+def test_a_single_command_check_runs_exactly_as_written(tmp_path):
+    execute = AsyncMock(return_value=shell_result("ok"))
+    goal = {"workspace": str(tmp_path), "checks": [{"type": "command", "command": "python -m pytest -q"}]}
+    asyncio.run(evaluate_checks(goal, lambda: tmp_path, execute))
+    assert execute.await_args.args[1]["command"] == "python -m pytest -q"
 
 
 def test_real_failed_tests_require_repair_and_wrong_workspace_never_executes(tmp_path):

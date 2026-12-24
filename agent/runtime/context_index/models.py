@@ -162,6 +162,8 @@ class ContextIndexTrace:
     rendered_tokens: int = 0
     opened_tokens: int = 0
     submitted: bool = False
+    # Whether the turn's latest request still carried the index; None before any request.
+    in_last_request: bool | None = None
     semantic_status: dict[str, str] = field(default_factory=dict)
     semantic_errors: dict[str, str] = field(default_factory=dict)
     source_stages: dict[str, tuple[RetrievalStage, ...]] = field(default_factory=dict)

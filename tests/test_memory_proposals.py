@@ -5,7 +5,12 @@ import json
 import logging
 import os
 import random
+import sqlite3
+import subprocess
+import sys
+import threading
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -341,6 +346,26 @@ def test_proposals_need_the_users_own_words_and_never_keep_secrets(tmp_path):
     ]})
     result = _run(store, archive, model)
     assert [item["summary"] for item in result.proposed] == ["Uses pnpm"]
+
+
+def test_credentials_are_hidden_from_the_review_model_and_saved_evidence(tmp_path):
+    key = "sk-ant-api03-" + "Ab1" * 20
+    filler = "x" * (memory_proposals._ASSISTANT_CHARS - 30)
+    store, archive, ids, _ = _world(tmp_path, [
+        ("typed", "user", f"I always deploy from Singapore. The key is {key}"),
+        ("lines", "user", "My settings:\nDEPLOY_PASSWORD=correct-horse-battery\nRegion is Singapore"),
+        ("cut", "assistant", f"{filler} {key}"),
+        ("more", "user", "Please remember that"), ("last", "user", "Thanks"),
+    ])
+    model = ScriptedModel({"proposals": [{"action": "remember", "kind": "user_fact", "scope": "global",
+                                          "summary": "The user deploys from Singapore", "evidence": [ids["typed"]]}]})
+    _run(store, archive, model, force=True)
+    request = json.dumps(model.requests, ensure_ascii=False)
+    assert "I always deploy from Singapore" in request and "Region is Singapore" in request
+    assert "Ab1Ab1" not in request and "correct-horse-battery" not in request
+    [proposal] = store.record_store.proposals()
+    saved = json.dumps(proposal, ensure_ascii=False)
+    assert "I always deploy from Singapore" in saved and "Ab1Ab1" not in saved
 
 
 def test_an_unreadable_reply_or_a_missing_key_reviews_the_same_messages_again(tmp_path):
@@ -966,3 +991,600 @@ def test_review_selection_stays_bounded_at_a_thousand_memories_and_400_messages(
     assert [event.message for event in caplog.records if event.name == memory_proposals.__name__] == [
         "Memory consolidation selection: selected=80 relevant=40 active=1000",
     ]
+
+
+def _queue(store, *, evidence=None, **payload):
+    if payload["action"] == "remember":
+        payload = {"scope": "global", "kind": "preference", "summary": payload["content"], **payload}
+    if evidence is None:
+        evidence = [{"session": "s", "message_id": 1, "at": datetime.now(timezone.utc).isoformat()}]
+    [pid] = store.record_store.add_proposals([(payload, evidence)], model="scripted")
+    return next(p for p in store.record_store.proposals() if p["id"] == pid)
+
+
+@pytest.mark.parametrize("write", ["remember", "revise", "set_standing"])
+def test_atomic_accept_interrupted_after_write(tmp_path, write):
+    store = MemoryStore(tmp_path / "memory.db")
+    if write == "remember":
+        proposal = _queue(store, action="remember", content="pnpm")
+    else:
+        old, _ = store.remember(kind="preference", summary="yarn")
+        proposal = _queue(store, action="revise", memory_id=old.record_id, content="pnpm",
+                          **({"standing": "notes"} if write == "set_standing" else {}))
+    before = store.record_store.list_records()
+    child = """
+import os
+import sys
+from agent.runtime.memory import MemoryStore
+from agent.runtime.memory_proposals import accept_proposal
+
+store = MemoryStore(sys.argv[1])
+write = getattr(store, sys.argv[2])
+def interrupted(*args, **kwargs):
+    write(*args, **kwargs)
+    [record] = store.record_store.list_records(status="active")
+    assert record.content == "pnpm"
+    if sys.argv[2] == "set_standing":
+        assert record.metadata["standing"] == "notes"
+    os._exit(63)
+
+setattr(store, sys.argv[2], interrupted)
+accept_proposal(store, store.record_store.proposals()[0])
+"""
+    process = subprocess.run([sys.executable, "-c", child, str(store.path), write],
+                             cwd=Path(__file__).resolve().parents[1], timeout=20)
+    assert process.returncode == 63
+    reopened = MemoryStore(store.path)
+    assert reopened.record_store.list_records() == before
+    assert reopened.record_store.proposals() == [proposal]
+    assert reopened.record_store.proposals(status="dismissed") == []
+    memory_proposals.accept_proposal(reopened, proposal)
+    final = MemoryStore(store.path).record_store
+    [saved] = final.list_records(status="active")
+    assert saved.content == "pnpm"
+    assert saved.metadata.get("standing") == ("notes" if write == "set_standing" else None)
+    assert final.proposals() == []
+    assert [p["id"] for p in final.proposals(status="accepted")] == [proposal["id"]]
+
+
+@pytest.mark.parametrize("other_action", ["accept", "dismiss", "accept_then_correct"])
+def test_atomic_accept_stale_list_cannot_overwrite_another_window(tmp_path, other_action):
+    first = MemoryStore(tmp_path / "memory.db")
+    second = MemoryStore(first.path)
+    item = _queue(first, action="remember", content="pnpm")
+    [stale] = second.record_store.proposals()
+    command = "dismiss" if other_action == "dismiss" else "accept"
+    assert not execute_memory_command(first, [command, "all"], session_id="s")[1]
+    if other_action == "accept_then_correct":
+        [saved] = first.record_store.list_records()
+        assert not execute_memory_command(first, ["correct", saved.record_id, "bun"], session_id="s")[1]
+    before = first.record_store.list_records()
+    notices = []
+    second.on_change = notices.append
+    reply = memory_proposals.accept_proposal(second, stale)
+    assert MemoryStore(first.path).record_store.list_records() == before
+    assert not notices
+    assert reply == f"P{item['id']} was already decided."
+
+
+def test_atomic_dismiss_lists_only_the_decisions_it_won(tmp_path, monkeypatch):
+    store = MemoryStore(tmp_path / "memory.db")
+    other = MemoryStore(store.path)
+    p = _queue(store, action="remember", content="indigo")
+    q = _queue(store, action="remember", content="cobalt")
+    stale = store.record_store.proposals()
+    memory_proposals.accept_proposal(other, p)
+    monkeypatch.setattr(store.record_store, "proposals", lambda: stale)
+    out, err = execute_memory_command(store, ["dismiss", "all"], session_id="s")
+    assert not err
+    assert out.splitlines() == [f"Dismissed P{q['id']}.", f"P{p['id']} was already decided."]
+    assert [r["id"] for r in other.record_store.proposals(status="dismissed")] == [q["id"]]
+    assert [r["id"] for r in other.record_store.proposals(status="accepted")] == [p["id"]]
+
+
+def test_atomic_accept_commit_error_drops_notifications(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    item = _queue(store, action="remember", content="pnpm", standing="notes")
+    notices = []
+    store.on_change = notices.append
+    # The constraint is deferred so the write succeeds and COMMIT itself fails.
+    with store.record_store.core_transaction() as db:
+        db.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+        db.execute("CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)")
+        db.execute("CREATE TRIGGER fail_commit AFTER UPDATE OF status ON memory_proposals "
+                   "BEGIN INSERT INTO child VALUES(1); END")
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        memory_proposals.accept_proposal(store, item)
+    assert notices == []
+    reopened = MemoryStore(store.path).record_store
+    assert reopened.list_records() == []
+    assert reopened.proposals() == [item]
+    with store.record_store.core_transaction() as db:
+        db.execute("DROP TRIGGER fail_commit")
+    memory_proposals.accept_proposal(store, item)
+    assert [n["event"] for n in notices] == ["saved", "standing"]
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_atomic_accept_preserves_revision_and_standing_notices(tmp_path, monkeypatch, full):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="yarn")
+    if full:
+        monkeypatch.setattr("agent.runtime.memory.STANDING_SECTION_CHARS", 1)
+    proposal = _queue(store, action="revise", memory_id=old.record_id, content="pnpm", standing="notes")
+    notices = []
+    store.on_change = notices.append
+    result = memory_proposals.accept_proposal(store, proposal)
+    repo = MemoryStore(store.path).record_store
+    [new] = repo.list_records(status="active")
+    assert repo.get(old.record_id).status == "superseded"
+    assert new.content == "pnpm" and new.supersedes_id == old.record_id
+    assert new.metadata.get("standing") == (None if full else "notes")
+    assert [p["id"] for p in repo.proposals(status="accepted")] == [proposal["id"]]
+    shared = dict(memory_id=new.record_id, summary="pnpm", kind="preference", scope="global", origin="consolidation")
+    expected = [dict(shared, event="revised", previous_id=old.record_id)]
+    if not full:
+        expected.append(dict(shared, event="standing", standing="notes", previous_standing=""))
+    assert notices == expected
+    suffix = " (saved without standing: the standing section is full)" if full else ""
+    assert result == f"Revised #{old.record_id[:8]} as #{new.record_id[:8]}: pnpm{suffix}"
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_atomic_direct_connection_waits_for_owner(tmp_path, rollback):
+    repo = MemoryStore(tmp_path / "memory.db").record_store
+    attempting = threading.Event()
+    acquired = threading.Event()
+    observed = []
+
+    def read():
+        attempting.set()
+        with repo._connection() as db:
+            acquired.set()
+            observed.extend(row[0] for row in db.execute("SELECT content FROM memory_records"))
+
+    reader = threading.Thread(target=read, daemon=True)
+    try:
+        with repo.transaction():
+            repo.add(kind="preference", content="pnpm")
+            reader.start()
+            assert attempting.wait(timeout=5)
+            assert not acquired.wait(timeout=0.2)
+            if rollback:
+                raise RuntimeError("roll back this write")
+    except RuntimeError as exc:
+        assert rollback and str(exc) == "roll back this write"
+    reader.join(timeout=5)
+    assert not reader.is_alive() and acquired.is_set()
+    assert observed == ([] if rollback else ["pnpm"])
+
+
+def _conflict_notice(pid, record, content):
+    return (f"P{pid} was not applied: #{record.record_id[:8]} has the same summary with different text.\n"
+            f"  saved: {record.content}\n  proposed: {content}\n"
+            f"P{pid} now proposes this revision. Accept it to replace the saved text, or dismiss it.")
+
+
+@pytest.mark.parametrize("decision", ["accept", "dismiss"])
+def test_accept_conflict_becomes_a_pending_revision(tmp_path, decision):
+    store = MemoryStore(tmp_path / "memory.db")
+    item = _queue(store, action="remember", content="用 pnpm", summary="包管理器", standing="notes",
+                  reason="用户要求", workspace_key="")
+    old, _ = store.remember(kind="preference", summary="包管理器", content="用 yarn")
+    notices = []
+    store.on_change = notices.append
+    assert execute_memory_command(store, ["accept", "1"], session_id="s") == (
+        _conflict_notice(item["id"], old, "用 pnpm"), "")
+    assert not notices
+    store = MemoryStore(store.path)
+    assert store.record_store.list_records() == [old]
+    assert store.record_store.proposals() == [
+        {**{k: v for k, v in item.items() if k not in ("kind", "scope", "workspace_key")},
+         "action": "revise", "memory_id": old.record_id, "previous": old.content}]
+    out, err = execute_memory_command(store, [decision, "1"], session_id="s")
+    assert not err
+    repo = MemoryStore(store.path).record_store
+    assert repo.proposals() == []
+    if decision == "accept":
+        [new] = repo.list_records(status="active")
+        assert new.content == "用 pnpm" and new.metadata["standing"] == "notes"
+        assert new.supersedes_id == old.record_id and repo.get(old.record_id).status == "superseded"
+        assert out == f"Revised #{old.record_id[:8]} as #{new.record_id[:8]}: 包管理器"
+    else:
+        assert out == "Dismissed P1." and repo.list_records() == [old]
+
+
+@pytest.mark.parametrize("standing", [None, "notes"])
+def test_accept_existing_body_reports_actual_summary_and_applies_group(tmp_path, standing):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="当前工具", content="用 Yarn")
+    item = _queue(store, action="remember", content="用  yarn", summary="包管理器",
+                  **({"standing": standing} if standing else {}))
+    assert memory_proposals.accept_proposal(store, item) == f"Already saved as #{old.record_id[:8]}: 当前工具"
+    repo = MemoryStore(store.path).record_store
+    [current] = repo.list_records()
+    assert current.record_id == old.record_id and current.metadata.get("standing") == standing
+    assert [p["id"] for p in repo.proposals(status="accepted")] == [item["id"]]
+
+
+def test_accept_conflict_respects_save_scope_and_competing_revision(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    original = {}
+    for project in ("A", "B", ""):
+        scope = "project" if project else "global"
+        original[project], _ = store.remember(kind="preference", scope=scope, workspace_key=project,
+                                              summary="包管理器", content=f"{project} 用 yarn")
+    target = original["A"]
+    other = _queue(store, action="revise", memory_id=target.record_id, content="用 bun")
+    item = _queue(store, action="remember", summary="包管理器", content="用 pnpm", scope="project", workspace_key="A")
+    assert memory_proposals.accept_proposal(store, item) == _conflict_notice(item["id"], target, "用 pnpm")
+    [_, revision] = store.record_store.proposals()
+    assert revision["memory_id"] == target.record_id
+    memory_proposals.accept_proposal(store, other)
+    assert memory_proposals.accept_proposal(store, revision) == (
+        f"P{item['id']} was dismissed: #{target.record_id[:8]} changed after it was proposed.")
+    repo = MemoryStore(store.path).record_store
+    assert repo.get(original["B"].record_id) == original["B"] and repo.get(original[""].record_id) == original[""]
+    assert {r.content for r in repo.list_records(status="active")} == {"用 bun", "B 用 yarn", "用 yarn"}
+
+
+def test_accept_conflict_is_reported_as_waiting_in_auto_mode(tmp_path):
+    store, archive, ids, _ = _world(tmp_path, CHAT)
+    notices = []
+    model = ScriptedModel({"proposals": [{"action": "remember", "kind": "preference", "summary": "包管理器",
+                                         "content": "用 pnpm", "evidence": [ids["u1"]]}]})
+
+    async def race(*args, **kwargs):
+        result = await consolidate(*args, **kwargs)
+        MemoryStore(store.path).remember(kind="preference", summary="包管理器", content="用 yarn")
+        return result
+
+    scheduler = ConsolidationScheduler(store, archive, lambda: (model, "scripted"), mode="auto",
+                                       notify=notices.append, run=race)
+
+    async def review():
+        scheduler.request()
+        scheduler.tick(busy=False)
+        await scheduler.task
+
+    asyncio.run(review())
+    [current] = MemoryStore(store.path).record_store.list_records()
+    assert current.content == "用 yarn"
+    [item] = store.record_store.proposals()
+    assert item["action"] == "revise" and item["memory_id"] == current.record_id
+    assert notices[0] == {"type": "memory_notice", "event": "proposed", "count": 1, "summary": "包管理器"}
+    assert notices[1]["pending"] == 1 and notices[1]["proposals"][0]["action"] == "revise"
+
+
+def test_accept_all_reports_saved_existing_and_conflicting_rows(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="包管理器", content="用 yarn")
+    _queue(store, action="remember", content="默认用中文")
+    _queue(store, action="remember", content="用 yarn")
+    conflict = _queue(store, action="remember", content="用 pnpm", summary="包管理器")
+    reply, error = execute_memory_command(store, ["accept", "all"], session_id="s")
+    repo = MemoryStore(store.path).record_store
+    saved = {r.content: r.record_id[:8] for r in repo.list_records()}
+    assert not error and set(saved) == {"默认用中文", "用 yarn"}
+    assert reply == "\n".join([f"Saved #{saved['默认用中文']}: 默认用中文", f"Already saved as #{saved['用 yarn']}: 包管理器",
+                               _conflict_notice(conflict["id"], old, "用 pnpm")])
+    assert [p["id"] for p in repo.proposals(status="accepted")] == [1, 2]
+    assert [p["id"] for p in repo.proposals()] == [3]
+
+
+def _csv_proposal(mid, **fields):
+    return {"action": "remember", "kind": "preference", "summary": "导出用 CSV", "evidence": [mid], **fields}
+
+
+def _batch_request(store, messages):
+    selected = memory_proposals.reviewed_memories(store, messages)
+    return memory_proposals.build_request(selected, messages, store)
+
+
+def _archived(mid, at, text="导出用 CSV", workspace="repo-a", role="user"):
+    return memory_proposals.ArchiveMessage(mid, "s", role, text, at.timestamp(), workspace)
+
+
+def _review_counts(store):
+    with store.record_store.core_transaction(write=False) as db:
+        return dict(db.execute("SELECT metric, sum(total) FROM memory_review_counts GROUP BY metric"))
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["review", "auto"])
+@pytest.mark.parametrize("change", ["forget", "correct", "unchanged"])
+def test_retired_foreground_fact_is_not_recreated(tmp_path, monkeypatch, automatic, change):
+    from agent.runtime.session_recall import hide_turn_messages, restore_turn_messages, turn_messages
+    from agent.runtime.tools.memory import register_memory_tools
+    from agent.runtime.tools.registry import ToolRegistry
+
+    text = "导出用 CSV"
+    store, archive, ids, changes = _world(tmp_path, [("csv", "user", text), *CHAT])
+    monkeypatch.setenv("ASTRA_SESSION_RECALL_DB", str(archive))
+    tools = ToolRegistry()
+    register_memory_tools(tools, store, session_id=lambda: "chat-1",
+                          messages=lambda: [{"role": "user", "content": text}])
+    recall = SessionRecall(archive)
+    recall.init_db()
+    token = hide_turn_messages(turn_messages(recall, ids["csv"]))
+    try:
+        result = asyncio.run(tools.execute("memory", dict(action="remember", kind="preference", summary=text)))
+        assert not result["error"]
+    finally:
+        restore_turn_messages(token)
+        recall.close()
+    [old] = store.record_store.list_records()
+    assert old.source_message_id == f"turn-archive:{ids['csv']}"
+    if change != "unchanged":
+        args = [change, old.record_id] + (["导出用 JSONL"] if change == "correct" else [])
+        assert not execute_memory_command(store, args, session_id="chat-1")[1]
+    before = store.record_store.list_records()
+    changes.clear()
+    model = ScriptedModel({"proposals": [_csv_proposal(ids["csv"])]})
+    if automatic:
+        _run_auto(store, archive, model)
+    else:
+        _run(store, archive, model)
+    assert len(model.requests) == 1
+    reopened = MemoryStore(store.path).record_store
+    assert reopened.proposals() == [] and reopened.list_records() == before and changes == []
+    counts = _review_counts(store)
+    assert counts.get("retired", 0) == int(change != "unchanged")
+    assert counts.get("duplicates", 0) == int(change == "unchanged")
+    assert counts.get("filtered", 0) == 0
+
+
+@pytest.mark.parametrize("change", ["forget", "revise", "move"])
+def test_retired_fact_is_rechecked_when_accepting_stale_proposal(tmp_path, change):
+    store = MemoryStore(tmp_path / "memory.db")
+    item = _queue(store, action="remember", content="导出用 c.s.v！", summary="旧导出格式")
+    old, _ = store.remember(kind="preference", summary="导出用 CSV")
+    other = MemoryStore(store.path)
+    if change == "forget":
+        assert other.forget_record(old.record_id)
+    else:
+        scope = {"scope": "project", "workspace_key": "A"} if change == "move" else {}
+        current = other.revise(old.record_id, content="导出用 JSONL", **scope)
+    before = other.record_store.list_records()
+    day = memory_proposals.local_date(other.record_store.get(old.record_id).valid_until)
+    status = "forgotten" if change == "forget" else "changed"
+    suffix = f", after the message it is based on (now #{current.record_id[:8]})" if change == "revise" else ""
+    assert execute_memory_command(store, ["accept", str(item["id"])], session_id="s") == (
+        f"P{item['id']} was dismissed: this was {status} on {day}{suffix}.", "")
+    repo = MemoryStore(store.path).record_store
+    assert repo.list_records() == before and not repo.proposals()
+    assert [r["id"] for r in repo.proposals(status="dismissed")] == [item["id"]]
+
+
+def test_retired_same_day_uses_latest_evidence_and_inclusive_cutoff(tmp_path, monkeypatch):
+    store = MemoryStore(tmp_path / "memory.db")
+    ten = (datetime.now(timezone.utc) - timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+    noon = ten + timedelta(hours=2)
+    monkeypatch.setattr("agent.runtime.memory_records._now", noon.isoformat)
+    messages = [_archived(10, ten - timedelta(hours=1)), _archived(11, ten, "改用 JSONL"),
+                _archived(12, ten + timedelta(hours=1), "改回 CSV")]
+    old, _ = store.remember(kind="preference", summary="导出用 CSV")
+    edit = _queue(store, action="revise", memory_id=old.record_id, content="改用 JSONL",
+                  evidence=[{"session": "s", "message_id": 11, "at": ten.isoformat()}])
+    memory_proposals.accept_proposal(store, edit, automatic=True)
+    current, = store.record_store.list_records(status="active")
+    assert datetime.fromisoformat(current.created_at) == noon
+    request = _batch_request(store, messages)
+    assert json.loads(request[-1]["content"])["retired_memories"] == [
+        {"id": old.record_id[:8], "scope": "global", "project": "", "summary": "导出用 CSV",
+         "ended": "revised", "through": 11, "now": "改用 JSONL"}]
+    assert 'and "now", when given, is the memory that replaced it.' in request[0]["content"]
+    for mid in (10, 11):
+        assert memory_proposals.parse_proposals(
+            json.dumps({"proposals": [_csv_proposal(mid)]}), {}, messages, store) == []
+    parsed = memory_proposals.parse_proposals(
+        json.dumps({"proposals": [_csv_proposal(12, evidence=[12, 10])]}), {}, messages, store)
+    [pid] = store.record_store.add_proposals(parsed, model="fixture")
+    assert execute_memory_command(store, ["accept", str(pid)], session_id="s")[0].startswith("Saved #")
+    saved, = [r for r in store.record_store.list_records(status="active") if r.content == "导出用 CSV"]
+    assert saved.last_confirmed_at == messages[2].at.isoformat()
+
+
+def test_retired_matching_is_exact_and_does_not_block_other_facts_or_projects(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    then = datetime(2026, 1, 12, tzinfo=timezone.utc)
+    messages = [_archived(1, then, "导出用 CSV，纸张用 A4", "/synthetic/A"),
+                _archived(2, then, "导出用 CSV", "/synthetic/B")]
+    record, _ = store.remember(kind="preference", scope="project", workspace_key="/synthetic/A",
+                               summary="导出工具", content="导出用 CSV", source_message_id="archive:1")
+    store.forget_record(record.record_id)
+    long, _ = store.remember(kind="preference", summary="导出用 CSV 并保留原文件")
+    store.revise(long.record_id, content="导出用 JSONL")
+    request = _batch_request(store, messages)
+    rows = json.loads(request[-1]["content"])["retired_memories"]
+    assert [(r["summary"], r["project"]) for r in rows] == [("导出用 CSV 并保留原文件", ""), ("导出工具", "A")]
+    assert "/synthetic/" not in str(request)
+    reply = {"proposals": [
+        _csv_proposal(1, scope="project", summary="导出用c s v。"),
+        _csv_proposal(1, scope="project", summary="纸张用 A4"),
+        _csv_proposal(2, scope="project"),
+        _csv_proposal(1),
+    ]}
+    parsed = memory_proposals.parse_proposals(json.dumps(reply), {}, messages, store)
+    assert [(row["summary"], row["workspace_key"]) for row, _ in parsed] == [
+        ("纸张用 A4", "/synthetic/A"), ("导出用 CSV", "/synthetic/B"), ("导出用 CSV", "")]
+    store.record_store.add_proposals(parsed, model="fixture")
+    output, error = execute_memory_command(store, ["accept", "all"], session_id="s")
+    assert not error and output.count("Saved #") == 3
+
+
+@pytest.mark.parametrize("source", ["archive:1", "turn-archive:1", "archive:99", ""])
+def test_retired_forgotten_chain_never_resends_unrelated_text(tmp_path, source):
+    store = MemoryStore(tmp_path / "memory.db")
+    included = source in {"archive:1", "turn-archive:1"}
+    old, _ = store.remember(kind="user_fact", summary="海蓝色", source_message_id=source)
+    new = store.revise(old.record_id, content="藏青色", source_message_id="archive:88")
+    store.forget_record(new.record_id)
+    msg = _archived(1, datetime.now(timezone.utc) - timedelta(hours=1), "海蓝色" if included else "无关消息")
+    request = _batch_request(store, [msg])
+    body = json.loads(request[-1]["content"])
+    assert "藏青色" not in str(request) and new.record_id[:8] not in str(request)
+    if included:
+        assert body["retired_memories"] == [
+            {"id": old.record_id[:8], "scope": "global", "project": "", "summary": "海蓝色",
+             "ended": "forgotten", "through": 1}]
+    else:
+        assert "retired_memories" not in body and "海蓝色" not in str(request)
+
+
+@pytest.mark.parametrize("case", ["B", "A+B", "expired", "pinned", "conflict"])
+def test_retired_last_version_visibility(tmp_path, case):
+    store = MemoryStore(tmp_path / "memory.db")
+    first, _ = store.remember(kind="preference", summary="导出用 CSV")
+    mid = store.revise(first.record_id, content="过渡格式", scope="project", workspace_key="/synthetic/A")
+    last = store.revise(mid.record_id, content="甲项目专用格式")
+    if case == "expired":
+        with store.record_store.core_transaction() as db:
+            db.execute("UPDATE memory_records SET status='expired' WHERE id=?", (last.record_id,))
+    if case in ("pinned", "conflict"):
+        extra = {"pinned": True} if case == "pinned" else {"conflict_state": "pending"}
+        store.record_store.update_metadata(last.record_id, {**last.metadata, **extra})
+    before = datetime.now(timezone.utc) - timedelta(hours=1)
+    messages = [_archived(1, before, workspace="/synthetic/B"),
+                _archived(2, before, "另一项目", "/synthetic/A", "assistant" if case == "B" else "user")]
+    request = _batch_request(store, messages)
+    rows = json.loads(request[-1]["content"])["retired_memories"]
+    row, = [r for r in rows if r["id"] == first.record_id[:8]]
+    expected = {"id": first.record_id[:8], "scope": "global", "project": "", "summary": "导出用 CSV",
+                "ended": "revised", "through": 2}
+    if case == "A+B":
+        expected["now"] = "甲项目专用格式"
+    else:
+        assert "甲项目专用格式" not in str(request) and last.record_id[:8] not in str(request)
+    assert row == expected
+    if case == "B":
+        assert rows == [expected] and "过渡格式" not in str(request)
+
+
+def test_retired_prompt_limit_does_not_limit_rejection(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    start = datetime.now(timezone.utc) - timedelta(days=1)
+    for i in range(42):
+        old, _ = store.remember(kind="preference", summary=f"旧设置 {i}")
+        store.revise(old.record_id, content=f"新设置 {i}", previous_valid_until=(start + timedelta(seconds=i)).isoformat())
+    messages = [_archived(1, start, "旧设置 1")]
+    rows = json.loads(_batch_request(store, messages)[-1]["content"])["retired_memories"]
+    assert [r["summary"] for r in rows] == [f"旧设置 {i}" for i in range(41, 1, -1)]
+    assert memory_proposals.parse_proposals(
+        json.dumps({"proposals": [_csv_proposal(1, summary="旧设置 1")]}), {}, messages, store) == []
+
+
+def test_retired_text_saved_before_todays_checks_is_masked_and_does_not_stop_the_review(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    key = "sk-" + "a1B2c3D4" * 6
+    old, _ = store.remember(kind="preference", summary="old")
+    new = store.revise(old.record_id, content="new")
+    with store.record_store.core_transaction() as db:
+        for record, text in ((old, f"以前用 {key}"), (new, f"现在用 {key}")):
+            db.execute("UPDATE memory_records SET content=?, metadata_json=json_set(metadata_json,'$.summary',?) WHERE id=?",
+                       (text, text, record.record_id))
+    messages = [_archived(1, datetime.now(timezone.utc) - timedelta(hours=1))]
+    [row] = json.loads(_batch_request(store, messages)[-1]["content"])["retired_memories"]
+    assert key not in json.dumps(row) and row["summary"].startswith("以前用") and row["now"].startswith("现在用")
+
+
+def test_retired_empty_batch_keeps_existing_request(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    msg = _archived(8, datetime.now(timezone.utc), "普通消息")
+    assert _batch_request(store, [msg]) == [
+        {"role": "system", "content": memory_proposals._INSTRUCTIONS},
+        {"role": "user", "content": json.dumps({
+            "saved_memories": [],
+            "messages": [{"id": 8, "date": msg.date, "role": "user", "project": "repo-a", "text": "普通消息"}],
+        }, ensure_ascii=False)},
+    ]
+
+
+def test_retired_visible_records_follow_batch_time_and_origin_rules(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    at = datetime.now(timezone.utc) - timedelta(hours=2)
+    for name, metadata in (("pinned", {"origin": "memory_tool", "pinned": True}), ("imported", {})):
+        old = store.add_record(kind="preference", content=name, metadata=metadata)
+        store.supersede_record(old.record_id, content="current " + name)
+    old, _ = store.remember(kind="preference", summary="已失效")
+    store.revise(old.record_id, content="现状", previous_valid_until=at.isoformat())
+    request = _batch_request(store, [_archived(1, at - timedelta(hours=1), role="assistant"), _archived(2, at)])
+    assert "retired_memories" not in json.loads(request[-1]["content"])
+    # Even when it is outside the prompt window, equality at the cutoff still rejects an old claim.
+    reply = {"proposals": [_csv_proposal(2, summary="已失效")]}
+    assert memory_proposals.parse_proposals(json.dumps(reply), {}, [_archived(2, at)], store) == []
+
+
+def test_retired_reconfirmed_fact_still_uses_active_match_first(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    item = _queue(store, action="remember", content="导出用 CSV")
+    old, _ = store.remember(kind="preference", summary="导出用 CSV")
+    store.forget_record(old.record_id)
+    current, _ = store.remember(kind="preference", summary="导出用 CSV")
+    assert memory_proposals.accept_proposal(store, item) == f"Already saved as #{current.record_id[:8]}: 导出用 CSV"
+    msg = _archived(1, datetime.now(timezone.utc) - timedelta(hours=1))
+    counts = Counter()
+    assert memory_proposals.parse_proposals(json.dumps({"proposals": [_csv_proposal(1)]}),
+                                             {}, [msg], store, counts=counts) == []
+    assert counts["duplicates"] == 1 and counts["retired"] == 0
+
+
+def test_retired_no_legacy_date_keeps_acceptance_time_fallback(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db")
+    old, _ = store.remember(kind="preference", summary="导出用 CSV")
+    store.forget_record(old.record_id)
+    item = _queue(store, action="remember", content=old.content, evidence=[{"message_id": 999}])
+    result = memory_proposals.accept_proposal(store, item, archive=tmp_path / "missing.db")
+    [current] = MemoryStore(store.path).record_store.list_records(status="active")
+    assert current.content == old.content
+    assert result == f"Saved #{current.record_id[:8]}: 导出用 CSV"
+
+
+@pytest.mark.parametrize("ending", ["更正，改用 JSONL。", "以上决定没有生效。", "这是我引用客户的话。"],
+                         ids=["correction", "negation", "quote"])
+@pytest.mark.parametrize("length", [1199, 1200, 1201, 4000, 4001])
+def test_long_review_user_message_bounds(tmp_path, ending, length):
+    raw = "导出用 CSV。\n\t " + "甲" * (length - len("导出用 CSV。 ") - len(ending)) + ending
+    normalized = " ".join(raw.split())
+    assert len(normalized) == length
+    store, archive, ids, _ = _world(tmp_path, [("long", "user", raw), ("assistant", "assistant", "乙" * 401)])
+    model = ScriptedModel({"proposals": []})
+    assert not _run(store, archive, model, force=True).skipped
+    [request] = model.requests
+    user, assistant = json.loads(request[-1]["content"])["messages"]
+    assert user["id"] == ids["long"] and user["text"] == normalized[:4000]
+    if length > 4000:
+        assert user["cut"] is True
+        assert ('A message with "cut": true goes on after the text shown. '
+                'Do not save from it anything its missing end could change.') in request[0]["content"]
+    else:
+        assert "cut" not in user
+    assert assistant["text"] == "乙" * 400 and "cut" not in assistant
+
+
+def test_long_review_thirteen_messages_cross_the_batch_boundary(tmp_path):
+    lines = [(i, "user", f"{i:02}" + "段" * 1795 + "已撤销") for i in range(13)]
+    store, archive, ids, _ = _world(tmp_path, lines)
+    model = ScriptedModel({"proposals": []})
+    for start, stop in ((0, 8), (8, 13)):
+        result = _run(store, archive, model)
+        assert not result.skipped and result.more == (stop < 13)
+        batch = json.loads(model.requests[-1][-1]["content"])["messages"]
+        assert [(m["id"], m["text"]) for m in batch] == [(ids[i], text) for i, _, text in lines[start:stop]]
+        assert store.record_store.meta("consolidation_through") == str(ids[stop - 1])
+    assert len(model.requests) == 2 and not store.record_store.proposals()
+
+
+def test_long_review_prioritizes_prefix_matches_before_new_tail_matches(tmp_path):
+    text = "teal nebula " + "甲" * 1700 + " lunar amber cobalt pepper"
+    store, archive, _, _ = _world(tmp_path, [("long", "user", text)])
+    standing, _ = store.remember(kind="preference", summary="Standing convention", standing="notes")
+    prefix = store.add_record(kind="observation", content="teal nebula jet canyon")
+    tails = [store.add_record(kind="observation", content=f"lunar amber cobalt pepper item{i}") for i in range(41)]
+    _newer_memories(store, 86)
+    model = ScriptedModel({"proposals": []})
+    _run(store, archive, model, force=True)
+    selected = [m["id"] for m in _saved_memories_in(model)]
+    assert len(selected) == 80
+    assert selected[:2] == [standing.record_id[:8], prefix.record_id[:8]]
+    assert set(selected[2:41]) <= {r.record_id[:8] for r in tails}
+    assert len(set(selected) & {r.record_id[:8] for r in tails}) == 39

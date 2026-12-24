@@ -1054,6 +1054,67 @@ def test_react_agent_stops_repeated_identical_tool_calls():
     run(scenario())
 
 
+def _scripted_tool_turn(cycle, tools, *, steps=40):
+    """Run one turn whose model keeps asking for the calls in ``cycle``, over and over."""
+    class CyclingLLM:
+        def __init__(self):
+            self.requests = 0
+
+        async def chat_stream(self, messages, tools=None):
+            self.requests += 1
+            if self.requests <= steps:
+                name, arguments = cycle[(self.requests - 1) % len(cycle)]
+                yield {"type": "tool_calls", "content": "", "reasoning_content": "", "usage": None,
+                       "calls": [{"id": f"call-{self.requests}", "name": name, "arguments": json.dumps(arguments)}]}
+            yield {"type": "done", "content": "", "usage": None}
+
+    async def scenario():
+        registry = ToolRegistry()
+        for name, fn in tools.items():
+            registry.register(ToolDef(name, name, {"type": "object"}, fn))
+        llm = CyclingLLM()
+        agent = ReActAgent("agent", llm, registry, max_iterations=60)
+        events = [event async for event in agent.reply_stream(Msg(content=[ContentBlock.text("loop")]))]
+        return llm.requests, events
+
+    return run(scenario())
+
+
+def test_a_loop_over_several_successful_calls_stops_and_says_so():
+    # No call directly repeats the one before it, and none fails, so only a count per call can end this.
+    ran = []
+
+    async def look(path: str):
+        ran.append(path)
+        return f"contents of {path}"
+
+    requests, events = _scripted_tool_turn([("look", {"path": p}) for p in ("a.py", "b.py", "c.py")], {"look": look})
+
+    assert {path: ran.count(path) for path in ("a.py", "b.py", "c.py")} == dict.fromkeys(
+        ("a.py", "b.py", "c.py"), REPEATED_CALLS_PER_TURN)
+    # Every executed call, the refused one, and the closing answer written without tools.
+    assert requests == len(ran) + 2
+    assert any(event.get("code") == "repeated_tool_call" for event in events)
+    assert any(event["type"] == "chunk" and "工具执行已安全停止" in event["content"] for event in events)
+
+
+@pytest.mark.parametrize("arguments,executed,most_requests", [
+    ({"count": 1}, REPEATED_CALLS_PER_TURN, REPEATED_CALLS_PER_TURN + 2),  # the service may come back
+    ({"cuont": 1}, 0, 3),  # this call can never work: asked, refused a second time, then the closing answer
+])
+def test_a_wrong_argument_is_not_repeated_as_if_it_were_a_passing_fault(arguments, executed, most_requests):
+    ran = []
+
+    async def flaky(count: int):
+        ran.append(count)
+        raise ConnectionError("the service did not answer")
+
+    requests, events = _scripted_tool_turn([("flaky", arguments)], {"flaky": flaky})
+
+    assert len(ran) == executed and requests <= most_requests
+    assert any(event["type"] == "error" for event in events)
+
+
 def test_session_path_rejects_directory_escape():
     try:
         sessions.session_path("../outside")

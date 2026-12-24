@@ -7,9 +7,11 @@ import hashlib
 import json
 import os
 import re
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from .shell_parse import ParserBudgetExceeded, inspect_shell
 from .workspace_file import open_regular_file, relative_file
 
 
@@ -79,10 +81,23 @@ def _artifact(root: Path, check: dict) -> tuple[str, str]:
         return "failed", f"Cannot verify this file ({type(exc).__name__})."
 
 
+def _command_source(command: str) -> str:
+    """Stop at the first failing step, as CI does: a later step's exit code would hide the failure."""
+    # A Windows check may run in cmd or PowerShell, where this line has another meaning.
+    if sys.platform == "win32":
+        return command
+    try:
+        if len(inspect_shell(command).commands) < 2:
+            return command  # Its exit code is already the one that counts.
+    except (ValueError, ParserBudgetExceeded):
+        pass
+    return f"set -e\n{command}"
+
+
 async def _shell(check: dict, execute: Callable[..., Awaitable[dict]]) -> tuple[str, str]:
     github = check["type"] == "github_job"
     command = (f"gh api --hostname github.com repos/{check['repo']}/actions/jobs/{check['id']}"
-               ' --jq "{id,head_sha,status,conclusion}"' if github else check["command"])
+               ' --jq "{id,head_sha,status,conclusion}"' if github else _command_source(check["command"]))
     result = await execute("execute_shell", {"command": command, "foreground_yield_ms": 0})
     execution = result.get("execution")
     if not isinstance(execution, dict):

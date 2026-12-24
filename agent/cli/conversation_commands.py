@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from agent.runtime.async_io import durable_io
-from agent.runtime.memory import CORE_SCOPES, MemoryStore
+from agent.runtime.memory import CORE_SCOPES, MemoryStore, current_workspace_key
 from agent.runtime.session_handoff import generate_handoff, save_handoff, _redact
 from agent.runtime.skill_curation import MAX_ITEMS, SkillCurator, format_curation
 from agent.runtime.skill_learning import LearnedSkills
@@ -149,7 +149,7 @@ def register_conversation_tools(agent: Any, *, sandbox=None, mcp_manager=None,
         elif core is not None:
             request = _core_remove_request(store, core["record_id"])
         else:
-            request = _forget_request(store, memory_id, old)
+            request = _forget_request(store, memory_id, old, current_workspace_key())
         if request is not None:
             request["arguments"] = arguments
         return request

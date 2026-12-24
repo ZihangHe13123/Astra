@@ -115,20 +115,31 @@ the original records, does not increase confidence for repetition, and does not
 promote temporary episodes into permanent facts. Existing memories are not
 rewritten on upgrade; use `/memory inspect`, `correct` and `forget` to review them.
 
-Memory consolidation reviews new conversations while Astra is idle and proposes
-changes. When the desktop or terminal app has
-had no turn for 10 minutes and you have sent at least four messages since the
-last review (at most every 30 minutes), the selected consolidation model reads those messages
-(your own in full, the assistant's shortened) with what memory already holds,
-and proposes up to five changes: remember a lasting fact or preference you
-stated, revise a memory a later statement changed, or forget one you withdrew.
-Each proposal quotes the message it rests on; only your own messages count as
-evidence, and secret-looking text is dropped. A review shows the model the global
-memories and those of the projects its messages came from. Each message and
-memory carries a project tag that holds only the project's folder name (home for
-your home folder), never its full path. The messages and memories themselves
-are sent as written. A project memory is revised or forgotten only on your
-messages from that project. A new project memory needs messages from one project
+Astra reviews new conversations while the desktop or terminal app is idle.
+A review can start after 10 minutes of inactivity if you have sent at least
+four messages since the last review. Reviews run at most once every 30 minutes.
+After normalizing whitespace, Astra sends the selected consolidation model up
+to 4,000 characters per user message and 400 per assistant reply. It marks
+truncated user messages. Each batch holds up to 16,000 characters of message
+text. Messages that do not fit wait for the next batch.
+
+The model compares the messages with saved memories and proposes up to five
+changes. It can suggest saving a lasting fact or preference, revising a memory
+that changed, or forgetting one you withdrew. Each suggestion includes an
+excerpt from your messages. Only your own messages count as evidence, and
+Astra filters out text that looks like a secret. Earlier conversations alone
+cannot justify restoring a fact you corrected or forgot. Astra blocks matching
+summaries or text in the same scope and relies on the model to recognize
+paraphrases. If a proposed memory has the same summary as a saved one but
+different text at acceptance time, Astra turns it into a revision and waits
+for your confirmation before replacing the saved text.
+
+A review shows the model global memories and those of the projects your
+messages came from. Each message and memory carries a project tag with only
+the folder name (home for your home folder), never its full path. Keys
+that Astra recognizes in messages are masked; the rest of the message and memory
+text is sent as written. Only your messages from a project
+can revise or remove its memories. A new project memory needs messages from one project
 and is never saved from a conversation outside any project. A fact counts as
 already saved only if a memory that applies where it would be saved says it.
 

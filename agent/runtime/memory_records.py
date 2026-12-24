@@ -215,24 +215,49 @@ class MemoryRecordRepository:
     def __init__(self, path: str | Path, lock: threading.RLock | None = None):
         self.path = Path(path)
         self._lock = lock or threading.RLock()
+        self._tx: sqlite3.Connection | None = None
         self.fts_enabled = False
         self._initialize()
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.create_function("memory_holds", 2, holds_at, deterministic=True)
-        db.execute("PRAGMA busy_timeout=10000")
-        db.execute("PRAGMA foreign_keys=ON")
-        try:
-            yield db
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+        # Even direct callers must wait for the owner before inspecting or borrowing _tx.
+        with self._lock:
+            if self._tx is not None:
+                db = self._tx
+                # SQLite resolves a repeated savepoint name to the innermost one.
+                db.execute("SAVEPOINT memory_operation")
+                try:
+                    yield db
+                except BaseException:
+                    if db.in_transaction:
+                        db.execute("ROLLBACK TO memory_operation")
+                        db.execute("RELEASE memory_operation")
+                    raise
+                else:
+                    db.execute("RELEASE memory_operation")
+                return
+            with closing(sqlite3.connect(self.path, timeout=10)) as db:
+                db.row_factory = sqlite3.Row
+                db.create_function("memory_holds", 2, holds_at, deterministic=True)
+                db.execute("PRAGMA busy_timeout=10000")
+                db.execute("PRAGMA foreign_keys=ON")
+                with db:
+                    yield db
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Serialize the decision and its memory operations on one connection."""
+        with self._lock:
+            previous = self._tx
+            try:
+                with self._connection() as db:
+                    if previous is None:
+                        db.execute("BEGIN IMMEDIATE")
+                        self._tx = db
+                    yield
+            finally:
+                self._tx = previous
 
     def _initialize(self) -> None:
         with self._lock, self._connection() as db:
@@ -528,7 +553,8 @@ class MemoryRecordRepository:
     def core_transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
         """Serialize core-file writes with migrations, including across backend instances."""
         with self._lock, self._connection() as db:
-            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
 
     @contextmanager
@@ -589,7 +615,8 @@ class MemoryRecordRepository:
     ) -> MemoryRecord:
         """Update an active record in place. A transform sees the latest committed metadata."""
         with self._lock, self._connection() as db:
-            db.execute("BEGIN IMMEDIATE")
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM memory_records WHERE id=? AND status='active' AND kind != 'page'", (record_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Active memory not found: {record_id}")
@@ -834,6 +861,17 @@ class MemoryRecordRepository:
     def count_review(self, day: date, source: str, counts: dict[str, int]) -> None:
         with self._lock, self._connection() as db:
             self._review_counts(db, day, source, counts)
+
+    def proposal_pending(self, proposal_id: int) -> bool:
+        with self._connection() as db:
+            return db.execute("SELECT 1 FROM memory_proposals WHERE id=? AND status='pending'",
+                              (proposal_id,)).fetchone() is not None
+
+    def update_pending_proposal(self, proposal_id: int, payload: dict[str, Any]) -> None:
+        """Retain the recorded evidence, model and decision state."""
+        with self._connection() as db:
+            db.execute("UPDATE memory_proposals SET payload_json=? WHERE id=? AND status='pending'",
+                       (json.dumps(payload, ensure_ascii=False), proposal_id))
 
     def decide_proposal(self, proposal_id: int, status: str, *, automatic: bool = False) -> bool:
         """Move a pending proposal to accepted or dismissed; False if it was not pending."""

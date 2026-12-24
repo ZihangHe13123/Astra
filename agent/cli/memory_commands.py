@@ -109,9 +109,15 @@ def _consolidation_command(
     if not args or not chosen:
         return "", f"Usage: /memory {action} <n|all>; see /memory proposals"
     if action == "dismiss":
+        dismissed, decided = [], []
         for item in chosen:
-            store.record_store.decide_proposal(item["id"], "dismissed")
-        return "Dismissed " + ", ".join(f"P{item['id']}" for item in chosen) + ".", ""
+            if store.record_store.decide_proposal(item["id"], "dismissed"):
+                dismissed.append(f"P{item['id']}")
+            else:
+                decided.append(f"P{item['id']} was already decided.")
+        if dismissed:
+            decided.insert(0, "Dismissed " + ", ".join(dismissed) + ".")
+        return "\n".join(decided), ""
     results = []
     for item in chosen:
         try:
