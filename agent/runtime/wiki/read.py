@@ -156,14 +156,15 @@ def current_page(
 def pages_citing(
     repo: MemoryRecordRepository, archive_message_id: int, *, workspace_key: str | None = None,
 ) -> list[MemoryRecord]:
-    """Active pages with a line that rests on this archived message."""
+    """Active pages with a line that rests on this archived message, by page number."""
     with repo.core_transaction(write=False) as db:
         records = [repo._from_row(row) for row in db.execute(
             "SELECT r.* FROM wiki_citations c JOIN memory_records r ON r.id=c.page_id "
-            "WHERE c.archive_message_id=? AND r.kind='page' AND r.status='active' ORDER BY r.created_at,r.id",
+            "WHERE c.archive_message_id=? AND r.kind='page' AND r.status='active'",
             (archive_message_id,),
         )]
-    return [r for r in records if check_readable_page(r.record_id, r.metadata) and _in_scope(r.metadata, workspace_key)]
+    readable = [r for r in records if check_readable_page(r.record_id, r.metadata) and _in_scope(r.metadata, workspace_key)]
+    return sorted(readable, key=lambda r: int(logical_id(r.metadata)[1:]))
 
 
 def logical_id(metadata: Mapping) -> str:

@@ -201,6 +201,9 @@ def test_forgetting_a_memory_names_the_pages_that_rest_on_the_same_message(wiki_
     h = wiki_home
     pages = write_pages(h, titles=("Cobalt project", "Cobalt notes"))
     cited, = {c["archive_message_id"] for page in pages for c in page.metadata["citations"]}
+    # Pages go by number: two saved in one clock tick share a time, and a rewritten page has a later one.
+    with h.memory.record_store.core_transaction() as db:
+        db.execute("UPDATE memory_records SET created_at=created_at+60 WHERE id=?", (pages[0].record_id,))
     registry = make_registry(h)
 
     def card(**source):
