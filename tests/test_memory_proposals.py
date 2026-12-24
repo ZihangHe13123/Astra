@@ -348,6 +348,26 @@ def test_proposals_need_the_users_own_words_and_never_keep_secrets(tmp_path):
     assert [item["summary"] for item in result.proposed] == ["Uses pnpm"]
 
 
+def test_credentials_are_hidden_from_the_review_model_and_saved_evidence(tmp_path):
+    key = "sk-ant-api03-" + "Ab1" * 20
+    filler = "x" * (memory_proposals._ASSISTANT_CHARS - 30)
+    store, archive, ids, _ = _world(tmp_path, [
+        ("typed", "user", f"I always deploy from Singapore. The key is {key}"),
+        ("lines", "user", "My settings:\nDEPLOY_PASSWORD=correct-horse-battery\nRegion is Singapore"),
+        ("cut", "assistant", f"{filler} {key}"),
+        ("more", "user", "Please remember that"), ("last", "user", "Thanks"),
+    ])
+    model = ScriptedModel({"proposals": [{"action": "remember", "kind": "user_fact", "scope": "global",
+                                          "summary": "The user deploys from Singapore", "evidence": [ids["typed"]]}]})
+    _run(store, archive, model, force=True)
+    request = json.dumps(model.requests, ensure_ascii=False)
+    assert "I always deploy from Singapore" in request and "Region is Singapore" in request
+    assert "Ab1Ab1" not in request and "correct-horse-battery" not in request
+    [proposal] = store.record_store.proposals()
+    saved = json.dumps(proposal, ensure_ascii=False)
+    assert "I always deploy from Singapore" in saved and "Ab1Ab1" not in saved
+
+
 def test_an_unreadable_reply_or_a_missing_key_reviews_the_same_messages_again(tmp_path):
     store, archive, _, _ = _world(tmp_path, CHAT)
     unavailable = asyncio.run(consolidate(store, archive, lambda: (None, "DEEPSEEK_API_KEY is not set")))
@@ -1503,3 +1523,54 @@ def test_retired_no_legacy_date_keeps_acceptance_time_fallback(tmp_path):
     [current] = MemoryStore(store.path).record_store.list_records(status="active")
     assert current.content == old.content
     assert result == f"Saved #{current.record_id[:8]}: 导出用 CSV"
+
+
+@pytest.mark.parametrize("ending", ["更正，改用 JSONL。", "以上决定没有生效。", "这是我引用客户的话。"],
+                         ids=["correction", "negation", "quote"])
+@pytest.mark.parametrize("length", [1199, 1200, 1201, 4000, 4001])
+def test_long_review_user_message_bounds(tmp_path, ending, length):
+    raw = "导出用 CSV。\n\t " + "甲" * (length - len("导出用 CSV。 ") - len(ending)) + ending
+    normalized = " ".join(raw.split())
+    assert len(normalized) == length
+    store, archive, ids, _ = _world(tmp_path, [("long", "user", raw), ("assistant", "assistant", "乙" * 401)])
+    model = ScriptedModel({"proposals": []})
+    assert not _run(store, archive, model, force=True).skipped
+    [request] = model.requests
+    user, assistant = json.loads(request[-1]["content"])["messages"]
+    assert user["id"] == ids["long"] and user["text"] == normalized[:4000]
+    if length > 4000:
+        assert user["cut"] is True
+        assert ('A message with "cut": true goes on after the text shown. '
+                'Do not save from it anything its missing end could change.') in request[0]["content"]
+    else:
+        assert "cut" not in user
+    assert assistant["text"] == "乙" * 400 and "cut" not in assistant
+
+
+def test_long_review_thirteen_messages_cross_the_batch_boundary(tmp_path):
+    lines = [(i, "user", f"{i:02}" + "段" * 1795 + "已撤销") for i in range(13)]
+    store, archive, ids, _ = _world(tmp_path, lines)
+    model = ScriptedModel({"proposals": []})
+    for start, stop in ((0, 8), (8, 13)):
+        result = _run(store, archive, model)
+        assert not result.skipped and result.more == (stop < 13)
+        batch = json.loads(model.requests[-1][-1]["content"])["messages"]
+        assert [(m["id"], m["text"]) for m in batch] == [(ids[i], text) for i, _, text in lines[start:stop]]
+        assert store.record_store.meta("consolidation_through") == str(ids[stop - 1])
+    assert len(model.requests) == 2 and not store.record_store.proposals()
+
+
+def test_long_review_prioritizes_prefix_matches_before_new_tail_matches(tmp_path):
+    text = "teal nebula " + "甲" * 1700 + " lunar amber cobalt pepper"
+    store, archive, _, _ = _world(tmp_path, [("long", "user", text)])
+    standing, _ = store.remember(kind="preference", summary="Standing convention", standing="notes")
+    prefix = store.add_record(kind="observation", content="teal nebula jet canyon")
+    tails = [store.add_record(kind="observation", content=f"lunar amber cobalt pepper item{i}") for i in range(41)]
+    _newer_memories(store, 86)
+    model = ScriptedModel({"proposals": []})
+    _run(store, archive, model, force=True)
+    selected = [m["id"] for m in _saved_memories_in(model)]
+    assert len(selected) == 80
+    assert selected[:2] == [standing.record_id[:8], prefix.record_id[:8]]
+    assert set(selected[2:41]) <= {r.record_id[:8] for r in tails}
+    assert len(set(selected) & {r.record_id[:8] for r in tails}) == 39
