@@ -300,8 +300,13 @@ try {
   await reopened.locator('.personal-unread').waitFor({ state: 'detached', timeout: 8000 });
   console.log('PASS only the unread report returns after a full restart with notifications off');
   const badge = reopened.locator('.personal-entry .suggestion-count');
+  // A window this narrow keeps the thread's actions in a menu.
+  const openSuggestions = async () => {
+    await reopened.getByRole('button', { name: '更多操作' }).click();
+    await reopened.locator('.thread-options button').filter({ hasText: '建议' }).click();
+  };
   await badge.filter({ hasText: '建议 2' }).waitFor({ timeout: 12000 });
-  await reopened.locator('.topbar button').filter({ hasText: '建议' }).click();
+  await openSuggestions();
   const suggestions = reopened.getByRole('dialog', { name: '建议' });
   const dialogWidth = () => suggestions.evaluate(node => node.offsetWidth);
   const regularWidth = await dialogWidth();
@@ -329,7 +334,7 @@ try {
   assert.ok(JSON.stringify(turns[0]).includes('· 分开记录费用'));
   assert.doesNotMatch(JSON.stringify(turns[0]), /未选中的草稿|投递顺序已排好/);
   assert.equal(await reopened.locator('.personal-unread').count(), 0);
-  await reopened.locator('.topbar button').filter({ hasText: '建议' }).click();
+  await openSuggestions();
   await suggestions.getByText('投递顺序已排好').click();
   await suggestions.getByRole('button', { name: '忽略这条' }).click();
   await suggestions.getByText('暂时没有待看的建议').waitFor();
