@@ -152,7 +152,8 @@ export function parseInlineMarkdown(source: string, final: boolean): InlineSpan[
       opener = "*";
       closer = "*";
       end = source.indexOf(closer, cursor + opener.length);
-    } else if (source[cursor] === "[") {
+    } else if (source[cursor] === "[" && source[cursor - 1] !== "\x1b") {
+      // A terminal control's bracket must not swallow the next Markdown link.
       kind = "link";
       opener = "[";
       const labelEnd = source.indexOf("](", cursor + opener.length);

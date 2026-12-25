@@ -25,11 +25,12 @@ function fixture(foreground = true) {
   const row = { getBoundingClientRect: () => ({ top: 10, bottom: offscreen ? 101 : 90 }) };
   const details = { open: false };
   const card = Object.assign(new Listeners(), { ownerDocument: doc, isConnected: true, querySelector: () => row,
-    closest: (selector: string): unknown => selector === ".approval" ? card : null, scrollIntoView: () => { reveals++; } });
+    closest: (selector: string): unknown => selector === ".approval" || selector === ".interactive-card,form" ? card : null, scrollIntoView: () => { reveals++; } });
   const element = (tag: string, parentElement: object | null, choice = "") => {
     const el = { tagName: tag.toUpperCase(), parentElement, disabled: false, isConnected: true, isContentEditable: false, tabIndex: -1,
-      value: "", dataset: { approvalChoice: choice },
+      value: "", dataset: { approvalChoice: choice }, form: null as object | null,
       closest: (selector: string): unknown => selector === ".approval" ? (el.parentElement ? card : null)
+        : selector === ".interactive-card,form" ? el.form ?? (el.parentElement ? card : null)
         : selector.startsWith("button") ? (el.tagName === "BUTTON" ? el : null) : el.isContentEditable || ["INPUT", "TEXTAREA"].includes(el.tagName) ? el : null };
     return el;
   };
@@ -213,5 +214,21 @@ test("explicit chords can choose the focused button but a mismatched Enter chord
       f.up("Control", {}, button);
     }
     assert.deepEqual(f.sent, ["first:once", "first:session"]);
+  }
+});
+
+test("a key pressed in another request or form never answers the approval, whatever part of it has the focus", () => {
+  for (const foreground of [true, false]) for (const tag of ["button", "input", "textarea"]) {
+    const f = fixture(foreground), part = f.element(tag, null);
+    part.form = {};
+    f.focus(part);
+    for (const [key, flags] of [["Enter", { metaKey: true }], ["Enter", { ctrlKey: true }], ["Enter", { metaKey: true, shiftKey: true }], ["Backspace", { metaKey: true }]] as const) {
+      assert.equal(f.down(key, flags, part).defaultPrevented, false, "the form keeps its own key");
+      f.up(key, {}, part); f.up("Meta", {}, part);
+    }
+    assert.deepEqual(f.sent, []);
+    // The same keys in the empty message field still do.
+    f.focus(f.field); f.down("Backspace", { metaKey: true });
+    assert.deepEqual(f.sent, ["first:deny"]);
   }
 });

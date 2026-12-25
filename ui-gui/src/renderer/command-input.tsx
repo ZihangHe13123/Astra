@@ -25,8 +25,17 @@ export function CommandInput({ inputRef, value, onChange, onSubmit, onPaste, dis
     const resize = () => { el.style.height = "auto"; el.style.height = `${Math.min(220, Math.max(36, el.scrollHeight))}px`; };
     resize();
     let width = el.clientWidth;
-    const observer = new ResizeObserver(() => { if (width !== el.clientWidth) { width = el.clientWidth; resize(); } });
-    observer.observe(el); return () => observer.disconnect();
+    // On a phone, opening a detail panel hides the composer. Write its new height
+    // outside the observer's delivery cycle when the conversation becomes visible.
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (!el.clientWidth || width === el.clientWidth || frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (el.clientWidth && width !== el.clientWidth) { width = el.clientWidth; resize(); }
+      });
+    });
+    observer.observe(el); return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   }, [value, disabled]);
   useLayoutEffect(() => { if (visible) menu.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" }); }, [activeIndex, visible, value]);
   const choose = (item: CommandSuggestion) => {

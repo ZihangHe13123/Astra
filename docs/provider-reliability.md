@@ -95,8 +95,10 @@ does not rewrite it each time (live 2026-11-13: one turn reached 150k three time
 in five minutes and read 249k tokens uncached for it).
 
 The CLI can neither switch thinking off nor bound its output. A request that
-asks for no thinking, such as a compaction summary, runs at the CLI's lowest
-effort, `low`, instead of the conversation's.
+asks for no thinking, such as a compaction summary written from a transcript,
+runs at the CLI's lowest effort, `low`, instead of the conversation's. A summary
+that repeats the last request keeps the conversation's effort, because another
+one could lose the cache.
 
 The CLI reads a request again in full from the first message that changed, so
 nothing but history compaction rewrites an earlier message of a conversation in

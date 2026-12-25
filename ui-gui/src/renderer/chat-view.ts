@@ -3,7 +3,6 @@ import type { Message, SessionState, TurnChangeNote, UIEvent } from "@astra/ui-c
 import { groupActivity, withActivity, type Row } from "./activity-state.js";
 import { expandRestoredReasoning } from "./restored-reasoning.js";
 import { toolStatus } from "./tool-status.js";
-import { PERSONAL_PEER_NAME } from "../bridge.js";
 
 /** A pause this long between two messages starts a new time heading. */
 export const CHAT_GAP_SECONDS = 10 * 60;
@@ -68,10 +67,12 @@ export function activitySummary(tools: UIEvent[]) {
 }
 
 /** An open task between sessions, as the backend reports them (agent/runtime/peer_link.py tasks()). */
-export type PeerTask = { task_id: string; title: string; state: string; role: "requester" | "assignee"; with: string };
+export type PeerTask = { task_id: string; title: string; state: string; role: "requester" | "assignee"; with: string;
+  /** Given by the personal thread, in whichever of its reply versions. Its name there may be another. */
+  personal?: boolean };
 
 /** The task the personal thread handed this conversation, while it still manages it. */
 export function managedBy(state: SessionState): PeerTask | undefined {
   const tasks: unknown = state.info.peer_tasks?.tasks;
-  return Array.isArray(tasks) ? tasks.find((task: PeerTask) => task?.role === "assignee" && task.with === PERSONAL_PEER_NAME) : undefined;
+  return Array.isArray(tasks) ? tasks.find((task: PeerTask) => task?.role === "assignee" && task.personal) : undefined;
 }

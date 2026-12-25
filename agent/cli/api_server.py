@@ -733,6 +733,8 @@ def _raised_failure(exc: Exception) -> TurnFailed:
     from agent.runtime import llm as llm_module
     from agent.runtime.provider_errors import summarize_provider_error
 
+    if isinstance(exc, llm_module.RetryAfterTooLong):
+        return TurnFailed(502, exc.public_message, exc.public_code)
     llm_module._ensure_openai_loaded(only_if_imported=True)
     summary = summarize_provider_error(exc)
     if summary.category == "timeout" or summary.status_code == 504:

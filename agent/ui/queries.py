@@ -213,6 +213,13 @@ def query(request: dict, *, agent=None) -> object:
         from agent.runtime.paths import state_dir
         from agent.ui.activity import jobs_overview
         return jobs_overview(state_dir())
+    if method in ("today", "today_task"):
+        from agent.runtime.paths import state_dir
+        from agent.ui.today import task_detail, today
+        branch = params.get("branch", "main")
+        if method == "today_task":
+            return task_detail(state_dir(), params.get("task_id", ""), delivery_id=params.get("delivery_id"), branch=branch)
+        return today(state_dir(), period=params.get("period", "today"), before=params.get("before"), branch=branch)
     if method == "activity":
         from agent.runtime.paths import state_dir
         from agent.ui.activity import activity

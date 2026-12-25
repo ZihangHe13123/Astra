@@ -407,9 +407,10 @@ def normalize_usage(raw: Any) -> dict[str, int] | None:
     fresh = int(raw.get("input_tokens") or 0) + int(raw.get("cache_creation_input_tokens") or 0)
     cached = int(raw.get("cache_read_input_tokens") or 0)
     completion = int(raw.get("output_tokens") or 0)
-    return {"prompt_tokens": fresh + cached, "completion_tokens": completion,
-            "total_tokens": fresh + cached + completion,
-            "prompt_cache_hit_tokens": cached, "prompt_cache_miss_tokens": fresh}
+    usage = {"prompt_tokens": fresh + cached, "completion_tokens": completion, "total_tokens": fresh + cached + completion}
+    if raw.get("cache_read_input_tokens") is not None:  # not reported is unknown; a reported 0 is a miss
+        usage.update(prompt_cache_hit_tokens=cached, prompt_cache_miss_tokens=fresh)
+    return usage
 
 
 def normalize_discovery_models(payload: Any) -> list[dict[str, Any]]:

@@ -12,10 +12,11 @@ import json
 import logging
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 from .llm import LLMClient
+from .message_source import PERSON_WITHIN_TURN
 from .token_estimator import estimate_value_tokens
 from .tool_execution import TOOL_RESULT_HEADER
 
@@ -236,18 +237,27 @@ class _Plan(NamedTuple):
     summary_input_chars: int
 
 
+def from_conversation(prompt_tokens: Any = None, cached_tokens: Any = None) -> dict[str, Any]:
+    """The report on a summary asked for after the conversation itself, with the counts that are known."""
+    counts = {"prompt_tokens": prompt_tokens, "cached_tokens": cached_tokens}
+    return {"source": "conversation", **{name: count for name, count in counts.items()
+                                         if isinstance(count, int) and not isinstance(count, bool) and count >= 0}}
+
+
 @dataclass(frozen=True)
 class PreparedCompaction:
     """A summary of a conversation's older part, written ahead of time and not applied yet.
 
     ``summary`` replaces compaction-input messages ``start`` to ``end`` of the ``size`` the
     plan was made on; ``carried`` is what later summaries build on once it is applied.
+    ``report`` is what the compaction says of the summary then.
     """
     summary: str
     carried: str
     start: int
     end: int
     size: int
+    report: dict[str, Any] = field(default_factory=from_conversation)
 
     def __post_init__(self) -> None:
         # Older versions could save an empty checkpoint. Session restore discards invalid drafts.
@@ -265,6 +275,10 @@ class ContextCompressor:
         self.compression_count = 0
         self._previous_summary: str | None = None
         self._failure_cooldown_until: float = 0.0
+        # How the last ``compress`` came by its summary, for the compaction report. ``source``: "conversation" (asked
+        # for after the conversation itself), "excerpt" (from a transcript of parts of it, for the ``reason`` given)
+        # or "none" (none was written; the messages just went).
+        self.summary_report: dict[str, Any] = {}
         self.hooks = hooks
 
     # ------------------------------------------------------------------
@@ -289,6 +303,7 @@ class ContextCompressor:
         if force:
             self._failure_cooldown_until = 0.0
 
+        self.summary_report = {}
         source_messages = self._without_recaps(messages)
         plan = self._plan(source_messages, max_prompt_tokens)
         if plan is None:
@@ -319,6 +334,9 @@ class ContextCompressor:
                 old=old,
             )
             body = body + _SPLIT_TURN_SEPARATOR + prefix_summary if prefix_summary else None
+            # The start of a turn too long to keep whole is always summarized from a transcript.
+            self.summary_report = ({**self.summary_report, "turn_excerpt": True} if turns
+                                   else {"source": "excerpt", "reason": "turn"})
         if not body:
             if not force or preserve_on_failure:
                 logger.info("Summary unavailable; preserving history")
@@ -338,6 +356,7 @@ class ContextCompressor:
             if earlier:
                 parts.append(f"{_EARLIER_SUMMARY_HEADING}\n{earlier}")
             body = "\n\n".join(parts)
+            self.summary_report = {"source": "none"}
 
         self._previous_summary = body
         summary = f"{SUMMARY_PREFIX}\n{body}"
@@ -392,7 +411,8 @@ class ContextCompressor:
                                              replay=replay, replay_only=True)
         if not body:
             return None
-        return PreparedCompaction(f"{SUMMARY_PREFIX}\n{body}", body, plan.start, plan.end, len(source_messages))
+        return PreparedCompaction(f"{SUMMARY_PREFIX}\n{body}", body, plan.start, plan.end, len(source_messages),
+                                  draft.summary_report)
 
     def apply_prepared(self, prepared: PreparedCompaction, messages: list[dict],
                        max_prompt_tokens: int) -> list[dict] | None:
@@ -726,6 +746,8 @@ class ContextCompressor:
                 tool_name = msg.get("name", msg.get("tool_name", "tool"))
                 tool_content = str(msg.get("content", ""))[:200]
                 parts.append(f"  [{tool_name}] {tool_content}")
+            elif role == "user" and msg.get("provenance") in PERSON_WITHIN_TURN:
+                parts.append("  [user added] " + " ".join(str(msg.get("content") or "").split())[:300])
             elif role == "assistant" and msg.get("tool_calls"):
                 tc_names = ", ".join(
                     tc.get("function", {}).get("name", "?") for tc in msg["tool_calls"]
@@ -752,6 +774,7 @@ class ContextCompressor:
             return None
 
         output_tokens = self.summary_max_tokens if max_tokens is None else max_tokens
+        self.summary_report = {"source": "excerpt", "reason": "changed"}
         if replay is not None:
             summary = await self._summary_from_replay(replay, output_tokens, replay_only=replay_only)
             if summary is not None:
@@ -804,7 +827,8 @@ class ContextCompressor:
         calibrated on such reports already counts), plus an estimate of the messages from
         ``sent_count`` on. Otherwise the messages and the tools are estimated.
         """
-        def not_used(reason: str, *args: Any) -> None:
+        def not_used(why: str, reason: str, *args: Any) -> None:
+            self.summary_report = {"source": "excerpt", "reason": why}
             if replay_only:
                 logger.warning("Idle summary not written: " + reason, *args)
             else:
@@ -830,7 +854,7 @@ class ContextCompressor:
         limit = int(replay.get("limit") or 0)
         estimate = getattr(self.llm, "estimate_tokens", None)
         if estimate is None or limit <= 0:
-            not_used("the request's size cannot be checked")
+            not_used("size", "the request's size cannot be checked")
             return None
         sent_tokens, sent_count = replay.get("sent_tokens"), replay.get("sent_count")
         try:
@@ -840,10 +864,11 @@ class ContextCompressor:
             else:
                 needed = int(estimate(messages)) + estimate_value_tokens(tools)
         except Exception:
-            not_used("the request's size could not be estimated")
+            not_used("size", "the request's size could not be estimated")
             return None
         if needed > limit:
-            not_used("the summary request would not fit replayed (%d > %d tokens)", needed, limit)
+            not_used(str(replay.get("limited_by") or "window"),
+                     "the summary request would not fit replayed (%d > %d tokens)", needed, limit)
             return None
         try:
             # Thinking stays as the conversation has it: switching it off renders the whole
@@ -855,17 +880,22 @@ class ContextCompressor:
                 temperature=0.1,
             )
         except Exception as exc:
-            not_used("the replayed summary request failed (%s)", exc)
+            not_used("failed", "the replayed summary request failed (%s)", exc)
             return None
         if response.get("tool_calls"):
-            not_used("the replayed summary request was answered with a tool call")
+            not_used("tool_call", "the replayed summary request was answered with a tool call")
             return None
         usage = response.get("usage") or {}
         logger.info(
             "Summary replayed the last request: %s prompt tokens, %s from cache",
             usage.get("prompt_tokens", "?"), usage.get("prompt_cache_hit_tokens", "?"),
         )
-        return str(response.get("content") or "").strip() or None
+        text = str(response.get("content") or "").strip()
+        if not text:
+            not_used("empty", "the replayed summary request was answered with nothing")
+            return None
+        self.summary_report = from_conversation(usage.get("prompt_tokens"), usage.get("prompt_cache_hit_tokens"))
+        return text
 
     async def _generate_turn_prefix_summary(
         self,
@@ -941,7 +971,7 @@ class ContextCompressor:
                     arguments = function.get("arguments", call.get("arguments", ""))
                     lines.append(f"[assistant] called: {name} {_format_call_arguments(arguments)}")
             else:
-                if _is_synthetic_user_turn(msg):
+                if _is_synthetic_user_turn(msg) and msg.get("provenance") not in PERSON_WITHIN_TURN:
                     role = "runtime"
                 lines.append(f"[{role}] " + _head_tail(content, 800))
         char_budget = _SUMMARY_INPUT_CHARS_CEILING if max_chars is None else max(0, max_chars)

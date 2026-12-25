@@ -247,7 +247,7 @@ export function Approval({ event, send, windowKeys = false }: { event: UIEvent; 
   const caps = (text: string) => text.split(" ").map((key, index) => <React.Fragment key={index}>{index > 0 && " "}<kbd>{key}</kbd></React.Fragment>);
   // Escape controls *and* literal backslashes distinctly; preserve body line breaks and whitespace.
   const fieldText = (s: string) => escapeApprovalDisplayText(s.replaceAll("\\", "\\\\")).replaceAll("\u2028", "\\u{2028}").replaceAll("\u2029", "\\u{2029}");
-  return <section ref={bind} className={`approval interactive-card${note ? " consequential" : ""}`} tabIndex={0} aria-label={`需要你的许可：${preview.title}`}><span className="eyebrow">{hasDraft || mcp?.body ? "要发出去的内容" : "需要你的许可"}{event.channel ? `：来自${CHANNEL_NAMES[event.channel] ?? event.channel}的对话` : ""}</span><h3>{preview.title}{preview.subject && <code className="approval-subject">{preview.subject}</code>}</h3>
+  return <section ref={bind} data-approval-id={event.request_id} className={`approval interactive-card${note ? " consequential" : ""}`} tabIndex={0} aria-label={`需要你的许可：${preview.title}`}><span className="eyebrow">{hasDraft || mcp?.body ? "要发出去的内容" : "需要你的许可"}{event.channel ? `：来自${CHANNEL_NAMES[event.channel] ?? event.channel}的对话` : ""}</span><h3>{preview.title}{preview.subject && <code className="approval-subject">{preview.subject}</code>}</h3>
     {note && <p className="approval-consequence" role="note">{note}</p>}
     {event.kind === "computer_foreground_takeover" && event.arguments?.present_result === true &&
       <p>仅限本次操作：成功后将结果窗口保留在前台。</p>}
@@ -294,7 +294,7 @@ export function Question({ event, send }: { event: UIEvent; send: (c: UIEvent) =
       if (editing) void sendRef.current({ type: "user_question_editing", request_id: event.request_id, editing: false }).catch(() => {});
     };
   }, [editing, event.request_id, event.mode]);
-  return <form className={`interactive-card${event.state === "pending" ? " deferred" : ""}`} onFocusCapture={() => setEditing(true)}
+  return <form data-question-id={event.request_id} tabIndex={-1} className={`interactive-card${event.state === "pending" ? " deferred" : ""}`} onFocusCapture={e => { if (e.target !== e.currentTarget) setEditing(true); /* the form itself: brought here, nothing filled in yet */ }}
     onBlurCapture={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setEditing(false); }}
     onSubmit={e => { e.preventDefault(); if (pending) return; setPending(true); setEditing(false);
       void send({ type: "user_question_response", request_id: event.request_id,

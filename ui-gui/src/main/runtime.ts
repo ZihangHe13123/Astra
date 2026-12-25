@@ -10,10 +10,25 @@ import { initialSession, projectEvent, type UIEvent, type SessionState } from "@
 import { createBackendEventReceiver, EventDeliveryState } from "@astra/ui-core/backend-protocol";
 import { modeCommand } from "../local-mode.js";
 import { createBackendHandshake } from "@astra/ui-core/backend-handshake";
+import { projectCopy } from "./project-copy.js";
 import type { SnapshotOptions } from "./page-snapshot-state.js";
 
-/** What the personal thread asks for: a new conversation in a project, or a saved one opened again. */
-export type OpenConversationRequest = { where: string; session?: string; isolated?: boolean; model?: string };
+/** What the personal thread asks for: a new conversation in a project, a saved one opened again, or only a copy of a
+ *  project, for an agent outside Astra to work in (agent/runtime/external_agents.py). */
+export type OpenConversationRequest = { where: string; session?: string; isolated?: boolean; model?: string; copyOnly?: boolean };
+export type OpenedConversation = { session: string; workspace: string; branch?: string };
+export type ProjectCopy = { workspace: string; branch: string; project: string };
+
+/** A copy of a project that no conversation opens in. */
+export async function copyForAgent(project: string, parent: string): Promise<ProjectCopy> {
+  try { return { ...await projectCopy(project, parent), project }; }
+  catch (error) {
+    // Its advice is for conversations; an outside agent has no way to work without a copy.
+    const said = (error instanceof Error ? error.message : String(error)).replace(/ Open the conversation without isolated\.$/,
+      " An outside agent only works in a copy, so the project has to be a Git repository with a commit first.");
+    throw new Error(said);
+  }
+}
 
 /** A local preflight refusal proves that no bytes for this request were written. */
 class BackendWriteRefused extends Error {}
@@ -23,7 +38,7 @@ export class Runtime {
   state: SessionState;
   initialModeSession = "";
   /** Opens the conversation the personal thread hands a task to. Set for that thread alone. */
-  openConversation?: (request: OpenConversationRequest) => Promise<{ session: string; workspace: string; branch?: string }>;
+  openConversation?: (request: OpenConversationRequest) => Promise<OpenedConversation | ProjectCopy>;
   /** Draws the page at a path and says where its picture is; for a canvas, one slide, or a print of it. Set by the host; the backend asks through it. */
   pageSnapshot?: (path: string, options?: SnapshotOptions) => Promise<{ path: string; width: number; height: number; pageHeight: number; scriptError: string; paths?: string[] }>;
   private child?: ChildProcessWithoutNullStreams;
@@ -194,6 +209,7 @@ export class Runtime {
     try {
       if (!this.openConversation || typeof request.where !== "string") throw new Error("Only the personal thread can open a conversation.");
       answer = await this.openConversation({ where: request.where, isolated: request.isolated === true,
+        ...(request.copy_only === true ? { copyOnly: true } : {}),
         ...(typeof request.session === "string" ? { session: request.session } : {}),
         ...(typeof request.model === "string" ? { model: request.model } : {}) });
     } catch (error) { answer = { error: error instanceof Error ? error.message : String(error) }; }

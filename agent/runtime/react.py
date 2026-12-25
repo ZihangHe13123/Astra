@@ -65,6 +65,7 @@ from .turn_change_store import (
     session_history_evidence,
     turn_store_scope,
 )
+from .message_source import USER_STEERING
 from .message_time import filter_message_time_events
 from .metrics import runtime_metrics
 from . import idle_compaction
@@ -708,10 +709,10 @@ class ReActAgent(AgentBase):
     def queue_steering(self, text: str, *, request_id: str) -> bool:
         """Inject a steering message into the running turn ``request_id``.
 
-        That turn picks it up at the start of its next iteration as a
-        transient system instruction (never persisted to conversation
-        history). Another turn using this agent, such as a channel's,
-        never sees it. Call on the event-loop thread.
+        That turn picks it up at the start of its next iteration and saves
+        it as the person's own message (``_admit_steering``). Another turn
+        using this agent, such as a channel's, never sees it. Call on the
+        event-loop thread.
 
         Duplicate suppression: identical text is dropped for the rest of
         the turn (guards against TUI re-render / terminal echo re-sending
@@ -737,22 +738,16 @@ class ReActAgent(AgentBase):
         self._steering_seen = {item for item in self._steering_seen if item[0] != request_id}
         return undelivered
 
-    def _steering_overlays(self, request_id: str, *, take: bool = False) -> list[dict]:
-        """Transient system messages for the steering queued into one turn."""
+    def _admit_steering(self, request_id: str) -> list[str]:
+        """Add the steering queued into one turn to its history, as the person's words within that turn.
+
+        It used to reach a single request and leave no record, so the model later saw its own answer to
+        words that were no longer there, and took them back."""
         texts = [text for owner, text in self._steering if owner == request_id]
-        if take and texts:
-            self._steering[:] = [item for item in self._steering if item[0] != request_id]
-        return [
-            {
-                "role": "system",
-                "content": (
-                    "[USER STEERING — mid-run correction, authoritative]\n"
-                    f"{text}\n"
-                    "[END USER STEERING]"
-                ),
-            }
-            for text in texts
-        ]
+        self._steering[:] = [item for item in self._steering if item[0] != request_id]
+        for text in texts:
+            self.context.add_user(text, provenance=USER_STEERING)
+        return texts
 
     def queue_user_question_answer(self, request_id: str, text: str, *, session_scope: str = "", task_id: str = "") -> None:
         """Queue a correlated user answer until a complete tool step can admit it."""
@@ -2570,9 +2565,13 @@ class ReActAgent(AgentBase):
         return signature
 
     @staticmethod
-    def _prepend_latest_user_context(prompt: list[dict], block: str) -> None:
+    def _prepend_latest_user_context(prompt: list[dict], block: str, *, skip: int = 0) -> bool:
+        """Put a block before the latest user message, leaving out the last ``skip`` of them."""
         for item in reversed(prompt):
             if item.get("role") != "user":
+                continue
+            if skip:
+                skip -= 1
                 continue
             content = item.get("content", "")
             if isinstance(content, str):
@@ -2581,7 +2580,20 @@ class ReActAgent(AgentBase):
                 item["content"] = [{"type": "text", "text": block}, *content]
             else:
                 item["content"] = f"{block}\n\n{content}"
-            return
+            return True
+        return False
+
+    def _added_within_turn(self) -> int:
+        """How many of the latest user messages are steering, which joined a turn that was running.
+
+        A block attached to the turn's own message stays there, where earlier requests had it."""
+        count = 0
+        for message in reversed(self.context.messages):
+            if message.get("role") == "user":
+                if message.get("provenance") != USER_STEERING:
+                    return count
+                count += 1
+        return 0
 
     def _prompt_with_runtime_context(
         self,
@@ -2615,7 +2627,7 @@ class ReActAgent(AgentBase):
                     f"{turn_block}\n"
                     "[END CURRENT RUNTIME STATE]"
                 )
-                self._prepend_latest_user_context(prompt, wrapped)
+                self._prepend_latest_user_context(prompt, wrapped, skip=self._added_within_turn())
         return prompt
 
     def _auto_image_message_from_tool_event(
@@ -3022,18 +3034,7 @@ class ReActAgent(AgentBase):
                 f"{combined_context}\n"
                 "[END SYSTEM-SUPPLIED TURN CONTEXT]"
             )
-            for message in reversed(prepared):
-                if message.get("role") != "user":
-                    continue
-                content = message.get("content", "")
-                if isinstance(content, str):
-                    message["content"] = f"{wrapped}\n\n{content}"
-                elif isinstance(content, list):
-                    message["content"] = [{"type": "text", "text": wrapped}, *content]
-                else:
-                    message["content"] = f"{wrapped}\n\n{content}"
-                break
-            else:
+            if not self._prepend_latest_user_context(prepared, wrapped, skip=self._added_within_turn()):
                 prepared.append({"role": "user", "content": wrapped})
             return prepared
 
@@ -4652,8 +4653,8 @@ class ReActAgent(AgentBase):
             transient_messages: list[dict] = await self._edit_feedback.feedback() if self._edit_feedback else []
             if tool_guidance:
                 transient_messages.append({"role": "system", "content": tool_guidance})
-            # Structured late answers are durable user input. Admit them only
-            # between complete model/tool steps to preserve tool-call ordering.
+            # Structured late answers and steering are durable user input. Admit them
+            # only between complete model/tool steps to preserve tool-call ordering.
             answer_scope = session_key(self.context.session_path)
             if self.context.branch_id != "main":
                 answer_scope += ":" + self.context.branch_id
@@ -4667,12 +4668,16 @@ class ReActAgent(AgentBase):
                 for question_request_id, _ in question_answers:
                     self._consumed_user_question_answers.add(question_request_id)
                     self._user_question_answers.pop(question_request_id, None)
-            steering = self._steering_overlays(str(request_id), take=True)
+            steering = self._admit_steering(str(request_id))
+            if steering:
+                await self.context.save_async()
             if steering or question_answers:
                 from .session_recall import mark_turn_ambiguous
 
                 mark_turn_ambiguous()
-            transient_messages.extend(steering)
+            if emit_events:
+                for text in steering:
+                    yield with_request({"type": "steering_saved", "text": text})
             if recovery_overlay:
                 transient_messages.append({
                     "role": "system",
@@ -4979,6 +4984,7 @@ class ReActAgent(AgentBase):
                     # far and a compaction that actually shrank the history,
                     # which keeps this from looping.
                     overflow_recoveries += 1
+                    self.context.forget_request()
                     before_messages = len(self.context.messages)
                     before_tokens = self.context.estimate_prompt_tokens()
                     try:

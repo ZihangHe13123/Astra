@@ -92,6 +92,7 @@ def act(request: object) -> dict:
         # their derived cache identities remain available after publication
         # metadata has gone away.
         related_paths = store.related_paths()
+        store.discard_abandoned_saves(related_paths)
         from agent.runtime.conversation_branches import ConversationBranches, branch_scope
         heads = ConversationBranches(store.logical_path).root / "heads"
         branch_scopes = tuple({branch_scope(store.logical_path, match[1]) for file in related_paths

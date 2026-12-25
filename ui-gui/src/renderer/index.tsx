@@ -2,7 +2,7 @@ import "./file-preview.css";
 import { Suggestions, useSuggestions } from "./suggestions.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ArrowUp, ArrowDown, Square, Plus, Search, PanelLeft, PanelRight, ChevronDown, Folder, Settings, Paperclip, X, Copy, RotateCcw, ChevronRight, Command, Pin, Moon, Sun, Monitor, ArrowLeft, LoaderCircle, SlidersHorizontal, FileDiff, Terminal, Check, FileText, AlarmClock, History, Brain, MessageCircle, Sparkles, ShieldCheck, ShieldAlert, Volume2, VolumeX, Palette, Smartphone, MessagesSquare, Power, Wrench, Drama, ListTodo } from "lucide-react";
+import { ArrowUp, ArrowDown, Square, Plus, Search, PanelLeft, PanelRight, ChevronDown, Folder, Settings, Paperclip, X, Copy, RotateCcw, ChevronRight, Command, Pin, Moon, Sun, Monitor, ArrowLeft, LoaderCircle, SlidersHorizontal, FileDiff, Terminal, Check, FileText, AlarmClock, History, Brain, MessageCircle, Sparkles, ShieldCheck, ShieldAlert, Volume2, VolumeX, Palette, Smartphone, MessagesSquare, Power, Wrench, Drama, ListTodo, Ellipsis } from "lucide-react";
 import { projectEvent, restoredTools, textContent, type SessionState, type UIEvent, type Message } from "@astra/ui-core/session-state";
 import { COMPACTION_LABEL } from "@astra/ui-core/context-compaction";
 import { responseControlsBusy, responseOperationActive, type ResponseSource, type ResponseGroup } from "@astra/ui-core/response-versions";
@@ -38,6 +38,8 @@ import { BackgroundRuns, RunBanner, RunsContext, useBackgroundRuns } from "./bac
 import { matchingGroups, runTitle } from "./background-runs-view.js";
 import { ActivityPanel } from "./activity-page.js";
 import { workItems } from "./work-items.js";
+import { TodayPage, WorkStrip } from "./today.js";
+import { liveRequests, workCounts, type LiveRequest, type Period, type TaskTarget } from "./today-view.js";
 import { MemoryPanel } from "./memory-page.js";
 import { PermissionsDialog } from "./permissions-dialog.js";
 import { approvalTierChoices } from "./approval-tier.js";
@@ -85,7 +87,7 @@ function App() {
   const [side, setSide] = useState(() => !narrowScreen());
   const [settingsSection, setSettingsSection] = useState("appearance");
   const [panel, setPanel] = useState<Panel>();
-  const [modal, setModal] = useState<"commands" | "models" | "model-picker" | "settings" | "permissions" | "sessions" | "persona" | "voice" | "jobs" | "activity" | "memory" | "suggestions">();
+  const [modal, setModal] = useState<"commands" | "models" | "model-picker" | "settings" | "permissions" | "sessions" | "persona" | "voice" | "jobs" | "activity" | "memory" | "suggestions" | "thread-menu">();
   const [sessionMode, setSessionMode] = useState<string>();
   const [commandQuery, setCommandQuery] = useState("");
   const [sessionDialog, setSessionDialog] = useState<{ action: "rename" | "delete"; entry: SessionEntry; title: string }>();
@@ -96,6 +98,10 @@ function App() {
   const [detailsWide, setDetailsWide] = useState(false);
   const [logTarget, setLogTarget] = useState<LogTarget>({ serial: 0 });
   const [chatLocation, setChatLocation] = useState<{ id: string; serial: number }>();
+  const [today, setToday] = useState(false);
+  const [todayPeriod, setTodayPeriod] = useState<Period>("today");
+  const [requestTarget, setRequestTarget] = useState<LiveRequest>();
+  const [workFocus, setWorkFocus] = useState<TaskTarget | { item_id: string }>();
   const [personalTarget, setPersonalTarget] = useState<string>();
   const logNavigation = useRef(0);
   const [docTarget, setDocTarget] = useState<{ path: string; serial: number }>();
@@ -302,10 +308,10 @@ function App() {
   useEffect(() => {
     setMissing(old => old && (old.session !== preview?.session_id || old.mode !== preview?.mode) ? undefined : old);
   }, [preview?.session_id, preview?.mode]);
-  const showHistory = (name: string, mode: string, deselect: boolean) => {
+  const showHistory = (name: string, mode: string, deselect: boolean, branch_id?: string) => {
     const request = ++historyRequest.current;
     setHistoryLoading(true);
-    void window.astra.query("history", { name, mode }).then(page => {
+    void window.astra.query("history", { name, mode, branch_id }).then(page => {
       if (request !== historyRequest.current) return;
       if (deselect) { setActive(""); void window.astra.select("").catch(fail); }
       setPreview({ ...page, request }); setHistoryLoading(false);
@@ -570,6 +576,15 @@ function App() {
       if (!closed) fail(error); else if (request === historyRequest.current) showHistory(entry.name, entry.mode, true);
     });
   };
+  const openTaskSession = (name: string, branch?: string) => {
+    const session = Object.values(states).find(s => s.mode === "work" && s.session === name && s.status !== "disconnected");
+    if (session && branch && (session.branchId || "main") !== branch) {
+      setToast("执行任务的对话已切换回复分支，请在原分支查看。"); return;
+    }
+    setPanel(undefined);
+    if (session) select(session.id);
+    else showHistory(name, "work", true, branch);
+  };
   /** Shows a conversation another place names. A turn names its scope, where a branch adds to the file's name. */
   const openByName = (name: string) => {
     const entry = history.find(item => item.name === name) || history.find(item => name.startsWith(`${item.name}`));
@@ -640,6 +655,8 @@ function App() {
   const suggestions = useSuggestions(personal, modal === "suggestions" || modal === "jobs");
   useEffect(() => {
     if (!personalTarget || !personal) return;
+    setToday(false);
+    setPanel(undefined);
     setModal(undefined);
     if (active !== personal.id || preview) { select(personal.id); return; }
     if (!personal.messages.some(m => m.id === personalTarget)) {
@@ -660,6 +677,42 @@ function App() {
   // Conversations it handed work to; and, in one of them, the task it manages there.
   const managedSessions = chat ? Object.values(states).filter(s => !s.personal && s.status !== "disconnected" && managedBy(s)) : [];
   const items = chat ? workItems(state) : undefined;
+  const requests = useMemo(() => (chat || requestTarget) && !macOffline ? liveRequests(Object.values(states), prefs.titles) : [], [chat, requestTarget, macOffline, states, prefs.titles]);
+  const counts = workCounts(items, requests);
+  const showingToday = chat && today;
+  useEffect(() => {
+    if (chat) return;
+    setToday(false); setTodayPeriod("today");
+    setPanel(old => old === "items" ? undefined : old);
+  }, [chat]);
+  useEffect(() => { setWorkFocus(undefined); }, [active, state?.session, state?.branchId]);
+  const showToday = (show: boolean) => {
+    leaveDoc();
+    if (panel !== "items" || narrow) setPanel(undefined);
+    setToday(show);
+  };
+  const showWork = (focus: TaskTarget | { item_id: string }) => {
+    leaveDoc(); setWorkFocus(focus); setPanel("items");
+  };
+  const locateRequest = (request: LiveRequest) => {
+    showToday(false); setPanel(undefined); setRequestTarget(request); select(request.runtime);
+  };
+  useEffect(() => {
+    if (!requestTarget) return;
+    setRequestTarget(undefined);
+    const current = requests.find(r => r.key === requestTarget.key);
+    if (!current || current.runtime !== active || macOffline) {
+      setToast("这条请求已处理或已失效"); return;
+    }
+    const card = scroller.current?.querySelector<HTMLElement>('[data-' + current.kind + '-id="' + CSS.escape(current.id) + '"]');
+    if (!card) { setToast("请求已变化，请返回今日重新查看"); return; }
+    setFollow(false);
+    card.scrollIntoView({ block: "center" });
+    // The person chose this one: with the focus in it, a key is never an answer to another request.
+    card.focus({ preventScroll: true });
+    card.classList.add("located-request");
+    setTimeout(() => card.classList.remove("located-request"), 2500);
+  }, [requestTarget, requests, active, macOffline]);
   // A conversation opened for a task has no first message of the person's to be called after: it takes the task's title.
   useEffect(() => {
     const unnamed = Object.values(states).filter(s => !s.personal && s.mode === "work" && managedBy(s) && prefs.titles[`work:${s.session}`] === undefined);
@@ -772,6 +825,10 @@ function App() {
       {rowMenu(entry)}
     </div>;
   };
+  const threadActions = chat && !window.astra.remote && <>
+    <button className="small" onClick={() => setModal("suggestions")}>建议{!!suggestions.unread && <span className="suggestion-count">{suggestions.unread}</span>}</button>
+    <button className="small" onClick={() => setModal("jobs")}><Sparkles size={14}/>主动帮助</button>
+  </>;
   return <RunsContext.Provider value={runLinks}><div className={`app ${side ? "" : "sidebar-hidden"}${narrow ? " narrow" : ""}`}>
     {narrow && side && <div className="side-scrim" aria-hidden="true" onClick={() => setSide(false)}/>}
     <aside className="sidebar"><div className="traffic-space"/><div className="brand">{theme.console ? <><ThemeMark className="brand-mark"/><span className="brand-name"><strong>ASTRA</strong><small title={theme.wording.brand}>{theme.wording.brand}</small></span></> : <><span className="astra-mark">A</span><strong>Astra</strong></>}<button className="icon" aria-label="隐藏侧栏" onClick={() => setSide(false)}><PanelLeft size={17}/></button></div>
@@ -820,12 +877,21 @@ function App() {
       </div>
       <button className="account" onClick={() => { setSettingsSection("appearance"); setModal("settings"); }}><span className="account-icon">A</span><span>Astra 本地工作区<small>{model?.model && model.model !== "none" ? modelDisplayName(model.model, model.served_model) : "连接你的模型"}</small></span><Settings size={17}/></button>
     </aside>
-    <main className={`main${chat ? " chat-view" : ""}`}><header className="topbar"><div>{!side && <button className="icon" aria-label="显示侧栏" onClick={() => setSide(true)}><PanelLeft size={18}/></button>}{chat ? <span className="chat-avatar" aria-hidden="true"><Sparkles size={15}/></span> : <Folder size={17}/>}<span className="title" title={currentTitle}>{currentTitle}</span>{chat && model?.model && model.model !== "none" && <span className="chat-model muted small">{modelDisplayName(model.model, model.served_model)}</span>}{theme.console && theme.wording.tag && <span className="topbar-tag">{theme.wording.tag}</span>}<span className="mode-badge">{preview ? "只读历史" : state?.mode && state.mode !== "work" ? modeName(state.mode, localDefinition) : ""}</span></div>
-      <div>{chat && <button className="small" aria-label={`事项${items?.items.length ? ` ${items.items.length} 件` : ""}`} aria-pressed={panel === "items"} onClick={() => { leaveDoc(); setPanel(panel === "items" ? undefined : "items"); }}><ListTodo size={14}/><span className="label">事项</span>{!!items?.items.length && <span className="count">{items.items.length}</span>}</button>}{chat && !window.astra.remote && <>
-        <button className="small" onClick={() => setModal("suggestions")}>建议{!!suggestions.unread && <span className="suggestion-count">{suggestions.unread}</span>}</button>
-        <button className="small" onClick={() => setModal("jobs")}><Sparkles size={14}/>主动帮助</button></>}
-        {logSession && <button className="icon" aria-label="查看会话记录" onClick={() => openLog()}><FileText size={17}/></button>}<span className="workspace" title={shownFolder}>{shownFolder.split(/[\\/]/).pop()}</span>{historyLoading || state?.status === "connecting" || state?.status === "loading" ? <LoaderCircle size={16} className="spin"/> : null}<button className="icon" aria-label="执行详情" onClick={() => { if (panel) leaveDoc(); setPanel(panel ? undefined : "tools"); }}><PanelRight size={18}/></button></div></header>
-      <div className={`body ${(panel === "logs" && logSession || details) ? "with-details" : ""}${detailsWide && panel === "files" && state && !preview ? " details-wide" : ""}`}><div className="conversation"><div className="messages-scroll" aria-busy={historyLoading} data-history-request={preview?.request || 0} ref={scroller} onScroll={followScroll} onWheel={followWheel}>
+    <main className={`main${chat ? " chat-view" : ""}`}><header className="topbar"><div>{!side && <button className="icon" aria-label="显示侧栏" onClick={() => setSide(true)}><PanelLeft size={18}/></button>}{chat ? <span className="chat-avatar" aria-hidden="true"><Sparkles size={15}/></span> : <Folder size={17}/>}<span className="title" title={currentTitle}>{currentTitle}</span>{chat && <div className="day-switch" role="group" aria-label="个人对话视图">
+        <button aria-pressed={!today} onClick={() => showToday(false)}>对话</button>
+        <button aria-pressed={today} onClick={() => showToday(true)}>今日{counts.requests > 0 && <span>{counts.requests}</span>}</button>
+      </div>}{chat && model?.model && model.model !== "none" && <span className="chat-model muted small">{modelDisplayName(model.model, model.served_model)}</span>}{theme.console && theme.wording.tag && <span className="topbar-tag">{theme.wording.tag}</span>}<span className="mode-badge">{preview ? "只读历史" : state?.mode && state.mode !== "work" ? modeName(state.mode, localDefinition) : ""}</span></div>
+      <div>{chat && <button className="small" aria-label={`事项${items?.items.length ? ` ${items.items.length} 件` : ""}`} aria-pressed={panel === "items"} onClick={() => { leaveDoc(); setWorkFocus(undefined); setPanel(panel === "items" ? undefined : "items"); }}><ListTodo size={14}/><span className="label">事项</span>{!!items?.items.length && <span className="count">{items.items.length}</span>}</button>}
+        <div className="thread-actions">{threadActions}
+          {logSession && <button className="icon" aria-label="查看会话记录" onClick={() => openLog()}><FileText size={17}/></button>}
+        </div>
+        {chat && (logSession || !window.astra.remote) && <button className="icon thread-more" aria-label="更多操作" onClick={() => setModal("thread-menu")}><Ellipsis size={18}/></button>}<span className="workspace" title={shownFolder}>{shownFolder.split(/[\\/]/).pop()}</span>{historyLoading || state?.status === "connecting" || state?.status === "loading" ? <LoaderCircle size={16} className="spin"/> : null}<button className="icon" aria-label="执行详情" onClick={() => { if (panel) leaveDoc(); setPanel(panel ? undefined : "tools"); }}><PanelRight size={18}/></button></div></header>
+      <div className={`body ${(panel === "logs" && logSession || details) ? "with-details" : ""}${detailsWide && panel === "files" && state && !preview ? " details-wide" : ""}`}><div className={showingToday ? "conversation showing-today" : "conversation"}>
+        {chat && <TodayPage key={state.id + ":" + (state.branchId || "main")} visible={showingToday} period={todayPeriod} setPeriod={setTodayPeriod} offline={macOffline || state.status !== "ready"}
+          personal={state} items={items} asks={requests} openRequest={locateRequest} openTask={showWork}
+          openItem={item_id => showWork({ item_id })} locate={setPersonalTarget}
+          suggestions={suggestions.rows.length} showSuggestions={() => setModal("suggestions")}/>}
+        <div className="messages-scroll" aria-busy={historyLoading} data-history-request={preview?.request || 0} ref={scroller} onScroll={followScroll} onWheel={followWheel}>
         <div className="messages">
           {!messages.length && (chat ? <div className="chat-welcome"><span className="chat-avatar" aria-hidden="true"><Sparkles size={18}/></span><p>这是你和 {PERSONAL_NAME} 的对话：随时聊，定时任务的结果也会发到这里。项目里的活还在各自的会话里做。</p></div>
             : <Welcome info={preview ? undefined : state?.info.startup_banner} openModels={() => { void openModels(); }} showCommands={showCommands} run={value => { void command(value).catch(fail); }}/>)}
@@ -836,8 +902,8 @@ function App() {
           {preview?.delegates?.length > 0 && <DelegateHistory key={`${preview.mode}:${preview.session_id}`} delegates={preview.delegates} fail={fail}/>}
           {state && !preview && <><ToolPreparation preparation={state.preparation}/>{unplacedTools.length > 0 && <button className="execution-summary" onClick={() => setPanel("tools")}><Terminal size={15}/>{unplacedTools.some(t => t.status === "running") ? "工具正在执行" : `${unplacedTools.length} 项工具结果`}<ChevronRight size={15}/></button>}
             <DelegateSummary delegates={state.delegates} teams={state.teams} line={chat} open={() => setPanel("subagents")}/>
-            {state.approvals.map((e, index) => <Approval key={e.request_id} event={e} send={respond} windowKeys={index === 0 && !modal && !sessionDialog}/>)}{state.questions.map(e => <Question key={e.request_id} event={e} send={respond}/>)}
-            {managedSessions.map(s => <div key={s.id} className="managed-row">
+            {state.approvals.map((e, index) => <Approval key={e.request_id} event={e} send={respond} windowKeys={index === 0 && !modal && !sessionDialog && !showingToday && !(narrow && details)}/>)}{state.questions.map(e => <Question key={e.request_id} event={e} send={respond}/>)}
+            {managedSessions.filter(s => s.approvals.length || s.questions.length).map(s => <div key={s.id} className="managed-row">
               <div className="managed-head"><i className={`status-dot ${s.approvals.length || s.questions.length ? "waiting" : s.busy ? "running" : ""}`}/>
                 <span>交给了一个对话：{managedBy(s)!.title}{s.approvals.length || s.questions.length ? " · 在等你" : s.busy ? " · 进行中" : ""}</span>
                 <button className="text-button small" onClick={() => select(s.id)}>打开<ChevronRight size={13}/></button></div>
@@ -857,6 +923,8 @@ function App() {
           </>}
         </div></div>
         <div className="composer-wrap">
+          {chat && <WorkStrip counts={counts} open={() => { setTodayPeriod("today"); showToday(true); }}/>}
+
           {!follow && messages.length > 0 && <button className="jump-latest" onClick={() => { if (preview?.locatedFromRuntime) select(preview.locatedFromRuntime); else if (preview?.locatedFromLog) browse({ name: preview.session_id, mode: preview.mode, modified: 0 }); else setFollow(true); }} aria-label="回到最新消息" title="回到最新消息"><ArrowDown size={16}/></button>}
           {managing && <div className="connection-status managed-banner" role="status"><span>{PERSONAL_NAME} 正在管理这个任务：{managing.title}</span>
             <button onClick={() => { void command("/peers takeover").catch(fail); }}>接管</button></div>}
@@ -904,9 +972,14 @@ function App() {
           </div>}
           <div className="composer-foot"><span>{state?.status === "ready" ? state.info.context_compaction?.status === "started" ? COMPACTION_LABEL : work?.foot ?? (state.busy ? "运行中" : "就绪") : state ? state.status === "disconnected" ? "后端已断开" : "连接后端中…" : "本地运行 · 模型自主选择工具"}</span><span>Enter 发送 · Shift Enter 换行</span></div>
         </div>
-      </div>{panel === "logs" && logSession ? <SessionLogPanel key={logScope} session={logSession.name} mode={logSession.mode} branchId={logBranch} responseRevision={logResponseRevision} target={logTarget} width={prefs.detailWidth || 420} close={() => { logNavigation.current++; setPanel(undefined); }} locate={locateLog}/> : details && state && <Details key={`${state.id}:${state.mode}:${state.session}:${state.branchId || ""}`} changeTarget={changeTarget} state={state} panel={panel} setPanel={next => { if (next === "logs") { openLog(); return; } if (next !== "files") leaveDoc(); setPanel(next); }} selection={selection} width={prefs.detailWidth || 420} onWidth={detailWidth => savePrefs({ detailWidth })} close={() => { leaveDoc(); setPanel(undefined); }} fail={fail} openSession={openByName} doc={docTarget && leftDoc.current !== docTarget.path ? docTarget : undefined} onDocDismiss={leaveDoc} openLog={logSession ? call_id => openLog({ call_id }) : undefined} wide={detailsWide} onWide={setDetailsWide} onAttach={attach}/>}</div>
+      </div>{panel === "logs" && logSession ? <SessionLogPanel key={logScope} session={logSession.name} mode={logSession.mode} branchId={logBranch} responseRevision={logResponseRevision} target={logTarget} width={prefs.detailWidth || 420} close={() => { logNavigation.current++; setPanel(undefined); }} locate={locateLog}/> : details && state && <Details workFocus={workFocus} key={`${state.id}:${state.mode}:${state.session}:${state.branchId || ""}`} changeTarget={changeTarget} state={state} panel={panel} setPanel={next => { if (next === "logs") { openLog(); return; } if (next !== "files") leaveDoc(); setPanel(next); }} selection={selection} width={prefs.detailWidth || 420} onWidth={detailWidth => savePrefs({ detailWidth })} close={() => { leaveDoc(); setPanel(undefined); }} fail={fail} openSession={openTaskSession} doc={docTarget && leftDoc.current !== docTarget.path ? docTarget : undefined} onDocDismiss={leaveDoc} openLog={logSession ? call_id => openLog({ call_id }) : undefined} wide={detailsWide} onWide={setDetailsWide} onAttach={attach}/>}</div>
     </main>
     {toast && <div className="toast" role="alert"><span>{toast}</span><button className="icon" onClick={() => setToast("")} aria-label="关闭提示"><X size={16}/></button></div>}
+    {modal === "thread-menu" && <Modal title="更多操作" close={() => setModal(undefined)}>
+      <div className="thread-options">{threadActions}
+        {logSession && <button onClick={() => { setModal(undefined); openLog(); }}><FileText size={17}/>查看会话记录</button>}
+      </div>
+    </Modal>}
     {modal === "commands" && <CommandPalette commands={commands} labels={commandNames(commandModes)} initialFilter={commandQuery} close={() => setModal(undefined)} run={command}/>}
     {modal === "model-picker" && <ModelPicker state={state} send={value => window.astra.send(active, value)} onConfigure={configureModels} close={() => setModal(undefined)}/>}
     {modal === "models" && <ModelSettings initialModelKey={initialModelKey} state={state} send={value => window.astra.send(active, value)} close={() => setModal(undefined)}/>}

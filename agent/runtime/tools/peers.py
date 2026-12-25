@@ -1,7 +1,8 @@
 """The tools a session uses with the other Astra sessions on this computer (agent/runtime/peer_link.py).
 
 The personal thread can do more with them than other sessions: open a conversation in a project, open a
-closed one again, and tie a task to a work item. Only it is told so.
+closed one again, tie a task to a work item, and give work to a coding agent outside Astra
+(agent/runtime/external_agents.py). Only it is told so.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from functools import wraps
 
+from agent.runtime.external_agents import AGENTS
 from agent.runtime.peer_link import PERSONAL_NAME
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
@@ -43,8 +45,14 @@ _PERSONAL_PARAMETERS = {
                                 "another conversation's. Uncommitted changes are not in the copy, and nothing is merged "
                                 "for you. Use it when several conversations change one project, or the user is working in it."},
     "model": {"type": "string", "maxLength": 200,
-              "description": "With workspace: the model for the new conversation, as provider::model or a model name. "
-                             "Omit to use the user's current choice."},
+              "description": "With workspace: the model for the new conversation, as provider::model or a model name; "
+                             "with agent, that agent's own name for it, such as opus. Omit to use the user's current choice."},
+    "agent": {"type": "string", "enum": list(AGENTS),
+              "description": "With workspace: give the task to this coding agent outside Astra (cc: Claude Code, "
+                             "antigravity: Google Antigravity), in a separate copy of the project. Its provider receives "
+                             "the task text and the project's code, and it uses the user's own allowance. Before a new "
+                             "task, tell the user its main points and get their agreement; sending work back needs none. "
+                             "Leave out anything from mail, chats or memory that the work does not need."},
     "item_id": {"type": "string", "maxLength": 40,
                 "description": "The work item (work_items) this new task belongs to."},
 }

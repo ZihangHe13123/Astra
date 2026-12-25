@@ -137,14 +137,15 @@ def completed_response(response: dict, *, account: str, model: str) -> dict:
         raise LLMResponseError("reasoning_only_response" if summaries else "empty_response", "Codex returned no answer or tool call.")
     raw = response.get("usage") or {}
     prompt, completion = int(raw.get("input_tokens") or 0), int(raw.get("output_tokens") or 0)
-    cached = int((raw.get("input_tokens_details") or {}).get("cached_tokens") or 0)
+    cached = (raw.get("input_tokens_details") or {}).get("cached_tokens")
+    # Not reported is unknown; a reported 0 is a miss.
+    cache = {} if cached is None else {"prompt_cache_hit_tokens": int(cached), "prompt_cache_miss_tokens": max(0, prompt - int(cached))}
     return {"content": content, "tool_calls": calls, "reasoning_content": "\n\n".join(summaries),
             "finish_reason": "tool_calls" if calls else "stop", "tool_call_state": "complete",
             STATE_KEY: {"provider": "openai-codex", "account": account_scope(account), "model": model,
                         "signature": signature({"content": content, "tool_calls": calls}), "items": skeleton,
                         "reasoning_tokens": int((raw.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)},
-            "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
-                      "prompt_cache_hit_tokens": cached, "prompt_cache_miss_tokens": max(0, prompt - cached)}}
+            "usage": {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion, **cache}}
 
 
 class OutputStream:

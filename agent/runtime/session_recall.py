@@ -174,6 +174,13 @@ def hide_turn_messages(messages: TurnMessages | None) -> Token[TurnMessages | No
     return _TURN_MESSAGES.set(messages)
 
 
+def hide_turn_message(message_id: int) -> None:
+    """Keep one more message of the running turn out of its own conversation search."""
+    messages = _TURN_MESSAGES.get()
+    if messages is not None:
+        _TURN_MESSAGES.set(replace(messages, ids=messages.ids | {message_id}))
+
+
 def restore_turn_messages(token: Token[TurnMessages | None]) -> None:
     try:
         _TURN_MESSAGES.reset(token)

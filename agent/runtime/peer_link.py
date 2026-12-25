@@ -26,9 +26,12 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
+from agent.runtime.conversation_branches import checked_branch_id, conversation_scopes, first_run
+from agent.runtime.process_env import pid_alive
 from agent.runtime.sqlite_wal import enable_wal
 
 TASK_STATES = ("submitted", "working", "input-required", "completed", "failed", "canceled", "rejected")
@@ -98,6 +101,15 @@ CREATE TABLE IF NOT EXISTS peer_messages(
     delivered_at REAL
 );
 CREATE INDEX IF NOT EXISTS peer_messages_inbox ON peer_messages(recipient, delivered_at, seq);
+CREATE TABLE IF NOT EXISTS mailbox(site TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS conversations(
+    folder TEXT NOT NULL,
+    name TEXT NOT NULL,
+    first TEXT NOT NULL,
+    main TEXT UNIQUE NOT NULL,
+    others TEXT UNIQUE NOT NULL,
+    PRIMARY KEY(folder, name)
+);
 """
 # Columns added after the first version. Sessions of either version may share the file for a while.
 TASK_COLUMNS = {
@@ -124,6 +136,14 @@ PEER_COLUMNS = {
     "conversation": "TEXT NOT NULL DEFAULT ''",
     # The model it was opened with for a task, while it is still on it; empty means the user's own choice.
     "model": "TEXT NOT NULL DEFAULT ''",
+    # An outside agent doing the work, e.g. cc (agent/runtime/external_agents.py); empty for an Astra conversation.
+    "agent": "TEXT NOT NULL DEFAULT ''",
+    "agent_session": "TEXT NOT NULL DEFAULT ''",  # that agent's own id for its conversation
+    "agent_process": "TEXT NOT NULL DEFAULT ''",  # its running process, "pid start-token"; empty when none runs
+}
+CONVERSATION_COLUMNS = {
+    "first": "TEXT NOT NULL DEFAULT ''",  # the run it began with
+    "others": "TEXT NOT NULL DEFAULT ''",  # what the ids of its other reply versions start with
 }
 
 
@@ -150,14 +170,118 @@ def default_name(first_request: str, session: str) -> str:
     return clean_name(text[:18]) or fallback_name(session)
 
 
+def mailbox_site(db: sqlite3.Connection) -> str:
+    """This computer in the ids of this mailbox. The mailbox keeps it, because the computer's own name changes with
+    the network it is on, and a session under a new id has none of its tasks and unread mail."""
+    row = db.execute("SELECT site FROM mailbox").fetchone()
+    return row["site"] if row else site_name()
+
+
+def _use_one_site(db: sqlite3.Connection, site: str, now: float) -> None:
+    """Bring sessions known by another name of this computer under the one the mailbox keeps. The file is on this
+    computer, so every session in it was here; one known by two names is one session, as last opened.
+
+    Astra from before the mailbox kept a name goes on writing the ids it joined with. Those of a session that is still
+    open there are left as they are, and follow when the mailbox is next opened after it has closed. After a sleep its
+    last heartbeat is old for a moment, so its process is asked for too; after a day, that is another one's number."""
+    peers = {row["peer_id"]: row for row in db.execute("SELECT rowid, peer_id, pid, status, joined_at, heartbeat_at FROM peers")}
+    running = {peer_id for peer_id, row in peers.items()
+               if row["status"] != "closed" and row["heartbeat_at"] >= now - 86_400 and pid_alive(row["pid"])}
+    columns = (("peer_tasks", "requester"), ("peer_tasks", "assignee"), ("peer_messages", "sender"), ("peer_messages", "recipient"))
+    known = set(peers).union(*({row[0] for row in db.execute(f"SELECT DISTINCT {column} FROM {table}")} for table, column in columns))
+    for old in known - running:
+        name, _, session = old.partition(":")
+        if name == site:
+            continue
+        new = f"{site}:{session}"
+        if old in peers:
+            mine, kept = peers[old], peers.get(new)
+            if kept is None or new not in running and (mine["joined_at"], mine["rowid"]) > (kept["joined_at"], kept["rowid"]):
+                db.execute("DELETE FROM peers WHERE peer_id=?", (new,))
+                db.execute("UPDATE peers SET peer_id=? WHERE peer_id=?", (new, old))
+                peers[new] = mine
+            else:
+                db.execute("DELETE FROM peers WHERE peer_id=?", (old,))
+        for table, column in columns:
+            db.execute(f"UPDATE {table} SET {column}=? WHERE {column}=?", (new, old))
+
+
+@dataclass(frozen=True)
+class Conversation:
+    """One saved conversation in the mailbox, in all its reply versions. Each version is a peer of its own, and its
+    name need not say whose it is: a name is the first request, or what someone called it. The ids do.
+
+    The main version goes by the name of its file. Two folders of sessions can hold the same one, such as the personal
+    thread's: it stands for the conversation that joined first, and in the other folder the main version has an id
+    like those of its other versions. A conversation keeps its ids where it is, also when it is started over there, and
+    takes them along when it is moved."""
+
+    main: str
+    others: str  # what the ids of the other versions start with
+
+    @classmethod
+    def find(cls, db: sqlite3.Connection, path: str | Path, *, site: str = "", keep: bool = False) -> Conversation:
+        """``keep``: note its ids and what it began with, so that it keeps them (inside a write)."""
+        name, others = conversation_scopes(path)
+        site = site or mailbox_site(db)
+        home = Path(db.execute("PRAGMA database_list").fetchone()["file"]).resolve().parent
+        folder = str(Path(path).resolve().parent)
+        try:
+            # As seen from the mailbox: moved or copied together, they still belong together.
+            folder = os.path.relpath(folder, home)
+        except ValueError:
+            pass  # on another drive
+        first = first_run(path)
+        rows = db.execute("SELECT * FROM conversations WHERE name=?", (name,)).fetchall()
+        known = next((row for row in rows if row["folder"] == folder), None)
+        if known is None and first:
+            # Moved here: it began with the same run. That it is gone from where it was says nothing by itself, as
+            # that folder may only be out of reach; while it is there too, this one is a copy.
+            known = next((row for row in rows if row["first"] == first
+                          and first_run(home / row["folder"] / f"{name}.json") != first), None)
+        if known is not None:
+            # The build before this column adds rows without it while it is still open: there, the ids of the other
+            # versions came from where the conversation is saved. Nothing at all would stand for every session here.
+            main, others = known["main"], known["others"] or others
+        else:
+            if any(row["others"] == others for row in rows):  # still those of one that was here before
+                others = f"branch_{uuid.uuid4().hex[:16]}_"
+            main = f"{others}main" if any(row["main"] == name for row in rows) else name
+        if keep and (known is None or known["folder"] != folder or not known["others"] or first not in ("", known["first"])):
+            db.execute("INSERT OR REPLACE INTO conversations(folder, name, first, main, others) VALUES (?, ?, ?, ?, ?)",
+                       (folder, name, first or (known["first"] if known else ""), main, others))
+        return cls(f"{site}:{main}", f"{site}:{others}")
+
+    def version(self, branch_id: str) -> str:
+        return self.main if branch_id == "main" else self.others + checked_branch_id(branch_id)
+
+    @property
+    def owner(self) -> str:
+        """Whose something in the mailbox is, whichever version made it."""
+        return self.main.partition(":")[2]
+
+    def __contains__(self, peer_id: str) -> bool:
+        return peer_id == self.main or peer_id.startswith(self.others)
+
+    # The same for a query on peer_tasks t, with these values.
+    ASKED = "(t.requester=:main OR substr(t.requester,1,length(:others))=:others)"
+
+    @property
+    def values(self) -> dict[str, str]:
+        return {"main": self.main, "others": self.others}
+
+
 class PeerLink:
     def __init__(self, path: str | Path, *, site: str | None = None, clock: Callable[[], float] = time.time):
         self.path = Path(path)
-        self.site = site or site_name()
         self.clock = clock
+        self.session = ""  # the joined session, as its own process calls it; others know it by peer_id
+        self._owner = ""  # whose work items its tasks can be for
+        self._new: str | Path | None = None  # where its conversation is saved, until it has begun
         self.peer_id = ""
         self.name = ""
         self.model = ""  # see PEER_COLUMNS
+        self.agent = ""  # likewise; set before join() by the process that runs an outside agent
         # The backend admits one claim per turn. A report predating this claim (e.g. resuming
         # in the project) does not count as a report on the newly delivered instructions.
         self._claimed_counts: dict[str, int] = {}
@@ -166,14 +290,21 @@ class PeerLink:
             db.executescript(SCHEMA)
         with self._db(write=True) as db:
             self._add_columns(db)
+            if db.execute("SELECT 1 FROM mailbox").fetchone() is None:
+                # One from before this was kept goes on under the name last used in it.
+                last = db.execute("SELECT peer_id FROM peers ORDER BY joined_at DESC LIMIT 1").fetchone()
+                db.execute("INSERT INTO mailbox(site) VALUES (?)",
+                           (last["peer_id"].partition(":")[0] if last else site or site_name(),))
+            _use_one_site(db, mailbox_site(db), self.clock())
+            self.site = site or mailbox_site(db)
         try:
             os.chmod(self.path, 0o600)
         except OSError:
             pass
 
-    @staticmethod
-    def _add_columns(db: sqlite3.Connection) -> None:
-        for table, columns in (("peers", PEER_COLUMNS), ("peer_tasks", TASK_COLUMNS), ("peer_messages", MESSAGE_COLUMNS)):
+    def _add_columns(self, db: sqlite3.Connection) -> None:
+        for table, columns in (("peers", PEER_COLUMNS), ("peer_tasks", TASK_COLUMNS), ("peer_messages", MESSAGE_COLUMNS),
+                               ("conversations", CONVERSATION_COLUMNS)):
             present = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
             for name, kind in columns.items():
                 if name not in present:
@@ -181,6 +312,12 @@ class PeerLink:
                     if name == "accepted_at":
                         # Results from before there was a check are not waiting for one.
                         db.execute("UPDATE peer_tasks SET accepted_at=updated_at WHERE state='completed'")
+                    if name == "others":
+                        # Until then, the ids of the other versions came from where the conversation is saved.
+                        for row in db.execute("SELECT rowid, folder, name FROM conversations").fetchall():
+                            path = self.path.resolve().parent / row["folder"] / f"{row['name']}.json"
+                            db.execute("UPDATE conversations SET first=?, others=? WHERE rowid=?",
+                                       (first_run(path), conversation_scopes(path)[1], row["rowid"]))
 
     @contextmanager
     def _db(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -203,15 +340,20 @@ class PeerLink:
 
     # -- directory -------------------------------------------------------------------------
 
-    def join(self, session: str, name: str, *, workspace: str = "", status: str = "idle", conversation: str = "") -> str:
+    def join(self, session: str, name: str, *, workspace: str = "", status: str = "idle", conversation: str = "",
+             path: str | Path | None = None) -> str:
         """Announce this session. A reopened session keeps its identity, its name (the one it
-        was given, not the suggested one) and its unread mail."""
+        was given, not the suggested one) and its unread mail. ``path``: where its conversation is saved."""
         if not session:
             raise PeerError("A peer needs a session.")
         self._claimed_counts.clear()
-        self.peer_id = f"{self.site}:{session}"
         now = self.clock()
         with self._db(write=True) as db:
+            self.peer_id, self._owner, self._new = f"{self.site}:{session}", session, path
+            if path:
+                saved, (main, others) = Conversation.find(db, path, site=self.site, keep=True), conversation_scopes(path)
+                self.peer_id = saved.version("main" if session == main else session.removeprefix(others))
+                self._owner = saved.owner
             row = db.execute("SELECT name, pid FROM peers WHERE peer_id=?", (self.peer_id,)).fetchone()
             if row is not None and row["pid"] != os.getpid():
                 # The process that was doing this session's tasks is gone, and a turn it was in with it.
@@ -225,9 +367,14 @@ class PeerLink:
             while self.name.lower() in taken:
                 suffix += 1
                 self.name = clean_name(f"{base[:MAX_NAME - 3]} {suffix}")
-            db.execute("INSERT OR REPLACE INTO peers(peer_id, name, workspace, pid, status, joined_at, heartbeat_at, "
-                       "conversation, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                       (self.peer_id, self.name, workspace, os.getpid(), status, now, now, conversation, self.model))
+            # An existing row is updated, not replaced: what is not named here, the agent's session and process, stays.
+            db.execute("INSERT INTO peers(peer_id, name, workspace, pid, status, joined_at, heartbeat_at, conversation, model, "
+                       "agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(peer_id) DO UPDATE SET name=excluded.name, "
+                       "workspace=excluded.workspace, pid=excluded.pid, status=excluded.status, joined_at=excluded.joined_at, "
+                       "heartbeat_at=excluded.heartbeat_at, conversation=excluded.conversation, model=excluded.model, "
+                       "agent=CASE WHEN excluded.agent='' THEN agent ELSE excluded.agent END",
+                       (self.peer_id, self.name, workspace, os.getpid(), status, now, now, conversation, self.model, self.agent))
+        self.session = session
         return self.peer_id
 
     def heartbeat(self, status: str) -> None:
@@ -236,15 +383,41 @@ class PeerLink:
         with self._db(write=True) as db:
             db.execute("UPDATE peers SET status=?, heartbeat_at=?, pid=?, model=? WHERE peer_id=?",
                        (status, self.clock(), os.getpid(), self.model, self.peer_id))
+            self._note_beginning(db)
 
-    def leave(self) -> None:
-        """Go offline; the entry stays so the session's name and mail survive a reopen."""
+    def _note_beginning(self, db: sqlite3.Connection) -> None:
+        """A conversation that joined before it had begun is known by its first run from here on."""
+        if self._new and first_run(self._new):
+            Conversation.find(db, self._new, site=self.site, keep=True)
+            self._new = None
+
+    def leave(self, *, unless_mail: bool = False) -> bool:
+        """Go offline; the entry stays so the session's name and mail survive a reopen. ``unless_mail``: stay, and
+        answer False, when mail is due. Decided together, so nothing sent to an open session is left behind."""
         if not self.peer_id:
-            return
+            return True
         with self._db(write=True) as db:
+            if unless_mail and db.execute("SELECT 1 " + _INBOX + " LIMIT 1", (self.peer_id, *TERMINAL_STATES)).fetchone():
+                return False
+            self._note_beginning(db)  # it may have begun since the last heartbeat, and be moved before it is opened again
             db.execute("UPDATE peers SET status='closed', heartbeat_at=0 WHERE peer_id=? AND pid=?",
                        (self.peer_id, os.getpid()))
-        self.peer_id = ""
+        self.peer_id = self.session = ""
+        return True
+
+    def save_agent(self, *, session: str | None = None, process: str | None = None) -> None:
+        """Note the outside agent's session or running process on this peer; None leaves one as it is."""
+        with self._db(write=True) as db:
+            db.execute("UPDATE peers SET agent_session=COALESCE(?, agent_session), agent_process=COALESCE(?, agent_process) "
+                       "WHERE peer_id=?", (session, process, self.peer_id))
+
+    def agents(self) -> list[dict]:
+        """Every outside agent known here, open or closed."""
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM peers WHERE agent!=''").fetchall()
+        return [{"peer_id": r["peer_id"], "name": r["name"], "workspace": r["workspace"], "agent": r["agent"], "pid": r["pid"],
+                 "agent_session": r["agent_session"], "agent_process": r["agent_process"],
+                 "online": r["heartbeat_at"] >= self.clock() - ONLINE_SECONDS} for r in rows]
 
     def rename(self, name: str) -> str:
         name = clean_name(name)
@@ -265,7 +438,8 @@ class PeerLink:
         with self._db() as db:
             rows = db.execute("SELECT * FROM peers WHERE heartbeat_at >= ? AND peer_id != ? "
                               "ORDER BY heartbeat_at DESC", (self.clock() - ONLINE_SECONDS, self.peer_id)).fetchall()
-        return [{"peer_id": r["peer_id"], "name": r["name"], "status": r["status"], "workspace": r["workspace"]}
+        return [{"peer_id": r["peer_id"], "name": r["name"], "status": r["status"], "workspace": r["workspace"],
+                 "agent": r["agent"]}
                 for r in rows]
 
     def closed_peers(self, limit: int = 20) -> list[dict]:
@@ -273,7 +447,8 @@ class PeerLink:
         with self._db() as db:
             rows = db.execute("SELECT * FROM peers WHERE heartbeat_at < ? AND peer_id != ? ORDER BY joined_at DESC LIMIT ?",
                               (self.clock() - ONLINE_SECONDS, self.peer_id, limit)).fetchall()
-        return [{"peer_id": r["peer_id"], "name": r["name"], "workspace": r["workspace"], "opened_at": r["joined_at"]}
+        return [{"peer_id": r["peer_id"], "name": r["name"], "workspace": r["workspace"], "opened_at": r["joined_at"],
+                 "agent": r["agent"]}
                 for r in rows]
 
     def _online(self, db: sqlite3.Connection, peer_id: str) -> bool:
@@ -305,9 +480,9 @@ class PeerLink:
 
     @staticmethod
     def _closed(db: sqlite3.Connection, peer_id: str) -> dict:
-        row = db.execute("SELECT name, workspace, conversation, model FROM peers WHERE peer_id=?", (peer_id,)).fetchone()
+        row = db.execute("SELECT name, workspace, conversation, model, agent FROM peers WHERE peer_id=?", (peer_id,)).fetchone()
         return {"peer_id": peer_id, "name": row["name"], "workspace": row["workspace"], "model": row["model"],
-                "session": row["conversation"] or peer_id.split(":", 1)[-1]}
+                "session": row["conversation"] or peer_id.split(":", 1)[-1], "agent": row["agent"]}
 
     def _resolve(self, db: sqlite3.Connection, target: str) -> sqlite3.Row:
         target = str(target or "").strip()
@@ -434,11 +609,24 @@ class PeerLink:
             raise PeerError(f"Task {task_id} reached {MAX_TASK_MESSAGES} messages. {hint}")
         return task
 
-    def send(self, text: str, *, to: str = "", task_id: str = "", item_id: str = "", reopened: bool = False) -> dict:
+    def _check_new_tasks(self, db: sqlite3.Connection) -> None:
+        opened = db.execute("SELECT COUNT(*) FROM peer_tasks WHERE requester=? AND created_at>=?",
+                            (self.peer_id, self.clock() - 3600)).fetchone()[0]
+        if opened >= MAX_NEW_TASKS_PER_HOUR:
+            raise PeerError(f"This session opened {opened} tasks in the last hour; finish or report before opening more.")
+
+    def check_new_task(self) -> None:
+        """Raises when ``send`` would refuse this session one more task, before something is made for that task."""
+        with self._db() as db:
+            self._check_new_tasks(db)
+
+    def send(self, text: str, *, to: str = "", task_id: str = "", item_id: str = "", reopened: bool = False,
+             refuse_agent: Callable[[str], str] | None = None) -> dict:
         """Open a task for another session, or add a message to a task this session is part of. The requester's
         message on a result it has not accepted sends the task back to work. ``sent`` is False in the answer when
         the message was kept back (``hear_stop``). ``reopened``: the other session was opened again to go on with
-        this, so a stop that only came out then is told with the answer."""
+        this, so a stop that only came out then is told with the answer. ``refuse_agent`` says why an outside agent
+        may not be given a new task from here; empty when it may."""
         text = str(text or "").strip()
         if not text or len(text) > MAX_TEXT:
             raise PeerError(f"A message needs text of at most {MAX_TEXT} characters.")
@@ -468,12 +656,11 @@ class PeerLink:
             if item_id:
                 # Opening a conversation can take a while. Recheck under the same lock as the insert.
                 from .work_items import require_open_item
-                item_id = require_open_item(db, item_id)
+                item_id = require_open_item(db, item_id, self._owner)
             peer = self._resolve(db, to)
-            opened = db.execute("SELECT COUNT(*) FROM peer_tasks WHERE requester=? AND created_at>=?",
-                                (self.peer_id, self.clock() - 3600)).fetchone()[0]
-            if opened >= MAX_NEW_TASKS_PER_HOUR:
-                raise PeerError(f"This session opened {opened} tasks in the last hour; finish or report before opening more.")
+            if peer["agent"] and refuse_agent is not None and (reason := refuse_agent(peer["agent"])):
+                raise PeerError(reason)
+            self._check_new_tasks(db)
             now = self.clock()
             task = {"task_id": f"{self.site}:t-{uuid.uuid4().hex[:8]}"}
             title = text.splitlines()[0][:80]
@@ -542,12 +729,20 @@ class PeerLink:
                 self._post(db, task, task["requester"], "canceled", TAKEN_OVER)
         return [{"task_id": task["task_id"], "to": task["requester_name"], "state": "canceled"} for task in rows]
 
-    def claim_inbox(self, limit: int = 20) -> list[dict]:
+    def instructions(self, task_id: str, *, since: float = 0.0) -> list[str]:
+        """Everything this session was told on a task and has read (since then), oldest first."""
+        with self._db() as db:
+            return [r["body"] for r in db.execute(
+                "SELECT body FROM peer_messages WHERE task_id=? AND recipient=? AND delivered_at > ? ORDER BY seq",
+                (task_id, self.peer_id, since))]
+
+    def claim_inbox(self, limit: int = 20, *, task_id: str = "", leave_unread: bool = False) -> list[dict]:
         """Take the unread mail for one turn; each message is handed out once.
 
         A turn's answer can belong to one task only, so the oldest unread message decides what it is for: everything
         unread on that task when it was given to this session, or else the replies on tasks this session gave out.
-        The rest stays unread for later turns."""
+        The rest stays unread for later turns. ``task_id``: only what is unread on that task, whatever is older.
+        ``leave_unread``: start on it, but let it count as read only with ``mark_read``, once it has reached the reader."""
         if not self.peer_id:
             return []
         with self._db(write=True) as db:
@@ -556,8 +751,9 @@ class PeerLink:
             db.execute("UPDATE peer_messages SET held=0 WHERE recipient=? AND delivered_at IS NULL AND held=1 AND task_id IN ("
                        "SELECT task_id FROM peer_messages WHERE recipient=? AND delivered_at IS NULL AND held=0 "
                        "AND state IN ('submitted','working'))", (self.peer_id, self.peer_id))
-            oldest = db.execute("SELECT t.task_id, t.assignee " + _INBOX + " ORDER BY m.seq LIMIT 1",
-                                (self.peer_id, *TERMINAL_STATES)).fetchone()
+            oldest = db.execute("SELECT t.task_id, t.assignee " + _INBOX + (" AND t.task_id=?" if task_id else "")
+                                + " ORDER BY m.seq LIMIT 1",
+                                (self.peer_id, *TERMINAL_STATES, *([task_id] if task_id else []))).fetchone()
             if oldest is None:
                 return []
             given = oldest["assignee"] == self.peer_id
@@ -565,8 +761,8 @@ class PeerLink:
                               "(SELECT body FROM peer_messages f WHERE f.task_id=m.task_id ORDER BY f.seq LIMIT 1) AS request "
                               + _INBOX + (" AND t.task_id=?" if given else " AND t.assignee!=?") + " ORDER BY m.seq LIMIT ?",
                               (self.peer_id, *TERMINAL_STATES, oldest["task_id"] if given else self.peer_id, limit)).fetchall()
-            db.execute(f"UPDATE peer_messages SET delivered_at=? WHERE seq IN ({','.join('?' * len(rows))})",
-                       (self.clock(), *[r["seq"] for r in rows]))
+            if not leave_unread:
+                self._mark_read(db, [r["seq"] for r in rows])
             # Taking a new task's mail is starting on it: the asker sees working, not a task nobody
             # has picked up (live 2026-09-25: the asker polled a task the other session was doing).
             # A reclaimed, never-started request has input-required until its first delivery.
@@ -575,6 +771,13 @@ class PeerLink:
                            "AND task_id=?", (self.clock(), oldest["task_id"]))
         self._claimed_counts = {r["task_id"]: r["task_messages"] for r in rows} if given else {}
         return [dict(r) for r in rows]
+
+    def mark_read(self, messages: list[dict]) -> None:
+        with self._db(write=True) as db:
+            self._mark_read(db, [m["seq"] for m in messages])
+
+    def _mark_read(self, db: sqlite3.Connection, seqs: list[int]) -> None:
+        db.execute(f"UPDATE peer_messages SET delivered_at=? WHERE seq IN ({','.join('?' * len(seqs))})", (self.clock(), *seqs))
 
     def release(self, messages: list[dict]) -> None:
         """Put claimed mail back when the turn that should read it could not start."""
@@ -593,15 +796,18 @@ class PeerLink:
         with self._db() as db:
             return db.execute("SELECT 1 " + _INBOX + " LIMIT 1", (self.peer_id, *TERMINAL_STATES)).fetchone() is not None
 
-    def tasks(self) -> list[dict]:
-        """Open tasks this session requested or was given."""
+    def tasks(self, personal: str | Path | None = None) -> list[dict]:
+        """Open tasks this session requested or was given. ``personal``, where the personal thread is saved, marks
+        those it gave."""
         with self._db() as db:
+            thread = Conversation.find(db, personal) if personal else None
             rows = db.execute("SELECT * FROM peer_tasks WHERE (requester=? OR assignee=?) AND state NOT IN "
                               f"({','.join('?' * len(TERMINAL_STATES))}) ORDER BY updated_at DESC",
                               (self.peer_id, self.peer_id, *sorted(TERMINAL_STATES))).fetchall()
         return [{"task_id": r["task_id"], "title": r["title"], "state": r["state"],
                  "role": "requester" if r["requester"] == self.peer_id else "assignee",
-                 "with": r["assignee_name"] if r["requester"] == self.peer_id else r["requester_name"]}
+                 "with": r["assignee_name"] if r["requester"] == self.peer_id else r["requester_name"],
+                 **({"personal": True} if thread and r["requester"] != self.peer_id and r["requester"] in thread else {})}
                 for r in rows]
 
     def can_report(self, task_id: str) -> bool:

@@ -4,6 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 
+# Provenance of a message the person sent while a turn was running.
+USER_STEERING = "user_steering"
+# The person's own words saved inside a running turn. They continue that turn rather than start another.
+PERSON_WITHIN_TURN = frozenset({"user_question_answer", USER_STEERING})
+
 
 def message_source_ref(message: dict, index: int) -> dict:
     """A content-verified canonical position shared by runtime and GUI readers."""

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
 
 from agent.cli import memory_consolidation_preferences as memory
-from agent.runtime.json_preferences import update_preferences
+from agent.runtime.json_preferences import UnreadablePreferences, read_preferences, update_preferences
 from agent.runtime.memory_proposals import ConsolidationRoute
 
 _MODEL = "followups_model"
@@ -25,6 +26,15 @@ def _settings() -> dict:
 
 def load_followups_mode() -> str:
     return "off" if _settings().get("followups") == "off" else "on"
+
+
+def recording_revision() -> str | None:
+    """An accepted write can wait in the queue through an off/on cycle."""
+    try:
+        settings = read_preferences(memory.consolidation_settings_path())
+    except UnreadablePreferences:
+        return None
+    return None if settings.get("followups") == "off" else settings.get("followups_revision", "")
 
 
 def load_research_mode() -> str:
@@ -157,7 +167,7 @@ def preferences() -> dict:
                            "following": _EXECUTOR not in settings, "model": asdict(executor(settings).status)}}
 
 
-def set_preference(action: str, value: str = "") -> None:
+def set_preference(action: str, value: str = "", *, before_enable: Callable[[], None] | None = None) -> None:
     def change(settings: dict) -> None:
         if action == "assistance" and value in (*LEVELS, "off"):
             if value == "off" or assistance_level(settings) == "off":
@@ -191,9 +201,14 @@ def set_preference(action: str, value: str = "") -> None:
             if settings.pop(_GRANT, None):
                 record_withdrawal(settings, "revoked")
         elif action in ("on", "off"):
+            # The settings lock serializes off/on across windows. Do not publish
+            # "on" until copies from the previous generation have been removed.
+            if action == "on" and settings.get("followups") == "off" and before_enable:
+                before_enable()
             settings["followups"] = action
             if action == "off":
                 record_withdrawal(settings, "off")
+                settings["followups_revision"] = settings[_WITHDRAWN]
         elif action == "research" and value in ("on", "off"):
             settings["followups_research"] = value
         elif action == "reasoning" and value in ("off", "high"):

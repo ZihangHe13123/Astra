@@ -2,7 +2,7 @@
 
 ``export`` copies what Astra keeps about the person: the two core memory files, saved memories,
 conversations and their search index, scheduled jobs, the personal thread's work items with the messages
-between sessions, learned skills, and the files the personal thread wrote in its own folder. SQLite files go
+between sessions, what outside agents were told and answered, learned skills, and the files the personal thread wrote in its own folder. SQLite files go
 through SQLite's backup API, so an export is consistent while Astra runs.
 Credentials and logins (.env, provider connections, the WeChat login, browser profiles, paired phones) are
 never exported, nor is any .env file or file named like a key inside the exported folders.
@@ -10,7 +10,7 @@ never exported, nor is any .env file or file named like a key inside the exporte
 ``wipe`` deletes the same data and every copy made from it (search and vector indexes, task, event and
 approval records, the desktop's history cache and pasted images, photos and files sent from a phone, the edit
 snapshots and caches in the personal folder, speech made for a phone and the phone's audit log). It runs only
-while no other Astra runs, and only when the person types 清除. The files the personal thread wrote, its work
+while no other Astra and no outside agent runs, and only when the person types 清除. The files the personal thread wrote, its work
 like any project's, go only with --personal-files, and browser profiles (logins inside Astra's own browser)
 only with --browser-data. Settings, models, credentials and logins (paired phones among them), the mail cache
 and activity history stay. In a source checkout, files tracked by git are never deleted.
@@ -108,6 +108,7 @@ def items() -> list[Item]:
         Item("recall", "对话搜索索引", recall, True),
         Item("jobs", "定时任务、跟进事项、结果和过程", state_path("jobs"), True),
         Item("peers", "个人对话的事项和会话之间的消息", _env_path("ASTRA_PEER_DB", state_path("peers.db")), True),
+        Item("external-agents", "外部 agent 的任务说明和回复", state_path("external-agents"), True),
         Item("skills", "学到的技能", skills / "learned", True),
         Item("skills-journal", "技能学习记录", learning_home(skills), True),
         Item("learning", "技能学习建议", default_learning_path(), True),
@@ -428,6 +429,35 @@ def _others_running(install, *, desktop: bool) -> list[dict]:
     return [item for item in active_instances(install) if not (desktop and item.get("role") == "desktop")]
 
 
+def _outside_agent_running() -> bool:
+    """Whether an agent outside Astra still works. It and its worker go on when Astra closes, and need the mailbox and
+    their records. A worker holds locks beside the mailbox; an agent that outlived its worker is noted in the mailbox."""
+    from agent.runtime.external_agents import still_running
+    from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
+    from agent.runtime.paths import state_path
+
+    mailbox = _env_path("ASTRA_PEER_DB", state_path("peers.db")).resolve()
+    for path in (mailbox.parent / "external-agents").glob("*.lock"):
+        lock = InstanceLock(path)
+        try:
+            lock.acquire(existing=True)
+        except InstanceAlreadyRunning:
+            return True
+        except FileNotFoundError:
+            continue
+        lock.release()
+    if not mailbox.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(f"{mailbox.as_uri()}?mode=rw", uri=True, timeout=10)) as db:
+            noted = [row[0] for row in db.execute("SELECT agent_process FROM peers WHERE agent_process!=''")]
+    except sqlite3.DatabaseError as exc:
+        if "no such" in str(exc) or "not a database" in str(exc):
+            return False  # from before there were such agents, or no mailbox at all
+        raise OSError(f"{mailbox} 读不了，无法确认外部 agent 是否还在干活，没有清除：{exc}") from exc
+    return any(map(still_running, noted))
+
+
 def _remove(path: Path, tracked: set[Path], *, spare_keys: bool = False) -> tuple[int, list[Path]]:
     """Delete ``path`` (with SQLite's side files), keeping tracked files, and key files when asked. Links inside,
     junctions included, are neither followed nor removed. Returns how many files went and the links left."""
@@ -473,6 +503,8 @@ def wipe(confirmation: str, *, browser_data: bool = False, personal_files: bool 
         if running:
             roles = "、".join(sorted({str(item.get("role") or "Astra") for item in running}))
             raise ValueError(f"先关掉正在运行的 Astra（{roles}），再清除。")
+        if _outside_agent_running():
+            raise ValueError("外部 agent 还在干活，它不随 Astra 退出。等它做完，或打开 Astra 撤回它的任务，再清除。")
         # A folder inside another item's folder goes first, so it is counted (or fails) as itself.
         for item in sorted(items(), key=lambda item: -len(item.path.parts)):
             if (item.browser and not browser_data) or (item.personal and not personal_files):

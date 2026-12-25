@@ -264,7 +264,13 @@ def register_mail_tool(registry: ToolRegistry, *, project_root: Path,
                 box = _opened(open_box, config)
                 if binding is None and box.store.legacy_ref_owner(ref_folder, generation, ref_uid) != config.account:
                     raise ValueError("The old ref is gone or its original mailbox cannot be verified; search again.")
-                opened = box.read(ref_folder, ref_uid, uidvalidity=generation, refresh=binding is not None)
+                try:
+                    # The ref names one message for good, so a cached copy is that message: no need to connect.
+                    opened = box.read(ref_folder, ref_uid, uidvalidity=generation, refresh=False)
+                except MailError as exc:
+                    if binding is None or exc.code not in ("message_not_found", "no_cache"):
+                        raise
+                    opened = box.read(ref_folder, ref_uid, uidvalidity=generation, refresh=True)
             except MailError as exc:
                 if exc.code != "message_not_found":
                     raise

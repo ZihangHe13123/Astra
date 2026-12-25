@@ -35,7 +35,20 @@ def protocol(tmp_path, request, monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     proc = None
     try:
-        proc, _, seen, wait_for = _start_question_protocol_backend(tmp_path, server.server_port, "work")
+        bootstrap = None
+        if getattr(request, "param", "") == "block-header":
+            bootstrap = """
+from agent.runtime.session_store import SessionStore
+publish = SessionStore._publish_header
+def checked(store, header):
+    if (store.header_path.parent / 'block-header').exists():
+        raise PermissionError('injected failure publishing the header')
+    publish(store, header)
+SessionStore._publish_header = checked
+runpy.run_module('agent.cli.backend', run_name='__main__')
+"""
+        proc, _, seen, wait_for = _start_question_protocol_backend(
+            tmp_path, server.server_port, "work", bootstrap_code=bootstrap)
 
         def send(payload):
             proc.stdin.write(json.dumps(payload) + "\n")
@@ -335,15 +348,13 @@ def test_busy_retry_rejection_does_not_end_the_running_turn(protocol, command):
     assert [e["type"] for e in protocol.seen[boundary:]].count("done") == 1
 
 
+@pytest.mark.parametrize("protocol", ["block-header"], indirect=True)
 def test_failed_fixture_leave_reports_error_and_keeps_backend_usable(protocol, tmp_path):
     _command(protocol, "/fixture private_test")
     protocol.send({"type": "message", "text": "keep this draft"})
     _completed_turn(protocol)
-    # Fail the leave's save in place by occupying the header's temporary name.
-    # The session directory cannot be moved aside: the open session holds its
-    # writer lease inside it, and Windows refuses to rename a directory while
-    # a file beneath it is open.
-    blocker = tmp_path / "sessions/fixture/private_test.header.tmp"
+    # Fail publication itself, regardless of the temporary filename.
+    blocker = tmp_path / "sessions/fixture/block-header"
     blocker.mkdir()
     try:
         boundary = len(protocol.seen)

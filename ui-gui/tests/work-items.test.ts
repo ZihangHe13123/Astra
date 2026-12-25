@@ -17,6 +17,15 @@ test("a task reads as what it is: claimed is not checked, and stopped is not und
   assert.equal(taskState(task({ state: "something-new" })), "something-new");
   assert.equal(taskLine(task()), "修测试 · 进行中");
   assert.equal(taskLine(task({ with: "修两个测试" })), "进行中", "a conversation called after its task is not named twice");
+  assert.equal(taskLine(task({ state: "to-check", other_version: true })), "修测试 · 交回了结果，还没核对 · 在另一个回复版本里");
+});
+
+test("work an outside agent does has no conversation to open, and says its process is gone rather than a conversation closed", () => {
+  const shown = (over: Partial<WorkTask>) => renderToStaticMarkup(React.createElement(WorkItemsPanel, { view: { items: [], closed: [], tasks: [task({ with: "cc", ...over })] }, openSession: () => {}, openFile: () => {}, fail: () => {} }));
+  assert.ok(!shown({ agent: "cc" }).includes("打开"));
+  assert.ok(shown({ agent: "" }).includes("打开对话：cc") && shown({}).includes("打开对话：cc"), "a conversation, and one from an older backend, still opens");
+  assert.match(taskState(task({ agent: "cc", session_status: "closed" })), /执行进程不在了/);
+  assert.doesNotMatch(taskState(task({ agent: "cc", session_status: "closed" })), /对话/);
 });
 
 test("the panel shows the backend's latest items, with what waits for the person", () => {

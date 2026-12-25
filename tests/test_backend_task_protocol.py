@@ -2378,3 +2378,40 @@ def test_cancel_other_task_does_not_end_active_turn(tmp_path):
         _stop_protocol_backend(proc)
         server.shutdown()
         server.server_close()
+
+
+def test_backend_reports_local_session_write_error_without_blaming_model(tmp_path):
+    from test_backend_memory_consolidation import HeldModel
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HeldModel)
+    server.release = threading.Event()
+    server.release.set()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    bootstrap = """
+from agent.runtime.session_store import SessionStore
+save = SessionStore.save
+
+def fail_once(store, data, *args, **kwargs):
+    if any(m.get("content") == "save probe" for m in data.get("messages", [])):
+        SessionStore.save = save
+        raise OSError("local-path-sentinel")
+    return save(store, data, *args, **kwargs)
+
+SessionStore.save = fail_once
+runpy.run_module("agent.cli.backend", run_name="__main__")
+"""
+    proc, _, seen, wait = _start_question_protocol_backend(
+        tmp_path, server.server_port, "save_error", bootstrap_code=bootstrap)
+    try:
+        wait(lambda e: e.get("type") == "model_info")
+        proc.stdin.write(json.dumps({"type": "message", "text": "save probe"}) + "\n")
+        proc.stdin.flush()
+        error = wait(lambda e: e.get("type") == "error")
+        assert error.get("code") == "session_save_failed"
+        assert "本地" in error["message"] and "保存" in error["message"]
+        assert "local-path-sentinel" not in json.dumps(seen)
+        assert not any(e.get("code") == "provider_request_failed" for e in seen)
+    finally:
+        _stop_protocol_backend(proc)
+        server.shutdown()
+        server.server_close()

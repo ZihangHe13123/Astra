@@ -102,7 +102,7 @@ from agent.runtime.task_store import (
 from agent.runtime.approval_inbox import (
     APPROVAL_DECISIONS, TERMINAL_APPROVAL_STATES, WEB_READS, ApprovalError, ApprovalInbox, ApprovalRecord,
 )
-from agent.runtime.context import AgentContext, _valid_message_timestamp
+from agent.runtime.context import AgentContext, SessionSaveError, _valid_message_timestamp
 from agent.runtime.interrupted_batch import recover_tool_batch
 from agent.runtime.idle_compaction import IdleCompactor
 from agent.cli.history import history_tool_results
@@ -124,7 +124,7 @@ from agent.runtime.jobs.store import note_interaction
 from agent.runtime.jobs.thread import thread_recorder
 from agent.runtime.session_wakeup import SessionWakeups, visible_wakeup_history, wakeup_prompt
 from agent.runtime.browser_control_transport import set_owner_label_provider
-from agent.runtime.peer_link import (FAILED_START_RETRY_SECONDS, HEARTBEAT_SECONDS, PERSONAL_PEER_NAME, TAKEN_OVER,
+from agent.runtime.peer_link import (FAILED_START_RETRY_SECONDS, HEARTBEAT_SECONDS, MAX_TEXT, PERSONAL_PEER_NAME, TAKEN_OVER,
                                      LostTasks, PeerError, PeerLink, default_name, fallback_name, handed_background,
                                      incoming_prompt, turn_stopped)
 from agent.runtime.tools.peers import register_peer_tools
@@ -133,6 +133,7 @@ from agent.runtime.work_items import WorkItemError, WorkItems
 from agent.runtime.tools.web import register_web_tools, create_browser_extract_fn, create_browser_status_fn
 from agent.runtime.tools.workspace import register_workspace_tools
 from agent.runtime.tools.image import register_image_tools, select_vision_tiles_from_holder
+from agent.runtime.external_agents import ExternalAgentError, find_agent, start_external_agent
 from agent.runtime.conversation_opener import OPENED_JOIN_SECONDS, ConversationOpener, ConversationOpenError
 from agent.runtime.page_snapshot import PageSnapshotBroker
 from agent.runtime.tools.browser import register_browser_tools
@@ -151,7 +152,7 @@ from agent.runtime.tools.delegate import register_delegate_tools
 from agent.runtime.context_index.workspace import resolve_workspace
 from agent.runtime.session_recall import SessionRecall as _SessionRecall
 from agent.runtime.session_recall import TurnMessages, configured_session_recall_path
-from agent.runtime.session_recall import hide_turn_messages, restore_turn_messages, turn_messages
+from agent.runtime.session_recall import hide_turn_message, hide_turn_messages, restore_turn_messages, turn_messages
 from agent.runtime.memory_proposals import ConsolidationScheduler
 from agent.runtime.wiki.history import DELIVERED
 from agent.runtime.wiki.writer import WikiScheduler
@@ -214,6 +215,7 @@ from agent.cli.search_preferences import (
     resolve_startup_search_provider,
 )
 from agent.cli.sandbox_preferences import execute_sandbox_command, runs_in_thread, startup_sandbox
+from agent.cli.external_agent_preferences import agent_model, agent_refusal, execute_agents_command
 from agent.cli.vision_tile_preferences import (
     execute_vision_tiles_command,
     load_vision_tiles_enabled,
@@ -313,13 +315,17 @@ def _apply_reloaded_model_profile(agent, entry, api_key: str) -> None:
 setup_logging("backend")
 logger = logging.getLogger(__name__)
 
+# Kept free in the first task for an outside agent, for what it is told about its copy (three paths and a branch).
+AGENT_NOTE_ROOM = 2_000
 _SESSION_CONFLICT_RELOAD_HINT = "用 /session <会话名> 重新载入当前会话，或切换到其他会话。"
 
 
 def _stream_error_message(exc: Exception) -> str:
-    """Return a bounded provider error without reflecting provider text."""
+    """Return a bounded error without reflecting provider text or local paths."""
     from agent.cli.appshots import AppshotValidationError
 
+    if isinstance(exc, SessionSaveError):
+        return SessionSaveError.message
     if type(exc) is AppshotValidationError and len(exc.args) == 1 and type(exc.args[0]) is str:
         code = exc.args[0]
         reasons = {
@@ -1939,7 +1945,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         peer_link = None
     lost_tasks = LostTasks(peer_link) if peer_link is not None else None
     # What the personal thread is pursuing, in the same file as the tasks it hands out.
-    work_items = WorkItems(peer_link.path) if personal_thread and peer_link is not None else None
+    personal_path = session_path("personal")
+    work_items = WorkItems(peer_link.path, thread=personal_path) if personal_thread and peer_link is not None else None
     shown_items: dict = {}
     peer_clock = {"heartbeat": 0.0, "inbox": 0.0}
     peer_lock = asyncio.Lock()  # identity changes and claim/release share one owner
@@ -1955,8 +1962,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
     browser_clock = {"handover": 0.0}
 
     def _peer() -> PeerLink:
-        if (peer_link is None or not peer_link.peer_id
-                or peer_link.peer_id != f"{peer_link.site}:{_window().context.session_scope}"):
+        if peer_link is None or not peer_link.peer_id or peer_link.session != _window().context.session_scope:
             raise ValueError("Messaging other Astra sessions is available after the current conversation branch joins the local mailbox.")
         return peer_link
 
@@ -1965,16 +1971,16 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         if peer_link is None or active_channel.get() or bar_mode.active or minimal_mode.active or local_mode.active:
             return
         session = agent.context.session_scope
-        if peer_link.peer_id == f"{peer_link.site}:{session}":
+        if peer_link.session == session:
             return
         if peer_link.peer_id:
             await durable_io(peer_link.leave)
         first = _first_request(agent.context.messages)
         # Other sessions see the personal thread by that name: their banner and notices say who manages them.
-        name = PERSONAL_PEER_NAME if personal_thread and session == "personal" else default_name(first, session)
+        name = PERSONAL_PEER_NAME if personal_thread else default_name(first, session)
         peer_link.model = _task_model()
         await durable_io(peer_link.join, session, name, workspace=os.getcwd(),
-                         conversation=Path(agent.context.session_path).stem)
+                         conversation=Path(agent.context.session_path).stem, path=agent.context.session_path)
         peer_clock.update(heartbeat=time.monotonic(), inbox=0.0)
         await _peer_snapshot()
 
@@ -1991,7 +1997,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         if peer_link is None or not peer_link.peer_id:
             return
         try:
-            tasks = await durable_io(peer_link.tasks)
+            tasks = await durable_io(peer_link.tasks, personal_path)
         except Exception:
             logger.exception("could not read open peer tasks")
             return
@@ -2095,21 +2101,68 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                              + (f", and {len(keys) - 40} more." if len(keys) > 40 else "."))
         return entry.key
 
+    def _refuse_agent(name: str) -> str:
+        """Why this conversation may not give an outside agent a new task; empty when it may."""
+        if conversations is None:
+            return "Only the user's personal thread can give work to an agent outside Astra."
+        return agent_refusal(name)
+
+    async def _run_agent(link: PeerLink, *, name: str, agent_name: str, session: str, model: str, folder: str) -> str:
+        """Start an outside agent's worker and return its peer_id. A cancelled turn waits for this to settle; a worker
+        that is then sent nothing leaves by itself."""
+        return await durable_io(start_external_agent, mailbox=link.path, identity=session, name=name, agent=agent_name,
+                                model=model, workspace=folder,
+                                records=state_path("external-agents", session.split(":", 1)[-1]))
+
+    async def _hand_to_agent(link: PeerLink, text: str, *, agent_name: str, workspace: str, model: str,
+                             item_id: str) -> tuple[dict, dict]:
+        """A new task for an outside agent in a new copy of the project. Whatever can be refused is, before the copy."""
+        if refusal := _refuse_agent(agent_name):
+            raise ValueError(refusal)
+        assert conversations is not None
+        model = agent_model(agent_name, model)
+        find_agent(agent_name)
+        if not text.strip() or len(text) > MAX_TEXT - AGENT_NOTE_ROOM:
+            raise ValueError(f"A task for an outside agent needs text of at most {MAX_TEXT - AGENT_NOTE_ROOM} characters; what "
+                             "it is told about its copy is added to it.")
+        await asyncio.to_thread(link.check_new_task)
+        copy = await conversations.request(workspace, copy_only=True)
+        place = f"The copy of the project made for it is still there: {copy['workspace']}, on branch {copy['branch']}."
+        text = (f"{text}\n\n[You work in {copy['workspace']}, a separate copy of a project on branch {copy['branch']}, made from "
+                f"the last commit of {copy['project']}. Files Git ignores, such as installed dependencies, are only "
+                "there, not in the copy.]")
+        try:
+            peer_id = await _run_agent(link, name=agent_name, agent_name=agent_name, session=f"{agent_name}_{uuid.uuid4().hex[:12]}",
+                                       model=model, folder=copy["workspace"])
+        except (ExternalAgentError, OSError, sqlite3.Error) as exc:
+            raise ValueError(f"{exc}\nNothing was sent. {place}") from None
+        try:
+            return copy, await asyncio.to_thread(link.send, text, to=peer_id, item_id=item_id, refuse_agent=_refuse_agent)
+        except (PeerError, WorkItemError, sqlite3.Error) as exc:
+            raise ValueError(f"{exc}\nNothing was sent, and the agent leaves by itself shortly. {place}") from None
+
     async def _peer_send(text: str, to: str = "", task_id: str = "", workspace: str = "", isolated: bool = False,
-                         model: str = "", item_id: str = "") -> str:
+                         model: str = "", item_id: str = "", agent: str = "") -> str:
         link = _peer()
+        if agent and (not workspace or to or task_id):
+            raise ValueError("agent starts new work in a project: give workspace with it, and neither to nor task_id. To go on "
+                             "with work it has, use task_id alone.")
         if workspace and (to or task_id):
             raise ValueError("Give workspace to open a new conversation, or to/task_id for an existing one, not both.")
         if (isolated or model) and not workspace:
             raise ValueError("isolated and model are for a new conversation: give workspace too.")
         opened: dict = {}
+        result: dict = {}
+        agent_place = ""
         request = text
         try:
             if item_id:
                 if work_items is None or task_id:
                     raise ValueError("item_id goes with a new task of the personal thread.")
                 item_id = await asyncio.to_thread(work_items.task_destination, item_id)
-            if workspace:
+            if agent:
+                opened, result = await _hand_to_agent(link, text, agent_name=agent, workspace=workspace, model=model, item_id=item_id)
+            elif workspace:
                 opened = await _open_conversation(link, workspace, isolated=isolated, model=_usable_model(model) if model else "")
                 to = opened["peer_id"]
                 if opened["branch"]:
@@ -2118,10 +2171,38 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             elif conversations is not None and (closed := await asyncio.to_thread(link.closed_target, to=to, task_id=task_id)):
                 if told := await asyncio.to_thread(link.hear_stop, task_id):
                     return json.dumps(told, ensure_ascii=False)
-                opened = await _open_conversation(link, closed=closed)
+                if closed["agent"]:
+                    # Not a conversation the desktop could open: its worker is started again and goes on in its copy.
+                    if refusal := _refuse_agent(closed["agent"]):
+                        raise ValueError(refusal)
+                    if not text.strip() or len(text) > MAX_TEXT:
+                        raise ValueError(f"A message needs text of at most {MAX_TEXT} characters.")
+                    if not task_id:
+                        await asyncio.to_thread(link.check_new_task)
+                    agent_place = f"Its copy of the project: {closed['workspace']}."
+                    try:
+                        opened = {"peer_id": await _run_agent(link, name=closed["name"], agent_name=closed["agent"],
+                                                              session=closed["peer_id"], model=closed["model"], folder=closed["workspace"])}
+                    except (ExternalAgentError, OSError, sqlite3.Error) as exc:
+                        raise ValueError(f"{exc}\nNothing was sent. {agent_place}") from None
+                else:
+                    opened = await _open_conversation(link, closed=closed)
                 to = closed["peer_id"]
-            result = await asyncio.to_thread(link.send, text, to=to, task_id=task_id, item_id=item_id, reopened=bool(opened))
-        except (PeerError, WorkItemError) as exc:
+            if not agent:
+                try:
+                    result = await asyncio.to_thread(link.send, text, to=to, task_id=task_id, item_id=item_id, reopened=bool(opened),
+                                                     refuse_agent=_refuse_agent)
+                except (PeerError, WorkItemError, sqlite3.Error) as exc:
+                    if agent_place:
+                        raise ValueError(f"{exc}\nNothing was sent, and the agent leaves by itself shortly. {agent_place}") from None
+                    if isinstance(exc, PeerError):
+                        # An agent leaves when its work is done, which can be just after it was seen here.
+                        left = None if opened or conversations is None else await asyncio.to_thread(link.closed_target, to=to, task_id=task_id)
+                        if left and left["agent"]:
+                            raise ValueError(f"{left['name']} finished and left at this moment, so nothing was sent. Send this again: "
+                                             "it is then started again and goes on.") from None
+                    raise
+        except (PeerError, WorkItemError, ConversationOpenError, ExternalAgentError) as exc:
             raise ValueError(str(exc)) from None
         if result.get("sent") is False:
             return json.dumps(result, ensure_ascii=False)
@@ -2462,6 +2543,14 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             async for event in agent.reply_stream(msg):
                 if _event_writer is not None:
                     await _event_writer.wait_for_capacity()
+                if event["type"] == "steering_saved":
+                    # The window already shows it. Search and memory read the archive, which got the turn's first message above.
+                    if _sr_auto is not None and _sr_sid:
+                        try:
+                            hide_turn_message(await durable_io(_sr_auto.log_message, _sr_sid, "user", event["text"]))
+                        except Exception:
+                            logger.exception("session recall: log steering failed")
+                    continue
                 if event["type"] == "chunk":
                     if event.get("stream_id") != last_stream:
                         last_stream, last_chunk_start = event.get("stream_id"), len(_sr_chunks)
@@ -2647,7 +2736,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             write_conflicted = isinstance(e, SessionWriteConflict)
             failed_message = str(e) if write_conflicted else _stream_error_message(e)
             lifecycle.fail(failed_message)
-            if not write_conflicted:
+            storage_error = isinstance(e, (SessionWriteConflict, SessionSaveError))
+            if not storage_error:
                 _log_stream_provider_error(e)
             if tick is None:
                 voice.stop()
@@ -2657,10 +2747,10 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
                 f"[ToolInterrupted] Backend stream failed: {failed_message}",
                 "backend_stream_failed",
             )
-            if tick is None or write_conflicted:
+            if tick is None or storage_error:
                 _send({
                     "type": "error",
-                    "code": SessionWriteConflict.code if write_conflicted else "provider_request_failed",
+                    "code": e.code if storage_error else "provider_request_failed",
                     "message": failed_message,
                 })
             _reply_done = True
@@ -2697,9 +2787,10 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             if not write_conflicted:
                 try:
                     await agent.context.save_async()
-                except SessionWriteConflict as exc:
-                    failed_message = str(exc)
-                    _send({"type": "error", "code": exc.code, "message": failed_message})
+                except (SessionWriteConflict, SessionSaveError) as exc:
+                    if failed_message != str(exc):
+                        failed_message = str(exc)
+                        _send({"type": "error", "code": exc.code, "message": failed_message})
             if os.getenv("ASTRA_UI_SURFACE") == "gui":
                 _send({"type": "response_versions", **ConversationBranches(agent.context.session_path).state(branch_id=agent.context.branch_id)})
             if bar_mode.active:
@@ -3202,6 +3293,11 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         from agent.runtime.followups.store import FollowupStore
 
         followup_store = FollowupStore(state_dir())
+        if load_followups_mode() == "off":
+            try:
+                await durable_io(followup_store.clear_disabled_copies, load_followups_mode)
+            except (OSError, sqlite3.Error) as exc:
+                logger.warning("Follow-up cleanup deferred until re-enable: %s", type(exc).__name__)
         agent.runtime_turn_context_provider = lambda: attach_note(followup_store)
         followup_planner = FollowupPlanner(followup_store, route=followup_route,
                                           mode=load_followups_mode, reasoning=load_reasoning)
@@ -3993,7 +4089,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
 
             def current_idle() -> bool:
                 return (agent.context.session_scope == session
-                        and link.peer_id == f"{link.site}:{session}"
+                        and link.session == session
                         and not (_turn_busy() or _response_regenerating or restart.draining
                                  or active_channel.get() or bar_mode.active or minimal_mode.active
                                  or local_mode.active or agent.llm.config.connection_required))
@@ -5496,6 +5592,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         "/search": functools.partial(backend_commands.search, search_provider_state),
         "/sandbox": lambda args: execute_sandbox_command(sandbox, args, registry=tools, context=_window().context),
         "/vision-tiles": functools.partial(execute_vision_tiles_command, agent),
+        "/agents": execute_agents_command,
         "/context-index": functools.partial(execute_context_index_command, agent),
     }
 
@@ -5896,7 +5993,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             try:
                 if not agent.context.session_write_conflicted:
                     await agent.context.save_async()
-            except SessionWriteConflict as exc:
+            except (SessionWriteConflict, SessionSaveError) as exc:
                 _send({"type": "error", "code": exc.code, "message": str(exc)})
             finally:
                 agent.end_session("terminal_output_failure" if terminal_output_failed else "shutdown")

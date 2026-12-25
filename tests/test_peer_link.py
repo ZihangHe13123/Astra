@@ -1,13 +1,18 @@
 """Astra sessions on one computer find each other and hand each other tasks through one SQLite file."""
 
 import os
+import shutil
 import sqlite3
 import threading
 
 import pytest
 
 from agent.runtime import peer_link
-from agent.runtime.peer_link import STOPPED, UNREPORTED, LostTasks, PeerError, PeerLink, default_name, incoming_prompt, turn_stopped
+from agent.runtime.conversation_branches import branch_scope, conversation_scopes
+from agent.runtime.peer_link import (STOPPED, UNREPORTED, Conversation, LostTasks, PeerError, PeerLink, default_name,
+                                     incoming_prompt, turn_stopped)
+from agent.runtime.session_store import SessionStore
+from agent.runtime.work_items import WorkItems
 
 
 class Clock:
@@ -758,3 +763,343 @@ def test_stop_committed_between_check_and_send(pair, monkeypatch):
     state = asker.tasks()[0]["state"]
     letters = [m["body"] for m in worker.claim_inbox()]
     assert (result.get("sent"), state, letters) == (False, "input-required", []), result
+
+
+def test_what_is_known_of_an_outside_agent_survives_joining_again(pair):
+    ppt, _, clock = pair
+    worker = PeerLink(ppt.path, site="mac", clock=clock)
+    worker.agent, worker.model = "cc", "opus"
+    worker.join("agent_1", "修测试")
+    worker.save_agent(session="s-1", process="42 darwin:1:2")
+    worker.leave()
+    # Also when the process that joins does not know about the agent.
+    for link in (worker, PeerLink(ppt.path, site="mac", clock=clock)):
+        link.join("agent_1", "ignored", workspace="/work/c")
+        [known] = link.agents()
+        assert (known["agent"], known["agent_session"], known["agent_process"]) == ("cc", "s-1", "42 darwin:1:2")
+        assert (known["name"], known["workspace"]) == ("修测试", "/work/c")
+    assert {p["name"]: p["agent"] for p in ppt.peers()} == {"修测试": "cc", "跑测试": ""}
+    with pytest.raises(PeerError, match="not from here"):
+        ppt.send("work", to="修测试", refuse_agent=lambda agent: f"{agent}: not from here")
+    assert ppt.send("work", to="跑测试", refuse_agent=lambda agent: "no")["state"] == "submitted"
+    link.save_agent(process="")
+    assert [(a["agent_session"], a["agent_process"]) for a in link.agents()] == [("s-1", "")]
+    link.leave()
+    assert ppt.closed_target(to="修测试")["agent"] == "cc"
+    clock.now += 60
+    assert {p["name"]: p["agent"] for p in ppt.closed_peers()} == {"修测试": "cc", "跑测试": ""}
+
+
+def test_a_mailbox_from_before_outside_agents_gets_their_columns(tmp_path):
+    path = tmp_path / "peers.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(peer_link.SCHEMA)  # the first version's tables
+        db.execute("INSERT INTO peers VALUES ('mac:old', '旧对话', '/work/o', 1, 'closed', 1, 0)")
+    db.close()
+    link = PeerLink(path, site="mac")
+    assert [(p["name"], p["agent"]) for p in link.closed_peers()] == [("旧对话", "")] and link.agents() == []
+    link.join("old", "x")
+    link.save_agent(session="s", process="1 t")
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT agent, agent_session, agent_process FROM peers").fetchall() == [("", "s", "1 t")]
+    db.close()
+
+
+def test_leaving_unless_mail_is_due_leaves_nothing_behind(pair):
+    ppt, tests, _ = pair
+    ppt.send("Run the tests.", to="跑测试")
+    assert tests.leave(unless_mail=True) is False and [p["name"] for p in ppt.peers()] == ["跑测试"]
+    tests.claim_inbox()
+    assert tests.leave(unless_mail=True) is True and ppt.peers() == []
+
+
+def test_mail_of_one_task_can_be_claimed_before_older_mail_of_another(trio):
+    first, second, worker = trio[:3]
+    a = first.send("Task A", to=worker.name)["task_id"]
+    worker.claim_inbox()
+    b = second.send("Task B", to=worker.name)["task_id"]
+    first.send("More on A", task_id=a)
+    assert [m["body"] for m in worker.claim_inbox(task_id=a)] == ["More on A"]
+    assert worker.instructions(a) == ["Task A", "More on A"] and worker.instructions(b) == []
+    assert [m["body"] for m in worker.claim_inbox()] == ["Task B"]
+
+
+def test_mail_left_unread_when_claimed_is_still_due_until_marked(pair):
+    ppt, tests, _ = pair
+    task_id = ppt.send("Run the tests.", to="跑测试")["task_id"]
+    given = tests.claim_inbox(leave_unread=True)
+    assert [t["state"] for t in ppt.tasks()] == ["working"] and tests.has_mail() and tests.instructions(task_id) == []
+    assert tests.claim_inbox(leave_unread=True)[0]["seq"] == given[0]["seq"]
+    tests.mark_read(given)
+    assert not tests.has_mail() and tests.instructions(task_id) == ["Run the tests."]
+
+
+def test_a_computer_renamed_by_its_network_keeps_its_sessions(tmp_path, monkeypatch):
+    path = tmp_path / "peers.db"
+    monkeypatch.setattr("socket.gethostname", lambda: "Desk.example.net")
+    asker, worker = PeerLink(path), PeerLink(path)
+    asker.join("personal", "个人对话")
+    worker.join("work", "work")
+    task = asker.send("do it", to="work")["task_id"]
+    monkeypatch.setattr("socket.gethostname", lambda: "dhcp-17.campus")
+    again = PeerLink(path)
+    assert again.join("work", "work") == worker.peer_id == "desk:work" and again.has_mail()
+    # A mailbox from before the name was kept goes on under the one last used in it.
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE mailbox")
+    later = PeerLink(path)
+    later.join("personal", "个人对话")
+    assert later.update(task, "canceled", "not needed")["state"] == "canceled"
+
+
+def saved(folder, text="hello"):
+    """A conversation in a session folder, as a session saves it."""
+    path = folder / "personal.json"
+    SessionStore(path).save({"messages": [{"role": "user", "content": text}]})
+    return path
+
+
+def reported(asker, worker, text="do it"):
+    task = asker.send(text, to=worker.name)["task_id"]
+    worker.claim_inbox()
+    worker.update(task, "completed", "done")
+    return task
+
+
+def test_the_same_conversation_name_in_two_session_folders_is_two_peers(tmp_path):
+    path, first, second = tmp_path / "state/peers.db", saved(tmp_path / "sessions"), saved(tmp_path / "other")
+    here, there, worker = (PeerLink(path) for _ in range(3))
+    here.join("personal", "个人对话", path=first)
+    here.leave()
+    there.join("personal", "个人对话", path=second)
+    worker.join("work", "work")
+    assert here.site + ":personal" != there.peer_id
+    task = reported(there, worker)
+    here.join("personal", "个人对话", path=first)
+    assert here.peer_id == f"{here.site}:personal" and not here.has_mail() and not here.tasks(first)
+    with pytest.raises(PeerError):
+        here.update(task, "accepted", "looks right")
+    assert there.has_mail() and there.update(task, "accepted", "checked")["state"] == "accepted"
+    # Reopened, each is who it was.
+    ids = here.peer_id, there.peer_id
+    assert (PeerLink(path).join("personal", "", path=first), PeerLink(path).join("personal", "", path=second)) == ids
+
+
+@pytest.mark.parametrize("begun", [True, False])
+def test_a_session_folder_out_of_reach_gives_its_conversation_to_nobody(tmp_path, begun):
+    path, first = tmp_path / "peers.db", saved(tmp_path / "sessions")
+    here, worker = PeerLink(path), PeerLink(path)
+    mine = here.join("personal", "个人对话", path=first)
+    worker.join("work", "work")
+    task = reported(here, worker)
+    here.leave()
+    first.parent.rename(tmp_path / "unplugged")
+    if begun:
+        second = saved(tmp_path / "other")
+    else:  # one from before conversations were journals
+        second = tmp_path / "other/personal.json"
+        second.parent.mkdir()
+        second.write_text('{"messages": [{"role": "user", "content": "hello"}]}')
+    there = PeerLink(path)
+    assert there.join("personal", "个人对话", path=second) != mine and not there.has_mail()
+    with pytest.raises(PeerError):
+        there.update(task, "accepted", "not mine")
+    (tmp_path / "unplugged").rename(first.parent)
+    assert here.join("personal", "个人对话", path=first) == mine
+    assert [m["task_id"] for m in here.claim_inbox()] == [task] and here.update(task, "accepted", "checked")
+
+
+def test_a_conversation_closed_before_its_first_heartbeat_is_known_when_it_is_moved(tmp_path):
+    path, first = tmp_path / "peers.db", tmp_path / "sessions/personal.json"
+    link, worker = PeerLink(path), PeerLink(path)
+    mine = link.join("personal", "个人对话", path=first)
+    worker.join("work", "work")
+    saved(first.parent)
+    task = reported(link, worker)
+    link.leave()
+    first.parent.rename(tmp_path / "moved")
+    again = PeerLink(path)
+    assert again.join("personal", "个人对话", path=tmp_path / "moved/personal.json") == mine
+    assert [m["task_id"] for m in again.claim_inbox()] == [task]
+
+
+def test_a_conversation_takes_its_tasks_along_when_it_is_moved(tmp_path):
+    path, first, version = tmp_path / "state/peers.db", tmp_path / "sessions/personal.json", "b" * 32
+    link, worker = PeerLink(path), PeerLink(path)
+    # It joins before it has begun, and is moved without having been opened again.
+    mine = link.join("personal", "个人对话", path=first)
+    worker.join("work", "work")
+    saved(first.parent)
+    link.heartbeat("idle")
+    task = reported(link, worker)
+    link.join(branch_scope(first, version), "个人对话", path=first)
+    other = link.peer_id
+    asked = reported(link, worker, "from another reply version")
+    link.leave()
+
+    def reopened(folder, at=path):
+        """The main version's id there, after a check that both versions have their results."""
+        for scope, of in ((branch_scope(folder / "personal.json", version), asked), ("personal", task)):
+            link = PeerLink(at)
+            link.join(scope, "个人对话", path=folder / "personal.json")
+            assert link.has_mail() and [t["task_id"] for t in link.unchecked()] == [of]
+            assert (link.peer_id == other) == (of == asked)
+        return link.peer_id
+
+    first.parent.rename(tmp_path / "moved")
+    assert reopened(tmp_path / "moved") == mine
+    # A copy is one of its own while the original is there, and so is what begins where it was.
+    shutil.copytree(tmp_path / "moved", tmp_path / "copy")
+    for folder in (tmp_path / "copy", first.parent):
+        for scope in ("personal", branch_scope(folder / "personal.json", version)):
+            another = PeerLink(path)
+            assert another.join(scope, "个人对话", path=folder / "personal.json") not in {mine, other}
+            assert not another.has_mail() and not another.unchecked()
+    assert reopened(tmp_path / "moved") == mine
+    # Moved with the mailbox, it needs nothing to be known by.
+    (tmp_path / "all").mkdir()
+    for name in ("state", "moved"):
+        (tmp_path / name).rename(tmp_path / "all" / name)
+    assert reopened(tmp_path / "all/moved", tmp_path / "all/state/peers.db") == mine
+
+
+def as_an_earlier_build_kept_it(path):
+    with sqlite3.connect(path) as db:
+        db.executescript("CREATE TABLE earlier(folder TEXT NOT NULL, name TEXT NOT NULL, main TEXT UNIQUE NOT NULL, "
+                         "PRIMARY KEY(folder, name)); INSERT INTO earlier SELECT folder, name, main FROM conversations; "
+                         "DROP TABLE conversations; ALTER TABLE earlier RENAME TO conversations")
+
+
+def test_a_mailbox_of_an_earlier_build_keeps_whose_everything_is(tmp_path):
+    """Before a conversation was known by its first run, the table held where it is and its main version's id."""
+    path, first, second, version = tmp_path / "peers.db", saved(tmp_path / "sessions"), saved(tmp_path / "other"), "b" * 32
+    worker, results = PeerLink(path), {}
+    worker.join("work", "work")
+    for folder in (first, second):
+        for scope in ("personal", branch_scope(folder, version)):
+            link = PeerLink(path)
+            link.join(scope, "个人对话", path=folder)
+            results[link.peer_id] = folder, scope, reported(link, worker)
+            link.leave()
+    assert len(results) == 4
+    as_an_earlier_build_kept_it(path)
+    PeerLink(path)
+    second.parent.rename(tmp_path / "moved")  # it is known by its first run from the upgrade on
+    for peer_id, (folder, scope, task) in results.items():
+        at = tmp_path / "moved/personal.json" if folder == second else folder
+        link = PeerLink(path)
+        assert link.join(scope if scope == "personal" else branch_scope(at, version), "", path=at) == peer_id
+        assert [m["task_id"] for m in link.claim_inbox()] == [task]
+        assert link.update(task, "accepted", "checked")["state"] == "accepted"
+        link.leave()
+    fresh = PeerLink(path)
+    assert fresh.join("new", "new", path=tmp_path / "sessions/new.json") == f"{fresh.site}:new"
+
+
+def test_a_conversation_an_earlier_build_adds_after_the_upgrade_sees_only_its_own(tmp_path):
+    """That build was still open, and names neither the first run nor what its other versions' ids start with."""
+    path, first, second, version = tmp_path / "peers.db", saved(tmp_path / "sessions"), saved(tmp_path / "other"), "b" * 32
+    PeerLink(path)
+    as_an_earlier_build_kept_it(path)
+    here, worker = PeerLink(path), PeerLink(path)
+    here.join("personal", "个人对话", path=first)
+    worker.join("work", "work")
+    item = WorkItems(path, thread=first).save(title="只属于这里", goal="g")["item_id"]
+    task = here.send("do it", to="work", item_id=item)["task_id"]
+    worker.claim_inbox()
+    worker.update(task, "completed", "done")
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO conversations(folder, name, main) VALUES ('other', 'personal', ?)",
+                   (conversation_scopes(second)[1] + "main",))
+    theirs = WorkItems(path, thread=second)
+    for scope in ("personal", branch_scope(second, version)):
+        for _ in range(2):
+            with sqlite3.connect(path) as db:
+                db.row_factory = sqlite3.Row
+                assert here.peer_id not in Conversation.find(db, second)  # also before it is opened here
+            there = PeerLink(path)
+            assert there.join(scope, "个人对话", path=second).startswith(f"{there.site}:{conversation_scopes(second)[1]}")
+            assert not there.has_mail() and not there.unchecked()
+            assert not [t for t in there.tasks(second) if t.get("personal")]
+            view = theirs.overview(there.peer_id)
+            assert not view["items"] and not view["tasks"]
+            with pytest.raises(PeerError):
+                there.update(task, "accepted", "not theirs")
+            there.leave()
+    assert here.has_mail() and here.update(task, "accepted", "checked")["state"] == "accepted"
+
+
+def test_a_session_open_in_an_older_version_keeps_its_name_of_this_computer_until_it_has_closed(tmp_path):
+    path, thread = tmp_path / "peers.db", saved(tmp_path / "sessions")
+    # As a version from before the mailbox kept a name goes on: under the name the computer had when it was started.
+    asker, worker = PeerLink(path, site="home-mac"), PeerLink(path, site="home-mac")
+    asker.join("personal", "Lyra")
+    worker.join("work", "work")
+    task = asker.send("before", to="work")["task_id"]
+    worker.claim_inbox()
+    visitor = PeerLink(path, site="mac-dhcp")
+    visitor.join("visitor", "visitor")
+    visitor.leave()
+    with sqlite3.connect(path) as db:
+        db.executescript("DROP TABLE mailbox; DROP TABLE conversations")
+        # The computer has just woken: they have not been heard from for hours.
+        db.execute("UPDATE peers SET heartbeat_at=heartbeat_at-30000 WHERE status!='closed'")
+    newer = PeerLink(path)
+    assert newer.join("newer", "newer", path=thread.with_name("newer.json")) == "mac-dhcp:newer"
+    for link in (asker, worker):
+        link.heartbeat("idle")
+    assert worker.update(task, "completed", "done")["state"] == "completed"
+    later = asker.send("after", to="newer")["task_id"]
+    newer.claim_inbox()
+    newer.update(later, "completed", "done")
+    assert {m["task_id"] for m in asker.claim_inbox()} == {task, later}
+    asker.update(later, "accepted", "checked")
+    for link in (asker, worker):
+        link.leave()
+    again = PeerLink(path)
+    assert again.join("personal", "个人对话", path=thread) == "mac-dhcp:personal" and again.name == "Lyra"
+    assert [t["task_id"] for t in again.unchecked()] == [task]
+    assert {p["peer_id"] for p in again.closed_peers()} == {"mac-dhcp:work", "mac-dhcp:visitor"}
+    assert again.update(task, "accepted", "checked")["state"] == "accepted"
+
+
+def test_a_session_that_crashed_under_an_older_name_of_this_computer_is_brought_along(tmp_path):
+    """Its process number says nothing once the computer was started again: another process may have it."""
+    path = tmp_path / "peers.db"
+    asker, worker = PeerLink(path, site="home-mac"), PeerLink(path)
+    asker.join("personal", "Lyra")
+    worker.join("work", "work")
+    task = reported(asker, worker)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE mailbox SET site='kept'")
+        db.execute("UPDATE peers SET heartbeat_at=heartbeat_at-90000 WHERE peer_id='home-mac:personal'")
+    again = PeerLink(path)
+    assert again.join("personal", "", path=saved(tmp_path / "sessions")) == "kept:personal"
+    assert [m["task_id"] for m in again.claim_inbox()] == [task]
+
+
+def test_a_mailbox_with_several_names_of_this_computer_goes_on_as_one(tmp_path, monkeypatch):
+    path = tmp_path / "peers.db"
+    results = []
+    for when, name in enumerate(("home-mac", "mac-dhcp"), 1):
+        asker, worker = (PeerLink(path, site=name, clock=lambda when=when: float(when)) for _ in range(2))
+        asker.join("personal", f"Lyra {when}", conversation="personal")
+        worker.join(f"work{when}", f"work{when}")
+        results.append(reported(asker, worker))
+        if when == 2:
+            asker.claim_inbox()
+        for link in (asker, worker):
+            link.leave()
+    # The last one opened need not be the one with something to settle.
+    PeerLink(path, site="third-name", clock=lambda: 3.0).join("project", "project")
+    with sqlite3.connect(path) as db:  # as it was before the name was kept
+        db.executescript("DROP TABLE mailbox; DROP TABLE conversations")
+    monkeypatch.setattr("socket.gethostname", lambda: "Renamed.local")
+    link = PeerLink(path)
+    assert link.join("personal", "个人对话", conversation="personal", path=saved(tmp_path / "sessions")) == "third-name:personal"
+    assert link.name == "Lyra 2" and {p["peer_id"] for p in link.closed_peers()} >= {"third-name:work1", "third-name:work2"}
+    assert {t["task_id"] for t in link.unchecked()} == set(results)
+    assert [m["task_id"] for m in link.claim_inbox()] == results[:1] and not link.claim_inbox()  # what was read stays read
+    for task in results:
+        assert link.update(task, "accepted", "checked")["state"] == "accepted"
+    assert not PeerLink(path).has_mail()

@@ -144,7 +144,7 @@ def test_a_file_its_caller_writes_whole_can_be_replaced(unreadable):
 def _saves():
     """Every way a command or a card saves one setting of its own into the shared file."""
     from agent.cli import (
-        bar_preferences, context_index_preferences, memory_consolidation_preferences, mode_preferences,
+        bar_preferences, context_index_preferences, external_agent_preferences, memory_consolidation_preferences, mode_preferences,
         model_preferences, persona_preferences, ptc_preferences, search_preferences, usage_commands,
         vision_tile_preferences, voice_preferences,
     )
@@ -156,6 +156,7 @@ def _saves():
         "bar output": lambda: bar_preferences.save_bar_output_mode("stream"),
         "budget": lambda: usage_commands.set_budget("5000"),
         "context index": lambda: context_index_preferences.save_context_index_preferences("session"),
+        "outside agent": lambda: external_agent_preferences.save_agent_preference("cc", enabled=True),
         "effort": lambda: mode_preferences.save_reasoning_effort("low"),
         "memory consolidation": lambda: memory_consolidation_preferences.save_memory_consolidation_mode("review"),
         "memory reasoning": lambda: memory_consolidation_preferences.save_memory_consolidation_reasoning("high"),

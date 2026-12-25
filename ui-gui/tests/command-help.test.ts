@@ -37,6 +37,15 @@ test("mode help exposes exact subcommands, nested options and translations witho
   assert.equal(new Set(bar.map(item => item.value)).size, bar.length);
 });
 
+test("outside agents are offered in Chinese, and only the model asks for a name", () => {
+  assert.match(suggest("/agents")[0].description, /外部编程 agent/);
+  assert.deepEqual(suggest("/agents ").map(item => [item.value, item.more]), [["/agents cc on", false], ["/agents cc off", false], ["/agents cc model", true],
+    ["/agents antigravity on", false], ["/agents antigravity off", false], ["/agents antigravity model", true]]);
+  assert.match(suggest("/agents cc on")[0].description, /Anthropic/);
+  assert.match(suggest("/agents antigravity on")[0].description, /Google/);
+  assert.match(commandUsage("/agents cc", modes)!, /cc model.*antigravity model/);
+});
+
 test("skill visibility actions ask for names and the inventory can run immediately", () => {
   assert.ok(suggest("/learn ").find(item => item.value === "/learn undo")?.more);
   assert.equal(suggest("/learn 后台")[0]?.value, "/learn background");

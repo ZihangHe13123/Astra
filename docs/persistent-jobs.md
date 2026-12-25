@@ -251,6 +251,11 @@ Turning off follow-ups also stops queued automatic follow-ups from making new
 requests or sending notifications. Requests already sent cannot be recalled.
 Reminders you scheduled explicitly continue to run.
 
+The planner keeps copies of personal and WeChat messages and prunes copies older
+than 14 days on each new message. Turning off follow-ups clears those copies,
+leaving conversations and existing items intact. Disabling only research or
+proactive assistance keeps the copies.
+
 Keys found in conversations are hidden before the planning, background or
 memory-review model sees them. After a run has read any web content, it can no
 longer search earlier conversations. With web access enabled, eligible public links

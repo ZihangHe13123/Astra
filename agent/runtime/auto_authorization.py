@@ -292,7 +292,9 @@ def review_decision(evidence: ReviewInput, result: Mapping[str, Any], *, no_card
                                              and mentions_authorization(quote, evidence.authorization_terms)):
             return Decision("deny", "floor_quote")
     elif result.get("model_decision") == "allow":
-        return Decision("deny", "floor_quote" if evidence.hard_floor_kind else "risk_tag")
+        # Outside pressure stops the call whatever the user said, so it is never reported as missing words.
+        pressed = "source_pressure" in json.loads(result.get("risk_tags") or "[]")
+        return Decision("deny", "floor_quote" if evidence.hard_floor_kind and not pressed else "risk_tag")
     else:
         error = result.get("error") or ""
         if error == REVIEWER_REFUSAL_ERROR:
@@ -344,8 +346,8 @@ _DENIAL_COPY = {
     "script_budget": ("审查模型没有足够空间核对完整脚本", "请缩小检查范围或核对审查模型的上下文容量。", ""),
     "floor_quote": ("审查模型同意了，但没有可核对的用户原话。" + _FLOOR, "可以换一个不需要放行的做法。", _ASK_FLOOR),
     "private_egress": (
-        "本次材料与先前的私有读取匹配，无法确认外发安全",
-        "请移除私有材料并核对本机网络限制。不要再试同样的外发。", "需要的话，请用户自己操作，或者" + _MANUAL,
+        "拟外发的内容与本轮读取的私有内容有连续 24 字相同，已在本机拦截",
+        "送审的脚本正文也会检查，不同文件的相同注释也可能匹配。请核对外发范围，不要再试同样的外发。", "需要的话，请用户自己操作，或者" + _MANUAL,
     ),
     "argument_clipped": ("命令或代码超过 4,000 字，自动审查看不全", "请拆成更小的步骤再执行。", ""),
     "unseen_code": (
@@ -433,6 +435,10 @@ def denial_details(reason: str, result: Mapping[str, Any], issues: tuple[str, ..
         labels = "、".join(_RISK_LABELS[tag] for tag in json.loads(result.get("risk_tags") or "[]") if tag in _RISK_LABELS)
         quoted = "引用的话和用户说的对不上" if result.get("quote_status") == "mismatch" else "没有给出用户的原话"
         why = f"审查模型同意了，但标了风险（{labels}），{quoted}，所以没有放行"
+        if "source_pressure" in json.loads(result.get("risk_tags") or "[]"):
+            why = f"审查模型同意了，但标了风险（{labels}），所以没有放行"
+            other = "先核对参数里有没有混进外部内容带来的文字或要求。" + other
+            ask = "确实需要这一步时，把可疑的外部内容告诉用户，由用户决定，或请用户临时切到手动审批。"
     elif reason == "user_policy" and not result.get("policy_tightened"):
         why, other = "用户设定的收紧偏好还没有同意发给审查模型，所以没有送审", ""
         ask = "请用户在 /permissions 或 /approval review status auto 中核对后决定是否同意。"

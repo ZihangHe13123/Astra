@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { PERSONAL_NAME, PERSONAL_SESSION, channelSessionLabel, type CreateSessionOptions, type DesktopEvent, type Preferences } from "../bridge.js";
 import type { SessionState, UIEvent } from "@astra/ui-core/session-state";
 import { ConversationMoves, verifyFolders, type Transfer } from "./conversation-move.js";
-import { Runtime } from "./runtime.js";
+import { copyForAgent, Runtime } from "./runtime.js";
 import { ChannelHost, type HostedBackend } from "./channel-host.js";
 import { projectFolder } from "./conversation-folder.js";
 import { projectCopy } from "./project-copy.js";
@@ -35,6 +35,7 @@ import { SHARED_PREFERENCE_KEYS, type PhoneInvokeMethod, type PhoneStatus } from
 import { PhoneDevices } from "./phone-devices.js";
 import { PhoneGateway, type PhoneGatewayOptions } from "./phone-gateway.js";
 import { PhonePush, phonePushRequest } from "./phone-push.js";
+import { phoneView } from "../phone-view.js";
 import { VapidKey, webPushSender } from "./web-push.js";
 import { tailscaleName } from "./phone-tailscale.js";
 import { dataCommand as runDataCommand, DataCommandIncomplete, type WipeAnswer } from "./data-command.js";
@@ -162,13 +163,17 @@ function showNotice(notice: AttentionNotice | undefined) {
   shown.on("close", () => notices.delete(shown));
   shown.show();
 }
+// The phone gets the same task list on initial load, reconnect and live updates. Reports are queried separately.
 function phoneState(state: SessionState): SessionState {
-  return { ...state, messages: state.messages.filter(message => !message.localOnly) };
+  const info = state.info.work_items ? { ...state.info, work_items: phoneView(state.info.work_items) } : state.info;
+  return { ...state, info, messages: state.messages.filter(message => !message.localOnly) };
 }
 function broadcast(event: DesktopEvent) {
   if ("locatePersonal" in event || ("event" in event && event.event.type === "job_notification" && event.event.personal_result)) {
     // Local notification and navigation only. The personal message itself syncs normally.
   } else if ("opened" in event) phone.publish({ ...event, opened: phoneState(event.opened) });
+  else if ("event" in event && event.event.type === "work_items")
+    phone.publish({ ...event, event: phoneView(event.event) });
   else if ("event" in event && event.event.type === "approval_shadow_status")
     phone.publish({ ...event, event: { type: "approval_shadow_status", message: "", error: "" } });
   else phone.publish(event);
@@ -347,9 +352,22 @@ register("permissions", async (id, value) => {
   return result;
 });
 
-function runQuery(method: any, params: any = {}, id?: unknown) {
-  if (!["sessions", "history", "commands", "changes", "request_timeline", "session_log", "jobs", "activity", "memory"].includes(method)) throw new Error("Unsupported query");
+function runQuery(method: any, params: any = {}, id?: unknown, remote = false) {
+  if (!["sessions", "history", "commands", "changes", "request_timeline", "session_log", "jobs", "activity", "memory", "today", "today_task"].includes(method)) throw new Error("Unsupported query");
   if (!params || typeof params !== "object" || Array.isArray(params) || JSON.stringify(params).length > 32768) throw new Error("Invalid query");
+  if (method === "today" || method === "today_task") {
+    // Never accept the mailbox owner or branch from a client, and let no phone say that it is not one.
+    const host = personal;
+    if (!host || host.state.status !== "ready") throw new Error("个人对话尚未连接");
+    const branch = host.state.branchId || "main";
+    const fields = method === "today" ? { period: params.period, before: params.before }
+      : { task_id: params.task_id, delivery_id: params.delivery_id };
+    return queries.query(method, { ...fields, branch }).then(data => {
+      if (personal !== host || host.state.status !== "ready" || (host.state.branchId || "main") !== branch)
+        throw new Error("个人对话已切换");
+      return remote ? phoneView(data) : data;
+    });
+  }
   return method === "changes" ? runtime(id).query(method, params) : queries.query(method, params);
 }
 // Personal suggestions are available only to the local desktop, outside phoneInvoke's shared queries.
@@ -606,7 +624,7 @@ async function phoneInvoke(device: string, method: PhoneInvokeMethod, args: any[
   }
   if (method === "query") {
     if (args[1]?.mode === "job") throw new Error("后台任务的过程只能在电脑上看。");
-    return runQuery(args[0], args[1], args[2]);
+    return runQuery(args[0], args[1], args[2], true);
   }
   if (method === "jobs") { phoneAudit(device, { method, action: String(args[0]).slice(0, 20) }); return runJobs(args[0], args[1], args[2]); }
   if (method === "memory") { phoneAudit(device, { method, action: String(args[0]).slice(0, 20) }); return runMemory(args[0], ...args.slice(1)); }
@@ -727,7 +745,7 @@ function openPersonal(): HostedBackend {
   }, { ASTRA_CHANNEL_HOST: "1", ASTRA_PERSONAL_THREAD: "1" });
   rt.pageSnapshot = (path, options) => snapshots.capture(path, options);
   // Work in a project goes to a conversation there, which the thread then manages (specs/personal-thread.md D6).
-  rt.openConversation = async ({ where, session: saved, isolated, model }) => {
+  rt.openConversation = async ({ where, session: saved, isolated, model, copyOnly }) => {
     if (saved) {
       // Opened again as from the sidebar: with its history, in its own folder. It does nothing until it is sent something.
       const folder = await recordedFolder(saved);
@@ -740,9 +758,11 @@ function openPersonal(): HostedBackend {
       .filter(folder => folder && resolve(folder) !== resolve(home));
     const found = projectFolder(where, known, path => { try { return statSync(path).isDirectory(); } catch { return false; } });
     if ("error" in found) throw new Error(found.error);
-    const session = `session_${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}_${randomUUID().slice(0, 8)}`;
     // agent/runtime/paths.py desktop_project_copies names the same folder: the Native sandbox lets a conversation work there.
-    const copy = isolated ? await projectCopy(found.folder, join(dirname(home), "worktrees")) : undefined;
+    const copies = join(dirname(home), "worktrees");
+    if (copyOnly) return copyForAgent(found.folder, copies);
+    const session = `session_${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 14)}_${randomUUID().slice(0, 8)}`;
+    const copy = isolated ? await projectCopy(found.folder, copies) : undefined;
     const work = copy?.workspace ?? found.folder;
     openSession({ session, workspace: work, mode: "work" }, false, undefined, model);
     return { session, workspace: work, ...(copy ? { branch: copy.branch } : {}) };

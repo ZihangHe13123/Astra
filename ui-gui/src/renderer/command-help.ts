@@ -12,7 +12,7 @@ export const names: Record<string, string> = {
   resume:"恢复任务", cancel:"停止任务", goal:"目标", today:"今日任务", session:"会话管理", handoff:"交接", theme:"外观", timeline:"时间线", voice:"语音朗读",
   health:"运行健康", doctor:"诊断", diagnostics:"诊断详情", maintenance:"维护", sandbox:"沙箱", "vision-tiles":"图像分块",
   "context-index":"上下文索引", mcp:"MCP 集成", approval:"审批档位", yolo:"完全访问开关", permissions:"权限设置", reload:"热重载", reconnect:"重新连接",
-  restart:"受控重启", wakeup:"会话提醒", peers:"会话互通", help:"帮助",
+  restart:"受控重启", wakeup:"会话提醒", peers:"会话互通", agents:"外部 agent", help:"帮助",
   weixin:"微信", guidance:"规则更新", jobs:"定时任务", onboard:"认识一下", usage:"用量与预算",
 };
 const descriptions: Record<string, string> = {
@@ -29,7 +29,7 @@ const descriptions: Record<string, string> = {
   diagnostics:"解释运行状态；--raw 查看原始快照", maintenance:"预览或执行运行数据维护", sandbox:"查看当前执行环境，或切换原生沙箱、Docker 和宿主执行",
   "vision-tiles":"查看或切换 DeepSeek 原始像素图像分块", "context-index":"设置历史上下文建议", mcp:"查看 MCP 服务器与工具状态",
   approval:"选择按需审批、自动审批或完全访问", yolo:"打开或关闭完全访问，也可指定 on / off / status", permissions:"打开工具审批与对话模式设置", reload:"重新加载代码、人格、技能或模型配置",
-  reconnect:"重新连接已断开的会话后端", restart:"当前工作交付后受控重启后端", wakeup:"查看、取消或设置会话提醒", peers:`查看本机其他 Astra 会话和往来任务；name 可给本会话改名，takeover 接管 ${PERSONAL_NAME} 交来的任务`, help:"打开全部命令与功能",
+  reconnect:"重新连接已断开的会话后端", restart:"当前工作交付后受控重启后端", wakeup:"查看、取消或设置会话提醒", peers:`查看本机其他 Astra 会话和往来任务；name 可给本会话改名，takeover 接管 ${PERSONAL_NAME} 交来的任务`, agents:`查看或设置 ${PERSONAL_NAME} 可以派活给哪些外部编程 agent`, help:"打开全部命令与功能",
   weixin:"查看或设置微信通道：登录、开关、模型和推理强度", guidance:"查看当前对话已应用和待应用的项目规则与技能目录", jobs:"查看定时任务、提醒、执行记录和本机收件箱",
   onboard:"让 Astra 认识你：称呼、作息和偏好，只保存你确认的内容", usage:"查看今天和本会话的用量与费用，设置每日预算或模型价格",
 };
@@ -37,7 +37,7 @@ const usage: Record<string, string> = {
   "/image": "/image <图片路径> [说明]", "/undo": "/undo [1–50]", "/tool": "/tool [编号]", "/gallery": "/gallery [编号]", "/doc": "/doc [编号] · /doc open [编号]",
   "/budget": "/budget <秒数|off>", "/resume": "/resume <任务 ID>", "/cancel": "/cancel [任务 ID]",
   "/effort": "/effort <low|high|xhigh|max>", "/ptc": "/ptc <native|code|both>", "/wakeup": "/wakeup status · /wakeup after <秒数> <提示词>",
-  "/peers": "/peers · /peers name <新名字> · /peers takeover [任务 ID]", "/voice": "/voice on · off · stop · list · use <音色> · test [文字]",
+  "/peers": "/peers · /peers name <新名字> · /peers takeover [任务 ID]", "/agents": "/agents · /agents cc on · off · /agents cc model <模型名> · /agents antigravity on · off · /agents antigravity model <模型名>", "/voice": "/voice on · off · stop · list · use <音色> · test [文字]",
 };
 
 /** Subcommands of an ordinary command, as [label, description]. */
@@ -202,6 +202,12 @@ const optionHelp: Record<string, [string, string]> = {
   "/context-index all": ["会话和活动", "从会话历史和已缓存的活动里给建议"],
   "/context-index status": ["历史建议状态", "查看已保存的设置和当前模式"],
   "/context-index why": ["最近一次建议的原因", "查看最近一次为什么给出或不给建议"],
+  "/agents cc on": ["启用 Claude Code", "任务说明和项目代码会由它发给 Anthropic，用你自己的额度"],
+  "/agents cc off": ["停用 Claude Code", "不再派新活，正在做的不受影响"],
+  "/agents cc model": ["Claude Code 的模型", "填写它自己的模型名，例如 opus"],
+  "/agents antigravity on": ["启用 Antigravity", "任务说明和项目代码会由它发给 Google，用你自己的额度"],
+  "/agents antigravity off": ["停用 Antigravity", "不再派新活，正在做的不受影响"],
+  "/agents antigravity model": ["Antigravity 的模型", "填写 agy models 列出的名字；填 default 就用它自己设置的模型"],
   "/guidance status": ["规则状态", "查看当前对话已应用的规则"],
   "/guidance refresh --now": ["立即应用规则", "对话空闲时，把已保存的修改应用到当前对话"],
   "/jobs list": ["任务列表", "查看已保存的定时任务"],

@@ -42,6 +42,7 @@ const memoryCommand = commandCatalog.find(entry => entry.command === "/memory")!
 const learnCommand = commandCatalog.find(entry => entry.command === "/learn")!;
 const skillsCommand = commandCatalog.find(entry => entry.command === "/skills")!;
 const sandboxCommand = commandCatalog.find(entry => entry.command === "/sandbox")!;
+const agentsCommand = commandCatalog.find(entry => entry.command === "/agents")!;
 const ptcCommand = commandCatalog.find(entry => entry.command === "/ptc")!;
 
 const SLASH_COMMANDS: SlashCommandSuggestion[] = [
@@ -102,6 +103,7 @@ const SLASH_COMMANDS: SlashCommandSuggestion[] = [
   { command: "/restart", description: "restart backend after current work is delivered; cancel stops waiting", takesArgs: true, group: "SYSTEM" },
   { command: "/wakeup", description: "session wakeups: status, cancel, after/every SECONDS PROMPT", takesArgs: true, group: "SYSTEM" },
   { command: "/peers", description: "other Astra sessions on this computer; name NEW_NAME renames this one, takeover [TASK_ID] takes over a task handed to it", takesArgs: true, group: "SYSTEM" },
+  { command: agentsCommand.command, description: agentsCommand.description, takesArgs: true, group: "SYSTEM" },
   { command: "/guidance", description: "show applied and pending project/skill guidance", takesArgs: true, group: "SYSTEM" },
   { command: "/jobs", description: "persistent reminders/checks: list, add, history and local inbox", takesArgs: true, group: "SYSTEM" },
   { command: "/help", description: "show command help", group: "SYSTEM" },
@@ -250,6 +252,10 @@ const BAR_OUTPUT_OPTIONS: SlashCommandSuggestion[] = [
 ];
 
 const SANDBOX_MODES: SlashCommandSuggestion[] = sandboxCommand.options.map(option => ({ ...option, kind: "command" }));
+
+const AGENT_OPTIONS: SlashCommandSuggestion[] = agentsCommand.options.map(option => ({
+  ...option, kind: option.argsRequired ? "submenu" : "command",
+}));
 
 const APPROVAL_OPTIONS: SlashCommandSuggestion[] = commandCatalog.find(entry => entry.command === "/approval")!.options
   .map(option => ({ ...option, group: "SYSTEM", kind: "command" }));
@@ -569,6 +575,11 @@ export function slashCommandSuggestions(
   if (sandboxMatch && (trimmed.toLowerCase() === "/sandbox" || trimmed === "/sandbox " || sandboxMatch[1] !== undefined)) {
     const query = (sandboxMatch[1] ?? "").trim().toLowerCase();
     return SANDBOX_MODES.filter((mode) => mode.command.startsWith(query)).map((mode) => ({ ...mode, group: "SANDBOX" }));
+  }
+  const agentsMatch = trimmed.match(/^\/agents(?:\s+([\s\S]*))?$/i);
+  if (agentsMatch) {
+    const query = (agentsMatch[1] ?? "").trim().toLowerCase();
+    return AGENT_OPTIONS.filter(option => option.command.startsWith(query)).map(option => ({ ...option, group: "AGENTS" }));
   }
   const approvalMatch = trimmed.match(/^\/approval(?:\s+([\s\S]*))?$/i);
   if (approvalMatch) {

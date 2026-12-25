@@ -147,6 +147,8 @@ def test_wipe_removes_all_followup_tables_and_labels_the_job_data(tmp_path, monk
 ])
 def test_only_personal_human_input_including_steering_is_recorded(tmp_path, session, host, mode, expected):
     home = tmp_path / "state"
+    if mode == "off":
+        store_at(home).record_message("weixin", "旧版遗留副本", at=100)
     model = ThreadingHTTPServer(("127.0.0.1", 0), HeldModel)
     model.release = threading.Event()
     threading.Thread(target=model.serve_forever, daemon=True).start()
@@ -203,3 +205,104 @@ def test_only_owner_weixin_dm_counts_and_synthetic_turns_and_job_results_do_not(
     context.save_async.assert_awaited_once()
     assert [m["provenance"] for m in context.messages] == ["job:r"]
     assert [(r["place"], r["text"]) for r in store_at(home).messages(0)] == [("weixin", "私聊")]
+
+
+def test_off_removes_only_planner_copies_and_fences_queued_messages(tmp_path, monkeypatch):
+    from agent.cli.followup_ingress import PersonalMessages
+    from agent.cli.jobs_commands import followups_command
+
+    home = tmp_path / "state"
+    monkeypatch.setenv("ASTRA_HOME", str(home))
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    store = store_at(home)
+    first = store.record_message("weixin", "周五复诊", at=100)
+    with store.jobs.transaction() as db:
+        item = store.add_item(db, item_values(100, first), 100)
+    before = store.item(item)
+    followups_command(home, "research", "off", None)
+    assert [m["id"] for m in store.messages(0)] == [first]
+
+    async def queued():
+        recorder = PersonalMessages(home)
+        async with recorder.lock:
+            recorder.accept("personal", "排队中")
+            followups_command(home, "off", None, None)
+            assert store.messages(0) == []
+            recorder.accept("weixin", "已关闭")
+            followups_command(home, "on", None, None)
+        await recorder.drain()
+        assert store.messages(0) == []
+        recorder.accept("personal", "新的一条")
+        await recorder.drain()
+
+    asyncio.run(queued())
+    assert store.item(item) == before
+    assert [m["text"] for m in store.messages(first)] == ["新的一条"]
+
+
+def test_reopening_requires_completed_cleanup_and_preserves_new_messages(tmp_path, monkeypatch):
+    import sqlite3
+    from agent.cli import followup_preferences as prefs
+    from agent.cli.jobs_commands import followups_command
+
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    store = store_at(tmp_path)
+    store.record_message("personal", "old", at=100)
+    # Another window has published off but has not finished clearing the database.
+    prefs.set_preference("off")
+    with monkeypatch.context() as patch:
+        patch.setattr(type(store), "clear_disabled_copies", Mock(side_effect=sqlite3.OperationalError("busy")))
+        with pytest.raises(sqlite3.OperationalError):
+            followups_command(tmp_path, "on", None, None)
+    assert prefs.load_followups_mode() == "off"
+    followups_command(tmp_path, "on", None, None)
+    assert store.messages(0) == []
+    store.record_message("weixin", "new", at=101)
+    store.clear_disabled_copies(prefs.load_followups_mode)
+    followups_command(tmp_path, "on", None, None)
+    assert [m["text"] for m in store.messages(0)] == ["new"]
+
+
+def test_unreadable_settings_never_authorize_planner_copies(tmp_path, monkeypatch):
+    from agent.cli.followup_ingress import PersonalMessages
+
+    settings = tmp_path / "settings.json"
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(settings))
+
+    async def record():
+        recorder = PersonalMessages(tmp_path)
+        async with recorder.lock:
+            recorder.accept("personal", "queued")
+            settings.write_text("{")
+            recorder.accept("weixin", "while unreadable")
+        await recorder.drain()
+
+    asyncio.run(record())
+    assert store_at(tmp_path).messages(0) == []
+
+
+def test_locked_cleanup_does_not_take_down_the_personal_backend(tmp_path):
+    home = tmp_path / "state"
+    old = store_at(home).record_message("personal", "previous", at=100)
+    bootstrap = """
+import sqlite3
+from agent.runtime.followups.store import FollowupStore
+def busy(*args, **kwargs):
+    raise sqlite3.OperationalError("locked during startup")
+FollowupStore.clear_disabled_copies = busy
+runpy.run_module("agent.cli.backend", run_name="__main__")
+"""
+    proc, _, _, wait = _start_question_protocol_backend(
+        tmp_path, 9, "personal", settings_overrides={"followups": "off"},
+        env_overrides={"ASTRA_HOME": str(home), "ASTRA_CHANNEL_HOST": "1", "ASTRA_PERSONAL_THREAD": "1"},
+        bootstrap_code=bootstrap)
+    try:
+        wait(lambda e: e.get("type") == "model_info")
+        proc.stdin.write(json.dumps({"type": "command", "cmd": "/help"}) + "\n")
+        proc.stdin.flush()
+        wait(lambda e: e.get("type") == "done")
+        assert proc.poll() is None
+        assert [m["id"] for m in store_at(home).messages(0)] == [old]
+    finally:
+        _stop_protocol_backend(proc)

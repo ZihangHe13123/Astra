@@ -6,6 +6,7 @@ import json
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from agent.channels.approvals import hide_credentials
@@ -55,11 +56,19 @@ class FollowupStore:
             stripped = [{"message_id": e["message_id"], "at": e["at"]} for e in json.loads(row["evidence"])]
             db.execute("UPDATE followups SET evidence=? WHERE id=?", (json.dumps(stripped), row["id"]))
 
-    def record_message(self, place: str, text: str, *, at: float) -> int:
+    def clear_disabled_copies(self, mode: Callable[[], str] | None = None) -> None:
+        """Recheck off after waiting for SQLite unless the caller holds the settings lock."""
+        with self.jobs.transaction() as db:
+            if mode is None or mode() == "off":
+                db.execute("DELETE FROM personal_messages")
+
+    def record_message(self, place: str, text: str, *, at: float, allowed: Callable[[], bool] | None = None) -> int:
         # Everything a background model reads of the person's words comes from this copy. Mask before
         # cutting: half a key at the cut would no longer look like one.
         text = hide_credentials(text)
         with self.jobs.transaction() as db:
+            if allowed is not None and not allowed():
+                return 0
             db.execute("DELETE FROM personal_messages WHERE at<?", (at - 14 * DAY,))
             self.prune_evidence(db, at)
             row = db.execute("INSERT INTO personal_messages(at,place,text) VALUES (?,?,?) RETURNING id",

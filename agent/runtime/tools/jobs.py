@@ -16,6 +16,7 @@ from agent.runtime.jobs.webhooks import configured_event, event_filter
 from agent.runtime.jobs.store import (
     DEFAULT_TARGETS, NOTIFY_POLICIES, ONE_SHOT_GRACE, PUSH_TARGETS, JobStore, always_catch_up, normalize_trigger,
 )
+from agent.runtime.message_source import PERSON_WITHIN_TURN
 from agent.runtime.peer_link import PERSONAL_NAME
 from agent.runtime.tools.registry import ToolDef, ToolRegistry
 
@@ -137,8 +138,8 @@ def _ordinary_question(function: dict) -> bool:
 
 
 def person_words(messages: list[dict]) -> str:
-    """The person's own words behind the current turn: their last message and the questions they answered
-    since, in order. Text the model wrote never counts."""
+    """The person's own words behind the current turn: their last message, and the questions they answered and
+    what they added since, in order. Text the model wrote never counts."""
     # Call IDs may be reused in later batches; pair each reply with its own request.
     asked: dict[str, bool] = {}
     answers: set[int] = set()
@@ -154,7 +155,7 @@ def person_words(messages: list[dict]) -> str:
         role = message.get("role")
         if index in answers:
             found += reversed(_answers(_text(message.get("content"))))
-        elif role == "user" and message.get("provenance") == "user_question_answer":
+        elif role == "user" and message.get("provenance") in PERSON_WITHIN_TURN:
             found.append(_text(message.get("content")))
         elif role == "user" and not message.get("provenance"):
             found.append(_text(message.get("content")))

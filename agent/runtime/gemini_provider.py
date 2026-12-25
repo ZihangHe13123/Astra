@@ -27,6 +27,7 @@ from .llm import (
     _RequestBudget,
     _RequestCapTimeout,
     _StreamReadTiming,
+    _retry_after_seconds,
     _messages_for_capabilities,
 )
 from .network import active_proxy_for_url
@@ -170,18 +171,6 @@ def _classify_http_error(status: int, body: bytes) -> GeminiRequestError:
         code="gemini_request_failed",
         status_code=status,
     )
-
-
-def _retry_after_seconds(response: httpx.Response, attempt: int) -> float:
-    raw = response.headers.get("retry-after", "").strip()
-    if raw:
-        try:
-            parsed = float(raw)
-        except ValueError:
-            parsed = 0.0
-        if parsed > 0:
-            return min(30.0, parsed)
-    return float(min(8, 2 ** max(0, attempt - 1)))
 
 
 def _timeout_value(raw: str, fallback: float) -> float:

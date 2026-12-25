@@ -1345,6 +1345,10 @@ def test_shell_git_and_directory_rules(tmp_path, command, expected_floor, expect
     ("npm test -- --grep 'foo*'", False),
     ("docker run img sh -c 'ls *.txt'", False),
     ('echo cost: $ 5', False),
+    ('python3 -B - <<< "$CODE"', True),
+    ("python3 -B - <<EOF\n$CODE\nEOF", True),
+    ("python3 -B - <<EOF 3<<'DATA'\n$CODE\nEOF\nprint(1)\nDATA", True),
+    ("python3 -B - <<'EOF' 3<<DATA\nprint(1)\nEOF\n$CODE\nDATA", False),
     ('if [ -f x ]; then echo y; fi', False),
     ('[[ -n "$X" ]] && echo y', False),
     # R2：在 f01540df6 上未识别的不可见代码

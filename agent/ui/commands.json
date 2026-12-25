@@ -1311,6 +1311,51 @@
     "options": []
   },
   {
+    "command": "/agents",
+    "description": "coding agents outside Astra that Lyra may give work: on, off, model",
+    "group": "SYSTEM",
+    "id": "F68",
+    "takes_args": true,
+    "options": [
+      {
+        "command": "cc on",
+        "description": "let Lyra give work to Claude Code; it sends the task and code to Anthropic on your own allowance",
+        "completion": "/agents cc on",
+        "submitValue": "/agents cc on"
+      },
+      {
+        "command": "cc off",
+        "description": "hand nothing new to Claude Code; work it is doing goes on",
+        "completion": "/agents cc off",
+        "submitValue": "/agents cc off"
+      },
+      {
+        "command": "cc model",
+        "description": "the model Claude Code uses for new work, such as opus",
+        "completion": "/agents cc model ",
+        "argsRequired": true
+      },
+      {
+        "command": "antigravity on",
+        "description": "let Lyra give work to Antigravity; it sends the task and code to Google on your own allowance",
+        "completion": "/agents antigravity on",
+        "submitValue": "/agents antigravity on"
+      },
+      {
+        "command": "antigravity off",
+        "description": "hand nothing new to Antigravity; work it is doing goes on",
+        "completion": "/agents antigravity off",
+        "submitValue": "/agents antigravity off"
+      },
+      {
+        "command": "antigravity model",
+        "description": "the model Antigravity uses for new work, by the name agy models lists; default uses its own setting",
+        "completion": "/agents antigravity model ",
+        "argsRequired": true
+      }
+    ]
+  },
+  {
     "command": "/guidance",
     "description": "show applied and pending project/skill guidance",
     "group": "SYSTEM",

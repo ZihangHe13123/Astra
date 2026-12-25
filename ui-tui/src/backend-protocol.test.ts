@@ -22,12 +22,18 @@ test("protocol failures are bounded, redacted and do not drop subsequent complet
     { phase: "handle", event_type: "chunk", error_type: "RangeError" },
   ]);
   const directory = await mkdtemp(join(tmpdir(), "astra-protocol-"));
+  // AGENT_LOG_DIR overrides the root passed to the writer, so clear it for this check.
+  const logDirectory = process.env.AGENT_LOG_DIR;
+  delete process.env.AGENT_LOG_DIR;
   try {
     for (const diagnostic of diagnostics) await writeProtocolDiagnostic(directory, diagnostic);
     const saved = await readFile(join(directory, ".logs", "tui-protocol.jsonl"), "utf8");
     assert.doesNotMatch(saved, /SENSITIVE_SENTINEL|\u001b/);
     assert.equal(saved.trim().split("\n").length, 2);
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  } finally {
+    if (logDirectory !== undefined) process.env.AGENT_LOG_DIR = logDirectory;
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("untrusted event and exception names never enter diagnostics", () => {

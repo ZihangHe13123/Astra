@@ -6,6 +6,7 @@ Real backends on both sides; the test plays the desktop between them, as in test
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 from http.server import ThreadingHTTPServer
@@ -14,6 +15,7 @@ import pytest
 from test_backend_task_protocol import _SlowOpenAIHandler, _start_question_protocol_backend, _stop_protocol_backend
 from test_session_lifecycle_protocol import send
 
+from agent.runtime.conversation_branches import first_run
 from agent.runtime.peer_link import PeerLink
 from agent.runtime.work_items import WorkItems
 
@@ -160,6 +162,12 @@ def test_cut_off_work_is_picked_up_in_the_same_conversation_and_accepted_after_a
         assert "检查全部通过" in str(checked["messages"][-1]["content"])
         assert wait_thread(item_with("accepted"), timeout=20)["items"][0]["tasks"][0]["review"] == "看过结果，没有重跑"
         assert not [e for e in seen_worker if peer("in", "accepted")(e)]
+
+        # Both conversations joined before they had begun. By now each can be told from any other, should it be moved.
+        with sqlite3.connect(os.environ["ASTRA_PEER_DB"]) as db:
+            known = dict(db.execute("SELECT name, first FROM conversations"))
+        assert known == {"personal": first_run(tmp_path / "thread/sessions/personal.json"),
+                         "session_worker": first_run(worker_home / "sessions/session_worker.json")} and all(known.values())
     finally:
         release.set()
         script.shutdown()

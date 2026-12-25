@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .message_source import message_source_ref
+from .message_source import PERSON_WITHIN_TURN, message_source_ref
 from .session_journal import session_journal
 
 if TYPE_CHECKING:
@@ -82,13 +82,27 @@ def branch_state_absent(path: str | Path) -> bool:
     return False
 
 
+def conversation_scopes(path: str | Path) -> tuple[str, str]:
+    """The scope of a conversation's main version, and what the scope of each of its other versions starts with."""
+    logical = _logical(path)
+    identity = hashlib.sha256(str(logical.resolve()).encode()).hexdigest()[:16]
+    return logical.stem, f"branch_{identity}_"
+
+
+def first_run(path: str | Path) -> str:
+    """The run a saved conversation began with, which tells it from any other wherever it is kept. Empty before that."""
+    try:
+        with open(_logical(path).with_suffix(".jsonl"), "rb") as journal:
+            return str(json.loads(journal.readline())["run_id"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
 def branch_scope(path: str | Path, branch_id: str) -> str:
     checked_branch_id(branch_id)
-    logical = _logical(path)
     if branch_id == "main":
-        return logical.stem
-    identity = hashlib.sha256(str(logical.resolve()).encode()).hexdigest()[:16]
-    return f"branch_{identity}_{branch_id}"
+        return _logical(path).stem
+    return conversation_scopes(path)[1] + branch_id
 
 
 def _text(message: dict) -> str:
@@ -192,7 +206,7 @@ def _targets(messages: list[dict]) -> list[tuple[int, int]]:
         if isinstance(meta, dict) and meta.get("type") == "reasoning_context":
             return False
         provenance = message.get("provenance")
-        if provenance in {"delegate", "notification", "tool_image", "user_question_answer"}:
+        if provenance in {"delegate", "notification", "tool_image"} | PERSON_WITHIN_TURN:
             return False
         if not provenance and _text(message).lstrip().startswith(("[SYSTEM-DELIVERED SUBAGENT RESULT", "[通知 ")):
             return False

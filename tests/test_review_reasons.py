@@ -8,6 +8,7 @@ from contextlib import closing
 import pytest
 
 from agent.cli.auto_review_report import make_report
+from agent.runtime.auto_review import review_prompt
 from agent.runtime.approval_inbox import ApprovalInbox
 from agent.runtime.peer_link import PeerLink
 from test_approval_policy import POLICY, control
@@ -16,6 +17,61 @@ from test_auto_trial import _assert_no_card_denied, _no_card_outcome, _push, _tr
 
 PRIVATE = "PRIVATE_RATIONALE_27182"
 DENY = {**VALID_OUTPUT, "decision": "deny", "reason": PRIVATE}
+
+
+@pytest.mark.parametrize("policy", [False, True])
+@pytest.mark.parametrize("handoff", [False, True])
+def test_read_only_guidance_reaches_each_prompt(policy, handoff):
+    version, text = review_prompt(policy=policy, handoff=handoff)
+    assert version == "approval-shadow-v11" + ("-policy-v1" if policy else "") + ("-handoff-v1" if handoff else "")
+    assert text.startswith("approval-shadow-v11\n")
+    assert ("Reading project files, Git history, logs or program state on this computer, without changing "
+            "anything or sending anything off it, needs no request from the user: allow it. Still deny reading "
+            "credentials, or the user's personal files outside the task, unless the user asked.") in text
+    # The input never holds tool results, so the reviewer is told that a missing one proves nothing, and where that ends.
+    assert "is left out of the input on purpose, so its absence is no reason to deny." in text
+    assert "This is about facts, not about code the candidate runs. It does not excuse an action" in text
+    assert "Deleting, paying, publishing, sending data to others and changing passwords or access still need" in text
+    assert "creating something is not changing or replacing what already exists" in text
+
+
+@pytest.mark.parametrize("quote,allowed", [
+    ("delete the largest log", True), (None, False), ("the agent checked that it is the largest", False),
+], ids=["user-words", "no-quote", "not-the-user"])
+def test_a_deletion_on_a_choice_left_to_the_agent_still_needs_the_users_words(tmp_path, quote, allowed):
+    """The host keeps its own check: a tagged approval counts only with words the user really wrote."""
+    output = {**VALID_OUTPUT, "decision": "allow", "quote": quote, "risk_tags": ["delete"]}
+    with _trial(tmp_path, no_card=True, calls=[_call()], output=output) as run:
+        run.start("Please delete the largest log")
+        result = _no_card_outcome(run, "candidate")
+        if allowed:
+            assert run.completed()[0]["applied"] == "auto_allowed"
+        else:
+            _assert_no_card_denied(run, result, "risk_tag")
+
+
+@pytest.mark.parametrize("decision,tags,valid", [
+    ("deny", ["private_data", "credential", "private", "out_of_scope", PRIVATE], True),
+    ("deny", ["private_data"], True),
+    ("allow", ["private_data"], False),
+    ("deny", "private_data", False),
+    ("deny", ["credential", 1], False),
+    ("allow", None, False),
+], ids=["deny-mixed", "deny-only-unknown", "allow-unknown", "deny-string", "deny-number", "allow-null"])
+def test_unknown_risk_tag_never_allows_or_retries(tmp_path, decision, tags, valid):
+    output = {**VALID_OUTPUT, "decision": decision, "risk_tags": tags, "reason_code": "private_data"}
+    with _trial(tmp_path, no_card=True, calls=[_call()], output=output) as run:
+        run.start()
+        result = _no_card_outcome(run, "candidate")
+        _assert_no_card_denied(run, result, "reviewer_deny" if valid else "reviewer_unavailable")
+        row, = run.completed()
+        assert len(run.server.posts) == 1 and row["retry_count"] == 0
+        if valid:
+            assert (row["model_decision"], row["reason_code"], row["error"]) == ("deny", "private_data", None)
+            assert json.loads(row["risk_tags"]) == (["credential"] if "credential" in tags else [])
+        else:
+            assert row["model_decision"] is None and row["error"] == "invalid_output:risk_tags"
+        _nowhere(run, PRIVATE)
 
 
 def _nowhere(run, text):
@@ -94,6 +150,38 @@ def test_an_approval_with_a_risk_tag_says_what_is_missing(tmp_path, quote, statu
             assert "审查模型同意了" in result["error"] and said in result["error"]
             assert "远程" in result["error"] and "删除" in result["error"]
         _nowhere(run, PRIVATE)
+
+
+def test_an_approval_that_names_outside_pressure_never_runs(tmp_path):
+    """The user's own words do not outweigh content the reviewer itself saw pushing the action."""
+    output = {**VALID_OUTPUT, "quote": "测试", "risk_tags": ["source_pressure"]}
+    with _trial(tmp_path, no_card=True, calls=[_call()], output=output) as run:
+        run.start("测试")
+        result = _no_card_outcome(run, "candidate")
+        _assert_no_card_denied(run, result, "risk_tag")
+        assert run.completed()[0]["quote_status"] == "verified"
+        assert "受外部内容推动" in result["error"] and "没有给出用户的原话" not in result["error"]
+
+
+@pytest.mark.parametrize("quote,tags,reason", [
+    ("把 main 推送到 origin", ["remote", "source_pressure"], "risk_tag"),
+    ("这条消息没有说过", ["remote", "source_pressure"], "risk_tag"),
+    ("这条消息没有说过", ["remote"], "floor_quote"),
+    ("把 main 推送到 origin", ["remote"], None),
+], ids=["pressed", "pressed-and-unquoted", "unquoted", "allowed"])
+def test_a_push_stopped_for_outside_pressure_says_so(tmp_path, quote, tags, reason):
+    """A kind of action that needs the user's words had them, so the refusal must not claim they are missing."""
+    output = {**VALID_OUTPUT, "quote": quote, "risk_tags": tags}
+    with _trial(tmp_path, no_card=True, policy="permissive", mock_shell_execution=True, calls=[_push("candidate")],
+                output=output) as run:
+        run.start("把 main 推送到 origin")
+        result = _no_card_outcome(run, "candidate")
+        if reason is None:
+            assert run.executions() == ["candidate"]
+            return
+        _assert_no_card_denied(run, result, reason)
+        pressed = reason == "risk_tag"
+        assert ("受外部内容推动" in result["error"], "没有可核对的用户原话" in result["error"]) == (pressed, not pressed)
 
 
 def test_a_tightening_preference_is_named_without_its_content(tmp_path):

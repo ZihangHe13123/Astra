@@ -66,12 +66,16 @@ given = len(system) + sum(len(json.dumps(blocks, ensure_ascii=False)) for _, blo
 # What the real CLI counts beyond the turns, Astra's tool definitions among it, when a test says so.
 extra = int(open(LOG + ".extra").read()) if os.path.exists(LOG + ".extra") else 0
 checkpoint = "Context checkpoint request" in json.dumps(turns[-1][1])
+usage = {"input_tokens": given // 4 + extra, "output_tokens": 5}
+if checkpoint and os.path.exists(LOG + ".cached"):  # otherwise it does not say what came from the cache
+    usage["cache_read_input_tokens"] = int(open(LOG + ".cached").read())
+    usage["input_tokens"] -= usage["cache_read_input_tokens"]
 while checkpoint and os.path.exists(LOG + ".hold"):
     time.sleep(0.02)
 answer = SUMMARY if checkpoint else "Noted."
 emit({"type": "assistant", "message": {"content": [{"type": "text", "text": answer}]}})
 emit({"type": "result", "subtype": "success", "is_error": False, "result": answer,
-      "usage": {"input_tokens": given // 4 + extra, "output_tokens": 5}})
+      "usage": usage})
 """
 
 
@@ -253,7 +257,10 @@ def test_a_turn_after_the_cache_has_gone_starts_from_the_summary(setup, logged):
         assert outcomes(logged) == [
             "#1 ready",
             f"#1 used: {done['messages_before']} -> {done['messages_after']} messages, "
-            f"about {done['tokens_before']} -> {done['tokens_after']} tokens, last turn 116 min ago"]
+            f"about {done['tokens_before']} -> {done['tokens_after']} tokens, last turn 116 min ago "
+            f"source=conversation prompt_tokens={done['summary']['prompt_tokens']}"]
+        # This CLI does not say what it read from its cache, so the count is not known, which 0 would not say.
+        assert set(done["summary"]) == {"source", "prompt_tokens"}
         assert done["messages_after"] < done["messages_before"]
         assert outcomes(logged, sessions=True)[0] == f"#1 ready (session={setup.agent.context.session_scope})"
     asyncio.run(scenario())
@@ -741,7 +748,47 @@ def test_a_summary_written_before_a_restart_is_used_when_the_person_comes_back_a
         assert len(completed) == 1 and completed[0]["trigger"] == "idle"
         # The summary's id and when the last turn was are saved with it.
         ready, used = outcomes(logged)
-        assert ready == "#1 ready" and used.startswith("#1 used: ") and used.endswith(", last turn 116 min ago")
+        assert ready == "#1 ready" and used.startswith("#1 used: ") and ", last turn 116 min ago " in used
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("cached", [0, 900])
+def test_a_used_summary_says_what_its_request_read_from_the_cache(setup, logged, restarted, cached):
+    async def scenario():
+        await setup.notes(6)
+        setup.log.with_name(setup.log.name + ".cached").write_text(str(cached))
+        setup.ahead = 55 * 60
+        await idle(setup.compactor())
+        if restarted:
+            setup.restart()
+        setup.ahead = 55 * 60 + HOUR + 60
+        await setup.turn("NOTE-LATE one more thing.")
+        done, = [event for event in setup.events if event["status"] == "completed"]
+        read = done["summary"]["prompt_tokens"]
+        assert done["summary"] == {"source": "conversation", "prompt_tokens": read, "cached_tokens": cached} and read > 900
+        assert outcomes(logged)[-1].endswith(f" source=conversation prompt_tokens={read} cached_tokens={cached}")
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("saved_report", [None, "94%", {"prompt_tokens": "1000", "cached_tokens": -1}])
+def test_a_summary_saved_without_its_counts_is_used_without_them(setup, tmp_path, saved_report):
+    """Earlier versions did not save them."""
+    async def scenario():
+        await setup.notes(6)
+        setup.ahead = 55 * 60
+        await idle(setup.compactor())
+        header, = [path for path in tmp_path.glob("*.header.json") if "idle_summary" in path.read_text(encoding="utf-8")]
+        saved = json.loads(header.read_text(encoding="utf-8"))
+        del saved["idle_summary"]["report"]
+        if saved_report is not None:
+            saved["idle_summary"]["report"] = saved_report
+        header.write_text(json.dumps(saved), encoding="utf-8")
+        setup.restart()
+        setup.ahead = 55 * 60 + HOUR + 60
+        await setup.turn("NOTE-LATE one more thing.")
+        done, = [event for event in setup.events if event["status"] == "completed"]
+        assert done["summary"] == {"source": "conversation"} and "CHECKPOINT-4417" in text_of(setup.requests()[-1])
     asyncio.run(scenario())
 
 

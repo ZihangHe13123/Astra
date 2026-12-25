@@ -17,10 +17,11 @@ import { ToolPreparation } from "./tool-preparation.js";
 import { changeSource, type ChangeSource, type ChangeTarget } from "./change-navigation.js";
 import { FilePreviewPanel } from "./file-preview-panel.js";
 import { modeName } from "../local-mode.js";
+import type { TaskTarget } from "./today-view.js";
 import { WorkItemsPanel, workItems } from "./work-items.js";
 
 export type Panel = "items" | "tools" | "subagents" | "changes" | "files" | "context" | "logs";
-export function Details({ state, changeTarget, panel, setPanel, selection, width, onWidth, close, fail, doc, onDocDismiss, openLog, openSession, wide, onWide, onAttach }: { openSession: (name: string) => void; changeTarget?: ChangeTarget; wide?: boolean; onWide?: (wide: boolean) => void; onAttach?: (paths: string[]) => void; state: SessionState; panel: Panel; setPanel: (p: Panel) => void; selection: { index?: number; serial: number }; width: number; onWidth: (width: number) => void; close: () => void; fail: (e: unknown) => void; doc?: { path: string; serial: number }; onDocDismiss?: () => void; openLog?: (callId: string) => void }) {
+export function Details({ state, workFocus, changeTarget, panel, setPanel, selection, width, onWidth, close, fail, doc, onDocDismiss, openLog, openSession, wide, onWide, onAttach }: { workFocus?: TaskTarget | { item_id: string }; openSession: (name: string, branch?: string) => void; changeTarget?: ChangeTarget; wide?: boolean; onWide?: (wide: boolean) => void; onAttach?: (paths: string[]) => void; state: SessionState; panel: Panel; setPanel: (p: Panel) => void; selection: { index?: number; serial: number }; width: number; onWidth: (width: number) => void; close: () => void; fail: (e: unknown) => void; doc?: { path: string; serial: number }; onDocDismiss?: () => void; openLog?: (callId: string) => void }) {
   const content = useRef<HTMLDivElement>(null);
   const previewRequest = useRef(0);
   const locatedSelection = useRef("");
@@ -79,7 +80,7 @@ export function Details({ state, changeTarget, panel, setPanel, selection, width
       onPointerCancel={() => { drag.current = undefined; if (panelRef.current) panelRef.current.style.width = `${width}px`; }}/>
     <div className="panel-head"><div className="panel-tabs" role="tablist" ref={tabList}>{tabs.filter(t => t.id !== "logs" || openLog).map(t => <button key={t.id} role="tab" aria-selected={panel === t.id} onClick={() => { previewRequest.current++; setPreview(undefined); setPanel(t.id); }}><t.icon size={15}/>{t.label}{t.id === "subagents" && activeSubagents > 0 && <span className="tab-dot" title={`${activeSubagents} 个子代理进行中`}/>}</button>)}</div><button className="icon" onClick={close} aria-label="关闭详情"><X size={15}/></button></div>
     <div className="panel-content" ref={content}>
-      {preview ? <FilePreviewPanel runtime={state.id} path={preview.path} serial={preview.serial} fail={fail} wide={wide} onWide={onWide} onAttach={onAttach} dismiss={() => { if (doc && preview.path === doc.path) onDocDismiss?.(); onWide?.(false); setPreview(undefined); }}/> : panel === "items" ? <WorkItemsPanel view={workItems(state)} openSession={openSession} openFile={openFile} fail={fail}/> : panel === "tools" ? <>
+      {preview ? <FilePreviewPanel runtime={state.id} path={preview.path} serial={preview.serial} fail={fail} wide={wide} onWide={onWide} onAttach={onAttach} dismiss={() => { if (doc && preview.path === doc.path) onDocDismiss?.(); onWide?.(false); setPreview(undefined); }}/> : panel === "items" ? <WorkItemsPanel focus={workFocus} view={workItems(state)} openSession={openSession} openFile={openFile} fail={fail}/> : panel === "tools" ? <>
         <ToolPreparation preparation={state.preparation}/>
         <h3>工具与进程 <span className="count">{state.tools.length}</span></h3>
         {!state.tools.length && <p className="muted">工具运行后，结果会显示在这里。</p>}

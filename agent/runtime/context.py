@@ -14,8 +14,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, TYPE_CHECKING, cast
 
+from .idle_compaction import cache_seconds_for, model_identity
 from .prompt_budget import CACHED_PREFIX_ONLY, TURN_OVERSHOOT, WORTHWHILE_GAIN, completion_safe_limit
-from .session_store import SessionStore
+from .session_store import SessionStore, SessionWriteConflict
 from .learning_evidence import SkillEvidence
 from .conversation_folder import current_folder
 from .async_io import durable_io
@@ -32,6 +33,20 @@ if TYPE_CHECKING:
     from .context_compressor import ContextCompressor
 
 logger = logging.getLogger(__name__)
+
+
+class SessionSaveError(OSError):
+    code = "session_save_failed"
+    message = "无法确认本地对话已保存。请检查磁盘空间和目录写入权限，避免重复执行已完成的操作。"
+
+
+def _save_session(store: SessionStore, data: dict, append_from: int, lease: Any) -> None:
+    try:
+        store.save(data, append_from=append_from, lease=lease)
+    except SessionWriteConflict:
+        raise
+    except OSError as exc:
+        raise SessionSaveError(SessionSaveError.message) from exc
 
 _NO_OVERRIDE = object()
 _IDLE_HISTORY_CHANGED = "the history it was written on has changed"
@@ -186,6 +201,11 @@ def _history_digest(messages: list[dict]) -> str:
 
 def _minutes(seconds: float) -> str:
     return f"{max(0.0, seconds) / 60:.0f} min"
+
+
+def _written_from(report: dict) -> str:
+    """What a compaction's summary was written from, for its log line."""
+    return "".join(f" {name}={value}" for name, value in (report.get("summary") or {}).items())
 
 
 def _strip_orphan_tool_calls(messages: list[dict]) -> list[dict]:
@@ -593,7 +613,7 @@ class AgentContext:
         data = self._prepare_save(allow_empty=allow_empty)
         if data is None or self._session_store is None:
             return
-        self._session_store.save(data, append_from=self._saved_message_count, lease=self._session_lease)
+        _save_session(self._session_store, data, self._saved_message_count, self._session_lease)
         self._forget_saved_archives(data)
         self._saved_message_count = len(data["messages"])
 
@@ -612,7 +632,7 @@ class AgentContext:
 
             def write() -> None:
                 nonlocal saved
-                store.save(snapshot, append_from=append_from, lease=lease)
+                _save_session(store, snapshot, append_from, lease)
                 saved = True
 
             try:
@@ -1073,6 +1093,10 @@ class AgentContext:
             "model": model,
         }
 
+    def forget_request(self) -> None:
+        """The provider refused the last request as too long: no summary can be asked for by repeating it."""
+        self._sent_request = None
+
     def _forget_idle_summary(self) -> None:
         self._idle_summary = None
         self.cache_touched_at = None
@@ -1144,16 +1168,6 @@ class AgentContext:
         replay = self.summary_replay()
         if replay is None or self.compressor is None or self._sent_request is None:
             return False
-        # The request is the last one, which the provider took, plus a few thousand tokens: it has
-        # to fit the model's window, not the line at which this conversation would be compacted.
-        # Its size is the one the provider reported for the last request (Astra's tool definitions
-        # included) plus an estimate of what is added.
-        config = getattr(self.compressor.llm, "config", None)
-        window = getattr(config, "context_limit", None)
-        replay.update(
-            limit=(completion_safe_limit(window, getattr(config, "max_tokens", 0) or 0)
-                   if isinstance(window, int) and window > 0 else int(self.max_prompt_tokens)),
-            sent_count=len(self._sent_request["messages"]), sent_tokens=self._sent_request.get("tokens"))
         count, digest = len(self.messages), _history_digest(self.messages)
         # Read from the cache or not at all: the provider must not send it another way either.
         prefix_only = CACHED_PREFIX_ONLY.set(True)
@@ -1191,16 +1205,19 @@ class AgentContext:
         return {"summary": prepared.summary, "carried": prepared.carried, "start": prepared.start,
                 "end": prepared.end, "size": prepared.size, "count": pending["count"],
                 "digest": pending["digest"], "read_at": self._last_cache_read(), "turn_at": pending.get("turn_at"),
-                "id": pending["id"]}
+                "id": pending["id"], "report": prepared.report}
 
     def _restore_idle_summary(self, state: Any) -> None:
         """An idle summary saved before a restart: the next turn applies the same rules to it."""
         if not isinstance(state, dict):
             return
-        from .context_compressor import PreparedCompaction
+        from .context_compressor import PreparedCompaction, from_conversation
+        saved = state.get("report")
+        counts = saved if isinstance(saved, dict) else {}  # not saved by earlier versions
         try:
             prepared = PreparedCompaction(str(state["summary"]), str(state.get("carried") or ""),
-                                          int(state["start"]), int(state["end"]), int(state["size"]))
+                                          int(state["start"]), int(state["end"]), int(state["size"]),
+                                          from_conversation(counts.get("prompt_tokens"), counts.get("cached_tokens")))
             count, digest, read_at = int(state["count"]), str(state["digest"]), float(state["read_at"])
             # Neither saved by the versions before 2026-11-17.
             turn_at = None if state.get("turn_at") is None else float(state["turn_at"])
@@ -1234,7 +1251,8 @@ class AgentContext:
             logger.info("idle compaction: summary %s dropped: the history no longer starts as it did", pending["id"])
             return False
         report: dict[str, Any] = {"tokens_before": tokens_before, "target_tokens": self.max_prompt_tokens,
-                                  "method": "summary", "trigger": "idle", "dropped_steps": 0, "cleared_results": 0}
+                                  "method": "summary", "trigger": "idle", "dropped_steps": 0, "cleared_results": 0,
+                                  "summary": dict(pending["prepared"].report)}
         self.report_compaction("started", before, details=report)
         original = self.messages
         self.messages = compressed[1:] if compressed and compressed[0].get("role") == "system" else compressed
@@ -1248,9 +1266,9 @@ class AgentContext:
         self._last_compaction_report = dict(report)
         self.report_compaction("completed", before, details=report)
         turn_at = pending.get("turn_at")
-        logger.info("idle compaction: summary %s used: %d -> %d messages, about %d -> %d tokens, last turn %s",
+        logger.info("idle compaction: summary %s used: %d -> %d messages, about %d -> %d tokens, last turn %s%s",
                     pending["id"], before, len(self.messages), tokens_before, report["tokens_after"],
-                    "at an unknown time" if turn_at is None else _minutes(now - turn_at) + " ago")
+                    "at an unknown time" if turn_at is None else _minutes(now - turn_at) + " ago", _written_from(report))
         return True
 
     def _idle_summary_unusable(self, pending: dict, now: float, cache_seconds: float | None) -> str:
@@ -1292,7 +1310,31 @@ class AgentContext:
         if count > len(self.messages) or (count and self.messages[count - 1] != sent["last"]):
             return None
         added = [self._provider_message(stored) for stored in self.messages[count:]]
-        return {"messages": [*sent["messages"], *added], "tools": sent["tools"], "limit": int(self.max_prompt_tokens)}
+        limit, limited_by = self._replay_limit(sent)
+        return {"messages": [*sent["messages"], *added], "tools": sent["tools"], "limit": limit, "limited_by": limited_by,
+                "sent_count": len(sent["messages"]), "sent_tokens": sent.get("tokens")}
+
+    def _replay_limit(self, sent: dict) -> tuple[int, str]:
+        """The largest summary request that repeats ``sent``, the last request, and what sets that limit.
+
+        What the model's window takes with room for its answer. Not the line at which the history
+        is compacted: a conversation that reached the line is past it, so its summary would always
+        be written from a transcript, which leaves out most of a long conversation. A request known
+        to have left the provider's cache (its lifetime is over, or another model was chosen since)
+        would be read again at the full price: repeating it stays within the line. So does one for
+        a model whose window is not known.
+        """
+        line, llm = int(self.max_prompt_tokens), getattr(self.compressor, "llm", None)
+        config = getattr(llm, "config", None)
+        window = getattr(config, "context_limit", None)
+        if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+            return line, "unknown_window"
+        read, cached_for = self._last_cache_read(), cache_seconds_for(llm)
+        if cached_for is not None and read is not None and time.time() - read >= cached_for:
+            return line, "cache_gone"
+        if sent.get("model") and sent["model"] != model_identity(llm):
+            return line, "model_changed"
+        return completion_safe_limit(window, getattr(config, "max_tokens", 0) or 0), "window"
 
     def reset(self):
         self._sent_request = None
@@ -1441,10 +1483,11 @@ class AgentContext:
             config = getattr(getattr(self.compressor, "llm", None), "config", None)
             logger.info(
                 "context compaction %s: session=%s provider=%s trigger=%s line=%d "
-                "tokens %d -> %s messages %d -> %d method=%s",
+                "tokens %d -> %s messages %d -> %d method=%s%s",
                 outcome, self.session_scope, getattr(config, "provider", "") or "unknown",
                 "forced" if force else f"over_{trigger}", self.max_prompt_tokens, tokens_before,
                 report.get("tokens_after", "unknown"), messages_before, len(self.messages), report.get("method"),
+                _written_from(report),
             )
         except Exception:
             # Optional diagnostics must never mask cancellation or failure.
@@ -1535,6 +1578,8 @@ class AgentContext:
             self._saved_message_count = 0
             self._sent_request = None
             report["method"] = "summary"
+            if written := getattr(self.compressor, "summary_report", None):
+                report["summary"] = dict(written)
             return True
 
         if self._retire_superseded_snapshots(report):

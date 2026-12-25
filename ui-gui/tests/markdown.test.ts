@@ -115,3 +115,14 @@ test("disabled Markdown images stay plain text", () => {
   assert.match(html, /说明/);
   assert.doesNotMatch(html, /<img\b|<button\b|images\.example\.test/);
 });
+
+test("a report from another agent is laid out to read: nothing in it runs, loads or opens a file", () => {
+  const text = "**检查** [文件](./readme.md) [绝对](/Users/demo/a.md) [网址](https://example.org)\n\n![示意](./a.png) ![远程](https://example.org/a.png)\n\n```card\n<p>hi</p>\n```\n\n```card\n<p>unfinished";
+  const shown = renderToStaticMarkup(React.createElement(Markdown, { text, readOnly: true, fail() {} }));
+  assert.match(shown, /<strong>检查<\/strong>/);
+  assert.deepEqual([...shown.matchAll(/<a [^>]*href="([^"]*)"/g)].map(m => m[1]), ["https://example.org"]);
+  assert.ok(shown.includes("文件") && shown.includes("绝对") && shown.includes("示意") && shown.includes("远程"));
+  assert.doesNotMatch(shown, /<iframe|<img|加载图片|查看卡片|可交互卡片/);
+  assert.match(shown, /&lt;p&gt;hi&lt;\/p&gt;/, "a card is there as its source");
+  assert.match(render(text), /可交互卡片/, "the conversation's own cards still run");
+});

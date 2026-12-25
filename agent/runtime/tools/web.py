@@ -21,6 +21,7 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from contextlib import ExitStack
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable
 
@@ -557,6 +558,36 @@ async def _is_safe_public_url(url: str) -> bool:
     return not await _public_url_problem(url)
 
 
+class _WebText(str):
+    """Carry only received text, never echoed arguments, errors or local cache paths."""
+
+    parts: tuple[str, ...]
+
+    def __new__(cls, text: str, *parts: str):
+        result = super().__new__(cls, text)
+        result.parts = parts
+        return result
+
+
+class _PartialWebText(_WebText, PartialResult):
+    pass
+
+
+def _public_parts(text: str) -> tuple[str, ...]:
+    return text.parts if isinstance(text, _WebText) and not private_url_origins.get() else ()
+
+
+def _public_peer(response, proxy_url: str | None) -> bool:
+    # A search service can run locally. A proxy's address says nothing about its destination.
+    if proxy_url:
+        return False
+    try:
+        peer = response.extensions["network_stream"].get_extra_info("server_addr")
+        return bool(peer and ipaddress.ip_address(peer[0]).is_global)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
+
+
 class _TransportError(str):
     """A request error message that also records whether trying again can help."""
 
@@ -692,6 +723,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
     search_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
     url_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
     shared_clients = {}
+    public_response = ContextVar("public_search_response", default=False)
     atexit.register(_close_httpx_clients_sync, shared_clients)
     # ── helpers ────────────────────────────────────────────────────
 
@@ -760,6 +792,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                     **_client_kwargs(max(search_timeout, url_timeout), proxy_url)
                 )
             resp = await shared_clients[client_key].get(url, timeout=timeout)
+            public_response.set(_public_peer(resp, proxy_url))
             if hasattr(resp, "raise_for_status"):
                 resp.raise_for_status()
             if require_same_origin:
@@ -828,6 +861,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 timeout=timeout,
             )
             response.raise_for_status()
+            public_response.set(_public_peer(response, proxy_url))
             return response.json(), None
         except Exception as exc:
             return None, _transport_error(exc)
@@ -862,6 +896,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             timeout=timeout,
             follow_redirects=False,
         )
+        public_response.set(_public_peer(response, proxy_url))
         return response.status_code, response.text
 
     async def _deepseek_post(endpoint: str, payload: dict, timeout: int) -> tuple[dict | None, str | None]:
@@ -992,15 +1027,15 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
     def _format_content(url: str, text: str, max_length: int) -> str:
         header = f"Content from: {url}\n{'=' * 50}\n\n"
         if len(text) <= max_length:
-            return f"{header}{text}"
+            return _WebText(f"{header}{text}", text)
         more = (
             "call again with a larger max_length (up to 50000) or use web_extract"
             if max_length < 50000
             else "use web_extract, which saves the full text of a long page to a file"
         )
-        return PartialResult(
+        return _PartialWebText(
             f"{header}{text[:max_length]}\n\n... (truncated: the first {max_length} of "
-            f"{len(text)} characters are shown. For more, {more}.)"
+            f"{len(text)} characters are shown. For more, {more}.)", text[:max_length],
         )
 
     def _fetched_label() -> str:
@@ -1028,6 +1063,12 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         return await browser_status_fn()
 
     # ── search_web ──────────────────────────────────────────────────
+
+    def _search_text(lines: list[str], start: int, partial: bool = False) -> str:
+        # The header includes the caller's query and routing preferences.
+        cls = _PartialWebText if partial else _WebText
+        parts = lines[start:] if httpx is not None and public_response.get() else ()
+        return cls("\n".join(lines).strip(), *parts)
 
     async def _inline_result_contents(urls: list[str], max_length: int) -> dict[str, str]:
         fetchable_urls = [url for url in urls if _is_inline_fetchable_url(url)]
@@ -1105,6 +1146,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             return None, "invalid Exa response"
 
         lines = [f"Search: {query}", f"Provider: Exa ({data.get('resolvedSearchType') or exa_search_type})", ""]
+        start = len(lines)
         count = 0
         for result in results:
             if not isinstance(result, dict):
@@ -1133,7 +1175,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 break
         if count == 0:
             return f"No Exa results for '{query}'. {_NO_MATCH_NOTE}", None
-        return "\n".join(lines).strip(), None
+        return _search_text(lines, start), None
 
     async def _search_deepseek(query: str, max_results: int) -> tuple[str | None, str | None]:
         # ori_question and localization are left out: only the query leaves Astra.
@@ -1149,6 +1191,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             return None, "invalid DeepSeek response"
 
         lines = [f"Search: {query}", "Provider: DeepSeek", ""]
+        start = len(lines)
         count = 0
         for result in results:
             if not isinstance(result, dict):
@@ -1180,7 +1223,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 break
         if count == 0:
             return f"No DeepSeek results for '{query}'. {_NO_MATCH_NOTE}", None
-        return "\n".join(lines).strip(), None
+        return _search_text(lines, start), None
 
     def _routes_other_than_deepseek() -> str:
         return "provider=exa or provider=searxng" if resolve_exa_api_key()[0] else "provider=searxng"
@@ -1299,10 +1342,10 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             if not unapplied:
                 return output
             head, separator, rest = output.partition("\n\n")
-            return (
+            return _WebText(
                 f"{head}\nNot applied on the {route} route: {', '.join(unapplied)}. "
                 f"{route} returns only its first results for a query; {advice}"
-                f"{separator}{rest}"
+                f"{separator}{rest}", *_public_parts(output),
             )
 
         def _exa_reply(output: str) -> str:
@@ -1504,6 +1547,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             )
         lines.append("")
 
+        start = len(lines)
         for ans in answers[:3]:
             lines.append(f"💡 {ans}")
             lines.append("")
@@ -1550,9 +1594,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 lines.append(f"  • {sug}")
             lines.append("")
 
-        output = "\n".join(lines).strip()
-        if domain_capped:
-            output = PartialResult(output)
+        output = _search_text(lines, start, bool(domain_capped))
         _cache_set(search_cache, cache_key, output, search_cache_ttl)
         return output
 
@@ -1858,9 +1900,9 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
     def _truncate_and_store(url: str, content: str, max_chars: int) -> tuple[str, str]:
         content = _replace_base64_images(content)
         if len(content) <= max_chars:
-            return content, ""
+            return _WebText(content, content), ""
         if background_guard is not None:
-            return content[:max_chars] + "\n[… truncated …]", ""
+            return _WebText(content[:max_chars] + "\n[… truncated …]", content[:max_chars]), ""
 
         cache_path = extract_cache_dir.resolve() / f"{hashlib.sha256(url.encode('utf-8')).hexdigest()[:20]}.md"
         stored_path = ""
@@ -1883,7 +1925,9 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 f"\n\nFull content saved to: {stored_path}"
                 f'\nUse read_file with {{"path": "{stored_path}", "offset": 0, "limit": 200}} to page through it.'
             )
-        return f"{head}{footer}\n\n{tail}", stored_path
+        # Keep the displayed ends even if the saved page exceeds the public text budget.
+        parts = (content, head, tail) if stored_path else (head, tail)
+        return _WebText(f"{head}{footer}\n\n{tail}", *parts), stored_path
 
     async def _attempt_extract_candidates(
         candidates: dict[int, str],
@@ -2208,7 +2252,13 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 "urls": not_processed,
             }
         output = json.dumps(payload, ensure_ascii=False, indent=2)
-        return PartialResult(output) if not_processed else output
+        parts = []
+        for item in completed_results:
+            if item.get("error") or not item.get("content"):
+                continue
+            parts.append(str(item.get("title") or ""))
+            parts.extend(_public_parts(item["content"]))
+        return (_PartialWebText if not_processed else _WebText)(output, *parts)
 
     # ── fetch_url ───────────────────────────────────────────────────
 
@@ -2520,6 +2570,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             "required": ["query"],
         },
         fn=_search_web, risk="network", approval="never", idempotent=True, parallel_safe=True, public_web_read=True,
+        public_web_text=_public_parts,
         sandboxed=True, group="web",
     ))
 
@@ -2558,6 +2609,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         },
         checks_network_hops=lambda args: args.get("provider", "auto") in {"auto", "http"},
         fn=_web_extract, risk="network", approval="never", idempotent=True, parallel_safe=True, public_web_read=True,
+        public_web_text=_public_parts,
         sandboxed=True,
         timeout=None,
         group="web",
@@ -2583,6 +2635,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         },
         checks_network_hops=True,
         fn=_fetch_url, risk="network", approval="never", idempotent=True, parallel_safe=True,
+        public_web_text=_public_parts,
         permission_check=_page_permission, permission_grant=grant_page, permission_authoritative=True,
         sandboxed=True, group="web",
     ))

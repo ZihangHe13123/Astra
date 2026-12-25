@@ -8,6 +8,7 @@ from contextlib import closing
 import sqlite3
 
 from ..conversation_branches import ConversationBranches
+from ..message_source import PERSON_WITHIN_TURN
 from ..session_recall import turn_receipts
 from .common import ARCHIVE_SKEW, compact
 from .history import body, kind, timestamp
@@ -33,7 +34,7 @@ def _classify(rows, records):
             continue
         text = body(message)
         journal[text].append(at)
-        if entry.undone or (kind(message) != "owner" and message.get("provenance") != "user_question_answer"):
+        if entry.undone or (kind(message) != "owner" and message.get("provenance") not in PERSON_WITHIN_TURN):
             excluded[text].append(at)
 
     outcomes = {}

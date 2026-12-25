@@ -255,3 +255,60 @@ def test_assignee_can_report_the_outcome_after_the_requesters_twentieth_message(
         assert asker.send("continue with my answer", to=worker.peer_id, item_id=item)["task_id"] != task
     elif report == "completed":
         assert asker.update(task, "accepted", "verified")["state"] == "accepted"
+
+
+def test_a_task_says_which_outside_agent_does_it(desk):
+    items, thread, _, clock = desk
+    item_id = items.save(title="修好测试")["item_id"]
+    agent = PeerLink(thread.path, site="mac", clock=clock)
+    agent.agent = "cc"
+    agent.join("agent_1", "外部")
+    for name in ("修测试", "外部"):
+        thread.send("修测试", to=name, item_id=item_id)
+    assert {t["with"]: t["agent"] for t in items.get(item_id)["tasks"]} == {"修测试": "", "外部": "cc"}
+
+
+def test_each_personal_thread_keeps_its_own_items(tmp_path):
+    path, first, second = tmp_path / "peers.db", tmp_path / "sessions/personal.json", tmp_path / "other/personal.json"
+    for file in (first, second):
+        file.parent.mkdir()
+    here, there = PeerLink(path), PeerLink(path)
+    # The list as it was before an item said whose it is.
+    with sqlite3.connect(path) as db:
+        db.executescript(ledger.SCHEMA.replace(",\n    owner TEXT NOT NULL DEFAULT 'personal'", ""))
+        db.execute("INSERT INTO work_items(item_id, title, state, created_at, updated_at) VALUES ('w-old', '旧事项', 'open', 1, 1)")
+    here.join("personal", "个人对话", path=first)
+    there.join("personal", "个人对话", path=second)
+    mine, theirs = WorkItems(path, thread=first), WorkItems(path, thread=second)
+    new = theirs.save(title="另一处的事项", waiting="选一个")["item_id"]
+    assert [i["item_id"] for i in mine.overview(here.peer_id)["items"]] == ["w-old"]
+    assert [i["item_id"] for i in theirs.overview(there.peer_id)["items"]] == [new]
+    for change in (lambda: mine.get(new), lambda: mine.save(new, progress="改"), lambda: mine.close(new, "done"),
+                   lambda: mine.task_destination(new), lambda: theirs.save("w-old", waiting="")):
+        with pytest.raises(WorkItemError, match="No work item"):
+            change()
+    theirs.close(new, "dropped")
+    assert not mine.overview(here.peer_id)["closed"] and mine.close("w-old", "done")["state"] == "done"
+
+
+def test_a_task_goes_only_to_an_item_of_the_thread_that_gives_it(tmp_path):
+    path, first, second = tmp_path / "peers.db", tmp_path / "sessions/personal.json", tmp_path / "other/personal.json"
+    here, there, worker = (PeerLink(path) for _ in range(3))
+    here.join("personal", "个人对话", path=first)
+    there.join("personal", "个人对话", path=second)
+    worker.join("work", "work")
+    mine, theirs = WorkItems(path, thread=first), WorkItems(path, thread=second)
+    item = mine.save(title="我的事项", goal="我的目标")["item_id"]
+    # The mailbox itself refuses, whoever forgot to ask first.
+    with pytest.raises(WorkItemError, match="No work item"):
+        there.send("挂到别人的事项下", to="work", item_id=item)
+    assert not worker.has_mail() and theirs.goals([item]) == {} and mine.goals([item])
+    own = here.send("自己的活", to="work", item_id=item)["task_id"]
+    # A link made before the mailbox looked: the item goes on without it, and its thread still sees the task.
+    stray = there.send("旧的活", to="work")["task_id"]
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE peer_tasks SET item_id=? WHERE task_id=?", (item, stray))
+    assert [t["task_id"] for t in mine.get(item)["tasks"]] == [own] and not mine.overview(here.peer_id)["tasks"]
+    assert [t["task_id"] for t in theirs.overview(there.peer_id)["tasks"]] == [stray]
+    here.update(own, "canceled", "不做了")
+    assert mine.close(item, "done")["state"] == "done"

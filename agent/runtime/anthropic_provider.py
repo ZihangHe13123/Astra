@@ -37,6 +37,7 @@ from .llm import (
     _RequestBudget,
     _RequestCapTimeout,
     _StreamReadTiming,
+    _retry_after_seconds,
 )
 from .network import active_proxy_for_url
 from .provider_errors import tls_failure_reason, transport_error_diagnostics
@@ -151,17 +152,6 @@ def _rejected_features(status: int, body: bytes, sent: set[str]) -> set[str]:
     if "anthropic-beta" in lowered or "beta" in lowered.split():
         named |= {"fallbacks", "thinking_binding"}
     return named & sent
-
-
-def _retry_after_seconds(response: httpx.Response, attempt: int) -> float:
-    raw = response.headers.get("retry-after", "").strip()
-    try:
-        parsed = float(raw) if raw else 0.0
-    except ValueError:
-        parsed = 0.0
-    if parsed > 0:
-        return min(30.0, parsed)
-    return float(min(8, 2 ** max(0, attempt - 1)))
 
 
 def _timeout_value(raw: str, fallback: float) -> float:

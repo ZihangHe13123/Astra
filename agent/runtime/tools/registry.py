@@ -332,6 +332,8 @@ class ToolDef:
     ptc_observation: bool = False
     # A known name may still be requested through call_tool after discovery became unavailable.
     hidden_reason: str = ""
+    # Trusted text from a successful public response, distinct from web-rule reporting.
+    public_web_text: Callable[[str], tuple[str, ...]] | None = None
 
     @property
     def discoverable(self) -> bool:
@@ -440,28 +442,46 @@ private_output_sink: contextvars.ContextVar[Callable[[str], None] | None] = cont
 )
 
 
-class _PrivateReadState:
-    """Conversation-local text returned by a potentially private, automatically admitted operation."""
+class _ReadBuffer:
+    """Keep separate return boundaries within a byte budget."""
 
-    def __init__(self) -> None:
-        self.marked = False
-        self.revision = 0
+    def __init__(self, limit: int = 65_536) -> None:
+        self._limit = limit
         self._returns: deque[bytes] = deque()
         self._bytes = 0
 
     def remember(self, text: str) -> None:
-        tail = text.encode("utf-8", errors="replace")[-65_536:]
+        tail = text.encode("utf-8", errors="replace")[-self._limit:]
         if not tail:
             return
-        self.revision += 1
         self._returns.append(tail)
         self._bytes += len(tail)
-        while self._bytes > 65_536:
+        while self._bytes > self._limit:
             oldest = self._returns.popleft()
-            trim = min(len(oldest), self._bytes - 65_536)
+            trim = min(len(oldest), self._bytes - self._limit)
             self._bytes -= trim
             if trim < len(oldest):
                 self._returns.appendleft(oldest[trim:])
+
+    def windows(self):
+        for raw in tuple(self._returns):
+            text = raw.decode("utf-8", errors="ignore")
+            yield from (text[i:i + 24] for i in range(len(text) - 23))
+
+
+class _PrivateReadState:
+    """Private reads and independently observed public text for one human turn."""
+
+    def __init__(self) -> None:
+        self.marked = False
+        self.revision = 0
+        self._private = _ReadBuffer()
+        self._public = _ReadBuffer(1_048_576)
+
+    def remember(self, text: str, *, public: bool = False) -> None:
+        if text:
+            (self._public if public else self._private).remember(text)
+            self.revision += 1
 
     def shared(self, args: dict[str, Any]) -> set[str]:
         def strings(value: Any):
@@ -475,10 +495,10 @@ class _PrivateReadState:
                 for child in value:
                     yield from strings(child)
 
-        windows: set[str] = set()
-        for raw in tuple(self._returns):
-            text = raw.decode("utf-8", errors="ignore")
-            windows.update(text[i:i + 24] for i in range(len(text) - 23))
+        windows = set(self._private.windows())
+        if not windows:
+            return set()
+        windows.difference_update(self._public.windows())
         return {part for value in strings(args) for i in range(len(value) - 23)
                 if (part := value[i:i + 24]) in windows}
 
@@ -2294,6 +2314,10 @@ class ToolRegistry:
                                 tool,
                             )
                         finalized = await finalize(success_result)
+                        if (self.approval_tier == "auto" and tool.public_web_text is not None
+                                and handler_started and not finalized.get("error") and isinstance(result, str)):
+                            for part in tool.public_web_text(result):
+                                turn.remember(part, public=True)
                         if private_result is not None and not finalized.get("error"):
                             finalized["_private_result"] = private_result
                         return finalized

@@ -53,6 +53,15 @@ export type ContextCompactionEvent = {
   tokens_after?: number;
   target_tokens?: number;
   method?: "none" | "cleanup" | "summary" | "truncate";
+  /** What the summary was written from. `reason` says why it was not the conversation itself. */
+  summary?: {
+    source: "conversation" | "excerpt" | "none";
+    reason?: string;
+    prompt_tokens?: number;
+    cached_tokens?: number;
+    /** The start of a turn too long to keep whole was summarized from an excerpt besides. */
+    turn_excerpt?: boolean;
+  };
   dropped_steps?: number;
   cleared_results?: number;
 };

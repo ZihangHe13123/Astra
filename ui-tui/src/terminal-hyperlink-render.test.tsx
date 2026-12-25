@@ -119,3 +119,31 @@ assert.equal(applePlain.split(/\r?\n/u).every((line) => stringWidth(line) <= col
 
 if (inheritedTerminalProgram === undefined) delete process.env.TERM_PROGRAM;
 else process.env.TERM_PROGRAM = inheritedTerminalProgram;
+
+// A tool's text and the streamed Markdown that quotes it are data. Ink should
+// still draw its own styles and the checked link in the same frame.
+process.env.TERM_PROGRAM = "iTerm.app";
+const pasted = "\x1b]52;c;Zml4dHVyZQ==\x07\x1b[2J\x1b]8;;https://foreign.invalid\x07伪链接\x1b]8;;\x07";
+const hostile = new CaptureStream(120);
+const frameWith = (content: string) => (
+  <ThemeProvider theme={THEMES.classic}>
+    <Box flexDirection="column" width={120}>
+      <MessageLine line={{ key: "tool", prefix: "", role: "tool", kind: "code", text: "工具" + pasted }} />
+      {messageToLines({role: "assistant", content}, 120, true, "work").map((line) =>
+        <MessageLine key={line.key} line={line} />)}
+    </Box>
+  </ThemeProvider>
+);
+const view = render(frameWith("开头\x1b]52;"), {
+  stdout: hostile as unknown as NodeJS.WriteStream, debug: true, patchConsole: false, exitOnCtrlC: false,
+});
+view.rerender(frameWith("前文" + pasted + "\u009b2J后文 [正常](https://example.com/ok)"));
+await new Promise(resolve => setTimeout(resolve, 30));
+view.unmount();
+const frames = hostile.chunks.join("");
+assert.doesNotMatch(frames, /\x1b\]52|\x1b\[2J|\x1b\]8;;https:\/\/foreign|\u009b/u);
+assert.match(frames, /\x1b\]8;;https:\/\/example\.com\/ok\x07正常/u);
+assert.match(stripAnsi(frames), /工具.*伪链接/u);
+assert.match(stripAnsi(frames), /前文.*后文/u);
+if (inheritedTerminalProgram === undefined) delete process.env.TERM_PROGRAM;
+else process.env.TERM_PROGRAM = inheritedTerminalProgram;

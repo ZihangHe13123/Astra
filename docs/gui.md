@@ -81,13 +81,27 @@ opens on a click, and job results as cards naming the job. It cannot be closed o
 `/new` in it starts afresh. WeChat keeps its own conversations. The design is in
 `specs/personal-thread.md`.
 
+Choose **今日** next to Lyra to see requests, problems, work in progress and results.
+Its badge counts live approvals and questions. Select one to open the original request.
+Work items awaiting a comment appear separately. The host's time zone sets the day boundary.
+Unfinished work and pending reviews carry over. **昨天** and **更早** show past records.
+Opening Today leaves your draft and unread results alone and makes no model request.
+
+Select **查看交付** in Today or **事项** to read the worker's report separately from Lyra's
+review. **待 Lyra 核对** means a result has arrived and awaits review. Check the stated
+evidence for any file or test claims. For scheduled results, **回到原文** finds the message
+in the thread. When the message is unavailable, a summary can still be shown. **查看过程**
+opens a saved run on the computer.
+Work handed out before you regenerated a reply or chose another version stays listed. While
+it is open it says **在另一个回复版本里**: Lyra can go on with it only in that version.
+
 Work in a project goes to a conversation there. Ask the thread ("in astra-master, find out
 why this test fails") and it opens a conversation in that project (a folder path, or a
 project's name as the sidebar lists it) and hands it the task through the local mailbox.
 That conversation works with its own tools, permissions and approvals, and shows
 **Lyra 正在管理这个任务** with **接管**: take it over and the thread stops following
-it. While it works, the thread lists it with whatever it waits on: its approvals and
-questions can be answered right there, on the phone too. When it hands its result back the
+it. The strip above the composer summarizes progress. You can answer its approvals and
+questions right there, on the phone too. When it hands its result back the
 desktop and a paired phone are notified, and the thread checks the result against what was
 asked before it tells you: it accepts it, saying what it checked, or sends it back on the
 same task. You are notified in the same way when the work stops before it is finished or could
@@ -518,10 +532,14 @@ notarization and platform acceptance are separate release checks.
 
 The approval keys answer the oldest pending approval from anywhere in the window. In a
 field that holds text they keep sending and deleting, so a draft is never taken for an
-answer, and they are off while a dialog is open. A request scrolled out of sight is
+answer. On a question or any other form, its buttons and empty fields included, they
+belong to that form, and they are off while a dialog is open. A request scrolled out of sight is
 shown by the first press and answered by the next. An approval card never takes the focus
 by itself; after a click or Tab into it, Y or Enter allows once, A allows for the
-session, and N or Escape denies, as in the terminal.
+session, and N or Escape denies, as in the terminal. Opening a request from **今日**
+puts the focus in its card, so the keys answer that one. Opening a question there puts the
+focus on the question, and the keys do not approve a request next to it. The question counts as
+being filled in only once you are in a field or an option.
 
 ## Development checks
 

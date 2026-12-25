@@ -2,7 +2,8 @@
 // Supports: **bold**, `inline code`, ```code blocks```, headers, lists, blockquotes,
 // links, and terminal-friendly LaTeX math.
 import React from "react";
-import { Text, Box } from "ink";
+import { Box } from "ink";
+import { Text } from "../terminal-label.js";
 import type { UiTheme } from "../theme.js";
 import { useTheme } from "../theme-context.js";
 import { formatLatexForTerminal } from "../markdown-math.js";

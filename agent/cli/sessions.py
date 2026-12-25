@@ -425,6 +425,7 @@ def _rename_session(old_name: str, new_name: str) -> None:
             or ConversationBranches(new_store.logical_path).all_related_paths()):
         raise SessionNameError("Conversation has reply versions and cannot be renamed on disk; change its display title instead")
     old_paths = old_store.related_paths()
+    old_store.discard_abandoned_saves(old_paths)
     pairs = list(zip(old_store.related_paths(include_branches=False), new_store.related_paths(include_branches=False)))
     paired = {old for old, _ in pairs}
     # Preserve legacy subagent journals included by the ownership inventory.

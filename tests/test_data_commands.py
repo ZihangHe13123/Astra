@@ -18,6 +18,8 @@ import pytest
 from agent.cli import data_commands
 from agent.launcher.installation import discover
 from agent.launcher.locking import RuntimeLease
+from agent.runtime.external_agents import process_mark
+from agent.runtime.instance_lock import InstanceLock
 from agent.runtime.peer_link import PeerLink
 from agent.runtime.work_items import WorkItems
 
@@ -29,6 +31,7 @@ OWNED = {
     "sessions/session_1.json": '{"messages": []}', "sessions/session_1.appshot-media/a.png": "png",
     "sessions/bar/session_2.json": "{}",
     "jobs/preferences.json": '{"quiet_hours": null}', "jobs/runs/r1/session.json": "{}",
+    "external-agents/cc_1/001.task": "修测试", "external-agents/cc_1/001.stdout": '{"result": "修好了"}',
     "skills/learned/lab-notes/SKILL.md": "# Lab notes\n", "skills-learning/journal.json": "{}",
 }
 # What the personal thread wrote in its own folder, its work like a project's: exported, and wiped only when
@@ -168,6 +171,7 @@ def test_export_holds_the_persons_data_consistently_and_no_credentials(tmp_path)
                 "astra-export/sessions/session_1.json", "astra-export/sessions/session_1.appshot-media/a.png",
                 "astra-export/sessions/bar/session_2.json", "astra-export/jobs/jobs.sqlite3",
                 "astra-export/jobs/preferences.json", "astra-export/jobs/runs/r1/session.json",
+                "astra-export/external-agents/cc_1/001.task", "astra-export/external-agents/cc_1/001.stdout",
                 "astra-export/skills/lab-notes/SKILL.md", "astra-export/skills-journal/journal.json",
                 "astra-export/personal/notes/plan.md", "astra-export/manifest.json"}
     assert names == expected
@@ -335,6 +339,34 @@ def test_wipe_waits_for_every_other_astra_to_close(tmp_path):
         assert data(env, "wipe", "--root", str(root), "--confirm", "清除")[0] == 1
         code, _ = data(env, "wipe", "--root", str(root), "--confirm", "清除", "--desktop")
     assert code == 0 and not (home / "memory.db").exists()
+
+
+def test_wipe_waits_for_an_outside_agent_and_its_worker(tmp_path):
+    home, root = tmp_path / "home", install_root(tmp_path)
+    seed(home).close()
+    env = environment(home)
+    (home / "peers.db").unlink()
+    link = PeerLink(home / "peers.db", site="mac")
+    link.agent = "cc"
+    link.join("cc_1", "cc")
+
+    def wipe():
+        return data(env, "wipe", "--root", str(root), "--confirm", "清除", "--desktop")
+
+    worker = InstanceLock(home / "external-agents" / "0a1b.lock")
+    worker.acquire()
+    code, result = wipe()
+    worker.release()
+    assert code == 1 and "外部 agent 还在干活" in result["error"]
+    # Its worker was killed and the agent goes on: this test's own process stands in for it.
+    link.save_agent(process=process_mark(os.getpid()))
+    code, result = wipe()
+    assert code == 1 and "外部 agent 还在干活" in result["error"]
+    assert (home / "external-agents/cc_1/001.task").exists() and link.agents()
+    link.save_agent(process=f"{os.getpid()} another:1")  # the pid is another program's by now
+    code, result = wipe()
+    assert code == 0 and "external-agents" in {item["key"] for item in result["removed"]}
+    assert not (home / "external-agents").exists() and not (home / "peers.db").exists()
 
 
 def test_a_source_checkout_keeps_what_git_tracks(tmp_path):

@@ -729,3 +729,62 @@ def test_completion_kwargs_omits_temperature_for_provider_default():
         generation_overrides={"temperature": 0.9},
     )
     assert kwargs["temperature"] == 0.9
+
+
+@pytest.mark.parametrize(("header", "expected"), [("20", 20), ("bad", 1), ("-2", 1), ("30", 30)])
+def test_openai_backoff_uses_the_servers_delay_within_the_limit(monkeypatch, header, expected):
+    import httpx
+    import openai
+
+    delays = []
+    provider = object.__new__(OpenAICompatibleProvider)
+    provider.config = LLMConfig(overall_timeout=0, max_retries=1)
+
+    async def backoff(self, delay):
+        delays.append(delay)
+
+    async def request():
+        if not delays:
+            response = httpx.Response(429, headers={"Retry-After": header},
+                                      request=httpx.Request("POST", "https://example.invalid/"))
+            raise openai.RateLimitError("fixture", response=response, body=None)
+        return "done"
+
+    monkeypatch.setattr(llm_module._RequestBudget, "backoff", backoff)
+    assert run(provider._with_retry(request)) == "done"
+    assert delays == [expected]
+
+
+def test_long_retry_after_stops_instead_of_sending_early(monkeypatch):
+    import httpx
+    import openai
+
+    provider = object.__new__(OpenAICompatibleProvider)
+    provider.config = LLMConfig(overall_timeout=0, max_retries=2)
+    attempts = []
+
+    async def request():
+        attempts.append(1)
+        response = httpx.Response(429, headers={"retry-after": "120"},
+                                  request=httpx.Request("POST", "https://example.invalid"))
+        raise openai.RateLimitError("private-fixture", response=response, body=None)
+
+    async def no_sleep(*_):
+        pytest.fail("an early retry was scheduled")
+
+    monkeypatch.setattr(llm_module._RequestBudget, "backoff", no_sleep)
+    with pytest.raises(llm_module.LLMResponseError) as error:
+        run(provider._with_retry(request))
+    assert len(attempts) == 1
+    assert error.value.public_code == "retry_after_too_long"
+    assert "120 秒" in error.value.public_message and "private-fixture" not in error.value.public_message
+
+
+def test_retry_after_date_or_expired_hint(monkeypatch):
+    import httpx
+
+    monkeypatch.setattr(llm_module, "time", SimpleNamespace(time=lambda: 100))
+    response = httpx.Response(503, headers={"Retry-After": "Thu, 01 Jan 1970 00:02:00 GMT"})
+    assert llm_module._retry_after_seconds(response, 2) == 20
+    response.headers["Retry-After"] = "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert llm_module._retry_after_seconds(response, 2) == 2

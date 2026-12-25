@@ -934,14 +934,16 @@ def register_file_tools(
 ):
     """Register host file tools.
 
-    The filesystem policy owns access. The selected backend identifies Native
-    reads whose returned data must be registered for subsequent network approval.
+    The filesystem policy owns access. Host files can contain private text
+    regardless of which backend runs commands.
     Only workspace startup may sweep staged writes. Delegates and scheduled
     checks can share a directory with an active writer.
     """
     access = policy or FilesystemPolicy.load(workdir, config_path)
-    def native_read(_args):
-        return capabilities_of(getattr(sandbox, "current", sandbox)).direct_workspace is not None
+
+    def private_read(_args):
+        return (registry.approval_tier == "auto"
+                or capabilities_of(getattr(sandbox, "current", sandbox)).direct_workspace is not None)
 
     # M2 review P2: expose the resolved policy so runtime path bookkeeping can
     # unify tool-reported paths with the capture-chain identity.
@@ -3288,7 +3290,7 @@ def register_file_tools(
             "required": ["path"],
             "additionalProperties": False,
         },
-        private_read_check=native_read,
+        private_read_check=private_read,
         fn=_read_file, risk="read", group="files", sandboxed=False, ptc_observation=True,
         permission_check=permission_check("Read file", write=False),
         permission_grant=permission_grant,
@@ -3316,7 +3318,7 @@ def register_file_tools(
             "required": ["path"],
             "additionalProperties": False,
         },
-        private_read_check=native_read,
+        private_read_check=private_read,
         fn=_stat_file,
         ptc_observation=True,
         risk="read",
@@ -3482,7 +3484,7 @@ def register_file_tools(
             },
             "required": ["pattern"],
         },
-        private_read_check=native_read,
+        private_read_check=private_read,
         fn=_search_files, risk="read", group="files", sandboxed=False, ptc_observation=True,
         permission_check=permission_check("Search directory", write=False),
         permission_grant=permission_grant,
@@ -3520,7 +3522,7 @@ def register_file_tools(
             },
             "required": ["pattern"],
         },
-        private_read_check=native_read,
+        private_read_check=private_read,
         fn=_search_text, risk="read", group="files", sandboxed=False, ptc_observation=True,
         permission_check=permission_check("Search file contents", write=False),
         permission_grant=permission_grant,
@@ -3610,7 +3612,7 @@ def register_file_tools(
             "required": ["command", "path"],
             "additionalProperties": False,
         },
-        private_read_check=lambda args: args.get("command") == "view" and native_read(args),
+        private_read_check=lambda args: args.get("command") == "view" and private_read(args),
         fn=_str_replace_editor,
         manual_approval_check=manual_write_check("str_replace_editor"),
         permission_finalizer=finish_write,

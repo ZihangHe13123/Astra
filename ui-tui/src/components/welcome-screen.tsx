@@ -1,5 +1,6 @@
 import React from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "../terminal-label.js";
 import type { StartupInfo } from "../types.js";
 import { useTheme } from "../theme-context.js";
 import { markLineSegments } from "../theme.js";

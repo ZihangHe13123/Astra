@@ -47,6 +47,22 @@ Astra sessions open on the same computer can hand each other tasks
   transaction.
 - A peer is a session, identified as `{site}:{session}`. A reopened session keeps
   its identity, its name and its unread mail.
+- The mailbox keeps the site name, so renaming the computer changes no identity.
+  Sessions known under another name of this computer are brought under the kept
+  one each time the mailbox is opened. One still open in an older version keeps
+  writing under its old name and follows after it has closed. It counts as open
+  while its process runs and was heard from within a day. After a computer slept
+  longer than that, quit the older version before opening the new one, or the
+  task it was working on cannot be returned.
+- Two session folders can hold conversations of the same name. The first to join
+  keeps the plain identity; the main version of the other becomes
+  `branch_<path digest>_main`. The `conversations` table keeps each identity and
+  the conversation's first run. A moved conversation is recognized by that run.
+  A folder that is merely out of reach hands its identity to nobody.
+- Outside coding agents (Claude Code and Google Antigravity, each off until the
+  user turns it on) take tasks through the same mailbox. A worker process runs
+  the agent in its own copy of the project on a new branch and reports the
+  result. A failed or stopped run returns to the requester and is not repeated.
 - Task states follow A2A: submitted, working, input-required, completed, failed,
   canceled and rejected. Taking a task's mail moves it to working, and the
   requester answering a question or sending a result back moves it back to

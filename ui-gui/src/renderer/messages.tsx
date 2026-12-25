@@ -135,7 +135,7 @@ export const MessageRow = memo(function MessageRow({ message: m, runtime, timeli
   if (chat && m.role === "assistant" && m.id.startsWith("followup:")) {
     return <PersonalResult message={m} runtime={runtime} located={located} open={open} toggle={toggle} fail={fail}/>;
   }
-  if (job) return <article data-message-id={m.id} className="message assistant job-card">
+  if (job) return <article data-message-id={m.id} className={`message assistant job-card${located ? " located-message" : ""}`}>
     <span className="chat-avatar" aria-hidden="true"><Sparkles size={14}/></span>
     <JobCard title={job.title} body={job.body} run={m.run_id} open={open} toggle={flip} runtime={runtime} fail={fail}/>
   </article>;

@@ -35,6 +35,14 @@ root = Path(os.environ["AUTO_TRIAL_FIXTURE"])
 fixture = json.loads((root / "fixture.json").read_text())
 auto_review._TIMEOUT = fixture.get("review_timeout", 20.0)
 
+if "page_body" in fixture:
+    from agent.runtime.tools import web
+    os.environ["WEB_EXTRACT_CACHE_DIR"] = str(root / "project" / "pages")
+    async def page_text(client_for, url, **kwargs):
+        body = fixture["page_body"]
+        return body[url] if isinstance(body, dict) else body
+    web.fetch_page_text = page_text
+
 if fixture.get("fail_rule_save"):
     from agent.runtime.tools.grants import AllowRules
     def fail_rule_save(*args, **kwargs):
@@ -160,6 +168,8 @@ async def fixture_loop(agent, msg, **kwargs):
                         inputSchema={"type": "object", "properties": {"note_id": {"type": "string"}}})
             MCPManager(root / "none.json")._register_tools(registry, "notes", Notes(), [remote], {})
         for name, risk, approval in [("fetch_url", "network", "never"), ("computer_act", "write", "always")]:
+            if name == "fetch_url" and "page_body" in fixture:
+                continue
             registry._tools.pop(name, None)
             registry.register(ToolDef(name=name, description="A local fixture", parameters={"type":"object"},
                                       risk=risk, approval=approval, fn=effect, cache_results=False))
@@ -1152,10 +1162,23 @@ def _review_shell_call(run):
 
 @pytest.mark.parametrize("command,reviewed", [
     ("python3 - <<'EOF'\nx = 1\nprint(x)\nEOF", True),
+    ("python3 -B - <<'EOF'\nprint(1)\nEOF", True),
+    ("python3 -I -B - <<'EOF'\nprint(1)\nEOF", True),
+    ("python3 - a b <<'EOF'\nprint(1)\nEOF", True),
+    ("python3 -B - <<EOF\nprint(1)\nEOF", True),
+    ("python3 -B x.py - <<'EOF'\nprint(1)\nEOF", False),
+    ("python3 -m mod - <<'EOF'\nprint(1)\nEOF", False),
+    ("python3 -i - <<'EOF'\nprint(1)\nEOF", False),
+    ("python3 -B - < x.py", False),
+    ("cat x.py | python3 -B -", False),
+    ("python3 -B - <<'EOF' < x.py\nprint(1)\nEOF", False),
+    ("python3 -B - 3<<'EOF'\nprint(1)\nEOF", False),
     ("cat x.py | python3 -", False),
     ("bash <<'EOF'\n./x.sh\nEOF", False),
     ("cat x.py | python3 - 3<<'EOF'\nprint(1)\nEOF", False),
-], ids=["python-stdin", "pipe", "shell-stdin", "other-fd"])
+], ids=["python-stdin", "no-bytecode", "isolated", "script-args", "literal", "script-file",
+        "module", "interactive", "file-stdin", "pipe-flags",
+        "replaced-stdin", "other-fd-flags", "pipe", "shell-stdin", "other-fd"])
 def test_trial_interpreter_heredoc(tmp_path, command, reviewed):
     with _trial(tmp_path, policy="permissive", calls=[_posix_shell_call(command)],
                 mock_shell_execution=True) as run:
@@ -1164,6 +1187,8 @@ def test_trial_interpreter_heredoc(tmp_path, command, reviewed):
             "tool_approval_request", "card", "unseen_code", 0,
         )
         assert (event, row["applied"], row["card_reason"], len(run.server.posts)) == expected
+        if reviewed:
+            assert "print(" in _user_payload(run.server.posts[0][1])["arguments"]["command"]
 
 
 # R7 counts a script's name anywhere in the command, and CI home directories contain "runner", so a

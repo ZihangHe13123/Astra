@@ -410,6 +410,42 @@ The terminal does not take `/peers` while a reply
 is running, so wait for the reply or cancel it first. **接管** on the desktop does
 the same for every open task there; it also works during a reply, which goes on.
 
+```text
+/agents
+/agents cc on
+/agents cc off
+/agents cc model <name>
+/agents antigravity on
+/agents antigravity off
+/agents antigravity model <name>
+```
+
+On the desktop, the personal thread can also give work in a project to Claude Code, once
+you switch that on with `/agents cc on`. It is off by default and is not available on
+Windows yet. Claude Code sends the task text and the project's code to Anthropic
+and uses your own allowance. It needs the `claude` command, already logged in.
+`/agents` shows whether it is on, its model and whether the command was found.
+Changes apply to the next work handed over, without a restart; a conversation that began before
+this was available gets the option after `/guidance refresh --now`.
+
+Claude Code works in a copy of the project on a new branch, made from the last
+commit, and does not commit there. It goes on when Astra closes, and its result waits
+in the mailbox. Sending work back continues the same Claude Code conversation with
+the same model. Switching it off stops new work and work sent back, not what is
+already running. What it was told and answered is kept under `.astra/external-agents/`.
+
+Work can go to Google Antigravity in the same way, with its own switch, `/agents antigravity on`,
+also off by default. It sends the task text and the project's code to Google and uses your own
+allowance. Set it up yourself first: [install the `agy` command](https://antigravity.google/docs/cli),
+then sign in with [`agy login`](https://antigravity.google/docs/cli/install). Astra does neither for
+you and does not read that login. If `agy` is neither on `PATH` nor in `~/.local/bin`, set
+`ASTRA_ANTIGRAVITY_COMMAND` to its absolute path. It uses the model set in Antigravity itself unless
+you name one from `agy models`; `/agents antigravity model default` goes back to that. It works in its
+auto mode: commands run in [its sandbox](https://antigravity.google/docs/sandbox), without network access, and
+one that cannot work there, such as a test run that needs tools outside the copy, Antigravity may run
+outside it after its own review, with your own permissions. Anything it asks permission for is
+refused and listed at the end of its result.
+
 Each session works with its own tools and permissions, so a session in YOLO mode
 does the requested work without approvals, as it would for your own request. A
 request from another session never changes what you asked this one to do. To
@@ -421,7 +457,10 @@ The requester can still accept a result or cancel unfinished work. If a result n
 start a new task under the same work item. Reopen closed items first.
 Each session can open up to 20 tasks an hour. The directory, mailbox,
 task board and the personal thread's work items are one
-SQLite file, `.astra/peers.db`.
+SQLite file, `.astra/peers.db`. It keeps the name this computer had when it was first used, so
+a new network name changes nothing. If two session folders (`AGENT_SESSION_DIR`) share it, each
+has its own personal thread, with its own tasks and work items. A conversation moved to another
+session folder keeps its tasks.
 
 ## TUI themes
 

@@ -190,8 +190,12 @@ def followups_command(home: Path, operation: str, value: str | None, request_now
         if request_now is None:
             raise ValueError("Only the personal conversation backend can start follow-up planning.")
         request_now()
+    elif operation == "on":
+        prefs.set_preference("on", before_enable=store.clear_disabled_copies)
     elif operation != "status":
         prefs.set_preference(operation, value or "")
+        if operation == "off":
+            store.clear_disabled_copies(prefs.load_followups_mode)
     status = {**prefs.preferences(), **planning_status(store, now)}
     status.pop("latest_new")
     if operation == "assistance":

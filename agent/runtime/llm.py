@@ -6,6 +6,7 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
 import sqlite3
 import sys
@@ -16,6 +17,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass, field, replace
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -319,9 +321,22 @@ class LLMResponseError(ValueError):
 
     @property
     def public_code(self) -> str:
-        allowed = {"stream_closed", "empty_response", "reasoning_only_response", "response_truncated",
+        allowed = {"stream_closed", "empty_response", "reasoning_only_response", "response_truncated", "retry_after_too_long",
                    "invalid_tool_index", "invalid_tool_arguments", "conflicting_tool_identity", "incomplete_response"}
         return self.code if self.code in allowed else "invalid_response"
+
+
+class RetryAfterTooLong(LLMResponseError):
+    """Do not resend before the provider's requested time."""
+
+    def __init__(self, seconds: float):
+        self.seconds = math.ceil(seconds)
+        super().__init__("retry_after_too_long", self.public_message)
+
+    @property
+    def public_message(self) -> str:
+        wait = f"{self.seconds} 秒" if self.seconds <= 1_000_000_000 else "超过 30 秒"
+        return f"模型服务要求等待 {wait}，超过了自动重试的时限。已停止重试，请稍后再试。"
 
 
 class _RequestCapTimeout(TimeoutError):
@@ -356,6 +371,24 @@ def _retry_backoff_seconds(attempt: int) -> float:
     """Return the deterministic delay after one-based transport attempt."""
 
     return float(min(8, 2 ** max(0, attempt - 1)))
+
+
+def _retry_after_seconds(response: Any, attempt: int) -> float:
+    """Honor numeric and HTTP-date hints within the shared 30s per-wait limit."""
+    raw = getattr(response, "headers", {}).get("retry-after", "").strip()
+    if raw:
+        try:
+            delay = float(raw)
+        except ValueError:
+            try:
+                delay = parsedate_to_datetime(raw).timestamp() - time.time()
+            except (ValueError, OverflowError, OSError):
+                delay = 0
+        if math.isfinite(delay) and delay > 0:
+            if delay > 30:
+                raise RetryAfterTooLong(delay)
+            return delay
+    return _retry_backoff_seconds(attempt)
 
 
 @dataclass
@@ -1076,7 +1109,7 @@ class OpenAICompatibleProvider:
                     summary.request_id,
                     attempt,
                 )
-                await budget.backoff(_retry_backoff_seconds(attempt))
+                await budget.backoff(_retry_after_seconds(getattr(e, "response", None), attempt))
 
     def _completion_kwargs(
         self,
@@ -1436,7 +1469,7 @@ class OpenAICompatibleProvider:
                     )
                     raise
                 logger.warning("llm stream retry attempt=%s", budget.attempts)
-                await budget.backoff(_retry_backoff_seconds(budget.attempts))
+                await budget.backoff(_retry_after_seconds(getattr(exc, "response", None), budget.attempts))
                 stream = await self._with_retry(
                     lambda request=kwargs: self._create_completion(request),
                     budget=budget,
