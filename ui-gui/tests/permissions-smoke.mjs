@@ -94,7 +94,7 @@ export async function verifyPermissions(page, app, folder, endpoint, output) {
   await expect(review.getByRole("region", {name:"影子审查", exact:true})).not.toContainText("已含派活背景");
   await longScripts.uncheck();
   await send();
-  assert.deepEqual(granted(), ["handoff"]);
+  await expect.poll(granted).toEqual(["handoff"]); // the notice closes before the backend has saved the consent
   await handoff.uncheck();
   await formal.getByRole("button", {name:"预览正式审查会发送的内容"}).click();
   await expect(scopeNotice).toContainText("不含长脚本");

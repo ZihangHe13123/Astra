@@ -89,6 +89,8 @@ def test_real_check_worker_and_terminal_receipts(tmp_path, provider, case, settl
     from agent.runtime.followups.research import CHECK_PROMPT
     assert body["messages"][0]["content"] == CHECK_PROMPT
     authored = next(m["content"] for m in body["messages"] if m["role"] == "user")
+    # The worker adds a date line first when the computer's time zone is not the configured one.
+    authored = authored.rpartition("[END DATE ANCHOR]")[2].lstrip()
     payload = json.loads(strip_leading_message_time_marker(authored))
     assert payload["now"] and (payload["check"], payload["of"]) == (done+1, 4)
     assert (payload["question"], payload["known"]) == ("耳机多少钱？", "运行时的已知信息")

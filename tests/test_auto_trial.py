@@ -183,6 +183,11 @@ async def fixture_loop(agent, msg, **kwargs):
             registry.register(ToolDef(name="search_web", description="Another search", parameters={"type": "object"},
                                       risk="network", approval="never", fn=effect, cache_results=False))
         if fixture.get("mock_shell_execution"):
+            # A Windows runner has WSL without a distribution, and "wsl" is then refused before any review.
+            # Nothing starts here, so a name is enough, as in conftest for the tests in this process.
+            from agent.sandbox import wsl
+            installed = wsl.registered_distributions() or ("Ubuntu",)
+            wsl.registered_distributions = lambda: installed
             shell = registry._tools.pop("execute_shell")
             registry.register(replace(shell, fn=effect, cache_results=False))
         if fixture.get("read_approval"):

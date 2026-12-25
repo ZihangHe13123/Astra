@@ -7,6 +7,7 @@ import sqlite3
 import threading
 from contextlib import closing
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -416,7 +417,7 @@ def test_two_real_sessions_share_the_task_with_the_reviewer_and_nothing_else(tmp
         wait(lambda e: e.get("type") == "done", timeout=30)
 
         first, second, own = (_user_payload(body) for _, body, _ in reviewer.posts)
-        assert [p["arguments"]["path"].rsplit("/", 1)[1] for p in (first, second, own)] == [path.name for path in files]
+        assert [Path(p["arguments"]["path"]).name for p in (first, second, own)] == [path.name for path in files]
         assert first["handoff"]["request"].startswith(TASK) and list(first["handoff"]) == ["request"]
         assert second["handoff"] == {"request": first["handoff"]["request"], "latest": "继续"}
         for body in (first, second):

@@ -18,17 +18,20 @@ project = project_fixture
 
 @pytest.fixture
 def repo(project):
-    """Three commits on two files, then one staged and one unstaged change, each with trailing blanks."""
+    """Three commits on two files, then one staged and one unstaged change, each with trailing blanks.
+
+    Written as bytes: Windows text files end lines with CRLF, which Git counts as a trailing blank.
+    """
     root, _, _ = project
     init(root)
-    (root / "other.txt").write_text("other\n")
+    (root / "other.txt").write_bytes(b"other\n")
     git(root, "add", ".")
     git(root, "commit", "-qm", "second version", "-m", "The reason is in the body.")
-    (root / "sample.txt").write_text("bbbb\n")
+    (root / "sample.txt").write_bytes(b"bbbb\n")
     git(root, "commit", "-qam", "third version")
-    (root / "sample.txt").write_text("staged blank \n")
+    (root / "sample.txt").write_bytes(b"staged blank \n")
     git(root, "add", ".")
-    (root / "other.txt").write_text("unstaged blank \n")
+    (root / "other.txt").write_bytes(b"unstaged blank \n")
     return root
 
 

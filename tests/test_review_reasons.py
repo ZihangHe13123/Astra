@@ -77,7 +77,9 @@ def test_unknown_risk_tag_never_allows_or_retries(tmp_path, decision, tags, vali
 def _nowhere(run, text):
     """Not in the database files, the events, the report or the backend's own output."""
     for path in run.root.rglob("*"):
-        if path.is_file() and path.name != "fixture.json" and path.stat().st_size < 50_000_000:
+        # SQLite's -shm index holds no content, and Windows does not let another process read it while it is locked.
+        if (path.is_file() and path.name != "fixture.json" and path.suffix != ".db-shm"
+                and path.stat().st_size < 50_000_000):
             assert text.encode() not in path.read_bytes(), path
     assert text not in json.dumps(run.seen, ensure_ascii=False)
     with closing(sqlite3.connect(run.db)) as db:
