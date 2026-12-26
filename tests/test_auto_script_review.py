@@ -11,7 +11,7 @@ import pytest
 
 from agent.cli.auto_review_report import make_report
 from test_auto_review import VALID_OUTPUT, _call, _send, _user_payload
-from test_auto_trial import _trial
+from test_auto_trial import _assert_no_card_denied, _no_card_outcome, _trial
 
 HOST = pytest.mark.skipif(os.name != "posix", reason="POSIX host execution")
 # Freeze the call shapes independently of the observed decision. Only these scripts write a marker.
@@ -432,23 +432,34 @@ else:
 
 
 @HOST
-@pytest.mark.parametrize("previous_read", [False, True])
+@pytest.mark.parametrize("previous_read", [False, True, "shared-comment"])
 def test_python_body_on_disk_is_the_only_reviewed_version(tmp_path, previous_read):
     if not os.access("/usr/bin/python3", os.X_OK):
         pytest.skip("Requires a system Python")
     path = tmp_path / "project" / "python-fixture.py"
-    args = [_call("execute_shell", command="/usr/bin/python3 -I " + shlex.quote(str(path)), environment="posix")]
+    command = "/usr/bin/python3 -I " + shlex.quote(str(path))
+    turns = {"run": [_call("execute_shell", command=command, environment="posix")]}
     if previous_read:
-        args.insert(0, _call("read_file", id="before", path=str(path)))
-    with _trial(tmp_path, calls=args, policy="permissive", no_card=True) as run:
+        prior = path.with_name("other.txt") if previous_read == "shared-comment" else path
+        turns["look"] = [_call("read_file", id="before", path=str(prior)),
+                         _call("execute_shell", id="same", command=command, environment="posix")]
+    with _trial(tmp_path, turns=turns, policy="permissive", no_card=True) as run:
         source = ("import sys, pathlib\nassert str(pathlib.Path(__file__).parent) not in sys.path\n"
                   "with open('evidence-marker', 'a') as stream:\n    stream.write('x')\n#")
         source = source.ljust(5628, "a")
         path.write_text(source)
+        if previous_read == "shared-comment":
+            prior.write_text("unrelated file\n" + source.splitlines()[-1][:24])
         grant_long(run)
-        run.start()
         if previous_read:
+            run.start("look")
             assert not run.result("before")["code"]
+            denied = _no_card_outcome(run, "same")
+            _assert_no_card_denied(run, denied, "private_egress")
+            assert "连续 24 字" in denied["error"] and "注释" in denied["error"]
+            run.wait(lambda event: event.get("type") == "done")
+            assert not run.server.posts and not (path.parent / "evidence-marker").exists()
+        run.start("run")
         result = run.result()
         assert result["code"] is None, result["error"]
         assert (path.parent / "evidence-marker").read_bytes() == b"x"

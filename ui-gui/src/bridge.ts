@@ -14,6 +14,12 @@ export type DesktopEvent = { removed: string } | { runtime: string; revision: nu
 export const PERSONAL_SESSION = "personal";
 /** The personal thread's name among the conversations it hands work to (agent/runtime/peer_link.py). */
 export const PERSONAL_PEER_NAME = "个人对话";
+/** What the windows call the personal thread. Display only: sessions still find it by the names above. */
+export const PERSONAL_NAME = "Lyra";
+/** A fixed label from the backend, with that name in it. Never for text a person or a model wrote. */
+export function personalLabel(label: string) {
+  return label.replaceAll(PERSONAL_PEER_NAME, ` ${PERSONAL_NAME} `).replace(/(?<=[（）「」、，：；。]) | (?=[（）「」、，：；。])/g, "").trim();
+}
 export type Bootstrap = { sessions: SessionState[]; active: string; workspace: string; preferences: Preferences; appshot: { connection: string; enabled: boolean };
   /** Told once, to the window that loads next: a wipe that left something, and why. */
   notice?: string; locatePersonal?: string };
@@ -40,6 +46,7 @@ export interface DesktopBridge {
   jobs(action: "followups-mode" | "followups-research" | "followups-model" | "followups-reasoning" | "followups-allow" | "followups-revoke" | "followups-dismiss"
     | "followups-assistance" | "followups-assistance-web" | "followups-executor" | "followups-executor-allow" | "followups-executor-revoke" | "followups-read-result"
     | "followups-assistance-projects" | `followups-suggestion-${"open" | "later" | "weekend" | "ignore" | "decline" | "continue" | "archive-delete"}`
+    | "runs-continue" | "runs-delete" | "runs-delete-group"
     | "pause" | "resume" | "remove" | "run" | "read" | "quiet" | "model", value?: string, extra?: string): Promise<any>;
   /** The person's change to their memory: core entries (add, edit, remove), saved memories (forget, correct), proposals. */
   memory(action: "core-add" | "core-edit" | "core-remove" | "forget" | "correct" | "standing" | "accept" | "dismiss", ...values: string[]): Promise<string>;

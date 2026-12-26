@@ -1,5 +1,6 @@
 import React, { useMemo } from "react";
-import { Box, Text, useStdout } from "ink";
+import { Box, useStdout, Text as InkText } from "ink";
+import { Text, plainTerminalText } from "../terminal-label.js";
 import stringWidth from "string-width";
 import { buildApprovalCompactView, compactApprovalLines, escapeApprovalDisplayText, type ApprovalFactItem } from "../approval-preview.js";
 import { clampToolDetailOffset } from "../tool-results.js";
@@ -158,7 +159,7 @@ export function ToolApprovalPanel({
       flexDirection="column"
     >
       <Text bold color={theme.warning} wrap="truncate-end">
-        {approvalPaintGlyph(paintEpoch, foregroundRelease, "h")}{header.slice(1)}{expanded ? ` · 详情 ${safeOffset + 1}-${end}/${view.detailLines.length}` : ""}
+        <InkText>{approvalPaintGlyph(paintEpoch, foregroundRelease, "h")}</InkText>{header.slice(1)}{expanded ? ` · 详情 ${safeOffset + 1}-${end}/${view.detailLines.length}` : ""}
       </Text>
       <Box flexDirection="column" height={bodyHeight} overflowY="hidden">
         <Box flexDirection="column" flexShrink={0}>
@@ -175,7 +176,7 @@ export function ToolApprovalPanel({
           {fitsDraft && draftRows && <>
             <Text color={theme.muted} wrap="truncate-end">{guarded || mcp ? "请核对本次操作，↳ 为续行。" : saveAs ? "请核对另存为路径，↳ 为续行。" : "仅完整显示可发送；↳ 为续行。必要时请放大终端。"}</Text>
             {draftRows.map((row, i) => <Box key={i} height={1} flexShrink={0}>
-              <Text color={theme.text} wrap="truncate-end">{approvalDraftRow(paintEpoch, i, row)}</Text>
+              <InkText color={theme.text} wrap="truncate-end">{approvalDraftRow(paintEpoch, i, { ...row, text: plainTerminalText(row.text) })}</InkText>
             </Box>)}
           </>}
         </Box>
@@ -208,11 +209,11 @@ export function ToolApprovalPanel({
       {expanded && (
         <Text color={theme.muted} wrap="truncate-end">↑/↓ 滚动 · PgUp/PgDn 翻页 · V/Esc 折叠</Text>
       )}
-      <Text color={theme.accentAlt}>
+      <InkText color={theme.accentAlt}>
         {request.kind === "computer_foreground_takeover"
           ? markLoanShortcut(shortcuts.slice(0, -1), paintEpoch, loanSelected)
           : shortcuts.slice(0, -1)}{approvalPaintGlyph(paintEpoch, foregroundRelease, "t", shortcuts.slice(-1))}
-      </Text>
+      </InkText>
     </Box>
   );
 }

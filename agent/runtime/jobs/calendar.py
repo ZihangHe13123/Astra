@@ -118,7 +118,9 @@ def _clock(value: str) -> str:
 def set_quiet_hours(home: Path, window: dict | None) -> dict | None:
     if window is not None:
         window = {"start": _clock(window["start"]), "end": _clock(window["end"])}
-    update_preferences(Path(home) / "jobs" / PREFERENCES_FILE, lambda data: data.__setitem__("quiet_hours", window))
+    # The file holds nothing else.
+    update_preferences(Path(home) / "jobs" / PREFERENCES_FILE, lambda data: data.__setitem__("quiet_hours", window),
+                       keep_unreadable=False)
     return quiet_hours(home)
 
 

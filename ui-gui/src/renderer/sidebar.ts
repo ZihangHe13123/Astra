@@ -16,8 +16,14 @@ export function mismatchRetry(event: { type?: unknown; code?: unknown; workspace
 }
 export function sessionTitle(entry: SessionEntry, titles: Preferences["titles"]): string {
   if (titles[sessionKey(entry)]) return titles[sessionKey(entry)];
-  const generated = /^session_(\d{4})(\d{2})(\d{2})_?(\d{2})(\d{2})(\d{2})(?:_|$)/.exec(entry.name);
-  return generated ? `${generated[2]}/${generated[3]} ${generated[4]}:${generated[5]} 的对话` : entry.name;
+  const generated = /^session_(\d{4})(\d{2})(\d{2})(_?)(\d{2})(\d{2})(\d{2})(?:_|$)/.exec(entry.name);
+  if (!generated) return entry.name;
+  const [, year, month, day, separator, hour, minute] = generated;
+  // This window names a conversation by UTC time, without a separator; the terminal by local time, with one.
+  if (separator) return `${month}/${day} ${hour}:${minute} 的对话`;
+  const at = new Date(Date.UTC(+year, +month - 1, +day, +hour, +minute));
+  const two = (value: number) => String(value).padStart(2, "0");
+  return `${two(at.getMonth() + 1)}/${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())} 的对话`;
 }
 /** The name a new conversation takes from its first message: the first line, at most 36 characters,
  * with recognised credentials masked first, so preferences (shared with a phone) never hold one. */

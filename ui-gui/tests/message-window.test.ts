@@ -28,7 +28,14 @@ test('sidebar deduplicates pinned/live/history while retaining disconnected sess
  assert.deepEqual(groups.recent.flatMap(x=>x.entries.map(e=>e.name)),['two']);
  assert.equal(groups.all.length,3);
  assert.equal(sidebarGroups(entries,states,{titles:{'work:one':'First'},pinned:[]},'first').all.length,1);
- assert.equal(sessionTitle({name:'session_20260921051059_abcd',mode:'work',modified:0},{}),'09/21 05:10 的对话');
+});
+test('an untitled conversation shows the local time it began, whichever client named it', () => {
+ const title=(name:string)=>sessionTitle({name,mode:'work',modified:0},{});
+ // The window writes the UTC time of a local moment; the terminal writes the local time itself.
+ const began=new Date(2026,8,21,23,10,59);
+ assert.equal(title(`session_${began.toISOString().replace(/[^0-9]/g,'').slice(0,14)}_abcd`),'09/21 23:10 的对话');
+ assert.equal(title('session_20260921_231059_4242'),'09/21 23:10 的对话');
+ assert.equal(title('notes'),'notes');
 });
 test('the personal thread is never listed among the sessions: it has its own place', () => {
  const entries=[{name:'personal',mode:'work',modified:3},{name:'personal',mode:'writing',modified:2},{name:'one',mode:'work',modified:1}];

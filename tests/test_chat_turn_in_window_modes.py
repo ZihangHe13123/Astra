@@ -371,7 +371,7 @@ def test_chat_turns_borrow_the_work_settings_and_give_minimal_mode_its_own_back(
     assert (window["sandbox_mode"], window["minimal_mode"], window["approval_tier"]) == ("docker", True, "yolo")
 
     async def chat() -> None:
-        await router.handle(ChannelMessage("weixin", "owner", "owner", "微信你好"))
+        await router.handle(ChannelMessage("weixin", "owner", "owner", "微信你好", local_tools=True))
         await router.handle(ChannelMessage("qq", "contact", "contact", "QQ 你好"))
 
     asyncio.run(chat())

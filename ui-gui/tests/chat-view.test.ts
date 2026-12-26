@@ -124,9 +124,9 @@ test("in the chat a job result is a card, a step is one line, and Astra's words 
 test("a conversation knows the personal thread manages it while the task it was handed is open", () => {
   const state = initialSession("w");
   assert.equal(managedBy(state), undefined);
-  const task = { task_id: "mac:t-1", title: "查一下为什么测试失败", state: "working", role: "assignee", with: "个人对话" };
+  const task = { task_id: "mac:t-1", title: "查一下为什么测试失败", state: "working", role: "assignee", with: "你好", personal: true };
   state.info = { peer_tasks: { type: "peer_tasks", tasks: [{ ...task, role: "requester", with: "别的会话" }, task] } };
   assert.deepEqual(managedBy(state), task);
-  state.info = { peer_tasks: { type: "peer_tasks", tasks: [{ ...task, with: "做PPT" }] } };
+  state.info = { peer_tasks: { type: "peer_tasks", tasks: [{ ...task, with: "个人对话", personal: undefined }] } };
   assert.equal(managedBy(state), undefined, "a task from another session is not the thread managing it");
 });

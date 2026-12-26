@@ -42,7 +42,8 @@ import { runAppshotCommand } from "@astra/ui-core/appshot";
 // and keep live items append-only, as required by Ink's Static cursor. Session
 // restoration is capped separately so reopening a large chat stays responsive.
 import React, { useState, useEffect, useLayoutEffect, useCallback, useReducer, useRef, useMemo, memo } from "react";
-import { Text, Box, Static, useInput, useStdout, type Key } from "ink";
+import { Box, Static, useInput, useStdout, type Key, Text as InkText } from "ink";
+import { Text, plainTerminalText } from "./terminal-label.js";
 import stringWidth from "string-width";
 import { spawn } from "child_process";
 import { createInterface } from "readline";
@@ -274,9 +275,9 @@ function InlineSpans({ spans, color, dim }: { spans: InlineSpan[]; color: string
         }
         if (span.kind === "link") {
           return (
-            <Text key={index} color={theme.accentAlt} underline dimColor={dim}>
-              {formatTerminalHyperlink(span.text, span.href)}
-            </Text>
+            <InkText key={index} color={theme.accentAlt} underline dimColor={dim}>
+              {formatTerminalHyperlink(plainTerminalText(span.text), span.href)}
+            </InkText>
           );
         }
         return <Text key={index} color={color} dimColor={dim}>{span.text}</Text>;
@@ -1686,6 +1687,11 @@ export default function App({ appshotClientFactory, appshotManifestReader, lifec
       case "approval_resolved":
         if (event.state === "timed_out") addMessage("system", "审批等待回复超时，这一步没有执行。");
         setApprovalRequests(approvalQueue.remove(event.request_id));
+        break;
+      case "approval_grant_result":
+        if (event.message && (!event.session_id || !sessionNameRef.current || event.session_id === sessionNameRef.current)) {
+          addMessage("system", event.message);
+        }
         break;
       case "approval_response_rejected":
         setApprovalRequests(approvalQueue.remove(event.request_id));

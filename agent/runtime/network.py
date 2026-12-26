@@ -109,7 +109,7 @@ def active_proxy_for_url(url: str) -> str | None:
     if not host or _is_local_host(host) or _matches_no_proxy(host, parsed.port):
         return None
 
-    mode = os.getenv("ASTRA_PROXY_MODE", "off").strip().lower()
+    mode = os.getenv("ASTRA_PROXY_MODE", "").strip().lower() or "off"
     if mode in {"off", "direct", "disabled", "0", "false"}:
         return None
     proxy_url = configured_proxy_for_url(url)

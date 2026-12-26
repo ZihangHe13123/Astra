@@ -404,3 +404,22 @@ class TestBrowserConnectTool:
         snapshot = run(reg.execute("browser_snapshot", {}))
         assert "https://example.com" in snapshot["output"]
         assert "page content" in snapshot["output"]
+
+
+def test_browser_connect_rejects_remote_before_discovery_and_closes_tab(tmp_path, monkeypatch):
+    from agent.runtime import cdp_backend
+
+    discover = AsyncMock(return_value=[])
+    targets = AsyncMock(return_value=[])
+    monkeypatch.setattr(cdp_backend, "discover_chrome_debug_ports", discover)
+    monkeypatch.setattr(cdp_backend, "list_existing_targets", targets)
+    reg = ToolRegistry()
+    manager = BrowserSessionManager(path=tmp_path / "browser.db")
+    register_browser_tools(reg, manager=manager, backend=cdp_backend.CdpBrowserBackend("/fake/chrome"))
+    for port in (9222, 0):
+        result = run(reg.execute("browser_connect", {"host": "10.0.0.5", "port": port}))
+        assert result["output"].startswith("[Browser]")
+        session, = manager.list_sessions()
+        assert not session.tabs and not session.current_tab_id
+    discover.assert_not_awaited()
+    targets.assert_not_awaited()

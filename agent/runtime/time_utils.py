@@ -5,29 +5,6 @@ import re
 from datetime import date, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-_RELATIVE_DATE_TERMS = (
-    "今天",
-    "昨天",
-    "明天",
-    "前天",
-    "后天",
-    "最近",
-    "近几天",
-    "近三天",
-    "本周",
-    "上周",
-    "下周",
-    "本月",
-    "上月",
-    "下月",
-    "今年",
-    "去年",
-    "明年",
-    "今日",
-    "昨日",
-    "明日",
-)
-
 
 def current_datetime(timezone_name: str | None = None):
     tz_name = (timezone_name or os.getenv("AGENT_TIMEZONE", "")).strip()
@@ -53,9 +30,9 @@ def weekday_label(value: date) -> str:
     return "周" + "一二三四五六日"[value.weekday()]
 
 
-def needs_relative_date_anchor(text: str) -> bool:
-    normalized = re.sub(r"\s+", "", text.strip().lower())
-    return bool(normalized) and any(term in normalized for term in _RELATIVE_DATE_TERMS)
+def message_times_need_date_anchor() -> bool:
+    """Whether the user's configured day differs in zone from the local time each message already carries."""
+    return user_zone() is not None and current_datetime().strftime("%z") != datetime.now().astimezone().strftime("%z")
 
 
 def relative_date_metadata() -> dict[str, str]:

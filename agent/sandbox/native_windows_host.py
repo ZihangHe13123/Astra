@@ -29,7 +29,7 @@ sys.exit(result.returncode)
 """
 
 
-async def run_once(host, kind, source, on_output, *, authorize) -> tuple[int, bytes, bytes, bool]:
+async def run_once(host, kind, source, on_output, *, authorize, extra_env=None) -> tuple[int, bytes, bytes, bool]:
     if os.name != "nt" or host.scratch is None:
         raise ValueError("A verified Windows host job is required")
     system = _windows_directory(system=True)
@@ -47,6 +47,7 @@ async def run_once(host, kind, source, on_output, *, authorize) -> tuple[int, by
         "TMP": scratch,
         "PYTHONNOUSERSITE": "1",
         "PYTHONUTF8": "1",
+        **(extra_env or {}),
     }
     argv = [sys.executable, "-I", "-"] if kind == "python" else [str(system / "cmd.exe")]
     payload = json.dumps({"argv": argv, "kind": kind, "source": source, "cwd": host.workdir}).encode("ascii")

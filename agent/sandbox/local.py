@@ -15,6 +15,7 @@ from ..runtime.process_env import hidden_process_creationflags
 from ..runtime.self_protection import HostProcessGuard
 from .windows_job import WindowsJob, asyncio_process_handle
 from .base import OutputCallback, Sandbox
+from .wsl import NO_WSL, wsl_distribution
 from .wsl_pty import PersistentWslShell
 
 
@@ -446,6 +447,13 @@ class LocalSandbox(Sandbox):
             return "posix"
         if requested == "posix":
             raise ValueError("Shell environment 'posix' is unavailable on Windows")
+        if requested == "windows":
+            return requested
+        if wsl_distribution() is None:
+            # wsl.exe would only fail, or wait at its installation prompt.
+            if requested == "wsl":
+                raise ValueError(NO_WSL)
+            return "windows"
         if requested != "auto":
             return requested
 
@@ -458,13 +466,17 @@ class LocalSandbox(Sandbox):
         return "wsl" if linux_path or wsl_unc or linux_syntax else "windows"
 
     @staticmethod
+    def _wsl_launcher() -> list[str]:
+        distro = wsl_distribution()
+        if distro is None:
+            raise SandboxError(NO_WSL)
+        return ["wsl.exe", "-d", distro]
+
+    @staticmethod
     def _wsl_args(command: str) -> list[str]:
         import base64
 
-        args = ["wsl.exe"]
-        distro = os.getenv("AGENT_WSL_DISTRO", "").strip()
-        if distro:
-            args.extend(["-d", distro])
+        args = LocalSandbox._wsl_launcher()
         # Pass the command as base64 to avoid Windows argv mangling of
         # newlines/quotes/$ (heredocs, multi-line scripts, variables).
         encoded = base64.b64encode(command.encode("utf-8")).decode("ascii")
@@ -476,11 +488,7 @@ class LocalSandbox(Sandbox):
         """Build the host-appropriate PTY command line for persistent Bash."""
         target = platform or sys.platform
         if target == "win32":
-            args = ["wsl.exe"]
-            distro = os.getenv("AGENT_WSL_DISTRO", "").strip()
-            if distro:
-                args.extend(["-d", distro])
-            return args + [
+            return LocalSandbox._wsl_launcher() + [
                 "--",
                 "script",
                 "-qfec",
@@ -515,6 +523,7 @@ class LocalSandbox(Sandbox):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self.workdir,
+                env=dict(os.environ),
                 **self._limit_kwargs(),
             )
             job = await self._attach_windows_job(proc)
@@ -599,6 +608,7 @@ class LocalSandbox(Sandbox):
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
+                    env=dict(os.environ),
                     **self._limit_kwargs(),
                 )
             elif resolved_environment == "posix":
@@ -607,6 +617,7 @@ class LocalSandbox(Sandbox):
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
+                    env=dict(os.environ),
                     **self._limit_kwargs(),
                 )
             else:
@@ -615,6 +626,7 @@ class LocalSandbox(Sandbox):
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
+                    env=dict(os.environ),
                     **self._limit_kwargs(),
                 )
             job = await self._attach_windows_job(proc)

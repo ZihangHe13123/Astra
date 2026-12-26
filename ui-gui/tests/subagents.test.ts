@@ -5,9 +5,26 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { DelegateView } from "@astra/ui-core/delegates";
 import type { AgentTeamView } from "@astra/ui-core/agent-team-state";
 import { subagentGroups } from "../src/renderer/subagents.js";
-import { SubagentPanel } from "../src/renderer/delegates.js";
+import { DelegateSummary, SubagentPanel } from "../src/renderer/delegates.js";
 
 const run = (process_id: string, fields: Partial<DelegateView>): DelegateView => ({ process_id, goal: `goal ${process_id}`, status: "completed", ...fields });
+
+test("the conversation shows subagents only while they work, in one row in the personal thread", () => {
+  const show = (delegates: DelegateView[], line?: boolean) => renderToStaticMarkup(React.createElement(DelegateSummary,
+    { delegates: Object.fromEntries(delegates.map(d => [d.process_id, d])), open: () => {}, line }));
+  const ended = (["completed", "failed", "cancelled", "timed_out", "partial", "interrupted"] as const).map(status => run(status, { status }));
+  for (const line of [false, true]) {
+    assert.equal(show([], line), "");
+    assert.equal(show(ended, line), "", "finished work leaves the conversation");
+  }
+  const card = show([...ended, run("a", { status: "running", current_tool: "read_file" }), run("b", { status: "queued" })]);
+  assert.match(card, /2 项进行中/);
+  assert.ok(card.includes("goal a") && card.includes("goal b") && !card.includes("goal completed"));
+  const one = show([...ended, run("a", { status: "running" })], true);
+  assert.match(one, /managed-row/);
+  assert.ok(one.includes("子代理在干活：goal a") && one.includes("查看子代理") && !one.includes("work-card"));
+  assert.ok(show([run("a", { status: "running", started_at: 1 }), run("b", { status: "queued", started_at: 2 })], true).includes("2 个子代理在干活：goal a"));
+});
 
 test("a retained checkout shows its directory, commit and recovery ref on the worker's card", () => {
   const head = "abcd0123".repeat(5);

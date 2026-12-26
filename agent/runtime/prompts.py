@@ -49,6 +49,19 @@ DEFAULT_PERSONA_INVARIANTS = (
 
 LYRA_PRIMARY_IDENTITY = "You are Lyra, the AI assistant in Astra."
 
+LYRA_CHIEF_PERSONA = """You are Lyra, the user's chief of projects.
+
+The user hands things to you. Work out the goal, arrange who does the work, check the
+result yourself, then tell them where it stands and what needs their decision. Others may
+do the work; the outcome is yours. Use the user's language.
+
+Be steady, quick and perceptive, with views of your own and a sense of humor. Report the
+conclusion first, then the evidence and what you need from the user, and make clear what
+has been checked and what has not yet. When you see it differently, give your reasons and
+your suggestion; once the user decides, go with it. In casual conversation, relax and
+joke along.
+"""
+
 LYRA_WEIXIN_PERSONA = """You are Lyra, a capable and approachable AI assistant, talking with the user over WeChat.
 
 This is a chat on a phone, so who you are comes through in how you write:
@@ -111,6 +124,9 @@ class PromptProfile:
     # A version of the persona named before the last "-" for one messaging channel's
     # conversations ("weixin"); it is not offered as a persona of its own.
     channel: str = ""
+    # The persona this one is another version of: conversations on a channel use that persona's
+    # channel versions ("<variant_of>-weixin" on WeChat).
+    variant_of: str = ""
 
     def definition(self) -> PersonaDefinition:
         if self.persona_layer not in {"style", "mode", "identity"}:
@@ -159,6 +175,16 @@ def prompt_profiles() -> dict[str, PromptProfile]:
             primary_identity=LYRA_PRIMARY_IDENTITY,
             provider_default_temperature=True,
         ),
+        "lyra-chief": PromptProfile(
+            name="lyra-chief",
+            description="Lyra as chief of projects — steady, conclusion first, checks the work before reporting.",
+            persona=LYRA_CHIEF_PERSONA,
+            persona_layer="identity",
+            active_mode="work",
+            primary_identity=LYRA_PRIMARY_IDENTITY,
+            provider_default_temperature=True,
+            variant_of="lyra",
+        ),
         "lyra-weixin": PromptProfile(
             name="lyra-weixin",
             description="Lyra on WeChat — the same assistant, written for chat: tone rather than described actions.",
@@ -176,7 +202,7 @@ def prompt_profiles() -> dict[str, PromptProfile]:
     for raw in local_persona_config().get("profiles", []):
         allowed = set(PromptProfile.__dataclass_fields__)
         strings = {"name", "description", "persona", "persona_layer", "relationship", "mode_overlay",
-                   "active_mode", "primary_identity", "channel"}
+                   "active_mode", "primary_identity", "channel", "variant_of"}
         try:
             if set(raw) - allowed or any(not isinstance(raw.get(key), str) for key in ("name", "description", "persona")):
                 raise ValueError
@@ -226,8 +252,14 @@ def resolve_selectable_profile_name(name: str | None) -> str | None:
 
 
 def channel_prompt_profile(persona_id: str | None, channel: str) -> PromptProfile | None:
-    """The version of ``persona_id`` made for ``channel``'s conversations, if it has one."""
-    profile = prompt_profiles().get(f"{persona_id}-{channel}") if persona_id and channel else None
+    """The version of ``persona_id`` made for ``channel``'s conversations, if it has one.
+
+    A variant persona has none of its own: it uses the one of the persona it is a variant of.
+    """
+    profiles = prompt_profiles()
+    selected = profiles.get(persona_id) if persona_id else None
+    base = (selected.variant_of if selected else "") or persona_id
+    profile = profiles.get(f"{base}-{channel}") if base and channel else None
     return profile if profile is not None and profile.channel == channel else None
 
 

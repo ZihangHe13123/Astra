@@ -9,7 +9,7 @@ from websockets.asyncio.client import connect
 
 from agent.channels import onebot
 from agent.channels.base import ChannelAdapter, ChannelImage, ChannelMessage
-from agent.channels.config import ChannelsConfig, OneBotConfig, load_channels_config
+from agent.channels.config import ChannelsConfig, OneBotConfig, channels_config_path, load_channels_config
 from agent.channels.manager import ChannelManager, is_address_in_use
 from agent.channels.media import download_image_data_url
 from agent.channels.onebot import OneBotAdapter
@@ -53,6 +53,33 @@ def test_channel_config_is_opt_in_and_supports_env_override(tmp_path, monkeypatc
 
     monkeypatch.setenv("ASTRA_QQ_ENABLED", "1")
     assert load_channels_config(path).onebot.enabled is True
+
+
+def test_channels_config_path_uses_astra_home(tmp_path, monkeypatch):
+    home = tmp_path / "user data"
+    home.mkdir()
+    monkeypatch.setenv("ASTRA_HOME", str(home))
+    (home / "channels.json").write_text(json.dumps({"weixin": {"enabled": True}}))
+    assert channels_config_path() == home / "channels.json"
+    assert load_channels_config().weixin.enabled
+
+
+def test_channels_config_path_in_source_checkout(without_astra_home):
+    assert channels_config_path() == Path(__file__).resolve().parents[1] / ".astra" / "channels.json"
+
+
+def test_channels_config_path_prefers_explicit_path_and_env_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("ASTRA_CHANNEL_CONFIG", str(tmp_path / "override.json"))
+    assert channels_config_path() == tmp_path / "override.json"
+    assert channels_config_path(tmp_path / "explicit.json") == tmp_path / "explicit.json"
+
+
+def test_channels_config_path_follows_home_changes_after_import(tmp_path, monkeypatch):
+    monkeypatch.delenv("ASTRA_HOME", raising=False)
+    initial = channels_config_path()
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "next"))
+    assert channels_config_path() == tmp_path / "next" / "channels.json" != initial
 
 
 def test_channel_session_names_are_stable_and_isolated():
@@ -446,6 +473,38 @@ def test_agent_channel_router_restores_tui_context_and_isolates_chats(tmp_path):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("streamed", [True, False])
+def test_grant_notice_reaches_only_the_current_chat_and_is_not_archived(tmp_path, streamed):
+    from agent.channels.router import channel_turn_notices
+
+    class WithNotice(FakeAgent):
+        async def reply_stream(self, message):
+            if message.get_text() == "first":
+                channel_turn_notices.get().append("仅本会话有效")
+            async for chunk in super().reply_stream(message):
+                yield chunk
+
+    async def scenario():
+        archived, sent = [], []
+
+        async def archive(session, role, text, **kwargs):
+            archived.append(text)
+
+        async def send(text):
+            sent.append(text)
+
+        router = AgentChannelRouter(WithNotice(tmp_path / "tui.json"), asyncio.Lock(), tmp_path, archive=archive)
+        first = ChannelMessage("weixin", "owner", "owner", "first", local_tools=True)
+        answer = await router.handle(first, reply_sink=send if streamed else None)
+        assert ("".join(sent) + answer).count("仅本会话有效") == 1
+        assert "仅本会话" not in str(archived) and "first" in str(archived)
+        assert "仅本会话" not in str(router._contexts[channel_session_name(first)].messages)
+        assert channel_turn_notices.get() is None
+        assert "仅本会话" not in await router.handle(ChannelMessage("qq", "peer", "peer", "second", local_tools=True))
+
+    asyncio.run(scenario())
+
+
 def test_a_reply_the_model_had_to_be_asked_for_again_carries_no_error_notice(tmp_path, provider):
     """A real agent on a loopback model whose first response says nothing: the runtime discards it and
     asks again. The router used to open the reply with the notice of that, in brackets."""
@@ -466,7 +525,7 @@ def test_a_reply_the_model_had_to_be_asked_for_again_carries_no_error_notice(tmp
         async def reply_sink(text: str):
             emitted.append(text)
 
-        return await router.handle(ChannelMessage("weixin", "owner", "owner", "在吗"), reply_sink)
+        return await router.handle(ChannelMessage("weixin", "owner", "owner", "在吗", local_tools=True), reply_sink)
 
     assert asyncio.run(scenario()) == "" and emitted == ["在的。"]
     assert len(provider.requests) == 2
@@ -508,7 +567,8 @@ def test_a_file_sent_with_a_request_is_read_but_a_job_records_only_what_the_pers
                            progressive_tools=False, query_profile_enabled=False)
         agent.context.set_session(str(tmp_path / "window.json"))
         router = AgentChannelRouter(agent, asyncio.Lock(), tmp_path)
-        return await router.handle(ChannelMessage("weixin", "owner", "owner", "十分钟后提醒我喝茶", attachments=agenda))
+        return await router.handle(ChannelMessage(
+            "weixin", "owner", "owner", "十分钟后提醒我喝茶", attachments=agenda, local_tools=True))
 
     assert asyncio.run(scenario()) == "好，十分钟后提醒你。"
     assert len(approvals) == 1
@@ -985,7 +1045,7 @@ def test_new_starts_a_new_conversation_that_survives_a_restart_and_keeps_the_old
     sessions.mkdir()
 
     async def say(router, channel, text, sender="u1"):
-        return await router.handle(ChannelMessage(channel, sender, sender, text))
+        return await router.handle(ChannelMessage(channel, sender, sender, text, local_tools=channel == "weixin"))
 
     async def scenario():
         router = AgentChannelRouter(FakeAgent(tmp_path / "tui.json"), asyncio.Lock(), sessions)

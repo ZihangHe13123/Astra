@@ -10,11 +10,19 @@ import { reduceToolPreparation, type ToolPreparation } from "./tool-preparation.
 import type { TurnChangesEventData } from "./turn-changes.js";
 import { earlierTaskEvent, taskStartOf, terminalTaskStatus, unscopedDoneDuringTask, type TaskStart } from "./backend-protocol.js";
 
+/** Saved tool results as rows, for an opened conversation and for one that is only read. */
+export function restoredTools(results: UIEvent[] | undefined, revision: number): UIEvent[] {
+  return (results || []).map((r, i) => ({ ...r, type: "tool_result", status: r.error ? "failed" : "completed", historical: true,
+    row_id: `${revision}:${i}`, result_index: i + 1, call_id: r.call_id || `history-tool:${i}` }));
+}
+
 /** Platform-independent projection. The backend remains the execution authority. */
 export type UIEvent = { type: string; [key: string]: any };
 export type Message = {
   id: string; role: string; content: string; timestamp?: number; pending?: boolean;
   reasoning_content?: string; localOnly?: boolean; unread?: boolean;
+  /** The background run whose result this message is. */
+  run_id?: string;
   /** A routine compaction receipt can be shown with tool activity. Warnings stay visible. */
   completedCompaction?: boolean;
   stream_id?: string; source_ref?: { index: number; digest: string };
@@ -61,6 +69,15 @@ function latestTool(state: SessionState, callId?: string): number {
   }
   return -1;
 }
+const PEER_STATES: Record<string, string> = {
+  submitted: "新任务", working: "进行中", "input-required": "有问题要问", completed: "交回结果", accepted: "核对过了",
+  failed: "没做成", rejected: "没有接", canceled: "撤回",
+};
+/** Where a task between two sessions stands: "completed" is only what the session that did it says. */
+function peerState(event: UIEvent): string {
+  return event.note === "stopped" ? "没做完，停下了" : PEER_STATES[event.state] ?? event.state;
+}
+
 export function projectEvent(previous: SessionState, event: UIEvent): SessionState {
   const state: SessionState = { ...previous, revision: previous.revision + 1 };
   // An earlier task's late replay leaves the current task, its turn and its preview alone.
@@ -80,6 +97,7 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       ...(event.type === "approval_shadow_status" ? { localOnly: true } : {}),
       ...(event.type === "context_compaction" && event.status === "completed" && !compactionOverTarget(event as ContextCompactionEvent) ? { completedCompaction: true } : {}),
       ...(event.type === "job_result" && event.personal_result ? { unread: !event.already_read } : {}),
+      ...(event.type === "job_result" && typeof event.run_id === "string" ? { run_id: event.run_id } : {}),
       ...(event.stream_id ? { stream_id: event.stream_id } : {}) }];
   };
   const notice = () => { state.notices = [...state.notices, event].slice(-200); };
@@ -178,11 +196,12 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
         id: m.id || `history:${event.session_id}:${i}`, role: m.role, content: textContent(m.content), timestamp: m.timestamp,
         ...(m.source_ref ? { source_ref: m.source_ref } : {}),
         ...(m.unread && m.id?.startsWith("followup:") ? { unread: true } : {}),
+        ...(typeof m.run_id === "string" ? { run_id: m.run_id } : {}),
         ...(m.role === "assistant" && typeof m.reasoning_content === "string" && m.reasoning_content.trim()
           ? { reasoning_content: m.reasoning_content } : {}),
       }));
       // A restored result keeps the place the backend gives it: after the message shown before it.
-      state.tools = (event.tool_results || []).map((r: UIEvent, i: number) => ({ ...r, type: "tool_result", status: r.error ? "failed" : "completed", historical: true, row_id: `${state.revision}:${i}`, result_index: i + 1, call_id: r.call_id || `history-tool:${i}` }));
+      state.tools = restoredTools(event.tool_results, state.revision);
       state.turnToolStart = state.tools.length;
       state.delegates = (event.delegates || []).reduce(reduceDelegateEvent, {});
       state.turnChanges = [];
@@ -263,6 +282,11 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
       state.approvals = state.approvals.filter(a => a.request_id !== event.request_id);
       if (event.state === "timed_out") append("system", "审批等待回复超时，这一步没有执行。");
       break;
+    case "approval_grant_result":
+      if (event.message && (!event.session_id || !state.session || event.session_id === state.session)) {
+        append("system", event.message);
+      }
+      break;
     case "user_question_request": state.questions = [...state.questions.filter(a => a.request_id !== event.request_id), event]; break;
     case "user_question_pending":
       state.questions = state.questions.map(a => a.request_id === event.request_id ? { ...a, state: "pending" } : a); break;
@@ -313,7 +337,7 @@ export function projectEvent(previous: SessionState, event: UIEvent): SessionSta
     }
     // Another Astra session on this computer: shown as a notice, never as the user's words.
     case "peer_message":
-      append("system", `${event.direction === "in" ? "来自" : "发给"} ${event.peer}（${event.state}）：${event.text}`); break;
+      append("system", `${event.direction === "in" ? "来自" : "发给"} ${event.peer}（${peerState(event)}）：${event.text}`); break;
     // Background work ended after the reply: the turn Astra starts for it, or why it waits for the user.
     case "learning_review":
     case "background_wakeup": append("system", event.message); break;

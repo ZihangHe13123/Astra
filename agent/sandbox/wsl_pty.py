@@ -94,6 +94,7 @@ class PersistentWslShell:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             cwd=self._workdir,
+            env=dict(os.environ),
             **self._creation_kwargs(),
         )
 

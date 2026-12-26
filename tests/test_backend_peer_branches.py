@@ -13,9 +13,10 @@ import pytest
 from agent.channels.router import AgentChannelRouter  # noqa: F401 - globals used by the executed backend closures
 from agent.cli.images import build_user_message_content  # noqa: F401 - globals used by the executed backend closures
 from agent.core.msg import Msg
+from agent.runtime import auto_authorization  # noqa: F401 - globals used by the executed backend closures
 from agent.runtime.async_io import durable_io, routine_io  # noqa: F401 - globals used by the executed backend closures
 from agent.runtime.conversation_branches import ConversationBranches, branch_scope
-from agent.runtime.peer_link import HEARTBEAT_SECONDS, PERSONAL_PEER_NAME, PeerError, PeerLink, default_name, fallback_name, incoming_prompt  # noqa: F401 - globals used by the executed backend closures
+from agent.runtime.peer_link import HEARTBEAT_SECONDS, PERSONAL_PEER_NAME, LostTasks, PeerError, PeerLink, default_name, fallback_name, handed_background, incoming_prompt  # noqa: F401 - globals used by the executed backend closures
 
 
 def backend_functions(namespace, names):
@@ -44,14 +45,15 @@ def harness(tmp_path):
               active_channel=SimpleNamespace(get=lambda: None), bar_mode=SimpleNamespace(active=False),
               minimal_mode=SimpleNamespace(active=False), local_mode=SimpleNamespace(active=False),
               _first_request=lambda messages: "", _peer_event=lambda *args: events.append(args),
-              _start_message=lambda msg, text: launched.append(msg) or True, logger=logging.getLogger(__name__),
+              _start_message=lambda msg, text, **_: launched.append(msg) or True, handed_turn={}, logger=logging.getLogger(__name__),
               _send=events.append, creating_approvals=set(), pending_tool_approvals={}, approval_resolutions={},
               question_broker=SimpleNamespace(pending_count=0, queued_request_ids=[]),
               wakeups=SimpleNamespace(status=lambda: {"state": "idle"}), process_manager=SimpleNamespace(list=lambda **kw: []),
               delegate_mailbox=SimpleNamespace(manager=SimpleNamespace(list=lambda **kw: [])), delegate_statuses={},
-              personal_thread=False, channel_router_holder={})
+              personal_thread=False, channel_router_holder={}, lost_tasks=LostTasks(receiver), work_items=None,
+              task_entry=None, current_model_key="")
     # _window is the window's own conversation; with no chat turn borrowing the agent it is agent.context.
-    backend_functions(ns, {"_peer", "_peer_sync_locked", "_peer_snapshot", "_peer_tick", "_response_guard",
+    backend_functions(ns, {"_peer", "_peer_sync_locked", "_peer_snapshot", "_items_snapshot", "_task_model", "_peer_tick", "_response_guard",
                            "_response_head_current", "_window"})
     return ns, receiver, sender, context, idle, launched
 
@@ -147,3 +149,41 @@ def test_admission_fails_closed_when_published_head_is_unreadable_or_different(t
     branches.manifest_path.write_text("broken")
     assert not ns["_response_head_current"]()
     assert branches.manifest_path.read_text() == "broken"
+
+
+def test_takeover_and_starting_a_claim_are_serialized(tmp_path):
+    from agent.runtime.peer_link import TAKEN_OVER
+
+    async def run():
+        ns, receiver, sender, _, _, launched = harness(tmp_path)
+        ns.update(TAKEN_OVER=TAKEN_OVER)
+        backend_functions(ns, {"_peers_command"})
+        sender.send("old task", to=receiver.peer_id)
+        claimed, resume = asyncio.Event(), asyncio.Event()
+
+        async def gated(fn, *args, **kwargs):
+            result = await durable_io(fn, *args, **kwargs)
+            if fn.__name__ == "claim":
+                claimed.set()
+                await resume.wait()
+            return result
+
+        ns["durable_io"] = gated
+        tick = asyncio.create_task(ns["_peer_tick"]())
+        await asyncio.wait_for(claimed.wait(), 2)
+        takeover = asyncio.create_task(ns["_peers_command"]("takeover"))
+        try:
+            done, _ = await asyncio.wait([takeover], timeout=0.2)
+            assert not done and not launched
+        finally:
+            resume.set()
+            await asyncio.gather(tick, takeover)
+        assert len(launched) == 1 and sender.claim_inbox()[0]["state"] == "canceled"
+        assert ns["handed_turn"]["current"].handoff is None  # its reviewer no longer hears of the task
+
+        sender.send("another task", to=receiver.peer_id)
+        await ns["_peers_command"]("takeover")
+        ns["peer_clock"]["inbox"] = 0
+        await ns["_peer_tick"]()
+        assert len(launched) == 1 and not receiver.has_mail()
+    asyncio.run(run())

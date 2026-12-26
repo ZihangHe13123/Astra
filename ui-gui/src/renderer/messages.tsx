@@ -13,6 +13,7 @@ import { changeSource, type ChangeSource } from "./change-navigation.js";
 import { responseForMessage, ResponseVersionNav, type ResponseControls } from "./response-versions.js";
 import { Markdown } from "./markdown.js";
 import { activitySummary, type conversationRows, jobResult } from "./chat-view.js";
+import { RunLink } from "./background-runs.js";
 
 /** Open a side panel from the conversation; for the tools panel, at the call with this result number. */
 export type OpenPanel = (panel: "tools" | "changes", resultIndex?: number, source?: ChangeSource) => void;
@@ -33,12 +34,13 @@ export function ActivitySummary({ tools, open, toggle, status }: { tools: UIEven
 }
 
 /** A scheduled job's result in the chat: a card naming the job, its text shortened until opened. */
-function JobCard({ title, body, open, toggle, runtime, fail }: { title: string; body: string; open: boolean; toggle: () => void; runtime?: string; fail: (e: unknown) => void }) {
+function JobCard({ title, body, run, open, toggle, runtime, fail }: { title: string; body: string; run?: string; open: boolean; toggle: () => void; runtime?: string; fail: (e: unknown) => void }) {
   const long = body.length > 280 || body.split("\n").length > 8;
   return <div className="job-card-body">
     <div className="job-card-title"><AlarmClock size={13}/>{title}</div>
     <div className={`message-body${long && !open ? " clamped" : ""}`}><Markdown text={body} runtime={runtime} fail={fail}/></div>
     {long && <button type="button" className="text-button small" onClick={toggle}>{open ? "收起" : "展开全文"}</button>}
+    <RunLink id={run}/>
   </div>;
 }
 
@@ -108,6 +110,7 @@ function PersonalResult({ message, runtime, located, open, toggle, fail }: {
         <summary>查看完整材料</summary>
         {open && <Markdown text={message.content.slice(split + 2)} runtime={runtime} fail={fail}/>}
       </details>}
+      <RunLink id={message.id.slice("followup:".length)}/>
     </div>
   </article>;
 }
@@ -132,9 +135,9 @@ export const MessageRow = memo(function MessageRow({ message: m, runtime, timeli
   if (chat && m.role === "assistant" && m.id.startsWith("followup:")) {
     return <PersonalResult message={m} runtime={runtime} located={located} open={open} toggle={toggle} fail={fail}/>;
   }
-  if (job) return <article data-message-id={m.id} className="message assistant job-card">
+  if (job) return <article data-message-id={m.id} className={`message assistant job-card${located ? " located-message" : ""}`}>
     <span className="chat-avatar" aria-hidden="true"><Sparkles size={14}/></span>
-    <JobCard title={job.title} body={job.body} open={open} toggle={flip} runtime={runtime} fail={fail}/>
+    <JobCard title={job.title} body={job.body} run={m.run_id} open={open} toggle={flip} runtime={runtime} fail={fail}/>
   </article>;
   if (m.role === "changes") return m.changes ? <TurnChanges note={m.changes} open={openPanel && (() => openPanel("changes", undefined, changeSource(m.changes!)))}/> : null;
   // A reply the person stopped is told as a note, not as a failure.

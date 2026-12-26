@@ -430,17 +430,17 @@ def test_react_blocks_direct_source_rewrite_through_python(tmp_path):
             "targets": ["agent/runtime/tools/browser.py"],
         }
         assert "agent/runtime/tools/browser.py" in blocked["error"]
-        dynamic = await agent._execute_tool_call({
+        scratch = await agent._execute_tool_call({
             "id": "python-scratch",
             "name": "execute_python",
             "arguments": json.dumps({
                 "code": 'from pathlib import Path\ndest = Path("scratch/test_case.py")\ndest.write_text("pass")',
             }),
         })
-        assert dynamic["not_executed"] and not dynamic["retryable"]
-        recovery = agent._tool_result_context(dynamic)
+        assert scratch["not_executed"] and not scratch["retryable"]
+        assert scratch["details"]["targets"] == ["scratch/test_case.py"]
+        recovery = agent._tool_result_context(scratch)
         assert "write_file" in recovery and "execute_shell" in recovery
-        assert "Read the current version of <dynamic" not in recovery
         assert calls == []
 
     asyncio.run(scenario())

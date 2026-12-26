@@ -89,6 +89,8 @@ def test_real_check_worker_and_terminal_receipts(tmp_path, provider, case, settl
     from agent.runtime.followups.research import CHECK_PROMPT
     assert body["messages"][0]["content"] == CHECK_PROMPT
     authored = next(m["content"] for m in body["messages"] if m["role"] == "user")
+    # The worker adds a date line first when the computer's time zone is not the configured one.
+    authored = authored.rpartition("[END DATE ANCHOR]")[2].lstrip()
     payload = json.loads(strip_leading_message_time_marker(authored))
     assert payload["now"] and (payload["check"], payload["of"]) == (done+1, 4)
     assert (payload["question"], payload["known"]) == ("耳机多少钱？", "运行时的已知信息")
@@ -190,7 +192,8 @@ def test_check_deferrals_and_window_end(store, limit, expire):
     assert not store.jobs.jobs()
     item = store.item(ident)
     if expire:
-        assert (item["state"], item["closed_reason"]) == ("closed", "expired")
+        # Only an item that a check looked at can close with "nothing new".
+        assert (item["state"], item["closed_reason"]) == ("closed", "expired" if limit == "reports" else "unchecked")
     else:
         assert (item["state"], item["plan_at"]) == ("open", ts("2026-12-05 07:30"))
     with store.jobs.connect() as db:
@@ -227,7 +230,8 @@ def test_urgent_checks_have_first_choice_and_research_switch_leaves_reminders_ru
     set_preference("research", "on")
     fire(store)
     assert store.item(urgent)["state"] == "firing" and store.item(regular)["state"] == "open"
-    assert store.item(expired)["closed_reason"] == "expired"
+    # Its time passed while checks were off, so nothing can be said about news.
+    assert store.item(expired)["closed_reason"] == "unchecked"
 
 
 def test_only_the_closing_run_can_send_after_quiet_hours(store):

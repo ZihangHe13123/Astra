@@ -15,6 +15,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import PurePosixPath
 from typing import Any
 
 from .approval_time import TimedApprovalRequest
@@ -50,6 +51,9 @@ _LOCAL_EDITING_BUNDLES = frozenset({
 _FINDER_BUNDLES = frozenset({"com.apple.finder"})
 _TERMINAL_BUNDLES = frozenset({"com.apple.Terminal", "com.apple.terminal"})
 _PROFILED_BUNDLES = _LOCAL_EDITING_BUNDLES | _FINDER_BUNDLES | _TERMINAL_BUNDLES
+_DOCUMENT_SUFFIXES = frozenset({
+    ".doc", ".docx", ".wps", ".rtf", ".txt", ".md", ".xls", ".xlsx", ".et", ".csv", ".ppt", ".pptx", ".dps", ".pdf",
+})
 _SYSTEM_BUNDLE_MARKERS = (
     "com.apple.systempreferences",
     "com.apple.systemsettings",
@@ -508,6 +512,13 @@ def trusted_action_elements(
     return tuple(ordered)
 
 
+def _title_names_content(context: Mapping[str, Any]) -> bool:
+    """Whether the window title is the user's own file or folder name, not the name of a dialog."""
+    bundle = str(context.get("bundle_id") or "").strip().casefold()
+    suffix = PurePosixPath(str(context.get("window_title") or "").strip()).suffix.casefold()
+    return bundle in _FINDER_BUNDLES or bundle in _LOCAL_EDITING_BUNDLES and suffix in _DOCUMENT_SUFFIXES
+
+
 def _trusted_semantics(
     context: Mapping[str, Any],
     elements: Sequence[Mapping[str, Any]],
@@ -598,6 +609,13 @@ def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any], *, s
     bundle = str(context.get("bundle_id") or "").strip().casefold() if trusted else ""
     elements = trusted_action_elements(context, action)
     semantics = _trusted_semantics(context, elements)
+    title = context.get("window_title")
+    other_elements = tuple(
+        node for node in elements
+        if not (node.get("role") in {"AXWindow", "AXSheet"} and node.get("title") == title)
+    )
+    other_fields = _trusted_semantics(context, other_elements, include_window_title=False)
+    title_text = _bounded(title, 512) if trusted and isinstance(title, str) else ""
     reference_requested = isinstance(action.get("element_ref"), str) or isinstance(
         action.get("target_element_ref"), str
     )
@@ -651,7 +669,10 @@ def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any], *, s
     # in this action or in a later action in the batch.
     reasons = {
         reason for reason, applies in (
-            ("prohibited", _matches(_PROHIBITED_PATTERNS, semantics) or "secure" in semantics.casefold()),
+            # What the action touches decides; a title only makes it ask. People name files and chats
+            # after banks and logins, and every control in such a window would be blocked.
+            ("prohibited", _matches(_PROHIBITED_PATTERNS, other_fields) or "secure" in other_fields.casefold()),
+            ("protected_window_title", _matches(_PROHIBITED_PATTERNS, title_text) and not _title_names_content(context)),
             ("untrusted_metadata", not trusted),
             ("save_new_copy_to", action.get("save_new_copy_to") is not None),
             ("missing_bundle", trusted and not bundle),
@@ -679,14 +700,7 @@ def _classify_action(context: Mapping[str, Any], action: Mapping[str, Any], *, s
                 and str(hits[0].get("title") or hits[0].get("label") or "").strip().casefold() in {"取消", "cancel"}):
             reasons.difference_update({"unprofiled_bundle", "target_metadata_incomplete"})
     if _matches(_HIGH_IMPACT_PATTERNS, semantics):
-        title = context.get("window_title")
-        title_hit = isinstance(title, str) and _matches(_HIGH_IMPACT_PATTERNS, _bounded(title, 512))
-        other_elements = tuple(
-            node for node in elements
-            if not (node.get("role") in {"AXWindow", "AXSheet"} and node.get("title") == title)
-        )
-        other_fields = _trusted_semantics(context, other_elements, include_window_title=False)
-        if title_hit and not _matches(_HIGH_IMPACT_PATTERNS, other_fields):
+        if _matches(_HIGH_IMPACT_PATTERNS, title_text) and not _matches(_HIGH_IMPACT_PATTERNS, other_fields):
             reasons.add("keyword_window_title")
         else:
             reasons.add("keyword_element")

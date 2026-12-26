@@ -10,6 +10,7 @@
         "qwen-mm-plugins-core"
       ],
       "env": {
+        "DASHSCOPE_API_KEY": "${DASHSCOPE_API_KEY}",
         "DASHSCOPE_BASE_URL": "${DASHSCOPE_BASE_URL}"
       },
       "risk": "network",

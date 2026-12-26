@@ -393,8 +393,12 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
         if not argument:
             print(f"  {reasoning_effort_status(agent.llm.config)}\n  {EFFORT_USAGE}\n")
         elif argument in REASONING_EFFORTS:
-            set_reasoning_effort(agent.llm, argument)
-            print(f"  {reasoning_effort_status(agent.llm.config)} (saved as startup default)\n")
+            try:
+                set_reasoning_effort(agent.llm, argument)
+            except OSError as exc:
+                print(f"  Could not save reasoning effort; nothing changed: {exc}\n")
+            else:
+                print(f"  {reasoning_effort_status(agent.llm.config)} (saved as startup default)\n")
         else:
             print(f"  Unknown reasoning effort: {argument}. {EFFORT_USAGE}\n")
 
@@ -513,10 +517,14 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
             if arg in profiles:
                 profile = get_prompt_profile(arg)
                 state = profile.default_state()
-                agent.set_persona(state, profile.system_prompt(state))
-                settings_path = save_selected_persona(arg)
-                print(f"  \033[90mPersona switched to: \033[36m{arg}\033[0m")
-                print(f"  \033[90mSaved as startup default in {settings_path}.\033[0m\n")
+                try:
+                    settings_path = save_selected_persona(arg)
+                except OSError as exc:
+                    print(f"  \033[33mCould not save persona; current persona unchanged: {exc}\033[0m\n")
+                else:
+                    agent.set_persona(state, profile.system_prompt(state))
+                    print(f"  \033[90mPersona switched to: \033[36m{arg}\033[0m")
+                    print(f"  \033[90mSaved as startup default in {settings_path}.\033[0m\n")
             else:
                 print(f"  \033[33mUnknown persona: {arg}. Available:\033[0m")
                 for name, profile in profiles.items():
@@ -707,12 +715,16 @@ async def handle_slash(cmd: str, agent: ReActAgent) -> Msg | None:
         else:
             name, base_url = parts[1], parts[2]
             api_key_env = parts[3] if len(parts) > 3 else "LLM_API_KEY"
-            probe, settings_path = await create_probe_and_switch(agent, name, base_url, api_key_env)
-            if probe.ok:
-                print(f"  {probe.message}")
-                print(f"  Saved profile and startup selection in {settings_path}.\n")
+            try:
+                probe, settings_path = await create_probe_and_switch(agent, name, base_url, api_key_env)
+            except (OSError, ValueError) as exc:
+                print(f"  \033[33mCould not save the connection; current model unchanged: {exc}\033[0m\n")
             else:
-                print(f"  \033[33mConnection failed; current model unchanged: {probe.message}\033[0m\n")
+                if probe.ok:
+                    print(f"  {probe.message}")
+                    print(f"  Saved profile and startup selection in {settings_path}.\n")
+                else:
+                    print(f"  \033[33mConnection failed; current model unchanged: {probe.message}\033[0m\n")
 
     elif command == "/model":
         catalog = configured_model_catalog()
@@ -814,14 +826,14 @@ async def _read_approval_line() -> str:
                 await asyncio.sleep(0.04)
                 continue
             char = msvcrt.getwch()
-            if char in {"\\r", "\\n"}:
+            if char in {"\r", "\n"}:
                 print()
                 return "".join(chars)
-            if char in {"\\x03", "\\x1a"}:
+            if char in {"\x03", "\x1a"}:
                 return ""
-            if char == "\\b" and chars:
+            if char == "\b" and chars:
                 chars.pop()
-                print("\\b \\b", end="", flush=True)
+                print("\b \b", end="", flush=True)
             elif char.isascii() and char.isalpha() and len(chars) < 8:
                 chars.append(char)
                 print(char, end="", flush=True)
@@ -845,12 +857,49 @@ def _classic_guard_handler():
     from agent.channels.approval_display import visible_approval_text
     lock = asyncio.Lock()
 
+    async def choose(request: dict) -> str:
+        labels = {"once": "仅本次", "task": "本任务", "session": "本会话"}
+        choices = [key for key in labels if key in request["choices"]]
+        options = " · ".join(f"{key} {labels[key]}" for key in choices)
+        print(visible_approval_text(options + " · deny 或回车拒绝"), flush=True)
+        reply = (await _read_approval_line()).strip().lower()
+        return reply if reply in choices else "deny"
+
+    async def confirm_operation(request: dict) -> str:
+        host = request["kind"] == "host_execution"
+        text = request.get("full_input") if host else ""
+        if not isinstance(text, str) or (host and not text):
+            return "deny"
+        if len(text) > 24000:
+            print(visible_approval_text("命令或代码超过 24,000 字符，已拒绝。请到桌面端运行。"), flush=True)
+            return "deny"
+        fields = [
+            request.get("approval_title") or request.get("operation"),
+            request.get("target"), request.get("action_label"), request.get("approval_summary"),
+            request.get("reason"), request.get("approval_effect"), request.get("detail"),
+            request.get("approval_boundary") or request.get("scope"),
+        ]
+        if host:
+            fields.extend(text.split("\n"))
+        else:
+            fields.extend(f"{key} = {value}" for key, value in (request.get("arguments") or {}).items())
+        if "session" in request["choices"] and request.get("session_scope_label"):
+            fields.append(f"本会话允许的命令前缀为 {request['session_scope_label']}")
+        for line in fields:
+            if line is not None:
+                print(visible_approval_text(str(line)))
+        return await choose(request)
+
     async def answer(request: dict) -> str:
         async with lock:
             if not sys.stdin.isatty() or not sys.stdout.isatty():
                 return "deny"
+            if "once" not in request.get("choices", ()):
+                return "deny"
+            if request.get("kind") in {"host_execution", "browser_write", "private_web"}:
+                return await confirm_operation(request)
             summary = request.get("guard_summary") or request.get("approval_summary")
-            if not summary or "once" not in request.get("choices", ()):
+            if not summary:
                 return "deny"
             print(visible_approval_text(str(request.get("approval_title") or request["tool_name"])))
             # Public requests have backend-generated field separators. Keep JSON
@@ -869,11 +918,7 @@ def _classic_guard_handler():
                 if request.get("kind") == "native_network":
                     print(visible_approval_text(request["approval_boundary"]))
                 print(visible_approval_text(str(request.get("approval_effect") or "")))
-                labels = {"once": "仅本次", "task": "本任务", "session": "本会话"}
-                choices = [key for key in labels if key in request["choices"]]
-                print(" · ".join(f"{key} {labels[key]}" for key in choices) + " · deny 或回车拒绝", flush=True)
-                reply = (await _read_approval_line()).strip().lower()
-                return reply if reply in choices else "deny"
+                return await choose(request)
             print("输入 once 允许本次操作，输入 deny 或回车拒绝。", flush=True)
             return "once" if (await _read_approval_line()).strip().lower() == "once" else "deny"
     return answer
@@ -894,8 +939,7 @@ async def _async_init(llm_config: LLMConfig, sandbox_timeout: int, workdir: str)
         raise
 
     tools = ToolRegistry()
-    if sys.stdin.isatty() and sys.stdout.isatty():
-        tools.interactive_guard_handler = _classic_guard_handler()
+    tools.interactive_guard_handler = _classic_guard_handler()
     memory_store = MemoryStore()
     skill_store = SkillStore()
     context_index_broker = create_context_index_broker(

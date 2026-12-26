@@ -7,18 +7,25 @@ arguments/context, annotate results, and write a local audit record.
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
 
 from .bounded_artifacts import append_bounded_text, positive_int_env
 from .hooks import HookReject
+from .project_trust import ProjectTrust
+
+logger = logging.getLogger(__name__)
 
 
 def install_project_hooks(registry, workdir: str | Path) -> int:
     root = Path(workdir)
     path = root / ".astra" / "hooks.json"
     if not path.is_file():
+        return 0
+    if not ProjectTrust.for_path(root).permits(path):
+        logger.warning("Ignoring .astra/hooks.json in an untrusted project")
         return 0
     try:
         info = root.stat()

@@ -312,6 +312,7 @@ def scan_session_vectors(
     """Search the shared recent snapshot and stream older pages without caching them."""
     scan_until = deadline - SESSION_VALIDATION_SECONDS
     scan = SessionVectorScan(scores={} if all_scores else None)
+    in_window: set[str] = set()
 
     def stopped() -> bool:
         return time.perf_counter() >= scan_until
@@ -323,11 +324,13 @@ def scan_session_vectors(
                 continue
             scan.scanned += 1
             scan.oldest = stamp if scan.oldest is None else min(scan.oldest, stamp)
-            if stamp < plan.time_start:
+            if plan.window_only and stamp < plan.time_start:
                 scan.complete = True
                 break
-            if plan.contains(stamp) and available_at <= plan.cutoff:
+            if plan.allows(stamp) and available_at <= plan.cutoff:
                 indices.append(i)
+                if plan.contains(stamp):
+                    in_window.add(key)
         if not indices:
             return
         if len(indices) != len(rows):
@@ -340,7 +343,7 @@ def scan_session_vectors(
         if scan.scores is not None:
             scan.scores.update((key, (revisions[key], score)) for key, score in hits)
         scan.hits.extend((key, score, revisions[key]) for key, score in hits if score >= minimum)
-        scan.hits.sort(key=lambda hit: (-hit[1], hit[0]))
+        scan.hits.sort(key=lambda hit: (hit[0] not in in_window, -hit[1], hit[0]))
         del scan.hits[limit:]
 
     rows, matrix, norms = read_snapshot(vectors_db, "session", archive_path, deadline_ms=remaining_read_ms(scan_until),

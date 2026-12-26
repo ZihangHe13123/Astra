@@ -129,19 +129,52 @@ def test_a_scanned_login_is_kept_privately_and_the_bot_then_answers_its_owner(il
     asyncio.run(scenario())
 
 
-def test_allow_users_widens_who_is_answered(ilink, tmp_path):
+@pytest.mark.parametrize("allow_users", [(OWNER, STRANGER), (STRANGER,)])
+def test_allow_users_widens_who_is_answered(ilink, tmp_path, allow_users):
     async def scenario():
         store = WeixinStore(tmp_path / "weixin")
         await logged_in(ilink, store)
 
+        seen = []
+
         async def handler(message, reply):
+            seen.append((message.sender_id, message.local_tools))
             return "ok"
 
-        channel = adapter(ilink, store, handler, allow_users=(OWNER, STRANGER))
+        channel = adapter(ilink, store, handler, allow_users=allow_users)
         await channel.start()
         try:
+            ilink.inbound.put(ilink.text_message("hi", sender=OWNER))
             ilink.inbound.put(ilink.text_message("hi", sender=STRANGER))
             await until(lambda: ilink.replies_to(STRANGER), "stranger answered")
+            assert ilink.replies_to(OWNER) == ilink.replies_to(STRANGER) == ["ok"]
+            assert seen == [(OWNER, True), (STRANGER, False)]
+        finally:
+            await channel.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("owner", [OWNER, ""])
+def test_unlisted_sender_is_ignored_even_with_a_contact_list(ilink, tmp_path, owner):
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        account, *_ = await logged_in(ilink, store)
+        store.save_account(WeixinAccount(account.account_id, account.token, account.base_url, owner))
+        seen = []
+
+        async def handler(message, reply):
+            seen.append((message.sender_id, message.local_tools))
+            return "ok"
+
+        channel = adapter(ilink, store, handler, allow_users=(STRANGER,))
+        await channel.start()
+        try:
+            ilink.inbound.put(ilink.text_message("hi", sender="unlisted"))
+            ilink.inbound.put(ilink.text_message("hi", sender=STRANGER))
+            await until(lambda: ilink.replies_to(STRANGER), "contact answered")
+            assert not ilink.replies_to("unlisted")
+            assert seen == [(STRANGER, False)]
         finally:
             await channel.stop()
 
@@ -169,6 +202,192 @@ def test_a_long_reply_is_split_and_a_rate_limited_piece_is_sent_again(ilink, tmp
         assert all(len(piece) <= 300 for piece in pieces)
         # The refused first piece was sent again, so nothing is missing or doubled.
         assert "\n".join(pieces[1:]) == long_answer and pieces[0] == pieces[1]
+
+    asyncio.run(scenario())
+
+
+def test_context_token_write_failure_does_not_lose_replies(ilink, tmp_path, monkeypatch):
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+
+        def fail(_tokens):
+            raise OSError("no space")
+
+        async def handler(message, _reply):
+            return message.text
+
+        monkeypatch.setattr(store, "save_context_tokens", fail)
+        channel = adapter(ilink, store, handler)
+        await channel.start()
+        try:
+            for text in ("first", "second"):
+                ilink.inbound.put(ilink.text_message(text, context_token=text))
+            await until(lambda: store.sync_buf() == "cursor-2" and not store.pending(), "both handled")
+            assert ilink.replies_to(OWNER) == ["first", "second"]
+            assert [msg["context_token"] for msg in ilink.sent] == ["first", "second"]
+        finally:
+            await channel.stop()
+
+    asyncio.run(scenario())
+
+
+def test_context_token_write_failure_during_approval_keeps_polling(ilink, tmp_path, monkeypatch):
+    from agent.channels.approvals import ChatApproval
+
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+        sent, approved = asyncio.Event(), asyncio.get_running_loop().create_future()
+
+        async def handler(message, _reply):
+            if message.text == "request":
+                card = ChatApproval(message, approved.set_result)
+                await channel.ask_approval(message, "需要你批准", card)
+                sent.set()
+                await approved
+                await channel.end_approval(card)
+                return "done"
+            return "next"
+
+        def fail(_tokens):
+            raise OSError("no space")
+
+        channel = adapter(ilink, store, handler)
+        await channel.start()
+        try:
+            ilink.inbound.put(ilink.text_message("request"))
+            await asyncio.wait_for(sent.wait(), 5)
+            monkeypatch.setattr(store, "save_context_tokens", fail)
+            ilink.inbound.put(ilink.text_message("同意", context_token="new"))
+            await until(lambda: approved.done() or channel._task.done(), "approval answered")
+            assert not channel._task.done() and approved.result() == "once"
+            ilink.inbound.put(ilink.text_message("another"))
+            await until(lambda: "next" in ilink.replies_to(OWNER), "next reply")
+            assert ilink.replies_to(OWNER) == ["需要你批准", "done", "next"]
+        finally:
+            await channel.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["lock", "poll"])
+def test_receiver_retries_after_unexpected_failure(ilink, tmp_path, monkeypatch, fault):
+    from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
+
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+
+        async def handler(message, _reply):
+            return "ok"
+
+        channel = adapter(ilink, store, handler)
+        channel._failure_delays = (0.01, 0.3)
+        acquire, get_updates = InstanceLock.acquire, channel._client.get_updates
+        failed = False
+
+        def fail_lock(lock, **kwargs):
+            nonlocal failed
+            if not failed and lock.path == store.owner_lock:
+                failed = True
+                raise OSError("lock unavailable")
+            return acquire(lock, **kwargs)
+
+        async def fail_poll(*args):
+            nonlocal failed
+            if not failed:
+                failed = True
+                raise RuntimeError("poll interrupted")
+            return await get_updates(*args)
+
+        if fault == "lock":
+            monkeypatch.setattr(InstanceLock, "acquire", fail_lock)
+            error = "OSError"
+        else:
+            monkeypatch.setattr(channel._client, "get_updates", fail_poll)
+            error = "RuntimeError"
+        await channel.start()
+        try:
+            await until(lambda: channel.status()["error"] or channel._task.done(), "waiting to retry")
+            status = channel.status()
+            assert failed and status["state"] == "stopped"
+            assert status["error"] == f"接收微信消息时出错，正在重试：{error}"
+            with InstanceLock(store.owner_lock):
+                assert not status["owner"]
+            ilink.inbound.put(ilink.text_message("hi"))
+            await until(lambda: ilink.replies_to(OWNER) and not store.pending(), "online again")
+            assert channel.running and not channel.status()["error"]
+            with pytest.raises(InstanceAlreadyRunning):
+                InstanceLock(store.owner_lock).acquire()
+            assert ilink.replies_to(OWNER) == ["ok"]
+        finally:
+            await channel.stop()
+
+    asyncio.run(scenario())
+
+
+def test_receiver_stops_during_repeated_poll_failures_and_releases_locks(ilink, tmp_path, monkeypatch):
+    from agent.runtime.instance_lock import InstanceLock
+
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+        attempts = 0
+
+        async def handler(message, _reply):
+            return "ok"
+
+        async def fail_poll(*args):
+            nonlocal attempts
+            attempts += 1
+            if attempts >= 2:
+                channel._failure_delays = (0.01, 3.0)
+            raise RuntimeError("poll interrupted")
+
+        channel = _desktop_host(ilink, store, handler)
+        monkeypatch.setattr(channel._client, "get_updates", fail_poll)
+        await channel.start()
+        try:
+            await until(lambda: attempts >= 2 and channel.status()["error"] or channel._task.done(), "retry")
+            assert attempts >= 2 and not channel._task.done()
+        finally:
+            await asyncio.wait_for(channel.stop(), 1)
+        with InstanceLock(store.owner_lock), InstanceLock(store.host_lock):
+            assert channel.status()["state"] == "stopped" and not channel.status()["owner"]
+
+    asyncio.run(scenario())
+
+
+def test_save_sync_failure_still_answers_once_without_restarting(ilink, tmp_path, monkeypatch):
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+        save = store.save_sync
+        failed = False
+
+        def fail_once(cursor, pending, *args):
+            nonlocal failed
+            if pending and not failed:
+                failed = True
+                raise OSError("no space")
+            return save(cursor, pending, *args)
+
+        async def handler(message, _reply):
+            return "ok"
+
+        monkeypatch.setattr(store, "save_sync", fail_once)
+        channel = adapter(ilink, store, handler)
+        await channel.start()
+        try:
+            await until(lambda: channel.running, "online")
+            lock = channel._lock
+            ilink.inbound.put(ilink.text_message("hi"))
+            await until(lambda: ilink.replies_to(OWNER) and not store.pending(), "reply")
+            assert failed and channel.running and channel._lock is lock
+            assert ilink.replies_to(OWNER) == ["ok"]
+        finally:
+            await channel.stop()
 
     asyncio.run(scenario())
 
@@ -563,7 +782,8 @@ def test_a_channel_switched_off_is_not_taken_over_by_a_backend_that_waits(ilink,
 NOT_FINISHED = "「第一条」这条消息还没处理完，微信渠道就停了，没有接着处理；需要的话请再发一次。"
 
 
-def test_messages_taken_before_a_stop_are_answered_by_the_next_poller(ilink, tmp_path):
+@pytest.mark.parametrize("allow_users", [(), (STRANGER,)])
+def test_messages_taken_before_a_stop_are_answered_by_the_next_poller(ilink, tmp_path, allow_users):
     """/weixin off, an update or a crash while a turn runs and another message waits behind it: the waiting one
     is answered by whoever polls next. The one cut off is not run again (its tools may have acted); the
     person is told."""
@@ -594,7 +814,7 @@ def test_messages_taken_before_a_stop_are_answered_by_the_next_poller(ilink, tmp
             seen.append(message.text)
             return "好"
 
-        second = adapter(ilink, WeixinStore(tmp_path / "weixin"), quick)
+        second = adapter(ilink, WeixinStore(tmp_path / "weixin"), quick, allow_users=allow_users)
         await second.start()
         try:
             await until(lambda: seen == ["第二条"], "the waiting message")
@@ -1133,7 +1353,7 @@ def test_only_wechat_conversations_are_told_to_talk_like_a_chat(tmp_path):
 
     async def scenario():
         router = AgentChannelRouter(Agent(), asyncio.Lock(), tmp_path)
-        await router.handle(ChannelMessage("weixin", OWNER, OWNER, "在吗"))
+        await router.handle(ChannelMessage("weixin", OWNER, OWNER, "在吗", local_tools=True))
         await router.handle(ChannelMessage("qq", "peer", "peer", "hi", local_tools=True))
 
     asyncio.run(scenario())
@@ -1162,7 +1382,7 @@ def test_wechat_guidance_precedes_channel_persona_and_chat_style(tmp_path):
 
     async def scenario():
         router = AgentChannelRouter(Agent(), asyncio.Lock(), tmp_path)
-        await router.handle(ChannelMessage("weixin", OWNER, OWNER, "在吗"))
+        await router.handle(ChannelMessage("weixin", OWNER, OWNER, "在吗", local_tools=True))
 
     asyncio.run(scenario())
     (prompt,) = prompts
@@ -1207,7 +1427,8 @@ def test_files_go_out_encrypted_as_an_image_or_a_file_and_only_to_the_owner(ilin
         await until(lambda: channel.running, "online")
 
         async def send(path, sender=OWNER):
-            token = active_channel_message.set(ChannelMessage("weixin", sender, sender, "发给我"))
+            token = active_channel_message.set(ChannelMessage(
+                "weixin", sender, sender, "发给我", local_tools=sender == OWNER))
             try:
                 return await registry.execute("channel_send_file", {"path": str(path)})
             finally:
@@ -1320,7 +1541,8 @@ def test_a_voice_note_is_spoken_and_sent_as_audio_and_needs_no_text(ilink, tmp_p
         await until(lambda: channel.running, "online")
 
         async def call(arguments, channel_name="weixin", sender=OWNER):
-            token = active_channel_message.set(ChannelMessage(channel_name, sender, sender, "用语音说"))
+            token = active_channel_message.set(ChannelMessage(
+                channel_name, sender, sender, "用语音说", local_tools=channel_name == "weixin" and sender == OWNER))
             try:
                 return await registry.execute("channel_send_file", arguments)
             finally:
@@ -1363,7 +1585,7 @@ def test_a_turn_that_answered_with_a_voice_note_alone_sends_no_placeholder(tmp_p
 
     async def scenario():
         router = AgentChannelRouter(Agent(), asyncio.Lock(), tmp_path)
-        return await router.handle(ChannelMessage("weixin", OWNER, OWNER, "用语音说晚安"))
+        return await router.handle(ChannelMessage("weixin", OWNER, OWNER, "用语音说晚安", local_tools=True))
 
     assert asyncio.run(scenario()) == ""
 
@@ -1414,7 +1636,7 @@ def test_a_wechat_turn_runs_on_the_channel_model_and_hands_the_window_its_own_ba
                                 model_for=lambda channel: chat_llm if channel == "weixin" else None)
 
     async def scenario():
-        await router.handle(ChannelMessage("weixin", OWNER, OWNER, "在吗"))
+        await router.handle(ChannelMessage("weixin", OWNER, OWNER, "在吗", local_tools=True))
         await router.handle(ChannelMessage("qq", "peer", "peer", "hi", local_tools=True))
 
     asyncio.run(scenario())
@@ -1497,7 +1719,7 @@ def test_sending_a_file_is_not_journaled_as_changing_it(tmp_path):
     agent = ReActAgent("agent", llm, registry, system_prompt="base")  # type: ignore[arg-type]
 
     async def scenario():
-        token = active_channel_message.set(ChannelMessage("weixin", OWNER, OWNER, "把图发我"))
+        token = active_channel_message.set(ChannelMessage("weixin", OWNER, OWNER, "把图发我", local_tools=True))
         try:
             shared = await agent._execute_tool_call({"id": "send", "name": "channel_send_file",
                                                      "arguments": json.dumps({"path": str(picture)})})
@@ -1583,7 +1805,7 @@ def test_chat_draft_must_fit_and_reach_only_the_requester_before_approval(case, 
     elif case == "transport-bytes":
         envelope["text"] = "字" * 800
     message = ChannelMessage("weixin", "room" if case in {"group", "wrong-peer"} else OWNER, OWNER, "fixture",
-                             is_group=case == "group")
+                             is_group=case == "group", local_tools=case not in {"group", "wrong-peer"})
 
     async def scenario():
         decision = asyncio.get_running_loop().create_future()
@@ -1670,7 +1892,7 @@ def test_shell_credential_hint_reaches_weixin_before_preview_truncation(tmp_path
 
     async def scenario():
         cards = []
-        channel_message = ChannelMessage("weixin", OWNER, OWNER, "合成审批")
+        channel_message = ChannelMessage("weixin", OWNER, OWNER, "合成审批", local_tools=True)
 
         async def send(_client, _account, sender, prompt):
             assert sender == OWNER
@@ -1704,7 +1926,8 @@ def test_shell_credential_hint_reaches_weixin_before_preview_truncation(tmp_path
     asyncio.run(scenario())
 
 
-def test_bare_approval_logs_timing_and_route_without_message_or_tokens(tmp_path, caplog):
+@pytest.mark.parametrize("allow_users", [(), (STRANGER,)])
+def test_bare_approval_logs_timing_and_route_without_message_or_tokens(tmp_path, caplog, allow_users):
     from agent.channels.approvals import ChatApproval
 
     async def scenario():
@@ -1712,12 +1935,13 @@ def test_bare_approval_logs_timing_and_route_without_message_or_tokens(tmp_path,
             pass
 
         channel = _inert_approval_adapter(send)
+        channel.config = WeixinConfig(allow_users=allow_users)
         channel.store = WeixinStore(tmp_path / "weixin")
         message = {"from_user_id": OWNER, "context_token": "fixture-private-token", "create_time_ms": 1800000005000,
                    "item_list": [{"type": 1, "text_item": {"text": "同意"}}]}
         assert not await channel._answered_approval({**message, "message_id": "no-card"})
         choices = []
-        owner = ChatApproval(ChannelMessage("weixin", OWNER, OWNER, "fixture"), choices.append)
+        owner = ChatApproval(ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True), choices.append)
         assert await channel.ask_approval(owner.message, "审批", owner)
         assert await channel._answered_approval({**message, "message_id": "needs-code",
                                                "create_time_ms": "fixture-invalid-time"})
@@ -1758,7 +1982,7 @@ def test_bare_approval_log_captures_disagreeing_ilink_clocks(tmp_path, caplog):
             fake.inbound.put(fake.text_message("开始"))
             await until(lambda: turns == ["开始"], "first poll delivered")
             fake.clock_ms += 300_000  # The iLink Date is far ahead of the adapter's wall clock.
-            originated = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+            originated = ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True)
             owner = ChatApproval(originated, choices.append, code="4712")
             assert await channel.ask_approval(originated, "审批", owner)
             await asyncio.sleep(2.2)
@@ -1816,7 +2040,7 @@ def test_competing_chat_approvals_never_replace_or_close_a_blocked_sender(first_
             return await ask(message, prompt, answer)
 
         channel.ask_approval = observed_ask
-        message = ChannelMessage("weixin", OWNER, OWNER, "same turn")
+        message = ChannelMessage("weixin", OWNER, OWNER, "same turn", local_tools=True)
 
         def start(title, draft):
             decision = asyncio.get_running_loop().create_future()
@@ -1860,8 +2084,9 @@ def test_chat_approval_releases_only_its_own_registration_on_blocked_delivery(fi
 
         channel = _inert_approval_adapter(send)
         decision = asyncio.get_running_loop().create_future()
-        task = asyncio.create_task(await_chat_approval(channel, ChannelMessage("weixin", OWNER, OWNER, "fixture"),
-            {"approval_title": "BLOCKED"}, decision, decision.set_result, timeout=0.05 if finish == "timeout" else 2))
+        message = ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True)
+        task = asyncio.create_task(await_chat_approval(
+            channel, message, {"approval_title": "BLOCKED"}, decision, decision.set_result, timeout=0.05 if finish == "timeout" else 2))
         await asyncio.wait_for(entered.wait(), 0.5)
         if finish == "timeout":
             await asyncio.sleep(0.08)
@@ -1900,7 +2125,7 @@ def test_stale_chat_denial_and_cleanup_do_not_touch_next_registration():
 
         channel = _inert_approval_adapter(send)
         channel._remember_token = remember
-        message = ChannelMessage("weixin", OWNER, OWNER, "same turn")
+        message = ChannelMessage("weixin", OWNER, OWNER, "same turn", local_tools=True)
         a, b = ChatApproval(message, answers.append), ChatApproval(message, answers.append)
         assert await channel.ask_approval(message, "A", a)
         stale = asyncio.create_task(channel._answered_approval({"from_user_id": OWNER, "message_id": "old",
@@ -1932,7 +2157,7 @@ def test_weixin_rejected_chat_answer_keeps_listening_for_denial():
         seen.append(choice)
         return choice == "deny"
 
-    owner = ChatApproval(ChannelMessage("weixin", OWNER, OWNER, "fixture"), answer, delivered=True)
+    owner = ChatApproval(ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True), answer, delivered=True)
     assert asyncio.run(adapter.ask_approval(owner.message, "审批", owner))
     for index, text in enumerate(("发送", "丢弃")):
         message = {"from_user_id": OWNER, "message_id": str(index), "create_time_ms": 1800000005000,
@@ -1966,8 +2191,8 @@ def test_no_answer_in_time_expires_the_person_hears_about_it_and_keys_stay_hidde
                    "target": "curl -H 'Authorization: Bearer abcdefgh12345678' https://example.com; "
                              "OPENAI=sk-proj1234abcdEFGHijklMNOP5678 GITHUB_TOKEN=ghp_zyxw9876 "
                              "git clone https://me:hunter22@example.com/r.git"}
-        return await await_chat_approval(Chat(), ChannelMessage("weixin", OWNER, OWNER, "查一下"), request,
-                                         decision, resolve, timeout=0.05)
+        message = ChannelMessage("weixin", OWNER, OWNER, "查一下", local_tools=True)
+        return await await_chat_approval(Chat(), message, request, decision, resolve, timeout=0.05)
 
     with pytest.raises(ApprovalError) as caught:
         asyncio.run(scenario())
@@ -2001,7 +2226,7 @@ def test_unavailable_weixin_presentation_expires_without_a_chat_vote(failure):
 
         decision = asyncio.get_running_loop().create_future()
         chat = None if failure == "no_adapter" else Chat()
-        waiting = await_chat_approval(chat, ChannelMessage("weixin", OWNER, OWNER, "查一下"),
+        waiting = await_chat_approval(chat, ChannelMessage("weixin", OWNER, OWNER, "查一下", local_tools=True),
                                       {"target": "ls"}, decision, decision.set_result, timeout=0.04)
         with pytest.raises(ApprovalError) as exc:
             await asyncio.wait_for(waiting, 0.5)
@@ -2033,7 +2258,7 @@ def test_wechat_conversations_use_the_wechat_version_of_the_persona_and_keep_it(
             yield {"type": "done", "content": "ok"}
 
     async def talk(router):
-        await router.handle(ChannelMessage("weixin", OWNER, OWNER, "在吗"))
+        await router.handle(ChannelMessage("weixin", OWNER, OWNER, "在吗", local_tools=True))
         await router.handle(ChannelMessage("qq", "peer", "peer", "hi", local_tools=True))
 
     window = Agent()
@@ -2164,7 +2389,7 @@ def test_wire_creation_time_and_card_bound_retry(ilink, tmp_path):
             fixture = Path(__file__).with_name("fixtures") / "weixin-getupdates-text.json"
             plain, quoted = json.loads(fixture.read_text())["msgs"]
             ilink.clock_ms = plain["create_time_ms"] - 5000
-            message = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+            message = ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True)
             a = ChatApproval(message, choices.append)
             assert await channel.ask_approval(message, "审批 A", a)
             ilink.clock_ms = plain["create_time_ms"]
@@ -2246,7 +2471,7 @@ def test_chat_word_remains_available_while_answered_registration_is_being_remove
         channel._typing = typing
         decision = asyncio.get_running_loop().create_future()
         waiter = asyncio.create_task(await_chat_approval(
-            channel, ChannelMessage("weixin", OWNER, OWNER, ""), {"approval_title": "审批"}, decision,
+            channel, ChannelMessage("weixin", OWNER, OWNER, "", local_tools=True), {"approval_title": "审批"}, decision,
             decision.set_result, reject_late=lambda *reply: late.append(reply)))
         try:
             await asyncio.wait_for(sent.wait(), 1)
@@ -2281,7 +2506,7 @@ def test_recently_closed_word_has_bounded_audit_window(ilink, tmp_path, monkeypa
         await channel.start()
         await until(lambda: channel.running, "online")
         try:
-            msg = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+            msg = ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True)
             decision = asyncio.get_running_loop().create_future()
             waiting = asyncio.create_task(await_chat_approval(
                 channel, msg, {"approval_title": "审批 A"}, decision, decision.set_result,
@@ -2326,7 +2551,7 @@ def test_ambiguous_bare_consent_without_date_requires_a_card_bound_answer(ilink,
         await channel.start()
         await until(lambda: channel.running, "online")
         try:
-            msg = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+            msg = ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True)
             a = ChatApproval(msg, choices.append)
             ilink.hold_approval_ack = threading.Event()
             sending = asyncio.create_task(channel.ask_approval(msg, "需要你批准：审批", a))
@@ -2367,7 +2592,7 @@ def test_weixin_queue_fifo_and_counts_are_private_to_each_sender():
             sent.append((sender, text))
 
         channel = _inert_approval_adapter(send)
-        owner_msg = ChannelMessage("weixin", OWNER, OWNER, "")
+        owner_msg = ChannelMessage("weixin", OWNER, OWNER, "", local_tools=True)
         other_msg = ChannelMessage("weixin", STRANGER, STRANGER, "")
         a, b, c = (ChatApproval(owner_msg, lambda _: True) for _ in range(3))
         other = ChatApproval(other_msg, lambda _: True)
@@ -2403,7 +2628,7 @@ def test_numbered_reply_accepts_phone_keyboards(prefix, hash_mark, upper, card_c
         async def send(*args):
             pass
         channel = _inert_approval_adapter(send)
-        origin = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+        origin = ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True)
         card = ChatApproval(origin, choices.append, code=card_code)
         assert await channel.ask_approval(origin, "审批", card)
         code = card.code.upper() if upper else card.code
@@ -2432,7 +2657,7 @@ def test_four_digit_codes_avoid_queued_and_recent_collisions(monkeypatch):
 
         def start(title, sender=OWNER):
             decision = asyncio.get_running_loop().create_future()
-            message = ChannelMessage("weixin", sender, sender, "fixture")
+            message = ChannelMessage("weixin", sender, sender, "fixture", local_tools=sender == OWNER)
             task = asyncio.create_task(await_chat_approval(
                 channel, message, {"approval_title": title}, decision, decision.set_result, timeout=5))
             pending.append(task)
@@ -2486,7 +2711,7 @@ def test_four_digit_code_is_reserved_for_a_day_after_the_offer_ends(monkeypatch)
         pass
 
     channel = _inert_approval_adapter(send)
-    origin = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+    origin = ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True)
 
     async def complete():
         card = ChatApproval(origin, lambda _choice: None)
@@ -2520,7 +2745,7 @@ def test_late_window_uses_first_new_message_in_the_same_chat_and_composition_tim
         await channel.start()
         try:
             await until(lambda: channel.running, "online")
-            origin = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+            origin = ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True)
             a = ChatApproval(origin, lambda _: False, reject_late=lambda _, ident: late.append(ident))
             assert await channel.ask_approval(origin, "审批 A", a)
             a.outcome.state = "cancelled"
@@ -2571,7 +2796,7 @@ def test_late_cutoff_uses_poll_arrival_only_without_creation_time(stamp):
         async def send(*args):
             pass
         channel = _inert_approval_adapter(send)
-        origin = ChannelMessage("weixin", OWNER, OWNER, "fixture")
+        origin = ChannelMessage("weixin", OWNER, OWNER, "fixture", local_tools=True)
         card = ChatApproval(origin, lambda _: False, reject_late=lambda _, ident: late.append(ident))
         assert await channel.ask_approval(origin, "审批", card)
         card.outcome.state = "orphaned"

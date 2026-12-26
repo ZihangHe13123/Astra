@@ -78,7 +78,7 @@ async def bind_native_inventory(sandbox) -> Callable[[], None]:
     return await active.bind_execution() if isinstance(active, NativeSandbox) else lambda: None
 
 
-async def run_owned_job(executor, policy, argv, scratch, stdin, on_output, *, authorize=None, proxy_env=None):
+async def run_owned_job(executor, policy, argv, scratch, stdin, on_output, *, authorize=None, extra_env=None):
     stop = threading.Event()
     loop = asyncio.get_running_loop()
 
@@ -97,7 +97,7 @@ async def run_owned_job(executor, policy, argv, scratch, stdin, on_output, *, au
             policy.control,
             argv,
             policy.workspace,
-            {**child_environment(scratch, Path(policy.workspace), policy.toolchain), **(proxy_env or {})},
+            {**child_environment(scratch, Path(policy.workspace), policy.toolchain), **(extra_env or {})},
             stdin=stdin,
             timeout=executor.timeout,
             cpu=executor.max_cpu_seconds,
@@ -541,7 +541,7 @@ class NativeSandbox(LocalSandbox):
 
                 proxy_socket = scratch / "api.sock"
                 proxy_env = await stack.enter_async_context(unix_proxy(permit, proxy_socket))
-            rules.write(profile(policy, scratch, notebook_ipc=checked.kind == "notebook", proxy_socket=proxy_socket))
+            rules.write(profile(policy, scratch, proxy_socket=proxy_socket))
             rules.flush()
             exit_code, stdout, stderr, expired = await run_owned_job(
                 self,
@@ -550,7 +550,7 @@ class NativeSandbox(LocalSandbox):
                 scratch,
                 source.encode() if kind == "python" else b"",
                 on_output,
-                proxy_env=proxy_env,
+                extra_env=proxy_env,
             )
             if expired:
                 return self._time_limit_result(_TimeLimitExceeded(stdout, stderr))

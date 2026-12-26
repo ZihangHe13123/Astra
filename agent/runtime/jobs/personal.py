@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 
-from agent.cli.followup_preferences import load_followups_mode, load_research_mode
+from agent.cli.followup_preferences import assistance_level, followup_disabled
 from agent.runtime.instance_lock import InstanceAlreadyRunning, InstanceLock
 
 from .delivery import MAX_AGE, THREAD_BUSY_SECONDS, JobDelivery, push_message
@@ -18,8 +18,12 @@ logger = logging.getLogger(__name__)
 def _reserve(store: JobStore, push: dict, now: float) -> tuple[str, str]:
     run_id = push["run_id"]
     with store.transaction() as db:
+        if followup_disabled(push["spec"]):
+            return "followups disabled", ""
         receipt = db.execute("SELECT * FROM personal_receipts WHERE run_id=?", (run_id,)).fetchone()
         if push["target"] == "desktop":
+            if push["spec"].get("assistance") and assistance_level() == "off":
+                return "assistance disabled", ""
             if not receipt or not receipt["written"]:
                 thread = db.execute("SELECT state FROM pushes WHERE run_id=? AND target='thread'", (run_id,)).fetchone()
                 return ("busy" if thread and thread[0] == "pending" else "not saved"), ""
@@ -86,7 +90,7 @@ async def deliver(delivery: JobDelivery, push: dict, now: float, quiet: float | 
 
     if target not in (THREAD_TARGET, "desktop"):
         return await finish("failed", "personal only")
-    if load_followups_mode() == "off" or (push["spec"].get("check") and load_research_mode() == "off"):
+    if followup_disabled(push["spec"]):
         return await finish("failed", "followups disabled")
     if not push["spec"].get("assistance") and await asyncio.to_thread(
             store.followup_closed, push["spec"]["followup_id"], run_id):

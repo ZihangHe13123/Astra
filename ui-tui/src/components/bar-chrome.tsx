@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "../terminal-label.js";
 import stringWidth from "string-width";
 import { useTheme } from "../theme-context.js";
 import type { BarAmbianceState, BarShiftState, LyraGlassState } from "../types.js";

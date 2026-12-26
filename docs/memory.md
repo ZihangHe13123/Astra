@@ -76,14 +76,17 @@ Index (`session` or `all` mode, below), and on demand when the model calls
 `memory(action="search")`. Disabling the Context Index turns off automatic
 recall. On-demand search uses the Context Index's query rules (conversational words
 dropped, short Chinese words kept whole, a relative date such as 上周 read as a
-time window) and lists up to eight current memories for all projects and the
-current one, best match first, each with its date. The default hybrid search
+time window whose records come first) and lists up to eight current memories
+for all projects and the current one, best match first, each with its date. The
+default hybrid search
 (recipe B) combines ranked word matches and local vector matches with RRF
 and a 0.75 cosine floor. When strict lookup is empty, R1 lowers the minimum
 to one matching query term. Set `ASTRA_MEMORY_SEARCH_MODE=lexical` to restore the
 earlier ordering. Both modes check each record again after Hindsight returns
 and drop invalid versions. Turning embeddings off selects lexical mode. A
 temporarily unavailable vector lane falls back to words and explains an empty result.
+Without an embedding model nothing is ever indexed: search then matches words only,
+and an empty result suggests synonyms or the other language instead of an error.
 Within one process only one simultaneous encode can acquire the encoder lock.
 The other requests use word matches for that search.
 
@@ -186,8 +189,10 @@ In the desktop app the same three choices are under Settings → 记忆整理, w
 the number of proposals waiting. The settings apply across the installation.
 If you switch from auto to review during a request, its proposals wait for your
 approval.
-Semantic recall treats ordinary English words in Chinese questions as soft terms;
-explicit literals and code identifiers still constrain matching results.
+Recall uses ordinary English words in Chinese questions only for ranking; quoted
+words and code identifiers still constrain matching results. A message that only
+asks to go on (“继续”, “进度怎么样了”) is looked up by the current task. If it also
+names a topic, that topic is the query.
 
 Hindsight is an optional extra source for search; nothing from it is added to
 a turn automatically. When it is enabled, `memory(action="search")` sends it the
@@ -239,7 +244,8 @@ of which you approve. Run it again any time.
 
 **你的数据** at the end of the memory page saves everything Astra keeps about you as one zip:
 the two core files, saved memories, conversations and their search index, scheduled jobs and
-their results, learned skills, and the files the personal thread wrote in its own folder. It
+their results, the personal thread's work items (事项) with the tasks and messages between
+sessions, what outside agents were told and answered, learned skills, and the files the personal thread wrote in its own folder. It
 never includes `.env` files (wherever they sit, the personal folder too) or other keys,
 provider connections, the WeChat login, browser logins, paired phones or settings. **清除…**
 lists what a wipe would delete and what stays, and deletes only after you type 清除: the same
@@ -250,12 +256,14 @@ The files the personal thread wrote in its folder are its work, like the files i
 and go only if you tick that box; even then any `.env` or key file among them (the same names
 an export leaves out) stays. The logins in Astra's own browser also go only if ticked. Settings, models,
 keys, the WeChat login, paired phones (remove them in Settings), the mail cache and activity
-history stay, and a Hindsight server keeps its own memories. The desktop closes every conversation and its background host
+history stay, and a Hindsight server keeps its own memories. So do the conversations Claude Code
+keeps itself (in `~/.claude`) and the project copies it worked in, and likewise the conversations
+Antigravity keeps itself and its project copies. The desktop closes every conversation and its background host
 first and reloads afterwards, and so does every paired phone. If something could not be
 deleted (say a file another program holds), the window still reloads, since the rest is gone,
 and then says what stayed and why; close that program and wipe again. In a terminal the same
 is `astra data plan`, `astra data export --out FILE.zip` and `astra data wipe --confirm 清除
-[--browser-data] [--personal-files]`; a wipe refuses while any other Astra runs, and one that
+[--browser-data] [--personal-files]`; a wipe refuses while any other Astra runs or an outside agent works, and one that
 left something lists it under `failed` and exits with status 1. In a source checkout, files tracked by git
 (such as bundled skills) are never deleted. Neither command follows a symbolic link (or a
 Windows junction) inside Astra's data folder, nor anywhere on the way to a path set elsewhere
@@ -305,7 +313,8 @@ pipeline**. Query planning, score fusion, reciprocal-rank fallback, diversity
 selection (MMR), evidence budgets, and feedback run in Astra's Python components.
 Plans that set `include_recent` use the time-anchored values
 `0.75 / rrf / 0.7 / 0` for the session and record cosine floor, fusion mode,
-alpha, and fusion threshold. Other requests use `0.60 / score / 0.8 / 0.55`.
+alpha, and fusion threshold. Other requests, and a topic next to a date, use
+`0.60 / score / 0.8 / 0.55`.
 An explicit environment override applies to its setting in both tiers. A
 request without a query vector uses reciprocal-rank fusion (RRF).
 `/context-index why` reports the strategy and actual fusion path.

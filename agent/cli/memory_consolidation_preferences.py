@@ -210,21 +210,26 @@ def allow_consolidation_egress(destination_id: str) -> str:
 
 
 def revoke_consolidation_egress() -> None:
+    from agent.cli.followup_preferences import record_consolidation_withdrawal
+
     def revoke(settings: dict[str, Any]) -> None:
+        record_consolidation_withdrawal(settings)
         settings.pop(_EGRESS, None)
 
     update_preferences(consolidation_settings_path(), revoke, keep_unreadable=True)
 
 
 def _client(selection: _Selection, destination: _Destination, *, send_guard: Callable[[], str] | None = None):
+    from agent.cli.mode_preferences import apply_reasoning_effort
     from agent.runtime.llm import LLMClient, LLMConfig
 
     entry = destination.entry
     profile = entry.profile
-    return LLMClient(LLMConfig(
+    config = LLMConfig(
         provider=profile.provider, model=entry.model_id, api_key=selection.api_key, base_url=entry.base_url,
         capabilities=profile.capabilities, follow_redirects=False, send_guard=send_guard, **profile.generation_settings(),
-    ))
+    )
+    return LLMClient(apply_reasoning_effort(config, "high"))
 
 
 def consolidation_route() -> ConsolidationRoute:

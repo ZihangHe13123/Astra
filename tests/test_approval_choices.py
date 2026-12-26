@@ -203,6 +203,25 @@ def test_always_is_offered_only_when_earned_and_is_kept_until_removed(tmp_path, 
     assert call(fresh)["error"] == "" and len(fresh_asked) == 1
 
 
+def test_always_lasts_for_the_conversation_when_the_rule_cannot_be_saved(tmp_path):
+    settings = tmp_path / "settings.json"
+    settings.write_text('{"approval_deny_rules": ["rm"],}', encoding="utf-8")
+    registry, asked, _ = registry_with(tmp_path, ["always"], rules=True, advisor=True)
+    results = []
+
+    async def remember(request_id, effective):
+        results.append((request_id, effective))
+
+    registry.grant_result_handler = remember
+    # The person allowed it, so the call runs; the next one here is not asked about again.
+    assert call(registry)["error"] == "" and call(registry, task_id="task-2")["error"] == ""
+    assert len(asked) == 1
+    assert results == [(asked[0]["request_id"], "session")]
+    assert settings.read_text(encoding="utf-8") == '{"approval_deny_rules": ["rm"],}'
+    other, other_asked, _ = registry_with(tmp_path, ["once"], rules=True, advisor=True)
+    assert call(other)["error"] == "" and len(other_asked) == 1
+
+
 def test_always_is_earned_by_five_approvals_on_two_days_with_no_refusal(tmp_path):
     inbox = ApprovalInbox(tmp_path / "approvals.db")
 

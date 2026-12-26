@@ -41,10 +41,11 @@ models:
       # Shared allowance for reasoning, visible output and tool-call JSON.
       max_tokens: 384000
 
+  # Optional presets for a server of your own: listed once the variable holds its address.
   Qwen3.6-35B-A3B:
     provider: openai-compatible
-    base_url: http://localhost:8081/v1
     base_url_env: QWEN_BASE_URL
+    optional: true
     api_key_env: ""
     context_limit: 196608
     capabilities: [tools, reasoning, vision, streaming]
@@ -60,8 +61,8 @@ models:
 
   gemma-4-12B-it:
     provider: openai-compatible
-    base_url: http://localhost:8083/v1
     base_url_env: GEMMA_BASE_URL
+    optional: true
     api_key_env: ""
     context_limit: 32768
     capabilities: [tools, vision, streaming]
@@ -195,6 +196,56 @@ models:
     generation:
       max_tokens: 131072
 
+  # Kimi — OpenAI-compatible Chat Completions on two platforms with separate keys and model IDs
+  # (checked 2026-12-23). Every model here always thinks and takes reasoning_effort low, high or max.
+  # Thinking comes back in reasoning_content and is replayed; the sampling parameters are fixed.
+  # Changing the effort mid-conversation re-reads the conversation once without the prompt cache.
+  #
+  # Kimi Code membership: https://www.kimi.com/code/docs/kimi-code/models.html. A key from the global
+  # site uses the same profiles with KIMI_BASE_URL=https://api.kimi.ai/coding/v1. K3.1 Pro has 1M context
+  # only on the Pro plan and above (403 past 256K on Plus); a model listing raises the limit set here.
+  k3.2-flash:
+    provider: openai-compatible
+    base_url: https://api.kimi.com/coding/v1
+    base_url_env: KIMI_BASE_URL
+    api_key_env: KIMI_API_KEY
+    catalog_provider: kimi-code
+    provider_label: Kimi Code
+    context_limit: 1048576
+    capabilities: [tools, reasoning, thinking-required, vision, streaming]
+    reasoning_levels: [low, high, max]
+    generation:
+      max_tokens: 131072
+
+  k3.1-pro:
+    provider: openai-compatible
+    base_url: https://api.kimi.com/coding/v1
+    base_url_env: KIMI_BASE_URL
+    api_key_env: KIMI_API_KEY
+    catalog_provider: kimi-code
+    provider_label: Kimi Code
+    context_limit: 262144
+    capabilities: [tools, reasoning, thinking-required, vision, streaming]
+    reasoning_levels: [low, high, max]
+    generation:
+      max_tokens: 131072
+
+  # Kimi open platform, billed per token: https://platform.kimi.com/docs/api/models-overview. A key from
+  # platform.kimi.ai uses MOONSHOT_BASE_URL=https://api.moonshot.ai/v1. kimi-k3.2-flash is documented but
+  # not open there yet, so it has no profile here; it appears from the model listing once it is.
+  kimi-k3.1-pro:
+    provider: openai-compatible
+    base_url: https://api.moonshot.cn/v1
+    base_url_env: MOONSHOT_BASE_URL
+    api_key_env: MOONSHOT_API_KEY
+    catalog_provider: kimi
+    provider_label: Kimi API
+    context_limit: 1048576
+    capabilities: [tools, reasoning, thinking-required, vision, streaming]
+    reasoning_levels: [low, high, max]
+    generation:
+      max_tokens: 131072
+
   # Google AI Studio — Gemini 4 family (native v1beta REST transport).
   # Unified 1M context window; synchronous output defaults to 64K tokens.
   # Sampling parameters (temperature/top_p/top_k) are deprecated on Gemini 4.
@@ -255,6 +306,32 @@ models:
   # 1M context; Astra compacts at half the window (500k) like other API models; an entry's
   # auto_compact_token_limit sets an earlier line. Thinking is adaptive (summaries shown as
   # reasoning); /effort sets output_config.effort. Sampling parameters are not sent.
+  # The 5.6 models always think, and Opus 5.6 (like Fable 5.2) needs 30-day data retention: an
+  # organization under zero data retention gets a 400 and keeps 5.5.
+  claude-opus-5-6:
+    provider: anthropic-api
+    base_url: https://api.anthropic.com/v1
+    api_key_env: CLAUDE_API_KEY
+    catalog_provider: claude-api
+    provider_label: Claude API
+    context_limit: 1000000
+    capabilities: [tools, reasoning, vision, streaming]
+    reasoning_levels: [low, medium, high, xhigh, max]
+    generation:
+      max_tokens: 128000
+
+  claude-sonnet-5-6:
+    provider: anthropic-api
+    base_url: https://api.anthropic.com/v1
+    api_key_env: CLAUDE_API_KEY
+    catalog_provider: claude-api
+    provider_label: Claude API
+    context_limit: 1000000
+    capabilities: [tools, reasoning, vision, streaming]
+    reasoning_levels: [low, medium, high, xhigh, max]
+    generation:
+      max_tokens: 128000
+
   claude-opus-5-5:
     provider: anthropic-api
     base_url: https://api.anthropic.com/v1
@@ -265,7 +342,7 @@ models:
     capabilities: [tools, reasoning, vision, streaming]
     reasoning_levels: [low, medium, high, xhigh, max]
     generation:
-      max_tokens: 64000
+      max_tokens: 128000
 
   claude-sonnet-5-5:
     provider: anthropic-api
@@ -277,7 +354,7 @@ models:
     capabilities: [tools, reasoning, vision, streaming]
     reasoning_levels: [low, medium, high, xhigh, max]
     generation:
-      max_tokens: 64000
+      max_tokens: 128000
 
   claude-haiku-5-5:
     provider: anthropic-api
@@ -289,7 +366,7 @@ models:
     capabilities: [tools, reasoning, vision, streaming]
     reasoning_levels: [low, medium, high, xhigh, max]
     generation:
-      max_tokens: 64000
+      max_tokens: 128000
 
   claude-fable-5-2:
     provider: anthropic-api
@@ -301,4 +378,4 @@ models:
     capabilities: [tools, reasoning, vision, streaming]
     reasoning_levels: [low, medium, high, xhigh, max]
     generation:
-      max_tokens: 64000
+      max_tokens: 128000

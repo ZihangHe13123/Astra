@@ -46,6 +46,10 @@ const localDefinition = {
 const settingsHome = mkdtempSync(join(tmpdir(), "astra-app-lifecycle-"));
 process.env.ASTRA_HOME = settingsHome;
 test.after(() => rmSync(settingsHome, { recursive: true, force: true }));
+const logDirectory = mkdtempSync(join(tmpdir(), "astra-app-lifecycle-logs-"));
+process.env.AGENT_LOG_DIR = logDirectory;
+// The app does not await diagnostic writes; remove at exit so a late one cannot recreate the directory.
+process.on("exit", () => rmSync(logDirectory, { recursive: true, force: true }));
 const { default: App } = await import("./app.js");
 class Input extends PassThrough { isTTY = true; setRawMode() {} ref() { return this; } unref() { return this; } }
 class Output extends Writable {

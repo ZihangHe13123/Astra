@@ -43,6 +43,10 @@ def resolved_safety_keys(paths: frozenset[Path]) -> frozenset[tuple[str, ...]]:
     return frozenset(_key(path) for path in paths)
 
 
+def is_git_metadata(logical: Path, physical: Path) -> bool:
+    return any(".git" in _key(path) for path in (logical, physical))
+
+
 def protected_kind(logical: Path, physical: Path, settings: Set[tuple[str, ...]]) -> str | None:
     names = (_key(logical), _key(physical))
     if any(parts in settings for parts in names):

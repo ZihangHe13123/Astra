@@ -61,6 +61,7 @@ def _request(context, material, memories):
 
 
 async def prepare(store, run_id, now, idle):
+    from agent.cli.followup_preferences import assistance_epoch
     from agent.cli.jobs_worker import _close_client
 
     ready = await asyncio.to_thread(_claim, store, run_id, now)
@@ -80,8 +81,16 @@ async def prepare(store, run_id, now, idle):
         request = _request(agent.context, item["material"], data.get("memories"))
         if estimate_messages_tokens(request) >= agent.context.max_prompt_tokens:
             return None
+
+        def guard() -> str:
+            if assistance_epoch() != item["epoch"] or budget_exceeded():
+                return "assistance_revoked"
+            return config.send_guard() if config.send_guard else ""
+
+        if guard():
+            return None
         # The foreground model normally has just one request slot. Leave it free for the user.
-        client = LLMClient(replace(config, max_retries=0), provider_registry=agent.llm.provider_registry)
+        client = LLMClient(replace(config, max_retries=0, send_guard=guard), provider_registry=agent.llm.provider_registry)
         try:
             with usage_context(source="job", session=f"assistance:{item['job_id']}"):
                 reply = await client.chat_limited(request, max_tokens=512, reasoning_effort="low",

@@ -9,6 +9,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from agent.runtime.process_env import inherited_environment
 from agent.sandbox.capabilities import PRIVATE_VOLUME
 from agent.sandbox.strict_files import MAX_WIRE, Snapshot, within_directory
 
@@ -64,7 +65,7 @@ def _docker_command(source: Path) -> tuple[str, dict[str, str]]:
         if candidate:
             executable = Path(candidate).resolve()
             if not within_directory(Path(candidate), source):
-                environment = {**os.environ, "PATH": os.pathsep.join(dirs)}
+                environment = {**inherited_environment(), "PATH": os.pathsep.join(dirs)}
                 if settings:
                     environment["DOCKER_CONFIG"] = str(config.resolve())
                 return str(executable), environment

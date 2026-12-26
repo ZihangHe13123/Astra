@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
@@ -441,6 +442,32 @@ def test_render_preserves_useful_previews_and_exact_visible_rows() -> None:
     assert all(len(item.description) >= 64 for item in visible)
     assert all(item.description in rendered for item in visible)
     assert "�" not in rendered
+
+
+@pytest.mark.parametrize("wiki", [False, True])
+def test_a_session_passage_leaves_the_other_sources_their_room(wiki: bool) -> None:
+    data = '{"name": "caliper", "ok": true}, ' * 12
+    text = "weekly notes about the garden " * 10 + data + "the indigo folder moved " + data
+    others = (
+        replace(row("M1", "the kitchen light needs a new switch " * 7, source="memory"), wiki_page=wiki),
+        row("A1", "drafted the quarterly travel summary " * 7, source="activity"),
+    )
+
+    def shown(terms: tuple[str, ...]) -> dict[str, str]:
+        sessions = [replace(row(slot, text), scroll=("session", 7), terms=terms) for slot in ("S1", "S2")]
+        rendered, visible = render_selection((sessions[0], *others, sessions[1]), NOW, 900)
+        assert len(rendered) <= 900
+        assert [item.slot for item in visible] == ["S1", "M1", "A1", "S2"]
+        return {item.slot: item.description for item in visible}
+
+    opening, passage = shown(()), shown(("indigo", "folder"))
+
+    assert opening.keys() == passage.keys() == {"S1", "S2", "M1", "A1"}
+    assert opening["S1"].startswith("weekly notes") and "indigo folder" not in opening["S1"]
+    assert "indigo folder" in passage["S1"] and "indigo folder" in passage["S2"]
+    for slot in ("M1", "A1"):
+        assert len(opening[slot]) < 240
+        assert len(passage[slot]) >= len(opening[slot])
 
 
 def test_render_omits_empty_rows_and_abstains_when_nothing_fits() -> None:

@@ -219,6 +219,8 @@ class ToolDef:
     # Explicit scheduling capability; network risk alone says nothing about
     # whether an operation is safe to overlap with another tool call.
     parallel_safe: bool = False
+    # Astra's own search and page reader. Another tool can take their names, so the approval records go by this.
+    public_web_read: bool = False
     # Cross-process recovery contract. ``safe`` permits re-executing an
     # interrupted (unknown) durable step; ``never`` requires manual recovery.
     # This is deliberately separate from same-process retry/idempotency.
@@ -328,6 +330,10 @@ class ToolDef:
     # Explicit opt-in for tool calls which may outlive a yielded run_code call.
     # General read risk includes interactive control and delegation tools.
     ptc_observation: bool = False
+    # A known name may still be requested through call_tool after discovery became unavailable.
+    hidden_reason: str = ""
+    # Trusted text from a successful public response, distinct from web-rule reporting.
+    public_web_text: Callable[[str], tuple[str, ...]] | None = None
 
     @property
     def discoverable(self) -> bool:
@@ -436,30 +442,48 @@ private_output_sink: contextvars.ContextVar[Callable[[str], None] | None] = cont
 )
 
 
-class _PrivateReadState:
-    """Conversation-local text returned by a potentially private, automatically admitted operation."""
+class _ReadBuffer:
+    """Keep separate return boundaries within a byte budget."""
 
-    def __init__(self) -> None:
-        self.marked = False
-        self.revision = 0
+    def __init__(self, limit: int = 65_536) -> None:
+        self._limit = limit
         self._returns: deque[bytes] = deque()
         self._bytes = 0
 
     def remember(self, text: str) -> None:
-        tail = text.encode("utf-8", errors="replace")[-65_536:]
+        tail = text.encode("utf-8", errors="replace")[-self._limit:]
         if not tail:
             return
-        self.revision += 1
         self._returns.append(tail)
         self._bytes += len(tail)
-        while self._bytes > 65_536:
+        while self._bytes > self._limit:
             oldest = self._returns.popleft()
-            trim = min(len(oldest), self._bytes - 65_536)
+            trim = min(len(oldest), self._bytes - self._limit)
             self._bytes -= trim
             if trim < len(oldest):
                 self._returns.appendleft(oldest[trim:])
 
-    def occurs_in(self, args: dict[str, Any]) -> bool:
+    def windows(self):
+        for raw in tuple(self._returns):
+            text = raw.decode("utf-8", errors="ignore")
+            yield from (text[i:i + 24] for i in range(len(text) - 23))
+
+
+class _PrivateReadState:
+    """Private reads and independently observed public text for one human turn."""
+
+    def __init__(self) -> None:
+        self.marked = False
+        self.revision = 0
+        self._private = _ReadBuffer()
+        self._public = _ReadBuffer(1_048_576)
+
+    def remember(self, text: str, *, public: bool = False) -> None:
+        if text:
+            (self._public if public else self._private).remember(text)
+            self.revision += 1
+
+    def shared(self, args: dict[str, Any]) -> set[str]:
         def strings(value: Any):
             if isinstance(value, str):
                 yield value
@@ -471,11 +495,15 @@ class _PrivateReadState:
                 for child in value:
                     yield from strings(child)
 
-        windows: set[str] = set()
-        for raw in tuple(self._returns):
-            text = raw.decode("utf-8", errors="ignore")
-            windows.update(text[i:i + 24] for i in range(len(text) - 23))
-        return any(value[i:i + 24] in windows for value in strings(args) for i in range(len(value) - 23))
+        windows = set(self._private.windows())
+        if not windows:
+            return set()
+        windows.difference_update(self._public.windows())
+        return {part for value in strings(args) for i in range(len(value) - 23)
+                if (part := value[i:i + 24]) in windows}
+
+    def occurs_in(self, args: dict[str, Any], excused: frozenset[str] = frozenset()) -> bool:
+        return bool(self.shared(args) - excused)
 
 
 class ToolRegistry:
@@ -500,6 +528,7 @@ class ToolRegistry:
         self.approval_audit_handler: ApprovalAuditHandler | None = None
         self.approval_snapshot_builder: ApprovalSnapshotBuilder | None = None
         self.local_check_counter: Callable[[str], None] | None = None
+        self.web_read_counter: Callable[[str, float, bool], None] | None = None
         # Resolved filesystem policy of the registered file tools; runtime
         # bookkeeping uses it to resolve tool-reported paths to the stable
         # identity the capture chain records (M2 review P2).
@@ -525,6 +554,7 @@ class ToolRegistry:
         # Set by an interactive backend: whether the person approved this kind of request often enough,
         # and never refused it, for the card to offer "always".
         self.rule_advisor: Callable[[str], bool] | None = None
+        self.grant_result_handler: Callable[[str, str], Awaitable[None]] | None = None
         self.hooks.on_session_end(self._clear_session_approvals)
         self.max_inline_chars = max_inline_chars or positive_int_env("TOOL_MAX_INLINE_CHARS", 12_000)
         self.max_fresh_chars = positive_int_env("TOOL_MAX_FRESH_RESULT_CHARS", 100_000)
@@ -654,6 +684,7 @@ class ToolRegistry:
         self.approval_handler = parent.approval_handler
         self.approval_snapshot_builder = parent.approval_snapshot_builder
         self.local_check_counter = parent.local_check_counter
+        self.web_read_counter = parent.web_read_counter
         self.approval_audit_handler = parent.approval_audit_handler
         # Delegates observe the parent's live switch, including revocation.
         self._approval_tier_state = parent._approval_tier_state
@@ -663,6 +694,7 @@ class ToolRegistry:
         self.approved_permission_scopes = parent.approved_permission_scopes
         self.grants = parent.grants
         self.rule_advisor = parent.rule_advisor
+        self.grant_result_handler = parent.grant_result_handler
         self.artifact_dir = parent.artifact_dir
         self.max_inline_chars = parent.max_inline_chars
         self.max_fresh_chars = parent.max_fresh_chars
@@ -670,6 +702,7 @@ class ToolRegistry:
     async def _request_approval(
         self,
         *,
+        request_id: str,
         call_id: str,
         tool: ToolDef,
         args: dict,
@@ -691,10 +724,11 @@ class ToolRegistry:
             approval_sources.append("yolo")
             return "once"
         active_call = approval_policy.current()
-        request_id = uuid.uuid4().hex
         guarded = bool(request and request.get("guard_summary"))
         descriptor = {} if guarded else self._safe_approval_descriptor(tool.approval_formatter, args)
         handler = self.approval_handler
+        if handler is None and request and request.get("kind") in {"host_execution", "browser_write", "private_web"}:
+            handler = self.interactive_guard_handler
         if handler is None and request and request.get("human_only") and (guarded or request.get("kind") == "script_ui_control"):
             handler = self.interactive_guard_handler
         if (handler is None and request and request.get("kind") in {"native_directory", "native_network"}
@@ -797,6 +831,10 @@ class ToolRegistry:
             # Carry the prepared snapshot outside the card's display and persistence contracts.
             token = _approval_snapshot.set((str(payload["request_id"]), snapshot) if snapshot is not None else None)
             try:
+                if self.approval_handler is None and payload["kind"] == "host_execution":
+                    # Only the in-process terminal needs the original text, never the audit or the broker.
+                    field = "code" if tool.name == "execute_python" else "command"
+                    payload = {**payload, "full_input": args.get(field)}
                 answer = await handler(payload)
             finally:
                 _approval_snapshot.reset(token)
@@ -1520,39 +1558,6 @@ class ToolRegistry:
             },
         }
 
-    def select_groups(self, text: str) -> set[str]:
-        """Cheap deterministic routing; the activation tool covers missed domains."""
-        lower = (text or "").lower()
-        # Python's Unicode ``\b`` treats CJK characters as word characters, so
-        # mixed-language text such as ``comfyui开的吧`` has no word boundary
-        # after ``comfyui``. Separate ASCII identifiers from adjacent non-ASCII
-        # text before applying the domain patterns. This keeps substring guards
-        # (for example, ``drawbridge`` must not match ``draw``) while routing
-        # natural Chinese prompts that contain English product/tool names.
-        lower = re.sub(
-            r"(?<=[A-Za-z0-9_])(?=[^\x00-\x7f])|(?<=[^\x00-\x7f])(?=[A-Za-z0-9_])",
-            " ",
-            lower,
-        )
-        patterns = {
-            "web": r"https?://|\b(search|web|news|latest|exa|searxng|url)\b|搜索|搜图|找图|参考图|联网|网页|新闻|最新|查资料",
-            "files": r"[a-z]:[\\/]|[/\\]|\b(file|folder|directory|path|read|write|edit)\b|文件|目录|路径|读取|写入|保存|编辑",
-            "code": r"\b(code|bug|test|python|shell|script|command|implement|debug)\b|代码|报错|测试|脚本|命令|实现|调试",
-            "git": r"\bgit\b|\b(commit|branch|merge|diff|repository|repo)\b|提交|分支|合并|仓库",
-            "memory": r"\b(memory|hindsight|recall|reflect)\b|记忆|记住|回忆|反思|工作计划|核心记忆",
-            "mail": r"\b(e-?mails?|mailbox|inbox)\b|邮件|邮箱|收件箱|发件人|来信",
-            "calendar": r"\b(calendars?|agenda|schedule|meetings?|appointments?|reminders? app|to-?dos?|deadlines?)\b"
-                        r"|日历|日程|行程|会议|开会|约会|待办|提醒事项|课表|有空",
-            "schedule": r"\b(remind(er)?s?|schedul\w*|every (day|morning|evening|night|week|hour)|daily|weekly|"
-                        r"jobs?)\b|提醒|定时|每天|每周|每晚|每早|每小时|闹钟|日程任务",
-            "skills": r"\bskills?\b|技能|学习复盘|learning review",
-            "image": r"\.(png|jpe?g|webp|gif)\b|\b(image|picture|screenshot|comfyui|draw)\b|图片|图像|截图|生图|画图",
-            "documents": r"\.(md|markdown|docx|pptx|xlsx)\b|\b(docx|pptx|xlsx|pdf|reports?|proposals?|documents?|essays?|thesis|write-?ups?)\b"
-                         r"|文档|报告|提案|论文|计划书|讲稿|导出",
-        }
-        available = set(self.groups)
-        return {group for group, pattern in patterns.items() if group in available and re.search(pattern, lower)}
-
     def describe(self) -> list[dict]:
         return [
             {
@@ -1697,6 +1702,8 @@ class ToolRegistry:
         # True once the tool's own function has been entered. A failure before
         # that point is a refusal: nothing the tool does can have happened.
         handler_started = False
+        count_web = self.web_read_counter if tool.public_web_read and self.approval_tier == "auto" else None
+        dispatched_at = time.time() if count_web else 0.0
         guarded_args: dict[str, Any] | None = None
         approved_text: str | None = None
         guard_ready = False
@@ -1844,6 +1851,7 @@ class ToolRegistry:
                 report("authorizing")
                 checked_revision = -1
                 matched = False
+                excused: frozenset[str] = frozenset()
 
                 def private_match() -> bool:
                     nonlocal checked_revision, matched
@@ -1851,7 +1859,7 @@ class ToolRegistry:
                         return False
                     if checked_revision != turn.revision:
                         checked_revision = turn.revision
-                        matched = turn.occurs_in(args)
+                        matched = turn.occurs_in(args, excused)
                         if not matched and plan is not None and plan.shell is not None:
                             matched = turn.occurs_in({"scripts": [s.text for s in plan.shell.local_scripts]})
                     return matched
@@ -1870,8 +1878,24 @@ class ToolRegistry:
                         if source == "auto_model":
                             turn.marked = True
 
+                approval_id = ""
+
+                async def remember_grant(choice: str, keys: list[str], *, rule: str, label: str) -> str:
+                    nonlocal approval_id
+                    effective = self.grants.remember(choice, keys, task_id=task_id, rule=rule, label=label, tool=name)
+                    # A policy answer can also cover the resource check on this call. Notify once per card.
+                    ident, approval_id = approval_id, ""
+                    if choice == "always" and ident and self.grant_result_handler is not None:
+                        try:
+                            await self.grant_result_handler(ident, effective)
+                        except Exception:
+                            logger.exception("standing approval outcome unavailable request_id=%s", ident)
+                    return effective
+
                 async def ask_approval(**options: Any) -> str | ApprovalError | None:
                     nonlocal approval_asked, offered_file
+                    nonlocal approval_id
+                    approval_id = uuid.uuid4().hex
                     approval_asked = True
                     if self.approval_tier == "auto":
                         from ..auto_review import direct_file_version
@@ -1885,7 +1909,7 @@ class ToolRegistry:
                                               "_review_preview": True}
                         explanation = ""
                     return await self._request_approval(
-                        call_id=call_id, tool=tool, args=args, agent_reason=explanation,
+                        request_id=approval_id, call_id=call_id, tool=tool, args=args, agent_reason=explanation,
                         task_id=task_id,
                         shell_review=permission_args.shell_review if permission_args is not None else None,
                         private_egress=private_check is not None and private_check(),
@@ -1941,6 +1965,12 @@ class ToolRegistry:
                     # Even when isolation prevents egress, a separately required review may send the candidate.
                     private_check = private_match
                     can_send = can_send or plan.context.can_reach_host_network
+                if (name == "execute_python" and private_read and plan is not None
+                        and not plan.findings.policy_effects.names_network() and (shared := turn.shared(args))):
+                    from ..shared_text import known_local_text
+
+                    # Later reads must still be checked against the original, frozen exception set.
+                    excused = await asyncio.to_thread(known_local_text, args["code"], shared, call_policy.root)
                 native_read = (plan is not None and bool(plan.context.native_policy) and not plan.context.host_elevation
                                and not plan.literal_io_only())
                 if network is not None:
@@ -1998,8 +2028,9 @@ class ToolRegistry:
                         if decision in {"task", "session", "always"}:
                             summary = ", ".join(f"{key}={value}" for key, value in
                                                 self._safe_argument_summary(self.persistence_safe_args(tool, args)).items())
-                            self.grants.remember(decision, policy_keys[:1], task_id=task_id, rule=policy_rule,
-                                                 label=f"{name}：{summary}"[:300] if summary else name, tool=name)
+                            decision = await remember_grant(
+                                decision, policy_keys[:1], rule=policy_rule,
+                                label=f"{name}：{summary}"[:300] if summary else name)
                         interactive_decision = decision
                         policy_reason = f"interactive {decision} approval"
                         report("approved", message=policy_reason)
@@ -2066,10 +2097,9 @@ class ToolRegistry:
                             permission_args if permission_args.native_elevation is not None else args,
                             permission_request, decision if tool.owns_session_grants else "once")
                         if not tool.owns_session_grants and decision in {"task", "session", "always"}:
-                            self.grants.remember(
-                                decision, granted_keys(name, permission_request), task_id=task_id,
-                                rule=rule_key(name, permission_request), label=self._grant_label(tool, permission_request),
-                                tool=name)
+                            decision = await remember_grant(
+                                decision, granted_keys(name, permission_request),
+                                rule=rule_key(name, permission_request), label=self._grant_label(tool, permission_request))
                         source = reuse.covered_by or "interactive"
                         report("approved", message=f"{source} {decision} approval")
 
@@ -2284,6 +2314,10 @@ class ToolRegistry:
                                 tool,
                             )
                         finalized = await finalize(success_result)
+                        if (self.approval_tier == "auto" and tool.public_web_text is not None
+                                and handler_started and not finalized.get("error") and isinstance(result, str)):
+                            for part in tool.public_web_text(result):
+                                turn.remember(part, public=True)
                         if private_result is not None and not finalized.get("error"):
                             finalized["_private_result"] = private_result
                         return finalized
@@ -2427,6 +2461,12 @@ class ToolRegistry:
                         logger.exception("permission finalizer failed name=%s", name)
             finally:
                 lifetime.close()
+            if count_web is not None:
+                # One count per dispatch, including denials. Internal retries do not add calls.
+                try:
+                    await asyncio.to_thread(count_web, name, dispatched_at, handler_started)
+                except Exception:
+                    logger.warning("Could not record web read count")
 
     def _shape_returned_value(
         self, name: str, tool: ToolDef, value: Any, *, duration_ms: int,

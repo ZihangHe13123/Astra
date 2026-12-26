@@ -16,19 +16,20 @@ from agent.cli import followup_preferences as prefs
 from agent.cli.search_preferences import save_selected_search_provider
 from agent.runtime.followups import suggestions
 from agent.runtime.followups.preparation import result_text
-from agent.runtime.followups.public_research import PublicResearch, query
+from agent.runtime.followups.public_research import ACTIONS, PublicResearch, query
 from agent.runtime.json_preferences import update_preferences
 from agent.runtime.memory import MemoryStore
 from agent.runtime.public_fetch import private_url_origins
 from agent.runtime.tools import web
-from test_followup_planner import NOW, Script, run_plan
+from test_followup_planner import NOW, Script, run_plan, ts
 from test_followup_research_planner import research
 from test_followup_storage import DAY, item_values
 from test_persistent_jobs_worker import Handler
 from test_proactive_assistance import claim, close_goal, deliver, home as home, propose, provider as provider, worker
 
 SEARCH = {"action": "search_web", "query": "agent harness memory RSI", "category": "science"}
-SUGGEST = {"action": "suggest", "summary": "比较两种记忆机制", "material": "可以先用同一组任务对照两种方法的召回率。", "sources": [1]}
+SUGGEST = {"action": "suggest", "summary": "比较两种记忆机制", "material": "可以先用同一组任务对照两种方法的召回率。", "missing": [],
+           "sources": [1]}
 
 
 def script_server(monkeypatch, provider, replies, on_search=None, *, final_reply=None):
@@ -43,7 +44,7 @@ def script_server(monkeypatch, provider, replies, on_search=None, *, final_reply
         reply = replies[index] if index < len(replies) else {"action": "silent"}
         provider.reply = final_reply or json.dumps(reply)
         provider.tool_rounds = 0
-        if isinstance(reply, dict) and reply["action"] in ("search_web", "web_extract"):
+        if isinstance(reply, dict) and reply["action"] in ACTIONS:
             provider.tool_rounds = index + 1
             provider.tool_call = (reply["action"], json.dumps({k: v for k, v in reply.items() if k != "action"}))
         post(handler)
@@ -80,15 +81,14 @@ def test_public_queries_survive_normalization(raw, sent):
     "https://private.test/path?a=b", "a@private.test & Letta", "./draft", "text ../private",
     "/Users/person", "C:/Users/person", ".ssh/config", "abc/private/doc", "private/.env",
     "RSI ＆ name＠example.com", "+65 2025 2026", "138 2025 2026", "2025-2026-1234", "api_key=abc",
-    "agent 138/1234/5678", "agent 138&1234?5678", "我的私聊/原话", "RSI\nharness",
+    "agent 138/1234/5678", "agent 138&1234?5678", "下周三悄悄/去医院体检", "RSI\nharness",
 ])
 def test_cleaning_cannot_turn_private_data_into_a_public_query(raw):
-    assert not query(raw, ["我的私聊原话"])
+    assert not query(raw, ["下周三悄悄去医院体检"])
 
 
 @pytest.mark.parametrize("native", [True, False])
-@pytest.mark.parametrize("second_valid", [True, False])
-def test_one_rewrite_before_reserving_web(home, provider, monkeypatch, native, second_valid):
+def test_rejected_queries_are_never_sent_and_do_not_end_the_research(home, provider, monkeypatch, native):
     if not native:
         models = home.jobs.home / "models.yaml"
         models.write_text(models.read_text().replace("capabilities: [tools]", "capabilities: []"))
@@ -96,19 +96,17 @@ def test_one_rewrite_before_reserving_web(home, provider, monkeypatch, native, s
     now = time.time()
     assert propose(home, now)["assistance"] == "ready"
     run = claim(home, now)
-    first = dict(SEARCH, query="name@example.com")
-    second = dict(SEARCH, query="MemGPT/Letta 2025–2026" if second_valid else "C:/Users/private")
-    script_server(monkeypatch, provider, [first, second, SUGGEST if second_valid else SEARCH])
+    rejected = [dict(SEARCH, query=q) for q in ("name@example.com", "C:/Users/private", "我想决定校招先投哪几家 建议")]
+    script_server(monkeypatch, provider, [*rejected, dict(SEARCH, query="MemGPT/Letta 2025–2026"), SUGGEST])
     result = worker(home, run)
-    assert len(provider.requests) == 3
-    assert "rewrite_query_once" in str(provider.requests[1]["body"]["messages"][-1])
+    assert len(provider.requests) == 5 and not result["quiet"], result["detail"]
+    assert "query_rejected" in str(provider.requests[3]["body"]["messages"][-1])
     assert bool(provider.requests[0]["body"].get("tools")) == native
     sent = [parse_qs(urlsplit(path).query)["q"][0] for path in provider.source_requests]
-    assert sent == (["MemGPT Letta 2025-2026"] if second_valid else [])
+    assert sent == ["MemGPT Letta 2025-2026"]
     with home.jobs.connect() as db:
-        assert db.execute("SELECT count(web_at) FROM assistance").fetchone()[0] == int(second_valid)
-    assert bool(result["quiet"]) != second_valid
-    assert bool(suggestions.listing(home.jobs.home)) == second_valid
+        assert db.execute("SELECT count(web_at) FROM assistance").fetchone()[0] == 1
+    assert suggestions.listing(home.jobs.home)
 
 
 @pytest.mark.parametrize("decision", ["none", "declined", "replace", "defer"])
@@ -214,57 +212,65 @@ def test_change_and_delivery_use_commit_order(home, provider, monkeypatch, order
             assert tuple(current) == ("ready", "筛选本地岗位")
 
 
-def test_two_interrupted_lookups_still_use_the_days_two_starts(home, provider, monkeypatch):
-    from agent.runtime.followups.assistance import dispatch
-    from agent.runtime.followups.opportunities import web_available
+def test_six_runs_start_in_a_day_and_the_rest_wait_for_the_next(home):
+    from agent.runtime.followups.assistance import RESEARCH_DAILY_LIMIT, dispatch, research_started
 
     prefs.set_preference("assistance-web", "on")
-    now = time.time()
-    def change_topic():
-        from test_proactive_stops import pause_only
-        pause_only(home)
+    now = ts("2026-12-04 10:00")
 
-    script_server(monkeypatch, provider, [SEARCH, SEARCH, SEARCH], change_topic)
-    for index, topic in enumerate(("Harness", "Letta", "MemGPT")):
-        msg = home.record_message("personal", f"我想了解 {topic}", at=now-600)
-        plan = Script({"help": {"goal": f"了解 {topic}", "step": f"研究 {topic} 方法", "evidence": [msg]}})
+    def started():
+        with home.jobs.connect() as db:
+            return db.execute("SELECT count(*) FROM assistance WHERE started IS NOT NULL").fetchone()[0]
+
+    def finish_started():
+        with home.jobs.transaction() as db:
+            db.execute("UPDATE assistance SET state='silent' WHERE state='preparing'")
+
+    for index in range(RESEARCH_DAILY_LIMIT + 2):
+        msg = home.record_message("personal", f"我想了解主题 {index}", at=now-600)
+        plan = Script({"help": {"goal": f"了解主题 {index}", "step": f"研究方法 {index}", "evidence": [msg]}})
         assert run_plan(home, plan, now=now+index)["assistance"] == "ready"
-        assert plan.requests[0][0]["assistance"]["public_research"] == (index < 2)
-        assert worker(home, claim(home, now+index))["quiet"]
-    assert len(provider.source_requests) == 2 and len(provider.requests) == 3
-    assert not provider.requests[-1]["body"].get("tools")
-    with home.jobs.connect() as db:
-        assert db.execute("SELECT count(web_at) FROM assistance").fetchone()[0] == 2
+        # Every run may go online. None is spent on material-only work because earlier ones searched.
+        assert plan.requests[0][0]["assistance"]["public_research"]
+        dispatch(home.jobs, now+index, paused=False)
+        finish_started()
+    assert started() == RESEARCH_DAILY_LIMIT == 6
     with home.jobs.transaction() as db:
-        db.execute("UPDATE assistance SET expires=? WHERE web_at IS NOT NULL", (now+5,))
-    dispatch(home.jobs, now+6, paused=True)
-    dispatch(home.jobs, now+7, paused=True)
+        assert db.execute("SELECT count(*) FROM assistance WHERE state='ready'").fetchone()[0] == 2
+        # A run that expires on the day it started still counts for that day.
+        db.execute("UPDATE assistance SET expires=? WHERE started IS NOT NULL", (now+20,))
+    dispatch(home.jobs, now+21, paused=False)
     with home.jobs.connect() as db:
-        assert db.execute("SELECT count(web_at) FROM assistance").fetchone()[0] == 0
-        assert db.execute("SELECT count(*) FROM assistance_events WHERE stage='web'").fetchone()[0] == 2
-        assert not web_available(db, now+7)
-        assert web_available(db, now+DAY)
+        assert not started() and research_started(db, now+21) == RESEARCH_DAILY_LIMIT
+    dispatch(home.jobs, now+DAY, paused=False)
+    finish_started()
+    dispatch(home.jobs, now+DAY+1, paused=False)
+    assert started() == 2
 
 
-def test_simultaneous_reservations_cannot_exceed_two_starts(home):
+def test_going_online_is_recorded_once_and_only_while_preparing(home):
     from agent.runtime.followups.assistance import reserve_web
 
     prefs.set_preference("assistance-web", "on")
     now = time.time()
-    for i in range(4):
-        assert propose(home, now+i, goal=f"选择方向 {i}", step=f"候选项目 {i}")["assistance"] == "ready"
+    assert propose(home, now)["assistance"] == "ready"
+    with home.jobs.connect() as db:
+        identity = db.execute("SELECT id FROM assistance").fetchone()[0]
+    assert not reserve_web(home.jobs, identity, now)
     with home.jobs.transaction() as db:
-        ids = [row[0] for row in db.execute("UPDATE assistance SET state='preparing' RETURNING id")]
-    assert len(ids) == 4
-    gate = Barrier(len(ids))
+        db.execute("UPDATE assistance SET state='preparing'")
+    gate = Barrier(4)
 
-    def reserve(identity):
+    def reserve(_):
         gate.wait(timeout=10)
         return reserve_web(home.jobs, identity, now+4)
 
-    with ThreadPoolExecutor(max_workers=len(ids)) as pool:
-        assert sum(pool.map(reserve, ids)) == 2
-    assert not any(reserve_web(home.jobs, identity, now+5) for identity in ids)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert sum(pool.map(reserve, range(4))) == 1
+    prefs.set_preference("assistance-web", "off")
+    with home.jobs.transaction() as db:
+        db.execute("UPDATE assistance SET web_at=NULL")
+    assert not reserve_web(home.jobs, identity, now+5)
 
 
 def test_request_for_a_future_public_answer_cannot_also_start_a_second_investigation(home):
@@ -386,6 +392,57 @@ def test_malformed_final_is_quiet_in_the_worker(home, provider, output):
     result = worker(home, run)
     assert (result["state"], result["detail"], result["quiet"]) == ("completed", "silent", True)
     assert not suggestions.listing(home.jobs.home) and not home.jobs.pushes(run["id"])
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize(("lost", "status"), [(1, 503), (2, 503), (1, None), (2, None)])
+def test_a_request_without_an_answer_is_asked_again_once_and_never_passes_for_silence(
+        home, provider, monkeypatch, native, lost, status):
+    """Live: the third request of a comparison failed at once and the run ended as if it had nothing to say."""
+    if not native and lost == 1:
+        pytest.skip("only the tools lane asks again")
+    if not native:
+        models = home.jobs.home / "models.yaml"
+        models.write_text(models.read_text().replace("capabilities: [tools]", "capabilities: []"))
+    prefs.set_preference("assistance-web", "on")
+    now = time.time()
+    assert propose(home, now)["assistance"] == "ready"
+    run = claim(home, now)
+    script_server(monkeypatch, provider, [SEARCH] + [SUGGEST] * 4)
+    post, seen = Handler.do_POST, []
+
+    def flaky(handler):
+        if not handler.path.endswith("/chat/completions"):
+            post(handler)
+            return
+        seen.append(len(provider.requests))
+        failing = len(provider.requests) == 1 and seen.count(1) <= lost
+        if failing and status:
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(status)
+            handler.end_headers()
+            return
+        if failing:
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            handler.wfile.write(b"data: [DONE]\n\n")
+            return
+        post(handler)
+
+    monkeypatch.setattr(Handler, "do_POST", flaky)
+    result = worker(home, run)
+    if lost == 1:
+        assert result["state"] == "completed" and result["detail"] == "suggest" and seen.count(1) == 2
+        return
+    assert result["state"] == "failed" and result["detail"] not in ("", "silent")
+    assert not suggestions.listing(home.jobs.home) and not home.jobs.pushes(run["id"])
+    if native:
+        assert seen.count(1) == 2
+        assert result["detail"] == "InternalServerError" if status else result["detail"].startswith("RequestFailed: ")
+    with home.jobs.connect() as db:
+        assert db.execute("SELECT state,reason FROM assistance").fetchone()[:] == ("silent", "failed")
 
 
 def test_only_one_standalone_json_fence_is_accepted():

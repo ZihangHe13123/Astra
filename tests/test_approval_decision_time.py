@@ -62,7 +62,8 @@ def _backend(inbox, durable_io, send, *, channel="", chat=None):
               tools=SimpleNamespace(yolo=False), agent_holder={}, active_channel=SimpleNamespace(get=lambda: channel),
               active_task_id="fixture", approval_choices=lambda card: card["choices"], await_chat_approval=await_chat_approval,
               active_channel_message=SimpleNamespace(get=lambda: ChannelMessage(
-                  channel=channel, conversation_id="fixture-peer", sender_id="fixture-peer", text="")),
+                  channel=channel, conversation_id="fixture-peer", sender_id="fixture-peer", text="",
+                  local_tools=channel == "weixin")),
               channel_manager_holder={"manager": SimpleNamespace(approver=lambda _: chat)})
     backend_functions(ns, {"request_tool_approval", "resolve_tool_approval", "reject_late_approval"})
     return ns
@@ -560,7 +561,7 @@ def _weixin_queue_backend(tmp_path, durable_io=None, before_ack=None):
     channel = _inert_approval_adapter(send)
     inbox = ApprovalInbox(tmp_path / "approvals.db")
     ns = _backend(inbox, durable_io, lambda _event: None, channel="weixin", chat=channel)
-    msg = ChannelMessage("weixin", OWNER, OWNER, "parallel")
+    msg = ChannelMessage("weixin", OWNER, OWNER, "parallel", local_tools=True)
     ns["active_channel_message"] = SimpleNamespace(get=lambda: msg)
 
     def ask(name):

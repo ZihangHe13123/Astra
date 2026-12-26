@@ -214,7 +214,43 @@ try {
   await done('twelve');
   assert.equal(written('twelve'), 'twelve');
   passed('a request scrolled out of sight is brought into view by the first press and answered by the second');
-  assert.deepEqual(await decisions(), ['once', 'deny', 'session', 'once', 'session', 'task', 'deny', 'deny', 'deny', 'once', 'once', 'deny', 'once']);
+
+  // With more waiting, the window's keys still answer the oldest approval, and only its card shows them. The later
+  // approval and the question reach the window as events: one conversation's own tools ask one after another.
+  await ask('写入 thirteen');
+  // Numbered between two of the runtime's own events, so that the window takes them and none of the real ones is skipped.
+  let extra = 0;
+  const arrives = async event => { const current = await state(); extra += 0.1; await app.evaluate(({ BrowserWindow }, item) => { BrowserWindow.getAllWindows()[0].webContents.send('astra:events', [item]); }, { runtime: current.id, revision: current.revision + extra, event }); };
+  await arrives({ type: 'tool_approval_request', request_id: 'later', tool_name: 'write_file', arguments: { path: join(workspace, 'later.txt'), content: 'later' }, choices: ['once', 'deny'] });
+  await arrives({ type: 'user_question_request', request_id: 'asked', questions: [{ id: 'day', question: '哪一天？', multi_select: false, options: [{ label: '周一' }, { label: '周二' }] }] });
+  await expect(card).toHaveCount(2);
+  await expect(page.locator('[data-question-id="asked"]')).toBeVisible();
+  const chord = command === 'Meta' ? '⌘ Enter' : 'Ctrl Enter';
+  await expect(card.first().locator('.approval-keys')).toContainText(chord);
+  await expect(card.last().locator('.approval-keys')).not.toContainText(chord);
+  // Answering the question is not answering the approval: none of its parts passes the keys on.
+  const form = page.locator('[data-question-id="asked"]');
+  const before = await decisions();
+  for (const part of [form.getByRole('button', { name: '发送答复' }), form.getByRole('button').last(), form.getByRole('textbox'), form.getByRole('radio').first()]) {
+    for (const keys of ['Enter', 'Shift+Enter', 'Backspace']) {
+      await card.first().scrollIntoViewIfNeeded();
+      await part.evaluate(element => element.focus({ preventScroll: true })); await expect(part).toBeFocused();
+      await page.keyboard.press(`${command}+${keys}`);
+      await page.waitForTimeout(60);
+      assert.deepEqual(await decisions(), before); assert.equal(written('thirteen'), null);
+      if (!await form.count() || await form.getByRole('button', { name: '发送答复' }).isDisabled()) throw new Error('the key answered the question');
+    }
+  }
+  passed('a key pressed on a question, on its buttons or in its empty field, never answers the approval');
+  await card.first().scrollIntoViewIfNeeded();
+  await composer.click(); await page.keyboard.press(`${command}+Enter`);
+  await expect.poll(() => written('thirteen')).toBe('thirteen');
+  await expect(page.locator('[data-approval-id="later"]')).toHaveCount(1);
+  await arrives({ type: 'approval_resolved', request_id: 'later', decision: 'deny' });
+  await arrives({ type: 'user_question_resolved', request_id: 'asked' });
+  await done('thirteen');
+  passed('with a later approval and a question waiting too, the keys answer the oldest approval');
+  assert.deepEqual(await decisions(), ['once', 'deny', 'session', 'once', 'session', 'task', 'deny', 'deny', 'deny', 'once', 'once', 'deny', 'once', 'once', 'deny']);
   assert.deepEqual(errors, []); assert.deepEqual(externalRequests, []);
 } catch (error) {
   failure = error; console.error(error);

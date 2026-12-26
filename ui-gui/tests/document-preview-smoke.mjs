@@ -21,6 +21,8 @@ try {
  const page=await app.firstWindow();const errors=[];page.on('pageerror',error=>errors.push(error.message));page.on('console',message=>{if(message.type()==='error')console.error('RENDERER',message.text());});
  await page.getByRole('textbox',{name:'消息'}).waitFor();
  await page.getByRole('button',{name:'连接或选择模型',exact:true}).click();await page.getByRole('dialog').waitFor();await page.keyboard.press('Escape');
+ // That button opened a new conversation. The files panel starts empty for each one, so a file chosen before it is ready is closed again.
+ await page.getByText('就绪',{exact:true}).waitFor();
  await page.getByRole('button',{name:'执行详情',exact:true}).click();await page.getByRole('tab',{name:'文件',exact:true}).click();
  const choose=async path=>{await app.evaluate(({dialog},target)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[target]});},path);await page.getByRole('button',{name:'选择文件预览'}).click();};
  const back=async()=>{await page.getByRole('button',{name:'← 返回',exact:true}).click();};

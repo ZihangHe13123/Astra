@@ -88,9 +88,10 @@ def test_scope_status_and_validity_match_sql(archive):
     midnight = datetime.fromisoformat("2026-12-01T00:00:00+08:00").timestamp()
     assert "today" not in {r.identity for r in compare(archive, replace(plan, cutoff=midnight)).relevance}
     stamp = datetime.fromisoformat(BEFORE).timestamp()
-    assert {r.identity for r in compare(archive, replace(plan, time_start=stamp, time_end=stamp+1)).relevance} == {
+    bounded = replace(plan, window_only=True)
+    assert {r.identity for r in compare(archive, replace(bounded, time_start=stamp, time_end=stamp+1)).relevance} == {
         "project", "verified", "today"}
-    assert all(r.timestamp < stamp for r in compare(archive, replace(plan, time_end=stamp)).relevance)
+    assert all(r.timestamp < stamp for r in compare(archive, replace(bounded, time_end=stamp)).relevance)
 
 
 @pytest.mark.parametrize("idf", [False, True])

@@ -1,6 +1,7 @@
 import type { LocalModeDefinition } from "../types.js";
 import React, { useEffect, useRef, useState, forwardRef, useImperativeHandle } from "react";
-import { Text, Box, useInput } from "ink";
+import { Box, useInput } from "ink";
+import { Text } from "../terminal-label.js";
 import stringWidth from "string-width";
 import {escapeApprovalDisplayText} from "@astra/ui-core/approval-display";
 import { graphemeBoundary } from "../grapheme-editing.js";

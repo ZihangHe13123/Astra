@@ -1,4 +1,5 @@
 /** When to tell the person, with a system notification, that Astra needs them or has something for them. */
+import { PERSONAL_NAME } from "../bridge.js";
 
 export type AttentionNotice = { title: string; body: string; runtime?: string; personalResult?: string; /** Waiting for an answer: a phone hears it at once. */ urgent?: boolean };
 type Event = { type?: string; [key: string]: unknown };
@@ -39,13 +40,15 @@ export class Attention {
     return undefined;
   }
 
-  /** The personal thread heard back from a conversation it handed work to: done, or not done. A question
+  /** The personal thread heard back from a conversation it handed work to: a result, not done, or stopped on
+   * the way. A result is that conversation's own word; the thread checks it and says so in its reply. A question
    * back is the thread's to answer or to put to the person, so it rings only if the thread asks. */
   handedBack(runtime: string, event: Event): AttentionNotice | undefined {
     if (event.type !== "peer_message" || event.direction !== "in" || this.options.focused()) return undefined;
     const peer = clip(event.peer, "一个对话");
-    if (event.state === "completed") return { title: `个人对话：${peer}做完了`, body: clip(event.text, "结果在个人对话里"), runtime };
-    if (event.state === "failed" || event.state === "rejected") return { title: `个人对话：${peer}没做成`, body: clip(event.text, "原因在个人对话里"), runtime };
+    if (event.state === "completed") return { title: `${PERSONAL_NAME}：${peer}交回了结果`, body: clip(event.text, `打开和 ${PERSONAL_NAME} 的对话查看结果`), runtime };
+    if (event.note === "stopped") return { title: `${PERSONAL_NAME}：${peer}没做完，停下了`, body: clip(event.text, `打开和 ${PERSONAL_NAME} 的对话查看原因`), runtime };
+    if (event.state === "failed" || event.state === "rejected") return { title: `${PERSONAL_NAME}：${peer}没做成`, body: clip(event.text, `打开和 ${PERSONAL_NAME} 的对话查看原因`), runtime };
     return undefined;
   }
 
@@ -55,7 +58,7 @@ export class Attention {
     if (event.type !== "job_notification") return undefined;
     if (event.personal_result) {
       if (typeof event.run_id !== "string" || !/^[0-9a-f]{32}$/.test(event.run_id)) return undefined;
-      return { title: "个人对话有新进展", body: "打开 Astra 查看", personalResult: event.run_id };
+      return { title: `${PERSONAL_NAME} 有新进展`, body: "打开 Astra 查看", personalResult: event.run_id };
     }
     return { title: clip(event.title, "定时任务"), body: clip(event.body, "结果在定时任务收件箱里") };
   }

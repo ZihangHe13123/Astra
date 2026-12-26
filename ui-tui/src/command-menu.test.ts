@@ -90,15 +90,15 @@ assert.deepEqual(
 
 assert.deepEqual(
   slashCommandSuggestions("/persona").map((item) => item.command),
-  ["lyra"],
+  ["lyra", "lyra-chief"],
 );
 assert.deepEqual(
   slashCommandSuggestions("/persona ").map((item) => item.command),
-  ["lyra"],
+  ["lyra", "lyra-chief"],
 );
 assert.deepEqual(
   slashCommandSuggestions("/persona ly").map((item) => item.command),
-  ["lyra"],
+  ["lyra", "lyra-chief"],
 );
 assert.equal(completeSlashCommand("/persona ly", 0), "/persona lyra");
 assert.deepEqual(slashCommandSuggestions("/persona unknown"), []);
@@ -106,7 +106,7 @@ assert.deepEqual(slashCommandSuggestions("/persona unknown"), []);
 // Fuzzy search still works without a prefix.
 assert.deepEqual(
   slashCommandSuggestions("/persona yra").map((item) => item.command),
-  ["lyra"],
+  ["lyra", "lyra-chief"],
 );
 
 // Dynamic personas from the backend override the hardcoded fallback.
@@ -236,6 +236,14 @@ assert.deepEqual(
   ["on", "off", "status"],
 );
 assert.equal(completeSlashCommand("/vision-tiles of", 0), "/vision-tiles off");
+assert.deepEqual(slashCommandSuggestions("/agents ").map((item) => item.command), ["cc on", "cc off", "cc model",
+  "antigravity on", "antigravity off", "antigravity model"]);
+assert.deepEqual(resolveSlashCommandSubmission("/agents cc of", 0), { kind: "submit", value: "/agents cc off" });
+assert.equal(completeSlashCommand("/agents cc m", 0), "/agents cc model ");
+assert.deepEqual(resolveSlashCommandSubmission("/agents cc model", 0), { kind: "none" }); // Requires a name.
+assert.deepEqual(resolveSlashCommandSubmission("/agents antigravity of", 0), { kind: "submit", value: "/agents antigravity off" });
+assert.equal(completeSlashCommand("/agents a", 0), "/agents antigravity on");
+assert.deepEqual(resolveSlashCommandSubmission("/agents antigravity model", 0), { kind: "none" });
 assert.ok(slashCommandSuggestions("/").some((item) => item.command === "/context-index"));
 assert.deepEqual(
   slashCommandSuggestions("/context-index ").map((item) => item.command),
@@ -463,3 +471,10 @@ assert.deepEqual(slashCommandSuggestions("/voice ", [], [], voiceContext).map((i
 ]);
 assert.deepEqual(slashCommandSuggestions("/voice use 深", [], [], voiceContext).map((item) => item.submitValue), ["/voice use 深夜温柔"]);
 assert.deepEqual(slashCommandSuggestions("/voice s", [], [], {}).map((item) => item.command), ["stop"]);
+
+// Approval settings come from the shared catalog, including the optional parts of what a review sends.
+assert.deepEqual(slashCommandSuggestions("/approval ").slice(0, 4).map((item) => item.command), ["manual", "auto", "yolo", "status"]);
+assert.deepEqual(slashCommandSuggestions("/approval review status auto").map((item) => item.command),
+  ["review status auto", "review status auto long", "review status auto handoff"]);
+assert.deepEqual(resolveSlashCommandSubmission("/approval review status auto h", 0), { kind: "submit", value: "/approval review status auto handoff" });
+assert.deepEqual(resolveSlashCommandSubmission("/approval review status auto", 0), { kind: "submit", value: "/approval review status auto" });

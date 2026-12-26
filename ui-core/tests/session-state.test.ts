@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { initialSession, projectEvent } from "../src/session-state.js";
+import { initialSession, projectEvent, restoredTools } from "../src/session-state.js";
 import { createBackendEventReceiver, EventDeliveryState } from "../src/backend-protocol.js";
 import { workingProgress } from "../src/working-memory.js";
 import type { PyEvent } from "../src/types.js";
@@ -129,6 +129,21 @@ test('a timed-out approval closes only its own card and displays the timeout', (
   assert.match(state.messages.at(-1)?.content ?? '', /等待回复超时/);
 });
 
+test("a standing rule failure reports session scope without disturbing a later approval", () => {
+  let state = projectEvent(initialSession("a"), {type:"tool_approval_request", request_id:"other"});
+  state = projectEvent(state, {type:"approval_grant_result", request_id:"first", effective:"session",
+    message:"未能保存，仅本会话有效。"});
+  assert.deepEqual(state.approvals.map(card => card.request_id), ["other"]);
+  assert.equal(state.messages.at(-1)?.role, "system");
+  assert.match(state.messages.at(-1)?.content ?? "", /仅本会话/);
+  const saved = projectEvent(state, {type:"approval_grant_result", request_id:"later", effective:"always", message:""});
+  assert.deepEqual(saved.messages, state.messages);
+  const next = projectEvent(state, {type:"session_info", name:"another", messages:0});
+  const late = projectEvent(next, {type:"approval_grant_result", request_id:"first", session_id:"prior", effective:"session",
+    message:"上一会话的消息"});
+  assert.deepEqual(late.messages, next.messages);
+});
+
 test('rejected controls retire stale approvals but retain a correctable question', () => {
   let state = projectEvent(initialSession('a'), {type:'tool_approval_request',request_id:'p'});
   state = projectEvent(state, {type:'approval_response_rejected',request_id:'p',reason:'Expired'});
@@ -225,7 +240,7 @@ test("another Astra session's message is a notice, never the user's words", () =
   let state = projectEvent(initialSession("a"), { type: "peer_message", direction: "in", peer: "跑测试", task_id: "mac:t-1", state: "completed", text: "2 failures" });
   state = projectEvent(state, { type: "peer_message", direction: "out", peer: "跑测试", task_id: "mac:t-2", state: "submitted", text: "Run lint" });
   assert.deepEqual(state.messages.map(m => [m.role, m.content]), [
-    ["system", "来自 跑测试（completed）：2 failures"], ["system", "发给 跑测试（submitted）：Run lint"]]);
+    ["system", "来自 跑测试（交回结果）：2 failures"], ["system", "发给 跑测试（新任务）：Run lint"]]);
   state = projectEvent(state, { type: "history", session_id: "s", messages: [{ role: "system", content: "PEER ← 跑测试 · submitted · mac:t-3\nHi" }] });
   assert.equal(state.messages[0].role, "system");
 });
@@ -346,8 +361,18 @@ test("a job's result joins the personal thread as Astra's message, the way histo
   assert.deepEqual(state.messages.map(m => [m.role, m.content]), [["assistant", "好的"], ["assistant", "【定时任务：AI 晚报】\n三条新闻"]]);
   assert.equal(state.busy, false);
   // Reloaded, the thread shows the same words: the backend stored them as an assistant message.
-  const reloaded = projectEvent(state, { type: "history", session_id: "personal", messages: [{ role: "assistant", content: "【定时任务：AI 晚报】\n三条新闻" }] });
+  const reloaded = projectEvent(state, { type: "history", session_id: "personal", messages: [{ role: "assistant", content: "【定时任务：AI 晚报】\n三条新闻", run_id: "r" }] });
   assert.equal(reloaded.messages.at(-1)?.content, state.messages.at(-1)?.content);
+  // Live or reloaded, the result names the run it came from, and only the result does.
+  assert.deepEqual([state, reloaded].map(s => s.messages.map(m => m.run_id)), [[undefined, "r"], ["r"]]);
+});
+
+test("a run that is only read shows its tools as an opened conversation does", () => {
+  const results = [{ type: "tool_result", name: "read_file", output: "x", after_message: "m:0" }, { type: "tool_result", name: "web_search", error: "refused", call_id: "c" }];
+  const opened = projectEvent(initialSession("a"), { type: "history", session_id: "a", messages: [], tool_results: results });
+  assert.deepEqual(restoredTools(results, opened.revision), opened.tools);
+  assert.deepEqual(opened.tools.map(t => [t.status, t.call_id, t.after_message]), [["completed", "history-tool:0", "m:0"], ["failed", "c", undefined]]);
+  assert.deepEqual(restoredTools(undefined, 0), []);
 });
 
 // One backend connection as the clients receive it: live frames carry a sequence, and a skipped
@@ -642,4 +667,12 @@ test("only a complete live move envelope and one explicit single-choice project 
     {...card, questions: [{...q, options: [{label:"A",move_to:"/one"}, {label:"B",move_to:"/two"}]}]},
     {...card, replayed:true}, card, move]) receiver(JSON.stringify(event));
   assert.deepEqual(received, [card, move]);
+});
+
+test("a line about another session's task says a result was handed in, not that it holds, and tells stopped from asking", () => {
+  const line = (event: object) => projectEvent(initialSession("peer"), { type: "peer_message", direction: "in", peer: "修测试", task_id: "t", text: "x", ...event }).messages.at(-1)!.content;
+  assert.equal(line({ state: "completed" }), "来自 修测试（交回结果）：x");
+  assert.equal(line({ state: "input-required" }), "来自 修测试（有问题要问）：x");
+  assert.equal(line({ state: "input-required", note: "stopped" }), "来自 修测试（没做完，停下了）：x");
+  assert.equal(line({ state: "accepted", direction: "out" }), "发给 修测试（核对过了）：x");
 });

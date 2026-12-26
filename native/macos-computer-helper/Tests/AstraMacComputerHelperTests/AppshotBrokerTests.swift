@@ -598,38 +598,64 @@ extension AppshotBrokerTests {
   let process = Process()
   let input = Pipe(), output = Pipe()
   var decoder = AppshotFrameDecoder()
-  init(path: String, startupDelay: TimeInterval = 0) throws {
+  // The child reports that its script is running before it connects, and connects only once it
+  // has a message to send: the broker drops a client that stays unauthenticated for 2 s.
+  static let script = """
+    import socket, sys
+    out = sys.stdout.buffer
+    out.write(b"ready\\n")
+    out.flush()
+    broker = None
+    for line in sys.stdin:
+        if broker is None:
+            broker = socket.socket(socket.AF_UNIX)
+            broker.connect(sys.argv[1] + "/broker.sock")
+            replies = broker.makefile("rb")
+        broker.sendall(line.encode())
+        out.write(replies.readline())
+        out.flush()
+    """
+  init(path: String) throws {
     process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-    process.arguments = [
-      "-u", "-c",
-      "import socket,sys,time; time.sleep(float(sys.argv[2])); s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]+'/broker.sock'); f=s.makefile('rb'); [(s.sendall(line.encode()), sys.stdout.buffer.write(f.readline()), sys.stdout.buffer.flush()) for line in sys.stdin]",
-      path, String(startupDelay),
-    ]
+    process.arguments = ["-u", "-c", Self.script, path]
     process.standardInput = input
     process.standardOutput = output
     try process.run()
     #expect(fcntl(output.fileHandleForReading.fileDescriptor, F_SETFL, O_NONBLOCK) == 0)
   }
+  /// Waits for the child's own signal that its interpreter runs, or for its exit. The first
+  /// launch of the system Python on a fresh CI machine has taken over 4 s (the next one usually
+  /// 0.1 s), so no exchange limit may include it. The 60 s only keep a hung child from hanging
+  /// the suite.
+  func waitUntilReady() async throws {
+    var received = Data()
+    try await readOutput("startup", limit: 60) { data -> Void? in
+      received.append(data)
+      return received == Data("ready\n".utf8) ? () : nil
+    }
+  }
   func exchange(_ message: AppshotMessage) async throws -> AppshotMessage {
     try input.fileHandleForWriting.write(contentsOf: message.encodeFrame())
+    return try await readOutput("exchange", limit: 5) { try decoder.feed($0).first }
+  }
+  private func readOutput<Result>(
+    _ operation: String, limit: Int, _ parse: (Data) throws -> Result?
+  ) async throws -> Result {
     var diagnostics = BrokerReadDiagnostics()
-    // This includes launching the real interpreter. Keep a bounded elapsed
-    // deadline without confusing cold startup with the disconnect under test.
     let clock = ContinuousClock()
-    let deadline = clock.now.advanced(by: .seconds(5))
+    let deadline = clock.now.advanced(by: .seconds(limit))
     while clock.now < deadline {
       var buffer = [UInt8](repeating: 0, count: 65536)
       let count = read(output.fileHandleForReading.fileDescriptor, &buffer, buffer.count)
       diagnostics.record(count, error: errno)
-      if count > 0, let message = try decoder.feed(Data(buffer.prefix(count))).first {
-        return message
-      }
+      if count > 0, let result = try parse(Data(buffer.prefix(count))) { return result }
       if count <= 0 && !process.isRunning { break }
       try await Task.sleep(nanoseconds: 5_000_000)
     }
     let childState = process.isRunning ? "running" : "exited(\(process.terminationStatus))"
     throw BrokerTestFailure(
-      description: "child exchange did not complete within 5s: \(diagnostics) child=\(childState)")
+      description:
+        "child \(operation) did not complete (limit \(limit)s): \(diagnostics) child=\(childState)")
   }
   func terminate() {
     if process.isRunning {
@@ -685,10 +711,9 @@ extension AppshotBrokerTests {
             canAccept: true)))
       _ = try await other.receive()
       stage = "recipient child startup and identity"
-      // Cold interpreter startup may exceed the old 100 x 5 ms poll loop.
-      // Reproduce that delay independently of the host's current load.
-      let recipient = try BrokerChildClient(path: path, startupDelay: 1)
+      let recipient = try BrokerChildClient(path: path)
       defer { recipient.terminate() }
+      try await recipient.waitUntilReady()
       let identity = try #require(
         AppshotSystemProcesses().identity(pid: recipient.process.processIdentifier))
       stage = "recipient child hello"

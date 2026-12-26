@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { dayLabel, groupByDay, jobModelOptions, jobState, resultLabel, resultText, sourceLabel, targetsLabel, timeLabel, type InboxRow, type JobRow }
+import { approvalLabel, dayLabel, groupByDay, jobModelOptions, jobState, resultLabel, resultText, sourceLabel, targetsLabel, timeLabel, type InboxRow, type JobRow }
   from "../src/renderer/jobs-view.js";
 
 const noon = new Date(2026, 9, 26, 12, 0).getTime();
@@ -35,10 +35,17 @@ test("results say what happened and where they went", () => {
   assert.equal(resultLabel(row({ state: "failed", detail: "provider_error" })), "没能完成");
   assert.equal(resultText(row({ state: "failed", detail: "provider_error" })), "provider_error");
   assert.equal(targetsLabel(["desktop", "weixin"]), "发到桌面和手机、微信");
-  assert.equal(targetsLabel(["thread", "desktop"]), "发到个人对话、桌面和手机");
+  assert.equal(targetsLabel(["thread", "desktop"]), "发到和 Lyra 的对话、桌面和手机");
   assert.equal(targetsLabel([]), "不另外推送");
   assert.equal(sourceLabel("weixin"), "微信");
   assert.equal(sourceLabel(""), "对话");
+});
+
+test("only a confirmed standing rule is shown as saved", () => {
+  assert.match(approvalLabel({decision:"always", grant_scope:"session"}), /未保存.*仅本会话/);
+  assert.match(approvalLabel({decision:"always", grant_scope:"always"}), /已保存/);
+  assert.match(approvalLabel({decision:"always"}), /保存结果未知/);
+  assert.equal(approvalLabel({decision:"once"}), "已批准");
 });
 
 test("activity groups by day, newest first", () => {

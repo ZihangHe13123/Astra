@@ -1,13 +1,18 @@
 import asyncio
 import base64
 import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from agent.runtime.tools.code import register_code_tools
 from agent.runtime.tools.registry import ToolRegistry
+from agent.sandbox import local, native_linux, wsl
 from agent.sandbox.docker import DockerSandbox
-from agent.sandbox.local import LocalSandbox
+from agent.sandbox.local import LocalSandbox, SandboxError
+
+# Taken before the shared fixture replaces it with a fixed answer.
+_read_registration = wsl.registered_distributions.__wrapped__
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="native Bash integration")
@@ -117,7 +122,131 @@ def test_posix_shell_executes_with_native_bash(monkeypatch):
     assert result["environment"] == "posix"
 
 
+@pytest.fixture
+def no_wsl(monkeypatch):
+    monkeypatch.setattr(wsl, "registered_distributions", lambda: ())
+
+
+@pytest.mark.parametrize("configured", ["", "AGENT_WSL_DISTRO"])
+def test_linux_style_commands_stay_in_windows_without_a_distribution(monkeypatch, no_wsl, configured):
+    # A configured name does not show that the distribution is installed.
+    if configured:
+        monkeypatch.setenv(configured, "Ubuntu")
+    monkeypatch.setattr("agent.sandbox.local.sys.platform", "win32")
+
+    for command in ("ls -la", "mkdir notes", "cat a.txt | grep x", "dir > /dev/null", "type /tmp/a", "bash run.sh"):
+        assert LocalSandbox.resolve_shell_environment(command) == "windows"
+    assert LocalSandbox.resolve_shell_environment("ls", "windows") == "windows"
+    with pytest.raises(ValueError, match="environment='windows'"):
+        LocalSandbox.resolve_shell_environment("ls", "wsl")
+
+
+def test_a_command_without_wsl_starts_cmd_and_never_wsl(tmp_path, monkeypatch, no_wsl):
+    started = []
+
+    class Started(Exception):
+        pass
+
+    async def shell(command, **kwargs):
+        started.append(command)
+        raise Started
+
+    async def program(*args, **kwargs):
+        raise AssertionError(f"started {args[0]} instead of the Windows shell")
+
+    sandbox = LocalSandbox(workdir=str(tmp_path))
+    monkeypatch.setattr(local, "sys", SimpleNamespace(platform="win32", executable=sys.executable))
+    monkeypatch.setattr(local.asyncio, "create_subprocess_shell", shell)
+    monkeypatch.setattr(local.asyncio, "create_subprocess_exec", program)
+    with pytest.raises(Started):
+        asyncio.run(sandbox.execute_shell("mkdir notes"))
+    assert started == ["mkdir notes"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs cmd.exe")
+def test_mkdir_works_on_windows_without_wsl(tmp_path, no_wsl):
+    result = asyncio.run(LocalSandbox(workdir=str(tmp_path)).execute_shell("mkdir notes"))
+    assert result["exit_code"] == 0 and result["environment"] == "windows"
+    assert (tmp_path / "notes").is_dir()
+
+
+def test_everything_else_that_needs_wsl_says_so_without_starting_it(tmp_path, monkeypatch, no_wsl):
+    from agent.runtime.tools import image, web
+
+    for name in ("BROWSER_EXTRACT_ARGV", "BROWSER_EXTRACT_CMD", "WSL_EXTRACT_CMD"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setattr("agent.sandbox.local.sys.platform", "win32")
+    monkeypatch.setattr("subprocess.run", lambda *a, **k: pytest.fail("started a process"))
+    monkeypatch.setattr("subprocess.check_output", lambda *a, **k: pytest.fail("started a process"))
+
+    with pytest.raises(SandboxError, match="no usable Linux distribution"):
+        LocalSandbox._persistent_bash_args()
+    with pytest.raises(ValueError, match="Use a Windows path"):
+        image._resolve_image_path("/home/me/photo.png", tmp_path)
+    with pytest.raises(ValueError, match="none is installed"):
+        native_linux.selected_distro()
+    page = asyncio.run(web.create_browser_extract_fn()("https://example.com"))
+    ready, reason = asyncio.run(web.create_browser_status_fn()())
+    assert "No browser extractor is set up" in page and not ready and "WSL" in reason
+
+
+@pytest.mark.parametrize(("entries", "default", "expected"), [
+    ({}, None, ()),
+    ({"{a}": "Ubuntu"}, "{A}", ("Ubuntu",)),
+    ({"{a}": "Ubuntu", "{b}": "Debian"}, "{b}", ("Debian", "Ubuntu")),
+    # Docker Desktop alone gives no Bash; next to a real one it must not win as the default.
+    ({"{a}": "docker-desktop", "{b}": "docker-desktop-data"}, "{a}", ()),
+    ({"{a}": "docker-desktop", "{b}": "Ubuntu-24.04"}, "{a}", ("Ubuntu-24.04",)),
+    ({"{a}": None, "{b}": "Debian"}, None, ("Debian",)),
+])
+def test_the_registration_names_the_usable_distributions(monkeypatch, entries, default, expected):
+    class Key:
+        def __init__(self, values=None):
+            self.values = values
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+    root = Key()
+
+    def open_key(parent, name):
+        if parent == "user":
+            if not entries:
+                raise FileNotFoundError(name)
+            return root
+        return Key({"DistributionName": entries[name]})
+
+    def query(key, name):
+        value = default if key is root else key.values[name]
+        if value is None:
+            raise FileNotFoundError(name)
+        return value, 1
+
+    registry = ModuleType("winreg")
+    vars(registry).update(
+        HKEY_CURRENT_USER="user", OpenKey=open_key, QueryValueEx=query,
+        EnumKey=lambda key, index: list(entries)[index], QueryInfoKey=lambda key: (len(entries), 0, 0),
+    )
+    monkeypatch.setitem(sys.modules, "winreg", registry)
+    monkeypatch.setattr(wsl, "sys", SimpleNamespace(platform="win32"))
+    assert _read_registration() == expected
+
+
+@pytest.mark.parametrize(("configured", "expected"), [("", "Debian"), ("ubuntu", "Ubuntu"), ("Missing", None)])
+def test_a_configured_name_counts_only_when_it_is_installed(monkeypatch, configured, expected):
+    monkeypatch.setattr(wsl, "registered_distributions", lambda: ("Debian", "Ubuntu"))
+    monkeypatch.setenv("AGENT_WSL_DISTRO", configured)
+    assert wsl.wsl_distribution() == expected
+    if expected:
+        assert LocalSandbox._wsl_args("ls")[:4] == ["wsl.exe", "-d", expected, "--"]
+
+
 def test_wsl_args_use_configured_distro(monkeypatch):
+    monkeypatch.setattr(wsl, "registered_distributions", lambda: ("Debian", "Ubuntu-24.04"))
     monkeypatch.setenv("AGENT_WSL_DISTRO", "Ubuntu-24.04")
 
     encoded = base64.b64encode("ls /home".encode("utf-8")).decode("ascii")

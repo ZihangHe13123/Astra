@@ -40,6 +40,7 @@ def test_specific_unseen_reasons_replace_generic_advice_and_keep_recovery(tmp_pa
 
 def test_private_egress_denial_keeps_no_retry_and_manual_recovery():
     text = auto_authorization.denial_text("private_egress", {}, 1)
+    assert "连续 24 字" in text and "脚本" in text and "注释" in text
     assert "不要再试同样的外发" in text
     assert "请用户自己操作" in text and "/approval manual" in text and "/approval auto" in text
 

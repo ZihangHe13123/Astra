@@ -19,15 +19,17 @@ from agent.runtime.context_index.vector_indexer import rebuild
 
 NOW = datetime.fromisoformat("2026-11-30T09:00:00+08:00")
 DEFAULT_QUERY = "ranking"
-TIME_QUERY = "today ranking"
+DATED_TOPIC_QUERY = "today ranking"
+TIME_QUERY = "刚才的 ranking"
 DEFAULT = RetrievalConfig("default", 0.60, "score", 0.8, 0.55)
 TIME = RetrievalConfig("time_anchored", 0.75, "rrf", 0.7, 0.0)
 
 
-def test_retrieval_tier_uses_include_recent_without_changing_environment():
+def test_retrieval_tier_follows_the_plan_without_changing_environment():
     before = dict(os.environ)
     assert resolve_retrieval_config(None, os.environ) == DEFAULT
-    for text, expected in ((DEFAULT_QUERY, DEFAULT), (TIME_QUERY, TIME), ("接着刚才那个做", TIME), ("刚才的报错", TIME)):
+    for text, expected in ((DEFAULT_QUERY, DEFAULT), (DATED_TOPIC_QUERY, DEFAULT), (TIME_QUERY, TIME),
+                           ("昨天我们聊了什么", TIME), ("接着刚才那个做", TIME), ("刚才的报错", TIME)):
         assert resolve_retrieval_config(plan_query(text, NOW), os.environ) == expected
     assert dict(os.environ) == before
 
@@ -116,7 +118,7 @@ def warm_archive(tmp_path, monkeypatch, unhurried_context_readers):
     return archive
 
 
-@pytest.mark.parametrize(("text", "config"), [(DEFAULT_QUERY, DEFAULT), (TIME_QUERY, TIME)])
+@pytest.mark.parametrize(("text", "config"), [(DEFAULT_QUERY, DEFAULT), (DATED_TOPIC_QUERY, DEFAULT), (TIME_QUERY, TIME)])
 @pytest.mark.parametrize("warm", [True, False])
 def test_all_mode_uses_request_settings_and_records_the_actual_path(warm_archive, monkeypatch, text, config, warm):
     if not warm:
@@ -158,7 +160,8 @@ def test_all_mode_uses_request_settings_and_records_the_actual_path(warm_archive
     assert observed["session"] is expected_score and observed["memory"] is expected_score
     assert "ranking override notes" in pack.rendered
     if warm:
-        assert ("rough notebook margin" in pack.rendered) is not expected_score
+        # Below the fusion threshold; only the question about today keeps it, as a record of today.
+        assert ("rough notebook margin" in pack.rendered) is (text != DEFAULT_QUERY)
     why = broker.format_last_trace()
     assert f"Retrieval strategy {config.tier}" in why
     assert f"selection {strategy.selection_path}" in why

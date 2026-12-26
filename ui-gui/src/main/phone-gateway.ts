@@ -14,6 +14,8 @@ const STREAM_BACKLOG_LIMIT = 8 * 1024 * 1024;
 /** What is kept for a phone to catch up: a count, and bytes, since one `history` event can be several MiB. */
 const REPLAY_EVENTS = 4000;
 const REPLAY_BYTES = STREAM_BACKLOG_LIMIT;
+/** How long answers already under way get to finish when the gateway stops. */
+const STOP_GRACE_MS = 1000;
 const HEARTBEAT_MS = 20_000;
 const WIPING = "正在清除数据，请稍后再试。";
 const WIPED = "数据刚清除过，这一步没有执行。请在重新载入后再试。";
@@ -106,7 +108,11 @@ export class PhoneGateway {
     const server = this.server; this.server = undefined; this.boundPort = 0;
     // Nothing is kept for a phone while none can connect; one resuming from before reloads.
     this.forget();
-    if (server) await new Promise<void>(done => server.close(() => done()));
+    if (!server) return;
+    // A browser opens connections ahead of use, and closing alone waits for them for as long as it keeps them.
+    const rest = setTimeout(() => server.closeAllConnections(), STOP_GRACE_MS);
+    await new Promise<void>(done => server.close(() => done()));
+    clearTimeout(rest);
   }
 
   dispose() { this.stopRevoked(); return this.stop(); }

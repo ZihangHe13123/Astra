@@ -98,6 +98,52 @@ def test_results_are_pushed_once_to_each_target_and_kept_in_the_inbox(tmp_path):
     assert len(recorder.weixin) == 1 and store.inbox()[0]["id"] == run["id"]
 
 
+@pytest.mark.parametrize(("late", "duration"), [(360, "6 分钟"), (7200, "2 小时"), (3 * 86400, "3 天")])
+def test_overdue_reminder_message_uses_the_local_scheduled_time(late, duration):
+    scheduled = at("2026-12-24T09:00")
+    push = {"spec": {"kind": "reminder", "name": "喝水"}, "run_state": "completed", "output": "该喝水了",
+            "detail": "", "scheduled_at": scheduled, "created_at": scheduled + late}
+    assert push_message(push) == ("提醒：喝水", f"（原定 12-24 09:00，晚了 {duration}）\n该喝水了")
+
+
+@pytest.mark.parametrize("source", ["one-minute", "manual", "mail"])
+def test_overdue_notice_is_absent_for_small_delay_manual_and_mail(tmp_path, source):
+    store = JobStore(tmp_path / "home")
+    scheduled = at("2026-12-24T09:00")
+    now = scheduled + (60 if source == "one-minute" else 7200)
+    if source == "mail":
+        job = store.add(name="来信", prompt="来了", original_request="提醒我", workdir=tmp_path,
+                        kind="reminder", trigger={"type": "mail"}, now=scheduled)
+        assert store.fire(job["id"], [{"type": "mail", "subject": "hello"}], "1", now=scheduled) == 1
+    else:
+        job = reminder(store, tmp_path, next_at=scheduled)
+        if source == "manual":
+            store.request_run(job["id"], now=now)
+    finish(store, now, output="提醒正文")
+    pushes = store.due_pushes(now=now)
+    assert pushes and all(push_message(push)[1] == "提醒正文" for push in pushes)
+
+
+@pytest.mark.parametrize("target", ["weixin", "desktop"])
+def test_overdue_reminder_keeps_its_notice_after_truncation(tmp_path, target):
+    store = JobStore(tmp_path / "home")
+    scheduled = at("2026-12-24T09:00")
+    now = scheduled + 7200
+    reminder(store, tmp_path, next_at=scheduled, grace_seconds=14400, targets=[target])
+    finish(store, now, output="水" * 9000)
+    recorder = Recorder()
+    assert deliver(store, recorder, now) == 2
+    expected = "（原定 12-24 09:00，晚了 2 小时）\n" + "水" * 9000
+    if target == "weixin":
+        [text] = recorder.weixin
+        title, body = text.split("\n", 1)
+        assert title == "【提醒：喝水】"
+        assert body == expected[:TEXT_LIMIT] + INBOX_NOTE
+    else:
+        [notification] = recorder.desktop
+        assert notification["body"] == expected[:300]
+
+
 def test_wechat_gets_a_long_result_whole_and_the_desktop_its_start(tmp_path):
     from agent.channels.weixin import plain_text, split_reply
 
@@ -295,11 +341,11 @@ def test_a_new_job_pushes_to_the_desktop_and_every_result_waits_for_a_busy_threa
 def test_a_result_joins_the_thread_as_astras_own_words_between_turns():
     class Context:
         def __init__(self):
-            self.messages: list[str] = []
+            self.messages: list[dict] = []
             self.saved = 0
 
-        def add_assistant(self, text: str) -> None:
-            self.messages.append(text)
+        def add_assistant_raw(self, message: dict) -> None:
+            self.messages.append(message)
 
         async def save_async(self) -> None:
             self.saved += 1
@@ -317,6 +363,67 @@ def test_a_result_joins_the_thread_as_astras_own_words_between_turns():
 
     busy, recorded, sent = asyncio.run(scenario())
     assert (busy, recorded) == (False, True)
-    assert Agent.context.messages == ["【定时任务：AI 晚报】\n三条新闻"] and Agent.context.saved == 1
+    # The saved message names its run, so the card can still open what the run did after a restart.
+    assert Agent.context.messages == [{"role": "assistant", "content": "【定时任务：AI 晚报】\n三条新闻", "provenance": "job:r1"}]
+    assert Agent.context.saved == 1
     assert sent == [{"type": "job_result", "title": "定时任务：AI 晚报", "text": "三条新闻", "job_id": "j1",
                      "run_id": "r1", "state": "completed"}]
+
+
+@pytest.mark.parametrize("fault", ["none", "write_failed", "after_save", "lost_ack"])
+def test_ordinary_thread_delivery_has_one_saved_copy(tmp_path, fault, monkeypatch):
+    from types import SimpleNamespace
+    from agent.runtime.context import AgentContext
+    from agent.runtime.session_store import SessionStore
+
+    folder = tmp_path / "state"
+    store, now = JobStore(folder), at("2026-10-01 10:00")
+    check(store, tmp_path, next_at=now, targets=[])
+    run = finish(store, now, output="Synthetic weekly report")
+    path = tmp_path / "personal.json"
+
+    def context():
+        c = AgentContext(system_prompt="fixture", max_messages=30, max_prompt_tokens=5000)
+        c.set_session(str(path))
+        if SessionStore(path).exists:
+            assert c.load()
+        return c
+
+    agent = SimpleNamespace(context=context())
+    events = []
+
+    def notify(event):
+        if fault == "after_save" and not events:
+            events.append("output unavailable")
+            raise OSError("fixture event failure")
+        events.append(event["type"])
+
+    async def pump():
+        delivery = JobDelivery(store, desktop=None, weixin=None, thread=thread_recorder(agent, asyncio.Lock(), notify))
+        if fault == "lost_ack":
+            def unavailable(*args, **kwargs):
+                raise OSError("fixture receipt failure")
+
+            with monkeypatch.context() as m:
+                m.setattr(store, "mark_push", unavailable)
+                with pytest.raises(OSError):
+                    await delivery.deliver_due(now=now)
+            agent.context = context()
+        elif fault == "write_failed":
+            with monkeypatch.context() as m:
+
+                async def disk_error(**kwargs):
+                    raise OSError("fixture session failure")
+
+                m.setattr(agent.context, "save_async", disk_error)
+                assert await delivery.deliver_due(now=now) == 0
+                assert not agent.context.messages
+        else:
+            await delivery.deliver_due(now=now)
+        await delivery.deliver_due(now=now + RETRY_SECONDS[0] + 2)
+
+    asyncio.run(pump())
+    messages = SessionStore(path).load(readonly=True)["messages"]
+    copies = [m for m in messages if m.get("provenance") == "job:" + run["id"]]
+    assert len(store.inbox()) == 1 and store.pushes(run["id"])[0]["state"] == "sent"
+    assert len(copies) == 1, (len(copies), events)

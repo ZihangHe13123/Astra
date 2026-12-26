@@ -58,8 +58,8 @@ def test_stable_schema_cache_applies_to_strict_allowlists():
     agent.minimal_mode = True
     agent.tool_allowlist = {"run_code", "echo"}
 
-    first = agent._available_tool_schemas("work", set(), {}, set())
-    second = agent._available_tool_schemas("work", set(), {}, {"echo"})
+    first = agent._available_tool_schemas(set(), {}, set())
+    second = agent._available_tool_schemas(set(), {}, {"echo"})
 
     # A fixed profile keeps its schema stable for provider prefix caching;
     # execution still enforces blocked tools and per-turn budgets.
@@ -73,10 +73,10 @@ def test_stable_schema_cache_rebuilds_when_strict_allowlist_changes():
     agent = _agent("both")
     agent.minimal_mode = True
     agent.tool_allowlist = {"run_code", "echo"}
-    agent._available_tool_schemas("work", set(), {}, set())
+    agent._available_tool_schemas(set(), {}, set())
 
     agent.tool_allowlist = {"run_code"}
-    result = agent._available_tool_schemas("work", set(), {}, set())
+    result = agent._available_tool_schemas(set(), {}, set())
 
     assert [item["function"]["name"] for item in result] == ["run_code"]
 
@@ -174,7 +174,7 @@ def test_full_code_lists_only_callable_native_tools(monkeypatch):
     agent = ReActAgent("a", SimpleNamespace(), registry, code_mode="code")
 
     tools = {schema["function"]["name"]: schema["function"]
-             for schema in agent._available_tool_schemas("test", set(), {}, set())}
+             for schema in agent._available_tool_schemas(set(), {}, set())}
     assert "fixture_ephemeral_lookup" in tools
     description = tools["run_code"]["parameters"]["properties"]["code"]["description"]
     (native_listing,) = [line for line in description.splitlines() if line.startswith("Also callable")]
@@ -214,7 +214,7 @@ def test_code_deferred_lists_only_hidden_core_signatures_and_retained_non_image_
     for name in deferred_names:
         registry.register(ToolDef(name, "deferred example", params, lambda query: query))
     agent = ReActAgent("a", SimpleNamespace(), registry, code_mode="code")
-    tools = agent._available_tool_schemas("test", set(), {}, set())
+    tools = agent._available_tool_schemas(set(), {}, set())
     assert {"execute_shell", "read_image", "tool_search", "call_tool"} <= {
         schema["function"]["name"] for schema in tools
     }
@@ -304,7 +304,6 @@ def test_progressive_code_mode_restores_fallbacks_from_unrouted_groups():
     agent.prompt_cache_stable_tools = False
 
     result = agent._available_tool_schemas(
-        "retry",
         {"core"},
         {},
         set(),
@@ -342,7 +341,7 @@ def test_code_mode_reload_invalidates_stable_schema_cache():
     ]
 
     agent.invalidate_tool_schema_cache()
-    result = agent._available_tool_schemas("retry", set(), {}, set())
+    result = agent._available_tool_schemas(set(), {}, set())
 
     assert [item["function"]["name"] for item in result] == [
         "run_code",

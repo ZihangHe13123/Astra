@@ -47,20 +47,49 @@ Astra sessions open on the same computer can hand each other tasks
   transaction.
 - A peer is a session, identified as `{site}:{session}`. A reopened session keeps
   its identity, its name and its unread mail.
+- The mailbox keeps the site name, so renaming the computer changes no identity.
+  Sessions known under another name of this computer are brought under the kept
+  one each time the mailbox is opened. One still open in an older version keeps
+  writing under its old name and follows after it has closed. It counts as open
+  while its process runs and was heard from within a day. After a computer slept
+  longer than that, quit the older version before opening the new one, or the
+  task it was working on cannot be returned.
+- Two session folders can hold conversations of the same name. The first to join
+  keeps the plain identity; the main version of the other becomes
+  `branch_<path digest>_main`. The `conversations` table keeps each identity and
+  the conversation's first run. A moved conversation is recognized by that run.
+  A folder that is merely out of reach hands its identity to nobody.
+- Outside coding agents (Claude Code and Google Antigravity, each off until the
+  user turns it on) take tasks through the same mailbox. A worker process runs
+  the agent in its own copy of the project on a new branch and reports the
+  result. A failed or stopped run returns to the requester and is not repeated.
 - Task states follow A2A: submitted, working, input-required, completed, failed,
   canceled and rejected. Taking a task's mail moves it to working, and the
-  requester answering a question moves it back to working. Order comes from the
-  mailbox sequence, never from clocks.
+  requester answering a question or sending a result back moves it back to
+  working. Acceptance is not an eighth state: the task stays completed, with the
+  time and a note of what was checked. Order comes from the mailbox sequence,
+  never from clocks.
+- One turn takes the unread mail of one task, or replies to tasks it handed out,
+  oldest first, so its answer belongs to one task. After a takeover, withdrawal,
+  failure or refusal the old instructions are no longer delivered; the notice is.
 - An idle session in local Work mode claims its mail every second and starts a
   turn with it; a busy session reads its mail when its turn ends. The turn says
   the request comes from another session, not the user, and grants nothing. The
   work runs with the receiving session's own permissions.
-- If a turn that read a task's mail ends while the requester still has the last
-  word, the turn's answer becomes the result.
-- Two sessions must not talk forever: a task holds at most 20 messages, a
-  finished task takes no more, and a session opens at most 20 tasks an hour.
-- Tools: `peer_list`, `peer_send` and `peer_task_update`. Commands: `/peers`
-  and `/peers name`.
+- If a turn ends normally without a report, no message of the task is unread and
+  nothing new was sent, its last answer becomes the result, marked as unreported.
+  A turn that was stopped, failed or had an action refused returns the task as
+  input-required with the reason. Nothing is repeated on its own.
+- A result cannot be reported while a message of the task is unread: delivery and
+  that check share one transaction. The next turn reads it first.
+- When the executing session disappears for 30 seconds, the task goes back to the
+  requester. Unread additions wait and are delivered when the work continues.
+- Two sessions must not talk forever: at 20 messages a task takes no ordinary
+  messages, though it can still be reported, accepted or withdrawn. An accepted
+  task takes no more, and a session opens at most 20 tasks an hour.
+- Tools: `peer_list`, `peer_send` and `peer_task_update`; the personal thread also
+  has `work_items` ([personal thread](personal-thread.md)). Messaging channels have
+  none of them. Commands: `/peers`, `/peers name` and `/peers takeover`.
 
 The cross-machine stage keeps these envelopes and replaces only the transport
 underneath, adding the pairing, authentication and encryption described above.

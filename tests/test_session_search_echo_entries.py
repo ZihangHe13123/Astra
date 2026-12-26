@@ -208,7 +208,7 @@ def test_weixin_private_turn_search_skips_the_inbound_message(searching_model, t
             wait(lambda event: event.get("type") == "model_info", timeout=35)
             ilink.inbound.put(ilink.text_message(REQUEST, message_id="echo-fixture"))
             wait_chat(SimpleNamespace(ilink=ilink), lambda texts: REPLY in texts, timeout=15)
-            name = channel_session_name(ChannelMessage("weixin", OWNER, OWNER, ""))
+            name = channel_session_name(ChannelMessage("weixin", OWNER, OWNER, "", local_tools=True))
             wait_for_weixin_turn(tmp_path / "tasks.db", name, REQUEST)
             found = _tool_output(searching_model)
         finally:

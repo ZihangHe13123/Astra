@@ -448,3 +448,33 @@ def test_transport_diagnostics_preserve_native_cause_without_secrets(errno, wine
         **({"winerror": winerror} if winerror is not None else {}), "reason": "connection_reset"}]
     assert details["request_id"] is None
     assert "SECRET" not in json.dumps(details) and "/private/path" not in json.dumps(details)
+
+
+@pytest.mark.parametrize("delay", [20, 120])
+def test_codex_respects_retry_after_before_streaming(monkeypatch, delay):
+    delays = []
+    requests = []
+
+    async def backoff(self, delay):
+        delays.append(delay)
+
+    def handler(request):
+        requests.append(request)
+        if not delays:
+            return httpx.Response(503, headers={"Retry-After": str(delay)})
+        return httpx.Response(200, content=sse(terminal()))
+
+    async def work():
+        provider = CodexProvider(config(max_retries=1), transport=httpx.MockTransport(handler))
+        return [e async for e in provider.chat_stream([{"role": "user", "content": "hello"}])]
+
+    monkeypatch.setattr(_RequestBudget, "backoff", backoff)
+    if delay > 30:
+        with pytest.raises(LLMResponseError) as error:
+            asyncio.run(work())
+        assert error.value.public_code == "retry_after_too_long"
+        assert "120 秒" in error.value.public_message
+        assert not delays and len(requests) == 1
+    else:
+        assert asyncio.run(work())[-1]["content"] == "Done"
+        assert delays == [20] and len(requests) == 2

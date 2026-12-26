@@ -168,6 +168,36 @@ def test_launcher_env_file_override_stays_with_its_installation(source, tmp_path
     assert runtime_environment(inst, tmp_path)["ASTRA_ENV_FILE"] == str(expected)
 
 
+@pytest.mark.parametrize(("system_mode", "file_mode", "use_proxy"), [
+    (None, "always", True),
+    (None, "auto", True),
+    (None, None, False),
+    ("off", "always", False),
+    ("", "always", False),
+])
+def test_proxy_mode_after_launcher_and_project_env(source, tmp_path, monkeypatch, system_mode, file_mode, use_proxy):
+    from agent.cli.environment import load_project_env
+    from agent.runtime import network
+
+    inst, _ = source
+    address = "http://127.0.0.1:7890"
+    settings = f"HTTPS_PROXY={address}\nASTRA_PROXY_MODE={file_mode}\n" if file_mode else ""
+    (inst.root / ".env").write_text(settings, encoding="utf-8")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+    if system_mode is None:
+        monkeypatch.delenv("ASTRA_PROXY_MODE", raising=False)
+    else:
+        monkeypatch.setenv("ASTRA_PROXY_MODE", system_mode)
+    probes = []
+    monkeypatch.setattr(network, "proxy_endpoint_available", lambda url: probes.append(url) or True)
+    launched = runtime_environment(inst, tmp_path)
+    assert "HTTPS_PROXY" not in launched
+    monkeypatch.setattr(os, "environ", launched)
+    load_project_env(inst.root)
+    assert network.active_proxy_for_url("https://example.com") == (address if use_proxy else None)
+    assert probes == ([address] if file_mode == "auto" else [])
+
+
 def test_package_installation_uses_user_state_and_refuses_git(tmp_path, monkeypatch):
     # Simulate site-packages containing the launcher, with no source pyproject.
     package = tmp_path / "site-packages/agent/launcher"

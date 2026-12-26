@@ -14,7 +14,7 @@ from typing import NoReturn
 from collections.abc import Callable
 
 from agent.runtime.jobs.calendar import quiet_hours, set_quiet_hours, zone
-from agent.runtime.jobs.store import DEFAULT_TARGETS, NOTIFY_POLICIES, JobStore, finite
+from agent.runtime.jobs.store import DEFAULT_TARGETS, NOTIFY_POLICIES, ONE_SHOT_GRACE, JobStore, finite
 from agent.runtime.paths import state_dir
 
 
@@ -107,6 +107,12 @@ def jobs_parser() -> JobParser:
         if action == "run":
             item.add_argument("--queue", action="store_true",
                               help="leave the extra run to the running scheduler instead of running it here")
+    saved = commands.add_parser("transcripts", help="list the saved processes of background runs, or delete them")
+    saved.add_argument("--delete-run", default="", metavar="RUN", help="delete one run's process; its result stays")
+    saved.add_argument("--delete-group", default="", metavar="JOB",
+                       help="delete every process of a job, or of 'assistance' (proactive research) or 'followup'")
+    proceed = commands.add_parser("continue", help="copy a run's process into a new ordinary conversation")
+    proceed.add_argument("run")
     history = commands.add_parser("history", help="show occurrence outcomes, including missed slots")
     history.add_argument("id", nargs="?", default="")
     history.add_argument("--limit", type=int, default=50)
@@ -184,15 +190,22 @@ def followups_command(home: Path, operation: str, value: str | None, request_now
         if request_now is None:
             raise ValueError("Only the personal conversation backend can start follow-up planning.")
         request_now()
+    elif operation == "on":
+        prefs.set_preference("on", before_enable=store.clear_disabled_copies)
     elif operation != "status":
         prefs.set_preference(operation, value or "")
+        if operation == "off":
+            store.clear_disabled_copies(prefs.load_followups_mode)
     status = {**prefs.preferences(), **planning_status(store, now)}
     status.pop("latest_new")
     if operation == "assistance":
         level = {"off": "安静", "low": "克制", "active": "积极", "high": "高主动"}[status["assistance"]["level"]]
-        status["message"] = f"个人对话的主动帮助已设为「{level}」。"
+        status["message"] = f"个人对话的主动帮助已设为「{level}」。" + ("现有建议已归档。" if value == "off" else "")
+    if operation in ("off", "revoke", "executor-revoke"):
+        status["message"] = ("跟进已关闭，现有建议已归档。" if operation == "off" else
+                             "授权已撤回，现有建议已归档，正在进行的后台任务会停下。")
     if operation == "assistance-web":
-        status["message"] = ("已开启主动帮助联网调研。每天最多 2 件，每件最多 15 轮、15 分钟。"
+        status["message"] = (f"已开启主动帮助联网调研。联网、不联网和项目回顾每天合计最多 {status['research_limit']} 件，每件最多 15 轮、15 分钟。"
                              if value == "on" else "已关闭主动帮助的公开检索。")
     if operation == "assistance-projects":
         status["message"] = ("已允许主动帮助参考本机项目资料，成果只进入个人对话。"
@@ -297,7 +310,7 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
                               interval_seconds=period, calendar=calendar, trigger=trigger, notify=args.notify,
                               targets=[target for target in args.targets.split(",") if target.strip()],
                               grace_seconds=args.catch_up if args.catch_up is not None
-                              else 3600 if calendar else min(period / 2, 3600) if period else 300,
+                              else 3600 if calendar else min(period / 2, 3600) if period else ONE_SHOT_GRACE,
                               kind="reminder" if args.reminder else "check", model=model, web=args.web, mail=args.mail,
                               read_calendar=args.read_calendar,
                               idle_seconds=args.idle, timeout_seconds=args.timeout, max_iterations=args.iterations,
@@ -334,6 +347,20 @@ def execute_jobs_command(argv: list[str], *, home: Path | None = None,
                 value = {"quiet_hours": quiet_hours(store.home)}
             else:
                 raise ValueError("Give START END, or 'off'.")
+        elif args.action == "transcripts":
+            from agent.runtime.jobs import transcripts
+            from agent.ui.background_runs import background_runs
+
+            if args.delete_run and args.delete_group:
+                raise ValueError("Choose --delete-run or --delete-group.")
+            if args.delete_run or args.delete_group:
+                value = transcripts.delete(store, run_id=args.delete_run, group=args.delete_group)
+            else:
+                value = background_runs(store.home, sizes=True)
+        elif args.action == "continue":
+            from agent.runtime.jobs.transcripts import continue_run
+
+            value = continue_run(store, args.run)
         elif args.action == "history":
             value = store.history(args.id, limit=args.limit, include_internal=False)
         elif args.action == "inbox":

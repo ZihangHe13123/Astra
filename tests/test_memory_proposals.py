@@ -253,12 +253,12 @@ def test_context_index_finds_a_backfilled_memory_on_the_evidence_date(tmp_path):
     cutoff = datetime.now().astimezone()
     workspace = WorkspaceIdentity("repo-a", "", "repo-a")
 
-    dated = reader.recommend(plan_query(f"{evidence:%Y-%m-%d} B2 车位", cutoff), workspace, frozenset())
-    today = reader.recommend(plan_query("今天 B2 车位", cutoff), workspace, frozenset())
+    on_the_day, today = plan_query(f"{evidence:%Y-%m-%d} B2 车位", cutoff), plan_query("今天 B2 车位", cutoff)
+    dated = reader.recommend(on_the_day, workspace, frozenset())
 
-    assert not dated.error_category and not today.error_category
+    assert not dated.error_category
     assert [item.identity for item in dated.relevance] == [record.record_id]
-    assert not today.relevance
+    assert on_the_day.contains(dated.relevance[0].timestamp) and not today.contains(dated.relevance[0].timestamp)
 
 
 @pytest.mark.parametrize(("options", "disable", "timeout", "effort"), [
@@ -520,6 +520,31 @@ def test_consolidation_reasoning_preference(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         save_memory_consolidation_reasoning("medium")
     assert settings.read_bytes() == before
+
+
+def test_background_consolidation_uses_high_effort_even_when_interactive_effort_is_low(tmp_path, monkeypatch):
+    from agent.cli import memory_consolidation_preferences as prefs
+    from agent.cli.mode_preferences import read_reasoning_effort, save_reasoning_effort
+    from agent.runtime import llm
+
+    models = tmp_path / "models.json"
+    profile = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:9/v1"}
+    models.write_text(json.dumps({"version": 1, "providers": {"one": profile}, "models": {"fixture": profile}}))
+    monkeypatch.setenv("AGENT_MODELS_FILE", str(models))
+    monkeypatch.setenv("AGENT_USER_MODELS_FILE", str(tmp_path / "empty"))
+    monkeypatch.setenv("AGENT_SETTINGS_PATH", str(tmp_path / "settings.json"))
+    monkeypatch.setenv("ASTRA_ENV_FILE", str(tmp_path / ".env"))
+    prefs.save_consolidation_model("one::fixture")
+    prefs.save_memory_consolidation_reasoning("high")
+    monkeypatch.setattr(llm, "LLMClient", lambda config: config)
+    captured = []
+    for effort in ("max", "low"):
+        save_reasoning_effort(effort)
+        config, _, allowed = prefs.consolidation_client()
+        assert config is not None and allowed() == ""
+        captured.append(config.reasoning_effort)
+        assert read_reasoning_effort() == effort
+    assert captured == ["high", "high"]
 
 
 def test_scheduler_uses_off_if_reasoning_cannot_be_read(tmp_path):

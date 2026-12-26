@@ -142,6 +142,41 @@ def test_provider_flow_over_real_ipc(tmp_path, monkeypatch, unconfigured, manual
         assert "PRIVATE-CONNECT-KEY" not in path.read_text()
 
 
+@pytest.mark.parametrize("surface", ["gui", "tui"])
+def test_a_message_without_a_connected_model_is_refused_with_its_reason(tmp_path, monkeypatch, surface):
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "state"))
+    monkeypatch.delenv("ABSENT_TEST_PROVIDER_KEY", raising=False)
+    config = tmp_path / "keyless.yaml"
+    config.write_text("models:\n  needs-a-key:\n    base_url: https://unconfigured.example/v1\n    api_key_env: ABSENT_TEST_PROVIDER_KEY\n")
+    proc, _, seen, wait = _start_question_protocol_backend(
+        tmp_path, 9, "no-model", env_overrides={
+            "AGENT_MODELS_FILE": str(config), "ASTRA_UI_SURFACE": surface, "ASTRA_GUI_DISABLE_APPSHOT": "1"})
+    try:
+        wait(lambda event: event.get("type") == "model_info")
+        frame = {"type": "message", "text": "hello"}
+        if surface == "gui":
+            frame["submission_id"] = "first-message"
+        proc.stdin.write(json.dumps(frame) + "\n")
+        proc.stdin.flush()
+        if surface == "tui":
+            wait(lambda event: event.get("type") == "error" and "before sending" in event["message"])
+            assert any(event.get("type") == "error" and "No provider connected" in event["message"] for event in seen)
+            return
+        refused = wait(lambda event: event.get("type") == "message_rejected")
+        assert (refused["submission_id"], refused["code"], refused["retryable"]) == ("first-message", "model_not_connected", True)
+        assert refused["reason"]
+        # The message itself carries the reason; nothing else reads as a failed request.
+        assert not [event for event in seen if event.get("type") == "error"]
+        # Asking about the same submission again gives the same answer.
+        start = len(seen)
+        proc.stdin.write(json.dumps(frame) + "\n")
+        proc.stdin.flush()
+        again = wait(lambda event: event.get("type") == "message_rejected" and any(event is late for late in seen[start:]))
+        assert again["reason"] == refused["reason"]
+    finally:
+        _stop_protocol_backend(proc)
+
+
 def test_desktop_model_selection_receipts_are_correlated_without_changing_tui(tmp_path, monkeypatch):
     monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "state"))
     proc, _, _, wait = _start_question_protocol_backend(tmp_path, 0, "desktop-model-selection")

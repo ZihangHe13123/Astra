@@ -331,9 +331,9 @@ increases were within the 300 ms limit.
 ## Retrieval defaults and rollback
 
 These automatic Context Index settings apply to every embedding backend. Plans with `include_recent`
-set use the time-anchored tier. This includes requests with a planned time
-window, requests to resume work, and queries about what just happened. Other
-requests and calls without a plan use the default tier.
+set use the time-anchored tier. This includes questions that name nothing but
+their date, messages that only ask to go on, and queries about what just happened. Other
+requests, a topic next to a date, and calls without a plan use the default tier.
 
 | Tier | Session and record cosine floor | Fusion | α | Fusion threshold |
 | --- | --- | --- | --- | --- |

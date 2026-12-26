@@ -127,13 +127,14 @@ def _vector_read(
     reader = SemanticReader(path)
     encoded = query_vector
     if encoded is None:
+        # Nothing was ever indexed, as on a computer without an embedding model.
+        if not reader.vector_path.is_file():
+            return SourceResult("absent")
         backend = embedder.ready_embedder()
         if backend is None:
             return SourceResult("cold")
         if embedder.uses_external_endpoint(backend):
             return SourceResult("error", error_category="external_endpoint")
-        if not reader.vector_path.is_file():
-            return SourceResult("absent")
         try:
             encoded = encode_search_query(backend, query, deadline)
         except embedder.EmbeddingUnavailable as exc:
@@ -165,7 +166,7 @@ def _rank(
     path = fusion_path(config, merged)
     ranked = [RankedMemory(item, *score_candidate(item, merged, weighted, config, path))
               for item in fuse_candidates(merged.relevance)]
-    ranked.sort(key=lambda item: (-item.score, item.candidate.identity))
+    ranked.sort(key=lambda item: (not plan.contains(item.candidate.timestamp), -item.score, item.candidate.identity))
     return tuple(ranked), path
 
 
@@ -187,7 +188,8 @@ async def lookup_records(
 
     async def read_lexical() -> tuple[SearchRead, SearchRead | None]:
         strict = await read_words()
-        if settings.relaxation == "r1" and strict.status == "available" and not strict.result.relevance:
+        if settings.relaxation == "r1" and strict.status == "available" and not any(
+                plan.contains(item.timestamp) for item in strict.result.relevance):
             return strict, await read_words(1)
         return strict, None
 

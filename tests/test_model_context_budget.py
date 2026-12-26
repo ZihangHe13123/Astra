@@ -74,7 +74,7 @@ def test_every_entry_compacts_a_claude_code_conversation_at_the_same_point(tmp_p
             yield {"type": "done", "content": "ok"}
 
     router = AgentChannelRouter(Agent(), asyncio.Lock(), tmp_path, model_for=lambda channel: SimpleNamespace(config=config))
-    asyncio.run(router.handle(ChannelMessage("weixin", "owner", "owner", "在吗")))
+    asyncio.run(router.handle(ChannelMessage("weixin", "owner", "owner", "在吗", local_tools=True)))
     assert seen == [150_000]
 
 

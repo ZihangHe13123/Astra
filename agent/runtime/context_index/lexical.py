@@ -69,7 +69,6 @@ class LexicalQuery:
     # Each mask identifies grams covering a query position; weight merges
     # identical masks. An ASCII word contributes three character units.
     positions: tuple[tuple[int, int], ...]
-    semantic_anchors: tuple[str, ...] = ()
     idf_positions: tuple[tuple[int, float], ...] = ()
 
     @classmethod
@@ -80,9 +79,8 @@ class LexicalQuery:
         normalized = raw.casefold()
         mixed = bool(_CJK.search(raw))
         english = english_stopwords or (use_switches and os.getenv("ASTRA_CONTEXT_INDEX_STOPWORDS") == "english")
-        mixed_anchors = mixed and (not use_switches or os.getenv("ASTRA_CONTEXT_INDEX_MIXED_ANCHORS") != "identifiers")
         anchor_words = []
-        semantic_words = []
+        ascii_words = []
         literals = list(re.finditer(r"`[^`]+`|\"[^\"]+\"|'[^']+'", raw))
         for match in _ASCII.finditer(raw):
             word = match.group().strip(".-")
@@ -95,20 +93,20 @@ class LexicalQuery:
             # being summarized (e.g. "把今天的经验更新进 skill").
             if _OUTPUT_DESTINATION.search(raw[max(0, match.start() - 90):match.start()]):
                 continue
-            # Lexical search retains its precision heuristics. Semantic search
-            # must not make a normal English word mandatory just because the
-            # rest of the query is Chinese (e.g. "之前修复的 bug").
+            # Only an exact name is mandatory. An ordinary English word in a Chinese
+            # question (e.g. "之前修复的 bug") may be written differently in the
+            # record, so like any other term it only ranks.
             identifier = "_" in term or "." in term or bool(
                 re.search(r"[A-Za-z].*[A-Z]|[a-z].*\d|\d.*[a-z]", word))
             literal = any(span.start() < match.start() and match.end() < span.end() for span in literals)
             if identifier or literal:
-                semantic_words.append(term)
-            if mixed_anchors or identifier or literal:
                 anchor_words.append(term)
+            if mixed:
+                ascii_words.append(term)
         anchors = tuple(dict.fromkeys(anchor_words))[:12]
-        # Preserve explicit targets even after a long Chinese query reaches
-        # the gram cap. The total SQL term budget is still twelve.
-        terms = tuple(dict.fromkeys((*anchors, *retrieval_terms(
+        # Preserve explicit targets and English words even after a long Chinese
+        # query reaches the gram cap. The total SQL term budget is still twelve.
+        terms = tuple(dict.fromkeys((*anchors, *ascii_words, *retrieval_terms(
             raw, word_split=word_split, english_stopwords=english,
         ))))[:12]
         characters: dict[int, int] = {}
@@ -122,8 +120,7 @@ class LexicalQuery:
             else:
                 positions[bit] += 3
         positions.update(characters.values())
-        return cls(terms, anchors, tuple(sorted(positions.items())),
-                   tuple(dict.fromkeys(semantic_words))[:12])
+        return cls(terms, anchors, tuple(sorted(positions.items())))
 
     @property
     def minimum(self) -> int:
@@ -288,12 +285,11 @@ class LexicalQuery:
         )
         return f"context_index_anchors({column})"
 
-    def matches_anchors(self, text: str, *, semantic: bool = False) -> bool:
+    def matches_anchors(self, text: str) -> bool:
         normalized = str(text)[:6000].lower()
-        anchors = self.semantic_anchors if semantic else self.anchors
-        return not anchors or any(
+        return not self.anchors or any(
             re.search(r"(?<![a-z0-9_])" + re.escape(term) + r"(?![a-z0-9_])", normalized)
-            for term in anchors
+            for term in self.anchors
         )
 
     def coverage(self, text: str) -> float:

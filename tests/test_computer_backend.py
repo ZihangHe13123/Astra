@@ -2041,8 +2041,8 @@ def test_timed_out_takeover_end_closes_transport_before_retrieving_late_exceptio
         cleanup = asyncio.create_task(manager.end_takeover(takeover_ref))
         await end_entered.wait()
         try:
-            await asyncio.sleep(0.03)
-            assert transport_closed.is_set()
+            # Closing the transport is what lets the late exception out, so it has to come first.
+            await asyncio.wait_for(transport_closed.wait(), 10)
         finally:
             transport_closed.set()
             with pytest.raises(ComputerSessionError, match="takeover_cleanup_failed"):

@@ -11,17 +11,10 @@ turn are never touched.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Callable
 
-
-_ERROR_RE = re.compile(
-    r"(?:\bstatus\s*[:=]\s*(?:error|failed)|\berror\s*[:=]|traceback|exception|"
-    r"permission denied|approval required|exit code\s*[1-9]|\[ToolInputError\]|"
-    r"\[ToolDisabled\]|\[SandboxDenied\]|\[ApprovalDenied\])",
-    re.IGNORECASE,
-)
+from .tool_execution import result_failed
 
 # Tool risks that are safe to collapse into a marker: no durable side effect.
 _DROPPABLE_RISKS = frozenset({"read", "network"})
@@ -58,10 +51,6 @@ def _call_names(assistant: dict) -> list[str]:
         if name:
             names.append(str(name))
     return names
-
-
-def _result_succeeded(tool_message: dict) -> bool:
-    return not _ERROR_RE.search(str(tool_message.get("content") or ""))
 
 
 def drop_completed_steps(
@@ -142,7 +131,7 @@ def drop_completed_steps(
         names = _call_names(message)
         droppable = (
             complete
-            and all(_result_succeeded(t) for t in tool_messages)
+            and not any(result_failed(t.get("content")) for t in tool_messages)
             and all(risk(name) in _DROPPABLE_RISKS for name in names)
             and not any(is_request_local(name) for name in names)
         )

@@ -462,17 +462,34 @@ class TestRegisterWithBackend:
 
     @requires_native_chrome_interactive
     def test_browser_screenshot_tool_returns_verified_attachment(self, tmp_path):
-        async def _test():
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+
+        class Page(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<body><h1>Visible browser content</h1></body>")
+
+        cards = []
+
+        async def approve(card):
+            cards.append(card["kind"])
+            return "once" if card["kind"] == "private_web" else "deny"
+
+        async def _test(url):
             backend = CdpBrowserBackend(find_chrome(), timeout=15)
             registry = ToolRegistry(policy=ToolPolicy(mode="permissive"))
             manager = BrowserSessionManager(path=tmp_path / "browser.db")
             register_browser_tools(registry, manager=manager, backend=backend)
+            registry.set_approval_handler(approve)
             output_path = tmp_path / "verified-browser-shot.png"
             try:
                 opened = await registry.execute(
                     "browser_open",
                     {
-                        "url": "data:text/html,<body><h1>Visible browser content</h1></body>",
+                        "url": url,
                         "extract": False,
                     },
                 )
@@ -488,10 +505,18 @@ class TestRegisterWithBackend:
                 assert payload["type"] == "image_attachment"
                 assert payload["image_paths"] == [str(output_path)]
                 assert output_path.is_file() and output_path.stat().st_size > 0
+                assert cards == ["private_web"]
             finally:
                 await backend.close_connection()
 
-        run(_test())
+        with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                run(_test(f"http://127.0.0.1:{server.server_port}/"))
+            finally:
+                server.shutdown()
+                thread.join()
 
 
 # ---------------------------------------------------------------------------
@@ -869,3 +894,45 @@ class TestFixWslUrl:
         assert backend._fix_wsl_url("ws://127.0.0.1:9222/devtools/page/x") == (
             "ws://172.25.0.1:9222/devtools/page/x"
         )
+
+
+def test_debug_launch_omits_wildcard_address(tmp_path, monkeypatch):
+    spawn = mock.AsyncMock(side_effect=OSError("test launch stopped"))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    conn = CdpConnection("fixture-chrome", user_data_dir=str(tmp_path))
+    with pytest.raises(OSError, match="test launch stopped"):
+        run(conn.start())
+    args = spawn.await_args.args
+    assert any(a.startswith("--remote-debugging-port=") for a in args)
+    assert all("0.0.0.0" not in a for a in args)
+
+
+@pytest.mark.parametrize(("host", "endpoint", "expected"), [
+    ("127.0.0.1", "ws://10.0.0.5:9222/page", None),
+    ("localhost", "ws://unrelated.test/page", None),
+    ("127.0.0.1", "ws://127.0.0.1:9222/page", "ws://127.0.0.1:9222/page"),
+    ("localhost", "ws://localhost:9222/page", "ws://localhost:9222/page"),
+    ("::1", "ws://127.0.0.1:9222/page", "ws://[::1]:9222/page"),
+    ("172.16.1.1", "ws://127.0.0.1:9222/page", "ws://172.16.1.1:9222/page"),
+    ("172.16.1.1", "ws://10.0.0.5:9222/page", None),
+])
+def test_existing_debugger_checks_returned_endpoint(host, endpoint, expected, monkeypatch):
+    from urllib.request import urlopen
+
+    monkeypatch.setattr(cdp_backend_mod, "_is_wsl", lambda: host == "172.16.1.1")
+    monkeypatch.setattr(cdp_backend_mod, "_get_windows_gateway", lambda: "172.16.1.1")
+    targets = [{"type": "page", "id": "page", "url": "https://page.test/", "webSocketDebuggerUrl": endpoint}]
+    listing = mock.Mock(spec=urlopen)
+    listing.return_value.read.return_value = json.dumps(targets).encode()
+    monkeypatch.setattr(cdp_backend_mod.urllib.request, "urlopen", listing)
+    connect = mock.AsyncMock()
+    monkeypatch.setattr(CdpConnection, "_connect_page", connect)
+    result = run(CdpBrowserBackend("/fake/chrome").connect_existing(host=host, port=9222))
+    authority = "[::1]" if host == "::1" else host
+    assert listing.call_args.args[0] == f"http://{authority}:9222/json/list"
+    if expected:
+        assert result.startswith("Connected")
+        connect.assert_awaited_once_with(expected)
+    else:
+        assert result.startswith("[Browser]")
+        connect.assert_not_awaited()

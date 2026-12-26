@@ -89,19 +89,18 @@ def test_command_applies_immediately_and_reports_inactive_model(monkeypatch, tmp
     assert "large images are sent directly" in output
 
 
-def test_command_recovers_invalid_utf8_settings_with_atomic_replace(monkeypatch, tmp_path):
+def test_command_reports_invalid_utf8_settings_and_leaves_them_alone(monkeypatch, tmp_path):
     path = tmp_path / "settings.json"
     path.write_bytes(b"\xff")
     monkeypatch.setenv("AGENT_SETTINGS_PATH", str(path))
     agent = FakeAgent()
+    before = agent.vision_tiles_enabled
 
     output, error = execute_vision_tiles_command(agent, ["off"])
 
-    assert error == ""
-    assert "Vision tiles: OFF" in output
-    assert agent.vision_tiles_enabled is False
-    assert json.loads(path.read_text(encoding="utf-8")) == {"vision_tiles_enabled": False}
-    assert not path.with_suffix(".json.tmp").exists()
+    assert output == "" and "settings.json is not a JSON object" in error
+    assert agent.vision_tiles_enabled is before
+    assert path.read_bytes() == b"\xff"
 
 
 def test_command_preserves_lone_surrogate_setting_with_atomic_replace(monkeypatch, tmp_path):

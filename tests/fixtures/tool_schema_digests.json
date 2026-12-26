@@ -308,9 +308,10 @@
   "execute_shell": {
     "sha256": [
       "822b64316d499e8a",
-      "9cd47b5f82887870"
+      "99b1c377e88247e3",
+      "c4f08f3b2f64858c"
     ],
-    "reason": "2026-12-16. Prefer standalone tests and concise runner output in the test guidance of both the POSIX and Windows routing descriptions."
+    "reason": "2026-12-23. On Windows, name cmd.exe as the shell of everything WSL does not run, and without a WSL distribution describe cmd.exe alone. The POSIX description is unchanged."
   },
   "fetch_url": {
     "sha256": [
@@ -350,15 +351,15 @@
   },
   "git_diff": {
     "sha256": [
-      "2832aafcc0338961"
+      "c14bdb2276f91106"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-24: added check and --unstaged, and the description says A..B compares two commits."
   },
   "git_log": {
     "sha256": [
-      "e6a55bd634c5238f"
+      "eaceb597442b00b7"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-24: added target (a commit, branch or range), files and full_message."
   },
   "git_push": {
     "sha256": [
@@ -368,9 +369,9 @@
   },
   "git_show": {
     "sha256": [
-      "1b2b3707c108df11"
+      "916e8b6b7e3d7f97"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-24: added patch and files, and the description no longer says it prints no patch."
   },
   "git_status": {
     "sha256": [
@@ -392,9 +393,9 @@
   },
   "jobs": {
     "sha256": [
-      "e9c42d5323a6ad4e"
+      "c2c0dd214be98a2f"
     ],
-    "reason": "2026-12-16. Pause unpublished assistance (a:...) only on an explicit request in the same turn. Ordinary conversational feedback goes to the background planner."
+    "reason": "2026-12-24. Explain that one-time reminders have no default lateness limit in catch_up_minutes."
   },
   "load_workspace_dependencies": {
     "sha256": [
@@ -410,9 +411,9 @@
   },
   "memory": {
     "sha256": [
-      "806de0bb6fad5152"
+      "b70d3d402cee7e04"
     ],
-    "reason": "2026-12-21: prefer global for project facts unless the user requests folder-only use, and explain that omitting scope on revise preserves the existing scope."
+    "reason": "query: a relative date next to other words now lists the memories last confirmed then first instead of hiding the others."
   },
   "memory_correct": {
     "sha256": [
@@ -458,21 +459,33 @@
   },
   "peer_list": {
     "sha256": [
-      "5c0a0c8f81510556"
+      "0e4c047b8dcd1a94"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-23. Name results that wait to be accepted, and leave the personal thread's abilities to its own schema."
+  },
+  "peer_list (personal thread)": {
+    "sha256": [
+      "a788f48fbf6c63e1"
+    ],
+    "reason": "2026-12-23. Also lists conversations closed lately, which the thread can open again."
   },
   "peer_send": {
     "sha256": [
-      "e7cb214f8df1ba44"
+      "bce1c6dd62684a98"
     ],
-    "reason": "2026-10-27: workspace lets the personal thread open a conversation in a project and hand it the task (specs/personal-thread.md D6)."
+    "reason": "2026-12-23. A result can be sent back on its task; opening conversations is described only to the personal thread, which can do it."
+  },
+  "peer_send (personal thread)": {
+    "sha256": [
+      "262051201f9fcd42"
+    ],
+    "reason": "2026-12-25. Antigravity is a second coding agent outside Astra the personal thread can give work to: one more value for agent, and its name in the description."
   },
   "peer_task_update": {
     "sha256": [
-      "bfd62d86beecef75"
+      "dcb48775eaf535c5"
     ],
-    "reason": "2026-10-18 baseline: schema as of the digest test's introduction."
+    "reason": "2026-12-23. The asking session accepts a result it has checked; completed alone is a claim."
   },
   "plan_update": {
     "sha256": [
@@ -566,9 +579,9 @@
   },
   "search_web": {
     "sha256": [
-      "2cbbd603b9c523e2"
+      "e96ffb16df8f0604"
     ],
-    "reason": "2026-10-18: provider=deepseek added (DeepSeek Search/Fetch, chosen by name only)."
+    "reason": "provider=auto now follows category alone (news and science prefer Exa), so the category text says what each value is for; words in the query no longer choose the route."
   },
   "session_handoff": {
     "sha256": [
@@ -578,9 +591,9 @@
   },
   "session_search": {
     "sha256": [
-      "3af1a46b22529eb2"
+      "bea93db896941db6"
     ],
-    "reason": "Describe identifier priority when a plain query falls back to individual terms."
+    "reason": "A message id alone opens its conversation; recommendation rows carry only that id."
   },
   "skill_manage": {
     "sha256": [
@@ -638,6 +651,12 @@
       "c507b919ce2f28e1"
     ],
     "reason": "2026-10-18: provider=deepseek added (DeepSeek Search/Fetch, chosen by name only)."
+  },
+  "work_items (personal thread)": {
+    "sha256": [
+      "b4a790ca9d7f64f3"
+    ],
+    "reason": "2026-12-23. The matters pursued for the user, with the live state of the tasks handed out for them."
   },
   "workflow_design_approval": {
     "sha256": [

@@ -1,5 +1,6 @@
 """Append-only session storage with legacy JSON compatibility."""
 
+import hashlib
 import json
 import logging
 import mmap
@@ -7,6 +8,7 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 import time
 import uuid
 from collections.abc import Iterable, Iterator
@@ -16,6 +18,7 @@ from typing import Any
 
 from agent.ui.session_ownership import SessionLease
 from .history_receipts import AppendCapture
+from .json_preferences import _replace as replace_with_retry
 from .process_env import pid_alive
 from .session_journal import JournalState, SessionWriteConflict, session_journal
 
@@ -44,6 +47,24 @@ _REPLACE_PREFIXES = (b'{"type": "replace"', b'{"type":"replace"')
 _STATE_PREFIXES = (b'{"type": "state"', b'{"type":"state"')
 
 _PENDING = "_pending_journal_append"
+_LEASED_APPEND = "_leased_journal_append"
+
+
+def _staging_key(path: Path) -> str:
+    # Keep even long Unicode session names within the filename length limit.
+    return hashlib.sha256(os.fsencode(os.path.normcase(path.name))).hexdigest()[:24]
+
+
+def _publish_json(path: Path, data: dict) -> None:
+    """Publish only a complete sibling file, even when Windows has a reader."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".session-{os.getpid()}-{_staging_key(path)}-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        replace_with_retry(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 class _HeaderChanged(OSError):
@@ -137,6 +158,23 @@ class SessionStore:
         from .appshot_media import AppshotMediaStore
         return AppshotMediaStore(self.logical_path)
 
+    def _abandoned_target(self, temp: Path) -> str | None:
+        match = re.fullmatch(r"\.session-([1-9][0-9]{0,9})-([a-f0-9]{24})-[a-z0-9_]+\.tmp", temp.name)
+        if match and int(match[1]) < 2**31 and not self._process_alive(int(match[1])):
+            return match[2]
+        return None
+
+    def discard_abandoned_saves(self, paths: Iterable[Path]) -> None:
+        """Remove only dead writers' staging files for these exact session targets."""
+        targets = {(path.parent, _staging_key(path)) for path in paths if path.suffix == ".json"}
+        for directory in {parent for parent, _ in targets}:
+            for temp in directory.glob(".session-*.tmp"):
+                key = self._abandoned_target(temp)
+                if not key or (directory, key) not in targets:
+                    continue
+                self._branches._safe(temp)
+                temp.unlink(missing_ok=True)
+
     def related_paths(self, *, include_branches: bool = True) -> list[Path]:
         paths = [
             self.legacy_path,
@@ -166,7 +204,12 @@ class SessionStore:
                         paths.append(path)
                         child = SessionStore(artifacts / f"{self.logical_path.stem}.{match[1]}.conv.json", branch_id="main")
                         paths.extend(child.related_paths(include_branches=False))
-            paths.extend(self._branches.all_related_paths())
+            # The branch directory belongs to this session, even when an
+            # inactive head crashed before its first target was published.
+            for path in self._branches.all_related_paths():
+                if path.name.startswith(".session-") and path.suffix == ".tmp" and not self._abandoned_target(path):
+                    continue
+                paths.append(path)
             for path in paths:
                 self._branches._safe(path)
         return list(dict.fromkeys(paths))
@@ -239,11 +282,7 @@ class SessionStore:
 
     def save_hindsight_sync_state(self, state: dict[str, Any]) -> Path:
         """Atomically persist the per-session Hindsight delivery cursor."""
-        self.hindsight_sync_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.hindsight_sync_path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(state, handle, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.hindsight_sync_path)
+        _publish_json(self.hindsight_sync_path, state)
         return self.hindsight_sync_path
 
     @staticmethod
@@ -300,7 +339,13 @@ class SessionStore:
                         return self._load(readonly=True)
                     except _HeaderChanged:
                         continue
-            return self._load(readonly=readonly)
+            data = self._load(readonly=readonly)
+            if not readonly:
+                try:
+                    self.discard_abandoned_saves((self.snapshot_path, self.header_path, self.hindsight_sync_path))
+                except OSError as exc:
+                    logger.warning("Deferred session temporary file cleanup: %s", type(exc).__name__)
+            return data
 
     def observe_staged_load(self) -> None:
         """Use the validated candidate's preloaded state for writing."""
@@ -339,7 +384,7 @@ class SessionStore:
         offset = self._pending_offset(self._header(), info)
         return info.st_size if offset is None else offset
 
-    def _recover_pending(self, header: dict) -> None:
+    def _recover_pending(self, header: dict, leased: bool) -> None:
         """Only a writer may quarantine an interrupted tail, never a preview."""
         if _PENDING not in header:
             return
@@ -348,7 +393,10 @@ class SessionStore:
             offset = self._pending_offset(header, info)
             assert offset is not None
             pid = header[_PENDING][3]
-            if pid != os.getpid() and self._process_alive(pid):
+            # Classic CLI and API writers can publish without holding a lease.
+            # Only two verified leases exclude overlap. Old headers have no proof.
+            both_leased = leased and header.get(_LEASED_APPEND) == header[_PENDING][4]
+            if pid != os.getpid() and not both_leased and self._process_alive(pid):
                 raise OSError("Session save is still in progress")
             if info.st_size > offset:
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or self.jsonl_path.is_symlink():
@@ -368,6 +416,7 @@ class SessionStore:
                     raise OSError("Session journal changed during recovery")
                 stream.truncate(offset)
         del header[_PENDING]
+        header.pop(_LEASED_APPEND, None)
         self._write_header(header)
         self._journal.seen = self._journal.state()
         self._invalidate_message_count_cache()
@@ -442,6 +491,7 @@ class SessionStore:
         # Two readers can see the same journal length on opposite sides of
         # publication. A pending view must be reopened before editing the commit.
         self._pending_view = header.pop(_PENDING, None)
+        header.pop(_LEASED_APPEND, None)
         # Only the committed header attests the current evidence window. A
         # legacy or missing header must not resurrect a stale snapshot's proof.
         data.pop("skill_evidence", None)
@@ -465,18 +515,18 @@ class SessionStore:
                     or self._pending_view is not None and self._pending_view != previous.get(_PENDING)):
                 self.write_conflicted = True
                 raise SessionWriteConflict(self.logical_path, data)
-            self._recover_pending(previous)
+            leased = isinstance(lease, SessionLease) and lease.owns(self.logical_path)
+            self._recover_pending(previous, leased)
             self._pending_view = None
             capture = None
             # An opened or recovered run first writes lifecycle bytes. Only a
             # steady writer may vouch for the entire interval around _save.
-            if isinstance(lease, SessionLease) and self._run_id and not self._closed and not snapshot:
+            if leased and self._run_id and not self._closed and not snapshot:
                 try:
-                    if lease.owns(self.logical_path):
-                        capture = AppendCapture.begin(self)
+                    capture = AppendCapture.begin(self)
                 except Exception:
                     logger.debug("History index receipt sampling unavailable", exc_info=True)
-            self._save(data, append_from, snapshot, capture, previous)
+            self._save(data, append_from, snapshot, capture, previous, leased)
             self._journal.seen = self._journal.state()
             self.write_conflicted = False
             if capture is not None and capture.end is not None:
@@ -487,7 +537,7 @@ class SessionStore:
                     logger.debug("History index receipt publication unavailable", exc_info=True)
 
     def _save(self, data: dict[str, Any], append_from: int, snapshot: bool,
-              capture: AppendCapture | None, previous: dict) -> None:
+              capture: AppendCapture | None, previous: dict, leased: bool) -> None:
         archives = data.get("_pending_tool_archives", {})
         if archives:
             data = dict(data)
@@ -544,7 +594,11 @@ class SessionStore:
             with self.jsonl_path.open("ab") as journal:
                 info = os.fstat(journal.fileno())
             marker = [info.st_dev, info.st_ino, info.st_size, os.getpid(), uuid.uuid4().int]
-            self._publish_header({**previous, _PENDING: marker})
+            pending = {**previous, _PENDING: marker}
+            if leased:
+                # Bind the proof to this append without changing the legacy marker shape.
+                pending[_LEASED_APPEND] = marker[4]
+            self._publish_header(pending)
             self._pending_view = marker
         try:
             written = self._append_jsonl(records, capture=capture if not replace and not archives else None)
@@ -588,11 +642,7 @@ class SessionStore:
             self._invalidate_message_count_cache()
 
     def save_snapshot(self, data: dict[str, Any]) -> None:
-        self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.snapshot_path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.snapshot_path)
+        _publish_json(self.snapshot_path, data)
         self._invalidate_message_count_cache()
 
     def _write_header(self, header: dict[str, Any]) -> None:
@@ -600,11 +650,7 @@ class SessionStore:
         self._publish_header(header)
 
     def _publish_header(self, header: dict[str, Any]) -> None:
-        self.header_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.header_path.with_suffix(".tmp")
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(header, handle, ensure_ascii=False, indent=2)
-        os.replace(temporary, self.header_path)
+        _publish_json(self.header_path, header)
 
     def _append_lifecycle(
         self,

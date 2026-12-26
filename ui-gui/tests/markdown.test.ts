@@ -98,3 +98,31 @@ test("math-aware rendering never changes the original message value", () => {
   const html = render(input);
   assert.equal(input, before); assert.match(html, /class="katex/); assert.match(html, /print/);
 });
+
+test("remote Markdown images offer their host and description without loading", () => {
+  const text = "![查看示意图](https://images.example.test/private/path.png?ref=fixture)";
+  const html = render(text);
+  assert.doesNotMatch(html, /<img\b|private\/path|ref=fixture/);
+  assert.match(html, /<button\b/);
+  assert.match(html, /images\.example\.test/);
+  assert.match(html, /查看示意图/);
+});
+
+test("disabled Markdown images stay plain text", () => {
+  const html = renderToStaticMarkup(React.createElement(Markdown, {
+    text: "![说明](https://images.example.test/pixel.png)", disableImages: true, fail() {},
+  }));
+  assert.match(html, /说明/);
+  assert.doesNotMatch(html, /<img\b|<button\b|images\.example\.test/);
+});
+
+test("a report from another agent is laid out to read: nothing in it runs, loads or opens a file", () => {
+  const text = "**检查** [文件](./readme.md) [绝对](/Users/demo/a.md) [网址](https://example.org)\n\n![示意](./a.png) ![远程](https://example.org/a.png)\n\n```card\n<p>hi</p>\n```\n\n```card\n<p>unfinished";
+  const shown = renderToStaticMarkup(React.createElement(Markdown, { text, readOnly: true, fail() {} }));
+  assert.match(shown, /<strong>检查<\/strong>/);
+  assert.deepEqual([...shown.matchAll(/<a [^>]*href="([^"]*)"/g)].map(m => m[1]), ["https://example.org"]);
+  assert.ok(shown.includes("文件") && shown.includes("绝对") && shown.includes("示意") && shown.includes("远程"));
+  assert.doesNotMatch(shown, /<iframe|<img|加载图片|查看卡片|可交互卡片/);
+  assert.match(shown, /&lt;p&gt;hi&lt;\/p&gt;/, "a card is there as its source");
+  assert.match(render(text), /可交互卡片/, "the conversation's own cards still run");
+});

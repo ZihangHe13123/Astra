@@ -13,7 +13,10 @@ from collections.abc import Iterable
 from contextlib import closing
 from datetime import date, datetime
 
-from agent.runtime.approval_inbox import LOCAL_CHECKS, REVIEW_REASONS, approval_db_path
+from agent.runtime.approval_inbox import (
+    DENIAL_REASONS, LOCAL_CHECKS, QUOTE_STATUSES, REVIEW_REASONS, TURN_ORIGINS, UNSPECIFIED_REASON, WEB_READS,
+    WEB_RULE_RESULTS, approval_db_path,
+)
 from agent.runtime.approval_policy import safe_id
 from agent.runtime.auto_authorization import REVIEWER_REFUSAL_ERROR
 from agent.runtime.jobs.calendar import local_timezone_name, zone
@@ -81,6 +84,41 @@ def _unfinished(rows: Iterable[sqlite3.Row]) -> dict:
     return {"count": len(request_ids), "request_ids": request_ids}
 
 
+def _known(value: object, names: Iterable[str]) -> str:
+    return value if isinstance(value, str) and value in names else "unknown"
+
+
+def _by_origin(rows: list[sqlite3.Row]) -> dict:
+    """What happened to the calls of each kind of turn. A share of model denials is over the valid verdicts only."""
+    groups: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    for row in rows:
+        groups[_known(row["turn_origin"], TURN_ORIGINS)].append(row)
+    counted = {}
+    for origin, group in sorted(groups.items()):
+        reviewed = [row for row in group if row["model_decision"] in {"allow", "deny"} and row["unseen_code"] != 1]
+        denied = [row for row in group if row["applied"] == "auto_denied"]
+        counted[origin] = {
+            "count": len(group), "model_verdicts": len(reviewed),
+            "model_denied": sum(row["model_decision"] == "deny" for row in reviewed),
+            "blocked_locally": sum(row["unseen_code"] == 1 or not row["sent_at"] for row in denied),
+            "handoff_attached": sum(row["handoff_attached"] == 1 and bool(row["sent_at"]) for row in group),
+        }
+    return counted
+
+
+def _web_rule(rows: list[sqlite3.Row]) -> dict:
+    """Refused searches and page reads, and which of them the candidate rule would have released. None were."""
+    calls = [row for row in rows if row["tool"] in WEB_READS]
+    denied = [row for row in calls if row["applied"] == "auto_denied"]
+    tagged = [(row["request_id"], _known(row["web_rule"], WEB_RULE_RESULTS)) for row in denied if row["card_reason"] == "risk_tag"]
+    return {
+        "calls": len(calls), "auto_allowed": sum(row["applied"] == "auto_allowed" for row in calls),
+        "denied_by_reason": dict(Counter(row["card_reason"] for row in denied)),
+        "risk_tag_denials": dict(Counter(result for _, result in tagged)),
+        "would_allow_request_ids": [request_id for request_id, result in tagged if result == "would_allow"],
+    }
+
+
 def _trial_report(rows: list[sqlite3.Row]) -> dict:
     cards = [row for row in rows if row["applied"] == "card"]
     reasons = Counter(row["card_reason"] for row in cards if row["card_reason"])
@@ -108,8 +146,14 @@ def _trial_report(rows: list[sqlite3.Row]) -> dict:
             reasons_local["unknown"] += 1
     reviewed_cards = [row for row in reviewed if row["applied"] == "card"]
     allowed_cards = [row for row in reviewed_cards if row["final_verdict"] == "allow"]
+    verdicts = [row for row in rows if row["model_decision"] in {"allow", "deny"}]
     return {
         "local_reasons": dict(reasons_local),
+        "by_origin": _by_origin(rows),
+        "web_rule": _web_rule(rows),
+        "reason_codes": dict(Counter(_known(row["reason_code"], (*DENIAL_REASONS, UNSPECIFIED_REASON))
+                                     for row in verdicts if row["model_decision"] == "deny")),
+        "quote_statuses": dict(Counter(_known(row["quote_status"], QUOTE_STATUSES) for row in verdicts)),
         "unseen": {
             "count": len(unseen), "named": {key: named[key] for key in ("latest", "earlier", "none")},
             "shadow_reviews": len(reviewed), "shadow_allows": sum(row["final_verdict"] == "allow" for row in reviewed),
@@ -156,8 +200,10 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
     matched = "s.matched_policy" if "matched_policy" in columns else "'[]' AS matched_policy"
     finish = "s.finish_reason" if "finish_reason" in columns else "NULL AS finish_reason"
     reasoning = "s.reasoning_tokens" if "reasoning_tokens" in columns else "NULL AS reasoning_tokens"
+    markers = ", ".join(f"s.{name}" if name in columns else f"NULL AS {name}"
+                        for name in ("reason_code", "turn_origin", "handoff_attached", "quote_status", "web_rule"))
     rows = db.execute(f"""
-        SELECT s.request_id, s.created_at, s.completed_at, s.tool, s.rule_verdict, s.hard_floor_kind,
+        SELECT {markers}, s.request_id, s.created_at, s.completed_at, s.tool, s.rule_verdict, s.hard_floor_kind,
                s.quote_verified, s.model_decision, {unseen_code}, {unseen_named}, {local_reasons}, {matched},
                s.final_verdict, s.error, {finish}, {reasoning}, s.reason = 'reviewer_unavailable' AS unavailable,
                s.latency_ms, s.cost_usd, s.sent_at, a.state, a.decision, {decision_source} AS decision_source,
@@ -167,6 +213,17 @@ def make_report(db: sqlite3.Connection, since: str = "") -> dict:
     """).fetchall() if available else []
     rows = [row for row in rows if not since or _day(row["created_at"]) >= since]
     auto = _trial_report([row for row in rows if row["mode"] == "auto"])
+    # Unlike web_rule (approval rows), these totals also include unreviewed dispatches.
+    # An older database cannot tell us how many calls did not go through approval.
+    auto["web_activity"] = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_web_activity'").fetchone():
+        auto["web_activity"] = {
+            tool: {"attempted": attempted, "executed": executed}
+            for tool, attempted, executed in db.execute(
+                "SELECT tool, sum(attempted), sum(executed) FROM review_web_activity WHERE day >= ? GROUP BY tool",
+                (since,),
+            ) if tool in WEB_READS
+        }
     auto["local_checks"] = {}
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_local_checks'").fetchone():
         auto["local_checks"] = {reason: total for reason, total in db.execute(

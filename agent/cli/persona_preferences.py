@@ -55,9 +55,12 @@ def startup_system_prompt(env_persona: str | None = None) -> tuple[str, str]:
     return name, prompt
 
 
-def startup_persona(env_persona: str | None = None) -> tuple[str, str, PersonaState]:
-    """Return selected persona, assembled prompt, and versioned state metadata."""
-    name = resolve_startup_persona(env_persona)
+def startup_persona(env_persona: str | None = None, *, own: str | None = None) -> tuple[str, str, PersonaState]:
+    """Return selected persona, assembled prompt, and versioned state metadata.
+
+    ``own`` is the persona of a conversation that keeps its own choice; it comes before the saved default.
+    """
+    name = resolve_selectable_profile_name(own) or resolve_startup_persona(env_persona)
     profile = get_prompt_profile(name)
     data = _read_settings(model_settings_path())
     selected = data.get("selected_persona")

@@ -428,6 +428,16 @@ try {
  await composerInput.press('Tab'); assert.equal(await composerInput.inputValue(),'/memory wiki revoke');
  await composerInput.fill('/memory wiki revoke m');
  await composerInput.press('Tab'); assert.equal(await composerInput.inputValue(),'/memory wiki revoke merge');
+ // Approval help lists the tiers, then opens the review settings one step at a time from the keyboard.
+ await composerInput.fill('/approval ');
+ await page.screenshot({path:join(output,'approval-help.png'),animations:'disabled'});
+ for(let i=0;i<4;i++) await composerInput.press('ArrowDown');
+ await composerInput.press('Enter'); assert.equal(await composerInput.inputValue(),'/approval review ');
+ await suggestions.getByRole('option').filter({hasText:'发送内容与同意'}).waitFor();
+ await page.screenshot({path:join(output,'approval-review-help.png'),animations:'disabled'});
+ await composerInput.press('Tab'); assert.equal(await composerInput.inputValue(),'/approval review status ');
+ await suggestions.getByRole('option').filter({hasText:'正式审查：附派活背景'}).click();
+ assert.equal(await composerInput.inputValue(),'/approval review status auto handoff');
  // The window's own sessions: the personal thread is the background host's, always there and never a draft.
  const ownSessions=async()=>(await page.evaluate(()=>window.astra.bootstrap())).sessions.filter(s=>!s.personal);
  assert.equal((await ownSessions()).length,0);
@@ -481,7 +491,7 @@ try {
  const ids=await page.evaluate(async()=>Promise.all(Array.from({length:5},()=>window.astra.create({}))).then(rs=>rs.map(r=>r.id)));
  assert.equal(new Set(ids).size,1); assert.equal((await ownSessions()).length,1);
  // The personal thread runs beside them, at the top of the sidebar, and cannot be closed.
- await page.getByRole('button',{name:'个人对话',exact:true}).waitFor();
+ await page.getByRole('button',{name:'Lyra',exact:true}).waitFor();
  const personal=(await page.evaluate(()=>window.astra.bootstrap())).sessions.find(s=>s.personal);
  assert.ok(personal&&!personal.isDraft&&personal.session==='personal');
  assert.match(await page.evaluate(id=>window.astra.close(id).then(()=>'',e=>String(e)),personal.id),/不能关闭/);
@@ -781,7 +791,10 @@ try {
  // the cards to verify their terminal states at either window width.
  await page.getByRole('button',{name:'关闭详情',exact:true}).click();
  await page.getByText('DELEGATE_GUI_PARENT_DONE',{exact:true}).waitFor({timeout:30000}); await idle();
- await page.getByTestId('delegate-summary').click();
+ // Finished subagents leave the conversation. Their page keeps the reports.
+ await expect(page.getByTestId('delegate-summary')).toHaveCount(0);
+ await page.getByRole('button',{name:'执行详情',exact:true}).click();
+ await page.getByRole('tab',{name:/子代理/}).click();
  await page.waitForFunction(()=>{
    const cards=[...document.querySelectorAll('section[aria-label="子代理"] article[data-delegate-id]')];
    return cards.length===3&&cards.filter(card=>card.dataset.status==='completed').length===2&&cards.filter(card=>card.dataset.status==='failed').length===1;
@@ -798,7 +811,7 @@ try {
  assert.match(await failedCard.innerText(),/DELEGATE_GUI_EXPECTED_FAILURE/);
  assert.doesNotMatch(await failedCard.innerText(),/等待结果|等待执行名额|正在处理任务/);
  assert.equal(await failedCard.locator('.delegate-activity').count(),0);
- assert.doesNotMatch(await page.getByTestId('delegate-summary').innerText(),/项进行中/);
+ await expect(page.getByTestId('delegate-summary')).toHaveCount(0);
  const delegateSession=await page.evaluate(async id=>{
    const snapshot=await window.astra.bootstrap();const session=snapshot.sessions.find(s=>s.id===id);
    return {name:session.session,mode:session.mode,title:snapshot.preferences.titles[`${session.mode}:${session.session}`]||session.session};
@@ -1086,7 +1099,7 @@ try {
  await permissionDialog.evaluate(dialog=>{dialog.scrollTop=0;});
  await autoApproval.click();
  await page.waitForFunction(async name=>{const b=await window.astra.bootstrap();const s=b.sessions.find(s=>s.id===b.active);return s?.session===name && s.info.yolo_status?.tier==='auto';},menuName);
- await permissionDialog.getByText('正式审查外发待确认，请预览接收方和数据范围。').waitFor();
+ await permissionDialog.getByText('还没允许把内容发送给审查模型，请先预览接收方和数据范围。').waitFor();
  await permissionDialog.getByRole('button',{name:'按需审批',exact:false}).click();
  await page.waitForFunction(async name=>{const b=await window.astra.bootstrap();const s=b.sessions.find(s=>s.id===b.active);return s?.session===name && s.info.yolo_status?.tier==='manual';},menuName);
  await page.getByRole('button',{name:'按需审批',exact:true}).click();
@@ -1096,6 +1109,25 @@ try {
  for(const [id,value] of oldPermissions) assert.equal(!!afterPermissions.sessions.find(s=>s.id===id).info.yolo_status?.yolo,value);
  assert.equal(requests.length,beforeHistory);
  passed('palette opens permissions and acts on visible history without changing hidden sessions');
+ // In a low window the ways into a conversation stay, and everything between them and the account row scrolls.
+ const sideWindow=await app.evaluate(({BrowserWindow})=>{
+   const window=BrowserWindow.getAllWindows()[0],bounds=window.getBounds(); window.setContentSize(920,600); return bounds;
+ });
+ const sideList=page.locator('.sidebar-scroll'), sideFixed=['.new-chat','.personal-entry','.account'].map(name=>page.locator(name));
+ await expect.poll(()=>sideList.evaluate(el=>el.scrollHeight-el.clientHeight)).toBeGreaterThan(60);
+ const sidePlaces=async()=>Promise.all(sideFixed.map(item=>item.boundingBox()));
+ const memoryEntry=sideList.getByRole('button',{name:'记忆',exact:true}), beforeScroll=await sidePlaces();
+ await expect(memoryEntry).toBeInViewport();
+ await sideList.hover(); await page.mouse.wheel(0,10000);
+ await expect.poll(()=>sideList.evaluate(el=>Math.ceil(el.scrollTop+el.clientHeight)>=el.scrollHeight)).toBe(true);
+ await expect(sideList).toHaveAttribute('data-scrolled','');
+ await expect(sideList.getByRole('button',{name:'命令与功能',exact:false})).not.toBeInViewport();
+ assert.deepEqual(await sidePlaces(),beforeScroll);
+ await page.mouse.wheel(0,-10000);
+ await expect(sideList).not.toHaveAttribute('data-scrolled');
+ await expect(memoryEntry).toBeInViewport();
+ await app.evaluate(({BrowserWindow},bounds)=>BrowserWindow.getAllWindows()[0].setBounds(bounds),sideWindow);
+ passed('new and personal conversation stay in place while the rest of the sidebar scrolls');
  await palette('/persona'); await page.getByRole('dialog',{name:'人格设置'}).waitFor();
  await page.getByRole('button',{name:'关闭',exact:true}).click();
  await palette('/session'); await page.getByRole('dialog',{name:'管理会话'}).waitFor();

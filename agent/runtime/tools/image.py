@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
-import os
 import re
 import struct
 import subprocess
@@ -34,13 +33,7 @@ def _resolve_image_path(path: str, root: Path) -> Path:
             tail = (mnt_match.group(2) or "").replace("/", "\\")
             normalized = f"{mnt_match.group(1).upper()}:\\{tail}"
         elif normalized.startswith("/"):
-            distro = (
-                os.getenv("AGENT_WSL_DISTRO", "").strip()
-                or "Ubuntu"
-            )
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+", distro):
-                raise ValueError("WSL distro contains unsupported characters")
-            normalized = rf"\\wsl.localhost\{distro}" + normalized.replace("/", "\\")
+            normalized = rf"\\wsl.localhost\{_wsl_distro()}" + normalized.replace("/", "\\")
 
     image_path = Path(normalized).expanduser()
     if not image_path.is_absolute():
@@ -54,10 +47,11 @@ def _resolve_image_path(path: str, root: Path) -> Path:
 
 
 def _wsl_distro() -> str:
-    distro = (
-        os.getenv("AGENT_WSL_DISTRO", "").strip()
-        or "Ubuntu"
-    )
+    from agent.sandbox.wsl import wsl_distribution
+
+    distro = wsl_distribution()
+    if distro is None:
+        raise ValueError("This is a Linux path, and WSL has no usable distribution on this computer. Use a Windows path.")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", distro):
         raise ValueError("WSL distro contains unsupported characters")
     return distro

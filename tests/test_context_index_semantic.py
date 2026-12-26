@@ -157,7 +157,9 @@ def test_semantic_record_lifecycle_is_authoritative_even_after_reindex(archive, 
 
 def test_window_active_context_and_named_target_filters_apply_to_vectors(archive):
     assert not recommend(archive, "session", "NUS 课程讲师是谁").relevance
-    assert not recommend(archive, "memory", "昨天我的联络习惯如何").relevance
+    dated = plan_query("昨天我的联络习惯如何", NOW)
+    assert recommend(archive, "memory", plan=dated).relevance
+    assert not recommend(archive, "memory", plan=replace(dated, window_only=True)).relevance
     from agent.runtime.context_index.session_source import content_fingerprint
     assert not recommend(archive, "session", active=frozenset({content_fingerprint(TEXT)})).relevance
     assert not recommend(archive, "memory", "谢谢").relevance
@@ -234,7 +236,7 @@ def test_partial_semantic_selection_keeps_vector_ids_and_time_scope(archive, mon
                        [(struct.pack("<2f", float(key) + 1, 0), key) for key in ids_by_text.values()])
     plan = plan_query(QUERY, NOW)
     if filter_kind == "window":
-        plan = replace(plan, time_start=NOW.timestamp() - 90, time_end=NOW.timestamp() - 45)
+        plan = replace(plan, time_start=NOW.timestamp() - 90, time_end=NOW.timestamp() - 45, window_only=True)
         expected_texts = {TEXT}
     else:
         with sqlite3.connect(archive.vectors) as db:

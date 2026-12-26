@@ -46,6 +46,15 @@ def store(tmp_path, monkeypatch):
     return store_at(tmp_path / "state")
 
 
+def test_a_credential_never_reaches_the_planner(store):
+    key = "sk-ant-api03-" + "Ab1" * 20
+    store.record_message("personal", f"用这个 {key} 试一下，明天十点复诊", at=NOW - 60)
+    script = Script({})
+    run_plan(store, script)
+    sent = json.dumps(script.requests[0][0], ensure_ascii=False)
+    assert "明天十点复诊" in sent and "Ab1Ab1" not in sent
+
+
 @pytest.mark.parametrize("reasoning", ["off", "high"])
 def test_input_dates_relative_to_sent_jobs_items_and_reasoning(store, tmp_path, reasoning):
     for i in range(13):
@@ -172,6 +181,75 @@ def test_late_plan_for_an_imminent_event_attaches_now_but_a_time_after_the_event
     [item] = store.list_items(now)["open"]
     assert (item["plan_how"], item["plan_at"]) == ("attach", now)
     assert [e["message_id"] for e in item["evidence"]] == [valid_ref]
+
+
+def _planned_event(store, *, state="open"):
+    old = store.record_message("weixin", "周五复诊", at=NOW - 4000)
+    new = store.record_message("personal", "改一下提醒", at=NOW - 60)
+    planned = ts("2026-12-10 10:00") if state == "open" else NOW - 3600 + 37
+    with store.jobs.transaction() as db:
+        store.record_pass(db, started_at=NOW-500, finished_at=NOW-300, outcome="ok", through=old)
+        ident = store.add_item(db, {**item_values(NOW, old), "event_at": ts("2026-12-11 10:00"),
+                                    "plan_at": planned}, NOW - 4000)
+        if state == "mentioned":
+            store.update_item(db, ident, {"state": state, "mentioned_at": NOW - 3000,
+                                          "mentioned_place": "push", "job_id": "old-job"}, NOW - 3000,
+                              event="mentioned")
+        elif state == "firing":
+            store.update_item(db, ident, {"state": state}, NOW - 100, event="fired")
+    return ident, new
+
+
+@pytest.mark.parametrize(("state", "how", "when", "expected", "adjustments"), [
+    ("open", "push", "2026-12-09 20:00", "2026-12-09 20:00", {}),
+    ("open", "attach", "2026-12-10 10:00", "2026-12-10 10:00", {}),
+    ("mentioned", "push", "2026-12-10 09:00", "2026-12-10 09:00", {}),
+    ("open", "push", "2026-12-09 23:20", "2026-12-10 08:00", {"quiet_shift": 1}),
+])
+def test_plan_only_update_reopens_event_and_preserves_event_time(store, state, how, when, expected, adjustments):
+    ident, new = _planned_event(store, state=state)
+    op = {"id": ident, "evidence": [new], "plan": {"at": when, "how": how}}
+    if how == "attach":
+        op["event_at"] = "2026-12-11 10:00"
+    result = run_plan(store, Script({"update": [op]}))
+    assert result["updated"] == 1 and result["rejected"] == adjustments
+    item = store.item(ident)
+    assert (item["event_at"], item["all_day"]) == (ts("2026-12-11 10:00"), False)
+    assert (item["plan_how"], item["plan_at"]) == (how, ts(expected))
+    assert (item["state"], item["mentioned_at"], item["mentioned_place"], item["job_id"]) == ("open", None, "", "")
+    assert [e["message_id"] for e in item["evidence"]] == [new]
+
+
+def test_plan_only_update_repeating_past_minute_keeps_mention_and_only_edits_text(store, monkeypatch):
+    from agent.runtime.followups import decisions
+
+    ident, new = _planned_event(store, state="mentioned")
+    before = store.item(ident)
+    planner = Mock(wraps=decisions._plan)
+    monkeypatch.setattr(decisions, "_plan", planner)
+    op = {"id": ident, "evidence": [new], "what": "牙科复诊", "plan": {"at": "2026-12-04 07:00", "how": "push"}}
+    result = run_plan(store, Script({"update": [op]}))
+    assert result["updated"] == 1 and not result["rejected"]
+    item = store.item(ident)
+    assert item["what"] == "牙科复诊"
+    assert all(item[key] == before[key] for key in (
+        "state", "event_at", "all_day", "plan_at", "plan_how", "mentioned_at", "mentioned_place", "job_id", "evidence"))
+    planner.assert_not_called()
+
+
+@pytest.mark.parametrize(("state", "plan", "reason"), [
+    ("open", None, "bad_plan"),
+    ("open", {"at": "2026-12-09", "how": "push"}, "bad_plan"),
+    ("open", {"at": "2026-12-10 10:00", "how": "mail"}, "bad_plan"),
+    ("firing", {"at": "2026-12-10 10:00", "how": "push"}, "busy"),
+])
+def test_plan_only_update_rejects_invalid_or_busy_without_changing_item(store, state, plan, reason):
+    ident, new = _planned_event(store, state=state)
+    before = store.item(ident)
+    op = {"id": ident, "evidence": [new], "what": "不要保存", "plan": plan}
+    result = run_plan(store, Script({"update": [op]}))
+    assert not result["updated"] and result["rejected"] == {reason: 1}
+    assert store.item(ident) == before
 
 
 def test_quiet_adjustments_and_reschedule_a_mentioned_item(store):

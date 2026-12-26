@@ -53,6 +53,15 @@ export type ContextCompactionEvent = {
   tokens_after?: number;
   target_tokens?: number;
   method?: "none" | "cleanup" | "summary" | "truncate";
+  /** What the summary was written from. `reason` says why it was not the conversation itself. */
+  summary?: {
+    source: "conversation" | "excerpt" | "none";
+    reason?: string;
+    prompt_tokens?: number;
+    cached_tokens?: number;
+    /** The start of a turn too long to keep whole was summarized from an excerpt besides. */
+    turn_excerpt?: boolean;
+  };
   dropped_steps?: number;
   cleared_results?: number;
 };
@@ -301,6 +310,7 @@ export type PyEvent =
       state: "approved" | "denied" | "cancelled" | "orphaned" | "timed_out";
       decision?: "once" | "task" | "session" | "always" | "deny" | "";
     }
+  | { type: "approval_grant_result"; request_id: string; session_id?: string; effective: "always" | "session"; message: string }
   | {
       type: "approval_response_rejected";
       code?: string;
@@ -338,7 +348,7 @@ export type PyEvent =
   | { type: "restart_ready"; request_id: string; session: string; replayed?: boolean }
   | { type: "restart_status"; request_id: string; state: string; message: string }
   | { type: "wakeup_status"; plan: Record<string, unknown>; message: string }
-  | { type: "peer_message"; direction: "in" | "out"; peer: string; task_id: string; state: string; text: string }
+  | { type: "peer_message"; direction: "in" | "out"; peer: string; task_id: string; state: string; text: string; note?: string }
   | { type: "background_wakeup"; state: "started" | "limited"; message: string }
   | { type: "memory_notice"; event: "saved" | "revised" | "forgotten" | "standing"; memory_id: string; summary: string; kind: string; scope: string; previous_id?: string; origin?: "consolidation"; standing?: string; previous_standing?: string }
   | { type: "memory_notice"; event: "proposed"; count: number; summary: string }

@@ -246,7 +246,7 @@ def test_window_launcher_sets_and_restores_provenance_for_each_turn(store, tmp_p
     async def stream(msg, **_):
         notes.append(attach_note(store, NOW))
     view = backend.AgentChannelRouter.WindowView(SimpleNamespace(session_path=str(tmp_path / (session + ".json")),
-                                                          session_scope=session),
+                                                          session_scope=session, branch_id="main"),
                                                 SimpleNamespace(config=SimpleNamespace(connection_required=False)))
     mode = SimpleNamespace(active=False)
     ns = dict(vars(backend), channel_host=True, personal_thread=True, movable=False,
@@ -300,7 +300,8 @@ def test_weixin_router_attaches_only_on_the_owners_private_turn(store, tmp_path,
         router = AgentChannelRouter(Agent(), asyncio.Lock(), tmp_path / "sessions",
                                     on_weixin_message=ns["remember_weixin_message"])
         try:
-            await router.handle(ChannelMessage("weixin", "chat", sender, "你好", is_group=group))
+            await router.handle(ChannelMessage(
+                "weixin", "chat", sender, "你好", is_group=group, local_tools=sender == "me" and not group))
             await recorder.drain()
         finally:
             router.release_contexts()

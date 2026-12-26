@@ -26,7 +26,8 @@ from agent.runtime.sqlite_wal import enable_wal
 logger = logging.getLogger(__name__)
 
 MAX_OUTPUT = 64_000
-SCHEMA_VERSION = 15
+ONE_SHOT_GRACE = 300
+SCHEMA_VERSION = 16
 # A job started by events (new mail, a new file) has no time of its own.
 NEVER = 253402300799.0
 TRIGGER_TYPES = frozenset({"mail", "file", "webhook"})
@@ -38,6 +39,12 @@ DEFAULT_TARGETS = ("desktop",)
 # Every result is also written into the personal thread, the conversation the desktop's background host
 # keeps (specs/personal-thread.md). It is queued like a push but chosen by no job.
 THREAD_TARGET = "thread"
+
+
+def always_catch_up(spec: dict, interval_seconds: float, grace_seconds: float) -> bool:
+    """Existing one-time reminders use the same default grace value as new ones."""
+    return (spec["kind"] == "reminder" and not (interval_seconds or spec.get("calendar") or spec.get("trigger"))
+            and grace_seconds == ONE_SHOT_GRACE)
 
 
 def personal_result(spec: dict) -> bool:
@@ -318,6 +325,11 @@ class JobStore:
                     for column in ("opening", "opening_context"):
                         if column not in columns:
                             db.execute(f"ALTER TABLE assistance ADD COLUMN {column} TEXT")
+                if current < 16:
+                    from agent.runtime.followups.store import FollowupStore
+                    FollowupStore.mask_saved(db)
+                    if "closed" not in {r["name"] for r in db.execute("PRAGMA table_info(assistance_suggestions)")}:
+                        db.execute("ALTER TABLE assistance_suggestions ADD COLUMN closed TEXT NOT NULL DEFAULT ''")
                 if current < SCHEMA_VERSION:
                     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             except BaseException:
@@ -389,7 +401,7 @@ class JobStore:
             workdir: Path, next_at: float | None = None, interval_seconds: float = 0,
             calendar: dict | None = None, trigger: dict | None = None, notify: str = "always",
             targets: list[str] | tuple[str, ...] = DEFAULT_TARGETS, attachments: list[str] | None = None,
-            grace_seconds: float = 300, kind: str = "check", model: str = "",
+            grace_seconds: float = ONE_SHOT_GRACE, kind: str = "check", model: str = "",
             web: bool = False, mail: bool = False, read_calendar: bool = False, idle_seconds: float = 120,
             timeout_seconds: float | None = None, max_iterations: int | None = None, series: str = "",
             monitor_url: str = "", monitor_pointer: str = "", now: float | None = None) -> dict:
@@ -474,12 +486,25 @@ class JobStore:
                 "web": False, "mail": False, "read_calendar": False, "targets": ["desktop"] if today else []}
         return self._insert_followup(db, spec, now)
 
-    def add_followup_check(self, db: JobConnection, item: sqlite3.Row, now: float, *, waiting: bool) -> str:
+    def add_followup_check(self, db: JobConnection, item: sqlite3.Row, now: float, *, waiting: bool,
+                           model: str = "") -> str:
+        """``model`` is the authorized executor, or "" for the main model as it is when the check runs."""
         label = f"跟进事项 {item['id']}"
         spec = {"kind": "followup", "followup_id": item["id"], "check": True, "name": item["what"],
                 "prompt": f"{label} 第 {item['checks_done'] + 1} 次检查", "original_request": f"{label}：{item['question']}",
-                "model": "", **FOLLOWUP_RESEARCH_LIMITS, "web": True, "targets": ["desktop"]}
+                "model": model, **FOLLOWUP_RESEARCH_LIMITS, "web": True, "targets": ["desktop"]}
         return self._insert_followup(db, spec, now)
+
+    def add_followup_notice(self, db: JobConnection, identity: str, name: str, text: str, now: float) -> str:
+        """Tell the person once, in the personal conversation, about an item that no model looked at."""
+        spec = {"kind": "followup", "followup_id": identity, "check": True, "notice": True, "name": name,
+                "prompt": name, "original_request": name, "model": "", "targets": ["desktop"]}
+        job, run = self._insert_job(db, spec, now, 0, 3600, now), uuid.uuid4().hex
+        db.execute("UPDATE jobs SET state='completed' WHERE id=?", (job,))
+        db.execute("""INSERT INTO runs(id,job_id,scheduled_at,created_at,finished_at,state,spec,output)
+                      VALUES (?,?,?,?,?,'completed',?,?)""", (run, job, now, now, now, json.dumps(spec), text))
+        db.execute("INSERT INTO deliveries (run_id,state) VALUES (?,'pending')", (run,))
+        return run
 
     def add_assistance(self, db: JobConnection, identity: str, now: float) -> str:
         spec = {"kind": "followup", "followup_id": identity, "assistance": True, "name": "主动帮助",
@@ -891,7 +916,8 @@ class JobStore:
                     "Paused because nobody talked to Astra for 7 days. Resume the job to continue."))
                 continue
             older, latest, following = self._slots(job["next_at"], period, calendar, now)
-            eligible = now - latest <= job["grace_seconds"]
+            grace = job["grace_seconds"]
+            eligible = now - latest <= grace or always_catch_up(spec, period, grace)
             missed = older if eligible else older + 1
             if missed:
                 self._insert_run(db, job, job["next_at"], now, skipped=missed)
@@ -1048,7 +1074,8 @@ class JobStore:
         with self.connect() as db:
             return [self.record(row) for row in db.execute(
                 "SELECT pushes.run_id,pushes.target,pushes.attempts,runs.job_id,runs.state AS run_state,runs.output,"
-                "runs.detail,runs.spec,coalesce(s.promoted_at,runs.created_at) AS created_at,runs.finished_at,"
+                "runs.detail,runs.spec,runs.scheduled_at,coalesce(s.promoted_at,runs.created_at) AS created_at,"
+                "runs.finished_at,"
                 "jobs.state AS job_state,jobs.paused_reason "
                 "FROM pushes JOIN runs ON runs.id=pushes.run_id JOIN jobs ON jobs.id=runs.job_id "
                 "LEFT JOIN assistance_suggestions s ON s.run_id=runs.id "

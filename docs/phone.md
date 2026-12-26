@@ -14,7 +14,12 @@ the same Astra, and what it does acts on the Mac's backend. The design is in
 
 The phone opens on the **personal thread** ([desktop](gui.md#personal-thread)): the one
 conversation the desktop keeps apart from your projects, where scheduled results arrive.
-The sidebar switches to your other sessions.
+The sidebar switches to your other sessions. Tap **今日** beside Lyra to open a pending
+request in its original conversation or read a task report. The host sets the date.
+Desktop-only suggestions, saved background runs and the local workspace field in task
+details stay on the computer, and a path on the computer in Today, the task list or a report
+is cut to its file name. The conversation itself and its approval cards show what they say in
+full. On narrow screens **更多操作** includes the session log.
 
 On the phone the composer's approval and voice switches show only their icons (a shield and a
 speaker); tapping one opens the same settings as on the Mac. The **+** in the composer takes a photo or picks photos and files on the phone; a pasted
@@ -59,7 +64,9 @@ refused, turn it back on in the iPhone's Settings → Notifications → Astra.
 
 The phone is notified of what the Mac would notify you of while you are not at
 it: an approval or a question at once, and finished long replies, scheduled-job
-results and the budget notice gathered into one notification a minute. Nothing
+results, news of work the personal thread handed out (a result, stopped
+unfinished, or not done) and the budget notice gathered into one notification a
+minute. Nothing
 is sent while the phone has Astra open, and you count as away from the Mac when
 its window is not in front or the Mac has been idle or locked for two minutes.
 Tapping a notification opens that conversation.

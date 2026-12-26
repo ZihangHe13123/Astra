@@ -401,7 +401,7 @@ def test_shell_state_is_a_snapshot_until_the_command_is_rerun(agent, tmp_path):
         assert await program(agent, f"return [await load('report'), {read}]") == ["before", "after"]
 
     asyncio.run(scenario())
-    schemas = agent._available_tool_schemas("", set(), {}, set())
+    schemas = agent._available_tool_schemas(set(), {}, set())
     help_text = next(s["function"]["description"] for s in schemas if s["function"]["name"] == "run_code")
     assert "snapshot" in help_text.lower() and "rerun" in help_text.lower()
     assert "stat_file" in help_text and "search_text" in help_text

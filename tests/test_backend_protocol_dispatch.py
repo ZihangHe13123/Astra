@@ -94,3 +94,67 @@ def test_regeneration_guard_reuses_submission_receipts_and_keeps_cancel_availabl
     for frame in ({"type": "command", "cmd": " /cancel "}, {"type": "tool_approval_response"}):
         assert not reject_regenerating_input(frame, submissions, sent.append)
     assert sent == []
+
+
+def test_connect_keeps_the_same_named_profile_and_the_backend_usable_on_save_failure(tmp_path):
+    import threading
+    from http.server import ThreadingHTTPServer
+    from test_auto_review import FakeAnthropic, _send
+
+    settings = tmp_path / "edited.json"
+    models = tmp_path / "user.yaml"
+    original = b"models:\n  fixture:\n    base_url: http://127.0.0.1:1/v1\n    context_limit: 32768\n"
+    with ThreadingHTTPServer(("127.0.0.1", 0), FakeAnthropic) as server:
+        server.models = {"data": [{"id": "fixture"}]}
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        proc, _, _, wait = _start_question_protocol_backend(
+            tmp_path, server.server_port, "failed-connect", workdir=tmp_path,
+            env_overrides={"ASTRA_UI_SURFACE": "gui", "ASTRA_GUI_DISABLE_APPSHOT": "1",
+                           "AGENT_SETTINGS_PATH": str(settings), "AGENT_USER_MODELS_FILE": str(models)},
+        )
+        try:
+            wait(lambda event: event["type"] == "gui_ready")
+            command = f"/connect fixture http://127.0.0.1:{server.server_port}/v1"
+            for expected, prefs in ((original, b'{"theme":"light",}'), (b"- invalid profile\n", b'{}')):
+                settings.write_bytes(prefs)
+                models.write_bytes(expected)
+                _send(proc, type="command", cmd=command)
+                result = wait(lambda event: event["type"] == "tool_result" and event.get("name") == "connect")
+                assert "current model unchanged" in result["error"]
+                assert models.read_bytes() == expected
+                assert settings.read_bytes() == prefs
+            _send(proc, type="command", cmd="/budget")
+            wait(lambda event: event["type"] == "tool_result" and event.get("name") == "budget")
+        finally:
+            _stop_protocol_backend(proc)
+            server.shutdown()
+
+
+def test_a_setting_that_cannot_be_saved_is_answered_and_the_settings_survive(tmp_path):
+    """settings.json holds a slip of the hand from before the start: no command wipes it or ends the backend."""
+    settings = tmp_path / "edited" / "settings.json"
+    settings.parent.mkdir()
+    broken = '{"approval_deny_rules": ["rm"], "bar_output_mode": "atomic",}\n'
+    settings.write_text(broken, encoding="utf-8")
+    proc, _, _, wait = _start_question_protocol_backend(
+        tmp_path, 9, "unsaved-settings", workdir=tmp_path,
+        env_overrides={"ASTRA_UI_SURFACE": "gui", "ASTRA_GUI_DISABLE_APPSHOT": "1",
+                       "AGENT_SETTINGS_PATH": str(settings)},
+    )
+    try:
+        wait(lambda event: event["type"] == "gui_ready")
+        for command, reply in {
+            "/effort low": "tool_result", "/ptc code": "tool_result", "/persona lyra": "tool_result",
+            "/bar output stream": "tool_result", "/usage budget 5000": "tool_result",
+            "/vision-tiles off": "tool_result", "/context-index session": "tool_result",
+            "/search exa": "tool_result", "/voice on": "voice_status",
+            "/memory consolidation review": "memory_consolidation_status",
+        }.items():
+            proc.stdin.write(json.dumps({"type": "command", "cmd": command}) + "\n")
+            proc.stdin.flush()
+            name = command.split()[0][1:] if reply == "tool_result" else None
+            wait(lambda event, reply=reply, name=name: event["type"] == reply and event.get("name") == name
+                 and "settings.json is not a JSON object" in (event.get("error") or ""))
+            assert settings.read_text(encoding="utf-8") == broken, command
+    finally:
+        _stop_protocol_backend(proc)

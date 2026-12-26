@@ -741,6 +741,7 @@ async def _spawn_program(agent: Any, source: str = "pass", receipt=None) -> PtcP
         kwargs["env"] = docker_env(now.context.endpoint)
     elif now is not None:
         kwargs["cwd"] = now.context.directory
+        kwargs["env"] = dict(os.environ)
     if os.name == "nt":
         kwargs["creationflags"] = hidden_process_creationflags(new_process_group=True)
     else:
@@ -753,8 +754,6 @@ async def _spawn_program(agent: Any, source: str = "pass", receipt=None) -> PtcP
 
     if warm and runtime and not container_name:
         directory = Path(str(kwargs["cwd"])).stat()
-        if not quickjs:
-            kwargs["env"] = dict(os.environ)
         key = (runtime.sync(), quickjs, sys.executable, directory.st_dev, directory.st_ino, kwargs["cwd"],
                hash(tuple(kwargs["env"].items())))
         proc = await runtime.pool.acquire(key, spawn)
@@ -806,7 +805,10 @@ async def _handle_tool_request(
             return
 
     if not _tool_allowed(agent, name):
-        await reply("", f"[ToolDisabled] Tool '{name}' is not available in the current mode.")
+        hidden = agent.tools.get(name)
+        reason = (hidden.hidden_reason if hidden is not None and not hidden.discoverable else ""
+                  ) or f"Tool '{name}' is not available in the current mode."
+        await reply("", f"[ToolDisabled] {reason}")
         return
     # Authorization (policy, static approval gate, dynamic permission_check,
     # the interactive decision) lives inside the registry execute path that

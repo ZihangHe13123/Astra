@@ -40,7 +40,6 @@ from .context import AgentContext
 from .context_compressor import (
     SUMMARY_PREFIX,
     ContextCompressor,
-    _is_synthetic_user_turn,
 )
 from .context_open_history import (
     CONTEXT_OPEN_RECOVERY_HINT,
@@ -52,6 +51,7 @@ from .agent_team import MESSAGE_ENVELOPE_START
 from .deepseek import DEEPSEEK_VISION_MODELS
 from .jobs.calendar import local_timezone_name, zone
 from .llm import LLMClient, LLMIdleTimeout, LLMOverallTimeout, LLMResponseError
+from .provider_errors import CONTEXT_OVERFLOW
 from .turn_budget import (
     TurnBudgetExceeded,
     budgeted_events,
@@ -65,10 +65,12 @@ from .turn_change_store import (
     session_history_evidence,
     turn_store_scope,
 )
+from .message_source import USER_STEERING
 from .message_time import filter_message_time_events
 from .metrics import runtime_metrics
 from . import idle_compaction
-from .process_env import hidden_process_creationflags
+from .git_readonly import prepare_git_read
+from .process_env import hidden_process_creationflags, inherited_environment
 from .stream_progress import stream_with_progress
 from .project_instructions import ProjectInstructions, tool_paths
 from .prompt_budget import completion_safe_limit, prompt_cache_seconds
@@ -77,6 +79,7 @@ from .query_profiler import PROVIDER_PHASES_KEY, QueryProfiler
 from .session_journal import SessionWriteConflict
 from .skills import BUILTIN_SKILL_NAMES
 from .skill_provenance import context_changes, skill_scope, skill_stamp
+from .source_writes import workspace_source_writes
 from .tool_execution import approval_sources
 from .tool_failure import ToolFailure
 from .tools.disclosure import (
@@ -706,10 +709,10 @@ class ReActAgent(AgentBase):
     def queue_steering(self, text: str, *, request_id: str) -> bool:
         """Inject a steering message into the running turn ``request_id``.
 
-        That turn picks it up at the start of its next iteration as a
-        transient system instruction (never persisted to conversation
-        history). Another turn using this agent, such as a channel's,
-        never sees it. Call on the event-loop thread.
+        That turn picks it up at the start of its next iteration and saves
+        it as the person's own message (``_admit_steering``). Another turn
+        using this agent, such as a channel's, never sees it. Call on the
+        event-loop thread.
 
         Duplicate suppression: identical text is dropped for the rest of
         the turn (guards against TUI re-render / terminal echo re-sending
@@ -735,22 +738,16 @@ class ReActAgent(AgentBase):
         self._steering_seen = {item for item in self._steering_seen if item[0] != request_id}
         return undelivered
 
-    def _steering_overlays(self, request_id: str, *, take: bool = False) -> list[dict]:
-        """Transient system messages for the steering queued into one turn."""
+    def _admit_steering(self, request_id: str) -> list[str]:
+        """Add the steering queued into one turn to its history, as the person's words within that turn.
+
+        It used to reach a single request and leave no record, so the model later saw its own answer to
+        words that were no longer there, and took them back."""
         texts = [text for owner, text in self._steering if owner == request_id]
-        if take and texts:
-            self._steering[:] = [item for item in self._steering if item[0] != request_id]
-        return [
-            {
-                "role": "system",
-                "content": (
-                    "[USER STEERING — mid-run correction, authoritative]\n"
-                    f"{text}\n"
-                    "[END USER STEERING]"
-                ),
-            }
-            for text in texts
-        ]
+        self._steering[:] = [item for item in self._steering if item[0] != request_id]
+        for text in texts:
+            self.context.add_user(text, provenance=USER_STEERING)
+        return texts
 
     def queue_user_question_answer(self, request_id: str, text: str, *, session_scope: str = "", task_id: str = "") -> None:
         """Queue a correlated user answer until a complete tool step can admit it."""
@@ -1046,106 +1043,24 @@ class ReActAgent(AgentBase):
 
     @staticmethod
     def _strip_heredocs(text: str) -> str:
-        # Remove <<'DELIM' ... DELIM blocks so their bodies (e.g. Python
-        # comparison operators like `x > 3000`) are not mistaken for shell
-        # redirections by the source-mutation guard.
+        # Remove <<'DELIM' ... DELIM blocks so their bodies are not mistaken for commands.
         pattern = re.compile(
             r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?\r?\n.*?^\s*\1\s*$",
             re.MULTILINE | re.DOTALL,
         )
         return pattern.sub("", text)
 
-    @staticmethod
-    def _quoted_or_bare_value(match: re.Match) -> str:
-        return next((value for value in match.groups() if value is not None), "").strip()
-
     def _source_mutation_intent(self, name: str, args: dict) -> dict[str, Any]:
         """Classify source mutation as blocked, tracked, or ordinary execution."""
         if name not in {"execute_shell", "execute_python"}:
             return {"mode": "allow", "reason": "", "targets": ()}
-        payload = str(args.get("command") or args.get("code") or "")
-        lower = payload.lower().replace("\\", "/")
-        targets: set[str] = set()
-        reasons: set[str] = set()
-
-        # Python write APIs are dangerous only when their destination is
-        # source. Reading a .py file while writing an unrelated report stays allowed.
-        for match in re.finditer(
-            r"\bopen\s*\(\s*(?:\"([^\"]+)\"|'([^']+)')\s*,\s*"
-            r"(?:\"([^\"]*[wax+][^\"]*)\"|'([^']*[wax+][^']*)')",
-            lower,
-        ):
-            target = match.group(1) or match.group(2) or ""
-            if self._is_source_path(target):
-                targets.add(target)
-                reasons.add("Python open(..., write-mode)")
-        for match in re.finditer(
-            r"(?:pathlib\.)?path\s*\(\s*(?:\"([^\"]+)\"|'([^']+)')\s*\)"
-            r"\s*\.write_(?:text|bytes)\s*\(",
-            lower,
-        ):
-            target = match.group(1) or match.group(2) or ""
-            if self._is_source_path(target):
-                targets.add(target)
-                reasons.add("Path.write_text/write_bytes")
-
-        if name == "execute_python":
-            has_dynamic_write = bool(re.search(
-                r"\bopen\s*\([^)]*,\s*[\"'][^\"']*[wax+]|\.write_(?:text|bytes)\s*\(",
-                lower,
-            ))
-            if not targets and has_dynamic_write and self._is_source_path(lower):
-                targets.add("<dynamic path referencing source code>")
-                reasons.add("dynamic Python file-write API")
-        else:
-            stripped = self._strip_heredocs(lower)
-            value_pattern = r'(?:"([^\"]+)"|\'([^\']+)\'|([^\s|&;]+))'
-
-            # Inspect the redirection destination itself. A source file in the
-            # read side of `pytest x.py > report.txt` is not a mutation target.
-            for match in re.finditer(r">{1,2}(?!=)\s*" + value_pattern, stripped):
-                target = self._quoted_or_bare_value(match)
-                if target not in {"/dev/null", "nul"} and self._is_source_path(target):
-                    targets.add(target)
-                    reasons.add("shell output redirection")
-
-            for command_match in re.finditer(
-                r"\b(set-content|add-content|out-file)\b([^;&|\r\n]*)",
-                stripped,
-            ):
-                command, tail = command_match.groups()
-                path_match = re.search(
-                    r"-(?:literalpath|filepath|path)\s+" + value_pattern,
-                    tail,
-                )
-                if path_match is None:
-                    path_match = re.search(r"^\s*" + value_pattern, tail)
-                if path_match is not None:
-                    target = self._quoted_or_bare_value(path_match)
-                    if self._is_source_path(target):
-                        targets.add(target)
-                        reasons.add(f"PowerShell {command}")
-
-            if re.search(r"\bsed\s+[^;&|\r\n]*\s-i(?:\s|$)", stripped):
-                sed_targets = {
-                    token.strip("\"'(),")
-                    for token in re.findall(r"[^\s;&|]+", stripped)
-                    if self._is_source_path(token.strip("\"'(),"))
-                }
-                if sed_targets:
-                    targets.update(sed_targets)
-                    reasons.add("sed in-place edit")
-            if re.search(r"\bgit\s+apply\b", stripped):
-                targets.add("<paths selected by git apply>")
-                reasons.add("git apply bypasses the file edit journal")
-
-        if targets:
+        if writes := workspace_source_writes(name, args, self._source_tracking_workdir()):
             return {
                 "mode": "block",
-                "reason": ", ".join(sorted(reasons)),
-                "targets": tuple(sorted(targets)),
+                "reason": ", ".join(sorted(set(writes.values()))),
+                "targets": tuple(sorted(writes)),
             }
-
+        lower = str(args.get("command") or "").lower().replace("\\", "/")
         if name == "execute_shell" and self._tracked_source_command(lower):
             return {
                 "mode": "track",
@@ -1247,14 +1162,12 @@ class ReActAgent(AgentBase):
         """Fingerprint every currently changed Git path without touching the index."""
         root = self._source_tracking_workdir()
         try:
+            argv, env = await asyncio.to_thread(
+                prepare_git_read, root, ("status", "--porcelain=v1", "-z", "--untracked-files=all"),
+                inherited_environment(),
+            )
             process = await asyncio.create_subprocess_exec(
-                "git",
-                "-C",
-                str(root),
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
+                *argv, cwd=root, env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 creationflags=hidden_process_creationflags(),
@@ -1320,9 +1233,8 @@ class ReActAgent(AgentBase):
 
 
 
-    def _source_mutation_failure(self, name: str, args: dict, tool) -> dict | None:
-        """Keep source changes on version-aware tools without enforcing a workflow."""
-        intent = self._source_mutation_intent(name, args)
+    def _source_mutation_failure(self, name: str, args: dict, tool, intent: dict[str, Any]) -> dict | None:
+        """Keep workspace source changes on version-aware tools without enforcing a workflow."""
         if (
             tool is None
             or tool.group not in {"code", "files", "git"}
@@ -1332,13 +1244,10 @@ class ReActAgent(AgentBase):
             return None
         targets = ", ".join(intent["targets"])
         message = f"[SourceMutationBlocked] `{name}` was blocked: {intent['reason']}. Mutation target(s): {targets}."
+        files = "each patched file" if targets.startswith("<") else targets
         hint = (
-            "Use a concrete workspace path. For a new test or script, use write_file, then execute_shell "
-            "with the project interpreter (python -m pytest scratch/test_case.py). For existing source, "
-            "use read_file then edit_file or apply_patch."
-            if targets.startswith("<") else
-            f"For existing files, read the current version of {targets}, then use edit_file or apply_patch. "
-            "Create new files with write_file."
+            f"For existing files, read the current version of {files}, then use edit_file or apply_patch. "
+            "Create new files with write_file; run a new test or script with execute_shell afterwards."
         )
         return {
             "type": "tool_result",
@@ -1635,7 +1544,6 @@ class ReActAgent(AgentBase):
 
     def _available_tool_schemas(
         self,
-        user_text: str,
         active_groups: set[str],
         tool_name_counts: dict[str, int],
         blocked_tools: set[str],
@@ -1688,15 +1596,13 @@ class ReActAgent(AgentBase):
         if self.tool_allowlist is not None:
             schemas = self.tools.to_openai_tools(names=self.tool_allowlist)
         elif self.progressive_tools:
-            active_groups.update(self.tools.select_groups(user_text))
             schemas = self.tools.to_openai_tools(groups=active_groups)
             # Code Mode keeps a native escape hatch for approval-gated calls:
             # the PTC subprocess pauses on approval, but a denied, cancelled,
             # or expired decision still needs a native retry route.
-            # Progressive routing may omit the relevant group (for example, a
-            # short follow-up such as "retry"), so source these fallback
-            # schemas from the complete registry rather than only from the
-            # routed groups.
+            # The model may not have activated the relevant group yet, so source
+            # these fallback schemas from the complete registry rather than
+            # only from the active groups.
             schemas = self._append_code_mode_fallbacks(schemas)
         else:
             schemas = self.tools.to_openai_tools()
@@ -2061,32 +1967,6 @@ class ReActAgent(AgentBase):
             raise AppshotValidationError("context_budget_exceeded")
         return prompt, estimate
 
-    def _tool_routing_text(self, user_text: str) -> str:
-        """Route tools from the active task, not only the final short follow-up."""
-        parts = [user_text]
-        previous_users = 0
-        for message in reversed(self.context.messages[:-1]):
-            content = message.get("content", "")
-            if not isinstance(content, str) or not content.strip():
-                continue
-            if (
-                message.get("role") == "user"
-                and not _is_synthetic_user_turn(message)
-                and previous_users < 3
-            ):
-                parts.append(content[-2000:])
-                previous_users += 1
-                continue
-            if SUMMARY_PREFIX in content:
-                active = re.search(
-                    r"## Active Task\s*(.*?)(?=\n## |\Z)",
-                    content,
-                    flags=re.DOTALL,
-                )
-                if active:
-                    parts.append(active.group(1).strip()[:4000])
-        return "\n".join(reversed(parts))
-
     @staticmethod
     def _error_fingerprint(error: str) -> str:
         marker = re.search(r"\[([^\]]+)\]", error)
@@ -2242,6 +2122,7 @@ class ReActAgent(AgentBase):
                 "session_wakeup", "command_workflow", "peer_message", "background_completion"}
             else "goal_continuation" if msg.metadata.get("goal_round") else ""
         ))
+        msg.metadata["in_history"] = True  # from here on, the conversation knows this request
         if (msg.metadata.get("source") in {"command_workflow", "peer_message", "background_completion"}
                 and msg.metadata.get("display_command")):
             self.context.messages[user_index]["display_command"] = msg.metadata["display_command"]
@@ -2416,7 +2297,9 @@ class ReActAgent(AgentBase):
             elif not problem and (tool is None or not tool.discoverable or not tool.expose_by_default):
                 problem = (f"[ToolNotFound] {target} is not a tool you can call. "
                            f"Use {SEARCH_TOOL} to find one.")
-                if tool and tool.allow_hidden_execution and target in self._loaded_deferred_tools():
+                if tool and tool.hidden_reason and not tool.discoverable:
+                    problem = tool.hidden_reason
+                elif tool and tool.allow_hidden_execution and target in self._loaded_deferred_tools():
                     problem += " " + tool.description
             call_id = str(tc.get("id") or "")
             shown = {**tc, "name": target, "arguments": json.dumps(inner or {}, ensure_ascii=False)} if tool else tc
@@ -2441,14 +2324,13 @@ class ReActAgent(AgentBase):
         return resolved, refused
 
     def _parse_tool_args(self, raw_args: str) -> dict:
+        """The arguments exactly as the model wrote them. Invalid JSON is refused, never repaired:
+        a repair guesses, and its guess would run. ``strict=False`` guesses nothing, it only
+        accepts raw control characters (a line break) inside strings."""
         try:
-            return json.loads(raw_args)
-        except json.JSONDecodeError:
-            repaired = self._repair_json(raw_args)
-            try:
-                return json.loads(repaired)
-            except json.JSONDecodeError:
-                raise ToolArgumentError("invalid JSON arguments")
+            return json.loads(raw_args, strict=False)
+        except json.JSONDecodeError as exc:
+            raise ToolArgumentError(f"invalid JSON arguments: {exc.msg} at character {exc.pos}") from None
 
     def _validated_tool_calls(
         self,
@@ -2544,7 +2426,8 @@ class ReActAgent(AgentBase):
                 return None, ToolFailure(
                     code=code,
                     message=message,
-                    retryable=truncated,
+                    # Nothing ran, so the model may send the call again (bounded by the loop).
+                    retryable=True,
                     recovery_hint=hint,
                     tool_name=name,
                     call_id=call_id,
@@ -2682,9 +2565,13 @@ class ReActAgent(AgentBase):
         return signature
 
     @staticmethod
-    def _prepend_latest_user_context(prompt: list[dict], block: str) -> None:
+    def _prepend_latest_user_context(prompt: list[dict], block: str, *, skip: int = 0) -> bool:
+        """Put a block before the latest user message, leaving out the last ``skip`` of them."""
         for item in reversed(prompt):
             if item.get("role") != "user":
+                continue
+            if skip:
+                skip -= 1
                 continue
             content = item.get("content", "")
             if isinstance(content, str):
@@ -2693,7 +2580,20 @@ class ReActAgent(AgentBase):
                 item["content"] = [{"type": "text", "text": block}, *content]
             else:
                 item["content"] = f"{block}\n\n{content}"
-            return
+            return True
+        return False
+
+    def _added_within_turn(self) -> int:
+        """How many of the latest user messages are steering, which joined a turn that was running.
+
+        A block attached to the turn's own message stays there, where earlier requests had it."""
+        count = 0
+        for message in reversed(self.context.messages):
+            if message.get("role") == "user":
+                if message.get("provenance") != USER_STEERING:
+                    return count
+                count += 1
+        return 0
 
     def _prompt_with_runtime_context(
         self,
@@ -2727,7 +2627,7 @@ class ReActAgent(AgentBase):
                     f"{turn_block}\n"
                     "[END CURRENT RUNTIME STATE]"
                 )
-                self._prepend_latest_user_context(prompt, wrapped)
+                self._prepend_latest_user_context(prompt, wrapped, skip=self._added_within_turn())
         return prompt
 
     def _auto_image_message_from_tool_event(
@@ -3134,18 +3034,7 @@ class ReActAgent(AgentBase):
                 f"{combined_context}\n"
                 "[END SYSTEM-SUPPLIED TURN CONTEXT]"
             )
-            for message in reversed(prepared):
-                if message.get("role") != "user":
-                    continue
-                content = message.get("content", "")
-                if isinstance(content, str):
-                    message["content"] = f"{wrapped}\n\n{content}"
-                elif isinstance(content, list):
-                    message["content"] = [{"type": "text", "text": wrapped}, *content]
-                else:
-                    message["content"] = f"{wrapped}\n\n{content}"
-                break
-            else:
+            if not self._prepend_latest_user_context(prepared, wrapped, skip=self._added_within_turn()):
                 prepared.append({"role": "user", "content": wrapped})
             return prepared
 
@@ -3254,38 +3143,7 @@ class ReActAgent(AgentBase):
             cache_seconds=prompt_cache_seconds(str(getattr(config, "provider", "") or "")))
 
     @staticmethod
-    def _repair_json(text: str) -> str:
-        """Repair common JSON errors from LLM tool-call output."""
-        text = text.strip()
-        # Extract JSON object if wrapped in markdown or extra text
-        m = re.search(r'\{[^{}]*\}', text)
-        if m:
-            text = m.group(0)
-        # Fix trailing comma before closing brace
-        text = re.sub(r',\s*}', '}', text)
-        text = re.sub(r',\s*]', ']', text)
-        # Fix single-quoted keys/values
-        text = re.sub(r"'([^']*)':", r'"\1":', text)
-        text = re.sub(r":\s*'([^']*)'", r': "\1"', text)
-        # Fix unquoted keys (simple case: word followed by colon)
-        text = re.sub(r'([{,])\s*(\w+)\s*:', r'\1"\2":', text)
-        return text
-
-    _CONTEXT_OVERFLOW_RE = re.compile(
-        r"context_length_exceeded"
-        r"|maximum context length"
-        r"|context (?:length|window|limit|size) (?:is )?(?:too (?:long|large)|exceeded)"
-        r"|prompt is too long"
-        r"|input (?:is )?too long"
-        r"|input token count .*?exceeds (?:the )?(?:maximum |max )?number of tokens allowed"
-        r"|too many (?:input|prompt) tokens"
-        r"|too many tokens in (?:the )?(?:request|prompt|input)"
-        r"|exceeds? (?:the |your )?(?:model'?s? )?(?:maximum |max )?context",
-        re.IGNORECASE,
-    )
-
-    @classmethod
-    def _is_context_overflow_error(cls, exc: BaseException) -> bool:
+    def _is_context_overflow_error(exc: BaseException) -> bool:
         """Best-effort provider-agnostic context-window overflow detection.
 
         Providers phrase the rejection differently (OpenAI-style "maximum
@@ -3297,7 +3155,7 @@ class ReActAgent(AgentBase):
         """
         if not isinstance(exc, Exception):
             return False
-        return bool(cls._CONTEXT_OVERFLOW_RE.search(f"{type(exc).__name__}: {exc}"))
+        return bool(CONTEXT_OVERFLOW.search(f"{type(exc).__name__}: {exc}"))
 
     async def _cached_policy_failure(self, tc, tool, args, cached):
         from .approval_policy import PolicyDenied
@@ -3406,11 +3264,11 @@ class ReActAgent(AgentBase):
                         "error": message, "code": "invalid_arguments", "tool_output": message,
                         "duration_ms": 0, "error_type": "invalid_input", "recoverable": True}
         tool = self.tools.get(name)
-        safety_failure = self._source_mutation_failure(name, args, tool)
+        mutation_intent = self._source_mutation_intent(name, args)
+        safety_failure = self._source_mutation_failure(name, args, tool, mutation_intent)
         if safety_failure is not None:
             safety_failure["id"] = tc["id"]
             return safety_failure
-        mutation_intent = self._source_mutation_intent(name, args)
         tracking_before: dict[str, str] | None = None
         if mutation_intent["mode"] == "track" and getattr(self._sandbox, "remote_workspace", False) is not True:
             # A process_id returned before completion cannot be diffed safely.
@@ -4795,8 +4653,8 @@ class ReActAgent(AgentBase):
             transient_messages: list[dict] = await self._edit_feedback.feedback() if self._edit_feedback else []
             if tool_guidance:
                 transient_messages.append({"role": "system", "content": tool_guidance})
-            # Structured late answers are durable user input. Admit them only
-            # between complete model/tool steps to preserve tool-call ordering.
+            # Structured late answers and steering are durable user input. Admit them
+            # only between complete model/tool steps to preserve tool-call ordering.
             answer_scope = session_key(self.context.session_path)
             if self.context.branch_id != "main":
                 answer_scope += ":" + self.context.branch_id
@@ -4810,12 +4668,16 @@ class ReActAgent(AgentBase):
                 for question_request_id, _ in question_answers:
                     self._consumed_user_question_answers.add(question_request_id)
                     self._user_question_answers.pop(question_request_id, None)
-            steering = self._steering_overlays(str(request_id), take=True)
+            steering = self._admit_steering(str(request_id))
+            if steering:
+                await self.context.save_async()
             if steering or question_answers:
                 from .session_recall import mark_turn_ambiguous
 
                 mark_turn_ambiguous()
-            transient_messages.extend(steering)
+            if emit_events:
+                for text in steering:
+                    yield with_request({"type": "steering_saved", "text": text})
             if recovery_overlay:
                 transient_messages.append({
                     "role": "system",
@@ -4892,7 +4754,6 @@ class ReActAgent(AgentBase):
             else:
                 with profiler.phase("tool_schema_selection"):
                     available_tools = self._available_tool_schemas(
-                        self._tool_routing_text(user_text),
                         active_groups,
                         tool_name_counts,
                         blocked_tools,
@@ -5123,6 +4984,7 @@ class ReActAgent(AgentBase):
                     # far and a compaction that actually shrank the history,
                     # which keeps this from looping.
                     overflow_recoveries += 1
+                    self.context.forget_request()
                     before_messages = len(self.context.messages)
                     before_tokens = self.context.estimate_prompt_tokens()
                     try:
@@ -5860,7 +5722,7 @@ class ReActAgent(AgentBase):
                     reference = message_source_ref(self.context.messages[index], index)
                     if reference["digest"] == digest:
                         yield with_request({"type": "message_source", **target, "source_ref": reference})
-        yield with_request({"type": "done", "content": last_text})
+        yield with_request({"type": "done", "content": last_text, **({"stop_reason": stop_reason} if stop_reason else {})})
         if (
             completed_normally
             and not stop_reason
@@ -6192,7 +6054,8 @@ class ReActAgent(AgentBase):
                         payload = self._take_turn_changes_payload()
                         if payload is not None:
                             yield payload
-                        yield {"type": "done", "request_id": event.get("request_id")}
+                        yield {"type": "done", "request_id": event.get("request_id"),
+                               **({"stop_reason": event["stop_reason"]} if event.get("stop_reason") else {})}
                     else:
                         yield event
             finally:

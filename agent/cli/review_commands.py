@@ -100,8 +100,12 @@ def review_command(path, command, *, resolve=resolve_review_route):
         return f"已撤回 {args[1]} 的外发同意。"
     if not args or args == ["status"]:
         return "\n\n".join(review_consent.describe(path, resolve, purpose) for purpose in review_consent.PURPOSES)
-    if (len(args) == 2 or len(args) == 3 and args[2] == "long") and args[0] == "status":
-        return review_consent.describe(path, resolve, args[1], long_scripts=len(args) == 3)
+    if args[0] == "status" and set(args[2:]) <= {"long", "handoff"} and len(args[2:]) == len(set(args[2:])):
+        # Naming an option adds it to what this purpose may send already; naming none previews the regular range.
+        access, _ = review_consent.selection(review_consent.read_settings(path), resolve, args[1])
+        granted = review_consent.granted_options(access) if args[2:] else {"long_scripts": False, "handoff": False}
+        return review_consent.describe(path, resolve, args[1], long_scripts="long" in args or granted["long_scripts"],
+                                       handoff="handoff" in args or granted["handoff"])
     raise ValueError(
-        "Usage: /approval review model <provider::model> | returns none|tiered | status [auto|shadow] [long] | allow <purpose> <ID> | revoke <purpose>"
+        "Usage: /approval review model <provider::model> | returns none|tiered | status [auto|shadow] [long] [handoff] | allow <purpose> <ID> | revoke <purpose>"
     )

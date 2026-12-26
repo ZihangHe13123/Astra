@@ -168,7 +168,7 @@ def register_browser_tools(
         registry.register(tool)
 
     browser_approvals = ScopedApprovalStore(
-        enabled=lambda: registry.approval_handler is not None,
+        enabled=lambda: registry.approval_handler is not None or registry.interactive_guard_handler is not None,
         approved_scopes=registry.approved_permission_scopes,
     )
     # A standing origin grant or a concurrent one-shot action cannot cover a
@@ -576,7 +576,7 @@ def register_browser_tools(
         3. Screenshot — last resort, returns image path for vision
         """
         backend = manager.backend
-        enforce_requested_origin = registry.approval_handler is not None
+        enforce_requested_origin = browser_approvals.enabled()
 
         # ── Rung 1: Static extraction ──
         # Static extractors do not expose the final URL after redirects. Keep
@@ -674,11 +674,28 @@ def register_browser_tools(
 
         return f"[Browser Error] All extraction rungs failed for {url}", "error"
 
+    from .web import grant_page, page_permission
+
+    async def _browser_page_permission(args: dict) -> dict | None:
+        return await page_permission(args, browser=True)
+
+    def _page_url_error(url: str) -> ToolFailure | None:
+        if normalized_origin(url):
+            return None
+        return ToolFailure(
+            "invalid_url",
+            "Only http:// and https:// web pages can be opened. Use read_file for local files. "
+            "To preview a page, serve it on a local web server and open its URL for user approval.",
+            retryable=False,
+        )
+
     # ── browser_open ────────────────────────────────────────────────
 
     async def _browser_open(url: str, *, profile_ref: str = "", extract: bool = True) -> str | ToolFailure:
         if not url or not str(url).strip():
             return "[Browser Error] url is required"
+        if error := _page_url_error(url):
+            return error
         prepare = getattr(manager.backend, 'prepare_open', None)
         if callable(prepare):
             try:
@@ -701,7 +718,7 @@ def register_browser_tools(
                     raise RuntimeError("Live browser navigation is unavailable")
                 await _await_backend_result(navigate(url, tab_id=tab.tab_id))
                 tab = await _sync_interactive_state(tab.tab_id,
-                    expected_origin=normalized_origin(url) if registry.approval_handler is not None else "")
+                    expected_origin=normalized_origin(url) if browser_approvals.enabled() else "")
                 manager.escalate_to(tab.tab_id, BrowserMode.HEADLESS)
             except Exception as exc:
                 with suppress(Exception):
@@ -785,7 +802,7 @@ def register_browser_tools(
             if manager.backend.capabilities.interactive:
                 try:
                     tab = await _sync_interactive_state(tab.tab_id,
-                        expected_origin=normalized_origin(tab.url) if registry.approval_handler is not None else "")
+                        expected_origin=normalized_origin(tab.url) if browser_approvals.enabled() else "")
                 except Exception as exc:
                     return _failure(f"Live snapshot unavailable: {exc}",
                         recovery_hint=_MOVED_ORIGIN_HINT if isinstance(exc, _OriginMoved) else "")
@@ -808,9 +825,11 @@ def register_browser_tools(
 
     # ── browser_extract (explicit read-only fetch) ──────────────────
 
-    async def _browser_extract(url: str, *, max_length: int = 12000) -> str:
+    async def _browser_extract(url: str, *, max_length: int = 12000) -> str | ToolFailure:
         if not url or not str(url).strip():
             return "[Browser Error] url is required"
+        if error := _page_url_error(url):
+            return error
         content, rung = await _fallback_extract(url, max_length=max_length)
         if rung == "error":
             return content
@@ -1198,6 +1217,7 @@ def register_browser_tools(
             },
             "required": ["url"],
         },
+        permission_check=_browser_page_permission, permission_grant=grant_page, permission_authoritative=True,
         fn=_browser_open, risk="network", approval="never", idempotent=False,
         trace_context=_browser_trace_context,
         group="browser",
@@ -1245,6 +1265,7 @@ def register_browser_tools(
             },
             "required": ["url"],
         },
+        permission_check=_browser_page_permission, permission_grant=grant_page, permission_authoritative=True,
         fn=_browser_extract, risk="network", approval="never", idempotent=True,
         trace_context=_browser_trace_context,
         group="browser",

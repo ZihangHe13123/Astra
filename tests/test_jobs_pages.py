@@ -65,6 +65,23 @@ def test_jobs_overview_lists_jobs_results_and_where_they_went(home, tmp_path):
     assert not by_id[first["id"]]["read"]
 
 
+def test_activity_keeps_the_original_choice_and_shows_the_recorded_scope(home, tmp_path):
+    tasks = TaskStore(tmp_path / "tasks.db")
+    run = tasks.start_run("test", "写入", session_id="s", source="desktop")
+    tasks.finish_run(run["id"], "completed")
+    inbox = ApprovalInbox(tmp_path / "approvals.db")
+    for scope in ("session", "always", None):
+        request = inbox.create({"tool_name": "write_file"}, session_id="s", task_id=run["id"], surface="gui")
+        inbox.resolve(request.request_id, "always")
+        if scope:
+            assert inbox.record_grant_scope(request.request_id, scope) == "s"
+            assert inbox.record_grant_scope(request.request_id, "always") is None  # A late duplicate cannot replace a downgrade.
+    inbox.close()
+    [entry] = activity(home)["entries"]
+    assert [(a["decision"], a.get("grant_scope")) for a in entry["approvals"]] == [
+        ("always", "session"), ("always", "always"), ("always", None)]
+
+
 def test_activity_lists_effects_approvals_and_job_runs_across_surfaces(home, tmp_path):
     tasks = TaskStore(tmp_path / "tasks.db")
     desk = tasks.start_run("r1", "整理下载文件夹", session_id="session_20000101_000000_1", source="desktop")

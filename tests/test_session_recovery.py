@@ -337,3 +337,262 @@ def test_edit_while_snapshot_is_writing_is_saved_on_next_append(tmp_path, monkey
         assert ctx.stage_session(ctx.session_path).messages == ctx.messages
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("ownership", ["none", "other", "same", "legacy", "unleased"])
+def test_only_current_session_lease_overrides_a_reused_pending_pid(tmp_path, monkeypatch, ownership):
+    from agent.ui.session_ownership import claim_session
+
+    writer, saved = saved_conversation(tmp_path, False)
+    offset = writer.jsonl_path.stat().st_size
+    info = writer.jsonl_path.stat()
+    # Let the real writer prepare its marker, then simulate the PID being reused.
+    failed = dict(saved, messages=[*saved["messages"], {"role": "user", "content": "unpublished"}])
+    prior = None if ownership == "unleased" else claim_session(writer.logical_path)
+    with monkeypatch.context() as patch:
+        def interrupt(_header):
+            raise OSError("interrupted")
+        patch.setattr(writer, "_write_header", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            writer.save(failed, append_from=2, lease=prior)
+    tail = writer.jsonl_path.read_bytes()[offset:]
+    assert b"unpublished" in tail
+    pending = writer._header()
+    marker = pending["_pending_journal_append"]
+    marker[3] = 987654321
+    if ownership == "legacy":
+        # A five-integer marker from before lease evidence was recorded.
+        pending = {"_pending_journal_append": [info.st_dev, info.st_ino, offset, marker[3], 1]}
+    writer._publish_header(pending)
+    store = SessionStore(writer.logical_path)
+    data = store.load()
+    assert data["messages"] == saved["messages"]
+    data["messages"].append({"role": "user", "content": "after recovery"})
+    monkeypatch.setattr(store, "_process_alive", lambda pid: True)
+    lease = None if ownership == "none" else claim_session(
+        writer.logical_path if ownership != "other" else tmp_path / "other.json")
+    if ownership != "same":
+        with pytest.raises(OSError, match="in progress"):
+            store.save(data, append_from=2, lease=lease)
+        assert store.jsonl_path.read_bytes().endswith(tail)
+        assert SessionStore(writer.logical_path).load(readonly=True)["messages"] == saved["messages"]
+        return
+    store.save(data, append_from=2, lease=lease)
+    assert SessionStore(writer.logical_path).load(readonly=True)["messages"] == data["messages"]
+    assert [p.read_bytes() for p in (tmp_path / ".conflicts").glob("*.uncommitted")] == [tail]
+
+
+@pytest.mark.parametrize("how", ["sync", "async"])
+def test_local_context_save_failure_has_a_distinct_safe_message(tmp_path, monkeypatch, how):
+    from agent.cli.backend import _stream_error_message
+
+    context = AgentContext()
+    context.set_session(str(tmp_path / "session.json"))
+    context.add_user("test message")
+
+    def fail(*args, **kwargs):
+        raise PermissionError("private-path-sentinel")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(context._session_store, "_write_header", fail)
+        with pytest.raises(OSError) as caught:
+            if how == "sync":
+                context.save()
+            else:
+                asyncio.run(context.save_async())
+    message = _stream_error_message(caught.value)
+    assert "本地" in message and "保存" in message and "private-path-sentinel" not in message
+    assert "Provider" not in message
+    assert "Provider" in _stream_error_message(ConnectionResetError("test transport error"))
+    context.save()
+    assert [m["content"] for m in SessionStore(context.session_path).load()["messages"]] == ["test message"]
+
+
+@pytest.mark.parametrize("winerror", [5, 32])
+def test_session_json_replace_waits_for_windows_reader_and_uses_own_temporary(tmp_path, monkeypatch, winerror):
+    import os
+
+    store, saved = saved_conversation(tmp_path, False)
+    targets = [store.snapshot_path, store.header_path, store.hindsight_sync_path]
+    for path in targets:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.with_suffix(".tmp").write_text("unrelated")
+    real_replace = os.replace
+    attempts = {}
+
+    def busy_once(src, dst):
+        if dst in targets:
+            attempts[dst] = attempts.get(dst, 0) + 1
+            if attempts[dst] == 1:
+                busy = PermissionError("file in use")
+                busy.winerror = winerror
+                raise busy
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", busy_once)
+    saved["system_prompt"] = "updated"
+    store.save(saved, append_from=2, snapshot=True)
+    store.save_hindsight_sync_state({"cursor": 3})
+    assert attempts == dict.fromkeys(targets, 2)
+    assert [p.with_suffix(".tmp").read_text() for p in targets] == ["unrelated"] * 3
+    assert json.loads(store.snapshot_path.read_text())["system_prompt"] == "updated"
+    assert SessionStore(store.logical_path).load()["system_prompt"] == "updated"
+    assert store.load_hindsight_sync_state() == {"cursor": 3}
+
+
+def test_snapshot_permanent_failure_preserves_previous_bytes_and_cleans_temporary(tmp_path, monkeypatch):
+    import os
+
+    store, _ = saved_conversation(tmp_path, False)
+    before = store.snapshot_path.read_bytes()
+    files = set(tmp_path.iterdir())
+    attempts = []
+
+    def fail(src, dst):
+        attempts.append(src)
+        raise PermissionError("read-only filesystem")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(PermissionError, match="read-only"):
+        store.save_snapshot({"messages": []})
+    assert len(attempts) == 1 and set(tmp_path.iterdir()) == files
+    assert store.snapshot_path.read_bytes() == before
+
+
+def _exit_before_replace(store, kind):
+    import os
+    import subprocess
+    from pathlib import Path
+    from agent.runtime.process_env import direct_python_executable
+
+    child = """
+import os, sys
+from agent.runtime.session_store import SessionStore
+store = SessionStore(sys.argv[1], branch_id=sys.argv[2])
+sync = sys.argv[3] == "sync"
+replace = os.replace
+def stop(src, dst):
+    if dst == (store.hindsight_sync_path if sync else store.snapshot_path):
+        os._exit(77)
+    replace(src, dst)
+os.replace = stop
+if sync:
+    store.save_hindsight_sync_state({"cursor": "fixture-only-marker"})
+else:
+    store.save({"messages": [{"role":"user", "content":"fixture-only-marker"}]}, snapshot=True)
+"""
+    env = os.environ.copy()
+    result = subprocess.run([direct_python_executable(env), "-c", child, str(store.logical_path), store.branch_id, kind],
+                            env=env,
+                            cwd=Path(__file__).resolve().parents[1], timeout=20)
+    assert result.returncode == 77
+
+
+@pytest.mark.parametrize("recover_first", [True, False])
+def test_crash_before_snapshot_publish_leaves_no_private_copy_after_delete(tmp_path, monkeypatch, recover_first):
+    from agent.cli import sessions
+
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AGENT_TASK_DB", str(tmp_path / "tasks.db"))
+    monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path)
+    path = sessions.session_path("fixture")
+    _exit_before_replace(SessionStore(path), "snapshot")
+    [leftover] = [p for p in tmp_path.glob("*.tmp") if b"fixture-only-marker" in p.read_bytes()]
+    unrelated = tmp_path / ".session-unattributed.tmp"
+    unrelated.write_text("other")
+    store = SessionStore(path)
+    assert store.load(readonly=True)["messages"][0]["content"] == "fixture-only-marker"
+    assert leftover.exists()
+    if recover_first:
+        restored = store.load()
+        store.save(restored, append_from=1, snapshot=True)
+        assert not leftover.exists()
+    sessions.delete_session("fixture")
+    assert not leftover.exists() and unrelated.read_text() == "other"
+
+
+def test_cleanup_does_not_touch_a_live_snapshot_or_another_session(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    store, saved = saved_conversation(tmp_path, False)
+    other = SessionStore(tmp_path / "conversation2.json")
+    other.save(saved)
+    replace = os.replace
+
+    def check(src, dst):
+        if dst == store.snapshot_path:
+            with monkeypatch.context() as patch:
+                patch.setattr(other, "_process_alive", lambda _pid: False)
+                other.load()
+                assert Path(src).exists()
+            store.load()
+            assert Path(src).exists()
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", check)
+    store.save_snapshot(saved)
+
+
+def test_snapshot_name_does_not_grow_with_long_session_name(tmp_path):
+    name = "长" * 74
+    store = SessionStore(tmp_path / (name + ".json"))
+    store.save({"messages": [{"role": "user", "content": "saved"}]})
+    assert store.load()["messages"][0]["content"] == "saved"
+
+
+def test_leased_process_cannot_discard_an_unleased_writers_live_append(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    from pathlib import Path
+
+    from agent.runtime.process_env import direct_python_executable
+
+    writer, saved = saved_conversation(tmp_path, False)
+    publish = writer._write_header
+    probe = """
+import sys
+from agent.runtime.context import AgentContext, SessionSaveError
+
+reader = AgentContext(enforce_session_ownership=True)
+reader.set_session(sys.argv[1])
+assert reader.load()
+reader.add_user("competing write")
+try:
+    reader.save()
+except SessionSaveError as exc:
+    assert "still in progress" in str(exc.__cause__)
+else:
+    raise AssertionError("took over a live journal")
+"""
+    attempted = []
+
+    def paused(header):
+        env = os.environ.copy()
+        subprocess.run([direct_python_executable(env), "-c", probe, str(writer.logical_path)], env=env,
+                       cwd=Path(__file__).resolve().parents[1], timeout=20, check=True)
+        attempted.append(True)
+        publish(header)
+
+    monkeypatch.setattr(writer, "_write_header", paused)
+    saved["messages"].append({"role": "user", "content": "live append"})
+    writer.save(saved, append_from=2)
+    assert attempted == [True]
+    assert SessionStore(writer.logical_path).load(readonly=True)["messages"] == saved["messages"]
+    assert not list((tmp_path / ".conflicts").glob("*.uncommitted"))
+
+
+def test_delete_finds_interrupted_first_sync_on_an_inactive_branch(tmp_path, monkeypatch):
+    from agent.cli import sessions
+
+    monkeypatch.setattr(sessions, "SESSION_DIR", tmp_path)
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "state"))
+    candidate, _ = saved_conversation(tmp_path, True)
+    branches = ConversationBranches(candidate.logical_path)
+    branches.select_head("main", branch_id=candidate.branch_id,
+                         expected_revision=branches.state(candidate.branch_id)["revision"])
+    _exit_before_replace(candidate, "sync")
+    [staged] = candidate.hindsight_sync_path.parent.glob("*.tmp")
+    assert not candidate.hindsight_sync_path.exists()
+    sessions.delete_session(candidate.logical_path.stem)
+    assert not staged.exists()

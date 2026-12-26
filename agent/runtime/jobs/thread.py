@@ -28,14 +28,19 @@ def thread_recorder(agent: Any, turn_lock: asyncio.Lock, send: Callable[[dict], 
         async with turn_lock:
             personal = personal_result(push.get("spec", {}))
             text = body if personal and push["spec"].get("assistance") else thread_text(title, body)
-            key = "followup:" + push["run_id"]
-            if personal:
-                if any(m.get("provenance") == key for m in agent.context.messages):
-                    return True
-                agent.context.add_assistant_raw({"role": "assistant", "content": text, "provenance": key})
-            else:
-                agent.context.add_assistant(text)
-            await agent.context.save_async()
+            key = ("followup:" if personal else "job:") + push["run_id"]
+            context = agent.context
+            if any(m.get("provenance") == key for m in context.messages):
+                return True  # The write survived a lost acknowledgement.
+            context.add_assistant_raw({"role": "assistant", "content": text, "provenance": key})
+            try:
+                await context.save_async()
+            except BaseException:
+                # save_async drains cancelled writes. Undo only our own uncommitted append.
+                # A personal result is not retried: it stays in memory for the next save.
+                if not personal and context.has_unsaved_messages and context.messages and context.messages[-1].get("provenance") == key:
+                    context.remove_last_message(role="assistant")
+                raise
         if personal:
             send({"type": "job_result", "title": title, "text": text, "personal_result": True,
                   **({"already_read": True} if push.get("already_read") else {}),

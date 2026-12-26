@@ -943,7 +943,7 @@ def test_host_shell_session_approval_covers_workspace_test_scripts_only(tmp_path
     assert sandbox.commands == [first, second]
 
 
-def test_worker_auto_allows_safe_workspace_test_but_not_arbitrary_host_script(tmp_path):
+def test_worker_requires_host_approval_for_workspace_test_and_arbitrary_script(tmp_path):
     class HostSandbox:
         workdir = str(tmp_path)
 
@@ -986,11 +986,33 @@ def test_worker_auto_allows_safe_workspace_test_but_not_arbitrary_host_script(tm
         execution_origin="delegate:worker",
     ))
 
-    assert worker_test["error"] == ""
+    assert worker_test["error_type"] == "approval_denied"
     assert parent_test["error_type"] == "approval_denied"
     assert worker_arbitrary["error_type"] == "approval_denied"
-    assert sandbox.commands == [safe_test]
-    assert len(requests) == 2
+    assert sandbox.commands == []
+    assert len(requests) == 3
+
+
+def test_worker_reuses_parent_session_approval_for_workspace_test(tmp_path):
+    from test_script_ui_approval import RecordingHost
+
+    host = RecordingHost(tmp_path)
+    registry = ToolRegistry()
+    register_code_tools(registry, host)
+    requests = []
+
+    async def approve(request):
+        requests.append(request)
+        return "session"
+
+    registry.set_approval_handler(approve)
+    command = f'"{sys.executable}" "{tmp_path / "test_worker.py"}"'
+    args = {"command": command, "environment": "windows"}
+    assert not run(registry.execute("execute_shell", args))["error"]
+    assert len(requests) == 1 and "session" in requests[0]["choices"]
+    assert not run(registry.execute("execute_shell", args, execution_origin="delegate:worker"))["error"]
+    assert len(requests) == 1
+    assert host.dispatched == [("shell", command), ("shell", command)]
 
 
 def test_session_and_restart_clear_exact_host_execution_approval(tmp_path):
@@ -1322,7 +1344,13 @@ def test_yolo_bypass_does_not_persist_after_yolo_is_disabled():
     assert calls == ["deployed"]
 
 
-def test_network_reads_do_not_request_approval_across_browser_and_web(tmp_path):
+def test_network_reads_do_not_request_approval_across_browser_and_web(tmp_path, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+    ])
+
     class FakeReadBackend:
         name = "fake-read"
         capabilities = BackendCapabilities(read=True, interactive=False, takeover=False)
@@ -1364,7 +1392,7 @@ def test_network_reads_do_not_request_approval_across_browser_and_web(tmp_path):
         assert tool is not None
         assert tool.risk == "network"
         assert tool.approval == "never"
-        assert (tool.permission_check is not None) == (name == "fetch_url")
+        assert (tool.permission_check is not None) == (name in {"fetch_url", "browser_open", "browser_extract"})
 
 
 def test_browser_write_requires_distinct_scope_and_denial_has_no_side_effect(tmp_path):
@@ -1482,7 +1510,7 @@ def test_cross_origin_browser_open_does_not_request_network_approval(tmp_path):
 
 
 def test_web_and_browser_network_tools_do_not_expose_permission_hooks(tmp_path):
-    """Read-only network tools bypass interactive approval hooks."""
+    """Only the three page readers have private-origin permission hooks."""
     class FakeReadBackend:
         name = "fake-read"
         capabilities = BackendCapabilities(read=True, interactive=False, takeover=False)
@@ -1509,8 +1537,8 @@ def test_web_and_browser_network_tools_do_not_expose_permission_hooks(tmp_path):
     ):
         tool = registry.get(name)
         assert tool is not None
-        assert (tool.permission_check is not None) == (name == "fetch_url")
-        assert (tool.permission_grant is not None) == (name == "fetch_url")
+        assert (tool.permission_check is not None) == (name in {"fetch_url", "browser_open", "browser_extract"})
+        assert (tool.permission_grant is not None) == (name in {"fetch_url", "browser_open", "browser_extract"})
 
 
 @dataclass
@@ -1522,7 +1550,7 @@ class FakeRemoteTool:
     def __post_init__(self):
         self.inputSchema = {
             "type": "object",
-            "properties": {"body": {"type": "string"}},
+            "properties": {"body": {"type": "string"}, "justification": {"type": "string"}},
             "required": ["body"],
         }
 
@@ -1572,7 +1600,7 @@ def test_mcp_declared_side_effect_requires_exact_tool_approval():
     assert denied["error_type"] == "approval_denied"
     assert session.calls == []
 
-    # The justification is a remote argument, now disclosed alongside the body.
+    # The server declares its own justification. Show it on the card and pass it through to the server.
     args = {"body": "hello", "justification": "业务协议需要把这段说明原样传给远端工具。"}
     disclosed = run(registry.execute("mcp__messaging__send_message", args))
     assert requests[-1]["exact_arguments"] == [

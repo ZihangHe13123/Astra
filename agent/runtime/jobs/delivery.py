@@ -11,13 +11,14 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from agent.runtime.instance_lock import InstanceAlreadyRunning
 
-from .calendar import quiet_hours, quiet_until
-from .store import ROUNDS_USED_UP, STOPPED_EARLY, THREAD_TARGET, JobStore, personal_result
+from .calendar import local_timezone_name, quiet_hours, quiet_until, zone
+from .store import ONE_SHOT_GRACE, ROUNDS_USED_UP, STOPPED_EARLY, THREAD_TARGET, JobStore, personal_result
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,18 @@ def push_message(push: dict) -> tuple[str, str]:
         elif push["detail"] in STOPPED_EARLY:
             title += "（提前收尾，可能不全）"
         body = push["output"].strip()
+        scheduled = push.get("scheduled_at")
+        if spec["kind"] == "reminder" and not spec.get("trigger") and scheduled is not None:
+            late = push["created_at"] - scheduled
+            if late > ONE_SHOT_GRACE:
+                original = datetime.fromtimestamp(scheduled, zone(local_timezone_name())).strftime("%m-%d %H:%M")
+                if late >= 86400:
+                    duration = f"{int(late // 86400)} 天"
+                elif late >= 3600:
+                    duration = f"{int(late // 3600)} 小时"
+                else:
+                    duration = f"{int(late // 60)} 分钟"
+                body = f"（原定 {original}，晚了 {duration}）\n{body}"
     elif state == "skipped":
         title = f"定时任务已暂停：{name}"
         body = ("你已经 7 天没找我了，我先把它暂停了。要继续就跟我说一声。"
@@ -98,10 +111,13 @@ class JobDelivery:
                 from .personal import deliver
                 sent += await deliver(self, push, now, quiet)
                 continue
-            if push["spec"].get("kind") == "followup" and await asyncio.to_thread(
-                    self.store.followup_closed, push["spec"]["followup_id"], run_id):
-                await asyncio.to_thread(self.store.mark_push, run_id, target, "failed", detail="followup closed", now=now)
-                continue
+            if push["spec"].get("kind") == "followup":
+                from agent.cli.followup_preferences import followup_disabled
+                closed = await asyncio.to_thread(self.store.followup_closed, push["spec"]["followup_id"], run_id)
+                if closed or followup_disabled(push["spec"]):
+                    await asyncio.to_thread(self.store.mark_push, run_id, target, "failed",
+                                            detail="followup closed" if closed else "followups disabled", now=now)
+                    continue
             if target == THREAD_TARGET:
                 sent += await self._record_in_thread(push, now)
                 continue

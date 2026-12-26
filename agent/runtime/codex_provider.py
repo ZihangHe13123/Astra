@@ -13,7 +13,7 @@ import httpx
 from . import codex_auth
 from .codex_wire import OutputStream, ToolStream, completed_response, input_items
 from .llm import (LLMIdleTimeout, LLMResponseError, _RequestBudget, _RequestCapTimeout,
-                  _StreamReadTiming, _messages_for_capabilities)
+                  _StreamReadTiming, _messages_for_capabilities, _retry_after_seconds)
 from .network import active_proxy_for_url
 from .provider_errors import tls_failure_reason, transport_error_diagnostics
 from .token_estimator import estimate_messages_tokens
@@ -147,13 +147,15 @@ class CodexProvider:
                     if response.status_code != 200:
                         status = response.status_code
                         if status in {429, 500, 502, 503, 504} and budget.can_attempt():
+                            delay = _retry_after_seconds(response, budget.attempts)
                             logger.warning("codex request retry request=%s attempt=%s/%s diagnostics=%s",
                                 request_key, budget.attempts, budget.max_attempts,
                                 json.dumps(transport_error_diagnostics(
                                     httpx.HTTPStatusError("retryable HTTP status", request=response.request, response=response),
                                     response=response), sort_keys=True))
                             await _close_transport(response, request_key=request_key, component="response", response=response)
-                            await budget.backoff(min(8, 2 ** (budget.attempts - 1)))
+                            response = None
+                            await budget.backoff(delay)
                             continue
                         detail = ("Run astra auth login again." if status == 401 else
                                   "Check this account's Codex access." if status == 403 else

@@ -37,6 +37,7 @@ from .llm import (
     _RequestBudget,
     _RequestCapTimeout,
     _StreamReadTiming,
+    _retry_after_seconds,
 )
 from .network import active_proxy_for_url
 from .provider_errors import tls_failure_reason, transport_error_diagnostics
@@ -151,17 +152,6 @@ def _rejected_features(status: int, body: bytes, sent: set[str]) -> set[str]:
     if "anthropic-beta" in lowered or "beta" in lowered.split():
         named |= {"fallbacks", "thinking_binding"}
     return named & sent
-
-
-def _retry_after_seconds(response: httpx.Response, attempt: int) -> float:
-    raw = response.headers.get("retry-after", "").strip()
-    try:
-        parsed = float(raw) if raw else 0.0
-    except ValueError:
-        parsed = 0.0
-    if parsed > 0:
-        return min(30.0, parsed)
-    return float(min(8, 2 ** max(0, attempt - 1)))
 
 
 def _timeout_value(raw: str, fallback: float) -> float:
@@ -489,7 +479,10 @@ class AnthropicProvider:
                             continue
                         events = flush()
                         if not events:
-                            timing.observe("finish" if accumulator.stopped else "empty")
+                            # Claude 5.6 sends a thinking summary only once the reasoning has ended; the
+                            # textless events before it are the sign that Claude is still working.
+                            timing.observe("finish" if accumulator.stopped
+                                           else "reasoning" if accumulator.thinking_open else "empty")
                         for event in events:
                             timing.observe(_kind(event))
                             visible = True

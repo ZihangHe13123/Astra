@@ -10,6 +10,7 @@ import re
 class Submissions:
     def __init__(self):
         self.records: dict[str, tuple[str, dict]] = {}
+        self._refusals: dict[str, dict] = {}
 
     def begin(self, command: dict) -> dict | None:
         sid = command.get("submission_id")
@@ -24,10 +25,14 @@ class Submissions:
         self.records[sid] = (digest, {"type": "submission_status", "submission_id": sid, "status": "pending"})
         return None
 
+    def refuse(self, sid: str, code: str, reason: str) -> None:
+        """Note why a message cannot start; its receipt then says so instead of a bare ``not_started``."""
+        self._refusals[sid] = {"code": code, "reason": reason}
+
     def finish(self, sid: str, accepted: bool) -> dict:
         result: dict = {"type": "message_accepted" if accepted else "message_rejected", "submission_id": sid}
         if not accepted:
-            result.update(code="not_started", retryable=True)
+            result.update({"code": "not_started", "retryable": True, **self._refusals.pop(sid, {})})
         self.records[sid] = (self.records[sid][0], result)
         return result
 

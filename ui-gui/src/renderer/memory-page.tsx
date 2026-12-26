@@ -1,4 +1,5 @@
 import React from "react";
+import { PERSONAL_NAME, personalLabel } from "../bridge.js";
 import { CORE_TITLES, STANDING_LABELS, coreRoom, dateLabel, filterMemories, kindLabel, proposalLabel, proposalText, sizeLabel, standingUsage, statusLabel, usedLabel,
   wipeSummary, type CoreEntry, type CoreFile, type DataPlan, type MemoryOverview, type SavedMemory } from "./memory-view.js";
 
@@ -123,17 +124,17 @@ function DataSection({ fail }: { fail: (error: unknown) => void }) {
   const summary = plan && wipeSummary(plan, browserData, personalFiles);
   return <section className="memory-data">
     <h3>你的数据</h3>
-    <p className="muted small">导出成一个 zip：核心记忆、已保存的记忆、对话记录、定时任务、学到的技能和个人对话写的文件。不含密钥、登录和设置。</p>
+    <p className="muted small">导出成一个 zip：核心记忆、已保存的记忆、对话记录、定时任务、{PERSONAL_NAME} 的事项、学到的技能和 {PERSONAL_NAME} 写的文件。不含密钥、登录和设置。</p>
     {notice && <p className="small" role="status">{notice}</p>}
     <div className="memory-actions">
       <button disabled={busy} onClick={() => { void exportAll(); }}>导出…</button>
       {!plan && <button disabled={busy} onClick={() => { void openWipe(); }}>清除…</button>}
     </div>
     {plan && summary && <div className="data-wipe" role="group" aria-label="清除数据">
-      <p className="small"><strong>会永久删除（{summary.size}）：</strong>{summary.labels.join("、") || "没有可删除的数据"}。删除后无法恢复，建议先导出。</p>
-      <p className="muted small">保留：{summary.kept.join("、")}。</p>
+      <p className="small"><strong>会永久删除（{summary.size}）：</strong>{summary.labels.map(personalLabel).join("、") || "没有可删除的数据"}。删除后无法恢复，建议先导出。</p>
+      <p className="muted small">保留：{summary.kept.map(personalLabel).join("、")}。</p>
       <label className="activity-toggle small"><input type="checkbox" checked={browserData} onChange={event => setBrowserData(event.target.checked)}/> 同时清除 Astra 浏览器里的登录和 Cookie</label>
-      <label className="activity-toggle small"><input type="checkbox" checked={personalFiles} onChange={event => setPersonalFiles(event.target.checked)}/> 同时清除个人对话在自己文件夹里写的文件（其中的 .env 和密钥文件保留）</label>
+      <label className="activity-toggle small"><input type="checkbox" checked={personalFiles} onChange={event => setPersonalFiles(event.target.checked)}/> 同时清除 {PERSONAL_NAME} 在自己文件夹里写的文件（其中的 .env 和密钥文件保留）</label>
       <p className="muted small">清除时会先关掉所有对话和后台任务，完成后窗口重新载入。</p>
       <div className="memory-actions">
         <input aria-label="输入清除两个字确认" placeholder={`输入「${plan.confirmation}」确认`} value={typed} onChange={event => setTyped(event.target.value)}/>

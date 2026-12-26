@@ -25,6 +25,7 @@ from ..native_network import NETWORK_SCHEMA, NetworkPermit, origin_of
 from ..mounted_execution import network_permission
 from agent.sandbox.local import LocalSandbox
 from agent.sandbox.router import SandboxRouter
+from agent.sandbox.wsl import wsl_distribution
 from .. import host_execution
 from ..self_protection import HostProcessGuard
 from ..hook_config import install_project_hooks
@@ -178,7 +179,7 @@ def register_code_tools(
             # An unavailable saved selection must still allow status and an explicit switch.
             pass
     host_approvals = ScopedApprovalStore(
-        enabled=lambda: registry.approval_handler is not None,
+        enabled=lambda: registry.approval_handler is not None or registry.interactive_guard_handler is not None,
         approved_scopes=registry.approved_permission_scopes,
     )
 
@@ -621,14 +622,6 @@ def register_code_tools(
         command = str(args.get("command") or "")
         environment = str(args.get("environment") or "auto")
         session_scope = _shell_session_scope(command, environment)
-        # Delegated Workers are already constrained to the shared workspace.
-        # Auto-run only conservative test/build prefixes; arbitrary host
-        # commands and execute_python still cross the normal approval boundary.
-        if (
-            args.get("__execution_origin") == "delegate:worker"
-            and session_scope is not None
-        ):
-            return None
         parts_for_category = _compound_commands(command) or [command]
         category = command_category(parts_for_category)
         if category:
@@ -1270,10 +1263,17 @@ def register_code_tools(
         "explanation in `reason` of why this exact operation is needed; it is shown to the user but "
         "does not change the granted permissions"
     )
-    if sys.platform == "win32":
+    if sys.platform == "win32" and wsl_distribution() is None:
+        shell_description += (
+            ". WSL is not set up on this computer. With Docker selected, commands run in the container shell. "
+            "Otherwise they run in Windows cmd.exe: use its syntax and commands (dir, type, findstr, double quotes) "
+            'or powershell -NoProfile -Command "...", with Windows paths. Bash and Linux commands may be missing'
+        )
+        environment_description = "auto uses the selected backend: cmd.exe in Local mode, the container shell in Docker."
+    elif sys.platform == "win32":
         shell_description += (
             ". With Native selected, auto runs distro Bash. With Docker it uses the container shell. "
-            "In Local mode, auto detects Windows or WSL from the command"
+            "In Local mode, auto runs Linux-style commands in WSL Bash and all others in Windows cmd.exe"
         )
         environment_description = (
             "auto uses the selected backend. Native uses verified WSL Bash. "

@@ -3,6 +3,7 @@
   "core_sha256": "8430bbf6af5d3ea658a88cc469a1b9416a573af75b7f19737d474eca647bef7e",
   "profile_sha256": {
     "lyra": "cc112a0c1bb4b34d7495ea60a4ff25a51c08aaea0199640fdd9ef870985a43d7",
+    "lyra-chief": "3899ab745ced8d3f88c20c929347f3800871e399a1231c6d50d5bab6d606ca1b",
     "lyra-weixin": "ad238458aa35ed02e5912b910c8d4ac40184bd5c267db5d648d3dd1ee3b1f1a9"
   },
   "learning_contract_update": "2026-09-13: direct skill saving and manual review; persona text unchanged",

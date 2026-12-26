@@ -584,8 +584,9 @@ def test_session_coordinates_in_preview_open_and_search_scroll_the_same_message(
         line = next(text for text in pack.rendered.splitlines() if anchor.handle in text)
         opened = _open_through_registry(broker, [anchor.handle], 1)
         fresh = opened["fresh_output"]
+        assert f"message_id={mid}" in line and "session_id=" not in line
+        assert f"session_id={sid}" in fresh and f"message_id={mid}" in fresh
         for text in (line, fresh):
-            assert f"session_id={sid}" in text and f"message_id={mid}" in text
             assert source not in text
             if custom_title:
                 assert custom_title in text
@@ -596,6 +597,8 @@ def test_session_coordinates_in_preview_open_and_search_scroll_the_same_message(
         assert (hit["session_id"], hit["message_id"]) == (sid, mid)
         result = asyncio.run(registry.execute("session_search", {"session_id": sid, "around_message_id": mid}))
         assert not result.get("error") and "brass clip" in result["output"]
+        alone = asyncio.run(registry.execute("session_search", {"around_message_id": mid}))
+        assert alone["output"] == result["output"]
         wrong = asyncio.run(registry.execute("session_search", {"session_id": source, "around_message_id": mid}))
         assert wrong.get("error")
     finally:
@@ -625,6 +628,87 @@ def test_source_titles_distinguish_sessions_until_previews_are_rendered(tmp_path
     pack = asyncio.run(broker.build("coralwidget", "two", "here", WORKSPACE, _after_writes(), frozenset()))
     assert {row.scroll for row in pack.rows} == targets
     assert all(source not in pack.rendered for source in sources)
+
+
+_OPENING = {
+    "en": "Please help me plan the reading list for the clustering course and keep Fridays free. " * 4,
+    "zh": "帮我排一下这周的训练，力量和拉伸都要有，尽量别影响工作日的早会，周末可以多练一点。" * 6,
+}
+_ENDING = {"en": "A short table is fine, no need for links. " * 4, "zh": "列成一张表就行，不用写太多说明。" * 14}
+
+
+def _preview_line(tmp_path, question: str, text: str, title: str = "", budget: int = 900) -> tuple[str, str]:
+    """The row and the opened evidence of one archived message, through the real source and broker."""
+    from agent.runtime.context_index.session_source import SessionRecommendationSource
+    from agent.runtime.session_recall import SessionRecall
+
+    path = tmp_path / "sessions.db"
+    recall = SessionRecall(path)
+    recall.init_db()
+    try:
+        source = "session_20260109_140000_12345"
+        recall.log_message(recall.get_or_create_session(source, title=title or source), "user", text)
+    finally:
+        recall.close()
+    broker = ContextIndexBroker("session", budget, SessionRecommendationSource(path),
+                                EvidenceSource("activity", SourceResult("absent")), source_deadline_seconds=5)
+    pack = asyncio.run(broker.build(question, "preview", "here", WORKSPACE, _after_writes(), frozenset()))
+    assert len(pack.rows) == 1 and len(pack.rendered) <= budget
+    line = next(text for text in pack.rendered.splitlines() if pack.rows[0].handle in text)
+    return line, broker.open([pack.rows[0].handle], 0)
+
+
+@pytest.mark.parametrize(("language", "question", "fact"), [
+    ("en", "How many research projects have I led?", "By the way, I have now led five research projects."),
+    ("zh", "我每周跑步几次？", "对了，我现在每周跑步四次，比以前多一次。"),
+])
+def test_a_long_message_shows_the_passage_that_matches(tmp_path, language, question, fact):
+    line, _ = _preview_line(tmp_path, question, _OPENING[language] + fact + " " + _ENDING[language])
+    assert fact in line and "] …" in line and line.endswith("…")
+
+
+def test_a_long_message_keeps_its_opening_when_that_is_what_matches(tmp_path):
+    line, _ = _preview_line(tmp_path, "How should I plan my clustering course?", _OPENING["en"] + _ENDING["en"])
+    assert "] Please help me plan the reading list for the clustering course" in line
+
+
+def test_a_passage_keeps_the_custom_title_in_front(tmp_path):
+    line, _ = _preview_line(tmp_path, "我每周跑步几次？", _OPENING["zh"] + "对了，我现在每周跑步四次。", title="训练安排")
+    assert "] 训练安排: …" in line and "每周跑步四次" in line
+
+
+def test_long_title_leaves_half_the_preview_for_an_opening_match(tmp_path):
+    title = "Planning " * 11 + "x"
+    line, _ = _preview_line(tmp_path, "coralwidget", "Coralwidget arrived. " + _OPENING["en"], title, 400)
+    description = line.split("] ", 1)[1]
+    assert description.startswith("Planning ") and ": Coralwidget arrived." in description
+    assert description.index("Coralwidget") <= len(description) // 2
+
+
+def test_session_preview_keeps_original_description_when_text_is_empty():
+    from dataclasses import replace
+    from agent.runtime.context_index.session_source import session_preview
+
+    item = replace(_candidate("session", "fallback"), display_title="custom title")
+    assert session_preview(item) == (item.description, 0)
+
+
+def test_a_passage_hides_a_key_that_the_opening_did_not_reach(tmp_path):
+    key = "sk-" + "a1B2" * 12
+    line, opened = _preview_line(tmp_path, "deepseek 的接口密钥放在哪？", _OPENING["zh"] + f"deepseek 的接口密钥是 {key}，放在新机器上。")
+    assert "放在新机器上" in line and key not in line
+    assert key in opened
+
+
+def test_without_a_shared_word_a_long_message_shows_its_opening():
+    from agent.runtime.context_index.models import ContextIndexRow
+    from agent.runtime.context_index.ranking import render_selection
+
+    text = _OPENING["en"]
+    rows = [ContextIndexRow("ctx:s:0001", "session", "R1", text, "related", scroll=("s", 1), terms=terms)
+            for terms in ((), ("坐标",))]
+    plain, unmatched = (render_selection([row], _after_writes(), 900)[1][0].description for row in rows)
+    assert plain == unmatched and text.startswith(plain.removesuffix("…"))
 
 
 def test_open_reserves_the_matched_message_before_neighbours(tmp_path) -> None:

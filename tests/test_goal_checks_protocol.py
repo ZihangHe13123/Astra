@@ -1,6 +1,7 @@
 """Exercise /goal and the ordinary post-turn hook with an isolated local model endpoint."""
 
 import json
+import sys
 import threading
 from http.server import ThreadingHTTPServer
 
@@ -60,6 +61,16 @@ def test_slash_goal_runs_checks_before_independent_judgment(tmp_path, monkeypatc
 
     try:
         wait(lambda e: e.get("type") == "model_info")
+        if sys.platform != "win32":
+            bad = {"objective": "Check version", "checks": [
+                {"type": "command", "command": 'test -z "$(cat NOFILE)"'}]}
+            command("/goal gated " + json.dumps(bad))
+            rejection = wait(lambda e: e.get("name") == "goal", timeout=10)
+            assert "variable" in rejection["error"] and not server.judges
+            command("/goal")
+            status = wait(lambda e: e.get("name") == "goal", timeout=10)
+            assert "No active session goal" in status["output"]
+            assert not any(e["type"] in {"goal_status", "tool_approval_request"} for e in seen)
         definition = {"objective": "Verify report.txt", "max_rounds": 1, "checks": [
             {"type": "artifact", "path": "missing.txt"}, {"type": "command", "command": "echo checking"}]}
         command("/goal gated " + json.dumps(definition))

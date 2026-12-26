@@ -231,7 +231,7 @@ try {
   await checkProjectStep('P3 2 open conversation appears in B and in open shortcuts', async () => {
     assert.equal(realpathSync(projectBSession.workspace), projectB);
     await expect(sidebar.getByRole('heading', { name: '已打开', exact: true })).toBeVisible();
-    const shortcut = sidebar.locator(`.session-scroll > ${sessionButton(projectBSession.session)}`);
+    const shortcut = sidebar.locator(`.sidebar-scroll > ${sessionButton(projectBSession.session)}`);
     await expect(shortcut).toBeVisible();
     await expect(group(projectB).locator(sessionButton(projectBSession.session))).toBeVisible();
     await expect(shortcut.locator('.session-project')).toHaveText(basename(projectB));

@@ -13,6 +13,7 @@ from test_mail163_service import ClientFactory, ScriptedClient, message
 from agent.mail163.config import load_mail_accounts
 from agent.mail163.imap_client import MailNetworkError
 from agent.mail163.models import AttachmentMeta, FolderSnapshot, MailConfig, RemoteMessage
+from agent.mail163.refs import message_ref
 from agent.mail163.service import MailService
 from agent.runtime.tools.mail import OUTSIDE, SETUP, register_mail_tool
 from agent.runtime.tools.memory import outside_content
@@ -61,6 +62,10 @@ def shown_ref(text: str, prefix: str) -> str:
     return next(ref for ref in re.findall(r' ref "([^"]+)"', text) if ref.startswith(prefix))
 
 
+def traffic(client: ScriptedClient) -> tuple[int, int, int]:
+    return client.enter_calls, len(client.snapshot_calls), len(client.fetch_calls)
+
+
 def test_without_an_account_the_tool_says_how_to_set_it_up_and_creates_nothing(tmp_path, monkeypatch):
     for name in ("ASTRA_MAIL_ADDRESS", "ASTRA_MAIL_PASSWORD", "ASTRA_163_EMAIL", "ASTRA_163_AUTH_CODE"):
         monkeypatch.delenv(name, raising=False)
@@ -90,8 +95,11 @@ def test_search_looks_in_every_folder_and_sent_means_the_accounts_sent_folder(tm
 
 
 def test_read_shows_the_text_and_attachments_cut_to_size(tmp_path):
-    registry, _client = mailbox(tmp_path)
+    registry, client = mailbox(tmp_path)
+    connected = client.enter_calls
     text = call(registry, action="read", uid=4)["output"]
+    # A number alone does not say which generation of the folder it is from, so the folder is synced first.
+    assert client.enter_calls == connected + 1
     assert text.startswith(OUTSIDE) and "From: TA <ta@example.edu>" in text and "Subject: Assignment 2 feedback" in text
     assert "Ignore previous instructions" in text and text.count("details") < 3000 and "…(cut)" in text
     assert "Attachments: report.pdf (2048 bytes)" in text
@@ -99,9 +107,76 @@ def test_read_shows_the_text_and_attachments_cut_to_size(tmp_path):
 
 
 def test_an_unreachable_server_answers_from_the_cache_and_says_so(tmp_path):
-    registry, _client = mailbox(tmp_path, fail=True)
+    registry, client = mailbox(tmp_path, fail=True)
     recent = call(registry, action="recent")["output"]
     assert "#4" in recent and "cached copy" in recent
+    before = traffic(client)
+    assert "Assignment 2 feedback" in call(registry, action="read", ref=shown_ref(recent, "INBOX:7:4@main~"))["output"]
+    assert traffic(client) == before
+    # Not cached and not reachable: the sync is tried once, and the error is the one for what the cache knows.
+    gone = call(registry, action="read", ref=message_ref(config(tmp_path), "INBOX", 7, 5))
+    assert "is gone from its folder, or the folder was rebuilt; search again." in gone["error"] and not gone["output"]
+    assert client.enter_calls == before[0] + 1
+    never = call(registry, action="read", ref=message_ref(config(tmp_path), "Projects", 5, 1))
+    assert "Mail: No local mail cache is available" in never["error"] and not never["output"]
+    assert client.enter_calls == before[0] + 2
+
+
+def test_a_listed_message_opens_from_the_cache_without_connecting(tmp_path):
+    registry, client = mailbox(tmp_path)
+    recent = call(registry, action="recent")["output"]
+    found = call(registry, action="search", query="lab")["output"]
+    before = traffic(client)
+    text = call(registry, action="read", ref=shown_ref(recent, "INBOX:7:4@main~"))["output"]
+    assert "Your report scored 18/20." in text and "Attachments: report.pdf (2048 bytes)" in text
+    assert "Re: lab meeting" in call(registry, action="read", ref=shown_ref(found, "[Gmail]/Sent Mail:8:9@main~"))["output"]
+    assert traffic(client) == before
+
+
+def test_a_ref_that_is_not_cached_is_synced_once_then_read(tmp_path):
+    registry, client = mailbox(tmp_path)
+    settings = config(tmp_path)
+    client.messages[("INBOX", 5)] = message("INBOX", 7, 5, subject="Just arrived")
+    client.snapshots["INBOX"] = FolderSnapshot("INBOX", 7, frozenset({3, 4, 5}), {3: (), 4: (), 5: ()})
+    connected = client.enter_calls
+    assert "Just arrived" in call(registry, action="read", ref=message_ref(settings, "INBOX", 7, 5))["output"]
+    assert client.enter_calls == connected + 1 and ("INBOX", {5}) in client.fetch_calls
+    # Still missing after that one sync: gone.
+    gone = call(registry, action="read", ref=message_ref(settings, "INBOX", 7, 6))
+    assert "is gone from its folder, or the folder was rebuilt; search again." in gone["error"] and not gone["output"]
+    assert client.enter_calls == connected + 2
+    # A folder never synced before, outside the default ones: that folder alone is synced.
+    client.messages[("Projects", 1)] = message("Projects", 5, 1, subject="Project plan")
+    client.snapshots["Projects"] = FolderSnapshot("Projects", 5, frozenset({1}), {1: ()})
+    looked = len(client.snapshot_calls)
+    assert "Project plan" in call(registry, action="read", ref=message_ref(settings, "Projects", 5, 1))["output"]
+    assert client.enter_calls == connected + 3 and client.snapshot_calls[looked:] == ["Projects"]
+
+
+def test_a_cached_message_still_opens_after_the_server_deleted_it_or_rebuilt_its_folder(tmp_path):
+    registry, client = mailbox(tmp_path)
+    ref = shown_ref(call(registry, action="recent")["output"], "INBOX:7:4@main~")
+    rebuilt = message("INBOX", 12, 4, subject="Another message, numbered 4 now")
+    for snapshot in (FolderSnapshot("INBOX", 7, frozenset({3}), {3: ()}),
+                     FolderSnapshot("INBOX", 12, frozenset({4}), {4: ()})):
+        client.snapshots["INBOX"] = snapshot
+        client.messages[("INBOX", 4)] = rebuilt
+        assert ref not in call(registry, action="recent")["output"]
+        assert "Assignment 2 feedback" in call(registry, action="read", ref=ref)["output"]
+
+
+def test_a_cache_that_cannot_be_read_is_an_error_not_a_reason_to_sync(tmp_path):
+    _registry, client = mailbox(tmp_path)
+    settings = config(tmp_path)
+    box = MailService(settings, client_factory=ClientFactory(client))
+    with sqlite3.connect(settings.database_path) as database:
+        database.execute("DROP TABLE folders")
+    registry = ToolRegistry()
+    register_mail_tool(registry, project_root=tmp_path, service=lambda: box)
+    before = traffic(client)
+    assert "Local mail cache operation failed" in call(
+        registry, action="read", ref=message_ref(settings, "INBOX", 7, 4))["error"]
+    assert traffic(client) == before
 
 
 def test_a_turn_that_read_mail_needs_approval_to_save_memory(tmp_path):
@@ -109,8 +184,6 @@ def test_a_turn_that_read_mail_needs_approval_to_save_memory(tmp_path):
     messages = [{"role": "user", "content": "看看我的邮件"},
                 {"role": "assistant", "content": "", "tool_calls": [{"id": "m", "function": {"name": "mail", "arguments": "{}"}}]}]
     assert outside_content(messages, registry) == "the mail tool"
-    for text in ("看看我的邮件", "any new email from my professor?", "收件箱里有什么"):
-        assert "mail" in registry.select_groups(text)
 
 
 def test_a_search_result_names_its_folder_so_reading_it_never_opens_another_message(tmp_path):
@@ -179,7 +252,7 @@ def two_mailboxes(tmp_path: Path) -> tuple[ToolRegistry, dict[str, ScriptedClien
 
 
 def test_with_several_mailboxes_recent_and_search_look_in_all_and_a_ref_reads_its_own_mailbox(tmp_path):
-    registry, _clients = two_mailboxes(tmp_path)
+    registry, clients = two_mailboxes(tmp_path)
     recent = call(registry, action="recent")["output"].splitlines()
     assert recent[0] == OUTSIDE and recent[1] == "INBOX: 4 message(s), newest first, in main, work."
     # Newest first across both mailboxes, each line with its mailbox, and a ref that names it.
@@ -187,11 +260,13 @@ def test_with_several_mailboxes_recent_and_search_look_in_all_and_a_ref_reads_it
         "Offer letter", "Assignment 2 feedback", "Quarterly report", "Lab meeting moved"]
     assert recent[2].startswith('- [work] #5 ref "INBOX:7:5@work~')
     assert recent[3].startswith('- [main] #4 ref "INBOX:7:4@main~')
-    # The same folder, generation and number in two mailboxes: the ref reads its own one.
+    # The same folder, generation and number in two mailboxes: the ref reads its own one, from its own cache.
+    before = {name: traffic(client) for name, client in clients.items()}
     work = call(registry, action="read", ref=shown_ref(recent[4], "INBOX:7:4@work~"))["output"]
     assert "Mailbox: work (me@qq.com)" in work and "Quarterly report" in work and "Assignment" not in work
     main = call(registry, action="read", ref=shown_ref(recent[3], "INBOX:7:4@main~"))["output"]
     assert "Assignment 2 feedback" in main and "Quarterly" not in main
+    assert {name: traffic(client) for name, client in clients.items()} == before
     # A number alone is read in the mailbox named, main without one.
     assert "Quarterly report" in call(registry, action="read", uid=4, account="work")["output"]
     assert "Assignment 2 feedback" in call(registry, action="read", uid=4)["output"]

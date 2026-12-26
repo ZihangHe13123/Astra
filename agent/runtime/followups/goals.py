@@ -8,6 +8,23 @@ from .store import DAY
 from .timing import local_zone, stamp
 
 
+def adopt(db, permit):
+    """Carry goals and settled or unstarted work over to the current settings.
+
+    A withdrawn permission carries nothing over. Work in progress keeps its old epoch, which stops it.
+    """
+    withdrawn, epoch = permit
+    if withdrawn is None:
+        db.execute("DELETE FROM assistance_goals")
+        return
+    same = "substr(epoch,1,max(0,instr(epoch,':')-1))=?"
+    db.execute(f"DELETE FROM assistance_goals WHERE NOT {same}", (withdrawn,))
+    if epoch:
+        db.execute("UPDATE assistance_goals SET epoch=? WHERE epoch!=?", (epoch, epoch))
+        db.execute(f"""UPDATE assistance SET epoch=? WHERE epoch!=? AND {same}
+                       AND state NOT IN ('preparing','prepared','writing')""", (epoch, epoch, withdrawn))
+
+
 def active(db, now, epoch):
     # Undated goals use their expiry as due. Ordering by that timestamp would
     # give the oldest goals precedence over the work the user just discussed.
@@ -34,6 +51,8 @@ def present(rows, review, now, history):
                        "evidence": ref["ids"], "project_evidence": [k for k in project["refs"] if k in keys] if project else []})
         if item["state"] in ("open", "snoozed") and now < item["due"] < item["expires"]:
             result[-1]["recheck"] = stamp(item["due"], tz)
+        if ref.get("missing"):
+            result[-1]["missing"] = ref["missing"]
         if item.get("attempt_stopped"):
             result[-1]["attempt_stopped"] = True
     return result
@@ -41,6 +60,7 @@ def present(rows, review, now, history):
 
 def retire_item(db, item, reason, now):
     """Supersede unpublished work. A running worker checks its goal at settlement."""
+    from .assistance import silence
     from .suggestions import apply_feedback
 
     if not item:
@@ -48,8 +68,7 @@ def retire_item(db, item, reason, now):
     if item["state"] in ("suggested", "snoozed") and reason in ("done", "declined"):
         apply_feedback(db, item, reason, now, None)
     elif item["state"] in ("waiting", "ready", "prepared", "suggested", "snoozed"):
-        db.execute("UPDATE assistance SET state='silent',reason=?,material='',opening='',goal='',step='' WHERE id=?",
-                   (reason, item["id"]))
+        silence(db, item["id"], reason)
 
 
 def quoted(text):
@@ -114,12 +133,13 @@ def bind(db, batch, candidate, ref, goal, step, now):
         if row["state"] == "ignored" and row["step"] == step:
             return None, "ignored"
         old = json.loads(row["evidence"])
-        if row["state"] == "open" and now < row["due"] < row["expires"]:
+        fresh = known and (not set(project["anchors"]).issubset(old["project"]["anchors"]) if project
+                           else any(k > max(old["ids"]) for k in ref["ids"]))
+        if row["state"] == "open" and now < row["due"] < row["expires"] and not fresh:
             # Repeating an old request cannot bring a scheduled review forward.
-            fresh = (not set(project["anchors"]).issubset(old["project"]["anchors"]) if project
-                     else any(k > max(old["ids"]) for k in ref["ids"]))
-            if not known or not fresh:
-                return None, "waiting"
+            return None, "waiting"
+        if old.get("missing") and not fresh:
+            return None, "missing_material"
         if (row["last_item"] and row["state"] == "open" and row["step"] == step
                 and old.get("project", {}).get("refs") == project.get("refs")
                 and old["hash"] == ref["hash"] and old.get("version") == ref.get("version")

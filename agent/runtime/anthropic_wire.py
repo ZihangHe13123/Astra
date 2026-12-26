@@ -20,11 +20,13 @@ from .llm import LLMResponseError
 
 PROVIDER_NAME = "anthropic-api"
 BASE_URL = "https://api.anthropic.com/v1"
-API_VERSION = "2023-06-01"
+API_VERSION = "2026-10-21"
 API_KEY_ENV = "CLAUDE_API_KEY"
 STATE_KEY = "_provider_state"
 DEFAULT_CONTEXT_LIMIT = 1_000_000
-DEFAULT_MAX_OUTPUT_TOKENS = 64_000
+# Every current model's limit, and the one Anthropic advises for agentic coding: thinking shares it
+# with the answer. A discovered model with a lower limit keeps its own.
+DEFAULT_MAX_OUTPUT_TOKENS = 128_000
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # One hour, like the Claude Code route: Astra conversations pause for minutes between turns, and a
 # 1h write costs 2x on the new tokens where a cold 5-minute cache rewrites the whole prefix at 1.25x.
@@ -405,9 +407,10 @@ def normalize_usage(raw: Any) -> dict[str, int] | None:
     fresh = int(raw.get("input_tokens") or 0) + int(raw.get("cache_creation_input_tokens") or 0)
     cached = int(raw.get("cache_read_input_tokens") or 0)
     completion = int(raw.get("output_tokens") or 0)
-    return {"prompt_tokens": fresh + cached, "completion_tokens": completion,
-            "total_tokens": fresh + cached + completion,
-            "prompt_cache_hit_tokens": cached, "prompt_cache_miss_tokens": fresh}
+    usage = {"prompt_tokens": fresh + cached, "completion_tokens": completion, "total_tokens": fresh + cached + completion}
+    if raw.get("cache_read_input_tokens") is not None:  # not reported is unknown; a reported 0 is a miss
+        usage.update(prompt_cache_hit_tokens=cached, prompt_cache_miss_tokens=fresh)
+    return usage
 
 
 def normalize_discovery_models(payload: Any) -> list[dict[str, Any]]:
@@ -457,6 +460,11 @@ class StreamAccumulator:
         self.started = False
         self.dropped_thinking = 0
         self._tool_slots = 0
+
+    @property
+    def thinking_open(self) -> bool:
+        """Claude is thinking: until the block closes, the stream may carry no text at all."""
+        return any(state["kind"] in {"thinking", "redacted_thinking"} for state in self.blocks.values())
 
     def _boundary(self) -> list[dict[str, Any]]:
         """A mid-output refusal fallback: what was declined before it is not sent back (thinking and

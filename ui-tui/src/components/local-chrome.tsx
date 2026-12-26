@@ -1,6 +1,7 @@
 import type { LocalModeDefinition } from "../types.js";
 import React from "react";
-import { Box, Text } from "ink";
+import { Box } from "ink";
+import { Text } from "../terminal-label.js";
 import { useTheme } from "../theme-context.js";
 
 function shorten(value: string, max: number): string {

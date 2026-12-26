@@ -119,8 +119,13 @@ bridged MCP tools for the Claude Code provider, whose own tool search stays off.
 
 ### 4.7 Core set per conversation kind (fixed when it starts)
 
-- Personal thread: adds `jobs` and `peer_send`.
-- Messaging channels: add `channel_send_file`.
+- Personal thread: adds `jobs`, `peer_list`, `peer_send`, `peer_task_update` and `work_items`: handing
+  work over, checking it and following it up is its job. Only it has `work_items`, and the abilities
+  `peer_list` and `peer_send` have only there are left out of other conversations' descriptions.
+- Messaging channels: add `channel_send_file`. New conversations do not offer `work_items`,
+  `peer_list`, `peer_send` or `peer_task_update`, and `tool_search` does not return them. An older
+  conversation keeps the tool list it was started with, but these calls are refused there with a
+  pointer to the personal thread.
 - Minimal, Bar and Local modes and read-only command flows keep their existing allow-lists.
 - Subagents keep their existing, already small, allow-lists.
 

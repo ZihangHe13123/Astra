@@ -10,7 +10,25 @@ import { initialSession, projectEvent, type UIEvent, type SessionState } from "@
 import { createBackendEventReceiver, EventDeliveryState } from "@astra/ui-core/backend-protocol";
 import { modeCommand } from "../local-mode.js";
 import { createBackendHandshake } from "@astra/ui-core/backend-handshake";
+import { projectCopy } from "./project-copy.js";
 import type { SnapshotOptions } from "./page-snapshot-state.js";
+
+/** What the personal thread asks for: a new conversation in a project, a saved one opened again, or only a copy of a
+ *  project, for an agent outside Astra to work in (agent/runtime/external_agents.py). */
+export type OpenConversationRequest = { where: string; session?: string; isolated?: boolean; model?: string; copyOnly?: boolean };
+export type OpenedConversation = { session: string; workspace: string; branch?: string };
+export type ProjectCopy = { workspace: string; branch: string; project: string };
+
+/** A copy of a project that no conversation opens in. */
+export async function copyForAgent(project: string, parent: string): Promise<ProjectCopy> {
+  try { return { ...await projectCopy(project, parent), project }; }
+  catch (error) {
+    // Its advice is for conversations; an outside agent has no way to work without a copy.
+    const said = (error instanceof Error ? error.message : String(error)).replace(/ Open the conversation without isolated\.$/,
+      " An outside agent only works in a copy, so the project has to be a Git repository with a commit first.");
+    throw new Error(said);
+  }
+}
 
 /** A local preflight refusal proves that no bytes for this request were written. */
 class BackendWriteRefused extends Error {}
@@ -19,8 +37,8 @@ export class Runtime {
   readonly id = randomUUID();
   state: SessionState;
   initialModeSession = "";
-  /** Opens a conversation in a project for the personal thread to hand a task to. Set for that thread alone. */
-  openConversation?: (where: string) => Promise<{ session: string; workspace: string }>;
+  /** Opens the conversation the personal thread hands a task to. Set for that thread alone. */
+  openConversation?: (request: OpenConversationRequest) => Promise<OpenedConversation | ProjectCopy>;
   /** Draws the page at a path and says where its picture is; for a canvas, one slide, or a print of it. Set by the host; the backend asks through it. */
   pageSnapshot?: (path: string, options?: SnapshotOptions) => Promise<{ path: string; width: number; height: number; pageHeight: number; scriptError: string; paths?: string[] }>;
   private child?: ChildProcessWithoutNullStreams;
@@ -73,7 +91,7 @@ export class Runtime {
       ASTRA_PROFILE_QUERY: process.env.ASTRA_PROFILE_QUERY ?? "1",
       PYTHONUNBUFFERED: "1", ...this.extraEnv };
     const work = this.mode === "work" && this.extraEnv.ASTRA_PERSONAL_THREAD !== "1";
-    for (const key of ["ASTRA_PERSONAL_THREAD", "ASTRA_CHANNEL_HOST", "ASTRA_CONVERSATION_MOVE_FROM", "ASTRA_CONVERSATION_MOVE_GUARD"]) {
+    for (const key of ["ASTRA_PERSONAL_THREAD", "ASTRA_CHANNEL_HOST", "ASTRA_SESSION_MODEL", "ASTRA_CONVERSATION_MOVE_FROM", "ASTRA_CONVERSATION_MOVE_GUARD"]) {
       if (!this.extraEnv[key] || this.generation > 1 && key.startsWith("ASTRA_CONVERSATION_")) delete env[key];
     }
     if (work) env.ASTRA_CONVERSATION_MOVABLE = "1";
@@ -123,7 +141,7 @@ export class Runtime {
         if (pending && status !== "pending") {
           clearTimeout(pending.timer); this.submissions.delete(e.submission_id);
           if (status === "accepted") pending.resolve();
-          else pending.reject(new Error(status === "unknown" ? "无法确认请求是否已接收。草稿已保留，请先查看结果，勿重复发送。" : `请求未接收：${e.code || e.reason || status}`));
+          else pending.reject(new Error(status === "unknown" ? "无法确认请求是否已接收。草稿已保留，请先查看结果，勿重复发送。" : e.reason || `请求未接收：${e.code || status}`));
         }
       }
       if (e.type === "event_replay_complete" && e.has_more) this.write({ type: "event_replay", after_cursor: e.next_cursor });
@@ -190,7 +208,10 @@ export class Runtime {
     let answer: Record<string, unknown>;
     try {
       if (!this.openConversation || typeof request.where !== "string") throw new Error("Only the personal thread can open a conversation.");
-      answer = await this.openConversation(request.where);
+      answer = await this.openConversation({ where: request.where, isolated: request.isolated === true,
+        ...(request.copy_only === true ? { copyOnly: true } : {}),
+        ...(typeof request.session === "string" ? { session: request.session } : {}),
+        ...(typeof request.model === "string" ? { model: request.model } : {}) });
     } catch (error) { answer = { error: error instanceof Error ? error.message : String(error) }; }
     try { this.write({ type: "open_conversation_response", request_id: request.request_id, ...answer }); } catch { /* nothing waits */ }
   }
@@ -205,6 +226,8 @@ export class Runtime {
       }
       event = { ...event, type: "gui_model_result" };
     }
+    // Another model was chosen here: a restart of the backend must not bring back the one it was opened with.
+    if (event.type === "model_info" && event.model_key && event.model_key !== this.extraEnv.ASTRA_SESSION_MODEL) delete this.extraEnv.ASTRA_SESSION_MODEL;
     this.state = projectEvent(this.state, event);
     if (this.state.status === "ready") { for (const waiter of this.waiters) waiter.resolve(); this.waiters.clear(); }
     this.restoreWatch?.(event);

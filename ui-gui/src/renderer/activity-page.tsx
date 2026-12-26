@@ -1,10 +1,8 @@
 import React from "react";
-import { groupByDay, sourceLabel, timeLabel, toolLabel, type ActivityEntry } from "./jobs-view.js";
+import { approvalLabel, groupByDay, sourceLabel, timeLabel, toolLabel, type ActivityEntry } from "./jobs-view.js";
 import { statusLabel } from "@astra/ui-core/display-names";
+import { RunLink } from "./background-runs.js";
 import { UsagePanel, type UsageDay } from "./usage-panel.js";
-
-const DECISIONS: Record<string, string> = { once: "已批准", task: "已批准（本任务）", session: "已批准（本会话）", always: "已批准（以后都允许）",
-  deny: "已拒绝", denied: "已拒绝", expired: "超时未答" };
 
 /** What Astra did in the last week: conversation turns from every surface, with their effects and approvals, and job runs. */
 export function ActivityPanel({ fail, openSession }: { fail: (error: unknown) => void; openSession: (name: string) => void }) {
@@ -33,8 +31,9 @@ export function ActivityPanel({ fail, openSession }: { fail: (error: unknown) =>
         {!!entry.effects?.length && <ul className="activity-effects small">{entry.effects.map((effect, index) =>
           <li key={index}><span>{toolLabel(effect.name)}</span>{effect.summary && <code>{effect.summary}</code>}{effect.status !== "completed" && <span className="muted">（{statusLabel(effect.status)}）</span>}</li>)}</ul>}
         {!!entry.approvals?.length && <ul className="activity-approvals small">{entry.approvals.map((approval, index) =>
-          <li key={index}>{DECISIONS[approval.decision] || approval.decision}：{approval.title}</li>)}</ul>}
+          <li key={index}>{approvalLabel(approval)}：{approval.title}</li>)}</ul>}
         {entry.session && <button className="link small" onClick={() => openSession(entry.session!)}>打开这次对话</button>}
+        {entry.kind === "job" && <RunLink id={entry.id}/>}
       </li>)}</ul>
     </section>)}
   </div>;

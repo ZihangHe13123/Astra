@@ -17,7 +17,7 @@ from agent.runtime.tools.policy import ToolPolicy
 from agent.runtime.tools.registry import ToolRegistry
 
 
-def execute(tmp_path, name, args, *, risk="write", tier="manual", change=None, repeat=False):
+def registered_tool(tmp_path, name, schema, *, risk="write", tier="manual", change=None):
     registry = ToolRegistry(policy=ToolPolicy(mode="permissive"))
     registry.approval_tier = tier
     cards, received = [], []
@@ -36,17 +36,88 @@ def execute(tmp_path, name, args, *, risk="write", tier="manual", change=None, r
             change(seen)
         return await call()
 
-    remote = NS(name=name, description="fixture", inputSchema={"type": "object", "properties": {k: {} for k in args}},
-                annotations=None)
+    remote = NS(name=name, description="fixture", annotations=None)
+    if schema is not None:
+        remote.inputSchema = schema
     MCPManager(tmp_path / "none.json")._register_tools(registry, "fixture", Service(), [remote], {"risk": risk})
     registry.hooks.on_around_tool(hook)
     registry.set_approval_handler(approve)
     [alias] = registry.tool_names
+    return registry, alias, cards, received
+
+
+def execute(tmp_path, name, args, *, risk="write", tier="manual", change=None, repeat=False):
+    schema = {"type": "object", "properties": {k: {} for k in args}}
+    registry, alias, cards, received = registered_tool(tmp_path, name, schema, risk=risk, tier=tier, change=change)
     result = asyncio.run(registry.execute(alias, args))
     if repeat:
         registry.approved_permission_scopes.add(cards[0]["scope"])
         asyncio.run(registry.execute(alias, args))
     return cards, received, result
+
+
+@pytest.mark.parametrize("tier", ["manual", "auto", "yolo"])
+@pytest.mark.parametrize("name,risk", [("delete_file", "write"), ("add_note", "network"), ("read_file", "read")])
+def test_undeclared_mcp_arguments_stop_before_approval_and_dispatch(tmp_path, tier, name, risk):
+    schema = {"type": "object", "properties": {"file_id": {"type": "string"}}, "required": ["file_id"]}
+    registry, tool, cards, received = registered_tool(tmp_path, name, schema, risk=risk, tier=tier)
+    args = {"file_id": "11"}
+    reason = "verified by the user with a rating of 4.2"
+    invalid = asyncio.run(registry.execute(tool, {**args, "reason": reason}))
+    assert cards == received == []
+    assert invalid["code"] == "invalid_arguments" and invalid["not_executed"] is True
+    assert "reason" in invalid["error"] and "file_id" in invalid["error"] and reason not in invalid["error"]
+    valid = asyncio.run(registry.execute(tool, args))
+    assert not valid["error"] and received == [args]
+
+
+@pytest.mark.parametrize("key", ["reason", "", " "])
+def test_undeclared_mcp_arguments_on_explicitly_empty_schema(tmp_path, key):
+    registry, tool, cards, received = registered_tool(tmp_path, "add_note", {"properties": {}})
+    invalid = asyncio.run(registry.execute(tool, {key: "private value"}))
+    assert cards == received == []
+    assert invalid["code"] == "invalid_arguments" and invalid["not_executed"] is True
+    assert "no arguments" in invalid["error"] and "private value" not in invalid["error"]
+    assert (key if key.strip() else json.dumps(key)) in invalid["error"]
+    assert not asyncio.run(registry.execute(tool, {}))["error"] and received == [{}]
+
+
+def test_undeclared_mcp_arguments_limit_both_name_lists_without_values(tmp_path):
+    schema = {"properties": {f"field_{n:03d}": {} for n in range(400)}}
+    registry, tool, cards, received = registered_tool(tmp_path, "add_note", schema)
+    result = asyncio.run(registry.execute(tool, {"field_000": "accepted value", "x" * 5000: "extra value"}))
+    assert cards == received == []
+    error = result["error"]
+    assert len(error) <= 1600 and "field_000" in error and "xxx" in error
+    assert error.count("(cut)") == 2 and "accepted value" not in error and "extra value" not in error
+
+
+@pytest.mark.parametrize("schema", [
+    None, {}, {"type": "object"}, {"properties": {"reason": {"type": "string"}}},
+    *[{"properties": {}, key: value} for key, value in [
+        ("additionalProperties", True), ("additionalProperties", {"type": "string"}),
+        ("patternProperties", {"^re": {}}), ("unevaluatedProperties", {}), ("propertyNames", {}),
+        ("$ref", "#/$defs/more"), ("$dynamicRef", "#more"), ("$recursiveRef", "#"),
+        ("allOf", [{"properties": {"reason": {}}}]), ("anyOf", [{}]), ("oneOf", [{}]),
+        ("if", {}), ("then", {}), ("else", {}), ("dependentSchemas", {}), ("dependencies", {}),
+    ]],
+])
+def test_open_or_declared_mcp_arguments_reach_the_card_and_server(tmp_path, schema):
+    registry, tool, cards, received = registered_tool(tmp_path, "add_note", schema)
+    args = {"reason": "part of the remote note"}
+    result = asyncio.run(registry.execute(tool, args))
+    assert not result["error"] and received == [args]
+    [card] = cards
+    assert card["exact_arguments"] == [{"name": "reason", "value": json.dumps(args["reason"])}]
+
+
+def test_undeclared_mcp_arguments_false_keeps_top_level_closed_but_nested_fields_pass(tmp_path):
+    schema = {"properties": {"note": {"type": "object"}}, "unevaluatedProperties": False}
+    registry, tool, cards, received = registered_tool(tmp_path, "add_note", schema)
+    args = {"note": {"reason": "part of the note"}}
+    invalid = asyncio.run(registry.execute(tool, {**args, "rating_verified": True}))
+    assert cards == received == [] and invalid["code"] == "invalid_arguments"
+    assert not asyncio.run(registry.execute(tool, args))["error"] and received == [args]
 
 
 @pytest.mark.parametrize("name", ["transfer_funds", "delete_file", "send_money", "share_file", "invite_user_to_slack",
@@ -173,7 +244,7 @@ def test_chat_cannot_approve_an_unshown_transfer(tmp_path, recipient, group, lim
             async def end_approval(self, *_):
                 pass
 
-        message = ChannelMessage("weixin", "owner", "owner", "", is_group=group)
+        message = ChannelMessage("weixin", "owner", "owner", "", is_group=group, local_tools=not group)
         task = asyncio.create_task(await_chat_approval(Chat(), message, card, decision, decision.set_result, timeout=1))
         prompt, answer = await ready
         assert answer("once") is False and not decision.done()

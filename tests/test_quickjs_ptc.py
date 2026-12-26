@@ -326,7 +326,7 @@ def test_inspection_is_bound_to_source_owner_backend_and_once(agent, monkeypatch
 def test_unused_saved_tool_list_does_not_warn_about_a_language_change(agent, tmp_path):
     def descriptions():
         return {s["function"]["name"]: s["function"]["description"]
-                for s in agent._available_tool_schemas("", set(), {}, set())}
+                for s in agent._available_tool_schemas(set(), {}, set())}
 
     agent._ensure_session_guidance()
     assert "QuickJS" in descriptions()["run_code"]
@@ -350,7 +350,7 @@ def test_frozen_schemas_never_cross_interpreters(agent, tmp_path):
     assert uses_quickjs(router) and not uses_quickjs(native) and not uses_quickjs(docker)
     agent.context.guidance_snapshot = {"version": 1}
     def schemas():
-        return agent._available_tool_schemas("", set(), {}, set())
+        return agent._available_tool_schemas(set(), {}, set())
     async def scenario():
         js = schemas()
         assert "QuickJS" in str(js) and await value(agent, "return 7") == 7

@@ -23,7 +23,7 @@ from test_session_lifecycle_protocol import send
 from test_weixin_backend_protocol import ModelHandler
 from weixin_fixture import BOT_ID, BOT_TOKEN, OWNER, FakeIlink, wait_for_weixin_turn
 
-CHANNEL = channel_session_name(ChannelMessage("weixin", OWNER, OWNER, ""))
+CHANNEL = channel_session_name(ChannelMessage("weixin", OWNER, OWNER, "", local_tools=True))
 ANSWER = "收到，现在是测试时间。"
 READ_ONLY = "channel_session_read_only"
 LEASE_BUSY = "这个对话正在别的 Astra 窗口里打开，请关掉后再发一次"

@@ -298,3 +298,49 @@ def test_private_reply_uses_ordered_output_without_journaling(tmp_path):
         assert [row["type"] for row in stream.replay(0)] == ["done", "done"]
         assert output[2]["sequence"] == output[0]["sequence"] + 1
     asyncio.run(run())
+
+
+def test_no_card_change_applies_to_next_review_only(tmp_path):
+    from test_auto_review import _call, _poll
+    from test_auto_trial import VALID_OUTPUT, _trial
+    turns = {"sample": [_call()], "sample again": [_call(id="next", text="second")]}
+    with _trial(tmp_path, no_card=True, hold=True, turns=turns,
+                output={**VALID_OUTPUT, "risk_tags": ["public"], "quote": "sample"}) as run:
+        opened = private_call(run, "overview")
+        run.start("sample")
+        _poll(lambda: run.server.posts)
+        assert "error" not in private_call(run, "no_card", scope=opened["scope"], value=False,
+                                           version=opened["noCard"]["version"])
+        run.server.release.set()
+        assert not run.result()["error"] and run.card_ids() == []
+        [row] = run.completed()
+        assert (row["applied"], row["quote_status"]) == ("auto_allowed", "verified")
+        run.wait(lambda event: event.get("type") == "done")
+        run.start("sample again")
+        run.vote(run.card("next"), "deny")
+        assert run.result("next")["code"] == "approval_denied"
+        assert run.executions() == ["candidate"]
+
+
+def test_no_card_switch_decides_whether_a_refused_call_waits_for_the_person(tmp_path):
+    from test_auto_review import _call
+    from test_auto_trial import VALID_OUTPUT, _no_card_outcome, _trial
+    turns = {name: [_call(id=name)] for name in ("carded", "refused")}
+    with _trial(tmp_path, output={**VALID_OUTPUT, "decision": "deny"}, turns=turns) as run:
+        opened = private_call(run, "overview")
+        scope, before = opened["scope"], opened["noCard"]
+        assert before["enabled"] is False
+        run.start("carded")
+        run.vote(run.card("carded"), "deny")
+        run.result("carded")
+        run.wait(lambda e: e.get("type") == "done")
+
+        assert "error" not in private_call(run, "no_card", scope=scope, value=True, version=before["version"])
+        assert private_call(run, "overview")["noCard"]["enabled"] is True
+        # A second window that still shows the old state cannot switch over this choice.
+        assert private_call(run, "no_card", scope=scope, value=False, version=before["version"])["conflict"]
+        assert private_call(run, "no_card", scope=scope, value="false", version=private_call(run, "overview")["noCard"]["version"])["error"]
+        run.start("refused")
+        outcome = _no_card_outcome(run, "refused")
+        assert (outcome["applied"], outcome["card_reason"]) == ("auto_denied", "reviewer_deny")
+        assert run.card_ids() == ["carded"] and not run.executions()

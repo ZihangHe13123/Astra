@@ -23,7 +23,7 @@ These instructions apply to any coding assistant working in this repository. Fol
 
 From the repository root, run Python checks with `.venv/bin/python -m pytest <relevant tests>` and `.venv/bin/python -m ruff check <changed Python files>`. On Windows use `.venv\Scripts\python.exe` instead. Run `.venv/bin/python -m pyright` for runtime changes.
 
-Run `npm test`, `npm run typecheck`, and the relevant build in `ui-core` or `ui-gui`. In `ui-tui`, run `node --import tsx --test src/*.test.ts src/*.test.tsx` and `npm run build` (its prebuild includes type checking). Desktop acceptance is `npm run test:e2e` in `ui-gui` after building.
+Run `npm test`, `npm run typecheck`, and the relevant build in `ui-core` or `ui-gui`. In `ui-tui`, run `npm test` and `npm run build` (its prebuild includes type checking). Desktop acceptance is `npm run test:e2e` in `ui-gui` after building.
 
 Test observable behavior through real entry points and temporary state directories. Assert relationships such as preserved history, scope isolation, and exactly matched results; do not use source-text regexes or freeze incidental catalog counts. Mocked tests, package checks, native checks, and real-device acceptance are separate evidence. Report which were actually performed. Release work also verifies packaging and the applicable macOS/Windows CI.
 

@@ -7,8 +7,9 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .model_preferences import save_selected_model
-from .models import ModelProfile, prompt_token_budget, save_model_profile
+from agent.runtime.json_preferences import read_preferences
+from .model_preferences import model_settings_path, save_selected_model
+from .models import ModelProfile, installing_profile, profile_snapshot, prompt_token_budget
 
 
 @dataclass(frozen=True)
@@ -151,11 +152,14 @@ async def create_probe_and_switch(
         api_key_env=api_key_env,
         capabilities=frozenset({"tools", "streaming"}),
     )
+    snapshot = profile_snapshot()
     probe = await probe_profile(name, profile)
     if not probe.ok:
         return probe, None
-    save_model_profile(name, profile)
-    settings_path = switch_to_profile(agent, name, profile)
+    # Reject broken settings before even temporarily making a new destination visible.
+    read_preferences(model_settings_path())
+    with installing_profile(name, profile, snapshot):
+        settings_path = switch_to_profile(agent, name, profile)
     return probe, settings_path
 
 

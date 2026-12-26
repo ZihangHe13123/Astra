@@ -28,7 +28,6 @@ def _persist_discussion_transcript(result, directory: str | Path | None = None) 
         "# Conclave 研讨会逐字稿",
         "",
         f"- 问题：{result.question}",
-        f"- 意图：{result.intent}",
         f"- 专家：{', '.join(result.experts_selected)}",
         f"- 耗时：{result.duration_ms / 1000:.1f}s",
         "",
@@ -102,7 +101,7 @@ def register_conclave_tools(
                 Conclave configuration.
         """
         from ..conclave.config import ConclaveConfig
-        from ..conclave.core import Conclave, INTENT_ROUTES, unique_source_count
+        from ..conclave.core import Conclave, unique_source_count
         from ..conclave.llm import chairperson_chat
 
         config = ConclaveConfig.load()
@@ -228,7 +227,6 @@ def register_conclave_tools(
             except OSError as exc:
                 logger.warning("Conclave transcript persistence failed error=%s", exc)
 
-        intent_label = INTENT_ROUTES.get(result.intent, ("全面调研", []))[0]
         total_sources = unique_source_count(result.findings)
         searches = int(result.stats.get("search_calls", 0))
         failed_searches = int(result.stats.get("search_failures", 0))
@@ -249,7 +247,7 @@ def register_conclave_tools(
             )
         lines = [result.synthesis.rstrip(), "", "---"]
         lines.append(
-            f"*{intent_label} · {len(result.experts_selected)} 位专家 · "
+            f"*{len(result.experts_selected)} 位专家 · "
             f"{total_sources} 条来源 · "
             f"{searches} 次检索"
             + (f"（其中 {failed_searches} 次失败）" if failed_searches else "")
@@ -266,8 +264,8 @@ def register_conclave_tools(
         name="conclave",
         description=(
             "Run a multi-expert research panel (Conclave) to investigate a question. "
-            "The panel picks 3 to 5 experts from keywords in the question (or uses the user's "
-            "configured list of up to 8) from a pool covering Google, Bing, "
+            "The chairperson's model picks 3 to 5 experts for the question (or the user's "
+            "configured list of up to 8 is used) from a pool covering Google, Bing, "
             "GitHub, arXiv, academic papers, Chinese sources (知乎/百度/B站), Wikipedia, "
             "news, StackOverflow, and Reddit. Each expert runs at least two distinct searches "
             "through the configured web provider, deduplicates evidence, and writes an independent "

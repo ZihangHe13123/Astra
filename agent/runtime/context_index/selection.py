@@ -44,11 +44,6 @@ def _key(candidate: RecommendationCandidate) -> tuple[str, str, int]:
     return candidate.locator.kind, candidate.locator.primary, candidate.locator.secondary
 
 
-def _vector_only(candidate: RecommendationCandidate) -> bool:
-    """True when every recorded channel rank comes from a vector search."""
-    return bool(candidate.channel_ranks) and all(name.endswith("-vector") for name, _ in candidate.channel_ranks)
-
-
 def _order(candidate: RecommendationCandidate) -> tuple:
     rank = candidate.native_query_rank
     return (rank if isfinite(rank) else float("inf"), -candidate.timestamp, _key(candidate))
@@ -153,17 +148,18 @@ def score_pool(
             channels.append(("recent", result.recency))
         for channel, values in channels:
             if lexical is not None and lexical.anchors:
-                # Lexical and recent rows keep the strict anchors. A vector-only hit keeps
-                # the semantic anchors, or a Chinese query with one English word would
-                # require that word in every semantic match.
-                values = tuple(item for item in values if lexical.matches_anchors(
-                    item.private_text or item.description, semantic=_vector_only(item)))
-            for rank, item in enumerate(sorted(values, key=_order)[:40], 1):
+                values = tuple(item for item in values
+                               if lexical.matches_anchors(item.private_text or item.description))
+            values = sorted(values, key=_order)
+            if plan is not None:
+                values.sort(key=lambda item: not plan.contains(item.timestamp))
+            for rank, item in enumerate(values[:40], 1):
                 if item.source != ("memory" if source_name == "page" else source_name):
                     continue
                 if not item.description.strip() or not isfinite(item.timestamp):
                     continue
-                if plan is not None and (not plan.contains(item.timestamp) or item.available_at > plan.cutoff):
+                if plan is not None and (item.available_at > plan.cutoff or not (
+                        plan.contains if channel == "recent" else plan.allows)(item.timestamp)):
                     continue
                 if channel == "recent" and item.workspace_tier >= 2 and (plan is None or plan.intent == "resume"):
                     continue
@@ -190,7 +186,8 @@ def score_pool(
         domain = "page" if item.source == "memory" and item.topic_key == "page" else item.source
         value, passed = score_candidate(item, sources.get(domain), lexicals[domain], config,
                                         page_path if domain == "page" else path)
-        if passed:
+        # The period already relates its own records to the question.
+        if passed or (plan is not None and plan.dated_topic and plan.contains(item.timestamp)):
             candidates.append((item, value))
     return tuple(sorted(candidates, key=lambda pair: (-pair[1], _key(pair[0]))))
 
@@ -198,8 +195,8 @@ def score_pool(
 def rank_pages(result: SourceResult, plan: QueryPlan, config: RetrievalConfig) -> SourceResult:
     """Apply the same scoring rules within the independent page channels."""
     absent = SourceResult("absent")
-    ranked = score_pool(absent, absent, plan, SourceResult("absent", pages=result), config)
-    return replace(result, relevance=tuple(item for item, _ in ranked[:3]))
+    ranked = [item for item, _ in score_pool(absent, absent, plan, SourceResult("absent", pages=result), config)]
+    return replace(result, relevance=tuple(sorted(ranked, key=lambda item: not plan.contains(item.timestamp))[:3]))
 
 
 class SelectedRows(tuple[RecommendationCandidate, ...]):
@@ -230,6 +227,18 @@ def select_rows(
     cited: set[int] = set()
     folded = 0
     limit = min(6, max(0, plan.max_items)) if plan else 4
+
+    def half_match(item: RecommendationCandidate) -> str:
+        if plan is None or not plan.dated_topic:
+            return ""
+        return "topic" if not plan.contains(item.timestamp) else "period" if item.reason == "recent" else ""
+
+    def turn(item: RecommendationCandidate) -> int:
+        """Records matching both the topic and the period go first. Then the two kinds that
+        match only one take turns: which of them the question is about is not known here."""
+        half = half_match(item)
+        return 1 + sum(half_match(other) == half for other in chosen) if half else 0
+
     while candidates and len(chosen) < limit:
 
         def score(item: RecommendationCandidate) -> tuple:
@@ -238,7 +247,7 @@ def select_rows(
                 (len(words & features[_key(other)]) / max(1, len(words | features[_key(other)])) for other in chosen),
                 default=0.0,
             )
-            return (-(relevance[_key(item)] - 0.65 * redundancy), _key(item))
+            return (turn(item), -(relevance[_key(item)] - 0.65 * redundancy), _key(item))
 
         item = min(candidates, key=score)
         candidates.remove(item)

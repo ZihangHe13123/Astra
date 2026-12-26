@@ -176,9 +176,20 @@ class QueryPlan:
     time_end: float = 0.0
     max_items: int = DEFAULT_MAX_ITEMS
     message_id: int | None = None
+    # The question names nothing but its date (昨天我们聊了什么), so the window bounds every
+    # read. Next to a topic a date often describes something else (今天要交的合同), so the
+    # window only puts its records first.
+    window_only: bool = False
+
+    @property
+    def dated_topic(self) -> bool:
+        return bool(self.time_start or self.time_end) and not self.window_only
 
     def contains(self, timestamp: float) -> bool:
         return self.time_start <= timestamp <= self.cutoff and (not self.time_end or timestamp < self.time_end)
+
+    def allows(self, timestamp: float) -> bool:
+        return self.contains(timestamp) if self.window_only else timestamp <= self.cutoff
 
 
 def text_features(text: str) -> frozenset[str]:
@@ -255,17 +266,7 @@ def plan_query(
     greeting = _GREETING.fullmatch(original.strip(" \t\r\n!?。！？,.，~～"))
     enabled = (bool(normalized) and normalized not in _TRIVIAL and not original.startswith("/")
                and not greeting and not _ARITHMETIC.fullmatch(arithmetic))
-    resume = bool(_RESUME.search(original))
     recent = bool(_RECENT.search(original))
-    intent = (
-        "resume"
-        if resume
-        else "preference"
-        if _PREFERENCE.search(original)
-        else "history"
-        if _HISTORY.search(original)
-        else "lookup"
-    )
     start = end = 0.0
     day = now.replace(hour=0, minute=0, second=0, microsecond=0)
     dates = re.findall(r"\b\d{4}-\d{2}-\d{2}\b", original)[:2]
@@ -288,25 +289,33 @@ def plan_query(
     elif re.search(r"今天|\btoday\b", original, re.I):
         start, end = day.timestamp(), (day + timedelta(days=1)).timestamp()
     temporal = bool(start or end)
-    if temporal and not resume:
-        intent = "temporal"
-    # Only anaphoric/resume turns inherit older task terms. A new independent
-    # question must not be contaminated by the previous topic.
+    # These words ask to go on only when the message names nothing else. Next to a topic
+    # they belong to it (进度条的颜色, 恢复出厂设置, 继续优化召回), and that topic is the query.
+    # A lone character (继续做, 继续吧) is not a topic.
+    resume = bool(_RESUME.search(original)) and not any(
+        len(term) > 1 for term in retrieval_terms(_RESUME.sub(" ", searchable), english_stopwords=True))
+    intent = (
+        "resume"
+        if resume
+        else "temporal"
+        if temporal
+        else "preference"
+        if _PREFERENCE.search(original)
+        else "history"
+        if _HISTORY.search(original)
+        else "lookup"
+    )
     query = searchable[:900]
     if resume:
+        # Without a topic of its own, the message is about the work in hand.
         meaningful = [
             re.sub(r"^(?:Request|Objective|Result|Criteria):\s*", "", line.strip())
             for line in task_text.splitlines()
             if line.strip().startswith(("Request:", "Objective:", "Result:", "Criteria:"))
         ]
         task_text = " ".join(meaningful) if meaningful else re.sub(r"<[^>]+>", " ", task_text)
-        query = " ".join(part for part in (searchable[:240], task_text[:320], recent_text[-320:]) if part)
-        if (
-            not task_text
-            and not recent_text
-            and re.fullmatch(r"(?:继续|接着|恢复)(?:吧)?|continue|resume", original, re.I)
-        ):
-            query = ""
+        query = " ".join(part for part in (task_text[:320], recent_text[-320:]) if part)
     if recent and intent == "lookup":
         intent = "history"
-    return QueryPlan(query, original, intent, enabled, resume or temporal or recent, now.timestamp(), start, end)
+    return QueryPlan(query, original, intent, enabled, resume or temporal or recent, now.timestamp(), start, end,
+                     window_only=temporal and not retrieval_terms(query, english_stopwords=True))

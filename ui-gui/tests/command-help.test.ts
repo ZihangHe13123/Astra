@@ -37,6 +37,15 @@ test("mode help exposes exact subcommands, nested options and translations witho
   assert.equal(new Set(bar.map(item => item.value)).size, bar.length);
 });
 
+test("outside agents are offered in Chinese, and only the model asks for a name", () => {
+  assert.match(suggest("/agents")[0].description, /外部编程 agent/);
+  assert.deepEqual(suggest("/agents ").map(item => [item.value, item.more]), [["/agents cc on", false], ["/agents cc off", false], ["/agents cc model", true],
+    ["/agents antigravity on", false], ["/agents antigravity off", false], ["/agents antigravity model", true]]);
+  assert.match(suggest("/agents cc on")[0].description, /Anthropic/);
+  assert.match(suggest("/agents antigravity on")[0].description, /Google/);
+  assert.match(commandUsage("/agents cc", modes)!, /cc model.*antigravity model/);
+});
+
 test("skill visibility actions ask for names and the inventory can run immediately", () => {
   assert.ok(suggest("/learn ").find(item => item.value === "/learn undo")?.more);
   assert.equal(suggest("/learn 后台")[0]?.value, "/learn background");
@@ -135,4 +144,37 @@ test("installation-local modes are discovered without inventing absent commands"
   assert.equal(suggestCommands(described, "/", [local], "local")[0].value, "/draftroom leave");
   assert.equal(suggestCommands(described, "/酒吧", [local], "local").length, 0);
   assert.equal(modeSessionTarget("/draftroom list", [local]), "local");
+});
+
+test("approval help lists the tiers first and opens the review settings step by step", () => {
+  const rows = (draft: string) => suggest(draft).map(({ value, more }) => value + (more ? " " : ""));
+  assert.deepEqual(rows("/approval "), ["/approval manual", "/approval auto", "/approval yolo", "/approval status",
+    "/approval review ", "/approval shadow "]);
+  assert.deepEqual(rows("/approval review"), ["/approval review "]);
+  assert.deepEqual(rows("/approval review "), ["/approval review status ", "/approval review model ", "/approval review policy ",
+    "/approval review returns ", "/approval review rules", "/approval review revoke "]);
+  assert.deepEqual(rows("/approval review status auto"), ["/approval review status auto", "/approval review status auto long",
+    "/approval review status auto handoff"]);
+  // Words find an action without opening the set it belongs to.
+  assert.equal(suggest("/approval 派活背景").every(item => item.value.endsWith(" handoff")), true);
+  assert.equal(suggest("/approval 撤回")[0].value, "/approval review revoke");
+
+  // Opening every set reaches each registered action once, and nothing else.
+  const reached: string[] = [];
+  const open = (draft: string) => { for (const item of suggest(draft)) {
+    if (item.more && item.value !== "/approval review model") open(item.value + " "); else reached.push(item.value);
+  } };
+  open("/approval ");
+  assert.deepEqual(reached.sort(), raw.find(command => command.command === "/approval")!.options.map(option => option.completion.trim()).sort());
+});
+
+test("every fixed desktop command option has Chinese help", () => {
+  const local = { mode: "local", command: "/notes", label: "笔记", description: "进入独立笔记会话" };
+  const written = /[\u4e00-\u9fff]/;
+  // Personas are named and described by their own files.
+  for (const command of raw.filter(command => command.command !== "/persona")) {
+    const described = describeCommands([command], [...modes, local])[0];
+    assert.match(described.description, written, command.command);
+    for (const option of described.options) assert.match(option.description, written, option.completion);
+  }
 });

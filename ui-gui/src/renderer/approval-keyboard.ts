@@ -5,6 +5,9 @@ type KeyboardCard = {
 };
 const modifiers = [["Meta", "metaKey"], ["Control", "ctrlKey"], ["Shift", "shiftKey"], ["Alt", "altKey"]] as const;
 const fieldSelector = "input,textarea,[contenteditable='true']";
+/** Where a person is answering or sending something else: another request, or a form with a button of its own. A key
+ * pressed on any part of it, its buttons and empty fields included, is never an answer to an approval elsewhere. */
+const ownKeysSelector = ".interactive-card,form";
 
 /** A key inside a card belongs to that card; only the oldest eligible card listens outside. */
 export function bindApprovalKeyboard(card: HTMLElement, read: () => KeyboardCard): () => void {
@@ -43,7 +46,7 @@ export function bindApprovalKeyboard(card: HTMLElement, read: () => KeyboardCard
     win.addEventListener("keyup", e => {
       const state = read();
       const owner = target.closest(".approval");
-      const samePlace = outside ? state.windowKeys && !owner && !typingIn(target.closest<HTMLInputElement>(fieldSelector))
+      const samePlace = outside ? state.windowKeys && !target.closest(ownKeysSelector) && !typingIn(target.closest<HTMLInputElement>(fieldSelector))
         : owner === card && (target === card || !!buttonChoice && offeredButtonChoice(target, state.choices) === buttonChoice);
       if (e.isComposing || e.repeat || e.target !== target || doc.activeElement !== target || !doc.hasFocus() || doc.hidden
           || !card.isConnected || !target.isConnected || state.requestId !== requestId || !state.foreground || state.pending
@@ -66,7 +69,7 @@ export function bindApprovalKeyboard(card: HTMLElement, read: () => KeyboardCard
     const state = read(), target = e.target as Element | null;
     if (state.requestId !== requestId || !card.isConnected || !target?.isConnected || doc.activeElement !== target || !doc.hasFocus() || doc.hidden) return;
     const owner = target.closest(".approval");
-    if (outside ? owner || !state.windowKeys : owner !== card) return;
+    if (outside ? !state.windowKeys || target.closest(ownKeysSelector) : owner !== card) return;
     // A descendant is not the card. In particular, Enter on <summary> must open details, not approve.
     const buttonChoice = outside ? undefined : offeredButtonChoice(target, state.choices);
     if (!outside && target !== card && !buttonChoice) return;
