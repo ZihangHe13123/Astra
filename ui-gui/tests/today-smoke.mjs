@@ -99,7 +99,7 @@ export async function inspectToday(page, output, label, id) {
     assert.equal(await page.evaluate(() => window.astra.query("background_runs").then(() => true, () => false)), false);
   } else {
     await expect(panel).toContainText("fixture-hidden-copy");
-    await expect(panel).toContainText("fixture-export/附录.pdf");
+    await expect(panel).toContainText(join("fixture-export", "附录.pdf"));
   }
   await panel.evaluate(p => Promise.all(p.closest(".details-panel").getAnimations({subtree:true})
     .filter(a => a.timeline === document.timeline).map(a => a.finished)));

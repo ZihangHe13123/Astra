@@ -358,6 +358,8 @@ def test_wipe_waits_for_an_outside_agent_and_its_worker(tmp_path):
     code, result = wipe()
     worker.release()
     assert code == 1 and "外部 agent 还在干活" in result["error"]
+    if os.name == "nt":
+        return  # Outside agents are refused there, so no agent's process is ever noted.
     # Its worker was killed and the agent goes on: this test's own process stands in for it.
     link.save_agent(process=process_mark(os.getpid()))
     code, result = wipe()

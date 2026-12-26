@@ -1465,7 +1465,7 @@ def test_trial_wsl_cleanup_cannot_claim_host_temporary_directory(tmp_path):
 
 def test_trial_wrapped_unseen_code_requires_a_card(tmp_path):
     call = _posix_shell_call("nice -n 5 ./missing-probe.sh")
-    with _trial(tmp_path, policy="permissive", calls=[call]) as run:
+    with _trial(tmp_path, policy="permissive", calls=[call], mock_shell_execution=True) as run:
         assert not (run.project / "missing-probe.sh").exists()
         run.start()
         event = run.card_or_result()

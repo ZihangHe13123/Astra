@@ -45,7 +45,7 @@ const model = createServer(async (req, res) => {
     else call("ask_user_question", { questions: [{ id:"format", question:user.includes("项目") ? "项目交哪种格式？" : "周报交哪种格式？",
       multi_select:false, options:[{label:"Markdown", description:"便于阅读"}, {label:"JSON", description:"便于处理"}] }] });
   }
-  else if (user.includes('task for you') && user.includes('接着做完')) { if (last.role === 'tool') say('COPY_FINISHED'); else call('execute_shell', { command: 'printf made > made.txt' }); }
+  else if (user.includes('task for you') && user.includes('接着做完')) { if (last.role === 'tool') say('COPY_FINISHED'); else call('execute_shell', { command: 'echo made> made.txt' }); }
   else if (user.includes('task for you') && user.includes('在副本里改')) { await copyHeld; say('TOO_LATE'); }
   else if (last.role === 'tool' && said.includes('"item_id": "w-') && said.includes('"goal"')) call('peer_send', { workspace: repo, isolated: true, model: 'thread-other', item_id: said.match(/w-\w{8}/)[0], text: '在副本里改' });
   else if (last.role === 'tool' && said.includes('"accepted"')) say('THREAD_ACCEPTED');
@@ -192,7 +192,7 @@ try {
   await item.getByRole('button', { name: /^打开对话/ }).click();
   await expect(page.locator('main.chat-view')).toHaveCount(0);
   await page.locator('.message.assistant', { hasText: 'COPY_FINISHED' }).waitFor();
-  assert.equal(readFileSync(join(copy.workspace, 'made.txt'), 'utf8'), 'made', 'a command ran in the copy, in the sandbox that is on');
+  assert.equal(readFileSync(join(copy.workspace, 'made.txt'), 'utf8').trim(), 'made', 'a command ran in the copy, in the sandbox that is on');
   assert.ok(!existsSync(join(repo, 'made.txt')));
   await expect(page.getByRole('heading', { name: /^事项/ })).toHaveCount(0);
   console.log('PASS stopped, the task came back unfinished, went on in the same conversation and was accepted');
