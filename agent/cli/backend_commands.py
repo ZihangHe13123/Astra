@@ -102,7 +102,8 @@ def search(state: SearchProviderState, args: list[str]) -> tuple[str, str]:
     return "\n".join(lines), ""
 
 
-def persona(command: str, context: AgentContext) -> tuple[str, str]:
+def persona(command: str, context: AgentContext, *, own: bool = False) -> tuple[str, str]:
+    """Show or switch the persona. ``own``: the choice stays in this conversation and is not the startup default."""
     profiles = selectable_prompt_profiles()
     parts = command.split(maxsplit=2)
     arg = parts[1] if len(parts) > 1 else ""
@@ -113,6 +114,9 @@ def persona(command: str, context: AgentContext) -> tuple[str, str]:
             return "\n".join(lines), ""
         profile = get_prompt_profile(arg)
         state = profile.default_state()
+        if own:
+            context.set_persona(state, profile.system_prompt(state))
+            return f"Persona switched to: {arg}\nOnly this conversation uses it; the startup default is unchanged.", ""
         try:
             settings_path = save_selected_persona(arg)
         except OSError as exc:

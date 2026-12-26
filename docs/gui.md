@@ -468,7 +468,8 @@ the same ordinary request five times on two different days and never refused it,
 offers **以后都允许**; those standing rules are listed under **权限与对话模式 → 以后都允许的操作**,
 where you can remove them.
 
-Use **设置 → 人格设置** to choose from the current backend's available personas.
+Use **设置 → 人格设置** to choose from the current backend's available personas. The choice also
+becomes the default of new conversations, except in the personal conversation, which keeps its own.
 The model button, session menus and these settings provide direct controls for common
 actions; **命令与功能** remains available for other commands and free-form parameters.
 

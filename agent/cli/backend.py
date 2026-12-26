@@ -5015,7 +5015,8 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
             agent.begin_session()
             results["code"] = f"reloaded {', '.join(reloaded) or 'nothing'}"
         if target in ("all", "persona"):
-            _, new_prompt, new_state = startup_persona(os.getenv("AGENT_PERSONA"))
+            _, new_prompt, new_state = startup_persona(
+                os.getenv("AGENT_PERSONA"), own=agent.context.persona_id if personal_thread else None)
             agent.set_persona(new_state, new_prompt)
             results["persona"] = f"→ {new_state.persona_id}"
         if target in ("all", "skills"):
@@ -5596,6 +5597,19 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         "/context-index": functools.partial(execute_context_index_command, agent),
     }
 
+    async def _persona_command(c: str) -> None:
+        """The personal thread keeps its own persona: a choice made there is saved with that conversation only."""
+        context = _window().context
+        before = context.persona_id
+        output, error = backend_commands.persona(c, context, own=personal_thread)
+        # A running turn saves the choice with its own messages.
+        if personal_thread and context.persona_id != before and not _turn_busy():
+            try:
+                await context.save_async(allow_empty=True)
+            except SessionWriteConflict as exc:
+                output, error = "", str(exc)
+        _finish_command("persona", output, error)
+
     async def _run_slash_command(c: str, cmd: dict, head: str) -> None:
         # Only these two commands use the CLI's case and whitespace rules.
         name = head if head in backend_commands.EXACT_COMMANDS else c.partition(" ")[0]
@@ -5695,7 +5709,7 @@ async def _main(startup_started: float, lifetime: ExitStack, *, movable=False, m
         elif name == "/ptc":
             await _ptc_command(c)
         elif c.startswith("/persona"):
-            _finish_command("persona", *backend_commands.persona(c, _window().context))
+            await _persona_command(c)
             await _send_model_info()
         elif name == "/reload":
             try:

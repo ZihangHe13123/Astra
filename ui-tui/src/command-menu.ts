@@ -147,6 +147,7 @@ export type ModelMenuItem = {
 
 const PERSONA_PROFILES: SlashCommandSuggestion[] = [
   { command: "lyra", description: "thoughtful assistant for work and everyday conversation", completion: "/persona lyra", submitValue: "/persona lyra", kind: "command" },
+  { command: "lyra-chief", description: "chief of projects: steady, conclusion first", completion: "/persona lyra-chief", submitValue: "/persona lyra-chief", kind: "command" },
 ];
 
 

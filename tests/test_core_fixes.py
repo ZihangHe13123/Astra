@@ -3393,7 +3393,7 @@ def test_prompt_profiles_keep_lyra_style_inside_agent_contract():
     )
 
     profiles = selectable_prompt_profiles()
-    assert set(profiles) == {"lyra"}
+    assert set(profiles) == {"lyra", "lyra-chief"}
     prompt = get_prompt_profile("lyra").system_prompt()
     assert DEFAULT_SYSTEM_PROMPT == prompt
     assert DEFAULT_PROMPT_PROFILE == "lyra"

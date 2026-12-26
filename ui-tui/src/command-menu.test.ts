@@ -90,15 +90,15 @@ assert.deepEqual(
 
 assert.deepEqual(
   slashCommandSuggestions("/persona").map((item) => item.command),
-  ["lyra"],
+  ["lyra", "lyra-chief"],
 );
 assert.deepEqual(
   slashCommandSuggestions("/persona ").map((item) => item.command),
-  ["lyra"],
+  ["lyra", "lyra-chief"],
 );
 assert.deepEqual(
   slashCommandSuggestions("/persona ly").map((item) => item.command),
-  ["lyra"],
+  ["lyra", "lyra-chief"],
 );
 assert.equal(completeSlashCommand("/persona ly", 0), "/persona lyra");
 assert.deepEqual(slashCommandSuggestions("/persona unknown"), []);
@@ -106,7 +106,7 @@ assert.deepEqual(slashCommandSuggestions("/persona unknown"), []);
 // Fuzzy search still works without a prefix.
 assert.deepEqual(
   slashCommandSuggestions("/persona yra").map((item) => item.command),
-  ["lyra"],
+  ["lyra", "lyra-chief"],
 );
 
 // Dynamic personas from the backend override the hardcoded fallback.
