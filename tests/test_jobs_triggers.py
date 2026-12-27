@@ -143,6 +143,8 @@ def test_a_mail_started_reminder_waits_out_the_quiet_hours(tmp_path, monkeypatch
     run = store.history()[0]
     with store.transaction() as db:
         db.execute("UPDATE runs SET created_at=? WHERE id=?", (night.timestamp(), run["id"]))
+        # A push queued during the real quiet hours already carries that morning's release. Drop it with the old time.
+        db.execute("UPDATE pushes SET quiet_end=NULL WHERE run_id=?", (run["id"],))
     asyncio.run(JobDelivery(store, desktop=None, weixin=push).deliver_due(now=night.timestamp()))
     assert sent == []
     asyncio.run(JobDelivery(store, desktop=None, weixin=push).deliver_due(now=morning.timestamp()))

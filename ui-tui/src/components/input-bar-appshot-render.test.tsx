@@ -217,6 +217,33 @@ test("image and pasted text payloads survive rejection with newer independent pl
   }
 });
 
+for (const kind of ["image", "paste", "appshot"] as const) {
+  for (const position of ["inside", "before"] as const) {
+    test(`dropping an image ${position} the ${kind} placeholder preserves both payloads`, async () => {
+      const h = await setup();
+      try {
+        await h.type("前后");
+        await h.type("\x1b[D");
+        if (kind === "appshot") h.capture("a");
+        else await h.type(kind === "image" ? firstPath : "one\ntwo");
+        if (kind === "paste") await h.type("\x1b[D"); // The multiline paste moves the caret to the end.
+        const label = h.ref.current!.snapshot().draft.text.slice(1, -1);
+        const left = position === "inside" ? 1 : Array.from(label).length;
+        for (let step = 0; step < left; step++) await h.type("\x1b[D");
+        await h.type(newerPath);
+        await h.type("\r");
+        const [message] = h.sent;
+        const original = kind === "image" ? firstPath : kind === "appshot" ? "[Appshot #1]" : "one\ntwo";
+        const parts = position === "before" ? [newerPath, original] : [original, newerPath];
+        assert.deepEqual(message.imagePaths, kind === "image" ? parts : [newerPath]);
+        assert.equal(message.text, "前" + parts.join("") + "后");
+        assert.equal(message.appshots.length, kind === "appshot" ? 1 : 0);
+        assert.deepEqual(h.released, []);
+      } finally { h.app.unmount(); }
+    });
+  }
+}
+
 test("ordinary edits around duplicate presentation text cannot retarget typed custody", async () => {
   const h = await setup();
   try {

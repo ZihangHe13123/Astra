@@ -103,6 +103,14 @@ elif scenario in {"tools", "foreign", "listed"}:
                                                         "input": {"path": "b.txt"}}]}})
     emit(denied)
     emit({"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 2, "usage": usage})
+elif scenario.startswith("truncated_text_"):
+    message = {"content": [{"type": "text", "text": "Partial checkpoint"}]}
+    result = {"type": "result", "subtype": "success", "result": "Partial checkpoint", "usage": usage}
+    delta = {}
+    {"assistant": message, "delta": delta, "result": result}[scenario.removeprefix("truncated_text_")]["stop_reason"] = "max_tokens"
+    emit({"type": "stream_event", "event": {"type": "message_delta", "delta": delta}})
+    emit({"type": "assistant", "message": message})
+    emit(result)
 elif scenario == "text":
     for piece in ("Hello ", "from "):
         emit({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1,
@@ -220,6 +228,25 @@ def test_native_tool_calls_come_back_as_an_astra_tool_batch(fake_cli):
         ("toolu_1", "read_file", {"path": "a.txt"}), ("toolu_2", "read_file", {"path": "b.txt"})]
     assert final["usage"] == {"prompt_tokens": 115, "completion_tokens": 7, "total_tokens": 122,
                               "prompt_cache_hit_tokens": 100, "prompt_cache_miss_tokens": 15}
+
+
+@pytest.mark.parametrize("source", ["delta", "assistant", "result"])
+def test_manual_compression_rejects_cli_truncation_even_for_a_successful_text_result(fake_cli, monkeypatch, source):
+    from agent.cli.backend_commands import manual_compression
+    from agent.runtime.context import AgentContext
+    from agent.runtime.context_compressor import ContextCompressor
+
+    command, record = fake_cli
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "truncated_text_" + source)
+    history = [{"role": role, "content": f"entry {n} {role}"} for n in range(4) for role in ("user", "assistant")]
+    context = AgentContext(system_prompt="system")
+    context.messages = list(history)
+    context.compressor = ContextCompressor(provider(command))
+    assert "unchanged" in asyncio.run(manual_compression(context)).lower()
+    assert record.exists() and context.messages == history
+    monkeypatch.setenv("FAKE_CLAUDE_SCENARIO", "text")
+    assert not asyncio.run(manual_compression(context))
+    assert context.messages != history and "Hello from Claude." in str(context.messages)
 
 
 @pytest.mark.parametrize("truncated", ["none", "delta", "assistant", "result", "no_signal"])

@@ -62,6 +62,32 @@ test("normalization preserves links, HTML ranges, escapes and common currency am
   assert.equal(normalizeMathMarkdown(normalizeMathMarkdown(source)), normalizeMathMarkdown(source));
 });
 
+test("two prices or shell variables stay literal beside real formulas", () => {
+  for (const source of ["输入 $0.27/M tokens，输出 $1.10/M tokens", "单价：$5；总价：$50",
+    "$HOME/bin 和 $PATH", "$USER、$SHELL", "$HOME/bin and $PATH", "命令 $HOME/bin 和 $PATH，费用 $5",
+    "输入 $0.27/1M tokens，输出 $1.10/1M tokens", "价格 $5/次，约合人民币 ￥35；总价 $50/次"]) {
+    const html = render(source);
+    assert.equal(html, "<p>" + source + "</p>");
+    const mixed = render(source + "，公式 $x+1$。");
+    assert.equal(mathCount(mixed), 1);
+    assert.ok(mixed.includes(source));
+    assert.equal(normalizeMathMarkdown(normalizeMathMarkdown(source)), normalizeMathMarkdown(source));
+  }
+});
+
+test("a price or shell reference never consumes the following numeric formula", () => {
+  for (const prefix of ["价格 $5；公式：", "环境 $HOME/bin 和 $PATH，公式 ", "变量 $PATH 和 $HOME，然后 "]) {
+    const html = render(prefix + "$2+3$。");
+    assert.ok(html.startsWith("<p>" + prefix), html);
+    assert.match(html, /<annotation [^>]*>2\+3<\/annotation>/);
+    assert.equal(mathCount(html), 1);
+  }
+  assert.equal(render("**价格 $5**和 **$10**"), "<p><strong>价格 $5</strong>和 <strong>$10</strong></p>");
+  for (const formula of ["$E = mc^2 $", "$X + Y $", "$X/Y $", "$A, B, C $", "$2/m + 1$"]) {
+    assert.equal(mathCount(render(formula)), 1, formula);
+  }
+});
+
 test("unsupported TeX and bounded macro expansion degrade to neutral escaped source", () => {
   for (const source of [String.raw`$\notARealCommand{x}$`, String.raw`$\frac{a}{$`, String.raw`$\def\a{\a}\a$`, '$' + 'x'.repeat(MAX_MATH_LENGTH + 1) + '$']) {
     const html = render(source);

@@ -92,6 +92,7 @@ struct TargetAXWindowRecord {
     let alpha: Double?
     let isModal: Bool?
     let isSharingIndicator: Bool
+    let isMinimized: Bool
 
     init(
         windowID: CGWindowID?,
@@ -104,7 +105,8 @@ struct TargetAXWindowRecord {
         layer: Int? = nil,
         alpha: Double? = nil,
         isModal: Bool? = nil,
-        isSharingIndicator: Bool = false
+        isSharingIndicator: Bool = false,
+        minimized: (AXError, CFTypeRef?)? = nil
     ) {
         self.windowID = windowID
         self.bounds = bounds
@@ -117,6 +119,13 @@ struct TargetAXWindowRecord {
         self.alpha = alpha
         self.isModal = isModal
         self.isSharingIndicator = isSharingIndicator
+        // Numeric AX values can bridge to Bool. Only a successful CFBoolean
+        // read can prove minimization for this observation.
+        if let (error, value) = minimized, error == .success, let value {
+            self.isMinimized = CFGetTypeID(value) == CFBooleanGetTypeID() && CFEqual(value, kCFBooleanTrue)
+        } else {
+            self.isMinimized = false
+        }
     }
 }
 
@@ -325,6 +334,12 @@ final class BackgroundTargetController: TargetSelecting {
                let selectedElement = selected.element,
                CFEqual(candidateElement, selectedElement)
             {
+                return false
+            }
+            // AX may retain the restored frame of a minimized sibling.
+            // A visible surface, a modal or an uncertain read still blocks.
+            if candidate.windowID == nil, candidate.isMinimized, ordinaryNonmodalWindow(candidate),
+               let sibling = candidate.element, let target = selected.element, !CFEqual(sibling, target) {
                 return false
             }
             if candidate.windowID != nil, candidate.isSharingIndicator,

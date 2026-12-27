@@ -10,6 +10,7 @@ from __future__ import annotations
 from agent.runtime.paths import state_path
 from agent.runtime.process_identity import journal_owner, journal_owner_exited
 from agent.runtime.session_identity import session_key
+from agent.runtime.session_records import task_checkpoint_owner
 from agent.runtime.sqlite_wal import enable_wal
 from agent.runtime.utf8_text import utf8_text
 
@@ -94,6 +95,29 @@ def task_db_path() -> Path:
     if override:
         return Path(override).expanduser().resolve()
     return state_path("tasks.db")
+
+
+class TaskSessionMismatch(ValueError):
+    """A task was recorded for a different conversation or session directory."""
+
+
+def task_session_key(row: sqlite3.Row) -> str:
+    return row["session_path_key"] or task_checkpoint_owner(row["checkpoint_json"])[1]
+
+
+def preserve_delegate_writer(db: sqlite3.Connection, run_id: str) -> None:
+    """Pin legacy notices to their writer before changing a task or team owner."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegate_notifications'").fetchone():
+        return
+    # New notices already identify their writer. Old ones inherited the
+    # backend of their owner task, which can change independently of them.
+    db.execute(
+        """UPDATE delegate_notifications
+           SET payload_json=json_insert(payload_json, '$._writer_process',
+               (SELECT owner_process FROM task_runs WHERE id=delegate_notifications.owner_task_id))
+           WHERE owner_task_id=? AND status IN ('running','idle') AND delivered=0
+             AND json_valid(payload_json)""", (run_id,),
+    )
 
 
 @dataclass(frozen=True)
@@ -257,10 +281,15 @@ class TaskStore:
         with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             runs = db.execute(
-                "SELECT id, owner_process FROM task_runs WHERE status IN ('pending','running','cancelling')"
+                """SELECT id, owner_process, session_path_key,
+                          CASE WHEN session_path_key='' THEN checkpoint_json END AS checkpoint_json
+                   FROM task_runs WHERE status IN ('pending','running','cancelling')"""
                 + (" AND session_id=?" if session_id is not None else ""),
                 (session_id,) if session_id is not None else (),
             ).fetchall()
+            if session_path:
+                key = session_key(session_path)
+                runs = [row for row in runs if task_session_key(row) in ("", key)]
             owners = {row["owner_process"] for row in runs}
             expired = {owner for owner in owners if journal_owner_exited(owner)}
             if "" in owners and session_path and session_id:
@@ -571,15 +600,25 @@ class TaskStore:
         self.append_event(run_id, "task:cancel_requested", "cancel_requested", {})
         return True
 
-    def prepare_resume(self, run_id: str) -> dict[str, Any]:
+    def prepare_resume(self, run_id: str, *, session_id: str | None = None,
+                       session_path: str | Path | None = None) -> dict[str, Any]:
         now = _now()
+        key = session_key(session_path)
         with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM task_runs WHERE id=?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Unknown task: {run_id}")
+            recorded = task_session_key(row)
+            if ((session_id is not None and row["session_id"] and row["session_id"] != session_id)
+                    or (key and recorded and key != recorded)):
+                raise TaskSessionMismatch("Task belongs to another session. Switch to it before resuming.")
             if row["status"] not in RESUMABLE_TASK_STATUSES:
                 raise ValueError(f"Task {run_id} is {row['status']}; only interrupted/failed/cancelled tasks can resume")
+            preserve_delegate_writer(db, run_id)
+            # A new checkpoint can replace the only legacy path evidence.
+            if key and recorded == key and not row["session_path_key"]:
+                db.execute("UPDATE task_runs SET session_path_key=? WHERE id=?", (key, run_id))
             db.execute(
                 """UPDATE task_runs SET status='running', error='', updated_at=?, finished_at=NULL,
                    resume_count=resume_count+1, owner_process=? WHERE id=?""",
@@ -631,6 +670,7 @@ class TaskStore:
                 raise ValueError(
                     f"Task {run_id} is {row['status']}; only blocked/scheduled tasks can be unblocked"
                 )
+            preserve_delegate_writer(db, run_id)
             db.execute(
                 "UPDATE task_runs SET status='running', block_reason='', blocked_at=NULL, "
                 "scheduled_at=NULL, updated_at=?, owner_process=? WHERE id=?",
@@ -705,6 +745,7 @@ class TaskStore:
                     (_json(verification), now, now, run_id),
                 )
             else:
+                preserve_delegate_writer(db, run_id)
                 db.execute(
                     "UPDATE task_runs SET status='running', verification_json=?, "
                     "verified_at=NULL, finished_at=NULL, updated_at=?, owner_process=? WHERE id=?",
@@ -1129,6 +1170,7 @@ class TaskStore:
         self,
         session_id: str,
         *,
+        session_path: str | Path | None = None,
         statuses: tuple[str, ...] = (
             "running", "cancelling", "interrupted",
             "blocked_on_user", "waiting_external", "scheduled",
@@ -1138,11 +1180,18 @@ class TaskStore:
         if not statuses:
             return None
         placeholders = ",".join("?" for _ in statuses)
+        key = session_key(session_path)
         with self._lock, self._connection() as db:
+            params = [str(session_id), *statuses]
+            by_path = ""
+            if key:
+                db.create_function("checkpoint_matches", 1,
+                                   lambda raw: task_checkpoint_owner(raw)[1] in ("", key), deterministic=True)
+                by_path = " AND (session_path_key=? OR (session_path_key='' AND checkpoint_matches(checkpoint_json)))"
+                params.append(key)
             row = db.execute(
-                f"SELECT id FROM task_runs WHERE session_id=? AND status IN ({placeholders}) "
-                "ORDER BY updated_at DESC LIMIT 1",
-                (str(session_id), *statuses),
+                f"SELECT id FROM task_runs WHERE session_id=? AND status IN ({placeholders})"
+                + by_path + " ORDER BY updated_at DESC LIMIT 1", params,
             ).fetchone()
         return self.get_task(str(row["id"])) if row else None
 

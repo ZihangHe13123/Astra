@@ -232,3 +232,77 @@ def test_ownerless_legacy_tasks_are_not_recovered_under_another_writer(tmp_path)
             process.join(10)
     assert process.exitcode == 0
     assert tasks.recover_interrupted(session_id="old", session_path=session) == 1
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_recovery_and_adoption_check_the_session_directory(tmp_path, monkeypatch, legacy):
+    from agent.runtime import process_identity
+    from agent.runtime.session_identity import session_key
+    from agent.runtime.tools.delegate import DelegateMailboxStore
+
+    tasks = TaskStore(tmp_path / "tasks.db")
+    teams = AgentTeamStore(tasks.path)
+    store = DelegateMailboxStore(tasks.path)
+    first = tmp_path / "first" / "work.json"
+    other = tmp_path / "other" / "work.json"
+    monkeypatch.setattr(process_identity, "_live_start_token", lambda pid: "original")
+    run = tasks.start_run("original", "assign", session_id="work", session_path=None if legacy else first)["id"]
+    if legacy:
+        tasks.checkpoint(run, {"saved_prefix": {"session": session_key(first)}})
+    team = teams.create_team(run, session_id="work", name="first", goal="finish")
+    worker = teams.register_agent(team["id"], name="worker", role="review", mode="explorer",
+                                  parent_agent_id=team["lead_agent_id"])
+    teams.bind_agent(worker["id"], "worker")
+    teams.set_agent_status(worker["id"], "completed")
+    store.upsert(run, {"process_id": "worker", "session_id": "work", "status": "completed",
+                       "payload": {"result": "first-only"}})
+    monkeypatch.setattr(process_identity, "_live_start_token", lambda pid: "restarted")
+    assert not tasks.recover_interrupted(session_id="work", session_path=other)
+    assert tasks.recover_interrupted(session_id="work", session_path=first) == 1
+    before = store.rows()
+    current = tasks.start_run("other", "check", session_id="work", session_path=other)
+    with pytest.raises(ValueError, match="another session"):
+        teams.resume_team(team["id"], new_owner_task_id=current["id"], session_id="work")
+    assert store.rows() == before and teams.get_team(team["id"])["owner_task_id"] == run
+    owner = tasks.start_run("correct", "check", session_id="work", session_path=first)
+    teams.resume_team(team["id"], new_owner_task_id=owner["id"], session_id="work")
+    assert store.rows()[0]["owner_task_id"] == owner["id"]
+
+
+def test_standalone_team_adoption_uses_checkpoints_before_task_store_migration(tmp_path):
+    from agent.runtime.session_identity import session_key
+    from agent.runtime.tools.delegate import DelegateMailboxStore
+
+    path = tmp_path / "tasks.db"
+    tasks = TaskStore(path)
+    teams = AgentTeamStore(path)
+    store = DelegateMailboxStore(path)
+
+    def start(folder):
+        task = tasks.start_run(folder, "work", session_id="work")["id"]
+        tasks.checkpoint(task, {"saved_prefix": {"session": session_key(tmp_path / folder / "work.json")}})
+        return task
+
+    original = start("first")
+    team = teams.create_team(original, session_id="work", name="first", goal="finish")
+    worker = teams.register_agent(team["id"], name="worker", role="review", mode="explorer",
+                                  parent_agent_id=team["lead_agent_id"])
+    teams.bind_agent(worker["id"], "worker")
+    teams.set_agent_status(worker["id"], "completed")
+    store.upsert(original, {"process_id": "worker", "session_id": "work", "status": "completed",
+                            "payload": {"result": "pending report"}})
+    tasks.finish_run(original, "completed")
+    other = start("elsewhere")
+    current = start("first")
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE task_runs DROP COLUMN session_path_key")
+        db.execute("ALTER TABLE task_runs DROP COLUMN owner_process")
+
+    reopened = AgentTeamStore(path)
+    with pytest.raises(ValueError, match="another session"):
+        reopened.resume_team(team["id"], new_owner_task_id=other, session_id="work")
+    assert store.rows()[0]["owner_task_id"] == original
+    reopened.resume_team(team["id"], new_owner_task_id=current, session_id="work")
+    [report] = store.rows()
+    assert report["owner_task_id"] == current and not report["delivered"]
+    assert report["payload"]["result"] == "pending report"

@@ -11,8 +11,9 @@ Usage:
 
 ASTRA_API_KEY, when set, requires Authorization: Bearer <secret> on the model
 and health endpoints. Job webhooks always require a job-specific signature.
-Non-loopback bindings require an API key. Browser-origin model requests also
-require configured authentication, including on loopback.
+Non-loopback bindings require an API key. Without a key the Host header must
+name localhost, 127.0.0.1 or [::1]. Browser-origin model requests also require
+configured authentication, including on loopback.
 
 Endpoints:
     GET  /v1/models              — list available models
@@ -29,6 +30,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -106,6 +108,12 @@ def _validate_bind_host(host: str) -> None:
         raise RuntimeError("ASTRA_API_KEY is required for a non-loopback ASTRA_API_HOST")
 
 
+def _local_api_host(host: str) -> bool:
+    """Match a local Host field with an optional port, including bracketed IPv6."""
+    match = re.fullmatch(r"(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?", host, re.ASCII | re.IGNORECASE)
+    return match is not None and (match[1] is None or int(match[1]) <= 65535)
+
+
 def _authorize(request: Request) -> JSONResponse | None:
     """Reject requests before parsing input or touching model/session state."""
     key = _configured_api_key()
@@ -125,6 +133,12 @@ def _authorize(request: Request) -> JSONResponse | None:
         return JSONResponse(
             {"error": {"message": "API authentication is required for this binding", "type": "server_error"}},
             status_code=503,
+        )
+    hosts = request.headers.getlist("host")
+    if len(hosts) != 1 or not _local_api_host(hosts[0]):
+        return JSONResponse(
+            {"error": {"message": "A local Host header is required without an API key", "type": "invalid_request_error"}},
+            status_code=421,
         )
     if "origin" in request.headers:
         return JSONResponse(

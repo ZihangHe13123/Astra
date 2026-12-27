@@ -85,6 +85,25 @@ struct KeyboardLayout {
         return unique(name, in: command ? layout.commandShifted : layout.shifted, fold: true)
     }
 
+    /// Carbon reserves a physical key for capture. A non-Latin layout may
+    /// expose its Latin positions solely in the Command layer. Never use
+    /// this fallback to deliver an application shortcut or to type text.
+    func appshotKeyCode(for chord: AppshotChord) -> CGKeyCode? {
+        let name = String(chord.key).lowercased()
+        let usesCommand = chord.modifiers.contains(.command)
+        let shift = chord.modifiers.contains(.shift)
+        if let code = Self.shortcut(name, command: usesCommand, shift: shift, read: { self }) { return code }
+        guard !usesCommand, chord.key.isLetter,
+              ![plain, shifted].contains(where: { layer in
+                  layer.values.contains { $0.utf8.count == 1 && $0.first?.isLetter == true }
+              }),
+              let code = Self.unique(name, in: command, fold: true),
+              plain[code]?.utf8.count != 1, shifted[code]?.utf8.count != 1,
+              !shift || commandShifted.isEmpty || Self.unique(name, in: commandShifted, fold: true) == code
+        else { return nil }
+        return code
+    }
+
     func typing(_ character: Character) -> (CGKeyCode, CGEventFlags)? {
         let text = String(character)
         guard text.utf8.count == 1 else { return nil }
@@ -93,7 +112,14 @@ struct KeyboardLayout {
         return Self.unique(text, in: shifted, fold: false).map { ($0, .maskShift) }
     }
 
-    func name(for code: CGKeyCode, command: Bool) -> String? {
-        (command ? self.command : plain)[code]?.lowercased()
+    func name(for code: CGKeyCode, command: Bool, shift: Bool = false) -> String? {
+        let base = (command ? self.command : plain)[code]?.lowercased()
+        let symbol = shift ? (command ? commandShifted : shifted)[code]?.lowercased() : nil
+        // Prefer a supported shifted equivalent (e.g. French Shift+& is 1).
+        // Never suggest a shortcut that dispatch would map to another key.
+        let name = symbol.flatMap { ApprovedKeyChord.supportsKeyName($0) ? $0 : nil } ?? base
+        if let name, ApprovedKeyChord.supportsKeyName(name),
+           Self.shortcut(name, command: command, shift: shift, read: { self }) != code { return nil }
+        return name
     }
 }

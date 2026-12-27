@@ -1843,3 +1843,39 @@ extension KeyboardLayout {
     #expect(fixture.poster.events.isEmpty)
     #expect(fixture.heldInputs.heldCount == 0)
 }
+
+@Test func layoutSpecificDigitAndPunctuationNeverAddModifiersOrGuessAPhysicalKey() throws {
+    let french = KeyboardLayout(plain: [18: "&"], shifted: [18: "1"])
+    let ime = KeyboardLayout(plain: [:], command: [43: ",", 47: "."])
+    for (key, layout, modifiers, code, flags) in [
+        ("1", french, ["command", "shift"], CGKeyCode(18), CGEventFlags([.maskCommand, .maskShift])),
+        (",", ime, ["command"], CGKeyCode(43), CGEventFlags.maskCommand),
+        (".", ime, ["command"], CGKeyCode(47), CGEventFlags.maskCommand),
+    ] {
+        let fixture = KeyboardExecutorFixture(genericForegroundEnabled: true, keyboardLayout: { layout })
+        let prepared = try fixture.executor.preflight(
+            expected: fixture.guardValue, application: fixture.application, marker: fixture.lease.marker,
+            entries: [keyboardEntry(.keypress(key: key, modifiers: modifiers))]
+        )
+        let result = fixture.executor.executePrepared(
+            sourceIndex: 0, from: prepared, expected: fixture.guardValue, lease: fixture.lease
+        )
+        #expect(result.error == nil)
+        #expect(fixture.poster.events.map(\.event) == [.virtualKeyDown(code, flags), .virtualKeyUp(code, flags)])
+    }
+    for (key, layout, modifiers) in [
+        ("1", french, ["command"]),
+        (",", ime, ["control"]),
+        (",", KeyboardLayout(plain: [:], command: [43: ",", 44: ","]), ["command"]),
+        ("，", ime, ["command"]),
+    ] {
+        let fixture = KeyboardExecutorFixture(genericForegroundEnabled: true, keyboardLayout: { layout })
+        #expect(throws: (any Error).self) {
+            try fixture.executor.preflight(
+                expected: fixture.guardValue, application: fixture.application, marker: fixture.lease.marker,
+                entries: [keyboardEntry(.keypress(key: key, modifiers: modifiers))]
+            )
+        }
+        #expect(fixture.poster.events.isEmpty)
+    }
+}

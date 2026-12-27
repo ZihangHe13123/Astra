@@ -4,6 +4,7 @@ import sys
 from types import MethodType, SimpleNamespace
 
 import pytest
+from starlette.datastructures import Headers
 
 from agent.cli import api_server
 from agent.cli import sessions as session_helpers
@@ -114,7 +115,7 @@ class FakeRecall:
 class FakeRequest:
     def __init__(self, body: dict, headers: dict[str, str] | None = None):
         self._body = body
-        self.headers = headers or {}
+        self.headers = Headers({"host": "127.0.0.1:8900", **(headers or {})})
 
     async def json(self):
         return self._body

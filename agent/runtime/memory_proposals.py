@@ -43,6 +43,7 @@ from .memory import (
     MemoryStore, StandingSectionFull, _safe_memory_text, current_workspace_key,
 )
 from .memory_records import MemoryRecord, holds_at, instant, local_date, validity_end
+from .session_identity import retained_sql
 from .session_recall import configured_session_recall_path
 from .time_utils import user_zone
 from .usage import usage_context
@@ -232,13 +233,14 @@ def pending_messages(
     if initial is not None:
         where += " AND (m.id > ? OR m.timestamp >= ?)"
         params += initial
+    eligible = ("FROM messages AS m LEFT JOIN sessions AS s ON s.id = m.session_id "
+                f"WHERE {where} AND NOT {retained_sql()}")
     waiting = int(_archive_rows(
-        archive, f"SELECT count(*) AS n FROM messages AS m WHERE {where} AND m.role = 'user'", params)[0]["n"])
+        archive, f"SELECT count(*) AS n {eligible} AND m.role = 'user'", params)[0]["n"])
     rows = _archive_rows(archive, (
         "SELECT m.id, m.role, m.content, m.timestamp, coalesce(s.source_session_key, m.session_id) AS session, "
-        "coalesce(s.workspace_key, '') AS workspace_key FROM messages AS m "
-        "LEFT JOIN sessions AS s ON s.id = m.session_id "
-        f"WHERE {where} AND m.role IN ('user', 'assistant') ORDER BY m.id LIMIT 400"), params)
+        "coalesce(s.workspace_key, '') AS workspace_key "
+        f"{eligible} AND m.role IN ('user', 'assistant') ORDER BY m.id LIMIT 400"), params)
     batch, used = [], 0
     for row in rows:
         limit = _USER_CHARS if row["role"] == "user" else _ASSISTANT_CHARS
@@ -965,6 +967,10 @@ def _stale_target(store: MemoryStore, proposal: dict[str, Any], saved: MemoryRec
 def _apply_pending(store: MemoryStore, proposal: dict[str, Any], source: dict[str, str],
                    dates: dict[str, str], automatic: bool) -> ProposalDecision:
     action = proposal["action"]
+    if action == "standing" and not _standing_target_id(proposal):
+        # The displayed title does not identify a unique record.
+        store.record_store.decide_proposal(proposal["id"], "dismissed")
+        return ProposalDecision("stale", f"P{proposal['id']} was dismissed: missing memory ID.")
     reused = standing_unchanged = False
     workspace = proposal.get("workspace_key", "")
     saved = (store.matching_saved_memory(proposal["summary"], proposal["content"], proposal["scope"], workspace)
@@ -1034,8 +1040,15 @@ def _apply_pending(store: MemoryStore, proposal: dict[str, Any], source: dict[st
     return ProposalDecision("reused" if reused else "applied", result, standing_unchanged)
 
 
+def _standing_target_id(proposal: dict[str, Any]) -> str:
+    target = proposal.get("memory_id")
+    return target if isinstance(target, str) and target.strip() else ""
+
+
 def _standing_description(proposal: dict[str, Any]) -> str:
-    return (f'standing #{proposal["memory_id"][:8]} "{proposal.get("previous", "")}" '
+    if not (target := _standing_target_id(proposal)):
+        return "standing (missing memory ID)"
+    return (f'standing #{target[:8]} "{proposal.get("previous", "")}" '
             f'→ {STANDING_LABELS[proposal["standing"]]}')
 
 

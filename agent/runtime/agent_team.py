@@ -23,6 +23,7 @@ from typing import Any, Callable, Iterator
 
 from agent.runtime.process_identity import journal_owner, journal_owner_exited
 from agent.runtime.sqlite_wal import enable_wal
+from agent.runtime.task_store import preserve_delegate_writer, task_session_key
 
 
 
@@ -1200,22 +1201,28 @@ class AgentTeamStore:
             if expected_owner_task_id is not None and previous_owner != expected_owner_task_id:
                 raise ValueError("Agent Team owner changed during resume; read the current team state")
 
-            has_task_runs = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_runs'"
-            ).fetchone()
-            if has_task_runs:
-                current_run = db.execute(
-                    "SELECT session_id, status FROM task_runs WHERE id=?", (new_owner,)
-                ).fetchone()
+            # A standalone team store can open an older database before TaskStore
+            # migrates it. Use its original checkpoint without claiming a new path.
+            task_columns = {row["name"] for row in db.execute("PRAGMA table_info(task_runs)")}
+            if task_columns:
+                key = "session_path_key" if "session_path_key" in task_columns else "''"
+                checkpoint = "checkpoint_json" if "checkpoint_json" in task_columns else "NULL"
+                owner_query = (
+                    f"SELECT session_id, status, {key} AS session_path_key, "
+                    f"CASE WHEN {key}='' THEN {checkpoint} END AS checkpoint_json FROM task_runs WHERE id=?"
+                )
+                current_run = db.execute(owner_query, (new_owner,)).fetchone()
                 if current_run is None:
                     raise ValueError("new Agent Team owner task does not exist")
                 if str(current_run["session_id"] or "") != current_session:
                     raise ValueError("new Agent Team owner belongs to another session")
                 if str(current_run["status"] or "") != "running":
                     raise ValueError("new Agent Team owner task is not running")
-                previous_run = db.execute(
-                    "SELECT status FROM task_runs WHERE id=?", (previous_owner,)
-                ).fetchone()
+                previous_run = db.execute(owner_query, (previous_owner,)).fetchone()
+                if previous_run is not None:
+                    recorded = task_session_key(previous_run)
+                    if recorded and recorded != task_session_key(current_run):
+                        raise AgentTeamOwnershipError("agent team belongs to another session")
                 if previous_run is not None and str(previous_run["status"]) in {
                     "pending", "running", "cancelling", "blocked", "scheduled"
                 }:
@@ -1266,8 +1273,14 @@ class AgentTeamStore:
             # Completion notices and the authoritative owner change together.
             # Keep delivered flags/cursors: adoption must never replay a result.
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegate_notifications'").fetchone():
+                if "owner_process" in task_columns:
+                    preserve_delegate_writer(db, previous_owner)
                 db.execute(
-                    """UPDATE delegate_notifications SET owner_task_id=?, updated_at=?
+                    """UPDATE delegate_notifications SET owner_task_id=?, updated_at=?,
+                           payload_json=CASE WHEN json_valid(payload_json) THEN
+                               json_insert(payload_json, '$._former_owners', json_array(),
+                                           '$._former_owners[#]', owner_task_id)
+                               ELSE payload_json END
                        WHERE owner_task_id=? AND process_id IN (
                            SELECT process_id FROM team_agents WHERE team_id=?
                        )""",

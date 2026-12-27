@@ -1,4 +1,4 @@
-import { looksLikeAmount } from "@astra/ui-core/markdown-amount";
+import { isLiteralDollar } from "@astra/ui-core/markdown-amount";
 import {
   compatibleMarkdownTableRow,
   consumeStreamingTableLine,
@@ -50,6 +50,7 @@ function nextDollar(source: string, from: number): number {
 
 // Keep glob and filename tokens literal without consuming later emphasis on the same line.
 function literalMarker(source: string, cursor: number): string | undefined {
+  if (source[cursor] === "*" && /\s/u.test(source[cursor + 1] ?? "")) return "*";
   // A star starting the next pattern is not the closer of an emphasized
   // extension. In particular, lists in Chinese often contain no spaces.
   if (source.startsWith("*.", cursor)
@@ -164,10 +165,8 @@ export function parseInlineMarkdown(source: string, final: boolean): InlineSpan[
       opener = "$";
       closer = "$";
       end = nextDollar(source, cursor + opener.length);
-      // An unclosed numeric prefix is still a price in the streaming preview.
-      const amount = end < 0 ? /\d/u.test(source[cursor + 1] ?? "")
-        : looksLikeAmount(source.slice(cursor + 1, end), source[end + 1] ?? "");
-      if (!amount) kind = "math";
+      const body = source.slice(cursor + 1, end < 0 ? undefined : end);
+      if (!isLiteralDollar(body, end < 0 ? undefined : source[end + 1] ?? "")) kind = "math";
     } else if (source.startsWith("**", cursor) || source.startsWith("__", cursor)) {
       kind = "strong";
       opener = source.slice(cursor, cursor + 2);
@@ -183,6 +182,7 @@ export function parseInlineMarkdown(source: string, final: boolean): InlineSpan[
       opener = "*";
       closer = "*";
       end = source.indexOf(closer, cursor + opener.length);
+      if (end >= 0 && /\s/u.test(source[end - 1])) kind = undefined;
     } else if (source[cursor] === "[" && source[cursor - 1] !== "\x1b") {
       // A terminal control's bracket must not swallow the next Markdown link.
       kind = "link";

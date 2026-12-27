@@ -36,7 +36,9 @@ python -m agent.runtime.context_index.embedding_runtime status
 
 下载官方 [Qwen3-Embedding-4B GGUF](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF)。启动脚本默认使用 Q4_K_M，在回环地址的 8088 端口启动隐藏服务。它不是开机启动任务，Windows 重启后需要重新运行。服务必须使用 `--embedding --pooling last`，不能把地址指向仅提供聊天的 llama.cpp 服务。多个 Astra 会话共享这个服务；Windows 不会启动 macOS 的 MLX worker。
 
-在本机不纳入 Git 的 `.env` 中设置：
+向量服务每次启动都会生成新密钥并关闭 slots 接口。在即将启动 Astra 的 PowerShell 窗口运行启动脚本打印的命令，它会从 [Windows 当前用户的加密凭据](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/export-clixml?view=powershell-5.1)读取密钥并设置 `ASTRA_EMBEDDING_API_KEY`。命令中不含密钥。服务重启后请重新设置，并在这个窗口启动 Astra。请使用支持 `LLAMA_API_KEY` 和 `--no-slots` 的 [llama-server 版本](https://github.com/ggml-org/llama.cpp/tree/master/tools/server)。
+
+在本机不纳入 Git 的 `.env` 中填写以下设置。
 
 ```dotenv
 ASTRA_EMBEDDING_BACKEND=llamacpp

@@ -791,14 +791,7 @@ class KeyboardFailureDiagnostics:
             "before_key_down", "key_down", "before_key_up", "key_up", "after_key_up",
         }:
             raise ValueError("input diagnostics have an unknown stage")
-        if not isinstance(value["cause"], str) or value["cause"] not in {
-            "protocol_mismatch", "permission_denied", "target_gone", "target_not_frontmost",
-            "stale_snapshot", "out_of_bounds", "secure_target", "input_focus_required",
-            "secure_input_active", "keyboard_focus_unverified", "control_disabled", "text_selection_required",
-            "text_range_unsupported", "text_match_not_found", "text_match_ambiguous",
-            "save_destination_unverified", "save_destination_mismatch", "save_destination_exists", "save_extension_unverified",
-            "action_timeout", "helper_failed", "unknown_outcome", "user_activity_paused",
-        }:
+        if not isinstance(value["cause"], str) or not _is_known_error_code(value["cause"]):
             raise ValueError("input diagnostics have an unknown cause")
         if any(type(value[key]) is not bool for key in ("input_may_have_started", "cleanup_failed")):
             raise ValueError("input diagnostics execution flags must be booleans")
@@ -876,7 +869,12 @@ class ComputerActionOutcome:
         if "input_diagnostics" in value:
             if ok:
                 raise ValueError("successful action outcome must omit failure diagnostics")
-            input_diagnostics = KeyboardFailureDiagnostics.from_mapping(value["input_diagnostics"])
+            # Diagnostics are optional evidence. A malformed detail must not
+            # replace a separately validated failure with an unknown outcome.
+            try:
+                input_diagnostics = KeyboardFailureDiagnostics.from_mapping(value["input_diagnostics"])
+            except ValueError:
+                pass
         ax_error_raw = None
         if "ax_error_raw" in value:
             raw = value["ax_error_raw"]

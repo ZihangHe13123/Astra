@@ -159,6 +159,49 @@ def test_image_and_git_network_operands_require_confirmation_before_dispatch(gua
         assert result.code == "approval_required" and events == ["asked"]
 
 
+@pytest.mark.parametrize("tool", ["read_image", "inspect_image_metadata"])
+@pytest.mark.parametrize("raw,wsl", [
+    ("//fixture.invalid/share/plot.png", False),
+    (r"/\fixture.invalid\share\plot.png", False),
+    ("/home/fixture.invalid/plot.png", True),
+])
+def test_approved_missing_image_only_uses_wsl_for_linux_paths(guarded, tmp_path, monkeypatch, tool, raw, wsl):
+    from agent.runtime.tools import image
+
+    registry, policy, events = guarded
+    registry.installation_rules = approval_policy.InstallationRules(tmp_path / "empty.json")
+    monkeypatch.setattr(image, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(image, "_wsl_distro", lambda: "Ubuntu")
+    image.register_image_tools(registry, str(policy.workspace))
+    answers = iter(["once", "deny"])
+
+    async def decide(card):
+        events.append("asked")
+        expected = r"\\wsl.localhost\Ubuntu\home\fixture.invalid\plot.png" if wsl else r"\\fixture.invalid\share\plot.png"
+        assert card["target"] == expected
+        return next(answers)
+
+    def resolve(path, root):
+        assert events == ["asked"] and path == raw
+        events.append("checked")
+        return tmp_path / "missing.png"
+
+    def copy(path, root, limit):
+        events.append("wsl")
+        raise FileNotFoundError("Missing WSL image")
+
+    registry.set_approval_handler(decide)
+    monkeypatch.setattr(policy, "_candidate", policy._requested_candidate)
+    monkeypatch.setattr(image, "_resolve_image_path", resolve)
+    monkeypatch.setattr(image, "_materialize_wsl_image", copy)
+    result = asyncio.run(registry.execute(tool, {"path": raw}))
+    assert ("Missing WSL image" if wsl else "Image not found") in result["error"]
+    assert events == (["asked", "checked", "wsl"] if wsl else ["asked", "checked"])
+    events.clear()
+    assert asyncio.run(registry.execute(tool, {"path": raw}))["code"] == "approval_denied"
+    assert events == ["asked"]
+
+
 def test_unc_patch_paths_are_rejected_as_nonrelative_before_io(guarded):
     registry, _, events = guarded
     patch = f"*** Begin Patch\n*** Add File: {REMOTE}\n+fixture\n*** End Patch"

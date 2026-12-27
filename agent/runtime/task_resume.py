@@ -5,10 +5,10 @@ import json
 RESUME_PREFIX = "Continue the existing task from its saved conversation and checkpoint. "
 
 
-def budget_resume_candidate(store, session_id: str, text: str):
+def budget_resume_candidate(store, session_id: str, text: str, *, session_path=None):
     if text.strip().lower().rstrip("。.!！ ") not in {"继续", "继续吧", "接着", "continue", "resume"}:
         return None
-    task = store.latest_task_for_session(session_id, statuses=(
+    task = store.latest_task_for_session(session_id, session_path=session_path, statuses=(
         "running", "cancelling", "interrupted", "failed", "cancelled", "completed",
         "done_verified", "blocked_on_user", "waiting_external", "scheduled",
     ))

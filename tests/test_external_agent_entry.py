@@ -231,7 +231,8 @@ def test_each_agent_has_its_own_switch_and_antigravity_reports_to_the_thread(roo
 
 
 @pytest.mark.parametrize("review", [False, True])
-def test_codex_dispatch_from_personal_thread_is_opt_in_and_rework_keeps_the_same_mode(room, monkeypatch, review):
+@pytest.mark.parametrize("followup", [{}, {"read_only": False}], ids=["omitted", "default-false"])
+def test_codex_dispatch_from_personal_thread_is_opt_in_and_rework_keeps_the_same_mode(room, monkeypatch, review, followup):
     monkeypatch.setenv("ASTRA_CODEX_COMMAND", str(install_codex(room.bin)))
     thread = room.open()
     options = {"agent": "codex", "workspace": "proj", "text": "Verify the change."}
@@ -253,13 +254,14 @@ def test_codex_dispatch_from_personal_thread_is_opt_in_and_rework_keeps_the_same
     thread.wait(lambda e: e.get("type") == "chunk" and e.get("content") == "heard the other side", timeout=20)
     eventually(lambda: not room.workers())
     ref = thread.pending(task["task_id"])
-    assert thread.call("peer_send", task_id=ref, text="Change access.", read_only=not review)["error"]
+    for invalid in (True, 0, "false"):
+        assert thread.call("peer_send", task_id=ref, text="Change access.", read_only=invalid)["error"]
     thread.command("/agents codex off")
     assert "/agents codex on" in thread.call("peer_send", task_id=ref, text="Again.")["error"]
     assert len(room.calls()) == 1
     thread.command("/agents codex on")
     thread.command("/agents codex model another-model")
-    assert not thread.call("peer_send", task_id=ref, text="Again.")["error"]
+    assert not thread.call("peer_send", task_id=ref, text="Again.", **followup)["error"]
     thread.wait(lambda e: peer("in", "completed")(e) and e["text"].startswith("updated report"), timeout=30)
     accepted = thread.call("peer_task_update", task_id=thread.pending(task["task_id"]), state="accepted", text="Checked.")
     assert json.loads(accepted["output"])["state"] == "accepted"

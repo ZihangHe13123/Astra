@@ -2988,6 +2988,65 @@ def test_wechat_distinguishes_bold_paths_from_globstars():
 
 
 @pytest.mark.parametrize("token", [
+    "https://example.test:8123/a?raw=__keep__&b=2", "https://example.test/", "https://example.test/wiki/A_(B)",
+    "~/src/app.py", "~/src/**/a.py", "/tmp/项目/", r"C:\src\app.py",
+])
+@pytest.mark.parametrize("joiner", ["", "：", ":", "）", ")", "—"])
+def test_wechat_formats_emphasis_right_after_links_and_paths(token, joiner):
+    from agent.channels.weixin import plain_text
+
+    source = f"{token}{joiner}**请查看**。"
+    expected = f"{token}{joiner}请查看。"
+    assert plain_text(source) == expected
+    assert chat_bubbles(source, limit=1800) == [expected]
+    assert plain_text(f"`{source}`") == f"`{source}`"
+    assert plain_text(f"```\n{source}\n```") == source
+
+
+@pytest.mark.parametrize("address", [
+    "https://example.test:8080/?q=**raw**&size=4",
+    "https://example.test/list?q=file**part**&lang=en",
+    "https://example.test/list?q=file**part**name",
+    "https://example.test/list?pattern=lib**v2**.py",
+    "https://example.test/list?name=__keep__&pattern=**.py&other=**.js",
+    "https://example.test/list?path=src/**/test.py&ext=**.ts",
+    "https://example.test/list?pattern=**/*.py&tag=__keep__",
+    "https://example.test/list?q=**raw**",
+])
+def test_wechat_keeps_literal_query_stars_before_adjacent_emphasis(address):
+    from agent.channels.weixin import plain_text, split_reply
+
+    for joiner in ("", " ", "：", ")"):
+        source = f"{address}{joiner}**请查看**。"
+        expected = f"{address}{joiner}请查看。"
+        assert plain_text(source) == expected
+        assert chat_bubbles(source, limit=1800) == [expected]
+        assert WeixinAdapter._reply_pieces(source, WeixinConfig(enabled=True), bubbles=False) == [expected]
+    assert plain_text(address) == address
+    assert plain_text(f"`{address}**keep**`") == f"`{address}**keep**`"
+    parts = split_reply("Here is " + address + " now", len(address) + 2)
+    assert any(address in part for part in parts)
+
+
+@pytest.mark.parametrize("token", [
+    "https://example.test/", "https://example.test/?q=**literal**&view=1",
+    "~/src/**/folder/", "/tmp/项目/", "C:\\demo\\", "src/**/tests/**/*.py",
+    "https://example.test/a**b**c/part", "https://example.test/test**token**part", "~/src/lib**v2**.py",
+])
+def test_wechat_two_emphasis_spans_next_to_a_path_or_url(token):
+    from agent.channels.weixin import plain_text
+
+    for suffix, plain in (("**请看**和**保存**。", "请看和保存。"),
+                          ("**请看**和**保存 文件**。", "请看和保存 文件。"),
+                          ("**Read**and**save**.", "Readandsave."),
+                          ("**Read** and **save**.", "Read and save.")):
+        source = token + suffix
+        assert plain_text(source) == token + plain
+        assert chat_bubbles(source, limit=1800) == [token + plain]
+        assert plain_text(f"```txt\n{source}\n```") == source
+
+
+@pytest.mark.parametrize("token", [
     "https://example.test/document?x=1&y=2", "~/some/project/agent/__init__.py",
     "/tmp/报告/final/summary.md", r"C:\workspace\project\data\report.md",
 ])

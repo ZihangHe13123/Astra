@@ -484,6 +484,8 @@ for (const literal of [
   "src/** 和 docs/**", "*.py、*.ts", "*.py,*.tsx", "*.py与*.ts", "**/x/**/*.ts", "src/**/a.py 或 src/**/b.py",
   "$1 000 - $2 000", "$5，$10 和 $15", "$5/天、$10/月", "$10 + $5", "$2.50 / $3",
   "$5 涨到 $10", "$5 and $10", "$12.50-$20", "USD $20 per month, $25 per year",
+  "输入 $0.27/M tokens，输出 $1.10/M tokens", "单价：$5；总价：$50",
+  "$HOME/bin 和 $PATH", "$USER、$SHELL", "2 * 3 * 4", "x * y * z",
 ]) {
   for (const final of [false, true]) {
     assert.deepEqual(parseInlineMarkdown(literal, final), [{ kind: "text", text: literal }], literal);
@@ -506,6 +508,19 @@ assert.deepEqual(parseInlineMarkdown("*.py、*别漏掉*，**/usr/local/bin**", 
   [["text", "*.py、"], ["emphasis", "别漏掉"], ["text", "，"], ["strong", "/usr/local/bin"]]);
 assert.deepEqual(parseInlineMarkdown("$5，$10，公式 $2 x$4、$2/3$4、$2+3$。", true)
   .filter(s => s.kind === "math").map(s => s.text), ["2 x", "2/3", "2+3"]);
+assert.deepEqual(parseInlineMarkdown("2 * 3 * 4，*强调* 和 $HOME/bin 与 $PATH，公式 $x+1$。", true)
+  .filter(s => s.kind !== "text").map(s => [s.kind, s.text]), [["emphasis", "强调"], ["math", "x+1"]]);
+for (const prefix of ["价格 $5；公式：", "环境 $HOME/bin 和 $PATH，公式 ", "变量 $PATH 和 $HOME，然后 ",
+  "单价 $0.27/1M tokens，输出 $1.10/1M tokens，公式 ", "价格 $5/次，约合人民币 ￥35；总价 $50/次，公式 "]) {
+  assert.deepEqual(parseInlineMarkdown(prefix + "$2+3$。", true).map(s => [s.kind, s.text]),
+    [["text", prefix], ["math", "2+3"], ["text", "。"]]);
+}
+for (const formula of ["$E = mc^2 $", "$X + Y $", "$X/Y $", "$A, B, C $", "$2/m + 1$"]) {
+  assert.deepEqual(parseInlineMarkdown(formula, true).map(s => s.kind), ["math"], formula);
+}
+for (const source of ["$HOME/bin 和 $", "$HOME/bin 和 $PA", "$HOME/bin 和 $PATH", "单价：$5；总价：$", "单价：$5；总价：$5", "2 * 3 * "]) {
+  assert.deepEqual(parseInlineMarkdown(source, false), [{ kind: "text", text: source }]);
+}
 
 const longFence = "````md\n```ts\n**literal**\n```\n```` suffix\n`````\n*after*";
 const fencedBlocks = parseCompleteMarkdown(longFence);

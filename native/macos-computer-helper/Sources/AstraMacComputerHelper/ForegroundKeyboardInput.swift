@@ -946,12 +946,13 @@ private func foregroundKeyboardFlags(_ modifiers: [String]) -> CGEventFlags {
 }
 
 /// Menu observation uses these names without extending the set of dispatchable keys.
-func menuNameForVirtualKey(_ raw: Int, command: Bool, read: KeyboardLayout.Reader = KeyboardLayout.current) -> String? {
+func menuNameForVirtualKey(_ raw: Int, command: Bool, shift: Bool = false,
+                           read: KeyboardLayout.Reader = KeyboardLayout.current) -> String? {
     guard let code = CGKeyCode(exactly: raw) else { return nil }
     if let fixed = KeyboardLayout.controls[code] { return fixed }
     let named = [115:"home", 119:"end", 116:"pageup", 121:"pagedown", 117:"forwarddelete",
             122:"f1", 120:"f2", 99:"f3", 118:"f4", 96:"f5", 97:"f6", 98:"f7", 100:"f8", 101:"f9",
             109:"f10", 103:"f11", 111:"f12", 105:"f13", 107:"f14", 113:"f15", 106:"f16",
             64:"f17", 79:"f18", 80:"f19", 90:"f20"][raw]
-    return named ?? read()?.name(for: code, command: command)
+    return named ?? read()?.name(for: code, command: command, shift: shift)
 }

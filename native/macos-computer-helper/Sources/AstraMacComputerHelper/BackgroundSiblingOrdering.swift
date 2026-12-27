@@ -32,7 +32,7 @@ struct BackgroundSiblingOrderingProof {
     }
 }
 
-private func ordinaryNonmodalWindow(_ window: TargetAXWindowRecord) -> Bool {
+func ordinaryNonmodalWindow(_ window: TargetAXWindowRecord) -> Bool {
     window.identity != 0 && window.element != nil && window.isModal == false &&
         window.role.status == .complete && window.role.value == "AXWindow" &&
         window.subrole.status == .complete && window.subrole.value == "AXStandardWindow"

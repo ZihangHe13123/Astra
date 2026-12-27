@@ -424,12 +424,53 @@ def _refusal(item: Item, state: Path) -> str:
     return ""
 
 
+def _project_recovery(roots: dict[str, set[str]], selected: list[Item], state: Path) -> Iterator[str]:
+    """List retained siblings independently of whether the handoffs folder can be inspected."""
+    from agent.runtime.workspace_artifacts import RUNTIME_DIRECTORIES
+
+    personal = {os.path.abspath(item.path) for item in selected if item.key.startswith("personal-copies")}
+    directories: dict[tuple[int, int] | str, Path] = {}
+    managed: set[tuple[int, int] | str] = set()
+    for raw in sorted(roots):
+        folder = Path(raw) / ".astra"
+        if os.name == "nt" and folder.drive.startswith("\\\\"):
+            continue
+        try:
+            _reach(Item("project", "项目恢复资料", folder, False), state)
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode) or _is_link(folder):
+                continue
+        except OSError:
+            continue  # Missing, or reported as inaccessible by the handoff inventory.
+        identity = (info.st_dev, info.st_ino) if info.st_ino else raw
+        directories.setdefault(identity, folder)
+        if str(folder) in personal:
+            managed.add(identity)
+
+    # These projects can be shared by several installations. A directory
+    # name is not ownership evidence. Never walk or delete the contents.
+    for identity, folder in directories.items():
+        if identity in managed:
+            continue
+        for name in RUNTIME_DIRECTORIES:
+            if name == "handoffs":
+                continue
+            artifact = folder / name
+            try:
+                artifact.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                yield f"未能核对项目恢复资料，已保留 {artifact}"
+            else:
+                yield f"项目恢复资料（可能含文件原文或命令输出）{artifact}"
+
+
 def _with_project_handoffs(selected: list[Item], *, retained: list[str]) -> list[Item]:
     """Take the inventory before the session headers and recall database disappear."""
     from agent.runtime.conversation_folder import listing_folder_at
     from agent.runtime.paths import state_dir
     from agent.runtime.session_handoff import handoff_documents
-    from agent.runtime.workspace_artifacts import RUNTIME_DIRECTORIES
 
     state = state_dir()
     roots: dict[str, set[str]] = {}
@@ -444,14 +485,6 @@ def _with_project_handoffs(selected: list[Item], *, retained: list[str]) -> list
     def refused(path: Path, reason: str) -> None:
         result.append(Item(f"handoffs:{len(result)}", "项目中的会话交接记录", path, False,
                            refusal=reason, handoffs=()))
-
-    try:
-        records = recorded_handoffs()
-    except OSError as exc:
-        refused(state, str(exc))
-        return result
-    for folder in records:
-        remember(str(Path(folder).parent.parent))
 
     # The launcher sets the current project, including for a conversation
     # without an archive. Do not infer a workspace from this process's cwd.
@@ -489,6 +522,17 @@ def _with_project_handoffs(selected: list[Item], *, retained: list[str]) -> list
         except (sqlite3.Error, OSError, ValueError) as exc:
             refused(source.path, f"无法核对 {source.path} 里的项目目录（{type(exc).__name__}）")
 
+    try:
+        records = recorded_handoffs()
+        for folder in records:
+            remember(str(Path(folder).parent.parent))
+    except OSError as exc:
+        refused(state, str(exc))
+        records = None
+    retained.extend(_project_recovery(roots, selected, state))
+    if records is None:
+        return result  # A damaged receipt never authorizes a handoff deletion.
+
     groups: dict[tuple[int, int] | str, tuple[Path, set[str], dict[Path, HandoffDocument]]] = {}
     for raw in sorted(roots):
         root = Path(raw)
@@ -513,22 +557,8 @@ def _with_project_handoffs(selected: list[Item], *, retained: list[str]) -> list
         except OSError as exc:
             refused(folder, str(exc))
 
-    personal = {item.path for item in selected if item.key.startswith("personal-copies")}
     for folder, sessions, owned in groups.values():
         try:
-            if folder.parent not in personal:
-                # Projects can be shared by several installations. A directory
-                # name is not ownership evidence. Report the paths before losing
-                # the session inventory without walking or deleting their contents.
-                for name in RUNTIME_DIRECTORIES:
-                    if name == "handoffs":
-                        continue
-                    artifact = folder.parent / name
-                    try:
-                        artifact.lstat()
-                    except FileNotFoundError:
-                        continue
-                    retained.append(f"项目恢复资料（可能含文件原文或命令输出）{artifact}")
             documents = handoff_documents(folder, sessions, owned)
             if documents:
                 result.append(Item(f"handoffs:{len(result)}", "项目中的会话交接记录", folder, False, handoffs=documents))

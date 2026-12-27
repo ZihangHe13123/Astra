@@ -80,6 +80,44 @@ def test_url_with_trailing_slash_or_year_does_not_hide_the_following_sentence():
         assert speakable(url + "请确认收到。") == "请确认收到。"
 
 
+def test_closing_parenthesis_after_address_keeps_the_rest_of_the_sentence():
+    for address in ("https://example.org/a", "https://example.org/doc?session=hidden",
+                    "https://example.org/wiki/A_(B)", "https://例子.测试/中文/资料"):
+        for prefix in ("请看(", "请看 "):
+            text = prefix + address + ")今天10:30开始。"
+            expected = prefix.rstrip("(") + "今天10:30开始。"
+            assert speakable(text) == expected
+            assert units(text) == units(*text) == [expected]
+    assert speakable("参见(https://example.org/wiki/A_(B))请选/保存。") == "参见请选/保存。"
+    assert speakable("说明(https://a.test)后文(https://b.test)结束。") == "说明后文结束。"
+    assert speakable("请看 https://example.org/wiki/A_(B)/资料?key=hidden 然后继续。") == "请看 然后继续。"
+
+
+def test_unpaired_closing_parenthesis_before_prose_keeps_slashes_and_later_links():
+    for url in ("https://example.org/q?ref=one&index=2", "https://example.org/wiki/A_(B)",
+                "https://example.org/wiki/A_(B_(C))", "https://例子.测试/资料"):
+        for suffix, spoken in (
+            ("再保存/打开。", "再保存/打开。"),
+            ("继续使用A/B两个选项。", "继续使用A/B两个选项。"),
+            ("后文(https://b.test/hidden?key=private)结束。", "后文结束。"),
+            ("检查`path/to/file`再继续。", "检查再继续。"),
+            ("Continue with A/B.", "Continue with A/B."),
+        ):
+            text = f"请看 {url}){suffix}"
+            expected = f"请看 {spoken}"
+            assert speakable(text) == expected
+            assert units(text) == units(*text) == [expected]
+    for url in ("https://example.org/wiki/A_(B)/资料?key=hidden",
+                "https://example.org/q?item=(old)&ref=private",
+                "https://example.org/q?tag=old)more&rev=hidden",
+                "https://example.org/q?tag=old)更多&rev=hidden",
+                "https://example.org/wiki/old)资料?key=private",
+                "file:///tmp/one)name.txt",
+                "https://example.org/wiki/Title_(film)名称/资料",
+                "https://example.org/wiki/A_(B_(C))/资料?key=hidden"):
+        assert speakable(f"请看 {url} 然后继续。") == "请看 然后继续。"
+
+
 def test_url_does_not_consume_a_question_with_ascii_punctuation():
     source = "链接 https://example.org/doc?ref=a&part=2请确认收到?"
     assert speakable(source) == "链接 请确认收到?"

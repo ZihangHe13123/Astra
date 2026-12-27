@@ -473,9 +473,14 @@ class AgentChannelRouter:
                                 await flush_phase()
                             elif event.get("type") == "error":
                                 if event.get("cancelled") is True or event.get("code") == "cancelled":
-                                    # The runtime has saved the interrupted turn and translated
-                                    # cancellation into a UI event. The transport must still see
-                                    # cancellation so it retains the pending input, not a partial reply.
+                                    # The runtime also translates cancellation of a child
+                                    # request into an event. Keep an online inbox serving
+                                    # later messages. Only a transport stop leaves the
+                                    # pending input for the next owner to acknowledge.
+                                    task = asyncio.current_task()
+                                    if task is not None and not task.cancelling():
+                                        outcome = "cancelled"
+                                        return "这条消息还没处理完，任务已中断。需要的话请再发一次。"
                                     raise asyncio.CancelledError
                                 chunk = f"[Error: {event.get('message', 'Request failed')}]"
                                 if event.get("recoverable"):

@@ -290,7 +290,12 @@ def invocation_category(inv: Invocation) -> str:
             return "delete"
     elif program == "gh":
         action = _after_global_options(program, operands[1:])
-        if (sub == "pr" and action and action[0].casefold() == "merge") or (sub == "release" and "create" in rest):
+        verb = action[0].casefold() if action else ""
+        # A tag or repository passed to view is data. Keep the conservative
+        # classification for unfamiliar switches before a mutating verb.
+        if sub in {"release", "repo"} and verb in {"view", "list"}:
+            return ""
+        if (sub == "pr" and verb == "merge") or (sub == "release" and "create" in rest):
             return "publish"
         if sub == "repo" and "delete" in rest:
             return "delete"

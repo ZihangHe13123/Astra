@@ -252,3 +252,36 @@ def test_failure_after_delivered_episode_is_still_reported(tmp_path, monkeypatch
             await mailbox.cancel_all()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stage", ["first", "queued", "followup"])
+def test_shutdown_keeps_cancellation_of_an_unfinished_assignment(tmp_path, monkeypatch, stage):
+    async def scenario():
+        manager, tasks, registry, member, mailbox = setup(tmp_path, monkeypatch)
+        owner = tasks.start_run("owner", "first", session_id="retained-session")
+        team = await call(registry, owner, "team", action="create", name="poll", goal="report")
+        handle = await call(registry, owner, "team_spawn", team_id=team["id"], name="member",
+                            goal="work", keep_alive=True, timeout=30)
+        await asyncio.wait_for(member.started.wait(), timeout=5)
+        if stage != "first":
+            member.release.set()
+            [first] = await mailbox.wait_and_drain(owner["id"], timeout=3)
+            assert "verified episode 1" in first
+            member.release.clear()
+            AgentTeamStore(tasks.path).send_message(
+                team["id"], team["lead_agent_id"], handle["agent"]["id"],
+                body="next", kind="task_assignment",
+            )
+            if stage == "followup":
+                await until(lambda: len(member.requests) == 2)
+        assert mailbox.has_running(owner["id"])
+        await mailbox.cancel_all()
+        assert manager.status(manager.get(handle["process"]["process_id"])) == "cancelled"
+        tasks.finish_run(owner["id"], "completed")
+        new = tasks.start_run("next", "check", session_id="retained-session")
+        restarted = register_delegate_tools(ToolRegistry(), task_store=tasks)
+        [report] = restarted.drain_for(new["id"], "retained-session")
+        assert "Status: cancelled" in report and "verified episode 1" not in report
+        assert not restarted.drain_for(new["id"], "retained-session")
+
+    asyncio.run(scenario())

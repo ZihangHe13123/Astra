@@ -36,7 +36,7 @@ export interface DesktopBridge {
   /** Paired phones (settings): their list, pairing and removal, and whether the gateway runs. */
   phone(action: PhoneAction, value?: string): Promise<PhoneStatus>;
   create(options: CreateSessionOptions): Promise<SessionState | { missingWorkspace: string }>;
-  sessionAction(action: "export" | "delete", entry: { name: string; mode: string }): Promise<{ cancelled?: boolean; path?: string; deleted?: boolean }>;
+  sessionAction(action: "export" | "delete", entry: { name: string; mode: string }): Promise<{ cancelled?: boolean; path?: string; deleted?: boolean; notice?: string }>;
   select(id: string): Promise<void>;
   close(id: string): Promise<void>;
   send(id: string, command: UIEvent): Promise<void>;

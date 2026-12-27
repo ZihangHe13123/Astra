@@ -653,7 +653,8 @@ def test_plan_and_wipe_identify_recovery_files_remaining_in_shared_projects(tmp_
     home, root, project = tmp_path / "state", install_root(tmp_path), tmp_path / "shared"
     (home / "sessions").mkdir(parents=True)
     (home / "sessions/chat.header.json").write_text(json.dumps({"workspace": str(project)}))
-    recovery = ["tool-results", "checkpoints", "turn-changes", "processes", "file-transactions", "delegate-worktrees"]
+    recovery = ["tool-results", "checkpoints", "turn-changes", "processes", "process-output",
+                "file-transactions", "delegate-worktrees"]
     for name in [*recovery, "skills"]:
         folder = project / ".astra" / name
         folder.mkdir(parents=True)
@@ -669,6 +670,50 @@ def test_plan_and_wipe_identify_recovery_files_remaining_in_shared_projects(tmp_
     assert not (home / "sessions/chat.header.json").exists()
     for name in [*recovery, "skills"]:
         assert (project / ".astra" / name / "example").read_text() == "from another installation"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating links needs separate rights on Windows")
+@pytest.mark.parametrize("refusal", ["linked", "invalid-receipt"])
+def test_a_refused_handoff_does_not_hide_shared_recovery_beside_it(tmp_path, refusal):
+    home, root, project = tmp_path / "home", install_root(tmp_path), tmp_path / "shared"
+    home.mkdir()
+    recovery = project / ".astra/tool-results"
+    recovery.mkdir(parents=True)
+    (recovery / "output").write_text("keep this")
+    if refusal == "linked":
+        generated, latest = _handoffs(tmp_path / "other")
+        refused = project / ".astra/handoffs"
+        refused.symlink_to(generated.parent, target_is_directory=True)
+    else:
+        generated, latest = _handoffs(project)
+        refused = home / "handoff-receipts" / ("0" * 64 + ".json")
+        refused.parent.mkdir()
+        refused.write_text("incomplete")
+    env = dict(environment(home), SANDBOX_WORKDIR=str(project))
+    for args in (["plan"], ["wipe", "--root", str(root), "--confirm", "清除"]):
+        code, result = data(env, *args)
+        assert str(recovery) in " ".join(result["kept"])
+        if args[0] == "plan":
+            assert code == 0 and any(str(refused) in row.get("refused", "") for row in result["items"])
+        else:
+            assert code == 1 and any(str(refused) in row["error"] for row in result["failed"])
+    assert (recovery / "output").read_text() == "keep this"
+    assert generated.exists() and latest.exists()
+
+
+def test_personal_recovery_is_not_reported_as_retained_through_a_case_alias(tmp_path):
+    home, root = tmp_path / "home", install_root(tmp_path)
+    recovery = home / "personal/.astra/tool-results"
+    recovery.mkdir(parents=True)
+    (recovery / "output").write_text("personal copy")
+    alias = home / "Personal"
+    if not alias.exists() or not alias.samefile(home / "personal"):
+        pytest.skip("these project names are distinct on this volume")
+    env = dict(environment(home), SANDBOX_WORKDIR=str(alias))
+    for args in (["plan"], ["wipe", "--root", str(root), "--confirm", "清除"]):
+        code, result = data(env, *args)
+        assert code == 0 and "tool-results" not in " ".join(result["kept"])
+    assert not (recovery / "output").exists()
 
 
 def test_wipe_finds_project_copies_before_discarding_session_and_archive_indexes(tmp_path):

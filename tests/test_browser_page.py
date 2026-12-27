@@ -380,3 +380,167 @@ def test_idle_attached_page_does_not_answer_human_dialogs(monkeypatch):
             await conn.close()
 
     asyncio.run(scenario())
+
+
+class _DelayedDialogSocket(_DialogSocket):
+    """Chrome suspends renderer commands until a late script dialog is resolved."""
+
+    def __init__(self, *, acknowledge=True):
+        super().__init__([])
+        self.modal = False
+        self.resumed = asyncio.Event()
+        self.acknowledge = acknowledge
+        self.waiting = []
+
+    def open_dialog(self, kind):
+        self.modal = True
+        self.responses.put_nowait({"method": "Page.javascriptDialogOpening",
+                                   "params": {"type": kind, "message": "after the click"}})
+
+    async def dismiss(self):
+        self.modal = False
+        self.responses.put_nowait({"method": "Page.javascriptDialogClosed", "params": {}})
+        for raw in self.waiting:
+            await self.send(raw)
+        self.waiting.clear()
+        self.resumed.set()
+
+    async def send(self, raw):
+        command = json.loads(raw)
+        if command["method"] == "Page.handleJavaScriptDialog":
+            self.answers.append(command["params"])
+            await self.dismiss()
+            if self.acknowledge:
+                self.responses.put_nowait({"id": command["id"], "result": {}})
+        elif self.modal:
+            self.waiting.append(raw)
+        elif command.get("params", {}).get("expression", "").startswith('globalThis.__astraBrowserPage("snapshot"'):
+            self.responses.put_nowait({"id": command["id"], "result": {"result": {"value": {"text": "ready"}}}})
+        else:
+            await super().send(raw)
+
+
+@pytest.mark.parametrize("kind", ["alert", "confirm", "prompt", "beforeunload"])
+def test_late_headless_dialog_unblocks_page_and_is_reported_once(monkeypatch, kind):
+    async def scenario():
+        peer = _DelayedDialogSocket()
+        monkeypatch.setattr("agent.runtime.cdp_backend._open_cdp_websocket", AsyncMock(return_value=peer))
+        conn = CdpConnection("", timeout=5, page_ws_url="ws://fake")
+        await conn.start()
+        try:
+            result = json.loads(await conn.click("#go"))
+            assert result["status"] == "observed" and "dialogs" not in result
+            peer.open_dialog(kind)  # the caller has already received its click receipt
+            assert await asyncio.wait_for(conn.get_text(), 1) == "ready"
+            read = await asyncio.wait_for(conn.page_operation("snapshot", {}), 1)
+            assert read["text"] == "ready"
+            assert read["prior_dialogs"] == [{"type": kind, "message": "after the click",
+                                               "action": "accepted" if kind == "alert" else "dismissed"}]
+            assert "prior_dialogs" not in await conn.page_operation("snapshot", {})
+            assert peer.answers == [{"accept": kind == "alert"}] and peer.clicks == 1
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
+def test_visible_browser_late_dialog_waits_for_the_person_without_stalling_reads(monkeypatch):
+    async def scenario():
+        peer = _DelayedDialogSocket()
+        monkeypatch.setattr("agent.runtime.cdp_backend._open_cdp_websocket", AsyncMock(return_value=peer))
+        conn = CdpConnection("", timeout=5, page_ws_url="ws://fake", headless=False)
+        await conn.start()
+        try:
+            await conn.click("#go")
+            peer.open_dialog("confirm")
+            with pytest.raises(RuntimeError, match="dialog"):
+                await asyncio.wait_for(conn.get_text(), 1)
+            with pytest.raises(RuntimeError, match="dialog"):
+                await asyncio.wait_for(conn.get_text(), 1)
+            assert peer.clicks == 1 and not peer.answers
+            closed = conn._event_future("Page.javascriptDialogClosed")
+            await peer.dismiss()
+            await asyncio.wait_for(closed, 1)
+            assert await conn.get_text() == "ready"
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("headless", [False, True])
+def test_queued_previous_dialog_does_not_belong_to_the_next_click(monkeypatch, headless):
+    async def scenario():
+        peer = _DelayedDialogSocket()
+        monkeypatch.setattr("agent.runtime.cdp_backend._open_cdp_websocket", AsyncMock(return_value=peer))
+        conn = CdpConnection("", timeout=2, page_ws_url="ws://fake", headless=headless)
+        await conn.start()
+        try:
+            await conn.click("#go")
+            # Do not yield to the reader before the next write starts its preflight.
+            peer.open_dialog("confirm")
+            result = json.loads(await conn.click("#next"))
+            assert "dialogs" not in result
+            if headless:
+                assert peer.answers == [{"accept": False}] and peer.clicks == 2
+                assert result["prior_dialogs"] == [{"type": "confirm", "message": "after the click",
+                                                   "action": "dismissed"}]
+            else:
+                assert result["status"] == "error" and "dialog" in result["message"]
+                assert peer.clicks == 1 and not peer.answers
+                closed = conn._event_future("Page.javascriptDialogClosed")
+                await peer.dismiss()
+                await asyncio.wait_for(closed, 1)
+                assert await conn.get_text() == "ready"
+                assert peer.clicks == 1 and not peer.answers
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("close_immediately", [False, True])
+def test_closing_after_late_dialog_without_ack_does_not_repeat_or_leak_a_task(monkeypatch, close_immediately):
+    async def scenario():
+        peer = _DelayedDialogSocket(acknowledge=False)
+        monkeypatch.setattr("agent.runtime.cdp_backend._open_cdp_websocket", AsyncMock(return_value=peer))
+        conn = CdpConnection("", timeout=5, page_ws_url="ws://fake")
+        await conn.start()
+        try:
+            await conn.click("#go")
+            peer.open_dialog("prompt")
+            await asyncio.wait_for(peer.resumed.wait(), 1)
+            if not close_immediately:
+                read = await asyncio.wait_for(conn.page_operation("snapshot", {}), 1)
+                assert read["prior_dialogs"][0]["action"] == "unconfirmed"
+                async with asyncio.timeout(1):
+                    while conn._dialog_tasks:
+                        await asyncio.sleep(0.01)
+                assert not conn._pending
+        finally:
+            await asyncio.wait_for(conn.close(), 1)
+        assert peer.answers == [{"accept": False}]
+        assert not conn._pending and not conn._dialog_tasks
+
+    asyncio.run(scenario())
+
+
+def test_main_frame_navigation_drops_old_dialog_receipts(monkeypatch):
+    async def scenario():
+        peer = _DelayedDialogSocket()
+        monkeypatch.setattr("agent.runtime.cdp_backend._open_cdp_websocket", AsyncMock(return_value=peer))
+        conn = CdpConnection("", timeout=5, page_ws_url="ws://fake")
+        await conn.start()
+        try:
+            await conn.click("#go")
+            peer.open_dialog("alert")
+            await asyncio.wait_for(peer.resumed.wait(), 1)
+            changed = conn._event_future("Page.frameNavigated")
+            peer.responses.put_nowait({"method": "Page.frameNavigated", "params": {"frame": {"id": "main"}}})
+            await asyncio.wait_for(changed, 1)
+            assert "prior_dialogs" not in await conn.page_operation("snapshot", {})
+            assert peer.answers == [{"accept": True}]
+        finally:
+            await conn.close()
+
+    asyncio.run(scenario())

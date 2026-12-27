@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import sys
 from contextlib import ExitStack, closing
 
 import pytest
@@ -85,14 +86,56 @@ def _nowhere(run, text):
                 db.execute("BEGIN")
                 db.execute("SELECT count(*) FROM sqlite_master").fetchone()
         for path in run.root.rglob("*"):
-            # Windows does not let another process read a locked file. SQLite's -shm index and Astra's own .lock files,
-            # which the backend holds while it runs, have no content to check.
-            if (path.is_file() and path.name != "fixture.json" and path.suffix not in {".db-shm", ".lock"}
-                    and path.stat().st_size < 50_000_000):
-                assert text.encode() not in path.read_bytes(), path
+            if path.is_file() and path.name != "fixture.json" and path.stat().st_size < 50_000_000:
+                try:
+                    content = path.read_bytes()
+                except PermissionError as exc:
+                    # On Windows only, an active file lock or shared-memory index may be
+                    # unavailable. Still check readable files and never skip a journal.
+                    # Opening the file reports a winerror. Reading a locked range reports only EACCES.
+                    locked = sys.platform == "win32" or getattr(exc, "winerror", None) in {32, 33}
+                    if path.suffix in {".db-shm", ".lock"} and locked:
+                        continue
+                    raise
+                assert text.encode() not in content, path
     assert text not in json.dumps(run.seen, ensure_ascii=False)
     with closing(sqlite3.connect(run.db)) as db:
         assert text not in json.dumps(make_report(db), ensure_ascii=False)
+
+
+@pytest.mark.parametrize("code", [33, None], ids=["winerror", "eacces"])
+@pytest.mark.parametrize("name", ["runtime.lock", "cache.db-shm", "session.db-wal", "session.log"])
+def test_review_scan_handles_only_inaccessible_windows_coordination_files(tmp_path, monkeypatch, name, code):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    run = SimpleNamespace(root=tmp_path, db=tmp_path / "approvals.db", seen=[])
+    ApprovalInbox(run.db).close()
+    file = tmp_path / name
+    file.write_bytes(PRIVATE.encode())
+    with pytest.raises(AssertionError, match=name):
+        _nowhere(run, PRIVATE)
+    read = Path.read_bytes
+
+    class LockedFile(PermissionError):
+        winerror = code
+
+    def locked(path):
+        if path == file:
+            raise LockedFile("File is locked by another process")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", locked)
+    if code is None:
+        with pytest.raises(PermissionError), monkeypatch.context() as other:
+            other.setattr(sys, "platform", "darwin")
+            _nowhere(run, PRIVATE)
+        monkeypatch.setattr(sys, "platform", "win32")
+    if name.endswith((".lock", ".db-shm")):
+        _nowhere(run, PRIVATE)
+    else:
+        with pytest.raises(PermissionError):
+            _nowhere(run, PRIVATE)
 
 
 def test_review_scan_checks_the_live_wal_even_if_the_writer_closes(tmp_path, monkeypatch):

@@ -34,6 +34,7 @@ from ..bounded_artifacts import positive_int_env
 from ..protected_files import installation_paths, is_git_metadata, protected_kind, safety_keys
 from ..unicode_guard import guarded_excerpt, render_hidden_unicode_preview, sensitive_approval_text
 from ..paths import state_path
+from ..path_glob import match_segments
 from ..tool_execution import PartialResult
 from ..tool_failure import ToolFailure
 from ..file_checkpoints import FileCheckpointStore, RestorePlan
@@ -103,23 +104,6 @@ def _strip_regex_meta(needle: str) -> str:
     return re.sub(r"[.*+?^${}()|[\]\\]", "", needle).strip()
 
 
-def _glob_segments_match(parts: tuple[str, ...], segments: tuple[str, ...]) -> bool:
-    import fnmatch as _fnmatch
-
-    if not segments:
-        return not parts
-    if segments[0] == "**":
-        return any(
-            _glob_segments_match(parts[index:], segments[1:])
-            for index in range(len(parts) + 1)
-        )
-    return (
-        bool(parts)
-        and _fnmatch.fnmatch(parts[0], segments[0])
-        and _glob_segments_match(parts[1:], segments[1:])
-    )
-
-
 def _search_glob_matches(relative_parts: tuple[str, ...], glob_filter: str) -> bool:
     """Apply a content-search glob to one file below the search directory.
 
@@ -133,7 +117,7 @@ def _search_glob_matches(relative_parts: tuple[str, ...], glob_filter: str) -> b
     if "/" not in pattern:
         return _fnmatch.fnmatch(relative_parts[-1], pattern)
     segments = tuple(part for part in pattern.split("/") if part not in {"", "."})
-    return _glob_segments_match(relative_parts, segments)
+    return match_segments(relative_parts, segments)
 
 
 def _decode_search_text(raw: bytes, *, complete: bool = True) -> str:

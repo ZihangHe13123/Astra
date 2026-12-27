@@ -945,3 +945,87 @@ def test_worker_timeout_allows_later_edits_only_for_known_public_web_reads(tmp_p
             assert not edits and edit_result["error"] == "recovery_write_blocked"
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("keep_alive", [False, True])
+@pytest.mark.parametrize("delivered", [False, True])
+def test_closing_backend_keeps_only_the_unread_last_assignment(tmp_path, monkeypatch, keep_alive, delivered):
+    async def scenario():
+        harness = Harness(tmp_path, monkeypatch, RecordingLLM())
+        _, spawned = await harness.spawn(keep_alive=keep_alive)
+        harness.tasks.finish_run(harness.parent, "completed")
+        if keep_alive:
+            await harness.idle(spawned["agent"]["id"])
+        else:
+            await harness.wait(spawned["process"]["process_id"])
+        async with asyncio.timeout(5):
+            while not harness.mailbox.undelivered("session-a"):
+                await asyncio.sleep(.01)
+        store = harness.mailbox.store
+        [published] = store.rows()
+        assert published["payload"]["result"] == "Report 1"
+        if delivered:
+            [first] = harness.mailbox.drain_for(harness.parent, "session-a")
+            assert "Report 1" in first
+        await harness.mailbox.cancel_all()
+        assert store.has_pending_report("session-a", str(tmp_path / "session-a.json")) is not delivered
+        next_id = harness.tasks.start_run("next", "check", session_id="session-a")["id"]
+        restarted = Harness(tmp_path, monkeypatch, RecordingLLM(), parent=next_id)
+        reports = restarted.mailbox.drain_for(next_id, "session-a")
+        if delivered:
+            assert not reports and not store.rows()
+        else:
+            [report] = reports
+            assert "Report 1" in report and "Status: completed" in report
+            [receipt] = store.rows()
+            assert receipt["delivered"]
+            assert receipt["payload"]["execution_evidence"] == published["payload"]["execution_evidence"]
+        assert not store.has_pending_report("session-a", str(tmp_path / "session-a.json"))
+        assert not restarted.mailbox.drain_for(next_id, "session-a")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("restart", ["none", "same", "other_workspace"])
+def test_after_team_adoption_a_later_turn_can_collect_the_result(tmp_path, monkeypatch, restart):
+    class Delayed:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def chat(self, **kwargs):
+            self.started.set()
+            await self.release.wait()
+            return {"content": "adopted result", "tool_calls": []}
+
+    async def scenario():
+        llm = Delayed()
+        harness = Harness(tmp_path, monkeypatch, llm)
+        team, spawned = await harness.spawn()
+        await asyncio.wait_for(llm.started.wait(), timeout=5)
+        original = harness.parent
+        harness.tasks.finish_run(original, "completed")
+        harness.parent = harness.tasks.start_run("second", "take over", session_id="session-a")["id"]
+        adopted = await harness.call("team", action="resume", team_id=team["id"])
+        assert adopted["owner_task_id"] == harness.parent
+        harness.tasks.finish_run(harness.parent, "completed")
+        llm.release.set()
+        await harness.wait(spawned["process"]["process_id"])
+        async with asyncio.timeout(5):
+            while not harness.mailbox.undelivered("session-a"):
+                await asyncio.sleep(.01)
+        if restart != "none":
+            await harness.mailbox.cancel_all()
+        new = harness.tasks.start_run("third", "collect", session_id="session-a")["id"]
+        if restart == "other_workspace":
+            # The shared mailbox, not a project-local manifest, owns delivery.
+            (tmp_path / "processes").rename(tmp_path / "old-processes")
+        if restart != "none":
+            harness = Harness(tmp_path, monkeypatch, RecordingLLM(), parent=new)
+        assert not harness.mailbox.drain_for(original, "session-a")
+        [result] = harness.mailbox.drain_for(new, "session-a")
+        assert "adopted result" in result
+        assert not harness.mailbox.drain_for(new, "session-a")
+        assert not harness.mailbox.store.has_pending_report("session-a", str(tmp_path / "session-a.json"))
+
+    asyncio.run(scenario())

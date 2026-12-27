@@ -26,7 +26,8 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 25));
 const root = mkdtempSync(join(tmpdir(), "astra-image-paste-"));
 const first = join(root, "first  图片.PNG");
 const second = join(root, "second.jpg");
-for (const name of [first, second]) writeFileSync(name, "fixture");
+const copy = join(root, "first.png copy.jpg");
+for (const name of [first, second, copy, join(root, "first.png"), join(root, "copy.jpg")]) writeFileSync(name, "fixture");
 test.after(() => rmSync(root, { recursive: true, force: true }));
 
 const cases = [
@@ -36,6 +37,7 @@ const cases = [
   { name: "text after the cursor", chunks: ["前面 后面", "\x1b[D", "\x1b[D", first], prompt: "前面 后面", paths: [first], at: 3 },
   { name: "trailing space after a drop", chunks: ["看看这张 ", first + " "], prompt: "看看这张 ", paths: [first] },
   { name: "two files with a trailing space", chunks: ["比较 ", first + " " + second + " "], prompt: "比较 ", paths: [first, second] },
+  { name: "extension inside a dropped name", chunks: ["比较 ", copy + " " + second + " "], prompt: "比较 ", paths: [copy, second] },
   { name: "successive images", chunks: ["对照", first, second], prompt: "对照", paths: [first, second] },
   { name: "relative image", chunks: ["哈", "second.jpg"], prompt: "哈", paths: ["second.jpg"] },
   { name: "quoted image path", chunks: ["hello", `"${first}"`], prompt: "hello", paths: [first] },
@@ -48,8 +50,8 @@ for (const fixture of cases) {
     const stdin = new TestStdin();
     const stdout = new TestStdout();
     const ref = createRef<AppshotInputHandle>();
-    const submitted: {text: string; imagePaths?: string[]}[] = [];
-    const instance = render(<InputBar ref={ref} disabled={false} sessionFolder={root} onSubmit={s => submitted.push(s)}
+    const submitted: {text: string; imagePaths?: string[]; inlineDisplay?: string}[] = [];
+    const instance = render(<InputBar ref={ref} disabled={false} sessionFolder={root} onSubmit={(s, inlineDisplay) => submitted.push({ ...s, inlineDisplay })}
       sessionList={[]} modelList={[]} columns={119} />, {
       stdin: stdin as unknown as NodeJS.ReadStream,
       stdout: stdout as unknown as NodeJS.WriteStream,
@@ -71,7 +73,7 @@ for (const fixture of cases) {
       await settle();
       assert.deepEqual(submitted.map(s => s.text), [expected(fixture.paths.join(" "))]);
       assert.deepEqual(submitted[0].imagePaths, fixture.paths);
-      assert.equal(formatImageInputDisplay(submitted[0].text, submitted[0].imagePaths),
+      assert.equal(submitted[0].inlineDisplay ?? formatImageInputDisplay(submitted[0].text, submitted[0].imagePaths),
         fixture.at === undefined ? `${fixture.prompt}\n${labels}` : expected(labels));
     } finally {
       instance.unmount();

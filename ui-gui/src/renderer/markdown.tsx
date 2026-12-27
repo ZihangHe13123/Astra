@@ -2,7 +2,9 @@ import React, { memo, useEffect, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { attention } from "micromark-core-commonmark";
 import type { Element } from "hast";
+import type { Parent, Root } from "mdast";
 import type {} from "remark-parse";
 import type { Plugin } from "unified";
 import { isDrivePath, resolveAgainst } from "./doc-preview.js";
@@ -14,13 +16,70 @@ import { CardBlock } from "./card-block.js";
 import { isCardLanguage } from "./card-state.js";
 import { rehypeMaskSecrets, SECRET_TAG, SecretReveal, SecretValue } from "./secret-markdown.js";
 
-// In Chinese, punctuation inside emphasis can touch the next word without a space.
-// Let the Markdown tokenizer handle those boundaries, including escapes and code ranges.
+// Scope ASCII punctuation to the actual ** delimiter. A global colon or
+// period exception would also turn text*:*foo into emphasis elsewhere.
+const chineseStrong: typeof attention = {
+  ...attention,
+  tokenize(effects, ok, nok) {
+    const previous = this.previous;
+    return attention.tokenize.call(this, effects, next => {
+      const token = this.events.at(-1)?.[1];
+      if (token?.type === "attentionSequence" && token.end.offset - token.start.offset === 2) {
+        const left = previous && previous > 0 ? String.fromCharCode(previous) : "";
+        const right = next && next > 0 ? String.fromCharCode(next) : "";
+        if (/\p{Script=Han}/u.test(left) && /[\p{P}\p{S}]/u.test(right)) token._open = true;
+        if (/[\p{P}\p{S}]/u.test(left) && /\p{Script=Han}/u.test(right)) token._close = true;
+      }
+      return ok(next);
+    }, nok);
+  },
+};
+
 const remarkChinesePunctuation: Plugin = function () {
   const data = this.data();
   (data.micromarkExtensions ??= []).push({
+    text: { 42: chineseStrong },
     attentionMarkers: { null: Array.from("，。！？：；、（）【】《》「」『』“”‘’…—·〈〉〔〕〖〗", c => c.charCodeAt(0)) },
   });
+};
+
+// CommonMark can parse the basename in agent/__init__.py as strong emphasis.
+// Only restore a literal double-underscore path component, never inline code
+// or intentional **bold** next to an extension.
+const remarkPathIdentifiers: Plugin<[], Root> = () => (tree, file) => {
+  const source = String(file.value);
+  if (!source.includes("__")) return;
+  function walk(parent: Parent) {
+    parent.children.forEach((node, i) => {
+      // In a Windows path CommonMark consumes the separator and one
+      // underscore as an escape, then parses _init_ as emphasis.
+      if (node.type === "emphasis" && node.position) {
+        const start = node.position.start.offset, end = node.position.end.offset;
+        const prev = parent.children[i - 1], next = parent.children[i + 1];
+        if (start !== undefined && end !== undefined && start >= 3
+          && prev?.type === "text" && prev.value.endsWith("_") && next?.type === "text" && next.value.startsWith("_")
+          && /[\p{L}\d_.:-]/u.test(source[start - 3]) && /^\\__\w+__$/u.test(source.slice(start - 2, end + 1))
+          && /^(?:\.\w|[/\\])/u.test(source.slice(end + 1, end + 3))) {
+          prev.value = prev.value.slice(0, -1) + "\\_";
+          parent.children[i] = { type: "text", value: source.slice(start, end), position: node.position };
+          return;
+        }
+      }
+      if (node.type === "strong" && node.position) {
+        const start = node.position.start.offset, end = node.position.end.offset;
+        if (start !== undefined && end !== undefined && source.startsWith("__", start)
+          && (/[/\\]/u.test(source[start - 1] ?? "") || /^\.\w/u.test(source.slice(end, end + 2)))) {
+          const raw = source.slice(start, end);
+          if (/^__\w+__$/u.test(raw)) {
+            parent.children[i] = { type: "text", value: raw, position: node.position };
+            return;
+          }
+        }
+      }
+      if ("children" in node) walk(node);
+    });
+  }
+  walk(tree);
 };
 
 function InlineImage({ src, alt, runtime, base }: { src?: string; alt?: string; runtime?: string; base?: string }) {
@@ -74,7 +133,7 @@ export const Markdown = memo(function Markdown({ text, runtime, fail, base, mask
     ...maskSecrets ? { [SECRET_TAG]: SecretValue } : {},
   }), [runtime, fail, base, maskSecrets, disableImages, readOnly]);
   // Kept as one element so revealing a value re-renders that value, not the whole parse.
-  const tree = useMemo(() => <ReactMarkdown remarkPlugins={[remarkGfm, remarkChinesePunctuation, [remarkMath, remarkMathOptions], remarkCodeMetadata]}
+  const tree = useMemo(() => <ReactMarkdown remarkPlugins={[remarkGfm, remarkChinesePunctuation, [remarkMath, remarkMathOptions], remarkPathIdentifiers, remarkCodeMetadata]}
     rehypePlugins={maskSecrets ? [rehypeSafeKatex, rehypeCodeBudget, rehypeCodeHighlight, rehypeMaskSecrets] : [rehypeSafeKatex, rehypeCodeBudget, rehypeCodeHighlight]} skipHtml
     urlTransform={url => /^https?:\/\//.test(url) || isDrivePath(url) || !/^[a-z][a-z\d+.-]*:/i.test(url) ? url : ""} components={components}>{rendered}</ReactMarkdown>, [rendered, components, maskSecrets]);
   return maskSecrets ? <SecretReveal text={text}>{tree}</SecretReveal> : tree;

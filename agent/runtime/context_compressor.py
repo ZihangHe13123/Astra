@@ -176,6 +176,19 @@ def _summary_sections(text: str) -> Iterator[tuple[str, str]]:
     yield heading, "".join(lines)
 
 
+def _summary_text(response: dict) -> str | None:
+    """A partial answer or a tool call cannot stand in for the discarded messages."""
+    # Some adapters return text alone. Respect any explicit completion signal.
+    # OpenAI-compatible clients may normalize an omitted field to an empty string.
+    reasons = (str(response.get(field) or "").strip().lower() for field in ("finish_reason", "stop_reason"))
+    text = response.get("content")
+    if (any(reason not in {"", "stop", "end_turn", "stop_sequence", "completed"} for reason in reasons)
+            or response.get("tool_calls") or response.get("calls") or response.get("tool_call_state") == "incomplete"
+            or not isinstance(text, str)):
+        return None
+    return text.strip()
+
+
 def _model_summary(text: str) -> str | None:
     """Old sessions can contain runtime-authored blocks. Never accept an echo as a new summary."""
     sections = [
@@ -852,7 +865,7 @@ class ContextCompressor:
                 temperature=0.1,
                 disable_thinking=True,
             )
-            return _model_summary(str(response.get("content") or ""))
+            return _model_summary(_summary_text(response) or "")
         except Exception as e:
             logger.warning("Summary generation failed: %s", e)
             self._failure_cooldown_until = time.monotonic() + _SUMMARY_FAILURE_COOLDOWN
@@ -938,12 +951,15 @@ class ContextCompressor:
         if response.get("tool_calls"):
             not_used("tool_call", "the replayed summary request was answered with a tool call")
             return None
+        text = _summary_text(response)
+        if text is None:
+            not_used("failed", "the replayed summary request did not complete")
+            return None
         usage = response.get("usage") or {}
         logger.info(
             "Summary replayed the last request: %s prompt tokens, %s from cache",
             usage.get("prompt_tokens", "?"), usage.get("prompt_cache_hit_tokens", "?"),
         )
-        text = str(response.get("content") or "").strip()
         if not text:
             not_used("empty", "the replayed summary request was answered with nothing")
             return None
@@ -981,7 +997,7 @@ class ContextCompressor:
                 temperature=0.1,
                 disable_thinking=True,
             )
-            return _model_summary(str(response.get("content") or ""))
+            return _model_summary(_summary_text(response) or "")
         except Exception as exc:
             logger.warning("Split-turn prefix summarization failed: %s", exc)
             self._failure_cooldown_until = time.monotonic() + _SUMMARY_FAILURE_COOLDOWN

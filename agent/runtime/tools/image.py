@@ -25,6 +25,11 @@ SUPPORTED_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gi
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 
 
+def _linux_absolute(path: str) -> bool:
+    # A pair of leading separators names a Windows share, even with mixed slashes.
+    return path.startswith("/") and not path.startswith(("//", "/\\"))
+
+
 def image_operand(path: str) -> str:
     """Translate Windows image arguments lexically before requesting filesystem access."""
     normalized = path.strip()
@@ -33,7 +38,7 @@ def image_operand(path: str) -> str:
         if mnt_match:
             tail = (mnt_match.group(2) or "").replace("/", "\\")
             normalized = f"{mnt_match.group(1).upper()}:\\{tail}"
-        elif normalized.startswith("/") and not normalized.startswith(("//", "/\\")):
+        elif _linux_absolute(normalized):
             normalized = rf"\\wsl.localhost\{_wsl_distro()}" + normalized.replace("/", "\\")
     return normalized
 
@@ -64,7 +69,7 @@ def _wsl_distro() -> str:
 def _materialize_wsl_image(path: str, root: Path, max_bytes: int) -> Path:
     """Copy an inaccessible WSL file into the project cache without shell parsing."""
     normalized = path.strip()
-    if not normalized.startswith("/") or normalized.startswith("/mnt/"):
+    if not _linux_absolute(normalized) or normalized.startswith("/mnt/"):
         raise ValueError("Only absolute WSL Linux paths can be materialized")
     distro = _wsl_distro()
     stat = subprocess.run(
@@ -112,7 +117,8 @@ def _prepare_image_path(path: str, root: Path, max_bytes: int) -> Path:
         _validate_image_path(image_path, max_bytes)
         return image_path
     except (FileNotFoundError, PermissionError):
-        if sys.platform != "win32" or not path.strip().startswith("/") or path.strip().startswith("/mnt/"):
+        normalized = path.strip()
+        if sys.platform != "win32" or not _linux_absolute(normalized) or normalized.startswith("/mnt/"):
             raise
     image_path = _materialize_wsl_image(path, root, max_bytes)
     _validate_image_path(image_path, max_bytes)

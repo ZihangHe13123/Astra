@@ -24,10 +24,24 @@ _TEXT_APPLICATIONS = {
     "application/x-ndjson", "application/ld+json", "application/yaml", "application/x-yaml",
     "application/x-www-form-urlencoded", "application/toml",
 }
+# File servers often give README files, checksums and source files a download
+# type. Only accept these after checking the complete size-limited response.
+_UTF8_DOWNLOADS = {
+    "application/octet-stream", "binary/octet-stream", "application/x-octet-stream",
+    "application/x-download", "application/force-download", "application/x-sh",
+    "application/x-shellscript", "application/x-bash", "application/sql", "application/x-sql",
+}
+# These already accepted formats keep their charset and BOM handling. Their
+# literal tags and indentation are file content, even on very short responses.
+_LITERAL_TEXT = {"text/plain", "text/x-sh", "text/x-shellscript", "text/x-bash", "text/x-sql", "text/sql"}
 
 
 class NonTextPage(ValueError):
     """The page reader received a file rather than readable text."""
+
+
+class TextDownload(str):
+    """A complete text file. Preserve literal tags, columns and indentation."""
 
 
 class _MetaCharset(HTMLParser):
@@ -45,13 +59,30 @@ class _MetaCharset(HTMLParser):
 
 def _decode_page(body: bytes, content_type: str) -> str:
     media = content_type.partition(";")[0].strip().lower()
-    if media and not (media.startswith("text/") or media in _TEXT_APPLICATIONS or media.endswith(("+json", "+xml"))):
+    download = media in _UTF8_DOWNLOADS
+    if media and not (download or media.startswith("text/") or media in _TEXT_APPLICATIONS
+                      or media.endswith(("+json", "+xml"))):
         label = media if re.fullmatch(r"[a-z0-9.+-]{1,32}/[a-z0-9.+-]{1,64}", media) else "binary"
         raise NonTextPage(f"Non-text response ({label})")
     if (body.startswith((b"%PDF-", b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a",
                          b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b"))
             or (body.startswith(b"RIFF") and body[8:12] in {b"WEBP", b"WAVE", b"AVI "})):
         raise NonTextPage("Non-text response (binary file signature)")
+    if download:
+        try:
+            text = body.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            raise NonTextPage("Non-text response (binary content)") from None
+    else:
+        text = _decode_text(body, media, content_type)
+    if download or media in _LITERAL_TEXT:
+        if re.search(r"[\x00-\x08\x0b\x0e-\x1f\x7f-\x9f]", text):
+            raise NonTextPage("Non-text response (binary content)")
+        return TextDownload(text)
+    return text
+
+
+def _decode_text(body: bytes, media: str, content_type: str) -> str:
     # A byte-order mark takes precedence over transport and HTML declarations.
     for marks, name in (((codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE), "utf-32"),
                         ((codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE), "utf-16"),

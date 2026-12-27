@@ -75,6 +75,12 @@ chat-only llama.cpp server. The required flags are `--embedding --pooling last`.
 Multiple Astra sessions already share this server. They do not start the macOS
 MLX worker; the service remains under the existing Windows helper's control.
 
+Each service start generates a new key and disables the slots endpoint. Run the
+printed command in the same PowerShell window you will use to launch Astra.
+It loads `ASTRA_EMBEDDING_API_KEY` from a [Windows user-protected credential](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/export-clixml?view=powershell-5.1).
+Repeat this after restarting the service. The command contains no key. Use a
+[llama-server build](https://github.com/ggml-org/llama.cpp/tree/master/tools/server) supporting `LLAMA_API_KEY` and `--no-slots`.
+
 Set these values in the machine's untracked `.env`:
 
 ```dotenv

@@ -635,6 +635,7 @@ def inspect_host(
                             script_source, script.cwd, scoped, paths, guard, context.dialect, script=filename
                         )
                     findings.policy_effects.extend(seen.policy_effects)
+                    findings.invokes_git |= seen.invokes_git
                     findings.policy_effects.path(script.requested, script.cwd, context.dialect, ns, paths)
                     if seen.edits:
                         rewritten[(script.requested, str(script.target))] = seen.rewrite(script_source)

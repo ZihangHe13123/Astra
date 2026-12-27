@@ -140,7 +140,8 @@ def _project_record(event: Any, session_id: str) -> dict[str, Any]:
     if kind == "delegate_status":
         projected = sanitize_delegate_event(event)
         if projected:
-            projected.setdefault("session_id", session_id)
+            # The sidecar moves with its owner. Its recorded name can predate a rename.
+            projected["session_id"] = session_id
             if "updated_at" not in projected and _number(event.get("recorded_at")):
                 projected["updated_at"] = event["recorded_at"]
         return projected
@@ -151,7 +152,7 @@ def _project_record(event: Any, session_id: str) -> dict[str, Any]:
     # provider data beyond this point, including on malformed/unknown records.
     candidate = {key: event[key] for key in _TEXT_LIMITS if key in event and key not in {"result", "error"}}
     candidate.update(type="delegate_status", status=_legacy_status(event))
-    candidate.setdefault("session_id", session_id)
+    candidate["session_id"] = session_id
     recorded_at = event.get("recorded_at", event.get("observed_at"))
     if _number(recorded_at):
         candidate["updated_at"] = recorded_at
@@ -256,7 +257,7 @@ def delegate_history(store: SessionStore) -> list[dict[str, Any]]:
         if verify and cached is not None and digest == cached.pending_digest:
             result = cached.events
         else:
-            result = _reduce(raw, store.legacy_path.stem, truncated)
+            result = _reduce(raw, store.session_scope, truncated)
         if read_signature is not None and _signature(path.stat()) == read_signature:
             with _CACHE_LOCK:
                 _CACHE[cache_key] = _CachedHistory(read_signature, result, digest if pending else None)

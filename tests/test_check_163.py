@@ -827,3 +827,10 @@ def test_invalid_default_fails_without_reading_the_next_mailbox(tmp_path, monkey
     assert "Only in work" not in str(failure)
     assert check_163.main([*args, "--account", "me@qq.com"]) == 0
     assert [item["subject"] for item in json_output(capsys)["data"]["items"]] == ["Only in work"]
+
+
+@pytest.mark.parametrize("options,code", [([], "usage_error"), (["--uidvalidity", "77", "--offline"], "offline_not_supported")])
+def test_single_refetch_needs_a_generation_and_an_online_request(options, code, monkeypatch, capsys):
+    calls = patch_service(monkeypatch, FakeService())
+    assert check_163.main(["read", "41", "--refetch", "--json", *options]) == 2
+    assert not calls and json_output(capsys)["errors"][0]["code"] == code

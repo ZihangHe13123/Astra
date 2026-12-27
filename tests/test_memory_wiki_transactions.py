@@ -247,7 +247,7 @@ def test_digest_batch_success_keeps_empty_part_and_commits_cursor_once(wiki_home
     assert len(h.sent) == sent
 
 
-def test_tool_citation_excerpt_and_archive_index_have_different_targets(wiki_home):
+def test_tool_citation_excerpt_and_archive_index_have_different_targets(wiki_home, monkeypatch):
     h = wiki_home
     time = h.now - 3000
     h.session(
@@ -285,6 +285,80 @@ def test_tool_citation_excerpt_and_archive_index_have_different_targets(wiki_hom
     assert trace["ref"] == "tool:desktop:notes" and trace["excerpt"] == ("observed text " * 50)[:200]
     assert citations(h) == {(record.record_id, 1)}
     assert all(ref["date"] in h.command("show", "p1") for ref in (archived, trace))
+
+    from agent.cli import sessions
+
+    monkeypatch.setattr(sessions, "SESSION_DIR", h.directory)
+    sessions.rename_session("desktop", "revised")
+    moved = active(h)["p1"].metadata["citations"]
+    assert moved == [archived, {**trace, "ref": "tool:revised:notes"}]
+    [claim] = h.writer.storage.snapshot([]).wiki.claims.values()
+    assert claim.session == "revised" and [r.ref for r in claim.refs] == ["archive:1", "tool:revised:notes"]
+    assert citations(h) == {(record.record_id, 1)}
+
+
+@pytest.mark.parametrize("action", ["rename", "delete", "orphan"])
+@pytest.mark.parametrize("forget", ["before", "after"])
+def test_forgotten_page_does_not_own_a_replacement_sessions_tool_id(wiki_home, monkeypatch, action, forget):
+    from agent.cli import sessions
+
+    h = wiki_home
+    monkeypatch.setattr(sessions, "SESSION_DIR", h.directory)
+
+    def conversation(key, topic, stamp):
+        h.session(key, [
+            msg("user", f"read {topic}", stamp),
+            msg("assistant", "", stamp + 1, tool_calls=[call("read_file", {"path": topic}, "call_0")]),
+            msg("tool", f"{topic} result", stamp + 2, tool_call_id="call_0"),
+            msg("assistant", "done", stamp + 3),
+        ])
+
+    def evidence(req, packet):
+        text = packet["messages"][-1]["content"]
+        if text.startswith("Session:"):
+            tool_id = re.search(r"\[(t\d+\.\d+) read_file", text)[1]
+            return {"claims": [{"kind": "finding", "subject": topic, "text": f"{topic} finding",
+                                "cites": ["u1", tool_id]}]}
+        cid = re.search(r"(?m)^(c\d+) \|", text)[1]
+        return {"operations": [page(cid, topic, text=f"{topic} finding")]}
+
+    topic = "prior"
+    conversation("desktop", topic, h.now - 4000)
+    h.on()
+    h.handler = evidence
+    h.run()
+    first = active(h)["p1"]
+    if forget == "before":
+        h.command("forget", "p1")
+    if action == "rename":
+        sessions.rename_session("desktop", "earlier")
+    elif action == "delete":
+        sessions.delete_session("desktop")
+    else:
+        h.directory.rename(h.root / "detached")
+        h.directory.mkdir()
+    topic = "replacement"
+    conversation("other" if action == "orphan" else "desktop", topic, h.now - 3000)
+    if action == "orphan":
+        sessions.rename_session("other", "desktop")
+    if forget == "after":
+        h.command("forget", "p1")
+    assert not active(h)
+    assert not h.writer.storage.snapshot(h.rows("SELECT * FROM wiki_digests")).new
+    h.sent.clear()
+    h.now += 601
+    h.writer = h.new_writer()
+    h.run(manual=True)
+    assert any("replacement result" in text for _, text, _ in h.sent)
+    assert all("prior result" not in text and "prior finding" not in text for _, text, _ in h.sent)
+    [replacement] = active(h).values()
+    assert replacement.record_id != first.record_id and "replacement finding" in replacement.content
+    assert replacement.metadata["citations"][1]["ref"] == "tool:desktop:call_0"
+    old = h.memory.record_store.get(first.record_id, include_pages=True)
+    assert old.status == "forgotten" and old.metadata["citations"][1]["ref"] != "tool:desktop:call_0"
+    assert old.metadata["citations"][0] == first.metadata["citations"][0]
+    [claim] = h.writer.storage.snapshot([]).wiki.claims.values()
+    assert claim.text == "replacement finding"
 
 
 def _keep_source(cid, version):
@@ -411,6 +485,108 @@ def test_forgotten_memory_can_be_removed_on_the_next_page_revision(wiki_home, mi
         assert old not in prompts
     if mixed:
         assert "Still supported" in prompts
+
+
+@pytest.mark.parametrize(("subject", "body", "visible"), [
+    ("AI deployment", "Review complete", True),
+    ("Notes", "AI deployment is ready", True),
+    ("Notes", "daily update on something else", False),
+    ("Forecast", "cloudy with rain", False),
+])
+def test_reopening_a_topic_needs_a_matching_name_in_independent_evidence(wiki_home, subject, body, visible):
+    h = wiki_home
+    h.session()
+    h.on()
+    on_merge(h, lambda cid: [page(cid, "AI", text="withdrawn sentence")])
+    h.run()
+    memory = h.memory.add_record(kind="observation", content="past", source_message_id="turn-archive:1")
+    assert h.memory.forget_record(memory.record_id)
+    h.session("second")
+    prompts = []
+
+    def respond(request, packet):
+        text = packet["messages"][-1]["content"]
+        if text.startswith("Session:"):
+            answer = h.answer(request, packet)
+            for claim in answer["claims"]:
+                claim.update(subject=subject, text=body)
+            return answer
+        prompts.append(text)
+        cid = re.search(r"(?m)^(c\d+) \|", text)[1]
+        if "p1 version 1:" in text:
+            return {"operations": [update("p1", 1, cid, "verified new statement")]}
+        return {"operations": [page(cid, "AI")]}
+
+    h.handler = respond
+    h.run(manual=True)
+    assert prompts and all("withdrawn sentence" not in text for text in prompts)
+    assert ("p1 version 1:" in prompts[0]) is visible
+    assert set(active(h)) == {"p1"}
+    assert active(h)["p1"].metadata["page"]["version"] == (2 if visible else 1)
+
+
+def test_a_filtered_claim_cannot_reopen_a_withdrawn_topic_in_an_unrelated_merge(wiki_home):
+    h = wiki_home
+    h.session()
+    h.on()
+    on_merge(h, lambda cid: [page(cid, "Local topic")])
+    h.run()
+    memory = h.memory.add_record(kind="observation", content="old", source_message_id="archive:1")
+    assert h.memory.forget_record(memory.record_id)
+    h.session("second")
+    snapshots = []
+
+    def respond(request, packet):
+        text = packet["messages"][-1]["content"]
+        if text.startswith("Session:"):
+            answer = h.answer(request, packet)
+            claim = answer["claims"][0]
+            claim["text"] = "filtered-marker"
+            answer["claims"].append({**claim, "subject": "Recipes", "text": "Add sugar."})
+            return answer
+        snapshots.append(h.writer.storage.snapshot(h.writer.storage.pending()))
+        return {"operations": [{"op": "skip", "claims": re.findall(r"(?m)^(c\d+) \|", text), "reason": "duplicate"}]}
+
+    h.handler = respond
+    h.run(manual=True)
+    snapshot = snapshots[0]
+    assert "p1" in snapshot.heads
+    snapshot.exclude_credentials(["filtered-marker"])
+    assert [c.subject for c in snapshot.new] == ["Recipes"]
+    assert not snapshot.heads and not snapshot.wiki.pages
+    assert "Local topic" not in snapshot.wiki.prompt(local_day(h.now), 3, snapshot.new)
+
+
+@pytest.mark.parametrize("action", ["update", "retire"])
+def test_undo_skips_only_pages_that_would_restore_forgotten_memory_evidence(wiki_home, action):
+    h = wiki_home
+    h.session()
+    h.on()
+    on_merge(h, lambda cid: [page(cid, "Local topic", text="withdrawn statement")])
+    h.run()
+    memory = h.memory.add_record(kind="observation", content="old", source_message_id="turn-archive:1")
+    assert h.memory.forget_record(memory.record_id)
+    h.session("second")
+    on_merge(h, lambda cid: [
+        update("p1", 1, cid, "fresh statement") if action == "update"
+        else {"op": "retire", "page": "p1", "version": 1, "reason": "obsolete"},
+        page(cid, "Other topic"),
+    ])
+    h.run(manual=True)
+    assert set(active(h)) == ({"p1", "p2"} if action == "update" else {"p2"})
+    result = h.command("undo", "2")
+    assert "跳过" in result and "p1" in result and "p2" not in result
+    assert all(number != 1 for _, number in citations(h))
+    remaining = h.new_writer().storage.pages()
+    if action == "retire":
+        assert not remaining
+    else:
+        [kept] = remaining
+        assert "fresh statement" in kept.content and "withdrawn statement" not in kept.content
+        h.session("third")
+        on_merge(h, lambda cid: [update("p1", 2, cid, "third statement")])
+        h.run(manual=True)
+        assert "third statement" in active(h)["p1"].content
 
 
 def test_same_title_is_allowed_in_distinct_project_scopes(wiki_home):

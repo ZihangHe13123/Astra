@@ -853,18 +853,30 @@ class MemoryRecordRepository:
                 ids.append(int(cursor.lastrowid or 0))
         return ids
 
+    # Older pending revisions did not record the deadline that the revision would inherit.
+    # Join the exact live target for both the preview and the decision, without rewriting
+    # historical payloads or replacing an explicit expiry snapshot on newer proposals.
+    _PROPOSAL_ROWS = """
+        SELECT p.*, r.valid_until AS inherited_expiry
+        FROM memory_proposals p LEFT JOIN memory_records r
+            ON p.status='pending' AND r.status='active' AND r.id=json_extract(p.payload_json, '$.memory_id')
+    """
+
     def proposals(self, *, status: str = "pending") -> list[dict[str, Any]]:
         with self._lock, self._connection() as db:
             rows = db.execute(
-                "SELECT * FROM memory_proposals WHERE status = ? ORDER BY id", (status,)
+                self._PROPOSAL_ROWS + " WHERE p.status = ? ORDER BY p.id", (status,)
             ).fetchall()
         return [self._proposal(row) for row in rows]
 
     @staticmethod
     def _proposal(row: sqlite3.Row) -> dict[str, Any]:
+        payload = json.loads(row["payload_json"])
+        if payload.get("action") == "revise" and row["inherited_expiry"]:
+            payload.setdefault("previous_expiry", row["inherited_expiry"])
         return {
             "id": int(row["id"]), "created_at": str(row["created_at"]), "status": str(row["status"]),
-            "model": str(row["model"]), **json.loads(row["payload_json"]),
+            "model": str(row["model"]), **payload,
             "evidence": json.loads(row["evidence_json"]),
         }
 
@@ -882,7 +894,7 @@ class MemoryRecordRepository:
 
     def pending_proposal(self, proposal_id: int) -> dict[str, Any] | None:
         with self._lock, self._connection() as db:
-            row = db.execute("SELECT * FROM memory_proposals WHERE id=? AND status='pending'",
+            row = db.execute(self._PROPOSAL_ROWS + " WHERE p.id=? AND p.status='pending'",
                              (proposal_id,)).fetchone()
         return self._proposal(row) if row is not None else None
 

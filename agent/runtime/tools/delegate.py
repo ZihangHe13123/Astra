@@ -33,6 +33,8 @@ from ..execution_limits import (
 )
 from ..runtime_identity import runtime_identity
 from ..async_io import durable_io
+from ..session_identity import session_key
+from ..session_records import task_checkpoint_owner
 from ..session_store import SessionStore
 from ..subagent_conversation import ConversationCorrupt, SubagentConversation
 from ..context_compressor import ContextCompressor
@@ -65,6 +67,7 @@ from ..team_budget import TeamBudgetTracker
 from ..tool_execution import PartialResult
 from ..worker_lifecycle import WorkerLifecycle
 from ..process_env import hidden_process_creationflags
+from ..process_identity import journal_owner, journal_owner_exited
 from ..turn_change_store import turn_store_scope
 from .. import compacted_results
 from ..worker import (
@@ -257,6 +260,11 @@ class DelegateMailboxStore:
             yield db
 
     def upsert(self, owner_task_id: str, entry: dict[str, Any]) -> None:
+        payload = dict(entry.get("payload") or {})
+        if entry.get("status") in {"running", "idle"}:
+            # The worker's backend can outlive or differ from the turn that
+            # receives its result. This private stamp never enters an envelope.
+            payload["_writer_process"] = journal_owner()
         with self._lock, self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_agents'").fetchone():
@@ -275,7 +283,11 @@ class DelegateMailboxStore:
                      session_id=excluded.session_id,
                      goal=excluded.goal,
                      status=excluded.status,
-                     payload_json=excluded.payload_json,
+                     payload_json=CASE WHEN json_valid(delegate_notifications.payload_json)
+                         AND json_type(delegate_notifications.payload_json,'$._former_owners')='array'
+                         THEN json_set(excluded.payload_json, '$._former_owners',
+                                       json_extract(delegate_notifications.payload_json,'$._former_owners'))
+                         ELSE excluded.payload_json END,
                      transcript_path=excluded.transcript_path,
                      delivered=excluded.delivered,
                      updated_at=excluded.updated_at""",
@@ -285,57 +297,103 @@ class DelegateMailboxStore:
                     str(entry.get("session_id") or ""),
                     str(entry.get("goal") or "")[:1000],
                     str(entry.get("status") or "failed"),
-                    _json.dumps(entry.get("payload") or {}, ensure_ascii=False, default=str),
+                    _json.dumps(payload, ensure_ascii=False, default=str),
                     str(entry.get("transcript_path") or ""),
                     1 if entry.get("delivered") else 0,
                     time.time(),
                 ),
             )
 
-    def rows(self) -> list[dict[str, Any]]:
+    def rows(self, *, for_turn: tuple[str, str] | None = None) -> list[dict[str, Any]]:
         with self._lock, self._connection() as db:
             db.row_factory = sqlite3.Row
-            rows = db.execute(
-                "SELECT * FROM delegate_notifications ORDER BY updated_at, process_id"
-            ).fetchall()
+            if for_turn is None:
+                rows = db.execute("SELECT * FROM delegate_notifications ORDER BY updated_at, process_id").fetchall()
+            else:
+                # The task database is shared by every open backend. Match the branch
+                # and the recorded path, even if two namespaces use the same name.
+                rows = db.execute(
+                    """SELECT n.*, owner.owner_process, current.session_path_key,
+                              CASE WHEN owner.session_path_key='' THEN owner.checkpoint_json END AS legacy_checkpoint
+                       FROM delegate_notifications n
+                       JOIN task_runs owner ON owner.id=n.owner_task_id AND owner.session_id=n.session_id
+                       JOIN task_runs current ON current.id=? AND current.session_id=n.session_id
+                       WHERE n.session_id=? AND n.delivered=0
+                         AND (owner.session_path_key='' OR owner.session_path_key=current.session_path_key)
+                       ORDER BY n.updated_at, n.process_id""", for_turn,
+                ).fetchall()
         result: list[dict[str, Any]] = []
         for row in rows:
+            if for_turn is not None and row["legacy_checkpoint"]:
+                _, recorded = task_checkpoint_owner(row["legacy_checkpoint"])
+                if recorded and recorded != row["session_path_key"]:
+                    continue
             try:
                 payload = _json.loads(str(row["payload_json"] or "{}"))
             except (TypeError, ValueError, _json.JSONDecodeError):
                 payload = {"error": "Persisted delegate notification was malformed"}
+            if not isinstance(payload, dict):
+                payload = {"result": str(payload)}
+            writer = payload.pop("_writer_process", row["owner_process"] if for_turn is not None else "")
+            if for_turn is not None and row["status"] in {"running", "idle"} and not journal_owner_exited(writer):
+                continue
+            previous = payload.pop("_former_owners", None)
             result.append({
                 "owner_task_id": str(row["owner_task_id"]),
                 "process_id": str(row["process_id"]),
                 "session_id": str(row["session_id"]),
                 "goal": str(row["goal"]),
                 "status": str(row["status"]),
-                "payload": payload if isinstance(payload, dict) else {"result": str(payload)},
+                "payload": payload,
                 "transcript_path": str(row["transcript_path"]),
                 "delivered": bool(row["delivered"]),
             })
+            if for_turn is not None and isinstance(previous, list):
+                result[-1]["former_owners"] = {owner for owner in previous if isinstance(owner, str)}
         return result
 
-    def mark_delivered(self, owner_task_id: str, process_id: str) -> None:
+    def has_pending_report(self, session_id: str, session_path: str) -> bool:
+        """Check a branch before moving its head, without recovering or consuming anything."""
+        key = session_key(session_path)
         with self._lock, self._connection() as db:
-            db.execute(
-                """UPDATE delegate_notifications SET delivered=1, updated_at=?
-                   WHERE owner_task_id=? AND process_id=? AND delivered=0""",
-                (time.time(), owner_task_id, process_id),
+            rows = db.execute(
+                """SELECT owner.session_path_key,
+                          CASE WHEN owner.session_path_key='' THEN owner.checkpoint_json END
+                   FROM delegate_notifications n
+                   JOIN task_runs owner ON owner.id=n.owner_task_id AND owner.session_id=n.session_id
+                   WHERE n.session_id=? AND n.delivered=0""", (session_id,),
             )
+            for recorded, checkpoint in rows:
+                owner = recorded or task_checkpoint_owner(checkpoint)[1]
+                if not owner or owner == key:
+                    return True
+        return False
 
-    def delete_owner(self, owner_task_id: str) -> None:
+    def mark_delivered(self, owner_task_id: str, process_id: str, *, session: str | None = None,
+                       interrupted: dict | None = None) -> bool:
+        with self._lock, self._connection() as db:
+            return db.execute(
+                """UPDATE delegate_notifications SET delivered=1, updated_at=?,
+                          status=CASE WHEN ? THEN 'interrupted' ELSE status END,
+                          payload_json=COALESCE(?, payload_json)
+                   WHERE owner_task_id=? AND process_id=? AND delivered=0 AND (? IS NULL OR session_id=?)""",
+                (time.time(), interrupted is not None, _json.dumps(interrupted) if interrupted is not None else None,
+                 owner_task_id, process_id, session, session),
+            ).rowcount == 1
+
+    def delete_owner(self, owner_task_id: str, *, delivered_only: bool = False) -> None:
         with self._lock, self._connection() as db:
             db.execute(
-                "DELETE FROM delegate_notifications WHERE owner_task_id=?",
-                (owner_task_id,),
+                "DELETE FROM delegate_notifications WHERE owner_task_id=? AND (?=0 OR delivered=1)",
+                (owner_task_id, delivered_only),
             )
 
 
 class DelegateMailbox:
     """Single-delivery reports, independent of retained worker lifetimes."""
 
-    def __init__(self, manager: ProcessManager, store: DelegateMailboxStore | None = None):
+    def __init__(self, manager: ProcessManager, store: DelegateMailboxStore | None = None, *,
+                 scoped_recovery: bool = False):
         self.manager = manager
         self.store = store
         self._runs: dict[str, dict[str, dict[str, Any]]] = {}
@@ -349,14 +407,16 @@ class DelegateMailbox:
             (owner for owner, entries in self._runs.items() if process.process_id in entries),
             str(process.task_id or ""),
         )
-        self._adopted_processes: set[str] = set()
         self.has_pending_messages: Callable[[Any], bool] = lambda process: False
         # Set by a host that starts a turn for reports arriving after its parent turn
         # answered (agent/runtime/background_completion.py). Such a turn need not wait.
         self.wakes_parent: Callable[[str], bool] = lambda task_id: False
         # Whether a teammate has written to a lead since this mailbox was made.
         self._lead_written = False
-        self._load_persisted()
+        self._scoped_recovery = scoped_recovery
+        self._restored_turn: tuple[str, str] | None = None
+        if not scoped_recovery:
+            self._load_persisted()
 
     def sync_owners(self) -> None:
         """Reconcile volatile mailboxes against the durable Team authority."""
@@ -369,20 +429,26 @@ class DelegateMailbox:
                 current = self.owner_for_process(process)
                 if current is None:
                     continue
-                if current != str(process.task_id or ""):
-                    self._adopted_processes.add(process_id)
+                # A former owner cannot collect an adopted member's answer.
+                # Later turns in the same session still need undelivered results.
+                original = str(process.task_id or "")
+                if current != original:
+                    entry.setdefault("former_owners", set()).add(original)
                 if current != previous:
+                    entry.setdefault("former_owners", set()).add(previous)
                     self._runs.setdefault(current, {})[process_id] = entries.pop(process_id)
                     self._event(previous).set()
                     self._event(current).set()
             if not entries:
                 self._runs.pop(previous, None)
 
-    def _load_persisted(self) -> None:
+    def _load_persisted(self, for_turn: tuple[str, str] | None = None) -> None:
         if self.store is None:
             return
-        for row in self.store.rows():
+        for row in self.store.rows(for_turn=for_turn):
             owner_task_id = row.pop("owner_task_id")
+            if row["process_id"] in self._runs.get(owner_task_id, {}):
+                continue
             if row["status"] in {"running", "idle"}:
                 try:
                     process = self.manager.get(row["process_id"])
@@ -397,7 +463,6 @@ class DelegateMailbox:
                         "result": row["payload"].get("result", ""),
                     }
                     row["delivered"] = False
-                    self.store.upsert(owner_task_id, row)
             # Left by an earlier backend: delivered at the next turn, never a reason to start one.
             row["restored"] = True
             self._runs.setdefault(owner_task_id, {})[row["process_id"]] = row
@@ -482,7 +547,10 @@ class DelegateMailbox:
             current = self._runs.get(owner, {}).get(process.process_id)
             if current is None:
                 return
-            if done.cancelled():
+            if done.cancelled() and current["status"] == "idle" and current.get("closing_idle"):
+                # Backend shutdown ends retention, not another assignment.
+                payload = {**current["payload"], "worker_status": "completed"}
+            elif done.cancelled():
                 payload = {
                     "worker_status": "cancelled",
                     "error": "Subagent was cancelled",
@@ -602,20 +670,25 @@ class DelegateMailbox:
             return dict(entry["payload"])
         return None
 
-    def drain(self, task_id: str, *, exclude: set[str] | None = None, only: set[str] | None = None) -> list[str]:
+    def drain(self, task_id: str, *, recipient: str = "", only: set[str] | None = None) -> list[str]:
         self.sync_owners()
         task_id = str(task_id or "")
         envelopes: list[str] = []
         for entry in self._runs.get(task_id, {}).values():
-            if exclude and entry["process_id"] in exclude:
+            if recipient and recipient != task_id and recipient in entry.get("former_owners", ()):
                 continue
             if only is not None and entry["process_id"] not in only:
                 continue
             if entry["status"] == "running" or entry["delivered"]:
                 continue
+            if self.store is not None and not self.store.mark_delivered(
+                task_id, entry["process_id"], session=entry["session_id"],
+                interrupted=entry["payload"] if entry.get("restored") and entry["status"] == "interrupted" else None,
+            ):
+                # Another owner already consumed or retired this report.
+                entry["delivered"] = True
+                continue
             entry["delivered"] = True
-            if self.store is not None:
-                self.store.mark_delivered(task_id, entry["process_id"])
             payload = entry["payload"]
             error = str(payload.get("error") or "").strip()
             lines = [
@@ -656,6 +729,11 @@ class DelegateMailbox:
         task_id = str(task_id or "")
         session_id = str(session_id or "")
         self.sync_owners()
+        # Recover on a real turn, never on startup, read-only history or an idle tick.
+        # A different window could have acquired and released this session since startup.
+        if self._scoped_recovery and session_id and self._restored_turn != (task_id, session_id):
+            self._load_persisted((task_id, session_id))
+            self._restored_turn = (task_id, session_id)
         owner_ids = {task_id}
         if session_id:
             for owner_id, entries in self._runs.items():
@@ -663,9 +741,7 @@ class DelegateMailbox:
                     owner_ids.add(owner_id)
         envelopes: list[str] = []
         for owner_id in owner_ids:
-            envelopes.extend(self.drain(
-                owner_id, exclude=self._adopted_processes if owner_id != task_id else None, only=only,
-            ))
+            envelopes.extend(self.drain(owner_id, recipient=task_id, only=only))
         envelopes.extend(self._lead_envelopes(task_id, session_id))
         return envelopes
 
@@ -675,6 +751,13 @@ class DelegateMailbox:
             if process_id in entries:
                 return str(entries[process_id].get("session_id") or "")
         return ""
+
+    def rebind_session(self, old: str, new: str) -> None:
+        """Follow a committed rename or deletion for handles from earlier turns."""
+        for entries in self._runs.values():
+            for entry in entries.values():
+                if entry["session_id"] == old:
+                    entry["session_id"] = new
 
     def _owner_key(self, task_id: str, process_id: str) -> str:
         """Where a report is kept: the asking turn's, or the earlier turn in its session that owns it."""
@@ -767,13 +850,17 @@ class DelegateMailbox:
         async with self.control_lock:
             await self._cancel_running_owned(task_id)
 
-    async def _cancel_running_owned(self, task_id: str) -> None:
+    async def _cancel_running_owned(self, task_id: str, *, shutdown: bool = False) -> None:
         task_id = str(task_id or "")
         processes = []
         for process_id in self.running_ids(task_id):
             try:
                 process = self.manager.get(process_id)
                 if self.owner_for_process(process) == task_id:
+                    if shutdown and process.task is not None and not process.task.cancelling():
+                        entry = self._runs[task_id][process_id]
+                        if entry["status"] == "idle" and not self._pending(entry):
+                            entry["closing_idle"] = True
                     processes.append(process)
             except ValueError:
                 continue
@@ -793,8 +880,17 @@ class DelegateMailbox:
             self.store.delete_owner(task_id)
 
     async def cancel_all(self) -> None:
-        for task_id in list(self._runs):
-            await self.cancel_task(task_id)
+        # Shutdown does not acknowledge reports. A new writer delivers any
+        # unfinished notices on the next turn of their own conversation.
+        for task_id, entries in list(self._runs.items()):
+            local = any(not entry.get("restored") for entry in entries.values())
+            if local:
+                async with self.control_lock:
+                    await self._cancel_running_owned(task_id, shutdown=True)
+            if self.store is not None and (local or self._scoped_recovery):
+                self.store.delete_owner(task_id, delivered_only=True)
+        self._runs.clear()
+        self._events.clear()
 
 
 def _normalize_text(value: Any) -> str:
@@ -1668,7 +1764,7 @@ def register_delegate_tools(
         _sub_processes.on_event = on_process_event
     task_store_path = getattr(task_store, "path", None)
     mailbox_store = DelegateMailboxStore(task_store_path) if task_store_path is not None else None
-    mailbox = DelegateMailbox(_sub_processes, mailbox_store)
+    mailbox = DelegateMailbox(_sub_processes, mailbox_store, scoped_recovery=mailbox_store is not None)
     llm_cache: dict[str, Any] = {}
     global_child_limit = _delegate_concurrency()
     child_slots = DelegateConcurrencyGate(
@@ -3890,16 +3986,20 @@ def register_delegate_tools(
         # conversation's named ones (its crew) included. Members of an Agent Team stay with their
         # Team's owner turn; a later turn adopts the Team first.
         session = session_id_getter() if session_id_getter else ""
+        if not session or current_team_agent_id():
+            return False
         try:
             membership = _sub_processes.get(process_id).metadata.get("agent_team")
         except ValueError:
             return False
-        teammate = bool(membership)
         if isinstance(membership, dict) and membership.get("team_id"):
+            # A different window can rename the conversation while this one
+            # is parked. The crew moved with its tasks, unlike a cached handle.
             team = _team_runtime().store.get_team(str(membership["team_id"])) or {}
-            teammate = str(team.get("kind") or "") != "crew"
-        return (bool(session) and not teammate and not current_team_agent_id()
-                and mailbox.session_of(process_id) == session)
+            return (team.get("kind") == "crew" and team.get("session_id") == session
+                    and any(member.get("id") == membership.get("agent_id") and member.get("process_id") == process_id
+                            for member in team.get("agents", [])))
+        return not membership and mailbox.session_of(process_id) == session
 
     def _owned_process(process_id: str, task_id: str):
         process = _sub_processes.get(process_id)

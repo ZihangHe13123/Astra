@@ -27,6 +27,8 @@ class SummaryLLM:
         self.prompts.append(messages[-1]["content"])
         if isinstance(self.answer, Exception):
             raise self.answer
+        if isinstance(self.answer, dict):
+            return self.answer
         return {"content": self.answer}
 
 
@@ -49,7 +51,8 @@ def continue_history(messages):
     return [*messages, assistant("Reviewed the package scripts."), user("Check the build output.")]
 
 
-@pytest.mark.parametrize("reply", [ConnectionError("offline"), ""])
+@pytest.mark.parametrize("reply", [ConnectionError("offline"), "", {"finish_reason": "length", "content": "partial"},
+                                   {"content": "calling a tool", "tool_calls": [{"id": "unexpected"}]}])
 def test_classic_manual_compression_retains_conversation_when_summary_unavailable(reply, capsys):
     from types import SimpleNamespace
 
@@ -70,6 +73,20 @@ def test_classic_manual_compression_retains_conversation_when_summary_unavailabl
     asyncio.run(handle_slash("/compress", agent))
     assert context.messages != history[1:]
     assert history[-1] in context.messages
+
+
+@pytest.mark.parametrize("signals", [
+    {}, {"finish_reason": None}, {"finish_reason": ""}, {"finish_reason": "stop"},
+    {"finish_reason": "end_turn"}, {"stop_reason": "stop_sequence"},
+])
+def test_successful_text_only_summary_accepts_compatible_completion_signals(signals):
+    from agent.cli.backend_commands import manual_compression
+
+    context = AgentContext(system_prompt="system")
+    context.messages = initial_history()[1:]
+    context.compressor = ContextCompressor(SummaryLLM({"content": SUMMARY, **signals}))
+    assert not asyncio.run(manual_compression(context))
+    assert summary_body(context.messages) == SUMMARY
 
 
 def compress(compressor, messages):
@@ -413,6 +430,24 @@ def test_split_turn_prefix_summary_receives_the_early_call_arguments_and_error_t
     assert 'called: shell {"command":"pytest -k timeout"}' in prefix
     assert "FINAL-LINE-MARKER" in prefix and "SUCCESS-TAIL-MARKER" not in prefix
     assert next(m for m in compressed if m.get("tool_call_id") == "second") == turns[4]
+
+
+def test_incomplete_split_summary_keeps_both_the_earlier_history_and_the_tool_chain():
+    from agent.cli.backend_commands import manual_compression
+
+    class SplitLLM(SummaryLLM):
+        async def chat_limited(self, messages, **kwargs):
+            result = await super().chat_limited(messages, **kwargs)
+            return result if len(self.prompts) == 1 else {"content": "partial", "finish_reason": "length"}
+
+    llm = SplitLLM()
+    context = AgentContext(system_prompt="system")
+    context.compressor = ContextCompressor(llm, tail_token_budget=10)
+    history = [user("Review the package scripts."), assistant("Reviewed."),
+               user("Investigate the timeout."), *transcript_turns()[1:5]]
+    context.messages = list(history)
+    assert "unchanged" in asyncio.run(manual_compression(context)).lower()
+    assert len(llm.prompts) == 2 and context.messages == history
 
 
 @pytest.mark.parametrize("destination", ["recap", "summary-prompt"])

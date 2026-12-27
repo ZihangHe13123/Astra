@@ -93,6 +93,51 @@ def test_stop_during_a_real_turn_keeps_an_unfinished_notice_and_never_delivers_p
     asyncio.run(scenario())
 
 
+def test_a_cancelled_model_request_does_not_stop_the_online_weixin_inbox(ilink, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    class Model:
+        config = LLMConfig(model="fixture", base_url="http://localhost", context_limit=128000)
+
+        async def chat_stream(self, messages, tools, **kwargs):
+            calls.append("model")
+            if len(calls) == 1:
+                yield {"type": "chunk", "content": "half of an answer"}
+                # A child request can be cancelled without stopping the channel itself.
+                child = asyncio.create_task(asyncio.Event().wait())
+                child.cancel()
+                await child
+            yield {"type": "chunk", "content": "next answer"}
+            yield {"type": "done", "content": "next answer"}
+
+    async def scenario():
+        store = WeixinStore(tmp_path / "weixin")
+        await logged_in(ilink, store)
+        tasks = TaskStore(tmp_path / "tasks.db")
+        agent = ReActAgent("channel", Model(), ToolRegistry(), system_prompt="system", task_store=tasks,
+                           query_profile_enabled=False, timing_log_enabled=False)
+        desktop = agent.context
+        desktop.set_session(str(tmp_path / "desktop.json"))
+        router = AgentChannelRouter(agent, asyncio.Lock(), tmp_path, tasks=tasks)
+        channel = adapter(ilink, store, router.handle)
+        await channel.start()
+        try:
+            ilink.inbound.put(ilink.text_message("cancelled work", message_id="first"))
+            await until(lambda: tasks.list_tasks() and tasks.list_tasks()[0]["status"] == "cancelled", "cancelled")
+            ilink.inbound.put(ilink.text_message("next task", message_id="second"))
+            await until(lambda: "next answer" in accepted(ilink) and not store.pending(), "next reply")
+            notice, reply = accepted(ilink)
+            assert "还没处理完" in notice and "half of an answer" not in notice
+            assert reply == "next answer" and calls == ["model", "model"]
+            assert sorted(t["status"] for t in TaskStore(tasks.path).list_tasks()) == ["cancelled", "completed"]
+            assert agent.context is desktop and not router.turn_lock.locked()
+        finally:
+            await channel.stop()
+
+    asyncio.run(scenario())
+
+
 def test_midturn_refusals_preserve_all_tools_and_deliver_only_missing_text_after_restart(ilink, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ASTRA_HOME", str(tmp_path / "home"))

@@ -18,6 +18,13 @@ SUPPORTED_IMAGE_MIME_TYPES = {
 
 IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 
+# Keep automatic file probes bounded for large pastes, as in the terminal.
+_MAX_DROP_BYTES = 16_384
+_MAX_DROP_PARTS = 64
+_MAX_RELATIVE_PARTS = 10  # Up to 55 possible filename spans.
+_DROP_TOO_LONG = "图片路径过多或过长，已保留原文。请分批粘贴。"
+_DROP_AMBIGUOUS = "图片路径有多种拆分方式，已保留原文。请给每个路径加引号。"
+
 
 class ImageTooLarge(ValueError):
     pass
@@ -80,51 +87,82 @@ def _local_image(path: str) -> bool:
             and (not re.match(r"^[a-z][a-z\d.+-]*:", path, re.IGNORECASE) or bool(_DRIVE.match(path))))
 
 
+def _existing_image(path: str) -> bool:
+    try:
+        return _local_image(path) and _resolve_path(path).is_file()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _leading_images(payload: str) -> tuple[list[str], str]:
     paths = []
     while match := _IMAGE_ARGUMENT.match(payload):
         path = next(value for value in match.groups() if value is not None)
-        if not _local_image(path):
-            break
         # Never consume a prompt word like "output.png" as another /image argument.
-        try:
-            if not _resolve_path(path).is_file():
-                break
-        except (OSError, RuntimeError, ValueError):
+        if not _existing_image(path):
             break
         paths.append(path)
         payload = payload[match.end():].lstrip()
     return paths, payload
 
 
-def _standalone_images(text: str) -> list[str]:
-    value = text.strip()
-    if not value or any(c in value for c in "\n\r\x00"):
+def _relative_drop(value: str, ends: list[int], on_notice: Callable[[str], None] | None) -> list[str]:
+    # Retain at most two ways to read each prefix. Multiple complete readings
+    # could send an unintended file, so require explicit quotes in that case.
+    if len(ends) > _MAX_RELATIVE_PARTS:
+        if on_notice:
+            on_notice(_DROP_TOO_LONG)
         return []
-    if value.startswith(("'", '"')) or _DRIVE.match(value):
-        # Quoted and adjacent Windows paths are a common multi-file drag.
+    options: list[list[list[str]]] = [[[]]]
+    for end in ends:
+        choices = []
+        for i, prior in enumerate(options):
+            if not prior:
+                continue
+            path = value[ends[i - 1] if i else 0:end].lstrip()
+            if _existing_image(path):
+                choices.extend([*prefix, path] for prefix in prior)
+                if len(choices) > 1:
+                    break
+        options.append(choices[:2])
+    if len(options[-1]) > 1 and on_notice:
+        on_notice(_DROP_AMBIGUOUS)
+    return options[-1][0] if len(options[-1]) == 1 else []
+
+
+def _standalone_images(text: str, on_notice: Callable[[str], None] | None = None) -> list[str]:
+    value = text.strip()
+    if (not re.search(r"""\.(?:png|jpe?g|webp|gif)["']?$""", value, re.IGNORECASE)
+            or re.search(r"""[\n\r\x00]|(?:^|\s)["']?[\\/]{2}|://""", value)):
+        return []
+    if len(value) > _MAX_DROP_BYTES or len(value.encode("utf-8", "replace")) > _MAX_DROP_BYTES or len(re.findall(
+        r"""\.(?:png|jpe?g|webp|gif)(?=["']?(?:\s|$)|[a-z]:[\\/])""", value, re.IGNORECASE
+    )) > _MAX_DROP_PARTS:
+        if on_notice:
+            on_notice(_DROP_TOO_LONG)
+        return []
+    if value.startswith(("'", '"')) or (_DRIVE.match(value) and value.endswith(("'", '"'))):
         paths, remainder = _leading_images(value)
         return paths if not remainder else []
     if not _local_image(value):
         return []
-    # Prefer a single real filename, even when it includes spaces and an
-    # extension. Split only an entire drop, never paths embedded in prose.
-    matches = list(re.finditer(r"\.(?:png|jpe?g|webp|gif)(?=\s|$)", value, re.IGNORECASE))
-    if len(matches) < 2:
+    # Each file in an absolute-path drop has its own root. A filename
+    # like "first.png copy.jpg" never selects a separate local copy.jpg.
+    if _DRIVE.match(value):
+        boundary = r"(?=\s*[a-z]:[\\/]|$)"  # Explorer can omit spaces.
+    elif value.startswith(("/", "~/")):
+        boundary = r"(?=\s+~?/|$)"
+    else:
+        boundary = r"(?=\s|$)"
+    ends = [m.end() for m in re.finditer(r"\.(?:png|jpe?g|webp|gif)" + boundary, value, re.IGNORECASE)]
+    if len(ends) < 2:
         return [value]
-    paths = []
-    start = 0
-    for match in matches:
-        paths.append(value[start:match.end()].lstrip())
-        start = match.end()
-    try:
-        if _resolve_path(value).is_file():
-            return [value]
-        if all(_local_image(path) and _resolve_path(path).is_file() for path in paths):
-            return paths
-    except (OSError, RuntimeError, ValueError):
-        pass
-    return []
+    if not _DRIVE.match(value) and not value.startswith(("/", "~/")):
+        return _relative_drop(value, ends, on_notice)
+    if _existing_image(value):
+        return [value]
+    paths = [value[start:end].lstrip() for start, end in zip([0, *ends[:-1]], ends, strict=True)]
+    return paths if all(_existing_image(path) for path in paths) else []
 
 
 def build_user_message_content(
@@ -143,7 +181,7 @@ def build_user_message_content(
                 selected = True
                 prompt = remaining or "Describe this image."
         else:
-            image_paths = _standalone_images(text)
+            image_paths = _standalone_images(text, on_notice)
     elif not isinstance(image_paths, list) or not all(
         isinstance(path, str) and _local_image(path) and (path in text or path.replace('"', r'\"') in text)
         for path in image_paths

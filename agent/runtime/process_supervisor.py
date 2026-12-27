@@ -1,8 +1,9 @@
 """Detached runner for background Local/Docker sandbox executions.
 
 The frontend/backend may disappear while this process continues to own the
-actual sandbox child. State and output are exchanged only through bounded
-files under ``.astra/processes`` so a new backend can reattach.
+actual sandbox child. State and output are exchanged through bounded files
+under ``.astra/processes`` so a new backend can reattach. An inherited private
+handle can return the terminal result to a live caller if those files vanish.
 """
 
 from __future__ import annotations
@@ -129,7 +130,7 @@ async def _run(spec_path: Path) -> int:
         result: dict[str, Any] | None = None,
         completed_at: float | None = None,
     ) -> None:
-        payload = _read_manifest(manifest_path)
+        payload = _read_manifest(manifest_path) or dict(initial_manifest)
         payload.update({
             "version": 2,
             "execution_owner": "supervisor",
@@ -141,21 +142,31 @@ async def _run(spec_path: Path) -> int:
             "stderr_chars": stderr_chars,
             "result": result,
         })
-        _atomic_json_write(manifest_path, payload)
+        try:
+            _atomic_json_write(manifest_path, payload)
+        except FileNotFoundError:
+            if not spec.get("private_terminal_receipt"):
+                raise
+            if result is not None:
+                # The parent owns this anonymous file. It is separate from the
+                # sandbox's output pipes and survives deletion of project logs.
+                sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=True).encode("ascii"))
+                sys.stdout.buffer.flush()
 
     def on_output(stream: str, text: str) -> None:
         nonlocal output_chars, stdout_chars, stderr_chars
         if not text:
             return
         target = stderr_path if stream == "stderr" else stdout_path
-        with target.open("a", encoding="utf-8", newline="") as handle:
-            handle.write(text)
-            handle.flush()
-        with output_path.open("a", encoding="utf-8", newline="") as handle:
-            if stream == "stderr":
-                handle.write("[stderr]\n")
-            handle.write(text)
-            handle.flush()
+        try:
+            with target.open("a", encoding="utf-8", newline="") as handle:
+                handle.write(text)
+            with output_path.open("a", encoding="utf-8", newline="") as handle:
+                if stream == "stderr":
+                    handle.write("[stderr]\n")
+                handle.write(text)
+        except FileNotFoundError:
+            return  # Keep draining the real command even if its logs were cleaned.
         chars = len(text)
         output_chars += chars + (9 if stream == "stderr" else 0)
         if stream == "stderr":
@@ -276,7 +287,7 @@ def main() -> int:
     except Exception as exc:
         # The parent will convert a dead supervisor with a non-terminal
         # manifest to ``interrupted``. Avoid writing command/code to stderr.
-        print(f"process supervisor failed: {type(exc).__name__}: {exc}")
+        print(f"process supervisor failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 
 

@@ -65,7 +65,7 @@ from ..network import active_proxy_for_url
 from ..tool_execution import PartialResult
 from ..tool_failure import ToolFailure
 from .approval import normalized_origin
-from ..public_fetch import NonTextPage, PageTLSContext, fetch_page_text, page_wire_url, private_url_origins
+from ..public_fetch import NonTextPage, PageTLSContext, TextDownload, fetch_page_text, page_wire_url, private_url_origins
 from .registry import ToolDef, ToolRegistry
 from .image_search import register_image_search
 from .search_image_reader import load_search_image
@@ -945,6 +945,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
         return soup.find("main") or soup.body or soup
 
     def _html_to_text(body: str) -> str:
+        if isinstance(body, TextDownload):
+            return body
         bs4_cls = _get_beautiful_soup()
         if bs4_cls is not None:
             try:
@@ -986,6 +988,8 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
             return _html_to_text(body)
 
     def _looks_like_spa_or_antibot(body: str, text: str, minimum: int = 120) -> bool:
+        if isinstance(body, TextDownload):
+            return False
         # Han characters carry more text per character than the Latin
         # prose these heuristics target. Keep explicit size limits literal.
         if len(text) < minimum and len(text) + 2 * len(re.findall(r"[㐀-鿿]", text)) < minimum:
@@ -1832,7 +1836,7 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                     backend="http",
                     error=error or "empty HTTP response",
                 )
-            content = _html_to_markdown(body)
+            content = body if isinstance(body, TextDownload) else _html_to_markdown(body)
             if _looks_like_spa_or_antibot(body, content):
                 result = _extract_result(
                     requested_url=url,
@@ -2421,7 +2425,9 @@ def register_web_tools(registry: ToolRegistry, sandbox, default_provider: str | 
                 return _fetch_failure(url, err)
             if body:
                 text = _html_to_text(body)
-                if len(text) >= min_static_chars and not _looks_like_spa_or_antibot(body, text):
+                if isinstance(body, TextDownload) or (
+                    len(text) >= min_static_chars and not _looks_like_spa_or_antibot(body, text)
+                ):
                     return _format_content(url, text, max_length)
                 static_problem = f"found too little text ({len(text)} characters)"
             else:

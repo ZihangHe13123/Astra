@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import subprocess
@@ -34,6 +35,33 @@ def _managed(tmp_path, text: str, *, external: bool = False) -> tuple[ProcessMan
     )
     manager._processes[process_id] = process
     return manager, process
+
+
+def test_backend_worker_manifest_is_untouched_until_its_original_owner_is_gone(tmp_path, monkeypatch):
+    from agent.runtime import process_identity
+
+    async def scenario():
+        async def worker(on_output):
+            await asyncio.Event().wait()
+
+        root = tmp_path / "processes"
+        monkeypatch.setattr(process_identity, "_live_start_token", lambda pid: "original")
+        owner = ProcessManager(artifact_dir=root)
+        process = owner.start(worker, kind="subagent", label="survey")
+        owner.expose(process)
+        before = process.manifest_path.read_bytes()
+        try:
+            for token in ("original", ""):
+                monkeypatch.setattr(process_identity, "_live_start_token", lambda pid, value=token: value)
+                assert ProcessManager(artifact_dir=root).list() == []
+                assert process.manifest_path.read_bytes() == before
+            monkeypatch.setattr(process_identity, "_live_start_token", lambda pid: "another")
+            [recovered] = ProcessManager(artifact_dir=root).list()
+            assert recovered["process_id"] == process.process_id and recovered["status"] == "interrupted"
+        finally:
+            await owner.cancel(process)
+
+    asyncio.run(scenario())
 
 
 def test_process_read_pages_utf8_by_byte_cursor(tmp_path):
@@ -204,6 +232,21 @@ def test_result_only_output_reports_positions_past_the_end_from_the_real_end(tmp
     for result in (by_byte, by_char):
         assert result["content"] == "" and result["eof"] is True
         assert "past the end" in result["offset_past_end"]
+
+
+@pytest.mark.parametrize("receipt", [
+    b"", b'{"status":"completed"', b'{"status":"completed","result":{"exit_code":0},"process_id":"other"}',
+])
+def test_missing_logs_without_a_terminal_receipt_still_report_interruption(tmp_path, receipt):
+    manager, process = _managed(tmp_path, "unfinished", external=True)
+    process.recovered_status = "running"
+    fallback = io.BytesIO(receipt)
+    process.supervisor_receipt = fallback
+    manager.artifact_dir.rename(tmp_path / "archived")
+    assert manager.status(process) == "interrupted"
+    assert fallback.closed
+    assert process.result["exit_code"] == -1 and "without a terminal result" in process.result["error"]
+    assert not manager.artifact_dir.exists()
 
 
 def test_external_refresh_uses_manifest_counters_without_scanning_logs(tmp_path, monkeypatch):

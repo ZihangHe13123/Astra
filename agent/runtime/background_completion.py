@@ -67,6 +67,7 @@ class BackgroundCompletions:
 
     def watch(self, process_id: str, session: str, task_id: str = "") -> None:
         if process_id and session:
+            self.processes.get(process_id).notice_session = session
             self._watched[process_id] = session
             self._task_of[process_id] = task_id
 
@@ -113,6 +114,10 @@ class BackgroundCompletions:
                 self._notices.setdefault(session, []).append((process_id, process.label))
 
     def _drop(self, process_id: str) -> None:
+        try:
+            self.processes.get(process_id).notice_session = ""
+        except ValueError:
+            pass
         self._watched.pop(process_id, None)
         self._task_of.pop(process_id, None)
         self._quiet.discard(process_id)

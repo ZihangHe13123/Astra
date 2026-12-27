@@ -44,11 +44,23 @@ class Snapshot:
     dropped: set[str] = field(default_factory=set)
     forgotten: set[str] = field(default_factory=set)
     protected_titles: set[tuple[str, str, str]] = field(default_factory=set)
+    reopening_evidence: dict[str, set[str]] = field(default_factory=dict)
+
+    def exclude_new(self, excluded):
+        """A filtered claim cannot make an otherwise withdrawn topic visible."""
+        if not excluded:
+            return
+        self.new = [claim for claim in self.new if claim.id not in excluded]
+        remaining = {claim.id for claim in self.new}
+        for pid, cited in self.reopening_evidence.items():
+            if remaining.isdisjoint(cited):
+                self.wiki.pages.pop(pid, None)
+                self.heads.pop(pid, None)
 
     def exclude_credentials(self, keys):
         unsafe = {cid for cid, claim in self.wiki.claims.items() if contains_key(claim.wire(), keys)}
         self.dropped = {claim.id for claim in self.new if claim.id in unsafe}
-        self.new = [claim for claim in self.new if claim.id not in unsafe]
+        self.exclude_new(unsafe)
         for cid in unsafe:
             del self.wiki.claims[cid]
         # A historical page can contain a newly configured key. Leave its stored
@@ -127,9 +139,22 @@ def _keeps_citation(record: MemoryRecord, claim: Claim) -> bool:
     return citations == [(ref.ref, ref.grade) for ref in claim.refs]
 
 
+def _withdrawn_ref(ref: str | None, forgotten: set[str]) -> bool:
+    return ref in forgotten or (ref or "").removeprefix("archive:") in forgotten
+
+
 def has_forgotten_source(claim: Claim, forgotten: set[str]) -> bool:
     # The claim text is shared by all refs. Dropping just one could republish forgotten material.
-    return any(r.ref in forgotten or (r.ref or "").removeprefix("archive:") in forgotten for r in claim.refs)
+    return any(_withdrawn_ref(r.ref, forgotten) for r in claim.refs)
+
+
+def _topic_evidence(title: str, claims: list[Claim], workspace: str | None) -> set[str]:
+    # A name may be embedded in Chinese prose, but "AI" inside "daily" is not a mention.
+    left = r"(?<![a-z0-9_])" if re.match(r"[a-z0-9_]", title[0]) else ""
+    right = r"(?![a-z0-9_])" if re.match(r"[a-z0-9_]", title[-1]) else ""
+    named = re.compile(left + re.escape(title) + right)
+    return {claim.id for claim in claims if (workspace is None or claim.workspace == workspace)
+            and (named.search(claim.subject.casefold()) or named.search(claim.text.casefold()))}
 
 
 def page_conflict(db, before: MemoryRecord) -> str:
@@ -526,6 +551,7 @@ class WikiStore:
         # projected bodies below can be sent to the merge model or carried into an update.
         visible = {c.id for c in new}
         projected = {}
+        reopening_evidence = {}
         protected_titles = set()
         for pid, record in list(heads.items()):
             page = record.metadata["page"]
@@ -539,10 +565,12 @@ class WikiStore:
             # The title can itself disclose the withdrawn fact. It may reappear
             # only when independent evidence already names it in this scope.
             title = page["title"].strip().casefold()
-            if (removed and only_page is None and title and cited - removed <= claims.keys()
-                    and any((page["scope"] != "project" or claim.workspace == workspace)
-                            and (title == claim.subject.strip().casefold() or title in claim.text.casefold())
-                            for claim in new)):
+            if removed and only_page is None and title and cited - removed <= claims.keys():
+                supporting = _topic_evidence(title, new, workspace if page["scope"] == "project" else None)
+                if not supporting:
+                    del heads[pid]
+                    continue
+                reopening_evidence[pid] = supporting
                 # A forgotten memory may affect an entire sentence, its summary and
                 # questions without citations. Keep the title and version so fresh
                 # evidence can revise this page without resurrecting those statements.
@@ -578,7 +606,8 @@ class WikiStore:
         wiki = Wiki(claims, projects, single_line_headings=True)
         wiki.next_page = next_page
         wiki.pages = projected
-        return Snapshot(wiki, heads, new, forgotten=forgotten, protected_titles=protected_titles)
+        return Snapshot(wiki, heads, new, forgotten=forgotten, protected_titles=protected_titles,
+                        reopening_evidence=reopening_evidence)
 
     @staticmethod
     def _meta(db, key, default):
@@ -832,6 +861,7 @@ class WikiStore:
             row = db.execute("SELECT operations,status FROM wiki_passes WHERE id=?", (pass_id,)).fetchone()
             if not row or row["status"] not in ("done", "partial", "recoverable", "rejected"):
                 raise ValueError("This wiki pass is not available for undo.")
+            withdrawn, _ = _withdrawn_refs(db)
             for edit in reversed(json.loads(row["operations"])):
                 if "skipped" in edit:
                     continue
@@ -855,15 +885,22 @@ class WikiStore:
                 ):
                     skipped.append(logical)
                     continue
+                prior = None
+                if action != "create":
+                    restored = current if action == "retire" else previous
+                    assert restored is not None
+                    prior = self.repo._from_row(restored)
+                    # Undoing a merge does not undo an independent memory deletion.
+                    # Keep the current page intact when the old version is no longer safe to restore.
+                    if any(_withdrawn_ref(c.get("ref"), withdrawn) for c in prior.metadata.get("citations", [])):
+                        skipped.append(logical)
+                        continue
                 if action != "retire":
                     db.execute("DELETE FROM wiki_citations WHERE page_id=?", (target,))
                     db.execute(
                         "UPDATE memory_records SET status='expired',valid_until=? WHERE id=?", (iso(stamp), target)
                     )
-                if action != "create":
-                    restored = current if action == "retire" else previous
-                    assert restored is not None
-                    prior = self.repo._from_row(restored)
+                if prior is not None:
                     meta = {**prior.metadata, "pass_id": edit["prior_pass"]}
                     db.execute(
                         "UPDATE memory_records SET status='active',valid_until=?,metadata_json=? WHERE id=?",

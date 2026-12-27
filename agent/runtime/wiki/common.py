@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from hashlib import sha256
 import json
 from pathlib import Path
 
@@ -29,6 +30,11 @@ def read_json(path: Path):
 
 def compact(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def input_identity(session: str, workspace: str, root: str, branch: str, receipts: dict[int, str]) -> str:
+    fields = [session, workspace, root, branch, sorted(receipts.items())]
+    return sha256(compact(fields).encode()).hexdigest()
 
 
 @dataclass(frozen=True)

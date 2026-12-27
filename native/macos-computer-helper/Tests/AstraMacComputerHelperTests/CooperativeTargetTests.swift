@@ -545,3 +545,48 @@ private func expectOverlayBlocked(_ body: () throws -> Void) {
     }
     #expect(slept == 0 && menu.reads == 1)
 }
+
+@Test func backgroundSelectionRequiresProofOfAnOrdinaryMinimizedSiblingOnEveryObservation() throws {
+    let catalog = FixtureTargetCatalog()
+    let selected = catalog.initial.axWindows[0]
+    let sibling = AXUIElementCreateApplication(1_000_043)
+    let controller = BackgroundTargetController(catalog: catalog)
+    func record(_ state: (AXError, CFTypeRef?), role: String = "AXWindow",
+                subrole: String = "AXStandardWindow", modal: Bool? = false,
+                mapped: Bool = false, visibleOverlay: Bool = false, sameElement: Bool = false) -> TargetCatalogRecord {
+        let candidate = TargetAXWindowRecord(
+            windowID: mapped ? 25 : nil, bounds: selected.bounds.insetBy(dx: 100, dy: 100),
+            identity: 701, element: sameElement ? selected.element : sibling,
+            role: BoundedAXStringResult(value: role, status: .complete),
+            subrole: BoundedAXStringResult(value: subrole, status: .complete),
+            isModal: modal, minimized: state
+        )
+        return TargetCatalogRecord(appRef: "app", windowRef: "window", pid: 42, windowID: 24,
+            bounds: selected.bounds, title: "Document", axWindows: [selected, candidate],
+            containsUnselectedOverlay: visibleOverlay)
+    }
+    func requireOverlayBlock(_ operation: () throws -> Void) throws {
+        do {
+            try operation()
+            Issue.record("A sibling without complete minimization evidence was accepted")
+        } catch WindowObservationError.overlayBlocked {}
+    }
+    let minimized: (AXError, CFTypeRef?) = (.success, kCFBooleanTrue)
+    catalog.current = record(minimized)
+    let target = try controller.select(appRef: "app", windowRef: "window")
+    #expect(try controller.snapshotTargetState(target).axIdentity == selected.identity)
+    for blocked in [
+        record((.success, kCFBooleanFalse)), record((.success, nil)),
+        record((.cannotComplete, kCFBooleanTrue)), record((.success, NSNumber(value: 1))),
+        record(minimized, role: "AXSheet"), record(minimized, subrole: "AXDialog"),
+        record(minimized, modal: true), record(minimized, modal: nil),
+        record(minimized, mapped: true), record(minimized, visibleOverlay: true),
+        record(minimized, sameElement: true),
+    ] {
+        catalog.current = blocked
+        try requireOverlayBlock { _ = try controller.snapshotTargetState(target) }
+        try requireOverlayBlock {
+            _ = try controller.select(appRef: "app", windowRef: "window")
+        }
+    }
+}

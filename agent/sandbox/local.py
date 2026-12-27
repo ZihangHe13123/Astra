@@ -37,6 +37,7 @@ _OUTPUT_BLOCK_BYTES = 4096
 # instead of lasting until that descendant exits.
 _STOPPED_OUTPUT_WAIT_SECONDS = 1.0
 _TREE_KILL_WAIT_SECONDS = 5.0
+_GIT_STOP_GRACE_SECONDS = 0.75
 
 SHELL_ENVIRONMENTS = {"auto", "windows", "wsl", "posix"}
 WSL_COMMANDS = {
@@ -186,12 +187,36 @@ async def _discard_stream(reader: asyncio.StreamReader) -> None:
         return
 
 
-async def _stop_process_tree(proc: asyncio.subprocess.Process | None, *, draining: bool = False) -> None:
-    """Kill a run and the processes it started, without waiting for its pipes.
+def _owns_posix_group(proc: asyncio.subprocess.Process, draining: bool, *, stopping_live_group: bool = False) -> bool:
+    if sys.platform == "win32":
+        return False
+    if proc.pid <= 1 or proc.pid == os.getpgrp():
+        return False
+    try:
+        group = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        # A group keeps its ID reserved until its last member exits. During
+        # the bounded stop of a verified live group, quiet children can keep
+        # it alive even when the launcher and both pipes are already gone.
+        if stopping_live_group:
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+        # A launcher already gone when the stop began needs separate proof.
+        return draining and any(r is not None and not r.at_eof() for r in (proc.stdout, proc.stderr))
+    # If a reaped pid exists again it is no longer our launcher.
+    return proc.returncode is None and group == proc.pid
+
+
+async def _stop_process_tree(proc: asyncio.subprocess.Process | None, *, draining: bool = False,
+                             git: bool = False) -> None:
+    """Stop a run and its children, giving Git time to release its own locks.
 
     POSIX: the run was started as the leader of its own session, so the process
-    group named by its pid can outlive the leader while its children hold
-    the run's output open. A descendant that moved to another group or
+    group named by its pid can outlive both the leader and the run's
+    output pipes. A descendant that moved to another group or
     session is not reached.
     Windows: ``taskkill /T`` walks the tree from the root while it is running.
     For ``wsl.exe`` that tree is the Windows side only.
@@ -204,6 +229,14 @@ async def _stop_process_tree(proc: asyncio.subprocess.Process | None, *, drainin
         if not isinstance(proc, asyncio.subprocess.Process):
             pass
         elif sys.platform == "win32":
+            if git:
+                # Only a shell launched in a new process group can be addressed
+                # this way. A windowless host may have no console to signal.
+                with suppress(OSError, ValueError, asyncio.TimeoutError):
+                    proc.send_signal(signal.CTRL_BREAK_EVENT)
+                    await asyncio.wait_for(proc.wait(), timeout=_GIT_STOP_GRACE_SECONDS)
+                if proc.returncode is not None:
+                    return
             killer = await asyncio.create_subprocess_exec(
                 "taskkill.exe", "/PID", str(proc.pid), "/T", "/F",
                 stdin=asyncio.subprocess.DEVNULL,
@@ -213,19 +246,16 @@ async def _stop_process_tree(proc: asyncio.subprocess.Process | None, *, drainin
             )
             with suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(killer.communicate(), timeout=_TREE_KILL_WAIT_SECONDS)
-        else:
-            pid = proc.pid
-            try:
-                group = os.getpgid(pid)
-            except ProcessLookupError:
-                # A live process group keeps its ID reserved after the leader
-                # exits. Use it only during this run's original pipe drain.
-                owned = draining and any(r is not None and not r.at_eof() for r in (proc.stdout, proc.stderr))
-            else:
-                # If a reaped pid exists again it is no longer our launcher.
-                owned = proc.returncode is None and group == pid
-            if owned and pid > 1 and pid != os.getpgrp():
-                os.killpg(pid, signal.SIGKILL)
+        elif _owns_posix_group(proc, draining):
+            stopping_live_group = git and proc.returncode is None
+            if git:
+                os.killpg(proc.pid, signal.SIGTERM)
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=_GIT_STOP_GRACE_SECONDS)
+            # Confirm the original group still needs stopping after Git has
+            # had a chance to release its index. A reused leader PID is excluded.
+            if _owns_posix_group(proc, draining, stopping_live_group=stopping_live_group):
+                os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
         pass
     finally:
@@ -308,11 +338,11 @@ class LocalSandbox(Sandbox):
                 await proc.wait()
             raise SandboxError(f"Windows Job containment could not be applied: {exc}") from exc
 
-    def _limit_kwargs(self) -> dict:
+    def _limit_kwargs(self, *, new_process_group: bool = False) -> dict:
         if sys.platform == "win32":
             # The backend itself runs windowless; without CREATE_NO_WINDOW each
             # spawned python.exe/wsl.exe/cmd.exe would flash a console window.
-            return {"creationflags": hidden_process_creationflags()}
+            return {"creationflags": hidden_process_creationflags(new_process_group=new_process_group)}
         # Its own session: the run leads a process group that holds only what
         # it started, so stopping it reaches those processes and nothing else.
         kwargs: dict = {"start_new_session": True}
@@ -507,6 +537,7 @@ class LocalSandbox(Sandbox):
         *,
         input_data: bytes | None = None,
         on_output: OutputCallback | None = None,
+        git: bool = False,
     ) -> tuple[bytes, bytes]:
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
@@ -532,7 +563,7 @@ class LocalSandbox(Sandbox):
                 await asyncio.wait((stdout_task, stderr_task))
                 return stdout_task.result(), stderr_task.result()
         except asyncio.TimeoutError:
-            await _stop_process_tree(proc, draining=True)
+            await _stop_process_tree(proc, draining=True, git=git)
             closed = await self._settle_stopped(proc, stdout_task, stderr_task)
             raise _TimeLimitExceeded(
                 b"".join(stdout_chunks),
@@ -540,7 +571,7 @@ class LocalSandbox(Sandbox):
                 output_still_held=not closed,
             ) from None
         except asyncio.CancelledError:
-            await _stop_process_tree(proc, draining=True)
+            await _stop_process_tree(proc, draining=True, git=git)
             if not await self._settle_stopped(proc, stdout_task, stderr_task):
                 raise _CancelledWithOpenOutput() from None
             raise
@@ -721,6 +752,9 @@ class LocalSandbox(Sandbox):
     ) -> dict:
         checked = await asyncio.to_thread(self._check_dangerous, command, environment)
         command = checked.executable or command
+        # Use the command positions already inspected for this exact launch.
+        # A soft stop of an unrelated launcher can orphan a quiet helper.
+        git = checked.findings.invokes_git
         # Dispatch the dialect verified against the original request. Prepared
         # shell text may contain helper paths with different routing heuristics.
         resolved_environment = {
@@ -750,7 +784,7 @@ class LocalSandbox(Sandbox):
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
                     env=dict(os.environ),
-                    **self._limit_kwargs(),
+                    **self._limit_kwargs(new_process_group=git),
                 )
             elif resolved_environment == "posix":
                 proc = await asyncio.create_subprocess_exec(
@@ -760,7 +794,7 @@ class LocalSandbox(Sandbox):
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
                     env=dict(os.environ),
-                    **self._limit_kwargs(),
+                    **self._limit_kwargs(new_process_group=git),
                 )
             else:
                 proc = await asyncio.create_subprocess_shell(
@@ -770,10 +804,10 @@ class LocalSandbox(Sandbox):
                     stderr=asyncio.subprocess.PIPE,
                     cwd=self.workdir,
                     env=dict(os.environ),
-                    **self._limit_kwargs(),
+                    **self._limit_kwargs(new_process_group=git),
                 )
             job = await self._attach_windows_job(proc)
-            stdout, stderr = await self._communicate_streaming(proc, on_output=on_output)
+            stdout, stderr = await self._communicate_streaming(proc, on_output=on_output, git=git)
             artifact_path = self._preserve_output_artifact(stdout, stderr)
             output, error = self._decode_limited(stdout, stderr)
             return {

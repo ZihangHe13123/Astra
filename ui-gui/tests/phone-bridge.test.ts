@@ -25,7 +25,9 @@ test("the renderer's bridge on the phone: snapshot after the stream opens, deskt
   const boot = { sessions: [{ id: "rt-1", revision: 3 }], active: "", workspace: "/work",
     preferences: { titles: { "work:s1": "发布检查" }, pinned: ["work:s1"], projects: ["/work"], workspaces: {} },
     appshot: { connection: "disconnected", enabled: false } };
-  const { devices, gateway, base, calls } = await setup((_device, method) => method === "bootstrap" ? boot : null);
+  const deletion = { name: "s1", mode: "work", deleted: true, notice: "旧任务已单独保留。" };
+  const { devices, gateway, base, calls } = await setup((_device, method) =>
+    method === "bootstrap" ? boot : method === "deleteSession" ? deletion : null);
   try {
     const storage = memory();
     const client = new PhoneClient(storage, base);
@@ -56,7 +58,7 @@ test("the renderer's bridge on the phone: snapshot after the stream opens, deskt
     await bridge.send("rt-1", { type: "tool_approval_response", request_id: "r1", decision: "once" });
     await bridge.create({ session: "s1" });
     await bridge.query("history", { name: "s1", mode: "work" });
-    await bridge.sessionAction("delete", { name: "s1", mode: "work" });
+    assert.deepEqual(await bridge.sessionAction("delete", { name: "s1", mode: "work" }), deletion);
     assert.deepEqual(calls.slice(1).map(call => [call.method, call.args]), [
       ["send", ["rt-1", { type: "tool_approval_response", request_id: "r1", decision: "once" }]],
       ["create", [{ session: "s1" }]],

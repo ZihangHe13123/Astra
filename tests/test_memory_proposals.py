@@ -637,6 +637,29 @@ def test_consolidation_revision_distinguishes_inherited_and_changed_expiry(tmp_p
     assert revised.valid_until == {"clear": "", "later": extended}.get(expiration, end)
 
 
+def test_pending_revision_from_before_upgrade_shows_its_live_expiry_after_restart(tmp_path, monkeypatch):
+    from agent.ui import memory_page
+
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path))
+    monkeypatch.setenv("AGENT_MEMORY_PATH", str(tmp_path / "memory.db"))
+    store = MemoryStore()
+    end = (datetime.now(timezone.utc) + timedelta(days=6)).date().isoformat()
+    original, _ = store.remember(kind="user_fact", summary="临时车位", content="本周车位 B1", valid_until=end)
+    _queue(store, action="revise", memory_id=original.record_id, previous="本周车位 B1", content="车位 B2")
+    reopened = MemoryStore(store.path)
+    [card] = memory_page.memory_overview()["proposals"]
+    description, error = execute_memory_command(reopened, ["proposals"], session_id="s")
+    assert not error
+    assert end in card.get("expiry_note", "") and end in description
+    [proposal] = reopened.record_store.proposals()
+    assert reopened.record_store.pending_proposal(proposal["id"]) == proposal
+    assert memory_proposals.accept_proposal_result(reopened, proposal, automatic=True).outcome == "pending_revision"
+    assert reopened.resolve_record(original.record_id, active_only=True)
+    assert "已保存" in memory_page.apply("accept", [card["decision"]])
+    [revision] = MemoryStore(store.path).record_store.list_records(status="active")
+    assert (revision.supersedes_id, revision.content, revision.valid_until) == (original.record_id, "车位 B2", end)
+
+
 @pytest.mark.parametrize("invalid", ["", None, "forever", "2000-01-01", "2099-02-30"])
 def test_malformed_expiry_cannot_become_an_automatic_permanent_revision(tmp_path, invalid):
     now = datetime.now(timezone.utc)
@@ -1079,6 +1102,26 @@ def _queue(store, *, evidence=None, **payload):
         evidence = [{"session": "s", "message_id": 1, "at": datetime.now(timezone.utc).isoformat()}]
     [pid] = store.record_store.add_proposals([(payload, evidence)], model="scripted")
     return next(p for p in store.record_store.proposals() if p["id"] == pid)
+
+
+@pytest.mark.parametrize("target", [{}, {"memory_id": None}, {"memory_id": " "}])
+def test_incomplete_standing_proposal_cannot_break_startup_or_change_a_similar_memory(tmp_path, target):
+    store = MemoryStore(tmp_path / "memory.db", core_dir=tmp_path / "core")
+    summary = "喜欢简短的回答"
+    saved, _ = store.remember(kind="preference", summary=summary, content="先说结论。")
+    broken = _queue(store, action="standing", previous=summary, standing="critical", **target)
+    valid = _queue(store, action="standing", previous=summary, standing="notes", memory_id=saved.record_id)
+    scheduler = ConsolidationScheduler(store, tmp_path / "sessions.db", lambda: (None, ""), notify=lambda event: None)
+    event = scheduler.status_event()
+    assert [item["id"] for item in event["proposals"]] == [broken["id"], valid["id"]]
+    assert "missing memory ID" in event["proposals"][0]["summary"]
+    assert saved.record_id[:8] in event["proposals"][1]["summary"]
+    assert "missing memory ID" in memory_proposals.format_proposals(store.record_store.proposals())
+    assert memory_proposals.accept_proposal_result(store, broken).outcome == "stale"
+    assert not store.resolve_record(saved.record_id).metadata.get("standing")
+    assert store.record_store.proposals() == [valid]
+    assert memory_proposals.accept_proposal_result(store, valid).outcome == "applied"
+    assert store.resolve_record(saved.record_id).metadata["standing"] == "notes"
 
 
 @pytest.mark.parametrize("write", ["remember", "revise", "set_standing"])

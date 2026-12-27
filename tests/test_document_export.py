@@ -511,6 +511,56 @@ def make_registry(workspace: Path) -> ToolRegistry:
 
 
 @needs_markdown_it
+@pytest.mark.parametrize("folder,filename,source", [
+    ("项目 A", "plot.png", "plot.png"),
+    ("project", "图.png", "图.png"),
+    ("project", "plot A.png", "<plot A.png>"),
+    ("project", "plot A.png", "plot%20A.png"),
+])
+def test_pandoc_exports_the_checked_file_for_unicode_and_spaced_paths(tmp_path, folder, filename, source):
+    if not documents_export.find_pandoc():
+        pytest.skip("pandoc is not installed")
+    workspace = tmp_path / folder
+    workspace.mkdir()
+    allowed = png(workspace / filename)
+    if filename == "plot A.png":
+        png(workspace / "plot%20A.png", size=(10, 20))
+    (workspace / "doc.md").write_text(f"# Title\n\nNote[^1].\n\n[^1]: ![chart]({source})\n", encoding="utf-8")
+    result = run(make_registry(workspace).execute("doc_export", {"path": "doc.md", "engine": "pandoc"}))
+    assert not result["error"], result
+    data = json.loads(result["output"])
+    with zipfile.ZipFile(data["path"]) as doc:
+        media = [doc.read(name) for name in doc.namelist() if name.startswith("word/media/")]
+    assert media == [allowed.read_bytes()], data["warnings"]
+
+
+@needs_docx
+@pytest.mark.parametrize("engine", ["pandoc", "python-docx"])
+def test_footnote_continuation_checks_images_and_preserves_code_examples(tmp_path, engine):
+    if engine == "pandoc" and not documents_export.find_pandoc():
+        pytest.skip("pandoc is not installed")
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    allowed = png(workspace / "plot.png")
+    png(tmp_path / "other.png", size=(10, 20))
+    markdown = (
+        "Note[^1].\n\n"
+        "    ![example](literal.png)\n\n"
+        "[^1]: First paragraph.\n\n"
+        "    ![plot](plot.png)\n\n"
+        "    ![unavailable](../other.png)\n\n"
+        "    ```md\n    ![example](literal.png)\n    ```\n"
+    )
+    output = workspace / "out.docx"
+    result = export_document(markdown, base_dir=workspace, output=output, fmt="docx",
+                             resolve_image=inside(workspace), engine=engine)
+    assert len(result.warnings) == 1 and "other.png" in result.warnings[0]
+    with zipfile.ZipFile(output) as doc:
+        media = [doc.read(name) for name in doc.namelist() if name.startswith("word/media/")]
+    assert media == [allowed.read_bytes()]
+
+
+@needs_markdown_it
 @pytest.mark.parametrize("engine", ["pandoc", "python-docx"])
 def test_export_tool_never_opens_an_unapproved_configured_image(tmp_path, monkeypatch, engine):
     from agent.runtime.tools.files import FilesystemPolicy, FilesystemRoot

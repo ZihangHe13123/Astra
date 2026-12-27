@@ -1013,9 +1013,16 @@ def _action_failure(
         )
     )
     base = _application_failure(error)
+    message = base.message
+    if error.code is ComputerErrorCode.UNKNOWN_OUTCOME and isinstance(outcomes, list) and outcomes:
+        # After partial delivery the outcome remains unknown. Preserve the
+        # input-method handoff as well as the instruction not to replay it.
+        cause = outcomes[-1].get("input_diagnostics", {}).get("cause")
+        if cause == ComputerErrorCode.TEXT_COMPOSITION_ACTIVE.value:
+            message += " " + _SAFE_ACTION_ERRORS[ComputerErrorCode.TEXT_COMPOSITION_ACTIVE]
     return _failure(
         base.code,
-        base.message,
+        message,
         retryable=base.retryable and not do_not_repeat,
         recovery_hint=(
             "Do not repeat this action batch. Capture a fresh snapshot and inspect the current state."

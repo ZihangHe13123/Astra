@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import pytest
+from starlette.datastructures import Headers
 
 from agent.cli import api_server
 from agent.runtime.react import ReActAgent
@@ -10,7 +11,7 @@ from agent.runtime.tools.registry import ToolRegistry
 
 
 class Request:
-    headers = {}
+    headers = Headers({"host": "127.0.0.1:8900"})
     def __init__(self, body):
         self.body = body
     async def json(self):

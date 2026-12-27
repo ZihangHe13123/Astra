@@ -115,7 +115,7 @@ class Supplement(Coverage):
             self.unavailable = self._blocked(db)
         for cid in self.remaining.keys() - {c.id for c in snapshot.new}:
             self.unavailable[cid] = "forgotten" if cid in snapshot.forgotten else "source_changed"
-        snapshot.new = [c for c in snapshot.new if c.id not in self.unavailable]
+        snapshot.exclude_new(self.unavailable)
         if not snapshot.new:
             raise Paused(next(iter(self.unavailable.values()), "source_changed"))
         self.requested = {self.remaining[c.id] for c in snapshot.new if self.remaining[c.id]}
