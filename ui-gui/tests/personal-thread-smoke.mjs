@@ -203,8 +203,9 @@ try {
 
   // Stopped in the middle, and its conversation closed. The thread says so; nothing starts again on its own.
   await page.evaluate(id => window.astra.send(id, { type: 'command', cmd: '/cancel' }), copy.id);
-  releaseCopy();
+  // send() confirms the command was written. Keep the model blocked until the backend reports the stop.
   await page.locator('.message.assistant', { hasText: 'THREAD_SAYS_STOPPED' }).waitFor({ timeout: 60000 });
+  releaseCopy();
   await expect(item).toContainText('没做完，停下了');
   assert.ok(requests.some(r => JSON.stringify(r.messages.at(-1)).includes('the user stopped it in that conversation')));
   await expect.poll(() => page.evaluate(id => window.astra.close(id).then(() => 'closed', String), copy.id)).toBe('closed');
@@ -310,9 +311,10 @@ try {
   const prompts = phrase => requests.filter(r => JSON.stringify(r.messages.at(-1)).includes(phrase));
   await expect.poll(() => prompts("请补充两个来源").length, {timeout:15000}).toBe(1);
   await page.evaluate(id => window.astra.send(id, {type:"command", cmd:"/cancel"}), worker.id);
-  releaseReturn();
+  // The phone must observe the interruption while the project request is still pending.
   await panel(phone).getByRole("button", {name:"当前进展"}).click();
   await expect(panel(phone).locator(".task-state")).toContainText("已中断", {timeout:15000});
+  releaseReturn();
   const supplement = async text => {
     await panel(phone).getByRole("button", {name:"补充要求", exact:true}).click();
     await panel(phone).getByLabel("补充要求").fill(text);
