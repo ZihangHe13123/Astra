@@ -331,6 +331,11 @@ def _read_document(path: Path, db: sqlite3.Connection, staged: _Projection) -> d
 
 
 def _rebuild(store: SessionStore, db: sqlite3.Connection) -> tuple[_IndexState, str]:
+    if os.name == "nt":
+        # Replacing a large generation securely clears both the chat and the raw rows.
+        # Batch more dirty pages before each journal sync on slow Windows disks. This
+        # connection closes after the query. Ordinary page reads keep the 2 MiB budget.
+        db.execute("PRAGMA cache_size=-16384")
     current, staged = _Projection(db, "messages"), _Projection(db, "staged")
     current.reset()
     baseline = store.snapshot_path if store.snapshot_path.exists() else store.legacy_path

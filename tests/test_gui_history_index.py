@@ -157,6 +157,7 @@ def test_history_rechecks_equal_stamps_and_preserves_log_revision(store, monkeyp
     assert first["revision"] != page["revision"]
     tick += 1
     log = queries.query({"method": "session_log", "params": {"name": "demo"}})
+    assert isinstance(log, dict)
     assert log["revision"] == page["revision"]
     assert json.loads(log["records"][0]["raw"])["content"] == "new"
     monkeypatch.setattr(history_index, "_source_digest", lambda _: pytest.fail("stable source hashed again"))
@@ -227,6 +228,24 @@ def test_source_mutation_during_build_retries_before_returning(store, monkeypatc
     result = queries.history("demo")
     assert len(called) == 2
     assert result["messages"][0]["content"] == "after"
+
+
+def test_older_page_after_large_rewrite_replaces_both_private_projections(store):
+    marker = "discarded-history-marker"
+    _write(store.legacy_path, {"messages": [_message(f"{marker}-{i} " + "x" * 2048) for i in range(2400)]})
+    old = queries.history("demo")
+    assert old["has_more"] and old["before"] > 3
+    cache = history_index._cache_path(store)
+    assert marker.encode() in cache.read_bytes()
+
+    _write(store.legacy_path, {"messages": [_message(f"replacement {i}") for i in range(3)]})
+    source = store.legacy_path.read_bytes()
+    page = queries.history("demo", before=old["before"])
+    assert page["revision"] != old["revision"] and not page["has_more"]
+    assert [m["content"] for m in page["messages"]] == [f"replacement {i}" for i in range(3)]
+    assert queries.history("demo") == page
+    assert marker.encode() not in cache.read_bytes()
+    assert store.legacy_path.read_bytes() == source
 
 
 def test_deleted_session_never_returns_cached_history(store):
