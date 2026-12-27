@@ -34,6 +34,7 @@ const delegateGates = new Map(delegateGoals.map(goal => {
   let release; const wait = new Promise(resolve => { release = resolve; });
   return [goal, { wait, release, reached: false }];
 }));
+const readersDispatched = new Set();
 const until = async (predicate, message, timeout = 20000) => {
   const deadline = Date.now() + timeout;
   while (!predicate()) {
@@ -61,6 +62,7 @@ const server = createServer(async (req, res) => {
   })[0];
   const delegateRead = delegateGoal && payload.messages.some(message => message.role === 'tool');
   const delegateParent = !delegateGoal && text.includes('DELEGATE_GUI_TEST');
+  if (delegateGoal && !delegateRead) readersDispatched.add(delegateGoal);
   if (delegateRead) {
     const gate = delegateGates.get(delegateGoal); gate.reached = true;
     await gate.wait;
@@ -742,6 +744,11 @@ try {
  await page.screenshot({path:join(output,'delegates-running-narrow.png')});
  await app.evaluate(({BrowserWindow},bounds)=>BrowserWindow.getAllWindows()[0].setBounds(bounds),delegateBounds);
  passed('three independent delegate cards show two running and one queued at wide and narrow window widths');
+ // The old renderer loses its subscription on reload. Collect every read
+ // already requested by the model first, without waiting for a queued
+ // sibling that needs the held report's request slot.
+ await page.waitForFunction(goals => goals.every(goal => window.__delegateEvents.some(
+   event => event.goal === goal && event.current_tool === 'read_file')), [...readersDispatched]);
  const priorDelegateToolGoals=await page.evaluate(()=>window.__delegateEvents.filter(event=>event.current_tool==='read_file').map(event=>event.goal));
  const beforeDelegateReload=requests.length;
  await page.reload(); await page.getByRole('textbox',{name:'消息'}).waitFor();
