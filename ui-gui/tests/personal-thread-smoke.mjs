@@ -265,8 +265,14 @@ try {
   assert.ok(!JSON.stringify(phoneItems).includes('/Users/demo/private/'), 'the first list says no more of the computer than a report');
   await phone.evaluate(() => {
     window.workUpdates = [];
+    window.completedOnPhone = new Map();
     window.astra.onEvents(events => {
-      for (const {event} of events) if (event?.type === "work_items") window.workUpdates.push(event);
+      for (const {runtime, event} of events) {
+        if (event?.type === "work_items") window.workUpdates.push(event);
+        if (event?.type === "task_status" && event.task?.status === "completed") {
+          window.completedOnPhone.set(event.task.id, runtime);
+        }
+      }
     });
   });
   console.log("PASS paired phone reloads without pairing again, task list excludes local workspaces and reports");
@@ -295,6 +301,12 @@ try {
   const idle = () => page.evaluate(async () => !(await window.astra.bootstrap()).sessions.find(s => s.personal).busy);
   await expect.poll(() => reviews, {timeout:15000}).toBe(1);
   await expect.poll(idle).toBe(true);
+  // The button is also enabled before task_started reaches the phone. Require the same completion first.
+  const review = await page.evaluate(async id =>
+    (await window.astra.bootstrap()).sessions.find(s => s.id === id).info.task_status.task, old.host);
+  assert.equal(review.status, "completed");
+  assert.ok(review.id);
+  await expect.poll(() => phone.evaluate(id => window.completedOnPhone.get(id), review.id)).toBe(old.host);
   // A review without a decision leaves the same version open for an explicit, independent retry.
   await expect(panel(phone).getByRole("button", {name:"再次请 Lyra 复核"})).toBeEnabled();
   await phone.screenshot({path:join(output,surface + "-review-again.png")});
