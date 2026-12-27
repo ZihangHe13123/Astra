@@ -31,8 +31,10 @@ def stored_session_path(path: Path) -> Path:
             for entry in entries:
                 if entry.name == file.name:
                     return path
+                # Windows directory enumeration can omit the file ID. Stat the actual
+                # candidate so a spelling match alone never identifies a conversation.
                 if (unicodedata.normalize("NFC", entry.name).casefold() == folded
-                        and os.path.samestat(identity, entry.stat(follow_symlinks=False))):
+                        and os.path.samestat(identity, os.stat(entry.path, follow_symlinks=False))):
                     matches.append(entry.name[:-len(suffix)])
         if len(matches) == 1:
             return path.with_name(matches[0] + ".json")

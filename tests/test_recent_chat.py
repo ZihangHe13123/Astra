@@ -245,6 +245,15 @@ def test_a_final_line_break_is_not_an_image(home, say, draft):
     assert lines("weixin") == ["主人：明天九点叫我"]
 
 
+@pytest.mark.parametrize("path", [
+    r"D:\收据 folder\my shot.png", "c:/收据 folder/my shot.png", "/tmp/收据 folder/my shot.png",
+])
+def test_personal_image_drop_keeps_the_question_and_omits_the_local_path(home, say, path):
+    say("personal", f"{path} 看看")
+    say("personal", f"为什么 {path} 无法打开？")
+    assert lines("weixin") == ["主人：看看（带了图片）", f"主人：为什么 {path} 无法打开？"]
+
+
 def test_personal_images_are_named_however_they_were_sent(home, say, picture):
     from agent.cli.images import build_image_message_content, build_user_message_content
 

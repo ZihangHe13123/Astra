@@ -152,8 +152,8 @@ def _personal_words(text: str) -> tuple[str, list[str]]:
         lines.pop()
     words = "\n".join(lines)
     rest = _without_images(words.strip())
-    # Words after a path are a terminal's drop only where the message begins with "/": elsewhere it is prose.
-    if rest != words.strip() and (not rest or words.lstrip().startswith("/")):
+    # A terminal drop can start with a Unix path or a Windows drive. Leave paths in prose alone.
+    if rest != words.strip() and (not rest or _BARE_IMAGE.match(words.lstrip())):
         words = rest
         kinds.append("图片")
     if _APPSHOT.search(words):
