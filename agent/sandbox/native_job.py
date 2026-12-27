@@ -338,6 +338,7 @@ class TerminalChannel:
         self.pending = b""
         self.fds = {}
         self.coalition = None
+        self._sender = None
 
     def open(self, folder, stack):
         if sys.platform == "win32":
@@ -348,6 +349,37 @@ class TerminalChannel:
             fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
             stack.callback(os.close, fd)
             self.fds[key] = fd
+
+        # Only the caller and its pump share this wakeup. The child still uses the private FIFOs.
+        reader, writer = socket.socketpair()
+        self._reader = stack.enter_context(reader)
+        self._sender = stack.enter_context(writer)
+        reader.setblocking(False)
+        writer.setblocking(False)
+        self._events = stack.enter_context(selectors.DefaultSelector())
+        self._events.register(reader, selectors.EVENT_READ)
+        for key in ("stdout", "stderr"):
+            self._events.register(self.fds[key], selectors.EVENT_READ)
+
+    def wake(self):
+        if self._sender is not None:
+            try:
+                self._sender.send(b"\x00")
+            except OSError:
+                # A full socket already wakes the reader. The owner may also have closed it.
+                pass
+
+    def wait(self, timeout):
+        # macOS can coalesce background sleeps far beyond the interval. A long command
+        # exchanges many acknowledgements, so wake on both input and actual shell output.
+        if self.pending or self.capacity() <= 0:
+            time.sleep(timeout)
+            return
+        if not self.incoming.empty():
+            return
+        for key, _ in self._events.select(timeout):
+            if key.fileobj is self._reader:
+                self._reader.recv(4096)
 
     def pump(self):
         import queue
@@ -596,7 +628,10 @@ def run(
                     output()
                 if kernel.coalition(pid) != group and not (folder / "done").exists():
                     raise RuntimeError("Native worker stopped before confirming the result")
-                time.sleep(0.02)
+                if terminal is not None:
+                    terminal.wait(0.02)
+                else:
+                    time.sleep(0.02)
             result = json.loads((folder / "done").read_text())
             if "error" in result:
                 raise RuntimeError(result["error"])
